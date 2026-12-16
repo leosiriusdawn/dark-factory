@@ -23,7 +23,10 @@ from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.middleware.followup_hold import (
     HolderProtectedError,
     HolderProtection,
+    HolderVerdict,
     holder_marker,
+    holder_status_verdict,
+    holder_update_verdict,
     protected_status,
     protected_update,
     registered_markers,
@@ -97,6 +100,20 @@ def test_an_update_that_would_ungate_a_registered_holder_is_refused(
     payload: Any, replace: bool, expected: str,
 ) -> None:
     assert protected_update(_STORED_HOLDER, payload, replace=replace, markers=M) is HolderProtection[expected]
+
+
+def test_a_status_verdict_names_the_holders_marker() -> None:
+    verdict = holder_status_verdict(_HOLDER_ROW, 'done', release_holder=False, markers=M)
+
+    assert verdict == HolderVerdict(protection=HolderProtection.STATUS, marker=_OLD_CORE)
+
+
+def test_an_update_verdict_on_a_row_carrying_both_markers_names_the_follow_up_kind() -> None:
+    stored = {**_STORED_HOLDER, FOLLOWUP_HOLDER_METADATA_KEY: _FOLLOWUP_MARKER}
+
+    verdict = holder_update_verdict(stored, {_OLD_CORE: None}, replace=False, markers=M)
+
+    assert verdict == HolderVerdict(protection=HolderProtection.MARKER, marker=FOLLOWUP_HOLDER_METADATA_KEY)
 
 
 @pytest.mark.parametrize(('payload', 'replace'), [

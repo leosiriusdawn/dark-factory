@@ -1070,9 +1070,11 @@ and `holder_protected`, with `marker`, for any other. `release_holder` is
 ignored on any task that is not a registered holder.
 
 **Releasing.** `release_holder=True` on the follow-up holder promotes every
-held follow-up (below). On any other holder it only lets the status through:
-its dependents are released by the satisfied edge, with no promotion and
-nothing written to them.
+held follow-up (below), on all three statuses. On any other holder it only
+lets the status through. `done` or `cancelled` then releases its dependents
+by the satisfied edge, with no promotion and nothing written to them.
+`deferred` releases nothing, because a deferred dependency is not satisfied:
+it is refused only so that a holder stays a pending gate.
 
 #### The follow-up holder (`metadata.followup_holder`)
 

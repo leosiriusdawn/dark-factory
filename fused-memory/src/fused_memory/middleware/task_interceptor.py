@@ -141,7 +141,7 @@ from fused_memory.middleware.followup_hold import (
     FollowupHolders,
     HoldEmit,
     HolderEdgeStripRefusedError,
-    HolderProtection,
+    HolderVerdict,
     PromotionDeferredError,
     PromotionStage,
     backfill,
@@ -151,14 +151,13 @@ from fused_memory.middleware.followup_hold import (
     hold_birth,
     hold_scope,
     holder_gate_keys,
-    holder_marker,
+    holder_status_verdict,
+    holder_update_verdict,
     is_holder,
     judge_update,
     promote,
     promote_after_update,
     promote_dependencies_of,
-    protected_status,
-    protected_update,
     protection_refusal,
     registered_markers,
     release_held,
@@ -1603,11 +1602,11 @@ class TaskInterceptor:
         its row-independent checks run once here, before the write lock.
 
         ``release_holder`` lets a registered holder leave ``pending`` for a settled status
-        (:func:`fused_memory.middleware.followup_hold.protected_status`); it is ignored on any
+        (:func:`fused_memory.middleware.followup_hold.holder_status_verdict`); it is ignored on any
         other task. It applies to every registered holder: without it the follow-up holder is
         refused ``followup_holder_protected`` and any other holder ``holder_protected``. Only the
         follow-up holder's release promotes held follow-ups; another holder's dependents are
-        released by the satisfied edge alone.
+        released by the satisfied edge alone, so only its ``done`` or ``cancelled`` releases them.
 
         Every cancel of a top-level id runs the cancel-children gate
         (middleware/cancel_children_gate.py) under its per-parent lock;
@@ -2118,12 +2117,11 @@ class TaskInterceptor:
                     result=unchanged if unchanged is not None else {'success': True, 'no_op': True, 'task_id': task_id},
                 )
 
-            markers = self._holder_markers()
-            protection = protected_status(before, status, release_holder=release_holder, markers=markers)
-            if protection is not None and (marker := holder_marker(before.get('metadata'), markers)) is not None:
+            if (verdict := holder_status_verdict(
+                before, status, release_holder=release_holder, markers=self._holder_markers(),
+            )) is not None:
                 return await self._refuse_holder_write(
-                    tm, project_root, holder_id=task_id, protection=protection, attempted_status=status,
-                    marker=marker,
+                    tm, project_root, holder_id=task_id, verdict=verdict, attempted_status=status,
                 )
 
             # 2a-pre. Bulk-reset circuit-breaker (task 918, refined task 1016):
@@ -6953,12 +6951,13 @@ class TaskInterceptor:
         guarded: '_GuardedMetadataWrite',
     ) -> dict[str, Any] | None:
         """The refusal for an update that would ungate a registered holder; called under the write lock."""
-        markers = self._holder_markers()
-        protection = protected_update(guarded.stored, guarded.payload, replace=guarded.replace, markers=markers)
-        if protection is None or (marker := holder_marker(guarded.stored, markers)) is None:
+        verdict = holder_update_verdict(
+            guarded.stored, guarded.payload, replace=guarded.replace, markers=self._holder_markers(),
+        )
+        if verdict is None:
             return None
         return await self._refuse_holder_write(
-            tm, project_root, holder_id=task_id, protection=protection, attempted_status=None, marker=marker,
+            tm, project_root, holder_id=task_id, verdict=verdict, attempted_status=None,
         )
 
     async def _refuse_holder_write(
@@ -6967,12 +6966,11 @@ class TaskInterceptor:
         project_root: str,
         *,
         holder_id: str,
-        protection: HolderProtection,
+        verdict: HolderVerdict,
         attempted_status: str | None,
-        marker: str,
     ) -> dict[str, Any]:
-        """Journal a refused write on a registered holder, as *marker*'s kind, and return its wire dict."""
-        error = await protection_refusal(tm, project_root, holder_id, protection, attempted_status, marker=marker)
+        """Journal a refused write on a registered holder, as *verdict*'s kind, and return its wire dict."""
+        error = await protection_refusal(tm, project_root, holder_id, verdict, attempted_status)
         await self._journal(self._make_event(error.EVENT, project_root, error.event_payload()))
         return error.to_error_dict()
 

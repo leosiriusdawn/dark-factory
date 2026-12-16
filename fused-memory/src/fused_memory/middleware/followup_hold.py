@@ -66,6 +66,7 @@ __all__ = [
     'HolderMinted',
     'HolderProtectedError',
     'HolderProtection',
+    'HolderVerdict',
     'PromotionDeferral',
     'PromotionDeferredError',
     'PromotionGuard',
@@ -87,6 +88,8 @@ __all__ = [
     'hold_scope',
     'holder_gate_keys',
     'holder_marker',
+    'holder_status_verdict',
+    'holder_update_verdict',
     'is_holder',
     'judge_update',
     'may_strip_holder_edge',
@@ -446,21 +449,41 @@ class HolderProtection(StrEnum):
     TRIGGER_MET = 'trigger_met_set'
 
 
-def protected_status(
-    task: Mapping[str, object], status: str, *, release_holder: bool, markers: Collection[str] = FOLLOWUP_MARKERS,
-) -> HolderProtection | None:
+@dataclass(frozen=True)
+class HolderVerdict:
+    """A write refused on a registered holder: the rule that refuses it, and the marker naming the holder's kind.
+
+    ``marker`` is :func:`holder_marker` of the holder's stored metadata, read once with the rule.
+    """
+
+    protection: HolderProtection
+    marker: str
+
+
+def holder_status_verdict(
+    task: Mapping[str, object], status: str, *, release_holder: bool, markers: Collection[str],
+) -> HolderVerdict | None:
     """Decision 13: a registered holder goes ``done``, ``cancelled`` or ``deferred`` only on release.
 
-    Each of the three releases every task held behind the holder by an edge at once; the follow-up
-    holder's release also promotes every held follow-up at the act (:func:`releases_holder`,
-    decision 14). Only a literal ``True`` releases: a whole-backlog release is a human act, never a
-    truthy accident.
+    ``done`` and ``cancelled`` satisfy every dependency edge onto the holder, so either one
+    releases every task held behind it at once. ``deferred`` satisfies no edge, so it releases
+    nothing by itself; it is refused because a holder must stay a pending gate. The follow-up
+    holder's release also promotes every held follow-up at the act, on all three statuses
+    (:func:`releases_holder`, decision 14). Only a literal ``True`` releases: a whole-backlog
+    release is a human act, never a truthy accident.
     """
     if release_holder is True or status not in PROTECTED_STATUSES:
         return None
-    if holder_marker(task.get('metadata'), markers) is None:
-        return None
-    return HolderProtection.STATUS
+    marker = holder_marker(task.get('metadata'), markers)
+    return None if marker is None else HolderVerdict(protection=HolderProtection.STATUS, marker=marker)
+
+
+def protected_status(
+    task: Mapping[str, object], status: str, *, release_holder: bool, markers: Collection[str] = FOLLOWUP_MARKERS,
+) -> HolderProtection | None:
+    """The rule :func:`holder_status_verdict` refuses the status write with, without the holder's kind."""
+    verdict = holder_status_verdict(task, status, release_holder=release_holder, markers=markers)
+    return None if verdict is None else verdict.protection
 
 
 def releases_holder(task: Mapping[str, object], status: str, *, release_holder: bool) -> bool:
@@ -557,9 +580,9 @@ async def edge_strip_refusal(
     return None
 
 
-def protected_update(
-    stored_metadata: object, payload: object, *, replace: bool, markers: Collection[str] = FOLLOWUP_MARKERS,
-) -> HolderProtection | None:
+def holder_update_verdict(
+    stored_metadata: object, payload: object, *, replace: bool, markers: Collection[str],
+) -> HolderVerdict | None:
     """Decision 13: an update may not strip a registered holder's marker or ``deferred_watch``, nor set ``trigger_met``.
 
     The judgement is on the metadata the write would leave, so a ``replace`` that echoes the
@@ -567,18 +590,32 @@ def protected_update(
     carries is judged, so a row carrying two keeps both.
     """
     stored = raw_metadata_dict(stored_metadata, source=_METADATA_SOURCE)
-    carried = {marker: stored[marker] for marker in markers if stored.get(marker) is not None}
-    if not carried:
+    marker = holder_marker(stored, markers)
+    if marker is None:
         return None
-    written = raw_metadata_dict(payload, source=_METADATA_SOURCE)
+    protection = _ungating_protection(stored, raw_metadata_dict(payload, source=_METADATA_SOURCE), replace, markers)
+    return None if protection is None else HolderVerdict(protection=protection, marker=marker)
+
+
+def _ungating_protection(
+    stored: Mapping[str, object], written: Mapping[str, object], replace: bool, markers: Collection[str],
+) -> HolderProtection | None:
     after = written if replace else {**stored, **written}
-    if any(after.get(marker) != value for marker, value in carried.items()):
+    if any(after.get(marker) != stored[marker] for marker in markers if stored.get(marker) is not None):
         return HolderProtection.MARKER
     if stored.get('deferred_watch') and not after.get('deferred_watch'):
         return HolderProtection.DEFERRED_WATCH
     if after.get('trigger_met') and not stored.get('trigger_met'):
         return HolderProtection.TRIGGER_MET
     return None
+
+
+def protected_update(
+    stored_metadata: object, payload: object, *, replace: bool, markers: Collection[str] = FOLLOWUP_MARKERS,
+) -> HolderProtection | None:
+    """The rule :func:`holder_update_verdict` refuses the update with, without the holder's kind."""
+    verdict = holder_update_verdict(stored_metadata, payload, replace=replace, markers=markers)
+    return None if verdict is None else verdict.protection
 
 
 def carry_hold_record(stored_metadata: object, payload: object, *, replace: bool) -> dict[str, Any] | None:
@@ -664,9 +701,10 @@ async def held_count(tm: TaskBackendProtocol, project_root: str, holder_id: int 
 
 _REGISTERED_HOLDER_PROTECTED_HINT = (
     'This task is a registered holder: every task that depends on it is held behind it by that '
-    'edge. Done, cancelled or deferred releases every held task at once, so that release is a '
-    'human act: pass release_holder=True to set_task_status. update_task may not strip the '
-    'holder\'s marker or deferred_watch, nor set trigger_met. See docs/task-authoring.md §3.4.'
+    'edge. Done or cancelled satisfies the edge, so it releases every held task at once; deferred '
+    'releases nothing and is refused because a holder must stay a pending gate. Each is a human '
+    'act: pass release_holder=True to set_task_status. update_task may not strip the holder\'s '
+    'marker or deferred_watch, nor set trigger_met. See docs/task-authoring.md §3.4.'
 )
 
 
@@ -720,20 +758,18 @@ async def protection_refusal(
     tm: TaskBackendProtocol,
     project_root: str,
     holder_id: str,
-    protection: HolderProtection,
+    verdict: HolderVerdict,
     attempted_status: str | None,
-    *,
-    marker: str = FOLLOWUP_HOLDER_METADATA_KEY,
 ) -> FollowupHolderProtectedError | HolderProtectedError:
-    """The refusal for *marker*'s kind: the follow-up holder keeps its own pinned error, any other holder the general one."""
+    """The refusal for *verdict*'s kind: the follow-up holder keeps its own pinned error, any other holder the general one."""
     count = await held_count(tm, project_root, holder_id)
-    if marker == FOLLOWUP_HOLDER_METADATA_KEY:
+    if verdict.marker == FOLLOWUP_HOLDER_METADATA_KEY:
         return FollowupHolderProtectedError(
-            holder_id=holder_id, protection=protection, attempted_status=attempted_status, held_count=count,
+            holder_id=holder_id, protection=verdict.protection, attempted_status=attempted_status, held_count=count,
         )
     return HolderProtectedError(
-        holder_id=holder_id, marker=marker, protection=protection, attempted_status=attempted_status,
-        held_count=count,
+        holder_id=holder_id, marker=verdict.marker, protection=verdict.protection,
+        attempted_status=attempted_status, held_count=count,
     )
 
 

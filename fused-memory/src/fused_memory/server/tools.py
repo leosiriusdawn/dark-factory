@@ -10044,12 +10044,15 @@ def create_mcp_server(
             release_holder: Must be the literal ``true`` for any registered holder to go
                 ``done``, ``cancelled`` or ``deferred``; without it that write is refused with
                 the holder's ``held_count``: ``followup_holder_protected`` for the follow-up
-                holder, ``holder_protected`` (naming its ``marker``) for any other. Releasing a
-                holder releases every task held behind it at once, so it is a human act. Only
-                the follow-up holder's release promotes: each held follow-up is promoted by
+                holder, ``holder_protected`` (naming its ``marker``) for any other. It is a
+                human act: ``done`` or ``cancelled`` satisfies every edge onto the holder, so it
+                releases every task held behind it at once, while ``deferred`` satisfies none and
+                is refused only so the holder stays a pending gate. Only the follow-up holder's
+                release promotes, on all three statuses: each held follow-up is promoted by
                 human, with one ``followup_promoted`` event apiece, before targeted
                 reconciliation runs. Another holder's dependents are released by the satisfied
-                edge alone. A promotion failure after the status write is reported in
+                edge alone, so its ``deferred`` release releases nothing. A promotion failure
+                after the status write is reported in
                 ``post_write_warnings``; passing it again on a holder already at that status
                 releases whatever is still held. Ignored on any other task. See
                 docs/task-authoring.md §3.4.

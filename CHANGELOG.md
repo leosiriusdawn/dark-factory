@@ -51,7 +51,9 @@ the follow-up holder. Before, a second holder built the same way (reify task
   other than the follow-up holder answers the new `holder_protected`
   (`HolderProtectedError`, naming its `marker`) and journals the new event
   type `holder_protected {holder_id, marker, attempted_status, protection,
-  held_count}`. Its release only lets the status through, with no promotion.
+  held_count}`. Its release only lets the status through, with no promotion:
+  `done` or `cancelled` releases its dependents by the satisfied edge, and
+  `deferred` releases nothing.
   The follow-up holder's `followup_holder_protected` is unchanged.
 - A machine actor's `update_task` dependencies replacement that drops an edge
   onto an active registered holder is now refused on the edge alone, with no
