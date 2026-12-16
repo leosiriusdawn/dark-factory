@@ -2732,7 +2732,8 @@ class TestInvokeWithCapRetryOutcomeRouting:
     Each test asserts both (1) the caller-visible routing behaviour is
     unchanged, and (2) the routing decision is actually driven by
     ``classify_invocation`` via a ``wraps=`` spy on
-    ``shared.invocation_outcome.classify_invocation``. Assertion (2) is RED
+    ``shared.cli_invoke.classify_invocation``, the module-level binding
+    invoke_with_cap_retry reads. Assertion (2) was RED
     today — invoke_with_cap_retry does not call classify_invocation at all
     yet (auth/wedge/heuristic routing reads AgentResult fields directly, and
     the cap path delegates to ``slot.detect_cap_hit`` on a *mocked* gate here,
@@ -2756,7 +2757,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   return_value=result) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.invocation_outcome.classify_invocation',
+            patch('shared.cli_invoke.classify_invocation',
                   wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
@@ -2827,7 +2828,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[auth_failed, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.invocation_outcome.classify_invocation',
+            patch('shared.cli_invoke.classify_invocation',
                   wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
@@ -2857,7 +2858,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[wedge, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            patch('shared.invocation_outcome.classify_invocation',
+            patch('shared.cli_invoke.classify_invocation',
                   wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(
@@ -3077,7 +3078,7 @@ class TestClassifyAgentFailureOutcomeProjection:
         """result.success=True (classify_invocation -> OK) => kind SUCCESS,
         and the verdict is actually derived via classify_invocation."""
         result = AgentResult(success=True, output='done', subtype='success', turns=3)
-        with patch('shared.invocation_outcome.classify_invocation',
+        with patch('shared.agent_failure.classify_invocation',
                    wraps=classify_invocation) as spy_classify:
             cls = classify_agent_failure(result)
         assert cls.kind is AgentFailureKind.SUCCESS
@@ -3093,7 +3094,7 @@ class TestClassifyAgentFailureOutcomeProjection:
         result = AgentResult(
             success=False, output='Unauthorized', subtype='', api_error_status=status,
         )
-        with patch('shared.invocation_outcome.classify_invocation',
+        with patch('shared.agent_failure.classify_invocation',
                    wraps=classify_invocation) as spy_classify:
             cls = classify_agent_failure(result)
         assert cls.kind is AgentFailureKind.API_ERROR

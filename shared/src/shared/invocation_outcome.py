@@ -25,23 +25,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
-from typing import TYPE_CHECKING
 
-# Real (non-TYPE_CHECKING) imports: BOTH predicates are CALLED by tiers below,
-# not just referenced as type annotations, and both stay single-sourced in
-# cli_invoke.py so this module's tiers cannot drift from the definitions their
-# other consumers use — is_zero_output_timeout keeps the
-# transcript-authoritative + legacy-fallback wedge definition, and
-# is_server_error_status keeps the 5xx band (task 3314 / INV-5: the ServerError
-# tier, classify_agent_failure's 5xx rule and the orchestrator consumers all
-# call the same function). Safe: shared.cli_invoke does not import
-# shared.invocation_outcome at module top (only lazily inside functions), so
-# this introduces no import cycle.
-from shared.cli_invoke import is_server_error_status, is_zero_output_timeout
-from shared.cli_result import CLI_INPUT_REQUIRED_MARKERS, RESUME_REJECTED_MARKERS
-
-if TYPE_CHECKING:
-    from shared.cli_invoke import AgentResult
+from shared.cli_result import (
+    CLI_INPUT_REQUIRED_MARKERS,
+    RESUME_REJECTED_MARKERS,
+    AgentResult,
+    is_server_error_status,
+    is_zero_output_timeout,
+)
 
 __all__ = [
     'InvocationOutcome',
@@ -703,7 +694,7 @@ def classify_invocation(
         return ServerError(status=result.api_error_status)
 
     # ZeroOutputWedge — a full-timeout invocation that produced no transcript
-    # progress. Delegates to is_zero_output_timeout (cli_invoke.py:357) so the
+    # progress. Delegates to shared/src/shared/cli_result.py::is_zero_output_timeout so the
     # transcript-authoritative (transcript_turns == 0) + legacy fallback
     # (transcript_turns is None and turns == 0 and cost_usd == 0.0) wedge
     # definition stays single-sourced. Placed below cap detection so a cap
