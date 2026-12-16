@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -27,8 +28,10 @@ from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.testing_virtual_clock import virtual_clock_test
 
+from orchestrator.attempt_register import AttemptOrigin
+from orchestrator.background_service import BackgroundService, BackoffPolicy
 from orchestrator.config import IdleWorkflowReaperConfig, OrchestratorConfig
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import (
@@ -349,3 +352,93 @@ async def test_blocked_writes_are_suppressed_only_while_the_kill_window_is_open(
         assert not rig.scheduler.blocked_writes_suppressed(TID)
     finally:
         await rig.retire()
+
+
+class _Clock:
+    """The reaper service's clock, settable by the test."""
+
+    def __init__(self) -> None:
+        self.now = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class TestIdleWorkflowReaperService:
+    """The 'idle-workflow-reaper' service the harness builds, its pass run directly over a real runs.db."""
+
+    @pytest.fixture
+    def service_rig(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Rig, BackgroundService, _Clock]:
+        rig = _make_rig(tmp_path, monkeypatch)
+        rig.harness.event_store = EventStore(tmp_path / 'runs.db', run_id='run-5153')
+        rig.harness.usage_gate = None
+        clock = _Clock()
+        return rig, rig.harness._idle_workflow_reaper_service(BackoffPolicy(), clock=clock), clock
+
+    @staticmethod
+    def _boundary(rig: _Rig) -> datetime:
+        """The silence at which the held slot, with no task event, is evicted."""
+        lease = rig.harness._slot_lease_registry()[TID]
+        config = rig.harness.config
+        return lease.granted_at + timedelta(
+            seconds=config.progress_age.threshold_secs + config.idle_workflow_reaper.evict_grace_secs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_idle_workflow_is_re_pended_and_its_slot_freed_without_a_restart(self, service_rig):
+        rig, service, clock = service_rig
+        try:
+            with _no_terminal_write(rig):
+                slot, sem, _ = await rig.launch(_honours_soft_cancel(rig))
+                boundary = self._boundary(rig)
+
+                clock.now = boundary - timedelta(seconds=1)
+                await service.pass_fn()
+                assert rig.status_writes == []
+                assert rig.harness.is_workflow_active(TID)
+
+                clock.now = boundary + timedelta(seconds=1)
+                await service.pass_fn()
+
+                assert rig.status_writes == ['pending']
+                assert not rig.scheduler.lock_table.is_held(TID)
+                assert await _value_is_exactly_one(sem)
+                assert not rig.harness.is_workflow_active(TID)
+                assert slot.done()
+        finally:
+            await rig.retire()
+
+    @pytest.mark.asyncio
+    async def test_a_second_idle_eviction_parks_the_task_with_one_wedged_l1(self, service_rig):
+        rig, service, clock = service_rig
+        try:
+            with _no_terminal_write(rig):
+                await rig.launch(_honours_soft_cancel(rig))
+                clock.now = self._boundary(rig) + timedelta(seconds=1)
+                await service.pass_fn()
+
+                await rig.launch(_honours_soft_cancel(rig))
+                clock.now = self._boundary(rig) + timedelta(seconds=1)
+                await service.pass_fn()
+
+                assert rig.status_writes == ['pending', 'infra-hold']
+                [l1] = rig.wedged_l1s()
+                assert l1.level == 1
+        finally:
+            await rig.retire()
+
+    @pytest.mark.asyncio
+    async def test_a_sealed_attempt_is_left_alone(self, service_rig):
+        rig, service, clock = service_rig
+        try:
+            await rig.launch(_honours_soft_cancel(rig))
+            attempts = rig.scheduler.attempts
+            attempts.seal(attempts.create(TID, AttemptOrigin.CLAIM))
+            clock.now = self._boundary(rig) + timedelta(seconds=1)
+
+            await service.pass_fn()
+
+            assert rig.status_writes == []
+            assert rig.harness.is_workflow_active(TID)
+        finally:
+            await rig.retire()
