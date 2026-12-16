@@ -99,9 +99,8 @@
 #   1  — Runtime error propagated from gc.sh.
 #   2  — Usage/WIRING error: unknown flag, no worktrees dir resolved (no
 #        --mount, REIFY_WARM_LANE_WORKTREES or REIFY_WARM_LANE_MOUNT), a retired
-#        worktrees env name set (REIFY_WARM_LANE_GC_SWEEP_MOUNT,
-#        REIFY_WARM_LANE_GC_MOUNT, REIFY_WARM_LANE_GC_WORKTREES_DIR,
-#        REIFY_LANE_LEAK_WORKTREES), non-integer --critical-free-gib, an
+#        worktrees env name set (any name in WARM_LANE_WORKTREES_RETIRED,
+#        scripts/lib_warm_lane_worktrees.sh), non-integer --critical-free-gib, an
 #        unknown REIFY_WARM_LANE_GC_SWEEP_MODE, or a missing sibling library
 #        (scripts/lib_live_refs.sh or scripts/lib_warm_lane_worktrees.sh — an
 #        incomplete deployment, which no retry fixes). Matches
@@ -163,6 +162,10 @@ _info() { printf '[warm-lane-gc-sweep] INFO:  %s\n' "$*" >&2; }
 
 # ── usage ───────────────────────────────────────────────────────────────────────
 _usage() {
+    # The retired names render from the lib's array, their one home.
+    local retired sep=$',\n         '
+    printf -v retired "%s${sep}" "${WARM_LANE_WORKTREES_RETIRED[@]}"
+    retired="${retired%"$sep"}"
     cat >&2 <<EOF
 Usage: $(basename "$0") [--mount DIR] [--gc-script PATH] [--df CMD] [--critical-free-gib N]
 
@@ -189,12 +192,12 @@ Usage: $(basename "$0") [--mount DIR] [--gc-script PATH] [--df CMD] [--critical-
   Exit codes:
     0  — Sweep attempted or skipped (fail-open on missing mount).
     1  — Runtime error from gc.sh.
-    2  — Usage/wiring error: unknown flag, no worktrees dir resolved, a
-         retired worktrees env name set (REIFY_WARM_LANE_GC_SWEEP_MOUNT,
-         REIFY_WARM_LANE_GC_MOUNT, REIFY_WARM_LANE_GC_WORKTREES_DIR,
-         REIFY_LANE_LEAK_WORKTREES), non-integer --critical-free-gib, an
-         unknown REIFY_WARM_LANE_GC_SWEEP_MODE, or a missing sibling
-         scripts/lib_live_refs.sh or scripts/lib_warm_lane_worktrees.sh.
+    2  — Usage/wiring error: unknown flag, no worktrees dir resolved,
+         non-integer --critical-free-gib, an unknown
+         REIFY_WARM_LANE_GC_SWEEP_MODE, a missing sibling
+         scripts/lib_live_refs.sh or scripts/lib_warm_lane_worktrees.sh, or
+         any of these retired worktrees env names set:
+         ${retired}.
 
   Env: REIFY_WARM_LANE_GC_SWEEP_MODE=full (default) | trash-and-emergency.
        trash-and-emergency invokes warm-lane-gc.sh only when the floor engages

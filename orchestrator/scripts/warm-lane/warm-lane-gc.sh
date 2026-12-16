@@ -50,11 +50,12 @@
 #                          flags are unchanged.
 #                          Default: $REIFY_WARM_LANE_WORKTREES, else
 #                          $REIFY_WARM_LANE_MOUNT/worktrees (reify task 8635).
-#                          DESTRUCTIVE AMBIENT DEFAULT: with either exported,
-#                          `reclaim` without --mount reclaims that live pool
-#                          instead of exiting 2. The env default never fills HALF
-#                          of the explicit pair: an explicit --worktrees-dir or
-#                          --base-target flag switches it off (README "Delta 21").
+#                          DESTRUCTIVE AMBIENT DEFAULT: with REIFY_WARM_LANE_WORKTREES
+#                          or REIFY_WARM_LANE_MOUNT exported (provision-warm-lane-fs.sh
+#                          instructs the latter), `reclaim` without --mount reclaims
+#                          that live pool instead of exiting 2. The env default never
+#                          fills HALF of the explicit pair: an explicit --worktrees-dir
+#                          or --base-target flag switches it off (README "Delta 21").
 #   --worktrees-dir DIR    Directory holding lane/worktree entries.
 #                          Required unless --mount (or its env default) is given.
 #   --base-target SYMLINK  Symlink at <base>/target → <base>/target.gen.N.
@@ -137,9 +138,9 @@
 #   0  — Completed sweep (best-effort; per-candidate failures warn + continue).
 #   1  — Runtime error: could not resolve required argument (e.g. base-target symlink).
 #   2  — Usage/WIRING error: unknown flag, missing subcommand, missing required
-#        option, a retired worktrees env name set (REIFY_WARM_LANE_GC_MOUNT,
-#        REIFY_WARM_LANE_GC_WORKTREES_DIR, REIFY_WARM_LANE_GC_SWEEP_MOUNT,
-#        REIFY_LANE_LEAK_WORKTREES), or a missing sibling library
+#        option, a retired worktrees env name set (any name in
+#        WARM_LANE_WORKTREES_RETIRED, scripts/lib_warm_lane_worktrees.sh), or a
+#        missing sibling library
 #        (scripts/lib_live_refs.sh, scripts/lib_lane_state.sh,
 #        scripts/lib_lane_seed.sh, scripts/lib_warm_lane_worktrees.sh). The
 #        library case is a wiring error, not a
@@ -150,8 +151,8 @@
 # Env knobs (all overridable by flags):
 #   REIFY_WARM_LANE_WORKTREES           — default --mount (the worktrees dir;
 #                                         else $REIFY_WARM_LANE_MOUNT/worktrees).
-#                                         The retired REIFY_WARM_LANE_GC_MOUNT /
-#                                         REIFY_WARM_LANE_GC_WORKTREES_DIR exit 2.
+#                                         Its retired aliases exit 2 (exit codes
+#                                         above).
 #   REIFY_WARM_LANE_GC_BASE_TARGET      — default --base-target
 #   REIFY_WARM_LANE_GC_MAIN_REF         — default --main-ref (default: main)
 #   REIFY_WARM_LANE_GC_LANE_GLOB        — default --lane-glob
@@ -403,6 +404,10 @@ err()   { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; }
 
 # ── usage ──────────────────────────────────────────────────────────────────────
 _usage() {
+    # The retired names render from the lib's array, their one home.
+    local retired sep=$',\n         '
+    printf -v retired "%s${sep}" "${WARM_LANE_WORKTREES_RETIRED[@]}"
+    retired="${retired%"$sep"}"
     cat >&2 <<EOF
 Usage: $(basename "$0") reclaim --mount WORKTREE_BASE [OPTIONS]
    or: $(basename "$0") reclaim --worktrees-dir DIR --base-target SYMLINK [OPTIONS]
@@ -419,9 +424,10 @@ Usage: $(basename "$0") reclaim --mount WORKTREE_BASE [OPTIONS]
                            --worktrees-dir and --base-target automatically.
                            Default: \$REIFY_WARM_LANE_WORKTREES, else
                            \$REIFY_WARM_LANE_MOUNT/worktrees.
-                           DESTRUCTIVE AMBIENT DEFAULT: with either exported,
-                           \`reclaim\` without --mount reclaims that live pool
-                           instead of exiting 2.
+                           DESTRUCTIVE AMBIENT DEFAULT: with REIFY_WARM_LANE_WORKTREES
+                           or REIFY_WARM_LANE_MOUNT exported (provision-warm-lane-fs.sh
+                           instructs the latter), \`reclaim\` without --mount
+                           reclaims that live pool instead of exiting 2.
     --worktrees-dir DIR    Directory holding lane/worktree entries (explicit).
     --base-target SYMLINK  Symlink <base>/target → <base>/target.gen.N (explicit).
     Validation: --mount OR (both --worktrees-dir AND --base-target). Either
@@ -471,10 +477,10 @@ Usage: $(basename "$0") reclaim --mount WORKTREE_BASE [OPTIONS]
   Exit codes:
     0  — Completed sweep (per-candidate failures warn + continue).
     1  — Runtime error (e.g. base-target symlink unresolvable).
-    2  — Usage/wiring error (incl. a retired worktrees env name set:
-         REIFY_WARM_LANE_GC_MOUNT, REIFY_WARM_LANE_GC_WORKTREES_DIR,
-         REIFY_WARM_LANE_GC_SWEEP_MOUNT, REIFY_LANE_LEAK_WORKTREES; and a
-         missing sibling scripts/lib_*.sh, lib_warm_lane_worktrees.sh included).
+    2  — Usage/wiring error, including a missing sibling scripts/lib_*.sh
+         (lib_warm_lane_worktrees.sh included) and any of these retired
+         worktrees env names set:
+         ${retired}.
 
   Output:
     stdout: machine-readable summary:

@@ -1809,8 +1809,10 @@ scripts at reify branch `task/8635`, tip `dffe35b355`, plus a new vendored lib,
   exits 0.
 - In `warm-lane-gc.sh` the env value is a **DESTRUCTIVE AMBIENT DEFAULT**
   (reify R7 m8): with either name exported, `reclaim` without `--mount`
-  reclaims that live pool instead of exiting 2. The header and `--help` both
-  say so. The default never fills HALF of the explicit pair: an explicit
+  reclaims that live pool instead of exiting 2. `provision-warm-lane-fs.sh`'s
+  Usage block tells operators to export `REIFY_WARM_LANE_MOUNT`, so an
+  operator shell is the usual source of the hazard. The header and `--help`
+  both say so. The default never fills HALF of the explicit pair: an explicit
   `--worktrees-dir` or `--base-target` flag switches it off. Otherwise an
   exported mount would turn a lone `--base-target X` into "reset the live
   pool's FREE lanes from base X".
@@ -1833,14 +1835,26 @@ The fork gate in `test_warm_lane_scripts_shipped.py` scans every shipped
 `.sh`. In each script the new guard sits after every existing sibling guard,
 so each older missing-sibling test still names its own lib.
 
+**What differs from reify's text.** Reify's headers and `--help` type out the
+four retired names. Here each script's `--help` renders them from the lib's
+`WARM_LANE_WORKTREES_RETIRED` array, and the headers point at that array
+instead of listing the names. Retiring a fifth name is then one edit, in the
+lib, and `--help` cannot under-report it. The rendering sits at the top of
+each `_usage`, and a re-sync from reify must keep it. The script-local names
+are NOT renamed: `warm-lane-gc.sh`'s `MOUNT_ENV` and the sweep's `MOUNT`
+hold the worktrees dir, not the XFS mount, but they mirror the `--mount` flag,
+whose spelling is a fixed consumer interface, and renaming them here would put
+every hunk that touches them out of step with reify. That rename belongs
+upstream first.
+
 **Runtime is unchanged.** No producer sets a retired name. The installed
 `reify-warm-lane-gc.service` drop-in passes `--mount` to the sweep
 explicitly, and `git_ops.py::GitOps._run_warm_lane_gc_reclaim` always passes
 `--mount` to gc. Both facts were read from the unit files and the source on
 2026-12-16; the running unit's environment was not inspected.
 
-**Pinned by:** `test_warm_lane_gc.sh` A5, A13 and H7-H10;
-`test_warm_lane_gc_sweep.sh` Block E; and the `SOURCED_LIBS` and
+**Pinned by:** `test_warm_lane_gc.sh` A5, A13, A14 and H7-H10;
+`test_warm_lane_gc_sweep.sh` A5 and Block E; and the `SOURCED_LIBS` and
 `FAIL_LOUD_FRAGMENTS` entries in `test_warm_lane_scripts_shipped.py`.
 
 ## Sibling-seed defaults, and who resolves them
