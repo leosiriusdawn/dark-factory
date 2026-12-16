@@ -53,6 +53,31 @@ echo seeded > "$lane_dir/target/seeded.bin"
 exit 0
 """
 
+# reify seed-warm-lane.sh's exit code when --assume-lane-lock-held asserts a
+# lock that has no exclusive holder (lib_lane_lock.sh::lane_lock_assert_held,
+# reify task 8624, S20 L1).  DF maps it to FAULT via _seed_rc_to_unavailable.
+LANE_LOCK_NOT_HELD_RC = 70
+
+# Probes ${LANE_DIR}.lock on a FRESH fd unconditionally, as reify L1 does under
+# --assume-lane-lock-held: a shared non-blocking probe would-blocks only when
+# an EXCLUSIVE holder exists.  Fail closed: acquiring (nobody holds it) or any
+# flock error exits LANE_LOCK_NOT_HELD_RC; only would-block seeds.
+LANE_LOCK_HELD_PROBE_SEED_SCRIPT = f"""#!/usr/bin/env bash
+# Supported flags include --assume-lane-lock-held.
+set -u
+lane_dir="$2"
+conflict=99
+rc=0
+flock -n -s -E "$conflict" "${{lane_dir}}.lock" true || rc=$?
+if [ "$rc" -ne "$conflict" ]; then
+    echo "LANE_LOCK_NOT_HELD: ${{lane_dir}}.lock has no exclusive holder (probe rc=$rc)" >&2
+    exit {LANE_LOCK_NOT_HELD_RC}
+fi
+mkdir -p "$lane_dir/target"
+echo seeded > "$lane_dir/target/seeded.bin"
+exit 0
+"""
+
 _BASH_PREAMBLE = """#!/usr/bin/env bash
 set -u
 """
