@@ -492,8 +492,9 @@ async def _capture_boundary_consumers(
     arguments, not a re-derivation.
 
     ``global_commands=True`` additionally gives the config LIVE global
-    commands, which is what makes INV-1's zero-module ``global_verify_command``
-    fallback observable at all (see the empty-set class below).
+    commands: without them the shipped ``global_verify_command`` is all
+    empty, so an assertion on INV-1's zero-module fallback would be vacuous
+    (see the empty-set class below).
 
     Returns ``{'spec_arg', 'spec', 'verified', 'config', 'merge_wt'}``.
     """
@@ -502,10 +503,8 @@ async def _capture_boundary_consumers(
     config = _make_config(tmp_path, merge_verify_breadth=breadth)
     config._module_configs = dict(registry)
     if global_commands:
-        # INV-1 (task 2883): build_merge_verify_spec only sources
-        # `global_verify_command` when the LIVE config actually has global
-        # commands to source, so the zero-module fallback is unobservable
-        # without these — the assertion would pass vacuously on None.
+        # INV-1 (task 2883): the zero-module fallback's assertion is vacuous
+        # unless the LIVE config has a global command for the spec to carry.
         config.test_command = _GLOBAL_TEST_COMMAND
         config.type_check_command = _GLOBAL_TYPECHECK_COMMAND
 
@@ -720,7 +719,7 @@ class TestMergeBoundaryLeavesTheZeroModuleTaskAlone:
     modules, so this is a LIVE path, not a corner case. Widening ``[]`` to the
     registry would silently replace such a task's whole gate: the wire spec
     would flip from INV-1's global-command fallback (task 2883) to per-module
-    commands with ``global_verify_command=None``, the scoped leg would leave
+    commands, the scoped leg would leave
     ``_derive_fallback_runs`` for a per-module full-suite fan-out, and
     ``_run_unscoped_typechecks`` would cover every registered module.
 
@@ -792,8 +791,7 @@ class TestMergeBoundaryLeavesTheZeroModuleTaskAlone:
         self, tmp_path: Path,
     ):
         """The CONTROL that keeps the guard narrow: same config, same registry,
-        one assigned module -> γ's widening still fires on both legs (and the
-        global fallback is correctly NOT sourced). Without this, a guard that
+        one assigned module -> γ's widening still fires on both legs. Without this, a guard that
         disabled the widening outright would pass the two tests above."""
         mc_a, _mc_b, _mc_g, registry = self._three_module_registry()
 
@@ -804,7 +802,7 @@ class TestMergeBoundaryLeavesTheZeroModuleTaskAlone:
 
         assert _prefixes(captured['spec_arg']) == ['alpha', 'beta', 'gamma']
         assert _prefixes(captured['verified'][0]) == ['alpha', 'beta', 'gamma']
-        assert captured['spec'].global_verify_command is None
+        assert captured['spec'].global_verify_command.test_command == _GLOBAL_TEST_COMMAND
 
 
 class TestMergeBoundaryModuleConfigsWrapper:
