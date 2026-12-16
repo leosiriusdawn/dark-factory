@@ -61,7 +61,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'stamp_triage': 1250,
         'unhalt_merge_queue': 750,
     }),
-    instructions=550,
+    instructions=500,
     table_home='escalation/tests/test_escalation_tool_description_budget.py::ESCALATION_BUDGET',
 )
 
