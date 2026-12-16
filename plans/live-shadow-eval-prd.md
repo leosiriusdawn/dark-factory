@@ -559,6 +559,65 @@ The parameters the task left open, fixed here:
   missing one is, so a transient failure is never sticky. The audit fills only missing or
   unmeasured marks.
 
+### Blind side-by-side judging (task 11771) — pre-registered 2026-12-15
+
+This procedure was fixed on 2026-12-15, before any code or result existed. The code points here
+for every parameter below; a change to one is a change to this section first.
+
+Leo's ruling, 2026-11-25: blind side-by-side judging of each candidate's change against the
+control's, by opus and by "GPT Sol 6.2 as the other judge". Two judges from two model families
+are asked the same question, so a family's bias toward its own kind shows as a gap between them.
+
+- **Population.** Implementer-shape cells (the shape the control runs in) whose run finished:
+  state `awaiting_reference`, `settled` or `expired`. A `cap_excluded` or `failed` run did not
+  finish, and is not judged. Each judged cell must have a kept `tip_sha`, a `result_path`, the
+  kept diff (`<result stem>.diff`, task 11768) and the kept fixture (`<result stem>.fixture.json`,
+  kept from this task on). Each candidate cell pairs with the control's cell on the same task.
+  The control is `shadow_eval.control` unless `--control` names another. A cell lacking any of
+  these, or whose task has no such control cell, is counted under a named skip reason
+  (`no_control`, `no_tip`, `no_result_path`, `inputs_missing`), never dropped. "First N tasks"
+  are ordered by the control cell's `run_ended_at`, then task id.
+- **Inputs.** The task text (the fixture's `task_definition` title, description and details)
+  and production's plan come from the control cell's kept fixture, with the plan's `task_id`
+  dropped. The two diffs are the kept ones. A cell is never re-run.
+- **Blinding.** The judge sees only an `evals/judge.py::PairwiseCase`: task text, plan, diff A
+  and diff B. No request type has a field for a model, candidate, cell, cost, timing or review
+  artifact. Every text goes through `judge.py::strip_metadata` with the generic model-family
+  pattern, plus every registered EvalConfig name and model (`configs.py::registered_configs`)
+  and both cells' candidate, `configured_model` and `served_model`. The candidate is A when
+  `int(sha256(task_id NUL candidate NUL judge))` is even, otherwise B. What each judge is handed
+  is blinded; the filesystem is not confined. codex loads the MCP servers in
+  `~/.codex/config.toml`, and Claude runs with its tools disallowed. Neither judge is told to
+  look outside its prompt.
+- **Judges.** (1) opus at effort xhigh on the claude backend (the Anthropic pool), with no
+  tools, no MCP and no setting sources, answering through `JUDGE_SCHEMA`. (2) gpt-6.2-sol at
+  effort xhigh through codex on the ChatGPT login: `OPENAI_API_KEY`, `CODEX_API_KEY` and
+  `CODEX_ACCESS_TOKEN` are stripped from the codex child, and it runs in a fresh empty git
+  repo. Never the API key. Each has a $5 budget per call. The brief asks which change better
+  does the task, judged against `docs/code-quality.md`, which is rendered into the system
+  prompt by `agents/code_quality.py::guidance`, citing heuristics by name. The answer is a
+  winner (A, B or tie), a confidence in 0..1, and the reasons. Each judge's verdict is
+  recorded separately. An unmeasured verdict is never a tie.
+- **Swap check.** A stable 25% sha256 sample of (task_id, candidate) pairs is re-judged by EACH
+  judge in the opposite order. The sample is shared, so both judges' flip rates are measured on
+  the same pairs. A **flip** is the two verdicts naming opposite winners. A tie against a winner
+  is a **shift**, counted apart. A judge whose flips exceed 10% of its measured swap checks is
+  reported UNRELIABLE. A judge with verdicts but no measured swap check is UNCHECKED. Its
+  figures stay visible but tagged, never silently used. The control-against-itself variant is
+  not built: shadow_cells' unique key allows one control cell per task and shape, so two
+  control diffs never exist.
+- **Report.** Per candidate against the control, side by side per judge: wins, losses, ties and
+  unmeasured, and a win rate (the mean per-task score: win 1, tie ½, loss 0) with a 95%
+  percentile-bootstrap interval over tasks (`evals/paired_stats.py::bootstrap_mean_ci`). Also
+  the opus-minus-sol win-rate gap (where a family bias shows), the agreement rate over
+  comparisons both judges measured, and the same table restricted to pairs where both cells'
+  C4 verdict was usable. No decision rule (Leo's ruling): the report informs his decision and
+  makes none.
+- **Records.** Each pair's record is stored beside the candidate's result as
+  `<candidate result stem>.judgements.json`. A measured verdict is kept. An unmeasured verdict
+  or a missing swap check is judged again by the next run. A record naming another control
+  cell is replaced. `--force` re-judges everything.
+
 ## Resolved design decisions
 
 1. **(Leo) Live paired shadow replaces the frozen corpus as the capability instrument.**
@@ -961,7 +1020,10 @@ soft-cancels every in-flight task, so an abandoned claim is the common case, not
 the cell's final tip is kept under `refs/dark-factory/shadow-cell-tips/<cell_id>`, outside
 `refs/heads`, so no branch listing, reaper or merge lane sees it. `git diff <base_sha> <tip>`
 is written beside the result JSON (`evals/shadow_cell.py::cell_diff_path`), and the tip's sha
-is the row's `tip_sha`, so the ref is found without loading the result. Keeping the tip is
+is the row's `tip_sha`, so the ref is found without loading the result. The cell's fixture
+(the task text and production's plan it was handed) is also kept beside the result as
+`<result stem>.fixture.json` (`evals/shadow_cell.py::cell_kept_fixture_path`, task 11771),
+written before the ref, so a `tip_sha` implies both the diff and the inputs are kept. Keeping the tip is
 best-effort: a failure is logged at ERROR and leaves `tip_sha` NULL, and never fails a
 measured cell. **Retention:** nothing prunes these refs or diffs before gate task 5393 rules
 on the campaign. Removing them is a deliberate action taken after that ruling.
@@ -1479,6 +1541,16 @@ and resolving the escalation re-runs the check and re-escalates.
   seeded task, a candidate that renamed one function fails production's test unmodified and
   passes after an adaptation whose recorded edit changes only the call; an adaptation that
   changes an expected value is rejected by the sanity or audit step.
+- **Blind side-by-side judging** *(task **11771**, after tasks 11768 and 11772)*. The
+  pre-registered procedure of §"Blind side-by-side judging (task 11771)", in
+  `orchestrator/src/orchestrator/evals/`: `judge.py` (the one blinded pairwise judge, with its
+  opus and codex seats), `chatgpt_login.py` (codex on the ChatGPT login in an empty repo),
+  `shadow_judge_records.py` (typed records and the order and swap-sample rules),
+  `shadow_judging.py` (population, blinded cases and the resumable run) and
+  `shadow_judge_report.py` (the per-candidate-vs-control report), run by
+  `orchestrator eval-shadow judge`. **Signal:** no judge prompt carries a model or candidate
+  name, and the implementer-shape `eval-shadow report` prints each candidate's opus and sol
+  tallies and the judges' agreement.
 
 ## Out of scope
 
@@ -1492,7 +1564,8 @@ and resolving the escalation re-runs the check and re-escalates.
   depends on nor closes it (Leo may re-disposition it once κ1/κ2 run).
 - **vLLM / self-hosted serving**, the LME programme, the memory-eval programme.
 - **Dashboard panels** for shadow cells — a follow-up once θ2's `--json` exists.
-- **A shadow reviewer or judge shape.** The judge OFAT axis stays offline.
+- **A shadow reviewer or judge shape.** The judge OFAT axis stays offline. The side-by-side
+  judging of task 11771 is not a shape: it judges finished cells' stored artifacts offline.
 
 ## Open questions
 

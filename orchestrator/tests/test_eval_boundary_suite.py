@@ -138,7 +138,7 @@ _PRODUCTION = 'http://localhost:8002'
 # ---------------------------------------------------------------------------
 
 # The added line landed as a COMMIT on the eval branch. Kept free of any token
-# ``judge._strip_metadata`` would rewrite (model names / session ids /
+# ``judge.strip_metadata`` would rewrite (model names / session ids /
 # timestamps) so it survives verbatim into B4's graded prompt.
 _ADDED_FILE = 'LANDED.py'
 _ADDED_MARKER = 'BOUNDARY_FIXTURE_SENTINEL = "committed_diff_present"'

@@ -4710,6 +4710,40 @@ be read (malformed, or written under an older schema) the column shows `?`,
 the line is tagged `landed_tests_unreadable`, and a trailer line names the
 record and why.
 
+**Side-by-side judging.** `orchestrator eval-shadow judge [--limit-tasks N]
+[--control NAME] [--force] [--report-only] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_judge_cmd`; takes
+the usual `--config`). A workflow cell keeps its final tip under
+`refs/dark-factory/shadow-cell-tips/<cell_id>`, and beside its result both its
+diff (`<result stem>.diff`, task 11768) and, since task 11771, its fixture
+(`<result stem>.fixture.json`: the task text and production's plan). For each
+finished implementer candidate cell, the command shows two judges the
+control's change and the candidate's on the same task. It works from these
+kept artifacts only and never re-runs a cell. The judges see only the task
+text, the plan and the two diffs, in a hash-fixed order, with every model and
+candidate name removed. One judge is opus at effort xhigh. The other is
+gpt-6.2-sol at effort xhigh on codex under the ChatGPT login, never an API
+key. The command then reports, per candidate, each judge's wins, losses, ties
+and unmeasured verdicts, each judge's win rate with a bootstrap interval, the
+opus-minus-sol gap and the judges' agreement. A swap re-judge in the opposite
+order tags a judge whose verdicts flip too often. Every parameter is
+pre-registered in `plans/live-shadow-eval-prd.md` §"Blind side-by-side judging
+(task 11771)". The report applies no decision rule.
+
+The control is `shadow_eval.control` unless `--control` names another. With
+neither set, the command refuses to run and names both. Judging spends usage
+through one campaign usage gate. Each pair's record sits beside the
+candidate's result as `<result stem>.judgements.json`. A re-run keeps measured
+verdicts and asks again only for an unmeasured verdict or a missing swap
+check; `--force` re-judges everything. `--report-only` reads the records
+without judging. The command exits 1 when any verdict is unmeasured, a record
+cannot be read, or a judgeable pair has no record, listed as `unjudged`, so
+`--report-only` over a half-judged campaign exits 1. Like `report`, it also
+exits 1 when the project has no
+`runs.db`. `eval-shadow report` for the implementer shape shows the stored
+judgements as a trailing section. That section leaves the C5 table and its
+exit rule unchanged.
+
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable
 production cost trips (`orchestrator/src/orchestrator/shadow_storm_policy.py::evaluate_storm`;

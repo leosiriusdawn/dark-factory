@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -18,6 +19,7 @@ from orchestrator.shadow_types import ShadowShape, ShadowSubject
 
 if TYPE_CHECKING:
     from orchestrator.evals.landed_test_check import LandedPopulation, LandedTestRun
+    from orchestrator.evals.shadow_judging import JudgingPopulation, JudgingRun, SeatsFactory
 
 PACKAGED_TASKS_DIR = Path(__file__).parent / 'tasks'
 
@@ -838,6 +840,92 @@ async def _run_landed_test_check(
             scratch_root=eval_worktree_root(config.project_root) / LANDED_TESTS_SCRATCH,
         )
         return await run_landed_test_check(population, config, deps, force=force)
+
+
+@dataclass(frozen=True)
+class JudgeSeatsHook:
+    """The seats ``eval-shadow judge`` judges with, handed in as its click context ``obj``.
+
+    Without one the command builds the real seats,
+    ``shadow_judging.judging_seats``; a caller passing
+    ``obj=JudgeSeatsHook(factory)`` to ``CliRunner.invoke`` has every judge
+    built by *factory* instead.
+    """
+
+    factory: 'SeatsFactory'
+
+
+@eval_shadow.command('judge')
+@pass_config(help=CONFIG_OPTION_HELP_PREFIX)
+@click.option('--limit-tasks', type=click.IntRange(min=1), default=None,
+              help="Judge only the first N tasks, in the order the control's cells ended (default: every task).")
+@click.option('--control', default=None,
+              help='The arm every candidate is judged against (default: shadow_eval.control).')
+@click.option('--force', is_flag=True, help='Re-judge pairs that already have a complete record.')
+@click.option('--report-only', is_flag=True, help='Report the stored judgements without judging.')
+@click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
+def eval_shadow_judge_cmd(config, limit_tasks, control, force, report_only, as_json):
+    """Judge each finished implementer candidate's change against the control's, blind, by opus and by sol.
+
+    The procedure is pre-registered in plans/live-shadow-eval-prd.md
+    §"Blind side-by-side judging (task 11771)". Refuses to run when neither
+    --control nor shadow_eval.control names the control. Exits 1 when a
+    verdict is unmeasured, a record unreadable, or a judgeable pair has no
+    record, in either form, so a short table never reads as a complete
+    measurement.
+    """
+    from orchestrator.evals.shadow_judge_report import build_judging_report, render_judging
+    from orchestrator.evals.shadow_judging import judging_population, read_population_judgements
+    from orchestrator.evals.shadow_report import RunsDbMissingError
+    from orchestrator.run_store import RunStore
+
+    db_path = runs_db(config.project_root)
+    if not db_path.is_file():
+        _refuse_missing_runs_db(RunsDbMissingError(db_path))
+    control = control or config.shadow_eval.control
+    if control is None:
+        raise click.UsageError(
+            'no control to judge against: set shadow_eval.control in the config or name one with --control'
+        )
+    population = judging_population(
+        RunStore(db_path), config.fused_memory.project_id, control, limit_tasks=limit_tasks,
+    )
+    run = None
+    if population.pairs and not report_only:
+        hook = click.get_current_context().find_object(JudgeSeatsHook)
+        seats = None if hook is None else hook.factory
+        run = asyncio.run(_run_shadow_judging(population, config, force=force, seats=seats))
+        click.echo(
+            f'judge: judged {len(run.judged)} pair(s), kept {len(run.kept)}, '
+            f'unreadable {len(run.unreadable)}, skipped {len(run.skipped)}',
+            err=True,
+        )
+    stored = read_population_judgements(population)
+    report = build_judging_report(
+        stored.records,
+        unreadable=(*stored.unreadable, *(() if run is None else run.unreadable)),
+        unjudged=stored.unjudged,
+        skipped=population.skipped,
+    )
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        click.echo(render_judging(report), nl=False)
+    if not report.complete:
+        sys.exit(1)
+
+
+async def _run_shadow_judging(
+    population: 'JudgingPopulation', config: OrchestratorConfig, *, force: bool,
+    seats: 'SeatsFactory | None' = None,
+) -> 'JudgingRun':
+    """The judging of *population* by the seats *seats* builds (the real ones when None), sharing one usage gate."""
+    from orchestrator.evals.eval_gate import campaign_usage_gate
+    from orchestrator.evals.shadow_judging import JudgingDeps, judging_seats, run_judging
+
+    build = judging_seats if seats is None else seats
+    async with campaign_usage_gate(config) as gate:
+        return await run_judging(population, JudgingDeps(seats=build(usage_gate=gate)), force=force)
 
 
 def _run_judge_cmd(max_rounds: int = 50, reset: bool = False):
