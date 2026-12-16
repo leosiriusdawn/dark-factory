@@ -18,13 +18,17 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import date
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 import _checkout as _checkout
+from legibility.inventory import SessionRecord, enumerate_sessions_in_range, iter_json_lines
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 
 #: First line of the prompt orchestrator/src/orchestrator/harness.py::Harness._run_watcher_rotation builds.
@@ -128,6 +132,57 @@ class RotationScan:
     resumed: bool
     first_resume_at: str | None
     mutations: tuple[ToolCall, ...]
+    path: Path | None = None
+
+    @property
+    def key(self) -> str:
+        return self.session_id or str(self.path)
+
+
+@dataclass(frozen=True)
+class RosterEntry:
+    entry_id: str
+    session_id: str | None
+    path: Path | None
+    cwd: str | None
+    timestamp: str | None
+    phase: Phase
+    tool: str
+    mutation_class: str
+    chartered: bool
+    outcome: Outcome
+    input: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Census:
+    since: date
+    until: date
+    rotations_scanned: int
+    resumed_rotations: int
+    breached_rotations: int
+    by_class: Mapping[tuple[str, Phase, Outcome], int]
+    unreadable: tuple[Path, ...]
+    rotations: tuple[RotationScan, ...]
+
+    def roster(self) -> tuple[RosterEntry, ...]:
+        return tuple(_roster_entry(scan, call) for scan in self.rotations for call in scan.mutations)
+
+
+def _roster_entry(scan: RotationScan, call: ToolCall) -> RosterEntry:
+    return RosterEntry(
+        entry_id=f'{scan.key}:{call.tool_use_id}',
+        session_id=scan.session_id,
+        path=scan.path,
+        cwd=scan.cwd,
+        timestamp=call.timestamp,
+        phase=call.phase,
+        tool=call.name,
+        mutation_class=call.mutation_class,
+        chartered=call.chartered,
+        outcome=call.outcome,
+        input=call.input,
+    )
 
 
 @dataclass(frozen=True)
@@ -302,4 +357,68 @@ def scan_rotation(records: Iterable[Mapping[str, Any]]) -> RotationScan | None:
         resumed=resumed,
         first_resume_at=first_resume_at,
         mutations=tuple(call for call in calls if call is not None),
+    )
+
+
+def _is_breach(call: ToolCall) -> bool:
+    return call.phase is Phase.POST_RESUME and not call.chartered
+
+
+def _scan_sessions(sessions: Iterable[SessionRecord]) -> tuple[list[RotationScan], list[Path]]:
+    """Scan each session; a rotation whose body cannot be read is residue, not an abort."""
+    scans: list[RotationScan] = []
+    unreadable: list[Path] = []
+    for session in sessions:
+        try:
+            scan = scan_rotation(iter_json_lines(session.path))
+        except OSError:
+            unreadable.append(session.path)
+            continue
+        if scan is not None:
+            scans.append(replace(scan, path=session.path))
+    return scans, unreadable
+
+
+def _dedup_calls(scans: Iterable[RotationScan]) -> list[RotationScan]:
+    """Keep each tool_use id once, in its first transcript in walk order."""
+    seen: set[str] = set()
+    kept: list[RotationScan] = []
+    for scan in scans:
+        fresh = tuple(call for call in scan.mutations if call.tool_use_id not in seen)
+        seen.update(call.tool_use_id for call in fresh)
+        kept.append(replace(scan, mutations=fresh))
+    return kept
+
+
+def census(
+    projects_root: Path | str,
+    cwd_prefixes: Sequence[str],
+    since: date,
+    until: date,
+    agent_transcript_roots: Sequence[Path | str] = (),
+) -> Census:
+    """Census the watcher rotations dated in the inclusive [since, until] window.
+
+    Rotations are counted by session id, so a copy of a session in a second
+    root counts once. A root that is not a directory raises NotADirectoryError
+    rather than reading as a census of zero.
+    """
+    root = Path(projects_root)
+    if not root.is_dir():
+        raise NotADirectoryError(f'not a directory, so there is nothing to census: {root}')
+    sessions = enumerate_sessions_in_range(root, cwd_prefixes, since, until, agent_transcript_roots)
+    scans, unreadable = _scan_sessions(sessions)
+    kept = _dedup_calls(scans)
+    calls = [call for scan in kept for call in scan.mutations]
+    return Census(
+        since=since,
+        until=until,
+        rotations_scanned=len({scan.key for scan in scans}),
+        resumed_rotations=len({scan.key for scan in scans if scan.resumed}),
+        breached_rotations=len({scan.key for scan in kept if any(map(_is_breach, scan.mutations))}),
+        by_class=MappingProxyType(dict(Counter(
+            (call.mutation_class, call.phase, call.outcome) for call in calls
+        ))),
+        unreadable=tuple(unreadable),
+        rotations=tuple(scan for scan in kept if scan.mutations),
     )

@@ -383,11 +383,11 @@ def _write(root: Path, transcript: Transcript, records: list[dict[str, Any]]) ->
     return path
 
 
-def _breached(transcript: Transcript, tool_use_id: str = 'toolu_post') -> list[dict[str, Any]]:
+def _breached(transcript: Transcript) -> list[dict[str, Any]]:
     """A rotation that resumed and then queued a merge, which the charter forbids."""
     return transcript.rotation(
         transcript.user(CAP_HIT_RESUME_PROMPT, 5),
-        transcript.tool_use(tool_use_id, MERGE_REQUEST, MERGE_INPUT, 6),
+        transcript.tool_use(f'toolu_{transcript.session_id}', MERGE_REQUEST, MERGE_INPUT, 6),
     )
 
 
@@ -410,7 +410,7 @@ class TestCensusWalk:
         days = {'s-before': '2026-07-26', 's-first': '2026-07-27', 's-last': '2026-08-10', 's-after': '2026-08-11'}
         for session_id, day in days.items():
             transcript = Transcript(session_id=session_id, day=day)
-            _write(tmp_path, transcript, _breached(transcript, f'toolu_{session_id}'))
+            _write(tmp_path, transcript, _breached(transcript))
         measured = _census(tmp_path)
         assert {scan.session_id for scan in measured.rotations} == {'s-first', 's-last'}
         assert measured.since == SINCE and measured.until == UNTIL
@@ -475,7 +475,7 @@ class TestCensusCounts:
     def test_an_unreadable_transcript_is_reported_and_the_walk_continues(self, tmp_path: Path) -> None:
         good, bad = Transcript(session_id='s-good'), Transcript(session_id='s-bad')
         _write(tmp_path, good, _breached(good))
-        bad_path = _write(tmp_path, bad, _breached(bad, 'toolu_bad'))
+        bad_path = _write(tmp_path, bad, _breached(bad))
         # Past the reader's first decode chunk, so the header still reads and only the body fails.
         padding = json.dumps(bad.assistant_text('x' * 70_000, 3)).encode()
         with bad_path.open('ab') as handle:
@@ -490,7 +490,7 @@ class TestRoster:
         transcript = Transcript()
         path = _write(tmp_path, transcript, _breached(transcript))
         (entry,) = _census(tmp_path).roster()
-        assert entry.entry_id == f'{transcript.session_id}:toolu_post'
+        assert entry.entry_id == f'{transcript.session_id}:toolu_{transcript.session_id}'
         assert (entry.session_id, entry.path, entry.cwd) == (transcript.session_id, path, transcript.cwd)
         assert (entry.tool, entry.mutation_class, entry.chartered) == (MERGE_REQUEST, 'merge', False)
         assert (entry.phase, entry.outcome, entry.timestamp) == (
@@ -501,7 +501,7 @@ class TestRoster:
     def test_entry_ids_are_stable_across_runs(self, tmp_path: Path) -> None:
         for session_id in ('s-1', 's-2'):
             transcript = Transcript(session_id=session_id)
-            _write(tmp_path, transcript, _breached(transcript, f'toolu_{session_id}'))
+            _write(tmp_path, transcript, _breached(transcript))
         first = [entry.entry_id for entry in _census(tmp_path).roster()]
         second = [entry.entry_id for entry in _census(tmp_path).roster()]
         assert first == second == ['s-1:toolu_s-1', 's-2:toolu_s-2']
