@@ -7,6 +7,7 @@ runs.db and real result JSONs, all seeded through ``_shadow_report_seed``.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,7 +32,6 @@ from _shadow_report_seed import (
     table_rows,
 )
 
-from orchestrator.evals import shadow_full_report
 from orchestrator.evals.shadow_arms import (
     ARM_PAIRS_TITLE,
     COMPLETENESS_TITLE,
@@ -43,6 +43,7 @@ from orchestrator.evals.shadow_cell_readings import (
     CellWindow,
     UnsupportedShapeError,
     read_shape_cells,
+    shape_rule,
 )
 from orchestrator.evals.shadow_full_report import (
     FullShadowReport,
@@ -53,7 +54,7 @@ from orchestrator.evals.shadow_judge_records import JudgeName, Side, judgements_
 from orchestrator.evals.shadow_judge_report import JUDGING_TITLE
 from orchestrator.evals.shadow_report import RunsDbMissingError
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
-from orchestrator.run_store import ShadowCellQuery
+from orchestrator.run_store import RunStore, ShadowCellQuery
 from orchestrator.shadow_types import ShadowShape, ShadowSubject
 
 CTL = 'implementer-opus-xhigh-control'
@@ -152,20 +153,27 @@ class TestComposition:
         assert _section(report, ShadowShape.IMPLEMENTER).completeness == block_completeness(cells, skips)
 
     @pytest.mark.asyncio
-    async def test_each_shapes_cells_are_read_once(self, project, monkeypatch):
+    async def test_each_shapes_cells_are_read_once_over_every_arm(self, project, monkeypatch):
+        # Counted at the store's public query, so the property holds however the
+        # composer reaches its reader: one query per shape, plus one for its
+        # parent shape's cells, each over every arm (the candidate filter is
+        # applied in memory).
         _seed_every_shape(project)
-        reads: list[ShadowShape] = []
-        real = shadow_full_report.read_shape_cells
+        queries: list[ShadowCellQuery] = []
+        real = RunStore.find_shadow_cells
 
-        def counting(store, project_id, shape, candidate, *, window=None):
-            reads.append(shape)
-            return real(store, project_id, shape, candidate, window=window)
+        def counting(store, query):
+            queries.append(query)
+            return real(store, query)
 
-        monkeypatch.setattr(shadow_full_report, 'read_shape_cells', counting)
+        monkeypatch.setattr(RunStore, 'find_shadow_cells', counting)
 
         await _full(project, candidate=CANDIDATE)
 
-        assert reads == list(PHASE_SHAPES)
+        parents = [shape_rule(shape).parent_shape for shape in PHASE_SHAPES]
+        expected = Counter([*PHASE_SHAPES, *(parent for parent in parents if parent is not None)])
+        assert Counter(query.shape for query in queries) == expected
+        assert {query.candidate for query in queries} == {None}
 
     @pytest.mark.asyncio
     async def test_a_missing_runs_db_is_refused_before_any_store_is_opened(self, tmp_path):

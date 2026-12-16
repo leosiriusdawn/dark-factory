@@ -158,7 +158,7 @@ def render_full_text(report: FullShadowReport) -> str:
         _headline(report, arms),
         render_arm_pairs(arms),
         render_completeness([section.completeness for section in sections]),
-        render_paired_section(lines),
+        render_paired_section(lines) or ([] if lines or architect_lines else [_NO_CELLS]),
         render_architect_section(architect_lines),
         render_strata_section([*lines, *architect_lines]),
         render_all_settled_section(lines),
@@ -169,8 +169,6 @@ def render_full_text(report: FullShadowReport) -> str:
         ),
         trailer_lines([*lines, *architect_lines]),
     ]
-    if not lines and not architect_lines:
-        blocks.insert(4, [_NO_CELLS])
     return '\n\n'.join('\n'.join(block) for block in blocks if block) + '\n'
 
 

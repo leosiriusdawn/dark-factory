@@ -21,6 +21,7 @@ from _shadow_report_seed import (
     UNREVIEWED_METRICS,
     SeededProject,
     make_project,
+    section_rows,
     seed_architect_cell,
     seed_cell,
     seed_consequence_chain,
@@ -49,6 +50,9 @@ CTL = 'ctl'
 ALPHA = 'alpha'
 BETA = 'beta'
 _FAILING = {'tests_pass': False}
+# This module's own titles and columns are pinned here as literals, the
+# contract the renderer must meet; every other test imports them from
+# shadow_arms rather than re-pinning (test_shadow_full_report.py does).
 HEADLINE_TITLE = 'headline: each arm against the control (shadow_eval.control), over the tasks both scored'
 ARM_PAIRS_TITLE = 'arm against arm: every other pair once, first name minus second, over the tasks both scored'
 ARM_COLUMNS = (
@@ -91,17 +95,6 @@ def _pair(comparisons, arm: str, against: str) -> ArmComparison:
 
 def _seed(project: SeededProject, candidate: str, task: str, **overrides: Any):
     return seed_scored_cell(project, candidate=candidate, task_id=task, **overrides)
-
-
-def _section(lines: list[str], title: str) -> list[dict[str, str]]:
-    start = lines.index(title)
-    header = re.split(r'\s{2,}', lines[start + 1].strip())
-    rows = []
-    for line in lines[start + 3:]:
-        if not line.strip():
-            break
-        rows.append(dict(zip(header, re.split(r'\s{2,}', line.strip()), strict=True)))
-    return rows
 
 
 class TestSharedTasks:
@@ -179,7 +172,7 @@ class TestCostDifference:
         assert comparison.arm_cost.credits_per_outcome == 3.0
         assert comparison.against_cost.credits_per_outcome is None
         lines = render_headline(_arms(project))
-        [row] = _section(lines, HEADLINE_TITLE)
+        [row] = section_rows('\n'.join(lines), HEADLINE_TITLE)
         assert row['$/outcome arm'].endswith('[imputed]')
         assert row['$/outcome Δ [95% CI]'].endswith('[imputed]')
         assert not row['$/outcome against'].endswith('[imputed]')
@@ -307,9 +300,9 @@ class TestText:
         assert lines.index(HEADLINE_TITLE) < lines.index(ARM_PAIRS_TITLE)
         assert tuple(re.split(r'\s{2,}', lines[lines.index(HEADLINE_TITLE) + 1])) == ARM_COLUMNS
         assert tuple(re.split(r'\s{2,}', lines[lines.index(ARM_PAIRS_TITLE) + 1])) == ARM_COLUMNS
-        headline = _section(lines, HEADLINE_TITLE)
+        headline = section_rows('\n'.join(lines), HEADLINE_TITLE)
         assert [(row['arm'], row['against']) for row in headline] == [(ALPHA, CTL), (BETA, CTL)]
-        [ordinary] = _section(lines, ARM_PAIRS_TITLE)
+        [ordinary] = section_rows('\n'.join(lines), ARM_PAIRS_TITLE)
         assert (ordinary['arm'], ordinary['against'], ordinary['shared']) == (ALPHA, BETA, '1')
         assert ordinary['$/outcome arm'] == '2.00'
         assert ordinary['active min Δ'].startswith('+0.0')
@@ -563,7 +556,7 @@ class TestBlockCompleteness:
 
         assert lines[0] == COMPLETENESS_TITLE
         assert tuple(re.split(r'\s{2,}', lines[1].strip())) == COMPLETENESS_COLUMNS
-        rows = {row['candidate']: row for row in _section(lines, COMPLETENESS_TITLE)}
+        rows = {row['candidate']: row for row in section_rows('\n'.join(lines), COMPLETENESS_TITLE)}
         assert set(rows) == {ALPHA, CTL}
         alpha = rows[ALPHA]
         assert (alpha['shape'], alpha['blocks'], alpha['complete'], alpha['missing']) == (
