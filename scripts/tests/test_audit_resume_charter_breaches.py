@@ -12,9 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import pytest
-
 import audit_resume_charter_breaches as arc
+import pytest
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 
 MERGE_REQUEST = 'mcp__escalation__merge_request'
