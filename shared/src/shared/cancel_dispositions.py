@@ -938,14 +938,7 @@ def reason_for_disposition(entry: CancelDispositionEntryVariant) -> CancelReason
 def stamp_reason(
     reason: CancelReason, *, stamped_at: datetime, stamped_by: str | None
 ) -> CancelReasonRecord:
-    return CancelReasonRecord(
-        kind=reason.kind,
-        target=reason.target,
-        note=reason.note,
-        legacy_keys=reason.legacy_keys,
-        stamped_at=stamped_at,
-        stamped_by=stamped_by,
-    )
+    return CancelReasonRecord(**reason.model_dump(), stamped_at=stamped_at, stamped_by=stamped_by)
 
 
 def legacy_reason(
