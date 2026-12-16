@@ -311,3 +311,88 @@ async def test_an_unregistered_marker_protects_nothing(
 
     assert answer.get('error') != 'holder_protected', answer
     assert (await stack.row(holder))['status'] == 'done'
+
+
+# The edge-strip refusal is judged on the edge alone: these held tasks carry no followup_hold record.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('agent_id', ['orchestrator', 'steward-1'])
+async def test_a_machine_replacement_dropping_a_registered_holder_edge_is_refused(
+    stack: Stack, curator_creates: list[PreparedCandidate], agent_id: str,
+) -> None:
+    holder, held = await _arrange_registered(stack)
+    before = await stack.row(held[0])
+
+    answer = await stack.call('update_task', id=held[0], dependencies=[], title='Renamed', agent_id=agent_id)
+
+    assert answer.get('error') == 'holder_edge_strip_refused', answer
+    assert answer['error_type'] == 'HolderEdgeStripRefusedError'
+    assert answer['task_id'] == held[0]
+    assert answer['holder_id'] == holder
+    assert answer['marker'] == _OLD_CORE
+    assert (await stack.row(held[0]))['title'] == before['title']
+    assert await stack.dependencies(held[0]) == [holder]
+
+
+@pytest.mark.asyncio
+async def test_a_machine_replacement_keeping_a_registered_holder_edge_is_written(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder, held = await _arrange_registered(stack)
+    upstream = await stack.seed('Ship the new evaluator', {})
+
+    answer = await stack.call('update_task', id=held[0], dependencies=[holder, upstream], agent_id='orchestrator')
+
+    assert 'error' not in answer, answer
+    assert sorted(await stack.dependencies(held[0])) == sorted([holder, upstream])
+
+
+@pytest.mark.asyncio
+async def test_a_human_replacement_may_drop_a_registered_holder_edge(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    _holder, held = await _arrange_registered(stack)
+    upstream = await stack.seed('Ship the new evaluator', {})
+
+    answer = await stack.call('update_task', id=held[0], dependencies=[upstream])
+
+    assert 'error' not in answer, answer
+    assert await stack.dependencies(held[0]) == [upstream]
+    assert await stack.events(EventType.followup_promoted) == []
+
+
+@pytest.mark.asyncio
+async def test_a_released_registered_holders_edge_may_be_dropped_by_a_machine(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder, held = await _arrange_registered(stack)
+    released = await stack.call(
+        'set_task_status', id=holder, status='cancelled', release_holder=True, children=_keep(held),
+    )
+    assert 'error' not in released, released
+
+    answer = await stack.call('update_task', id=held[0], dependencies=[], agent_id='orchestrator')
+
+    assert 'error' not in answer, answer
+    assert await stack.dependencies(held[0]) == []
+
+
+@pytest.mark.asyncio
+async def test_a_bare_edge_onto_the_follow_up_holder_keeps_the_follow_up_token(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder = await _seed_holder(stack, {
+        FOLLOWUP_HOLDER_METADATA_KEY: {'project_id': 'proj', 'minted_at': '2026-11-08T00:00:00+00:00'},
+        'deferred_watch': 'never dispatches',
+    })
+    held = await stack.seed('Rework the engine', {})
+    await _depend_on(stack, held, holder)
+
+    answer = await stack.call('update_task', id=held, dependencies=[], agent_id='orchestrator')
+
+    assert answer.get('error') == 'followup_holder_edge_strip_refused', answer
+    assert answer['error_type'] == 'HolderEdgeStripRefusedError'
+    assert answer['holder_id'] == holder
+    assert answer['marker'] == FOLLOWUP_HOLDER_METADATA_KEY
+    assert await stack.dependencies(held) == [holder]
