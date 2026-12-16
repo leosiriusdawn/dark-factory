@@ -23,7 +23,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'add_system_record': 2250,
         'cancel_ticket': 1000,
         'clear_task_priority_override': 500,
-        'commit_planning': 6250,
+        'commit_planning': 3250,
         'consolidate_memories': 12000,
         'count_memories_by_metadata': 1750,
         'declare_defect': 1000,
