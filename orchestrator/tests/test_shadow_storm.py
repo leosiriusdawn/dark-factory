@@ -27,6 +27,7 @@ from _shadow_coordinator_doubles import (
     build_coordinator,
     completed,
     make_task,
+    restarted,
     shadow_config,
 )
 from shared.cost_store import CostStore
@@ -61,13 +62,6 @@ async def costs(tmp_path):
 
 def _storm_rig(tmp_path, costs, **config) -> CoordinatorRig:
     return build_coordinator(tmp_path, costs, config=shadow_config(**config))
-
-
-def _restarted(tmp_path, costs, rig: CoordinatorRig) -> CoordinatorRig:
-    """A fresh coordinator on the same runs.db, as after the fleet redeploy."""
-    return build_coordinator(
-        tmp_path, costs, config=rig.config, clock=rig.clock, run_id='run-after-restart',
-    )
 
 
 def _cells(rig: CoordinatorRig) -> list[ShadowCell]:
@@ -107,7 +101,12 @@ async def _tripped_streak(tmp_path, costs) -> CoordinatorRig:
 
 
 def _seed(
-    rig: CoordinatorRig, state: ShadowCellState, *, task_id: str, cost_usd: float = 0.0,
+    rig: CoordinatorRig,
+    state: ShadowCellState,
+    *,
+    task_id: str,
+    cost_usd: float = 0.0,
+    reason: str | None = None,
 ) -> ShadowCell:
     """Store a cell already in *state*, opened now; the clock then moves on a minute."""
     now = rig.clock.now()
@@ -124,7 +123,7 @@ def _seed(
         cost_basis=CostBasis.METERED,
         configured_model='sonnet',
         plan_source=PlanSource.PRODUCTION,
-        reason=_SEEDED_REASONS.get(state),
+        reason=reason or _SEEDED_REASONS.get(state),
         reference_kind=ReferenceKind.NONE if state is _S.SETTLED else None,
         cost_usd=cost_usd,
         run_id=RUN_ID,
@@ -181,15 +180,15 @@ class TestFailureStreakEscape:
     @pytest.mark.asyncio
     async def test_the_pause_survives_a_restart_without_a_second_escalation(self, tmp_path, costs):
         rig = await _tripped_streak(tmp_path, costs)
-        restarted = _restarted(tmp_path, costs, rig)
+        after = restarted(rig, tmp_path, costs, run_id='run-after-restart')
 
-        await restarted.coordinator.reconcile_on_start()
+        await after.coordinator.reconcile_on_start()
 
-        state = restarted.coordinator.storm_state()
+        state = after.coordinator.storm_state()
         assert (state.paused, state.cause) == (True, ShadowStormCause.FAILURE_STREAK)
-        assert restarted.escalator.trips == []
+        assert after.escalator.trips == []
         assert len(rig.escalator.trips) == 1
-        assert await restarted.coordinator.on_phase(
+        assert await after.coordinator.on_phase(
             make_task('after-restart'), WorkflowState.PLAN, entering=False,
         ) == []
 
@@ -238,6 +237,39 @@ class TestFailureStreakEscape:
 
         assert _causes(rig) == expected
         assert rig.coordinator.storm_state().paused is bool(expected)
+
+
+class TestLostToRestartsIsOutsideTheStreak:
+    """A cell lost to restarts says nothing about its candidate (task 11773)."""
+
+    @staticmethod
+    def _real_then_lost(tmp_path, costs) -> CoordinatorRig:
+        rig = _storm_rig(tmp_path, costs, failure_streak_pause=2)
+        _seed(rig, _S.FAILED, task_id='real-1')
+        _seed(rig, _S.FAILED, task_id='lost-1', reason='lost_to_restarts')
+        return rig
+
+    @pytest.mark.asyncio
+    async def test_a_lost_cell_does_not_extend_a_failure_streak(self, tmp_path, costs):
+        rig = self._real_then_lost(tmp_path, costs)
+
+        await rig.coordinator.expire(rig.clock.now())
+
+        assert _causes(rig) == []
+        assert rig.coordinator.storm_state().paused is False
+
+    @pytest.mark.asyncio
+    async def test_a_lost_cell_does_not_break_a_failure_streak(self, tmp_path, costs):
+        rig = self._real_then_lost(tmp_path, costs)
+        _seed(rig, _S.FAILED, task_id='real-2')
+
+        await rig.coordinator.expire(rig.clock.now())
+
+        assert _causes(rig) == [ShadowStormCause.FAILURE_STREAK]
+        [trip] = rig.escalator.trips
+        assert 'seed-real-1' in trip.detail
+        assert 'seed-real-2' in trip.detail
+        assert 'seed-lost-1' not in trip.detail
 
 
 class TestCostGuardsEscape:
@@ -519,8 +551,8 @@ async def test_a_failing_escalation_leaves_the_pause_standing(tmp_path, costs, c
         for record in caplog.records
     )
 
-    restarted = _restarted(tmp_path, costs, rig)
-    await restarted.coordinator.reconcile_on_start()
+    after = restarted(rig, tmp_path, costs, run_id='run-after-restart')
+    await after.coordinator.reconcile_on_start()
 
-    assert restarted.escalator.trips == []
-    assert restarted.coordinator.storm_state().paused is True
+    assert after.escalator.trips == []
+    assert after.coordinator.storm_state().paused is True

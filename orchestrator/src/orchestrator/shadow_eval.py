@@ -168,14 +168,16 @@ _UNPAUSED = StormState(paused=False, cause=None, detail=None)
 _HELD_STATES = frozenset(state for state in ShadowCellState if state.held_by_run)
 _LIVE_L0_STATES = _HELD_STATES | {ShadowCellState.AWAITING_REFERENCE}
 
-# The runs a failure streak reads. A cap-excluded run says nothing about the
-# candidate, so it neither extends a streak nor breaks one.
+# The runs a failure streak reads. A cap-excluded run and a cell lost to
+# restarts say nothing about the candidate, so neither extends a streak nor
+# breaks one.
 _RUN_ENDED_STATES = frozenset({
     ShadowCellState.AWAITING_REFERENCE,
     ShadowCellState.SETTLED,
     ShadowCellState.FAILED,
     ShadowCellState.EXPIRED,
 })
+_OUTSIDE_STREAK_REASONS = frozenset({CellEndReason.LOST_TO_RESTARTS.value})
 
 _PLAN_SOURCE_BY_SHAPE: Mapping[ShadowShape, PlanSource] = MappingProxyType({
     ShadowShape.IMPLEMENTER: PlanSource.PRODUCTION,
@@ -1516,6 +1518,7 @@ class ShadowCoordinator:
             window=tuple(store.find_shadow_cells(self._query(opened_since=since))),
             run_ends_newest_first=tuple(store.find_shadow_cells(self._query(
                 states=_RUN_ENDED_STATES,
+                excluding_reasons=_OUTSIDE_STREAK_REASONS,
                 opened_since=storm.resumed_at,
                 newest_first=True,
                 limit=threshold,
