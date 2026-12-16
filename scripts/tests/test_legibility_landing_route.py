@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from config_reload_script_fakes import FakeEscalationMcp, git, init_repo
-from legibility import landing_route, queue_landing, unlanded
+from legibility import landing_gate, landing_route, queue_landing, unlanded
 from legibility.config import LandingRoute, LegibilityConfig
 from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean, main_tip
 from retained_deploy_fakes import retained_deploy
@@ -98,6 +98,7 @@ def test_the_queue_route_skips_while_an_earlier_landing_may_still_land(repo, pri
         cfg = _cfg(repo, LandingRoute.MERGE_QUEUE, port=server.port)
         with landing_route.open_write_landing(cfg, label=LABEL) as landing:
             assert isinstance(landing, landing_route.LandingSkipped)
+            assert landing.cause is landing_route.SkipCause.IN_FLIGHT
             assert branch in landing.reason
             assert _worktree_count(repo) == worktrees_before
 
@@ -197,6 +198,33 @@ def test_the_queue_route_skips_when_no_generation_tree_can_be_prepared(tmp_path,
         cfg = _cfg(bare, LandingRoute.MERGE_QUEUE, port=server.port)
         with landing_route.open_write_landing(cfg, label=LABEL) as landing:
             assert isinstance(landing, landing_route.LandingSkipped)
+            assert landing.cause is landing_route.SkipCause.NO_GENERATION_TREE
             assert 'generation worktree' in landing.reason
 
     assert os.listdir(private_tempdir) == []
+
+
+# ---------------------------------------------------------------------------
+# (e) The landing gate each route gives the census
+# ---------------------------------------------------------------------------
+
+def test_the_direct_route_gate_runs_the_configured_landing_gate_in_the_checkout(repo):
+    cfg = _cfg(repo, LandingRoute.DIRECT)
+
+    with landing_route.open_write_landing(cfg, label=LABEL) as landing:
+        assert isinstance(landing, landing_route.WriteLanding)
+        verdict = landing.gate()
+
+    assert verdict.status is landing_gate.GateStatus.UNGATED
+
+
+def test_the_queue_route_gate_leaves_the_landing_to_the_merge_gate(repo, private_tempdir):
+    queue = FakeMergeQueue(repo, states={})
+
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        cfg = _cfg(repo, LandingRoute.MERGE_QUEUE, port=server.port)
+        with landing_route.open_write_landing(cfg, label=LABEL) as landing:
+            assert isinstance(landing, landing_route.WriteLanding)
+            verdict = landing.gate()
+
+    assert verdict.status is landing_gate.GateStatus.MERGE_QUEUE

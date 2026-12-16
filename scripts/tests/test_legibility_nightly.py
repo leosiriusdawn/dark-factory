@@ -6909,6 +6909,27 @@ class TestRunNightlyMergeQueueRoute:
         assert _git_porcelain(repo) == ''
         assert launches == []
 
+    def test_a_night_without_a_generation_worktree_raises_its_own_alarm(
+            self, tmp_path, private_tempdir, monkeypatch):
+
+        @contextlib.contextmanager
+        def no_generation_tree(repo):
+            raise queue_landing.GenerationTreeUnavailable(f'{repo} has no main branch')
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(queue_landing, 'open_generation_tree', no_generation_tree)
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            server.tool_handlers.update(FakeMergeQueue(repo, states={}).handlers())
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=_no_census_launch,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.NO_GENERATION_TREE]
+        assert 'could not prepare a generation worktree' in _one_escalation(posted)['detail']
+
     def test_a_night_that_finds_a_landing_in_flight_ends_before_sampling(
             self, tmp_path, private_tempdir):
 

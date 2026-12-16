@@ -60,7 +60,6 @@ from legibility import (  # noqa: E402
     config,
     embeddings,
     filing_policy,
-    landing_gate,
     landing_route,
     layout,
     session_ledger,
@@ -479,6 +478,8 @@ def _run_configured_census(
 
     with landing_route.open_write_landing(cfg, label=f"census-{date_str}") as landing:
         if isinstance(landing, landing_route.LandingSkipped):
+            if landing.cause is landing_route.SkipCause.NO_GENERATION_TREE:
+                raise CensusPreconditionFailed(landing.reason)
             print(f"census: SKIPPED for {cfg.project_id} -- {landing.reason}")
             return 0
         return _run_census_into(
@@ -495,9 +496,9 @@ def _run_census_into(
     """The census once it may write: its tracked outputs (report, record,
     codebook, census-state, dry-run payloads) are read from and written under
     *landing*'s root and land through it. The verifier's cwd, the task store,
-    the transcripts and the filing keep the real *project_root*. On the
-    merge-queue route the local landing gate is not run: the target's merge
-    gate verifies the landing."""
+    the transcripts and the filing keep the real *project_root*. The gate
+    run before the commit is *landing*'s (on the merge-queue route the
+    target's merge gate verifies the landing instead)."""
     output_root = Path(landing.root).resolve()
     date_str = census_day.isoformat()
     try:
@@ -574,7 +575,7 @@ def _run_census_into(
             ),
             status_fetcher=status_fetcher,
             escalate_fn=escalate_fn,
-            gate=_gate_for(cfg, project_root),
+            gate=landing.gate,
             commit=lambda *, paths, message: landing.commit(paths, message),
             roll_back=lambda *, paths: landing.roll_back(paths),
         )
@@ -600,16 +601,6 @@ def _run_census_into(
         )
 
     return _exit_code(outcome)
-
-
-def _gate_for(cfg: config.LegibilityConfig, project_root: Path):
-    """The ``gate()`` seam for *cfg*'s landing route: the configured landing
-    gate run in the checkout on the direct route; on the merge-queue route a
-    verdict saying the target's merge gate verifies the landing, since a
-    generation worktree has no venv to run the gate in."""
-    if cfg.landing is config.LandingRoute.MERGE_QUEUE:
-        return lambda: landing_gate.GateVerdict(landing_gate.GateStatus.MERGE_QUEUE)
-    return functools.partial(landing_gate.run_gate, project_root, cfg.census.landing_gate)
 
 
 def _exit_code(outcome: census_run.CensusOutcome) -> int:

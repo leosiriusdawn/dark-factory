@@ -11625,7 +11625,7 @@ def _queue_route_run_kwargs(repo, landing, **overrides):
     root = Path(landing.root)
     return _mined_run_kwargs(
         repo,
-        gate=lambda: landing_gate.GateVerdict(landing_gate.GateStatus.MERGE_QUEUE),
+        gate=landing.gate,
         commit=lambda *, paths, message: landing.commit(paths, message),
         roll_back=lambda *, paths: landing.roll_back(paths),
         codebook_path=root / "docs" / "legibility" / "confusion-codebook.yaml",
@@ -11845,3 +11845,36 @@ def test_main_on_the_queue_route_skips_while_a_legibility_landing_is_in_flight(
     assert opened_runners == []
     assert posted == []
 
+
+def test_main_on_the_queue_route_fails_loud_without_a_generation_worktree(
+    tmp_path, monkeypatch, capsys, opened_runners, private_tempdir,
+):
+    """A generation worktree that cannot be prepared is a fault, not a benign
+    skip: the census exits 1 and escalates, so the trickle's launcher warns."""
+
+    @contextlib.contextmanager
+    def no_generation_tree(repo):
+        raise queue_landing.GenerationTreeUnavailable(f"{repo} has no main branch to generate from")
+        yield  # pragma: no cover
+
+    fake_run_census = _make_fake_main_run_census()
+    posted = []
+    with FakeEscalationMcp(tool_handlers={}) as server:
+        project_root = _queue_route_project(
+            tmp_path, server.port, gate_marker=tmp_path / "gate-ran",
+        )
+        queue = FakeMergeQueue(project_root, states={})
+        server.tool_handlers.update(queue.handlers())
+        monkeypatch.setattr(queue_landing, "open_generation_tree", no_generation_tree)
+        monkeypatch.setattr(census_run, "run_census", fake_run_census)
+        exit_code = mod.main(
+            ["--project-root", str(project_root), "--force"],
+            poster=lambda url, arguments: posted.append(arguments),
+        )
+
+    assert exit_code == 1
+    assert "SKIPPED" not in capsys.readouterr().out
+    assert fake_run_census.calls == []
+    assert opened_runners == []
+    (escalation,) = posted
+    assert "could not prepare a generation worktree" in escalation["summary"] + escalation["detail"]

@@ -37,7 +37,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,23 +63,18 @@ def landing_label(project_id: str) -> str:
     return f'legibility-{project_id}'
 
 
-@dataclass(frozen=True)
+@dataclass
 class GenerationTree:
-    """A detached worktree of main's tip, *base_sha*, checked out at *root*."""
+    """A detached worktree of main's tip, *base_sha*, checked out at *root*.
+    *retained* is its one mutable part, set once by :meth:`retain`."""
 
     root: Path
     base_sha: str
-    _kept: threading.Event = field(
-        default_factory=threading.Event, compare=False, repr=False,
-    )
+    retained: bool = field(default=False, compare=False)
 
     def retain(self) -> None:
         """Keep this tree, and its scratch dir, when its context exits."""
-        self._kept.set()
-
-    @property
-    def retained(self) -> bool:
-        return self._kept.is_set()
+        self.retained = True
 
 
 class GenerationTreeUnavailable(Exception):

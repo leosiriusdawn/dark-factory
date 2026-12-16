@@ -8897,11 +8897,23 @@ decides theirs.
 
   A run first asks whether an earlier legibility landing of its project may
   still land (`queue_landing.py::in_flight`, which tears down every deploy
-  branch that no longer can). If one may, or the generation worktree cannot
-  be made, the run writes nothing: the trickle raises a `landing_in_flight`
-  alarm and records the night `failed`, so its date is retried like any
-  failed night; the census prints `census: SKIPPED for <project_id> --
-  <reason>` and exits 0, and the next fire tries again.
+  branch that no longer can). If one may, the run writes nothing, and this is
+  benign: the trickle raises a `landing_in_flight` alarm and records the
+  night `failed`, so its date is retried like any failed night; the census
+  prints `census: SKIPPED for <project_id> -- <reason>` and exits 0, and the
+  next fire tries again. If the generation worktree cannot be made (main is
+  missing, or `git worktree add` failed), that is a fault
+  (`landing_route.py::SkipCause.NO_GENERATION_TREE`): the trickle raises a
+  `no_generation_tree` alarm and records the night `failed`; the census
+  escalates it as a failed precondition and exits 1.
+
+  A landing git confirms on main whose copy in the main checkout is not yet
+  synced is a landing on this route (the route never reads the main
+  checkout): it is journaled and treated as landed. A landing that timed out
+  or was interrupted, whose cancel the queue refused, keeps its deploy and
+  may still land: the escalation then says it may still land instead of
+  "NOT advanced", and its quarantine must not be re-applied until that
+  request settles (`merge_status` on the deploy branch named in the detail).
 
 Then `unlanded.py::roll_back` copies every written file into a fresh
 quarantine dir FIRST, and only then restores those paths to HEAD in the index
@@ -8937,8 +8949,10 @@ not undone, or were never made:
 - `legibility census commit did not land (<project_id>): outputs rolled back, census-state NOT advanced`
 - `legibility census refused by its landing gate (<project_id>): outputs rolled back, census-state NOT advanced`
 - either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs left in <dir>`, where `<dir>` is the main checkout on the direct route and the kept generation worktree on the queue route (`unlanded.py::Rollback.left_in`)
+- `legibility census landing unconfirmed, its merge request may still land (<project_id>): outputs rolled back here, census-state may still advance on main` (queue route only)
 - `legibility trickle codebook commit failed`
-- `legibility trickle did not run for <project_id>: it cannot land tonight` (queue route: the `landing_in_flight` alarm, its detail naming the in-flight deploy branches or why no generation worktree)
+- `legibility trickle codebook landing unconfirmed: it may still land` (queue route only)
+- `legibility trickle did not run for <project_id>: it cannot land tonight` (queue route: the `landing_in_flight` alarm, its detail naming the in-flight deploy branches, or the `no_generation_tree` alarm, its detail naming why no generation worktree)
 
 The detail opens with git's diagnostic (the trickle's may be the committer's
 traceback instead), or with the gate command's verdict and its output tail. Next

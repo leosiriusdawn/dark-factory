@@ -663,6 +663,7 @@ class AlarmKind(StrEnum):
     BARREN_STREAK = 'barren_streak'
     COMPLETION_ERROR_STREAK = 'completion_error_streak'
     LANDING_IN_FLIGHT = 'landing_in_flight'
+    NO_GENERATION_TREE = 'no_generation_tree'
 
     @property
     def level(self) -> int:
@@ -679,6 +680,7 @@ _NIGHT_FAILING_ALARMS = frozenset({
     AlarmKind.COMMIT_FAILED,
     AlarmKind.CRASHED,
     AlarmKind.LANDING_IN_FLIGHT,
+    AlarmKind.NO_GENERATION_TREE,
 })
 
 
@@ -1518,12 +1520,18 @@ def _run_configured_nightly(
 def _landing_skipped(
     cfg: LegibilityConfig, skipped: landing_route.LandingSkipped, raise_alarm: _RaiseAlarm,
 ) -> _NightEnd:
-    """A night that must not write (an earlier legibility landing of the
-    project may still land, or no generation worktree): one alarm, and a
-    failed night, so the date is retried like any failed night."""
+    """A night that must not write: one alarm, whose kind is the skip's
+    cause (an earlier legibility landing of the project may still land, or,
+    a fault, no generation worktree), and a failed night, so the date is
+    retried like any failed night."""
     summary = f'legibility trickle did not run for {cfg.project_id}: it cannot land tonight'
+    kind = (
+        AlarmKind.NO_GENERATION_TREE
+        if skipped.cause is landing_route.SkipCause.NO_GENERATION_TREE
+        else AlarmKind.LANDING_IN_FLIGHT
+    )
     raise_alarm(
-        AlarmKind.LANDING_IN_FLIGHT, summary,
+        kind, summary,
         f'{skipped.reason}\n\nThe night is recorded failed and its date is retried like any '
         f'failed night.',
     )
