@@ -5,6 +5,7 @@ Every price is a round placeholder chosen for the arithmetic, never a real one.
 
 from __future__ import annotations
 
+import datetime
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ SHEET = PriceSheet(
     verify_usd_per_hour=2.0,
     escalation_charge_usd=10.0,
     level_two_share=LevelTwoShare(
-        share=0.5, window_from='2026-11-01', window_before='2026-12-01', failed_runs=4, method='m',
+        share=0.5, window_from=datetime.date(2026, 11, 1), window_before=datetime.date(2026, 12, 1), failed_runs=4, method='m',
     ),
 )
 
@@ -122,6 +123,12 @@ def opus_cell(tmp_path: Path, **overrides: Any) -> ScoredCell:
     return scored(tmp_path, **fields)
 
 
+def assert_priced(price: object, usd: float, *, includes_verify: bool) -> None:
+    assert isinstance(price, Priced), price
+    assert price.usd == pytest.approx(usd)
+    assert price.includes_verify is includes_verify
+
+
 class TestPurchase:
     @pytest.mark.parametrize(('model', 'plan'), [
         (configs.GLM_MODEL, CreditPlan.GLM_CODING_PLAN),
@@ -149,11 +156,11 @@ class TestPurchase:
 class TestListBasis:
     def test_the_roles_list_dollars_without_the_judge_plus_verify(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.LIST, sheet=SHEET, rules=RULES)
-        assert priced == Priced(usd=pytest.approx(3.0 + 1.0 + 2.0 + 0.5 * 2.0), includes_verify=True)
+        assert_priced(priced, 3.0 + 1.0 + 2.0 + 0.5 * 2.0, includes_verify=True)
 
     def test_without_a_sheet_the_verify_term_is_absent_and_said_so(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.LIST, sheet=MISSING, rules=RULES)
-        assert priced == Priced(usd=pytest.approx(6.0), includes_verify=False)
+        assert_priced(priced, 6.0, includes_verify=False)
 
     def test_an_unpriced_proxy_role_has_no_list_price(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -169,7 +176,7 @@ class TestListBasis:
 class TestPlanBasis:
     def test_claude_roles_are_their_list_dollars_at_the_seat_rate(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert priced == Priced(usd=pytest.approx(6.0 * 0.12 + 1.0), includes_verify=True)
+        assert_priced(priced, 6.0 * 0.12 + 1.0, includes_verify=True)
 
     def test_a_scoped_model_role_is_priced_at_the_scoped_rate(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -178,7 +185,7 @@ class TestPlanBasis:
             dispatched={'implementer': [FABLE], 'reviewer': ['opus']},
         )
         priced = price_cell(reading, basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert priced == Priced(usd=pytest.approx(3.0 * 1.2 + 2.0 * 0.12 + 1.0), includes_verify=True)
+        assert_priced(priced, 3.0 * 1.2 + 2.0 * 0.12 + 1.0, includes_verify=True)
 
     def test_a_credit_plan_cell_is_its_credits_at_the_plan_rate_counted_once(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -193,7 +200,7 @@ class TestPlanBasis:
             cost_basis=CostBasis.SUBSCRIPTION, cost_credits=500.0, cost_usd=4.0,
         )
         priced = price_cell(reading, basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert priced == Priced(usd=pytest.approx(500.0 * 0.01 + 2.0 * 0.12 + 1.0), includes_verify=True)
+        assert_priced(priced, 500.0 * 0.01 + 2.0 * 0.12 + 1.0, includes_verify=True)
 
     def test_a_pay_as_you_go_role_is_its_metered_dollars(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -202,7 +209,7 @@ class TestPlanBasis:
             dispatched={'implementer': [configs.DEEPSEEK_MODEL], 'reviewer': ['opus']},
         )
         priced = price_cell(reading, basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert priced == Priced(usd=pytest.approx(3.0 + 2.0 * 0.12 + 1.0), includes_verify=True)
+        assert_priced(priced, 3.0 + 2.0 * 0.12 + 1.0, includes_verify=True)
 
     def test_a_chatgpt_login_with_unmeasured_capacity_is_unpriced(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -265,6 +272,5 @@ class TestUnmeasured:
 
     def test_no_verify_time_without_a_sheet_still_prices_the_list_basis(self, tmp_path: Path) -> None:
         reading = opus_cell(tmp_path, verify_wall_secs=None)
-        assert price_cell(reading, basis=PriceBasis.LIST, sheet=MISSING, rules=RULES) == Priced(
-            usd=pytest.approx(6.0), includes_verify=False,
-        )
+        priced = price_cell(reading, basis=PriceBasis.LIST, sheet=MISSING, rules=RULES)
+        assert_priced(priced, 6.0, includes_verify=False)
