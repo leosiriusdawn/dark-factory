@@ -37,7 +37,13 @@ class _Scene:
             Edge(attempt=self.n, built_on=self.p, kind=EdgeKind.DEPENDENCY),
         )
 
-    def view(self, *, phase=WorkflowState.EXECUTE, holder_roles=None, held_keys=()):
+    def view(
+        self,
+        *,
+        phase: WorkflowState | None = WorkflowState.EXECUTE,
+        holder_roles=None,
+        held_keys=(),
+    ):
         return queued_work_view(
             'N',
             phase=phase,
@@ -80,7 +86,7 @@ class TestSealedHolders:
         )
         assert view is not None
         try:
-            view.sealed_holders['x'] = ('Y',)  # type: ignore[index]
+            typing.cast(typing.Any, view.sealed_holders)['x'] = ('Y',)
         except TypeError:
             pass
         else:

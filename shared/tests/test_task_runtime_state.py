@@ -259,12 +259,12 @@ class TestQueuedWorkFacet:
 
     def test_state_outside_vocabulary_raises(self):
         with pytest.raises(ValidationError):
-            BuiltOnAttempt(
-                task_id='41', attempt=3, kind=EdgeKind.LOCK, state='bogus'  # type: ignore[arg-type]
+            BuiltOnAttempt.model_validate(
+                {'task_id': '41', 'attempt': 3, 'kind': EdgeKind.LOCK, 'state': 'bogus'}
             )
 
     def test_kind_outside_vocabulary_raises(self):
         with pytest.raises(ValidationError):
-            BuiltOnAttempt(
-                task_id='41', attempt=3, kind='bogus', state='sealed'  # type: ignore[arg-type]
+            BuiltOnAttempt.model_validate(
+                {'task_id': '41', 'attempt': 3, 'kind': 'bogus', 'state': 'sealed'}
             )

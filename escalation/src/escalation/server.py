@@ -812,7 +812,9 @@ def _project_queued_work(facet: Any) -> QueuedWorkEntry | None:
 
     def edges(views: Any) -> tuple[BuiltOnAttempt, ...]:
         return tuple(
-            BuiltOnAttempt(task_id=e.task_id, attempt=e.attempt, kind=e.kind, state=str(e.state))
+            BuiltOnAttempt.model_validate(
+                {'task_id': e.task_id, 'attempt': e.attempt, 'kind': e.kind, 'state': str(e.state)}
+            )
             for e in views
         )
 
