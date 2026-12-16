@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -310,6 +312,11 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
 
 CREATE INDEX IF NOT EXISTS idx_shadow_cells_project_state
     ON shadow_cells(project_id, state);
+
+CREATE TABLE IF NOT EXISTS shadow_cell_plans (
+    cell_id   TEXT PRIMARY KEY REFERENCES shadow_cells(cell_id),
+    plan_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS shadow_storm (
     project_id  TEXT PRIMARY KEY,
@@ -1427,11 +1434,14 @@ class RunStore:
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #
     # ------------------------------------------------------------------ #
 
-    def insert_shadow_cell(self, cell: ShadowCell) -> None:
+    def insert_shadow_cell(
+        self, cell: ShadowCell, *, plan: Mapping[str, Any] | None = None,
+    ) -> None:
         """Insert a new cell; an existing ``cell_id`` raises ``sqlite3.IntegrityError``.
 
         A ``parent_cell_id`` must name a stored cell of the same project, task
-        and base, else ``ValueError`` and nothing is written.
+        and base, else ``ValueError`` and nothing is written. A *plan* is
+        frozen in the same transaction, so a refused insert writes neither.
         """
         conn = self._connect()
         conn.row_factory = sqlite3.Row
@@ -1441,8 +1451,28 @@ class RunStore:
                 if cell.parent_cell_id is not None:
                     _require_valid_parent(conn, cell)
                 conn.execute(_INSERT_SHADOW_CELL_SQL, _shadow_cell_to_row(cell))
+                if plan is not None:
+                    conn.execute(
+                        'INSERT INTO shadow_cell_plans (cell_id, plan_json) VALUES (?, ?)',
+                        (cell.cell_id, json.dumps(plan)),
+                    )
         finally:
             conn.close()
+
+    def shadow_cell_plan(self, cell_id: str) -> dict[str, Any] | None:
+        """The plan the cell was handed at open, or ``None`` when none was kept.
+
+        Production's plan for an implementer cell, the candidate's for
+        consequence leg 2: kept so a re-run after a restart runs the same copy.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT plan_json FROM shadow_cell_plans WHERE cell_id = ?', (cell_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return None if row is None else json.loads(row[0])
 
     def get_shadow_cell(self, cell_id: str) -> ShadowCell | None:
         conn = self._connect()
