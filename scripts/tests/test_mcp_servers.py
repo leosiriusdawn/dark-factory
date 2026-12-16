@@ -120,14 +120,14 @@ def test_a_tool_error_reply_raises_the_mcp_call_error_unchanged() -> None:
 _ARGUMENTS: Mapping[str, Any] = {'project_root': '/r', 'id': '7'}
 
 
-def _answering(reply: object) -> Callable[..., object]:
+def _answering(reply: object) -> mcp_servers.Post:
     def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> object:
         return reply
 
     return post
 
 
-def _store_reply(post: Callable[..., object], parse: Callable[[Any], object] = lambda reply: reply) -> object:
+def _store_reply(post: mcp_servers.Post, parse: Callable[[Any], object] = lambda reply: reply) -> object:
     return mcp_servers.store_reply(post, 'http://fm', 'get_tasks', dict(_ARGUMENTS), parse, timeout=7)
 
 

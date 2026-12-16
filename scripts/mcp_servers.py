@@ -13,7 +13,7 @@ import functools
 import os
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Final, TypeVar
+from typing import Any, Final, Protocol, TypeVar
 
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
 from shared.mcp_post import mcp_server_base
@@ -76,8 +76,11 @@ def escalation_url(project_root: Path) -> str:
 ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
 """One MCP tool call: tool name and arguments in, the tool's reply out."""
 
-Post = Callable[..., Any]
-"""``post(url, tool, arguments, *, timeout)``: one MCP tool call to the server at *url*, returning the tool's raw reply."""
+
+class Post(Protocol):
+    """One MCP tool call to the server at *url*, returning the tool's raw reply."""
+
+    def __call__(self, url: str, tool: str, arguments: dict[str, Any], /, *, timeout: float) -> Any: ...
 
 
 def call_tool(base_url: str, tool: str, arguments: Mapping[str, Any], *, client_name: str, timeout: float) -> dict:
@@ -92,7 +95,7 @@ def tool_call(base_url: str, *, client_name: str, timeout: float) -> ToolCall:
 
 
 class _SessionPost:
-    """A :data:`Post` that carries its calls over one session, opened by the first call.
+    """A :class:`Post` that carries its calls over one session, opened by the first call.
 
     The session's timeout is the one its opening call passed. A failed call
     closes the session, so the next call handshakes afresh.
@@ -133,7 +136,7 @@ class _SessionPost:
 
 @contextlib.contextmanager
 def session_post(*, client_name: str) -> Iterator[Post]:
-    """A :data:`Post` for the with-block that carries every call over one session, released on exit."""
+    """A :class:`Post` for the with-block that carries every call over one session, released on exit."""
     post = _SessionPost(client_name=client_name)
     try:
         yield post
@@ -158,7 +161,7 @@ def store_reply(
     post: Post,
     url: str,
     tool: str,
-    arguments: Mapping[str, Any],
+    arguments: dict[str, Any],
     parse: Callable[[Any], _Parsed],
     *,
     timeout: float,
@@ -182,7 +185,7 @@ def store_answer(
     post: Post,
     url: str,
     tool: str,
-    arguments: Mapping[str, Any],
+    arguments: dict[str, Any],
     parse: Callable[[Mapping[str, Any]], _Parsed],
     *,
     timeout: float,
