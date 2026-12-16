@@ -11,16 +11,27 @@ task_results.charter_class (task 8462) is missing from older stores, so the
 window query declares it in ``requires_columns`` with a ``NULL AS
 charter_class`` fallback (D4b).
 
+:func:`review_cycle_totals` is the per-task SUM(review_cycles) aggregate the
+client feed's review counts read
+(client-feed/src/client_feed/sources/events.py::read_review_counts).
+
 Stdlib-only, plus shared.task_transitions.
 """
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 
-from shared.runs_read.query import RunsQuery, producer_timestamp, require_aware
+from shared.runs_read.query import (
+    TASK_ID_IN_JSON_ARRAY,
+    RunsQuery,
+    producer_timestamp,
+    require_aware,
+    task_ids_param,
+)
 from shared.task_transitions import WORKFLOW_OUTCOMES
 
 COUNTED_OUTCOMES: frozenset[str] = frozenset(
@@ -130,4 +141,24 @@ def task_results_in_window(
         decode=_decode_task_results,
         requires_columns={"task_results": frozenset({"charter_class"})},
         fallback=without_charter,
+    )
+
+
+def _decode_review_cycle_totals(rows: Sequence[sqlite3.Row]) -> Mapping[str, int | None]:
+    return MappingProxyType({str(row["task_id"]): row["total"] for row in rows})
+
+
+def review_cycle_totals(task_ids: Collection[str]) -> RunsQuery[Mapping[str, int | None]]:
+    """SUM(review_cycles) over every run of each requested task, read-only.
+
+    A requested task with no task_results row is absent; one whose every
+    review_cycles is NULL maps to None, never 0 (D5). A bare str is refused.
+    """
+    return RunsQuery(
+        sql=(
+            "SELECT task_id, SUM(review_cycles) AS total FROM task_results"
+            f" WHERE {TASK_ID_IN_JSON_ARRAY} GROUP BY task_id"
+        ),
+        params=(task_ids_param(task_ids),),
+        decode=_decode_review_cycle_totals,
     )
