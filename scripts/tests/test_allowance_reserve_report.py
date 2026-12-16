@@ -14,6 +14,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -68,7 +69,7 @@ class TestLocalCopies:
         asyncio.run(migrate(migrated))
 
         for path in (legacy, migrated):
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn:
                 assert report.returned_attempt_sql(conn) == returned_attempt_sql_sync(conn), path
 
     def test_default_calendar_is_the_shipped_default_block(self):
@@ -223,7 +224,7 @@ AFTER_RELEASE = WEEK.release_at + timedelta(hours=6)
 def _pre_attempt_store(make_runs_db, name: str) -> Path:
     """A runs.db at the pre-ζ invocations shape this reader reads: model_id but no attempt columns."""
     path = make_runs_db(name=name)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute('ALTER TABLE invocations ADD COLUMN model_id TEXT')
     return path
 
@@ -246,7 +247,7 @@ def _save_attempts_of_one_call(path: Path) -> None:
 
 
 def _seed_legacy_calls(path: Path, costs: Sequence[float]) -> None:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         for minute, cost_usd in enumerate(costs):
             completed_at = (AFTER_RELEASE + timedelta(minutes=minute)).isoformat()
             conn.execute(
