@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _acquire_route_log import assert_route_logged
+from _dispatch_base_scene import is_ancestor
 from _git_fixtures import seed_repo
 from _lane_test_helpers import acquire_lane, add_warm_lane_scripts, make_warm_lane_repo
 from _review_merge_repo import commit_on_main
@@ -32,6 +34,7 @@ from orchestrator.branch_stack import rebase_own_delta
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, WorktreeInfo
 from orchestrator.lane_lifecycle import AcquireRoute
+from orchestrator.rebase_recovery import operation_still_in_progress
 
 pytestmark = pytest.mark.medium
 
@@ -60,13 +63,15 @@ async def task_worktree(tmp_path: Path) -> TaskWorktree:
     return TaskWorktree(repo, git_ops, worktree, fork_point)
 
 
-def _carries(worktree: Path, ancestor: str) -> bool:
-    """Whether *worktree*'s HEAD contains *ancestor*."""
-    return git(worktree, 'merge-base', 'HEAD', ancestor) == ancestor
-
-
 def _own_subjects(worktree: Path) -> str:
     return git(worktree, 'log', '--format=%s', 'main..HEAD')
+
+
+def _assert_rolled_back(worktree: Path, old_tip: str) -> None:
+    """*worktree* is back on task/1 at *old_tip*, with no rebase left in progress."""
+    assert git(worktree, 'symbolic-ref', '--short', 'HEAD') == 'task/1'
+    assert git(worktree, 'rev-parse', 'HEAD') == old_tip
+    assert not operation_still_in_progress(worktree)
 
 
 @pytest.mark.asyncio
@@ -79,7 +84,7 @@ class TestLaneRebaseOverAFlaggedFile:
 
         assert await task_worktree.git_ops.rebase_onto_main(wt) is True
 
-        assert _carries(wt, main_tip)
+        assert is_ancestor(wt, main_tip, 'HEAD')
         assert _own_subjects(wt) == 'own work'
         assert (wt / MCP_FILE).read_text() == 'v2\n'
         assert MCP_FILE not in skip_worktree_paths(wt)
@@ -92,7 +97,7 @@ class TestLaneRebaseOverAFlaggedFile:
 
         assert await task_worktree.git_ops.rebase_onto_main(wt) is True
 
-        assert _carries(wt, main_tip)
+        assert is_ancestor(wt, main_tip, 'HEAD')
         assert (wt / MCP_FILE).read_text() == PATCHED
         assert MCP_FILE in skip_worktree_paths(wt)
 
@@ -107,7 +112,7 @@ class TestLaneRebaseOverAFlaggedFile:
         )
 
         assert result.ok, result.stderr
-        assert _carries(wt, main_tip)
+        assert is_ancestor(wt, main_tip, 'HEAD')
         assert _own_subjects(wt) == 'own work'
         assert (wt / MCP_FILE).read_text() == 'v2\n'
 
@@ -125,8 +130,42 @@ class TestLaneRebaseOverAFlaggedFile:
         assert await task_worktree.git_ops.rebase_onto_main(wt) is True
 
         assert not lock.exists()
-        assert _carries(wt, main_tip)
+        assert is_ancestor(wt, main_tip, 'HEAD')
         assert (wt / MCP_FILE).read_text() == 'v2\n'
+        assert MCP_FILE not in skip_worktree_paths(wt)
+
+    async def test_a_conflicted_rebase_aborts_over_the_re_flagged_file(
+        self, task_worktree: TaskWorktree,
+    ) -> None:
+        """The caller-owned ``rebase --abort`` needs no lift of its own: the
+        stop left .mcp.json's blob unchanged, so it is re-flagged over the lane
+        bytes, and git moves over a flagged path whose blob does not change."""
+        wt = task_worktree.worktree
+        old_tip = git(wt, 'rev-parse', 'HEAD')
+        commit_on_main(task_worktree.repo, {'own.txt': 'main\n'}, 'conflicting own.txt')
+
+        assert await task_worktree.git_ops.rebase_onto_main(wt) is False
+
+        _assert_rolled_back(wt, old_tip)
+        assert (wt / MCP_FILE).read_text() == PATCHED
+        assert MCP_FILE in skip_worktree_paths(wt)
+
+    async def test_a_conflicted_rebase_onto_a_main_that_changed_the_flagged_file_aborts(
+        self, task_worktree: TaskWorktree,
+    ) -> None:
+        """The stop changed .mcp.json's blob, so it stays unflagged, and the
+        abort restores the old tip's committed content."""
+        wt = task_worktree.worktree
+        old_tip = git(wt, 'rev-parse', 'HEAD')
+        commit_on_main(
+            task_worktree.repo, {MCP_FILE: 'v2\n', 'own.txt': 'main\n'},
+            'mcp v2 and a conflicting own.txt',
+        )
+
+        assert await task_worktree.git_ops.rebase_onto_main(wt) is False
+
+        _assert_rolled_back(wt, old_tip)
+        assert (wt / MCP_FILE).read_text() == 'v1\n'
         assert MCP_FILE not in skip_worktree_paths(wt)
 
 
@@ -163,11 +202,6 @@ async def warm_repo(tmp_path: Path) -> WarmRepo:
     return WarmRepo(repo, GitOps(config, repo, warm_lane_pool_size=1), s0)
 
 
-def _assert_route(caplog: pytest.LogCaptureFixture, route: AcquireRoute) -> None:
-    needle = f'route={route.value} edge='
-    assert needle in caplog.text, f'expected {needle!r} in caplog:\n{caplog.text}'
-
-
 def _assert_reprovisioned_over(lane: Path, committed: str) -> None:
     """The lane's .mcp.json is *committed* plus the stub's patch, and flagged."""
     assert (lane / MCP_FILE).read_text() == committed + LANE_PATCH
@@ -190,7 +224,7 @@ class TestWarmLaneAcquireAfterACommittedChange:
 
         assert isinstance(result, WorktreeInfo), f'acquire failed: {result!r}'
         assert result.path == lane
-        _assert_route(caplog, AcquireRoute.RECYCLE)
+        assert_route_logged(caplog, AcquireRoute.RECYCLE)
         assert git(lane, 'rev-parse', 'HEAD') == s1
         assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/B'
         _assert_reprovisioned_over(lane, 'v2\n')
@@ -214,9 +248,9 @@ class TestWarmLaneAcquireAfterACommittedChange:
 
         assert isinstance(result, WorktreeInfo), f'acquire failed: {result!r}'
         assert result.path == lane
-        _assert_route(caplog, AcquireRoute.RESET_IN_PLACE_REATTACH)
+        assert_route_logged(caplog, AcquireRoute.RESET_IN_PLACE_REATTACH)
         assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/F'
-        assert git(lane, 'merge-base', 'HEAD', wip) == wip
+        assert is_ancestor(lane, wip, 'HEAD')
         _assert_reprovisioned_over(lane, 'v2\n')
 
 
@@ -227,6 +261,8 @@ class TestSameTaskResumeOverAForeignHead:
     ) -> None:
         git_ops = warm_repo.git_ops
         lane = await acquire_lane(git_ops, 'V', warm_repo.s0)
+        # Stage c1.txt alone: _scene_git.commit's `git add -A` would also
+        # commit the lane's seeded target/seeded.bin.
         (lane / 'c1.txt').write_text('c1\n')
         git(lane, 'add', '--', 'c1.txt')
         git(lane, 'commit', '-m', 'c1')
@@ -243,5 +279,5 @@ class TestSameTaskResumeOverAForeignHead:
         assert result.path == lane
         assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/V'
         assert git(warm_repo.repo, 'show', 'task/V:c1.txt') == 'c1'
-        assert git(lane, 'merge-base', 'HEAD', s1) == s1
+        assert is_ancestor(lane, s1, 'HEAD')
         _assert_reprovisioned_over(lane, 'v2\n')
