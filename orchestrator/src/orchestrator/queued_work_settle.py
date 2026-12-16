@@ -801,7 +801,6 @@ class QueuedWorkSettle:
             return
         for esc_id in this_run.alarm_ids:
             _resolve_alarm(self._escalations, esc_id, f'The settle of task {self._task_id} at merge entry ended.')
-        this_run.alarm_ids.clear()
 
     async def _restack(
         self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],

@@ -371,9 +371,9 @@ class Settling:
     async def start(self) -> None:
         """Run the settle as a task; a later call runs the SAME settle again.
 
-        That is the workflow's way back: TaskWorkflow._run_settle
-        (orchestrator/src/orchestrator/workflow.py) keeps its settle across
-        merge entries, so a merge entry after a VerifyRed calls run() again
+        That is the workflow's way back:
+        orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_settle
+        keeps its settle across merge entries, so a merge entry after a VerifyRed calls run() again
         on the instance that answered it.
         """
         if self.settle is None:
@@ -1097,8 +1097,14 @@ class TestTheWaitAlarm:
         assert second.id != first.id
         assert len(_waiting_rows(scene)) == 2
         assert len(settling.windows_left) == 2
-        await settling.stop()
+
+        # The second run settles: the settled row reports the wait over BOTH runs.
+        await scene.land_as_built_on('S')
+        scene.end('S')
+        assert isinstance(await wait_responsive(settling.task, label='the second run settles'), Settled)
         assert _alarms(scene) == []
+        [row] = _settled_rows(scene)
+        assert row['waited_secs'] == 1200.0, 'two elapsed polls of 300s in each run, not only this run\'s 600s'
 
 
 class TestTheUnknownStreakAlarm:
