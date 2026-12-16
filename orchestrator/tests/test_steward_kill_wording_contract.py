@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 from _steward_helpers import _make_result
+from shared.mcp_connect_status import FailedMcpServer
 from shared.watchdog_bounds import KillRegime, WatchdogKill, render_kill_stderr
 
 from orchestrator.steward import _is_timeout_kill
@@ -23,8 +24,8 @@ _KILLS = [
 ]
 
 
-def test_every_regime_has_a_kill_under_test():
-    assert {kill.regime for kill in _KILLS} == set(KillRegime)
+def test_every_time_bound_regime_has_a_kill_under_test():
+    assert {kill.regime for kill in _KILLS} == {r for r in KillRegime if r.is_time_bound}
 
 
 @pytest.mark.parametrize('cli_stderr', ['', 'stream closed'])
@@ -36,3 +37,17 @@ def test_a_rendered_kill_is_a_timeout_kill_by_stderr_alone(kill, sigkilled, cli_
     stderr = render_kill_stderr(kill, sigkilled=sigkilled, cli_stderr=cli_stderr)
 
     assert _is_timeout_kill(_make_result(success=False, timed_out=False, stderr=stderr)) is True
+
+
+@pytest.mark.parametrize('sigkilled', [False, True])
+def test_an_mcp_connect_kill_is_not_a_timeout_kill(sigkilled):
+    """No clock fired, so the steward must not read the kill line as a timeout (task 14083)."""
+    kill = WatchdogKill(
+        KillRegime.MCP_CONNECT_FAILED,
+        bound_secs=None,
+        elapsed_secs=23.4,
+        failed_mcp_servers=(FailedMcpServer('plan-tools', 'CONNECT_TIMEOUT'),),
+    )
+    stderr = render_kill_stderr(kill, sigkilled=sigkilled)
+
+    assert _is_timeout_kill(_make_result(success=False, timed_out=False, stderr=stderr)) is False
