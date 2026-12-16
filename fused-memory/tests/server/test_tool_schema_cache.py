@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp.server.fastmcp import Context, FastMCP
@@ -20,6 +21,7 @@ from pydantic import BaseModel
 
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.tool_schema_cache import SchemaCachingFastMCP
+from fused_memory.server.tools import create_mcp_server
 
 
 def _structured(result: Any) -> Any:
@@ -315,3 +317,49 @@ class TestDuplicateNamesKeepTheFirst:
         caching = SchemaCachingFastMCP('caching', tools=[Tool.from_function(kept_tool)])
 
         assert _structured(await caching.call_tool('kept_tool', {})) == {'which': 'kept'}
+
+
+# --- create_mcp_server builds on the cache -----------------------------------
+
+
+def _entity_service() -> AsyncMock:
+    service = AsyncMock()
+    service.get_entity.return_value = {'nodes': [], 'edges': []}
+    return service
+
+
+class TestCreateMcpServerBuildsOnTheCache:
+    @pytest.mark.asyncio
+    async def test_two_servers_list_the_same_tools_and_schemas(self):
+        first = {tool.name: tool for tool in await create_mcp_server(AsyncMock()).list_tools()}
+        second = {tool.name: tool for tool in await create_mcp_server(AsyncMock()).list_tools()}
+
+        assert first.keys() == second.keys()
+        for name, tool in first.items():
+            assert tool.inputSchema == second[name].inputSchema, name
+            assert tool.outputSchema == second[name].outputSchema, name
+
+    @pytest.mark.asyncio
+    async def test_a_read_tool_reaches_its_own_servers_memory_service(self):
+        first_service = _entity_service()
+        second_service = _entity_service()
+        first = create_mcp_server(first_service)
+        second = create_mcp_server(second_service)
+
+        # Through the manager, with no request context, as test_tools_validation.py
+        # drives tools: FastMCP.call_tool injects a Context that get_entity's
+        # identity resolution refuses outside a request.
+        await first._tool_manager.call_tool(
+            'get_entity', {'name': 'from-first', 'project_id': 'test'}
+        )
+        await second._tool_manager.call_tool(
+            'get_entity', {'name': 'from-second', 'project_id': 'test'}
+        )
+
+        first_service.get_entity.assert_awaited_once()
+        second_service.get_entity.assert_awaited_once()
+        assert first_service.get_entity.await_args.kwargs['name'] == 'from-first'
+        assert second_service.get_entity.await_args.kwargs['name'] == 'from-second'
+
+    def test_create_mcp_server_returns_a_schema_caching_server(self):
+        assert isinstance(create_mcp_server(AsyncMock()), SchemaCachingFastMCP)
