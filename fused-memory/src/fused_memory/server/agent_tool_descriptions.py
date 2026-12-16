@@ -34,3 +34,34 @@ auto_paginate=True, with ids and page_size omitted, answers a population too lar
 
 get_external_statuses returns a FLAT {{dep: status}} dict, not this wrapped shape.
 """
+
+ADD_MEMORY_DESCRIPTION = """\
+Write one discrete, already-distilled memory. Prefer it over add_episode. Only a Mem0-primary category (preferences_and_norms, procedural_knowledge, observations_and_summaries) is cheap: a Graphiti-primary category, or dual_write=True, runs full graph extraction on the content.
+
+Args:
+- content: the memory itself.
+- project_id: project scope (required).
+- category: one of the categories the server instructions list. Omit it and the server classifies the write.
+- agent_id, session_id: attribution (optional; derived from the MCP context when omitted).
+- metadata: key-value pairs (optional); the keys below are the ones this tool reads.
+- dual_write: write to both stores (default False).
+- entities: what the memory is ABOUT (see Entities).
+
+Search first. Before writing procedural_knowledge or preferences_and_norms, search for an existing entry and update or skip it rather than restate it. What a duplicate meets depends on write triage, which the server can switch at runtime:
+- Triage on: an explicit Mem0-primary write is redirected, never rejected. The ack's routed is stored (a new memory), restated (repeats one near-verbatim; counted as its sighting), amended (adds to one) or contested (says one is wrong, outdated or different); canonical_id names the memory it attached to, absent for stored. contested is not a rejection and needs no action: the memory you dispute is left untouched.
+- Triage off: two guards soft-block the write. ProceduralKnowledgeKnownTopicClusterWriteRejected (explicit category procedural_knowledge or preferences_and_norms) when the content matches a known-contradictory topic cluster; ProceduralKnowledgeNearDuplicateWriteRejected (explicit procedural_knowledge only) when it nearly duplicates an entry. Follow the block's hint. A write with category omitted meets neither guard.
+metadata={'allow_near_duplicate': True} is only for genuinely distinct content: it lifts both guards, and with triage on it forces a standalone store. A write that sets its own parent_id or kind is stored as written too.
+
+Corrections. Write the correction as a new memory with metadata={'supersedes': [<id>]}. It passes both guards, is stored standalone, marks each superseded record, and the ack reports supersession.
+
+Linking to a parent. metadata parent_id links the write under an existing memory only with a child kind: {'parent_id': <id>, 'kind': 'amendment'} when it adds to the parent (also set x_contested: true when it says the parent is wrong), or {'parent_id': <id>, 'kind': 'sighting'} for a pure restatement. Any other kind leaves the link inert. The ack's link is {'status': 'child' | 'inert', 'reason': <why>}.
+
+Topics. metadata.topic must be a slug: lowercase letters and digits in hyphen-joined runs, at most 100 chars. When a search hit carries metadata.topic and covers what you would write, write a peer stamped with that topic, not a new unstamped entry. The server numbers a peer itself (metadata.x_topic_ordinal, echoed as the ack's topic_ordinal), so never number a peer in its text; cite other peers by memory id.
+
+Entities. Tri-state: omit it to let the content scan decide; [] means you considered referents and none apply; a list declares them.
+- A task entry is {'kind': 'task', 'id': <digits>, 'project_id': <optional>, 'relation': <optional>}. id is the task number's digits, never "Task 3127". relation, at most one per task, is blocker (what the memory says holds until the task finishes), cause (the task introduced it), fix (the task is meant to remove it) or relevant.
+- A file entry is {'kind': 'file', 'path': <repo-relative path>}, at most ten files: re-examine this memory when the file changes. It is refused on a graph-only category (entities_and_relations, temporal_facts, decisions_and_rationale without dual_write); with category omitted, paths the write could not keep come back under file_links_not_recorded.
+A wrong shape is a ValidationError quoting the accepted shape. A declaration your content contradicts (a task one typo from a declared id, or the declared number under another project) is DeclaredReferentConflictRejected and nothing is written: fix the id, or write `task NNN` in the content.
+
+Reply. stores_written and memory_ids say where the write landed: Mem0 has landed only when stores_written lists mem0 and memory_ids is non-empty. stores_pending_retry=['mem0'] means the embedding provider failed transiently and the server keeps retrying. task_facts gives the live status of each task the content names or entities declares; status words in your text are history. unverified_claim flags a commit or ticket claim in the content that could not be confirmed; the write is stored anyway.
+"""

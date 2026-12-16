@@ -19,7 +19,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
     tools=MappingProxyType({
         'add_dependency': 1750,
         'add_episode': 6750,
-        'add_memory': 6000,
+        'add_memory': 4750,
         'add_system_record': 2250,
         'cancel_ticket': 1000,
         'clear_task_priority_override': 500,

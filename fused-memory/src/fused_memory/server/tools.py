@@ -178,7 +178,10 @@ from fused_memory.reconciliation.recon_prose_grammar import (
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key
-from fused_memory.server.agent_tool_descriptions import GET_STATUSES_DESCRIPTION
+from fused_memory.server.agent_tool_descriptions import (
+    ADD_MEMORY_DESCRIPTION,
+    GET_STATUSES_DESCRIPTION,
+)
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
@@ -3583,7 +3586,7 @@ def create_mcp_server(
                 payload['task_facts'] = task_facts
         return payload
 
-    @mcp.tool()
+    @mcp.tool(description=ADD_MEMORY_DESCRIPTION)
     @mcp_tool_errors()
     async def add_memory(
         content: str,
