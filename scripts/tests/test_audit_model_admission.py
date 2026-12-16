@@ -5,7 +5,6 @@ tmp_path by the ``runs_db`` / ``runs_db_path`` fixtures in conftest.py, never
 against the 181 MB live store the script defaults to.
 """
 import argparse
-import asyncio
 import json
 import re
 import sqlite3
@@ -14,7 +13,6 @@ from datetime import UTC, datetime, timedelta
 
 import audit_model_admission
 import pytest
-from shared.cost_store import CostStore
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -814,38 +812,21 @@ def test_an_expected_role_with_no_runs_is_a_visible_zero_not_a_missing_line(runs
 # --- one invocations row per attempt (S20 ζ) ---
 
 
-def _save_attempts(path, *, model, task_id, invocation_id, attempts):
-    """Write one merger invocation's attempts through the production writer.
-
-    *attempts* is ``(cost_usd, started_at, completed_at)`` per attempt, in order;
-    only the last is returned. ``CostStore.open()`` migrates the legacy-shaped
-    RUNS_DB_SCHEMA table first, as it does a live runs.db.
-    """
-    async def write():
-        async with CostStore(path) as store:
-            for attempt, (cost_usd, started_at, completed_at) in enumerate(attempts, start=1):
-                await store.save_invocation(
-                    run_id='run-1', task_id=task_id, project_id='dark_factory',
-                    account_name='max-b', model=model, role='merger', cost_usd=cost_usd,
-                    input_tokens=None, output_tokens=None, cache_read_tokens=None,
-                    cache_create_tokens=None, duration_ms=60_000, capped=False,
-                    started_at=started_at, completed_at=completed_at,
-                    invocation_id=invocation_id, attempt=attempt,
-                    returned=attempt == len(attempts),
-                )
-
-    asyncio.run(write())
-
-
 def test_the_attempts_of_one_merger_invocation_are_one_run_costing_every_attempt(
-    runs_db, runs_db_path,
+    runs_db, runs_db_path, save_invocation_attempts,
 ):
-    """Spend adds the discarded attempts; every count and the run list keep the returned one."""
-    _save_attempts(runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-4377', attempts=(
-        (0.5, _at(hours=2), _at(hours=2, minutes=5)),
-        (0.25, _at(hours=2, minutes=10), _at(hours=2, minutes=15)),
-        (1.25, _at(hours=2, minutes=20), _at(hours=2, minutes=30)),
-    ))
+    """Spend adds the discarded attempts; every count and the run list keep the returned one.
+
+    The run's cost is every attempt's, so section 2's records add up to
+    section 5's spend; its duration is the returned attempt's own.
+    """
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-4377', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=5)),
+            (0.25, _at(hours=2, minutes=10), _at(hours=2, minutes=15)),
+            (1.25, _at(hours=2, minutes=20), _at(hours=2, minutes=30)),
+        ),
+    )
     runs_db.seed_event(
         _at(hours=2, minutes=30), 'invocation_end', task_id='4377', role='merger',
         data=_invocation_end_payload(turns=45, model=FABLE),
@@ -869,7 +850,9 @@ def test_the_attempts_of_one_merger_invocation_are_one_run_costing_every_attempt
     assert len(rows) == 1
     run = rows[0]
     assert run.started_at == _at(hours=2, minutes=20)
-    assert run.cost_usd == 1.25
+    assert run.cost_usd == pytest.approx(2.0)
+    assert sum(r.cost_usd for r in rows) == pytest.approx(spend.total_usd)
+    assert run.duration_ms == 600_000
     assert run.turns == 45
     assert run.merge_outcome is not None
     assert run.merge_outcome.state == 'done'
@@ -877,7 +860,7 @@ def test_the_attempts_of_one_merger_invocation_are_one_run_costing_every_attempt
 
 
 def test_a_later_merger_runs_discarded_attempt_still_ends_this_runs_window(
-    runs_db, runs_db_path,
+    runs_db, runs_db_path, save_invocation_attempts,
 ):
     """A later merger run took the task over when its FIRST attempt started.
 
@@ -886,19 +869,23 @@ def test_a_later_merger_runs_discarded_attempt_still_ends_this_runs_window(
     run: the error this audit must never make (see the test above on a later
     merger on another model).
     """
-    _save_attempts(runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
-        (6.08, _at(hours=2), _at(hours=2, minutes=30)),
-    ))
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (6.08, _at(hours=2), _at(hours=2, minutes=30)),
+        ),
+    )
     runs_db.seed_event(
         _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
         data=_merge_finalized_payload(
             branch='4377', state='blocked', reason='merge conflict', generation=1,
         ),
     )
-    _save_attempts(runs_db_path, model='opus', task_id='4377', invocation_id='inv-opus', attempts=(
-        (0.4, _at(hours=3), _at(hours=3, minutes=25)),
-        (2.0, _at(hours=4), _at(hours=4, minutes=30)),
-    ))
+    save_invocation_attempts(
+        runs_db_path, model='opus', task_id='4377', invocation_id='inv-opus', attempts=(
+            (0.4, _at(hours=3), _at(hours=3, minutes=25)),
+            (2.0, _at(hours=4), _at(hours=4, minutes=30)),
+        ),
+    )
     runs_db.seed_event(
         _at(hours=3, minutes=30), 'merge_finalized', task_id='4377',
         data=_merge_finalized_payload(
@@ -912,6 +899,26 @@ def test_a_later_merger_runs_discarded_attempt_still_ends_this_runs_window(
     outcome = rows[0].merge_outcome
     assert outcome is not None
     assert outcome.state == 'blocked'
+
+
+def test_single_shot_runs_without_an_invocation_id_keep_their_own_cost(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """Rows with no invocation_id are each their own invocation, never pooled into one."""
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (0.75, _at(hours=2), _at(hours=2, minutes=5)),
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (1.5, _at(hours=3), _at(hours=3, minutes=5)),
+        ),
+    )
+
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert [r.cost_usd for r in rows] == [pytest.approx(0.75), pytest.approx(1.5)]
 
 
 # --- audit / render_markdown / render_json / main (report assembly and CLI) ---
