@@ -2255,7 +2255,8 @@ pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, cancel_reason, trigger_chain, predicate_recheck,
-predicate_verdict, filed_from_project, review_suggestions_not_filed
+predicate_verdict, filed_from_project, review_suggestions_not_filed,
+merge_carrier_hold
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
@@ -2331,8 +2332,16 @@ dict), machine-only and deliberately neither Tier-A blessed nor
 rejoins since the task last landed (plans/one-merge-request-per-task-prd.md
 D18, D19). Its writers are the recovered-merge owner, which stamps it; the
 rejoining workflow, which consumes the stamp; and `Scheduler.mark_done`,
-which resets it. Each writes the one key in merge mode. Authors must not
-write it. Operator meaning: `OPERATIONS.md` §"Restart rejoin".
+which resets it. Each writes in merge mode, and only `mark_done` writes
+another key in the same update: `merge_carrier_hold`, below. Authors must
+not write it. Operator meaning: `OPERATIONS.md` §"Restart rejoin".
+
+`merge_carrier_hold` is Tier-A blessed, with its one home in
+`shared/src/shared/merge_carrier_hold.py`. Only the literal `true` keeps the
+abandoned merge-deferred sweep off a hand-parked carrier. An operator or a
+skill sets it with `update_task`, and `Scheduler.mark_done` resets it to
+`false` at the done write. Operator meaning: `OPERATIONS.md` §"Abandoned
+merge-deferred members (task 4737)".
 
 `superseded_by` and `cancel_dispositions` are the cancel-with-children
 vocabulary (contract `plans/cancel-with-children-prd.md` §4.8). Their shapes

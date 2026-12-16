@@ -52,6 +52,9 @@ if TYPE_CHECKING:
         ProductionClock,
         ProductionEscalations,
         ProductionVerifier,
+        UnawaitedLanding,
+        UnawaitedLandingKind,
+        UnawaitedLandingSink,
         VerifyPort,
     )
     from orchestrator.merge_lane.post_merge_verify import (
@@ -167,6 +170,9 @@ _EXPORTS = _ExportTable({
     'ProductionClock': (_PORTS, 'ProductionClock'),
     'ProductionEscalations': (_PORTS, 'ProductionEscalations'),
     'DiscardingEscalations': (_PORTS, 'DiscardingEscalations'),
+    'UnawaitedLanding': (_PORTS, 'UnawaitedLanding'),
+    'UnawaitedLandingKind': (_PORTS, 'UnawaitedLandingKind'),
+    'UnawaitedLandingSink': (_PORTS, 'UnawaitedLandingSink'),
     'DiskGuardOutcome': (_TYPES, 'DiskGuardOutcome'),
     'EscalationRecord': (_TYPES, 'EscalationRecord'),
 })
@@ -207,6 +213,9 @@ __all__ = [
     'TRAIN_VERIFY_FAILED_REASON_PREFIX',
     'TRANSIENT_INFRA_REASON_PREFIX',
     'TRIVIAL_PASS_MAIN_RED_REASON_PREFIX',
+    'UnawaitedLanding',
+    'UnawaitedLandingKind',
+    'UnawaitedLandingSink',
     'VerifyPort',
     'WORKTREE_MISSING_REASON_PREFIX',
     'WaiterRecord',

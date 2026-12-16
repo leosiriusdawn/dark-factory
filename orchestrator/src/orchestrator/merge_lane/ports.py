@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
@@ -227,6 +228,56 @@ class _NullFinalizedSink:
 
 
 NULL_FINALIZED_SINK: MergeFinalizedSink = _NullFinalizedSink()
+
+
+class UnawaitedLandingKind(enum.StrEnum):
+    """How a single request no workflow awaits reached main (task 13019)."""
+
+    LANDED = 'landed'
+    """The request settled ``done``: this lane advanced main to ``merge_sha``."""
+    ALREADY_ON_MAIN = 'already_on_main'
+    """The request settled ``already_merged``: its work was found on main, and
+    this lane merged nothing, so it names no commit."""
+
+
+@dataclasses.dataclass(frozen=True)
+class UnawaitedLanding:
+    """One single request that reached main with no workflow awaiting its result."""
+
+    task_id: str
+    request_id: str
+    branch: str
+    """The full branch name, e.g. ``'task/4778'``."""
+    kind: UnawaitedLandingKind
+    merge_sha: str | None
+    """The commit main advanced to; set exactly when *kind* is ``LANDED``."""
+
+    def __post_init__(self) -> None:
+        if (self.kind is UnawaitedLandingKind.LANDED) != (self.merge_sha is not None):
+            raise ValueError(
+                f'an UnawaitedLanding names a merge_sha exactly when it LANDED; got '
+                f'kind={self.kind.value!r} with merge_sha={self.merge_sha!r}',
+            )
+
+
+class UnawaitedLandingSink(Protocol):
+    """Who hears that a single request no workflow awaits reached main (task 13019):
+    the harness's carrier-landing closer, which marks a parked carrier done.
+
+    Called from the request future's done-callback
+    (``merge_lane/intake_buffers.py::_tell_unawaited_landing``), so an
+    implementation never raises and never blocks.
+    """
+
+    def note_unawaited_landing(self, landing: UnawaitedLanding) -> None: ...
+
+
+class _NullUnawaitedLandingSink:
+    def note_unawaited_landing(self, landing: UnawaitedLanding) -> None:
+        """Hear nothing: the lane of a process with no task rows to settle."""
+
+
+NULL_UNAWAITED_LANDING_SINK: UnawaitedLandingSink = _NullUnawaitedLandingSink()
 
 
 class ContainmentPredicate(Protocol):

@@ -137,6 +137,7 @@ from orchestrator.background_service import (
     ManagedService,
 )
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
+from orchestrator.carrier_landing import CarrierLandingCloser
 from orchestrator.chain_telemetry import ChainTelemetry
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
 from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
@@ -12975,6 +12976,21 @@ class Harness:
         train_callback_factory = build_train_callback_factory(
             self.scheduler, self.git_ops, self.config,
         )
+        # Marks a parked carrier done when its unawaited request lands (task
+        # 13019). It holds the live delivered_checks and recovery_emission
+        # sub-models and reads them at settle time, so a config reload reaches
+        # it as it reaches the landed-outbox reconciles, which read their
+        # guards per call.
+        carrier_closer = CarrierLandingCloser(
+            tasks=self.scheduler,
+            git_ops=self.git_ops,
+            escalations=self._escalation_queue,
+            provenance_conflict_sink=self._provenance_conflict_sink,
+            schedule=self._schedule_coro_threadsafe,
+            project_root=str(self.config.project_root),
+            delivered_checks=self.config.delivered_checks,
+            recovery_emission=self.config.recovery_emission,
+        )
 
         self._merge_worker = SpeculativeMergeWorker(
             self.git_ops,
@@ -13010,6 +13026,7 @@ class Harness:
             merge_pool=self.config.merge_pool,
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
             timing=timing,
+            unawaited_landing_sink=carrier_closer,
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a

@@ -50,6 +50,7 @@ from shared.followup_hold_records import (
     FollowupHold,
     FollowupHolder,
 )
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
@@ -1809,6 +1810,11 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         FILED_FROM_PROJECT_KEY,
         # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.
         'review_suggestions_not_filed',
+        # A hand-parked carrier's hold (task 13019): an operator or skill parking a
+        # carrier writes it through update_task. Readers:
+        # orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task,
+        # and Scheduler.mark_done, which resets it to False at the done write.
+        MERGE_CARRIER_HOLD_KEY,
     }
 )
 

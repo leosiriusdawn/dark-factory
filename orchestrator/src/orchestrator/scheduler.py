@@ -52,6 +52,7 @@ from shared.mcp_envelope import (
     tool_error_text,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
@@ -1578,6 +1579,17 @@ def _row_declared_file_set(task: Mapping[str, Any]) -> frozenset[str]:
     return _declared_file_set(_row_files(task))
 
 
+def _landing_scoped_reset(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The one metadata update that resets what a landing ends; empty when nothing needs it."""
+    reset: dict[str, Any] = {}
+    cleared = MergeRejoinRecord().to_metadata()
+    if metadata.get(MERGE_REJOIN_METADATA_KEY, cleared) != cleared:
+        reset[MERGE_REJOIN_METADATA_KEY] = cleared
+    if carrier_held(metadata):
+        reset[MERGE_CARRIER_HOLD_KEY] = False
+    return reset
+
+
 def _psi_degradations(sample: PsiSample, cfg: PsiAdmissionConfig) -> dict[str, str]:
     """Map each degraded load component whose loss disables a LIVE gate arm
     to the operator-facing description of that loss.
@@ -2983,29 +2995,34 @@ class Scheduler:
         await self.set_task_status(
             task_id, TaskStatus.DONE, done_provenance=provenance,
         )
-        await self._clear_merge_rejoin(task_id)
+        await self._reset_landing_scoped_metadata(task_id)
 
-    async def _clear_merge_rejoin(self, task_id: str) -> None:
-        """Best-effort: a landing ends the rejoin bound's count, so reset the task's ``merge_rejoin`` record."""
-        cleared = MergeRejoinRecord().to_metadata()
+    async def _reset_landing_scoped_metadata(self, task_id: str) -> None:
+        """Best-effort: reset the metadata a landing ends, in one update.
+
+        A landing ends the rejoin bound's count, so a ``merge_rejoin`` record
+        goes back to the cleared record. It also ends a hand-parked carrier's
+        wait, so a ``merge_carrier_hold`` goes back to False (task 13019). A
+        task carrying neither gets no write. A raise or a refused write is
+        logged, never raised: the done write already stands.
+        """
+        reset: dict[str, Any] = {}
         try:
             task = await self.get_task(task_id)
-            stored = ((task or {}).get('metadata') or {}).get(MERGE_REJOIN_METADATA_KEY, cleared)
-            if stored == cleared:
+            reset = _landing_scoped_reset((task or {}).get('metadata') or {})
+            if not reset:
                 return
-            written = await self.update_task(
-                task_id, {MERGE_REJOIN_METADATA_KEY: cleared}, metadata_mode='merge',
-            )
+            written = await self.update_task(task_id, reset, metadata_mode='merge')
         except Exception:
             logger.warning(
-                'Task %s is done, but clearing its %s record raised',
-                task_id, MERGE_REJOIN_METADATA_KEY, exc_info=True,
+                'Task %s is done, but resetting its landing-scoped metadata %s raised',
+                task_id, sorted(reset) or '(row unread)', exc_info=True,
             )
             return
         if not written:
             logger.warning(
-                'Task %s is done, but clearing its %s record did not reach the store',
-                task_id, MERGE_REJOIN_METADATA_KEY,
+                'Task %s is done, but resetting its landing-scoped metadata %s did not '
+                'reach the store', task_id, sorted(reset),
             )
 
     async def get_status(self, task_id: str) -> str | None:

@@ -33,7 +33,14 @@ from orchestrator.merge_lane.pool_order import (
     order_pool,
     pick_next,
 )
-from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, MergeFinalizedSink
+from orchestrator.merge_lane.ports import (
+    NULL_FINALIZED_SINK,
+    NULL_UNAWAITED_LANDING_SINK,
+    MergeFinalizedSink,
+    UnawaitedLanding,
+    UnawaitedLandingKind,
+    UnawaitedLandingSink,
+)
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -269,6 +276,63 @@ def _tell_outcome(
     listener(request)
 
 
+_UNAWAITED_LANDING_KINDS = {
+    'done': UnawaitedLandingKind.LANDED,
+    'already_merged': UnawaitedLandingKind.ALREADY_ON_MAIN,
+}
+
+
+def _unawaited_landing(request: MergeRequest, fut: asyncio.Future[Any]) -> UnawaitedLanding | None:
+    """What *request*'s settled *fut* tells an :class:`UnawaitedLandingSink`, or None.
+
+    None for a train (its member callbacks own each member's done-write), for a
+    request a workflow awaits (the workflow owns its outcome), for a cancelled
+    or raised future, and for any outcome but a landing. A ``done`` with no
+    merge commit is logged, since its carrier is then never reported landed.
+    """
+    if isinstance(request, GroupMergeRequest) or request.awaited_by_workflow:
+        return None
+    if fut.cancelled() or fut.exception() is not None:
+        return None
+    outcome: MergeOutcome = fut.result()
+    kind = _UNAWAITED_LANDING_KINDS.get(outcome.status)
+    if kind is None:
+        return None
+    if kind is UnawaitedLandingKind.LANDED and not outcome.merge_sha:
+        logger.warning(
+            'Task %s: request %s settled done with no merge commit, so the '
+            'unawaited-landing sink is not told; its task is left as it was',
+            request.task_id, request.request_id,
+        )
+        return None
+    return UnawaitedLanding(
+        task_id=request.task_id,
+        request_id=request.request_id,
+        branch=request.branch.full_name,
+        kind=kind,
+        merge_sha=outcome.merge_sha if kind is UnawaitedLandingKind.LANDED else None,
+    )
+
+
+def _tell_unawaited_landing(
+    sink: UnawaitedLandingSink, request: MergeRequest, fut: asyncio.Future[Any],
+) -> None:
+    """Tell *sink* that *request*, which no workflow awaits, reached main (task 13019).
+
+    A done-callback: it logs and swallows any fault, so a broken sink never
+    disturbs the other callbacks on the same future.
+    """
+    try:
+        landing = _unawaited_landing(request, fut)
+        if landing is not None:
+            sink.note_unawaited_landing(landing)
+    except Exception:
+        logger.exception(
+            'Task %s: telling the unawaited-landing sink about request %s failed',
+            request.task_id, request.request_id,
+        )
+
+
 class MergeIntake:
     """The merger's per-lane buffers, the front-priority redispatch park and the
     two-layer suffix-conflict tracker over the buffered suffix.
@@ -299,6 +363,7 @@ class MergeIntake:
         task_priority: TaskPriorityLookup | None = None,
         finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
         on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
+        unawaited_landing_sink: UnawaitedLandingSink = NULL_UNAWAITED_LANDING_SINK,
         merge_pool: MergePoolConfig | None = None,
         now: Callable[[], float] = time.time,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
@@ -315,6 +380,9 @@ class MergeIntake:
         self._finalized_sink = finalized_sink
         # Task 11051: hears each request first sighted here once its outcome is delivered.
         self._on_outcome = on_outcome
+        # Task 13019: hears each request first sighted here that reached main
+        # with no workflow awaiting it.
+        self._unawaited_landing_sink = unawaited_landing_sink
         self._lanes = lanes
         self._lifecycle = lifecycle
         self._halt = halt
@@ -488,6 +556,9 @@ class MergeIntake:
                 functools.partial(notify_merge_finalized, self._finalized_sink, item),
             )
             item.result.add_done_callback(functools.partial(_tell_outcome, self._on_outcome, item))
+            item.result.add_done_callback(
+                functools.partial(_tell_unawaited_landing, self._unawaited_landing_sink, item),
+            )
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
