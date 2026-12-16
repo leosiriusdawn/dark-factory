@@ -12,6 +12,8 @@ or red in the global test command (``global_unit``), wherever a ``holding`` or
 ``holding_all`` test selects it. ``answers_by_tree`` answers each scanned tree
 from a table keyed by control tree name or member task name. ``stacked``
 runs a batch built on an unlanded head whose own verify is held on a remote.
+``submit_together`` enqueues requests as the harness does, all reaching the
+lane at once, so a cost-rule-sized batch is chosen from every one of them.
 """
 from __future__ import annotations
 
@@ -36,11 +38,12 @@ from _merge_lane_fakes import (
 )
 from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 from orchestrator.verify import VerifyResult
@@ -73,6 +76,7 @@ __all__ = [
     'scanning',
     'seed_scanned_trees',
     'stacked',
+    'submit_together',
 ]
 
 #: The failing test of every scene here.
@@ -239,6 +243,15 @@ async def stacked(
             label='the stacked batch verified locally', unresolved=waiting,
         )
         yield Stacked(run, release)
+
+
+async def submit_together(run: Running, events: EventStore, *requests: MergeRequest) -> None:
+    """Enqueue *requests* as ``Running.submit`` does, each writing its merge_queued and merge_finalized rows,
+    but hand them to the lane in one step: no await separates them, so the merger never picks one alone."""
+    staged: asyncio.Queue[Any] = asyncio.Queue()
+    for request in requests:
+        await enqueue_merge_request(staged, request, events)
+    run.put(*(staged.get_nowait() for _ in requests))
 
 
 def scan_rows(scene: RestartScene) -> list[dict[str, Any]]:

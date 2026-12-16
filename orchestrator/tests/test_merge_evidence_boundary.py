@@ -15,6 +15,8 @@ import dataclasses
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -56,18 +58,23 @@ from _scan_scene import (
     holding,
     holding_all,
     observations,
+    red_leg_on,
     red_of,
     red_result,
     scan_on,
     scan_rows,
+    scan_runner,
     scanning,
     stacked,
+    submit_together,
 )
+from _scripts_loader import load_script
 from shared.merge_evidence import Check, CheckKind
 from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.batch_state import ESCALATION_TASK_ID
 from orchestrator.merge_lane.culprit_scan import CheckStatus, FailureEvidence, TreeProblem, TreeRun
@@ -1127,3 +1134,142 @@ class TestRow49:
         assert outcomes['B2'].block_category is MergeBlockCategory.POST_MERGE_VERIFY
         assert chain_items(scene, 'B2') == []
         assert not any('B2.txt' in files for _owner, files, _seen in verifier.calls[1:])
+
+
+readout = load_script('merge_evidence_readout.py', '_merge_evidence_readout_beside_the_boundary_rows')
+
+_TYPE = Check(CheckKind.TYPE, 'orchestrator', None)
+_SIZED_AND_SCANNED = MergeEvidenceConfig(scan='on', fit_rates=False)
+_HEAD_FILES = frozenset({'H1.txt', 'H2.txt'})
+_STACKED_FILES = frozenset({'B1.txt', 'B2.txt'})
+_READOUT_SCENE = ('H1', 'H2', 'B1', 'B2', 'N1', 'N2', 'N3', 'N4')
+
+
+def _sections(out: str) -> dict[str, list[str]]:
+    """Each ``-- <title>`` section of the readout, with the lines under it."""
+    found: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in out.splitlines():
+        if line.startswith(readout.SECTION_PREFIX):
+            current = found.setdefault(line.removeprefix(readout.SECTION_PREFIX), [])
+        elif current is not None:
+            current.append(line)
+    return found
+
+
+def _a_minute_after_the_last_row(db: Path) -> datetime:
+    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
+        return datetime.fromisoformat(conn.execute('SELECT max(timestamp) FROM events').fetchone()[0]) + timedelta(
+            minutes=1,
+        )
+
+
+def _rows(scene: RestartScene, event_type: EventType) -> list[dict[str, Any]]:
+    return [row['data'] for row in scene.events('reader').fetch_events_after([event_type], 0, 100_000)]
+
+
+def _in_flight_trees(run: Running) -> list[frozenset[str]]:
+    """The request ids of each tree an in-flight entry verifies."""
+    return [
+        frozenset(member['request_id'] for member in entry['tree']['members'])
+        for entry in run.lane.snapshot()['entries'] if entry['tree'] is not None
+    ]
+
+
+def _queued(run: Running, request_id: str) -> bool:
+    return any(
+        entry['request_id'] == request_id and entry['state'] == 'queued' for entry in run.lane.snapshot()['entries']
+    )
+
+
+class TestTheReadoutOverALaneThatScansAndSizes:
+    """σ3 and β2 on one lane, read back through scripts/merge_evidence_readout.py.
+
+    The cost rule sizes every batch. The head pair H1, H2 verifies on a held
+    remote, red on module orchestrator's type-check leg through H2; the stacked
+    pair B1, B2 verifies locally, held. The red head tears the stacked verify
+    down and is scanned on its TYPE check: H2 is convicted and H1 cleared.
+    While the scan runs B1, B2 verify again (held) and N1, N2 take the other
+    permit, so the merger waits for a permit with H1, N3 and N4 waiting: H1
+    rides the next batch with the new N3, N4 and lands as cleared.
+    """
+
+    async def test_every_section_prints_from_the_scene_rows(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene = deep_scene(tmp_path, chain_cap=12, merge_evidence=_SIZED_AND_SCANNED)
+        reqs = await _requests(scene, *_READOUT_SCENE)
+        ids = _ids(reqs)
+        every = list(reqs.values())
+        head_entered, release_head = asyncio.Event(), asyncio.Event()
+        remote = TreeKeyedRemote(
+            'ahead-host', scene.config.project_root, verdict=red_leg_on(Leg.TYPE, 'H2'),
+            hold=lambda files: files >= _HEAD_FILES and not files & _STACKED_FILES,
+            release=release_head, entered=head_entered,
+        )
+        local = HoldingTreeVerifier(red_leg_on(Leg.TYPE, 'H2'), hold=lambda files: files >= _STACKED_FILES)
+        runner = scan_runner(scene, 'H2', check=_TYPE)
+        runner.hold = asyncio.Event()
+        intake = scene.events('intake')
+        async with scanning(
+            scene, local, runner, merge_evidence=_SIZED_AND_SCANNED, speculation_depth=2, remote_runners=[remote],
+        ) as run:
+            await submit_together(run, intake, reqs['H1'], reqs['H2'])
+            await run.run.reaches(head_entered, label="the head pair's verify held on the remote", unresolved=every)
+            await submit_together(run, intake, reqs['B1'], reqs['B2'])
+            await run.run.reaches(local.entered, label="the stacked pair's verify held locally", unresolved=every)
+            # B1, B2 verify again on whichever host is free once the head's is done: hold it on both.
+            remote.hold, remote.release = (lambda files: files >= _STACKED_FILES), local.release
+            release_head.set()
+            await run.run.reaches(runner.entered, label='the head batch in scan', unresolved=every)
+            await run.run.until(
+                lambda: frozenset({ids['B1'], ids['B2']}) in _in_flight_trees(run),
+                label='B1, B2 verifying again on main', unresolved=every,
+            )
+            await submit_together(run, intake, reqs['N1'], reqs['N2'])
+            await run.run.until(
+                lambda: any(ids['N1'] in tree for tree in _in_flight_trees(run)), label='N1, N2 hold the other permit',
+                unresolved=every,
+            )
+            await submit_together(run, intake, reqs['N3'], reqs['N4'])
+            await run.run.until(
+                lambda: _queued(run, ids['N3']) and _queued(run, ids['N4']), label='N3, N4 waiting',
+                unresolved=every,
+            )
+            runner.hold.set()
+            await run.run.until(lambda: len(scan_rows(scene)) == 1, label='the scan applied', unresolved=every)
+            local.release.set()
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == {**dict.fromkeys(_READOUT_SCENE, 'done'), 'H2': 'blocked'}
+        cancels = _rows(scene, EventType.merge_verify_cancelled)
+        assert ('cascade', 2) in [(row['cause'], row['batch_size']) for row in cancels]
+        assert _landed_kinds(scene, reqs)['H1'] == 'cleared'
+        assert chain_items(scene, 'H1')[-1] == 3
+
+        db = scene.events_db
+        out = _sections(_run_readout(db, capsys))
+        assert [title for title in out] == [section.title for section in readout.SECTIONS]
+        for title, lines in out.items():
+            assert lines, title
+            assert not [line for line in lines if line.endswith(' rows yet')], (title, lines)
+
+        (scan,) = scan_rows(scene)
+        scanned = {(s['check']['kind'], s['check']['module']) for tree in scan['trees'] for s in tree['statuses']}
+        assert scanned == {('type', 'orchestrator')}
+        assert scan['verdict']['members'] == {ids['H1']: 'cleared', ids['H2']: 'culprit'}
+        assert out['red batches'][:2] == ['  by scan outcome:', '    attributed: 1']
+
+        chained = [row for row in _rows(scene, EventType.merge_verify) if row['chain_items'] >= 2]
+        assert len(chained) >= 3
+        assert {row['chain_depth_reason']['basis'] for row in chained} == {'cost_rule'}
+        plans = [row for row in _rows(scene, EventType.merge_observation) if row['rule_plan'] is not None]
+        assert out['rates'][-1] == f'  from {len(plans)} plans'
+        assert 'cleared' in {row['kind'] for row in batch_rows(scene, 'landed')}
+
+
+def _run_readout(db: Path, capsys: pytest.CaptureFixture[str]) -> str:
+    code = readout.main(['--db', str(db), '--window', '1d'], now=_a_minute_after_the_last_row(db))
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    return captured.out
