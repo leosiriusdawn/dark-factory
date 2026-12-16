@@ -187,7 +187,12 @@ async def test_no_required_servers_means_no_mcp_watch_reads(tmp_path: Path) -> N
         calls.append((config_dir, session_id))
         return read_transcript_records(config_dir, session_id)
 
-    with patch('shared.cli_invoke.read_transcript_records', side_effect=spy):
+    # count_transcript_turns reads through the same module global, so it is
+    # stubbed to keep every spied call a direct read_transcript_records one.
+    with (
+        patch('shared.cli_invoke.read_transcript_records', side_effect=spy),
+        patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+    ):
         result = await _watch(
             tmp_path,
             _first_start_failing(),

@@ -39,6 +39,7 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
+from shared.mcp_connect_status import FailedMcpServer, mcp_connect_report
 from shared.proc_group import (
     LeaderPidfd,
     open_leader_pidfd,
@@ -1609,6 +1610,10 @@ class TranscriptWatch:
     ``startup_grace_secs``, it replaces that as the pre-turn-1 bound once the
     transcript proves startup completed (C5); None, or a value equal to the
     grace, keeps today's behaviour.
+
+    ``required_mcp_servers`` are the servers whose connect failure, reported
+    in THIS process's transcript, ends the run (``MCP_CONNECT_FAILED``);
+    empty turns the MCP watch off.
     """
 
     session_id: str | None = None
@@ -1617,6 +1622,7 @@ class TranscriptWatch:
     working_idle_secs: float | None = None
     absolute_cap_secs: float | None = None
     server_error_startup_grace_secs: float | None = None
+    required_mcp_servers: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         require_non_negative_bound('TranscriptWatch.startup_grace_secs', self.startup_grace_secs)
@@ -3571,7 +3577,10 @@ async def run_cli_subprocess(
     WORKING regime past *timeout_seconds* while the transcript keeps
     advancing.  Its *server_error_startup_grace_secs*, when set, extends the
     STARTUP regime past *startup_grace_secs* for a session whose transcript
-    proves startup completed.
+    proves startup completed.  Its *required_mcp_servers*, when non-empty, arm
+    an MCP watch that ends the run as soon as this process's transcript
+    reports one of them failed to connect (``mcp_connect_report``), whatever
+    the turn count, until this process's delta or first turn settles it.
     """
     require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
@@ -3680,6 +3689,12 @@ async def run_cli_subprocess(
             unreadable_escape_fired = False
             # The pre-turn-1 bound in force; the C5 extension may replace it once.
             startup_regime, startup_bound_secs = watch.startup_bound(startup_complete=None)
+            # The MCP watch (task 14083): armed until this process's own
+            # deferred_tools_delta or first assistant turn settles its connect
+            # outcome; independent of seen_turn, because a resumed session's
+            # earlier turns latch that on the first read.
+            mcp_watching = bool(watch.required_mcp_servers and config_dir and session_id)
+            mcp_failure: tuple[FailedMcpServer, ...] = ()
 
             # No `input=`: stdin was pre-materialized as a real fd before spawn
             # (task 3147), so communicate() performs reads only.  That also keeps
@@ -3688,12 +3703,13 @@ async def run_cli_subprocess(
             comm_task = asyncio.ensure_future(proc.communicate())
 
             # ── INVARIANT (task 3925): every transcript read below is OFF-LOOP ─
-            # THE authoritative statement of this invariant.  The five call
+            # THE authoritative statement of this invariant.  The six call
             # sites below point back here with one-liners instead of restating
             # it; keep it that way — duplicated prose drifts independently.
             #
-            # WHAT.  All five transcript reads in run_cli_subprocess (the two
-            # watchdog polls in this loop, the startup-completion read at its
+            # WHAT.  All six transcript reads in run_cli_subprocess (the two
+            # watchdog polls in this loop, the MCP-watch read after them, the
+            # startup-completion read at its
             # startup-kill site, the one-shot re-read in the except-TimeoutError
             # handler, and the normal-exit read after it) go through
             # `await asyncio.to_thread(...)`.
@@ -3708,7 +3724,7 @@ async def run_cli_subprocess(
             # The deliberate COUNTER-example is the `archive_task_transcripts`
             # hook in workflow.py's `_invoke` finally, kept synchronous on
             # purpose: it is a WRITE whose in-flight transcripts a cancellation
-            # point would lose.  These five are side-effect-free READS, so that
+            # point would lose.  These six are side-effect-free READS, so that
             # argument does not transfer.
             #
             # HOW TO SPELL IT.  Bare positional reference —
@@ -3734,7 +3750,7 @@ async def run_cli_subprocess(
             # logged at warning past _WATCHDOG_SLOW_READ_WARN_SECS.  A dedicated
             # ThreadPoolExecutor for transcript reads was considered and NOT
             # adopted: a small private pool trades contention with unrelated
-            # offloads for contention among these five reads (the normal-exit one
+            # offloads for contention among these six reads (the normal-exit one
             # is paid by every completing agent) and adds a process-global pool
             # with no shutdown path.  Revisit if that warning ever fires.
             while True:
@@ -3782,8 +3798,11 @@ async def run_cli_subprocess(
                         else idle_bound
                     )
                     time_to_abs_cap = max(0.0, absolute_cap_secs - elapsed)
+                    working_poll = (
+                        _WATCHDOG_POLL_SECS if mcp_watching else _WATCHDOG_WORKING_POLL_SECS
+                    )
                     poll = max(
-                        min(_WATCHDOG_WORKING_POLL_SECS, time_to_idle_kill, time_to_abs_cap),
+                        min(working_poll, time_to_idle_kill, time_to_abs_cap),
                         _WATCHDOG_MIN_POLL_SECS,
                     )
                 else:
@@ -3872,8 +3891,25 @@ async def run_cli_subprocess(
                             last_progress_turns = n
                             last_progress_monotonic = time.monotonic()
 
+                if mcp_watching:
+                    # mcp_watching is only armed with both set.
+                    assert config_dir is not None and session_id is not None
+                    # OFF-LOOP — see the task-3925 INVARIANT block above this loop.
+                    _read_started = time.monotonic()
+                    records = await asyncio.to_thread(read_transcript_records, config_dir, session_id)
+                    report = mcp_connect_report(
+                        records or [], required=watch.required_mcp_servers, since=spawned_at
+                    )
+                    _warn_if_transcript_read_slow(
+                        time.monotonic() - _read_started, 'mcp-connect watch', model
+                    )
+                    if report.failed_required:
+                        mcp_failure = report.failed_required
+                    elif report.settled:
+                        mcp_watching = False
+
                 # ── Completion re-check (task 3925) ─────────────────────────
-                # The two reads above are `await`s — a yield point that did NOT
+                # The reads above are `await`s — a yield point that did NOT
                 # exist while they were synchronous.  comm_task can therefore now
                 # transition to done WHILE a read is in flight (and a read can be
                 # slow — see the EXECUTOR DEPENDENCY note above).  Falling through
@@ -3893,6 +3929,25 @@ async def run_cli_subprocess(
                     break
 
                 elapsed = time.monotonic() - watchdog_start
+                if mcp_failure:
+                    # Checked before the startup-grace kill: a required server
+                    # that failed to connect is the more specific cause.
+                    logger.warning(
+                        'Required MCP server(s) failed to connect after %.1fs: %s: '
+                        'model=%s — cancelling comm_task and killing',
+                        elapsed,
+                        ', '.join(f'{s.name} ({s.error_code})' for s in mcp_failure),
+                        model,
+                    )
+                    await _cancel_and_reap(comm_task)
+                    raise _WatchdogKilled(
+                        WatchdogKill(
+                            KillRegime.MCP_CONNECT_FAILED,
+                            None,
+                            elapsed,
+                            failed_mcp_servers=mcp_failure,
+                        )
+                    )
                 # Re-derive fresh (not the top-of-loop value) so a seen_turn
                 # transition earlier in THIS iteration is reflected immediately.
                 extension_engaged = (
@@ -4067,7 +4122,8 @@ async def run_cli_subprocess(
                 stderr=stderr_text,
                 returncode=proc.returncode if proc.returncode is not None else 1,
                 duration_ms=duration_ms,
-                timed_out=True,
+                timed_out=kill.regime.is_time_bound,
+                failed_mcp_servers=kill.failed_mcp_servers,
                 proc_tree=proc_tree,
                 transcript_turns=(
                     None if killed_records is None else _assistant_turn_count(killed_records)

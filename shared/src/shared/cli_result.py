@@ -8,7 +8,7 @@ predicates read one: ``is_zero_output_timeout``, ``is_timed_out_with_progress``,
 ``is_resume_rejected`` and ``classify_cap_kill``.
 
 A leaf: it imports only ``shared.process_cost``, ``shared.vllm_bridge_route``,
-``shared.cost_store`` and the standard library, so ``shared.invocation_outcome``
+``shared.cost_store``, ``shared.mcp_connect_status`` and the standard library, so ``shared.invocation_outcome``
 and ``shared.agent_failure`` can build on it without importing
 ``shared.cli_invoke`` (``shared/tests/test_cli_invoke_layering.py``).
 """
@@ -23,6 +23,7 @@ from enum import StrEnum
 from typing import Any, TypeGuard
 
 from shared.cost_store import CapReason
+from shared.mcp_connect_status import FailedMcpServer
 from shared.process_cost import ProcessCostBasis, derive_process_cost
 from shared.vllm_bridge_route import BridgeSettings
 
@@ -359,6 +360,10 @@ class SubprocessResult:
     """The model round-trips this process made, the quantity ``--max-turns``
     bounds; None when unknown. Definition:
     ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
+    failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
+    """The required MCP servers this process's transcript reported failed to
+    connect. Only an ``MCP_CONNECT_FAILED`` watchdog kill sets it
+    (``shared/src/shared/watchdog_bounds.py::KillRegime``)."""
 
 
 def is_zero_output_timeout(result: AgentResult) -> bool:
