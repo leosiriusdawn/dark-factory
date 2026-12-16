@@ -157,19 +157,18 @@ class TestWireContract:
         assert wire == {s.value for s in AttemptState}
 
     def test_view_values_validate_into_the_wire_model(self):
+        """No ValidationError is the whole claim; the escalation suite drives the real projection
+        (escalation/tests/test_task_runtime_state_tool.py::TestQueuedWorkFacet)."""
         scene = _Scene()
         view = scene.view()
         assert view is not None
         for built_on in view.built_on:
-            wire = BuiltOnAttempt(
-                task_id=built_on.task_id,
-                attempt=built_on.attempt,
-                kind=built_on.kind,
-                state=built_on.state.value,
-            )
-            assert (wire.task_id, wire.attempt, wire.kind, wire.state) == (
-                built_on.task_id, built_on.attempt, built_on.kind, built_on.state.value,
-            )
+            BuiltOnAttempt.model_validate({
+                'task_id': built_on.task_id,
+                'attempt': built_on.attempt,
+                'kind': built_on.kind,
+                'state': str(built_on.state),
+            })
 
 
 class _LockTable:

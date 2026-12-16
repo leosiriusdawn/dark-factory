@@ -327,3 +327,42 @@ class TestQueuedWorkFacet:
         assert degraded['loops'] is None
         assert 'wire-contract violation' in degraded['error']
         assert healthy == _POOLED_EXPECTED
+
+    async def test_a_real_queued_work_view_projects_onto_the_wire(self, tmp_path: Path):
+        """The orchestrator's own view, not a stand-in, passes the projection unchanged."""
+        from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
+        from orchestrator.lock_table import Edge
+        from orchestrator.queued_work_view import queued_work_view
+        from orchestrator.workflow_types import WorkflowState
+        from shared.scheduler_state import HolderRoles
+
+        register = AttemptRegister()
+        sealed = register.create('41', AttemptOrigin.CLAIM)
+        register.seal(sealed)
+        working = register.create('40', AttemptOrigin.CLAIM)
+        mine = register.create('7', AttemptOrigin.CLAIM)
+        facet = queued_work_view(
+            '7',
+            phase=WorkflowState.MERGE,
+            attempts=register,
+            edges=(
+                Edge(attempt=mine, built_on=sealed, kind=EdgeKind.LOCK),
+                Edge(attempt=mine, built_on=working, kind=EdgeKind.DEPENDENCY),
+            ),
+            holder_roles={'f.py': HolderRoles(writers=('7',), sealed=('41',))},
+            held_keys=('f.py',),
+        )
+        entry = types.SimpleNamespace(**{**vars(_NON_POOLED_ENTRY), 'queued_work': facet})
+        harness = types.SimpleNamespace(task_runtime_snapshot=lambda: [entry])
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=harness)
+        result = await _call_get_task_runtime_state(server)
+        edges = [
+            {'task_id': '41', 'attempt': sealed.serial, 'kind': 'lock', 'state': 'sealed'},
+            {'task_id': '40', 'attempt': working.serial, 'kind': 'dependency', 'state': 'working'},
+        ]
+        assert result['tasks'][0]['queued_work'] == {
+            'built_on': edges,
+            'sealed_holders': {'f.py': ['41']},
+            'merge_entry_wait': edges,
+        }
+        assert result['tasks'][0]['error'] is None
