@@ -150,7 +150,6 @@ from orchestrator.verify_spec_shared import (
     VerifyCommand,
     apply_spec_to_host_config,
     canonical_json,
-    global_verify_command_for,
     module_config_from_command,
 )
 
@@ -397,15 +396,17 @@ class MergeVerifySpec:
                           laptop config's (possibly narrower) default.
     merge_verify_breadth   : 'scoped' | 'full' breadth of the merge gate (fix a,
                           task 2822) — same rationale.
-    global_verify_command  : the project's global full-gate commands, sourced by
-                          build_merge_verify_spec ONLY when module_configs is
-                          empty (a zero-module-config project, e.g. reify). It is
-                          applied onto the reconstructed remote config in
-                          run_merge_verify_on_worktree so the remote runs the
-                          SAME gate as local instead of its own (possibly stale)
-                          config globals — the fidelity fix for INV-1 (task 2883,
-                          incident 966f23a6). None when module_configs is
-                          non-empty (per-module verify_commands drive the gate).
+    global_verify_command  : the dispatcher's three global commands, set by
+                          build_merge_verify_spec on every spec (task 7467).
+                          Applied over the remote host's own, so every route
+                          that reads globals runs the dispatcher's: the
+                          force_workspace call, and the zero-module fallback and
+                          tail (INV-1, task 2883). All three empty is the
+                          explicit 'none', so the remote meets INV-1's
+                          merge_no_evidence loud-fail where the dispatcher does.
+                          None (a pre-7467 dispatcher or a hand-built spec)
+                          keeps the host's. RemoteRunner's cache planning
+                          includes its set legs as module:__global__ units.
     verify_cold_preprovision_command : the project's cold-worktree pre-provision
                           command, which verify.py::_preprovision_shared_venv
                           runs before the gather. Applied by
@@ -449,9 +450,8 @@ class MergeVerifySpec:
     # build_merge_verify_spec.
     merge_verify_workspace: bool = False
     merge_verify_breadth: str = "scoped"
-    # INV-1, task 2883 — the global full-gate commands for a zero-module-config
-    # project, shipped so the remote runs the SAME gate as local. Narrow default
-    # None matches every existing spec (module_configs non-empty → not sourced).
+    # Task 7467 — the dispatcher's globals, set on every spec; all empty clears
+    # the host's. None (a pre-7467 or hand-built spec) keeps the host's own.
     global_verify_command: VerifyCommand | None = None
     # Task 6127 — the dispatcher's pre-provision command; '' keeps the host's.
     verify_cold_preprovision_command: str = ''
@@ -637,7 +637,7 @@ def build_merge_verify_spec(
         # boundary; the remote host applies these over its own (laptop) config.
         merge_verify_workspace=config.merge_verify_workspace,
         merge_verify_breadth=config.merge_verify_breadth,
-        global_verify_command=global_verify_command_for(config, verify_commands),
+        global_verify_command=VerifyCommand.from_config_globals(config),
         verify_cold_preprovision_command=config.verify_cold_preprovision_command,
         scope_cargo=_carried_scope_cargo(config, module_configs),
         merge_config_only_full_gate_globs=tuple(config.git.merge_config_only_full_gate_globs),
