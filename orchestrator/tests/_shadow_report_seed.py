@@ -450,7 +450,7 @@ async def rendered(
     """The full report's text over *project*'s *shape* cells, as ``eval-shadow report --shape`` prints it.
 
     The price sheet is the one the CLI would read: under conftest's absent
-    ORCH_EVAL_PRICE_SHEET pin, none.
+    ORCH_EVAL_PRICE_SHEET pin, none; and, as there, only for the implementer shape.
     """
     # Imported here so a module that only seeds never loads the report stack.
     from shared.config_models import UsageCapConfig
@@ -460,12 +460,14 @@ async def rendered(
     from orchestrator.evals.shadow_cell_pricing import PurchaseRules
     from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
 
-    path = price_sheet_path(os.environ)
-    pricing = AllInPricing(
-        sheet=load_price_sheet(path),
-        rules=PurchaseRules(frozenset(), UsageCapConfig(), frozenset()),
-        path=path,
-    )
+    pricing = None
+    if shape is ShadowShape.IMPLEMENTER:
+        path = price_sheet_path(os.environ)
+        pricing = AllInPricing(
+            sheet=load_price_sheet(path),
+            rules=PurchaseRules(frozenset(), UsageCapConfig(), frozenset()),
+            path=path,
+        )
     report = await read_full_report(
         project.db_path, project_id=PROJECT_ID, shapes=(shape,), candidate=candidate,
         control=control, n_min=n_min, window=window, pricing=pricing,

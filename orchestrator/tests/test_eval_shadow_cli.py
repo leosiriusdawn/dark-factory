@@ -924,6 +924,17 @@ def test_a_malformed_sheet_exits_non_zero_naming_the_file_and_field(project, tmp
     assert 'shadow-eval report' not in result.output
 
 
+def test_a_report_without_the_implementer_shape_never_reads_the_sheet(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+    sheet = all_in_seed.write_sheet_file(tmp_path, verify_usd_per_hour=-1)
+
+    result = _report('--config', config, '--shape', 'architect', '--price-sheet', str(sheet))
+
+    assert 'shadow-eval report' in result.output, result.output
+    assert 'verify_usd_per_hour' not in result.output
+    assert 'all-in cost per finished task' not in result.output
+
+
 def test_the_json_form_carries_the_all_in_object_and_validates(project, tmp_path):
     config = _all_in_config(tmp_path, project)
     sheet = all_in_seed.write_sheet_file(tmp_path)

@@ -108,7 +108,8 @@ async def _full(
 ) -> FullShadowReport:
     return await read_full_report(
         project.db_path, project_id=PROJECT_ID, shapes=shapes, candidate=candidate,
-        control=control, n_min=_N_MIN, window=window, pricing=_PRICING,
+        control=control, n_min=_N_MIN, window=window,
+        pricing=_PRICING if ShadowShape.IMPLEMENTER in shapes else None,
     )
 
 
@@ -195,6 +196,25 @@ class TestComposition:
     async def test_the_steward_shape_is_refused_as_no_phase_shape(self, project):
         with pytest.raises(UnsupportedShapeError):
             await _full(project, shapes=(ShadowShape.STEWARD,))
+
+    @pytest.mark.asyncio
+    async def test_pricing_is_required_exactly_with_the_implementer_shape(self, project):
+        with pytest.raises(ValueError, match='pricing is required'):
+            await read_full_report(
+                project.db_path, project_id=PROJECT_ID, shapes=(ShadowShape.IMPLEMENTER,), candidate=None,
+                control=CTL, n_min=_N_MIN, pricing=None,
+            )
+        with pytest.raises(ValueError, match='pricing is required'):
+            await read_full_report(
+                project.db_path, project_id=PROJECT_ID, shapes=(ShadowShape.ARCHITECT,), candidate=None,
+                control=CTL, n_min=_N_MIN, pricing=_PRICING,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_report_without_the_implementer_shape_has_no_all_in_section(self, project):
+        report = await _full(project, shapes=(ShadowShape.ARCHITECT,))
+
+        assert report.all_in is None
 
 
 def _title_positions(text: str, titles: list[str]) -> list[int]:

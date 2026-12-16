@@ -119,7 +119,7 @@ async def read_full_report(
     candidate: str | None,
     control: str | None,
     n_min: int,
-    pricing: AllInPricing,
+    pricing: AllInPricing | None,
     window: CellWindow | None = None,
 ) -> FullShadowReport:
     """Report *project_id*'s cells of every shape in *shapes*, in ShadowShape order.
@@ -127,13 +127,20 @@ async def read_full_report(
     *candidate* keeps that candidate's lines, comparisons and completeness
     rows; *control* names the control arm (``shadow_eval.control``); *window*
     restricts every cell and skip read; *pricing* prices the implementer
-    shape's all-in section. A shape with no report rule (the steward) raises
-    UnsupportedShapeError before anything is read.
+    shape's all-in section, and is None exactly when that shape is not
+    requested, so a report without it never reads a price sheet. A shape with
+    no report rule (the steward) raises UnsupportedShapeError before anything
+    is read.
     """
     requested = set(shapes)
     ordered = [shape for shape in ShadowShape if shape in requested]
     for shape in ordered:
         shape_rule(shape)
+    if (pricing is None) == (ShadowShape.IMPLEMENTER in requested):
+        raise ValueError(
+            'read_full_report: pricing is required exactly when the implementer shape is requested '
+            f'(shapes={sorted(shape.value for shape in ordered)}, pricing={pricing!r})'
+        )
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
     store = RunStore(db_path)
@@ -142,6 +149,7 @@ async def read_full_report(
     for shape in ordered:
         every_arm = read_shape_cells(store, project_id, shape, None, window=window)
         if shape is ShadowShape.IMPLEMENTER:
+            assert pricing is not None
             all_in = build_all_in(every_arm, control=control, candidate=candidate, pricing=pricing)
         report = await summarise_against_production(
             every_arm.only(candidate), db_path=db_path, project_id=project_id, n_min=n_min,

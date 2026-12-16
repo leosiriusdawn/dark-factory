@@ -807,7 +807,9 @@ def eval_shadow_report_cmd(config, shape, candidate, window, price_sheet, as_jso
             report = asyncio.run(read_full_report(
                 db_path, project_id=project_id, shapes=shapes, candidate=candidate,
                 control=config.shadow_eval.control, n_min=n_min, window=window,
-                pricing=_all_in_pricing(config, price_sheet),
+                pricing=(
+                    _all_in_pricing(config, price_sheet) if ShadowShape.IMPLEMENTER in shapes else None
+                ),
             ))
             rendered = render_full_text(report)
     except RunsDbMissingError as e:
@@ -823,7 +825,8 @@ def eval_shadow_report_cmd(config, shape, candidate, window, price_sheet, as_jso
 def _all_in_pricing(config, price_sheet):
     """The price sheet at *price_sheet* (else its default location) and the config's purchase rules.
 
-    A sheet that cannot be located or read is refused naming the file and
+    Read only for a report that includes the implementer shape, the one whose
+    all-in section uses it. A sheet that cannot be located or read is refused naming the file and
     field, never read as missing.
     """
     from orchestrator.evals.price_sheet import PriceSheetError, load_price_sheet, price_sheet_path
