@@ -1278,7 +1278,7 @@ def _run_readout(db: Path, capsys: pytest.CaptureFixture[str]) -> str:
 
 _M = 'orchestrator/tests/test_merge_evidence_boundary.py'
 _SCANS = f'{_M}::TestUnstackedScanVerdicts::test_each_member_ends_as_the_row_says'
-_STACKED = f'{_M}::TestStackedScans'
+_STACKED_SCANS = f'{_M}::TestStackedScans'
 _OBSERVATION = 'orchestrator/tests/test_merge_queue_observation.py'
 _ENGINE = 'orchestrator/tests/test_culprit_scan.py::TestRunScan'
 _SCAN = 'orchestrator/tests/test_merge_queue_scan.py'
@@ -1322,14 +1322,14 @@ ROWS: dict[int, tuple[str, ...]] = {
     ),
     10: (f'{_SCANS}[row10_a_test_that_cannot_run_on_the_root]',),
     11: (
-        f'{_STACKED}::test_row11_the_work_ahead_fails_and_every_member_is_released',
+        f'{_STACKED_SCANS}::test_row11_the_work_ahead_fails_and_every_member_is_released',
         f'{_ENGINE}::test_the_work_ahead_fails',
     ),
-    12: (f'{_STACKED}::test_row12_a_request_released_twice_verifies_alone',),
+    12: (f'{_STACKED_SCANS}::test_row12_a_request_released_twice_verifies_alone',),
     13: (f'{_SCANS}[row13_main_is_red]',),
-    14: (f'{_STACKED}::test_row14_part_of_the_failure_is_the_bases',),
+    14: (f'{_STACKED_SCANS}::test_row14_part_of_the_failure_is_the_bases',),
     15: (
-        f'{_STACKED}::test_row15_a_stacked_culprit_is_blocked_from_the_root_plus_itself',
+        f'{_STACKED_SCANS}::test_row15_a_stacked_culprit_is_blocked_from_the_root_plus_itself',
         f'{_ENGINE}::test_a_stacked_member_runs_on_the_root_plus_itself',
     ),
     16: (f'{_SCANS}[row16_nothing_reproduces]', f'{_ENGINE}::test_nothing_reproduces_on_the_tip'),
