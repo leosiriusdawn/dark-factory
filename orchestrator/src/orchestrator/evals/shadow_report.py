@@ -51,12 +51,15 @@ from orchestrator.shadow_types import CostBasis, ShadowShape
 
 __all__ = [
     'AllSettled',
-    'CostPerUsable',
+    'CellTime',
+    'CostPerOutcome',
+    'IterationsPerStep',
     'LineKey',
     'LineTag',
     'ReportLine',
     'RunsDbMissingError',
     'ShadowReport',
+    'is_underpowered',
     'read_shadow_report',
     'render_text',
     'underpowered_wording',
@@ -68,9 +71,9 @@ _UNMEASURED_FIGURE = 'unmeasured'
 _COLUMN_GAP = '  '
 _COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
-    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]',
+    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]', 'pair var',
     '$/usable cand', '$/usable inc', 'abandoned $', 'credits/usable cand', 'credits/usable inc',
-    'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
+    'terminal_kind', 'landed unmod/adapt/np/fail', 'iter/step', 'active min', 'waited min', 'tags',
 )
 _ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
@@ -80,9 +83,11 @@ _ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usab
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
 _LEG_ONE_PREFIX = 'leg1_'
+_SECONDS_PER_MINUTE = 60.0
 
 
 class LineTag(StrEnum):
+    CONTROL = 'CONTROL'
     UNDERPOWERED = 'UNDERPOWERED'
     RESULT_MISSING = 'result_missing'
     LANDED_TESTS_UNREADABLE = 'landed_tests_unreadable'
@@ -109,18 +114,18 @@ class LineKey:
 
 
 @dataclass(frozen=True)
-class CostPerUsable:
-    """One side's spend per usable outcome; its dollars are imputed exactly when its basis says so."""
+class CostPerOutcome:
+    """One side's spend per outcome (usable, or planned on an architect line); its dollars are imputed exactly when its basis says so."""
 
-    usd_per_usable: float | None
-    credits_per_usable: float | None
+    usd_per_outcome: float | None
+    credits_per_outcome: float | None
     cost_basis: CostBasis
 
     def __post_init__(self) -> None:
-        if self.credits_per_usable is not None and not self.cost_basis.imputes_dollars:
+        if self.credits_per_outcome is not None and not self.cost_basis.imputes_dollars:
             raise ValueError(
-                f'CostPerUsable: a {self.cost_basis.value} side meters dollars, never credits '
-                f'(got credits_per_usable={self.credits_per_usable!r})'
+                f'CostPerOutcome: a {self.cost_basis.value} side meters dollars, never credits '
+                f'(got credits_per_outcome={self.credits_per_outcome!r})'
             )
 
     @property
@@ -129,9 +134,9 @@ class CostPerUsable:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            'usd_per_usable': self.usd_per_usable,
+            'usd_per_outcome': self.usd_per_outcome,
             'usd_imputed': self.usd_imputed,
-            'credits_per_usable': self.credits_per_usable,
+            'credits_per_outcome': self.credits_per_outcome,
             'cost_basis': self.cost_basis.value,
         }
 
@@ -169,6 +174,56 @@ class AllSettled:
             'usable_rate': self.rate,
         }
 
+@dataclass(frozen=True)
+class IterationsPerStep:
+    """Implementer iterations per plan step over a line's readable settled cells that had a plan.
+
+    ``ratio`` is a ratio of sums, so a long plan weighs more than a short
+    one; ``max`` is the largest single cell's ratio.
+    """
+
+    cells: int
+    ratio: float
+    max: float
+
+    @classmethod
+    def of(cls, scored: Iterable[ScoredCell]) -> IterationsPerStep | None:
+        planned = [r.metrics for r in scored if r.metrics.plan_steps > 0]
+        if not planned:
+            return None
+        return cls(
+            cells=len(planned),
+            ratio=sum(m.iterations for m in planned) / sum(m.plan_steps for m in planned),
+            max=max(m.iterations / m.plan_steps for m in planned),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'cells': self.cells, 'ratio': self.ratio, 'max': self.max}
+
+
+@dataclass(frozen=True)
+class CellTime:
+    """The mean of one time field in seconds over the cells that recorded it, and their count."""
+
+    mean: float | None
+    cells: int
+
+    def __post_init__(self) -> None:
+        if (self.mean is None) != (self.cells == 0):
+            raise ValueError(
+                f'CellTime: a mean exists exactly when a cell recorded the field '
+                f'(got mean={self.mean!r}, cells={self.cells!r})'
+            )
+
+    @classmethod
+    def of(cls, seconds: Iterable[float | None]) -> CellTime:
+        recorded = [value for value in seconds if value is not None]
+        return cls(sum(recorded) / len(recorded) if recorded else None, len(recorded))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'mean': self.mean, 'cells': self.cells}
+
+
 _EndCounts = tuple[tuple[UnsettledEnd, int], ...]
 
 
@@ -201,15 +256,20 @@ class ReportLine:
     """The abandoned attempts' spend over the line's cells; None when any is unmeasured."""
     abandoned_cost_credits: float | None
     primary: PairedDifference
-    candidate_cost: CostPerUsable
-    incumbent_cost: CostPerUsable
+    candidate_cost: CostPerOutcome
+    incumbent_cost: CostPerOutcome
     terminal_kinds: tuple[tuple[str, int], ...]
     leg_one_ended: _EndCounts
     result_missing: tuple[MissingResult, ...]
     landed_tests: LandedTestShares | None
     landed_tests_unreadable: tuple[UnreadableRecord, ...]
     all_settled: AllSettled
+    iterations_per_step: IterationsPerStep | None
+    active_time: CellTime
+    waited_time: CellTime
     n_min: int
+    control: str | None
+    """The control arm's candidate name, if one is configured; its line is tagged CONTROL."""
 
     @property
     def pairs(self) -> int:
@@ -218,7 +278,8 @@ class ReportLine:
     @property
     def tags(self) -> tuple[LineTag, ...]:
         flagged = (
-            (LineTag.UNDERPOWERED, self.pairs < self.n_min),
+            (LineTag.CONTROL, self.key.candidate == self.control),
+            (LineTag.UNDERPOWERED, is_underpowered(self.pairs, self.n_min)),
             (LineTag.RESULT_MISSING, bool(self.result_missing)),
             (LineTag.LANDED_TESTS_UNREADABLE, bool(self.landed_tests_unreadable)),
         )
@@ -247,6 +308,7 @@ class ReportLine:
                 'mean_difference': self.primary.mean,
                 'ci95_low': self.primary.ci_low,
                 'ci95_high': self.primary.ci_high,
+                'variance': self.primary.variance,
             },
             'candidate_cost': self.candidate_cost.to_dict(),
             'incumbent_cost': self.incumbent_cost.to_dict(),
@@ -257,6 +319,11 @@ class ReportLine:
             'landed_tests': None if self.landed_tests is None else self.landed_tests.to_dict(),
             'landed_tests_unreadable': [gap.to_dict() for gap in self.landed_tests_unreadable],
             'all_settled': self.all_settled.to_dict(),
+            'iterations_per_step': (
+                None if self.iterations_per_step is None else self.iterations_per_step.to_dict()
+            ),
+            'active_secs': self.active_time.to_dict(),
+            'waited_secs': self.waited_time.to_dict(),
         }
 
 
@@ -269,6 +336,7 @@ class ShadowReport:
     lines: tuple[ReportLine, ...]
     judging: JudgingReport | None = None
     """The stored side-by-side judgements; None for another shape, or when none is stored."""
+    control: str | None = None
 
     @property
     def complete(self) -> bool:
@@ -283,6 +351,7 @@ class ShadowReport:
             'complete': self.complete,
             'lines': [line.to_dict() for line in self.lines],
             'judging': None if self.judging is None else self.judging.to_dict(),
+            'control': self.control,
         }
 
 
@@ -365,8 +434,12 @@ async def read_shadow_report(
     shape: ShadowShape,
     candidate: str | None,
     n_min: int,
+    control: str | None = None,
 ) -> ShadowReport:
-    """Report *project_id*'s *shape* cells in the runs.db at *db_path*, optionally one candidate's."""
+    """Report *project_id*'s *shape* cells in the runs.db at *db_path*, optionally one candidate's.
+
+    *control* names the control arm's candidate (``shadow_eval.control``); its line is tagged CONTROL.
+    """
     shape_rule(shape)
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
@@ -375,7 +448,7 @@ async def read_shadow_report(
         r.cell for r in shape_cells.readings.values() if isinstance(r, ScoredCell) and r.paired
     ]
     production_costs = await _production_costs(db_path, project_id, pairs)
-    return _summarise(shape_cells, project_id, db_path, production_costs, n_min)
+    return _summarise(shape_cells, project_id, db_path, production_costs, n_min, control)
 
 
 def _summarise(
@@ -384,6 +457,7 @@ def _summarise(
     db_path: Path,
     production_costs: Mapping[str, float],
     n_min: int,
+    control: str | None,
 ) -> ShadowReport:
     """The report from one shape's readings and production's cost on each pair."""
     splits = _terminal_kinds(shape_cells)
@@ -391,12 +465,13 @@ def _summarise(
     lines = tuple(
         _summarise_line(
             key, groups.get(key, ()), shape_cells.readings, splits.get(key, _KindSplit()),
-            production_costs, n_min,
+            production_costs, n_min, control,
         )
         for key in sorted(groups.keys() | splits.keys())
     )
     return ShadowReport(
         project_id, db_path, shape_cells.shape, n_min, lines, _judging(shape_cells.judgements),
+        control,
     )
 
 
@@ -445,6 +520,7 @@ def _summarise_line(
     split: _KindSplit,
     production_costs: Mapping[str, float],
     n_min: int,
+    control: str | None,
 ) -> ReportLine:
     """One line from its cells, their settled readings, its terminal_kind split and production's cost on each pair."""
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
@@ -470,14 +546,18 @@ def _summarise_line(
             [float(pair.usable) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
         ),
         candidate_cost=_candidate_cost(key.cost_basis, pairs),
-        incumbent_cost=_incumbent_cost([production_costs[p.cell.cell_id] for p in pairs]),
+        incumbent_cost=_incumbent_cost(production_costs, pairs),
         terminal_kinds=split.counts,
         leg_one_ended=split.leg_one_ended,
         result_missing=(*(r for r in read if isinstance(r, MissingResult)), *split.missing),
         landed_tests=line_shares(landed.records) if landed.records and not landed.unreadable else None,
         landed_tests_unreadable=landed.unreadable,
         all_settled=all_settled,
+        iterations_per_step=IterationsPerStep.of(scored),
+        active_time=CellTime.of(r.metrics.active_secs for r in scored),
+        waited_time=CellTime.of(r.metrics.waited_secs for r in scored),
         n_min=n_min,
+        control=control,
     )
 
 
@@ -491,26 +571,40 @@ def _abandoned(spends: Iterable[float | None]) -> float | None:
     return total
 
 
-def _candidate_cost(basis: CostBasis, pairs: Sequence[ScoredCell]) -> CostPerUsable:
+def _candidate_cost(basis: CostBasis, pairs: Sequence[ScoredCell]) -> CostPerOutcome:
     """The row's own spend is the authority (PRD decision 11), never the result JSON's."""
-    usable = sum(pair.usable for pair in pairs)
-    credits = sum(pair.cell.cost_credits for pair in pairs)
-    return CostPerUsable(
-        usd_per_usable=_per(sum(pair.cell.cost_usd for pair in pairs), usable),
-        credits_per_usable=_per(credits, usable) if basis.imputes_dollars else None,
+    return _cost_per_outcome(
+        usd=sum(pair.cell.cost_usd for pair in pairs),
+        credits=sum(pair.cell.cost_credits for pair in pairs) if basis.imputes_dollars else None,
+        outcomes=sum(pair.usable for pair in pairs),
+        basis=basis,
+    )
+
+
+def _incumbent_cost(
+    production_costs: Mapping[str, float], pairs: Sequence[ScoredCell],
+) -> CostPerOutcome:
+    """Production's spend on the pairs over production's usable outcomes on them."""
+    return _cost_per_outcome(
+        usd=sum(production_costs[pair.cell.cell_id] for pair in pairs),
+        credits=None,
+        outcomes=sum(_PRODUCTION_USABLE_ON_A_PAIR for _ in pairs),
+        basis=PRODUCTION_COST_BASIS,
+    )
+
+
+def _cost_per_outcome(
+    *, usd: float, credits: float | None, outcomes: float, basis: CostBasis,
+) -> CostPerOutcome:
+    """The one place a side's spend becomes a cost per outcome, so both columns are one quantity."""
+    return CostPerOutcome(
+        usd_per_outcome=_per(usd, outcomes),
+        credits_per_outcome=None if credits is None else _per(credits, outcomes),
         cost_basis=basis,
     )
 
 
-def _incumbent_cost(production_usd: Sequence[float]) -> CostPerUsable:
-    return CostPerUsable(
-        usd_per_usable=_per(sum(production_usd), len(production_usd)),
-        credits_per_usable=None,
-        cost_basis=PRODUCTION_COST_BASIS,
-    )
-
-
-def _per(total: float, count: int) -> float | None:
+def _per(total: float, count: float) -> float | None:
     return total / count if count else None
 
 
@@ -538,6 +632,11 @@ def _preamble(report: ShadowReport) -> str:
     ))
 
 
+def is_underpowered(n: int, n_min: int) -> bool:
+    """Whether *n* pairs fall short of *n_min*: the one home of the UNDERPOWERED threshold."""
+    return n < n_min
+
+
 def underpowered_wording(n_min: int) -> str:
     """How every shadow report words its UNDERPOWERED threshold."""
     return (
@@ -556,6 +655,7 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
             line.expired, line.failed, line.lost_to_restarts, line.rerun,
         )),
         _difference(line.primary),
+        _variance(line.primary),
         _dollars(line.candidate_cost),
         _dollars(line.incumbent_cost),
         _abandoned_dollars(line),
@@ -566,6 +666,9 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
             *(f'{_LEG_ONE_PREFIX}{end.value}:{count}' for end, count in line.leg_one_ended),
         )),
         _landed_figure(line),
+        _iterations_figure(line.iterations_per_step),
+        _minutes(line.active_time),
+        _minutes(line.waited_time),
         _joined(tag.value for tag in line.tags),
     )
 
@@ -598,10 +701,24 @@ def _difference(primary: PairedDifference) -> str:
     return f'{primary.mean:+.3f} [{primary.ci_low:+.3f}, {primary.ci_high:+.3f}]'
 
 
-def _dollars(cost: CostPerUsable) -> str:
-    if cost.usd_per_usable is None:
+def _variance(primary: PairedDifference) -> str:
+    return _NO_FIGURE if primary.variance is None else f'{primary.variance:.3f}'
+
+
+def _iterations_figure(figure: IterationsPerStep | None) -> str:
+    return _NO_FIGURE if figure is None else f'{figure.ratio:.2f} (max {figure.max:.2f})'
+
+
+def _minutes(time: CellTime) -> str:
+    if time.mean is None:
         return _NO_FIGURE
-    return _dollar_figure(cost.usd_per_usable, imputed=cost.usd_imputed)
+    return f'{time.mean / _SECONDS_PER_MINUTE:.1f} (n={time.cells})'
+
+
+def _dollars(cost: CostPerOutcome) -> str:
+    if cost.usd_per_outcome is None:
+        return _NO_FIGURE
+    return _dollar_figure(cost.usd_per_outcome, imputed=cost.usd_imputed)
 
 
 def _abandoned_dollars(line: ReportLine) -> str:
@@ -623,8 +740,8 @@ def _dollar_figure(usd: float, *, imputed: bool) -> str:
     return f'{figure} [imputed]' if imputed else figure
 
 
-def _credits(cost: CostPerUsable) -> str:
-    return _NO_FIGURE if cost.credits_per_usable is None else f'{cost.credits_per_usable:.2f}'
+def _credits(cost: CostPerOutcome) -> str:
+    return _NO_FIGURE if cost.credits_per_outcome is None else f'{cost.credits_per_outcome:.2f}'
 
 
 def _joined(items: Iterable[str]) -> str:
