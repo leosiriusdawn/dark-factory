@@ -106,9 +106,9 @@ tasks:
       - orchestrator/src/orchestrator/
       expect: present
   - name: durable-zero-progress-gate
-    binding: capability→producer (wired) — grep:orchestrator/src/orchestrator/event_store.py:221
-      zero_progress_requeue, :697 fetch_events_by_type_all_runs (the in-memory tracker
-      must NOT be consulted)
+    binding: capability→producer (wired) — grep:shared/src/shared/run_events.py::EventType.zero_progress_requeue,
+      orchestrator/src/orchestrator/event_store.py::EventStore.fetch_events_by_type_all_runs
+      (the in-memory tracker must NOT be consulted)
     verdict: PASS
     delivered_check:
       kind: grep
@@ -265,8 +265,8 @@ tasks:
       and total'
     verdict: PASS
   - name: era-boundary-span-closing
-    binding: capability→producer (wired) — grep:orchestrator/src/orchestrator/event_store.py:399
-      service_restart; ONE shared helper (INV-5), never per-consumer
+    binding: capability→producer (wired) — grep:shared/src/shared/run_events.py::EventType.service_restart;
+      ONE shared helper (INV-5), never per-consumer
     verdict: PASS
     delivered_check:
       kind: grep
