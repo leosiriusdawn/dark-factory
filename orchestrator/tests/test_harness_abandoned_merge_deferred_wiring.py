@@ -146,6 +146,22 @@ class TestStrandedReconcilePassWiring:
         assert abandoned_records(queue, 'x') == [(0, 'info')]
         assert sched.statuses == {'x': ['merge-deferred']}
 
+    async def test_a_held_carrier_survives_two_passes_with_nothing_else_holding_it(
+        self, harness: Harness, sched: ParkedScheduler, tmp_path: Path,
+    ) -> None:
+        sched.task_data['h'] = {'id': 'h', 'metadata': {'merge_carrier_hold': True}}
+        await sched.park('h')
+        queue = _bind_queue(harness, tmp_path / 'esc')
+        lane = _parked_lane()
+        _bind_lane(harness, lane)
+
+        await _stranded_reconcile_pass(harness)
+        await _stranded_reconcile_pass(harness)
+
+        lane.redrive_abandoned_members.assert_not_awaited()
+        assert sched.statuses == {'h': ['merge-deferred']}
+        assert abandoned_records(queue, 'h') == []
+
     async def test_a_live_single_in_the_shared_registry_holds_the_member(
         self, harness: Harness, sched: ParkedScheduler, tmp_path: Path,
     ) -> None:

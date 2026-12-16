@@ -90,6 +90,7 @@ def _view(
     singles: Iterable[str] = (),
     workflow: Iterable[str] = (),
     external: Iterable[str] = (),
+    carrier: Iterable[str] = (),
     peers: Iterable[TrainPeer] = (),
 ) -> OwnershipView:
     trains: dict[str, list[TrainPeer]] = {}
@@ -100,6 +101,7 @@ def _view(
         single_requests=frozenset(singles),
         workflow_held=frozenset(workflow),
         externally_held=frozenset(external),
+        carrier_held=frozenset(carrier),
         declared_trains={tid: tuple(members) for tid, members in trains.items()},
     )
 
@@ -154,6 +156,22 @@ class TestParkedMemberFromTask:
     def test_a_row_without_an_id_is_skipped(self, tid: Any) -> None:
         assert _parse(_row(tid)) is None
 
+    def test_a_literal_true_carrier_hold_holds_the_member(self) -> None:
+        member = _parse(_row('a', metadata={'merge_carrier_hold': True}))
+        assert member is not None
+        assert member.carrier_held
+
+    @pytest.mark.parametrize('metadata', [
+        {}, {'merge_carrier_hold': False}, {'merge_carrier_hold': 'yes'},
+        {'merge_carrier_hold': 1}, {'merge_carrier_hold': None},
+    ])
+    def test_anything_but_a_literal_true_carrier_hold_does_not(
+        self, metadata: dict[str, Any],
+    ) -> None:
+        member = _parse(_row('a', metadata=metadata))
+        assert member is not None
+        assert not member.carrier_held
+
 
 class TestTrainPeerFromTask:
     def test_a_train_row_is_a_peer_carrying_the_shared_order_key(self) -> None:
@@ -183,12 +201,20 @@ class TestOwnerOf:
     def test_external_hold(self) -> None:
         assert owner_of(_member('a'), _view(external=['a'])) is ParkedOwner.EXTERNAL_HOLD
 
+    def test_a_carrier_hold_owns_its_member(self) -> None:
+        held = ParkedMember(task_id='a', declared_train=None, claimant_live=False, carrier_held=True)
+        assert owner_of(held, _view(carrier=['a'])) is ParkedOwner.CARRIER_HOLD
+
+    def test_an_external_hold_wins_over_a_carrier_hold(self) -> None:
+        view = _view(external=['a'], carrier=['a'])
+        assert owner_of(_member('a'), view) is ParkedOwner.EXTERNAL_HOLD
+
     @pytest.mark.parametrize('status', ['pending', 'in-progress', 'blocked'])
     def test_an_unparked_peer_keeps_the_train_active(self, status: str) -> None:
         view = _view(peers=[_peer('d0', 'T', 0, status), _peer('d1', 'T', 1)])
         assert owner_of(_member('d1', 'T', 1), view) is ParkedOwner.TRAIN_PEER_ACTIVE
 
-    @pytest.mark.parametrize('holder', ['custody', 'workflow', 'external'])
+    @pytest.mark.parametrize('holder', ['custody', 'workflow', 'external', 'carrier'])
     def test_an_owned_parked_peer_keeps_the_train_active(self, holder: str) -> None:
         view = _view(peers=[_peer('d0', 'T', 0), _peer('d1', 'T', 1)], **{holder: ['d0']})
         assert owner_of(_member('d1', 'T', 1), view) is ParkedOwner.TRAIN_PEER_ACTIVE
@@ -621,6 +647,42 @@ class TestOwnership:
 
         assert report.owners[ParkedOwner.TRAIN_PEER_ACTIVE] == 2
         assert sweep.redriven() == []
+
+
+@pytest.mark.asyncio
+class TestCarrierHold:
+    """A carrier parked by hand with ``metadata.merge_carrier_hold: true`` (task 13019)."""
+
+    async def test_a_held_carrier_is_never_a_suspect_while_its_unheld_twin_is_redriven(
+        self, sweep: _Sweep,
+    ) -> None:
+        sweep.tasks.rows = [
+            _row('h', claimant_run_id='run-dead', metadata={'merge_carrier_hold': True}),
+            _row('a'),
+        ]
+
+        reports = [await sweep.run() for _ in range(3)]
+
+        for report in reports:
+            assert 'h' not in report.suspects
+            assert 'h' not in report.outcomes
+            assert report.owners[ParkedOwner.CARRIER_HOLD] == 1
+        assert reports[1].outcomes == {'a': MemberRedriveOutcome.NOT_ON_MAIN}
+        assert {tuple(members) for members, _strip in sweep.redriven()} == {('a',)}
+        assert sweep.filed('h') == []
+        assert [row['status'] for row in sweep.tasks.rows or () if row['id'] == 'h'] == [
+            'merge-deferred',
+        ]
+
+    async def test_a_held_carrier_alone_is_left_parked_and_unfiled(self, sweep: _Sweep) -> None:
+        sweep.tasks.rows = [_row('h', metadata={'merge_carrier_hold': True})]
+
+        reports = [await sweep.run() for _ in range(3)]
+
+        assert [report.outcomes for report in reports] == [{}, {}, {}]
+        assert [report.suspects for report in reports] == [frozenset()] * 3
+        assert sweep.redriven() == []
+        assert sweep.filed('h') == []
 
 
 @pytest.mark.asyncio
