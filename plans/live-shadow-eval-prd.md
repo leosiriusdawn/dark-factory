@@ -1016,6 +1016,38 @@ state carries a non-empty `reason`; `settle_deadline` is never NULL and `owner` 
 soft-cancels every in-flight task, so an abandoned claim is the common case, not an edge
 (INV-6 `status-matches-liveness`).
 
+> **As built (task 11773).** An interrupted cell is re-run, not lost. Where this differs from
+> the invariant above, this note is authoritative.
+>
+> - **A shutdown releases worktrees and leaves held cells held.** `aclose` cancels every drive
+>   and releases its worktree, but writes no end: the next start's `reconcile_on_start` owns
+>   every held row of a gone run, whether that run stopped gracefully or was killed.
+> - **On start each held cell of a gone run is re-opened in place**
+>   (`run_store.py::RunStore.reopen_shadow_cell`, the lifecycle's one backward edge, a CAS
+>   back to `sampled`). The fresh attempt runs from scratch, from the same `base_sha` and the
+>   plan frozen at open (table `shadow_cell_plans`, written in the insert's transaction), in
+>   a new worktree, with the old worktree released first. The row keeps `opened_at` and
+>   `settle_deadline`, so a landing made while the cell was interrupted settles it at once.
+>   The re-open skips the per-task gates (sampling, already-open, base) and respects
+>   `shadow_eval` `enabled`/shapes, the pause, isolation, the daily budget and the host
+>   (`shadow_open_policy.py::decide_reopen`).
+> - **Some cells end `failed` with reason `lost_to_restarts`:** one interrupted by three
+>   restarts, a steward cell (its comparison context does not survive the process), one whose
+>   re-run is refused, and one that lacks its candidate, plan or task record. Its
+>   `shadow_cell_ended` event names why. The rules and their order have one home:
+>   `orchestrator/src/orchestrator/shadow_restart_policy.py`. The reasons
+>   `orphaned_by_restart` and `cancelled_at_shutdown` are retired; nothing writes them.
+> - **The row records `attempts` and the abandoned attempts' spend**
+>   (`abandoned_cost_usd`, `abandoned_cost_credits`), apart from `cost_usd`, which stays the
+>   finishing attempt's own. NULL means unmeasured: an interrupted run reports no spend.
+> - **Cells lost to restarts are outside the failure streak:** they neither extend nor break
+>   it, as a cap-excluded run does not.
+> - **The report (C5) shows per line** `lost to restarts` (split from `failed`, as `stuck` is
+>   from `cap_excluded`), `re-run` (cells with more than one attempt) and `abandoned $`
+>   (`unmeasured` while any re-run cell's spend is NULL).
+> - Reclaiming the detached worktrees of cells that end `lost_to_restarts` stays with
+>   task 7529.
+
 **What a workflow cell produced is kept (task 11768).** Before its worktree is released,
 the cell's final tip is kept under `refs/dark-factory/shadow-cell-tips/<cell_id>`, outside
 `refs/heads`, so no branch listing, reaper or merge lane sees it. `git diff <base_sha> <tip>`
@@ -1063,6 +1095,13 @@ class ShadowCoordinator:
     def storm_state(self) -> StormState:
         """paused: bool, reason: str | None — read by the harness before each on_phase."""
 ```
+
+> **As built (task 11773).** `reconcile_on_start` returns `RestartSweep(reopened, lost)`: it
+> re-opens and re-drives each re-runnable held cell of a gone run, and ends every other one
+> `failed` with reason `lost_to_restarts`, never `orphaned_by_restart`. The C1 note above
+> under the invariants gives the rules; `shadow_restart_policy.py` is their one home. This
+> also supersedes the task-5387 note's `aclose()` bullet below: a shutdown leaves held cells
+> held for this sweep, and `cancelled_at_shutdown` is retired.
 
 Ordering invariants: `on_phase` for a task is idempotent per `(task, shape, candidate)`;
 `on_merge_finalized` and `expire` are the **only** writers of `settled_at`; a cell whose
