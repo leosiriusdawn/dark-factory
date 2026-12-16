@@ -199,7 +199,7 @@ This stamping is live in `commit_planning` (landed via task 2578, live since 202
 mcp__fused-memory__get_task(id="<id>", project_root="<project_root>")
 ```
 
-Call it once for each id in the batch. Confirm every batch task shows up as `pending`, with the expected dependencies and metadata. Print a summary table:
+Call it once for each id in the batch. Confirm every batch task but the carrier shows up as `pending`, with the expected dependencies and metadata. The carrier shows `merge-deferred` under its hold until its landing, and `done` once the closer has marked it. Print a summary table:
 
 | PRD label | Task ID | Title | Prereqs | Observable signal |
 |---|---|---|---|---|
@@ -227,7 +227,7 @@ State:
 
 - Don't peek behind fused-memory at underlying storage (sqlite/JSON). Fused-memory is the only supported interface for task state. If you think you need to look at storage to debug, surface to the user.
 - Don't use `planning_mode=False` and then individually flip statuses to bypass the curator — that's the gameable shortcut the curator exists to prevent. If the curator is wedged, escalate.
-- Don't flip tasks to `pending` one-at-a-time or in waves. Wire **everything** first, then flip the **whole batch together**.
+- Don't flip tasks to `pending` one-at-a-time or in waves. Wire **everything** first, then flip the **whole batch together**. The one exception is the carrier: its own lone `commit_planning` is part of parking it (Step 4, by the walk in `OPERATIONS.md` §"Abandoned merge-deferred members (task 4737)" → "Parking a carrier before you submit it"), and it never joins the batch flip.
 - Don't file follow-up tasks for things the PRD already covers as Open Questions — those stay in §Open questions.
 
 ## Resumption (if decompose was started but didn't finish)
@@ -235,7 +235,7 @@ State:
 1. Search fused-memory for tasks already filed: `search(query="<prd-slug>", project_id="<project_id>", include_planned=True)`.
 2. Match against the PRD's decomposition plan (by `prd_task_label` metadata or title) — what's filed, what's missing.
 3. Resume at the first missing task; new ones still go in `planning_mode=True` even if siblings exist.
-4. Wire **all** dependencies (re-add is idempotent) before flipping anything.
-5. Bulk-flip every still-`deferred` batch task to `pending` in a single `commit_planning` call.
+4. Find the carrier (Step 3). If none was filed, file it now. If it is still `deferred`, park it first (Step 4's walk), before any root task depends on it. Then wire **all** dependencies, each root task onto the carrier included (re-add is idempotent), before flipping anything.
+5. Bulk-flip every still-`deferred` batch task but the carrier to `pending` in a single `commit_planning` call that passes `manifest_root="<worktree absolute path>"` (Step 5), then continue at Step 5.5.
 
 Avoid double-filing — detect existing entries first.

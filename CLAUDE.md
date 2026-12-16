@@ -510,7 +510,7 @@ directly, not just interactive agents.
   request in the docs lane by itself; a caller never asks for it. Config
   files (`dark-factory-orchestrator.yaml`, `fused-memory/config/config.yaml`)
   keep their own deploy route. A direct commit to main is for a **red-main
-  fix only**, and the bullets below are its guidance.
+  fix only**, and the next four bullets are its guidance.
 - A red-main fix commits with `git commit --only <path>` (not a bare
   `git commit`), hooks running, so it does not sweep up unrelated
   staged/dirty state from a concurrent process.
