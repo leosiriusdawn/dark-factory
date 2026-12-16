@@ -5,12 +5,17 @@ Every expectation is derived from the object under test (pydantic's own
 ``__required_keys__``), never from a remembered field list. Fixtures are
 classes defined here and throwaway modules written under ``tmp_path``.
 
+This module deliberately has no ``from __future__ import annotations``: under
+it CPython builds a class-syntax TypedDict from string annotations, never sees
+a Required/NotRequired qualifier, and reports a wrong ``__required_keys__``, so
+every expectation derived from it here would test nothing. That PEP 563 case is
+pinned on a throwaway module by
+test_typeddict_qualifiers_are_honoured_under_postponed_annotations.
+
 To run just this suite:
 
     uv run --project shared pytest scripts/tests/test_describe_shape.py -q
 """
-from __future__ import annotations
-
 import dataclasses
 import io
 import json
@@ -271,6 +276,30 @@ def test_render_model_marks_a_typeddict_key_that_may_be_absent_without_claiming_
     assert "may be absent" in line, line
     for required_key in cls.__required_keys__:
         assert _rendered_line(text, required_key).endswith("required"), (required_key, text)
+
+
+def test_typeddict_qualifiers_are_honoured_under_postponed_annotations(tmp_path, monkeypatch):
+    body = (
+        "from __future__ import annotations\n"
+        "from typing import NotRequired, Required, TypedDict\n"
+        "class Loose(TypedDict, total=False):\n"
+        "    loose: str\n"
+        "    pinned: Required[int]\n"
+        "class Strict(TypedDict):\n"
+        "    strict: int\n"
+        "    maybe: NotRequired[str]\n"
+    )
+    module = _unique_module(tmp_path, monkeypatch, body)
+
+    loose = resolve_target(f"{module}:Loose")
+    strict = resolve_target(f"{module}:Strict")
+    loose_text = render_model("m:Loose", describe_model(loose))
+    strict_text = render_model("m:Strict", describe_model(strict))
+
+    assert _rendered_line(loose_text, "pinned").endswith("required"), loose_text
+    assert "may be absent" in _rendered_line(loose_text, "loose"), loose_text
+    assert _rendered_line(strict_text, "strict").endswith("required"), strict_text
+    assert "may be absent" in _rendered_line(strict_text, "maybe"), strict_text
 
 
 def test_render_model_status_column_names_required_fields_and_each_default():

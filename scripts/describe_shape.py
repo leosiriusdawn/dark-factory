@@ -68,6 +68,12 @@ class ModelKind(enum.StrEnum):
 _KIND_LIST = ', '.join(kind.value for kind in ModelKind)
 
 
+class Presence(enum.StrEnum):
+    REQUIRED = 'required'
+    DEFAULT = 'default'
+    MAY_BE_ABSENT = 'may be absent'
+
+
 @dataclasses.dataclass(frozen=True)
 class ModelTarget:
     module: str
@@ -81,8 +87,20 @@ class ModelTarget:
 class ModelField:
     name: str
     type_text: str
-    required: bool
+    presence: Presence
     default_text: str | None
+
+    def __post_init__(self) -> None:
+        if (self.default_text is not None) != (self.presence is Presence.DEFAULT):
+            raise ValueError(
+                f'ModelField {self.name!r}: default_text must be set exactly when '
+                f'presence is default (presence={self.presence.value!r}, '
+                f'default_text={self.default_text!r})'
+            )
+
+    @property
+    def required(self) -> bool:
+        return self.presence is Presence.REQUIRED
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,12 +212,13 @@ def _classify(obj: object) -> ModelKind | None:
 def _read_pydantic(cls: type) -> ModelShape:
     fields: list[ModelField] = []
     for name, info in getattr(cls, 'model_fields', {}).items():
-        required = bool(info.is_required())
+        presence = Presence.REQUIRED
         default: str | None = None
-        if not required:
+        if not info.is_required():
+            presence = Presence.DEFAULT
             factory = info.default_factory
             default = _factory_text(factory) if factory is not None else repr(info.default)
-        fields.append(ModelField(name, _type_text(info.annotation), required, default))
+        fields.append(ModelField(name, _type_text(info.annotation), presence, default))
     extra = getattr(cls, 'model_config', {}).get('extra') or 'ignore'
     return ModelShape(ModelKind.PYDANTIC, str(extra), tuple(fields))
 
@@ -214,7 +233,8 @@ def _read_dataclass(cls: type) -> ModelShape:
         elif field.default_factory is not dataclasses.MISSING:
             default = _factory_text(field.default_factory)
         type_text = _type_text(hints.get(field.name, field.type))
-        fields.append(ModelField(field.name, type_text, default is None, default))
+        presence = Presence.REQUIRED if default is None else Presence.DEFAULT
+        fields.append(ModelField(field.name, type_text, presence, default))
     return ModelShape(ModelKind.DATACLASS, None, tuple(fields))
 
 
@@ -225,7 +245,7 @@ def _read_namedtuple(cls: type) -> ModelShape:
         ModelField(
             name,
             _type_text(hints.get(name, 'object')),
-            name not in defaults,
+            Presence.DEFAULT if name in defaults else Presence.REQUIRED,
             repr(defaults[name]) if name in defaults else None,
         )
         for name in getattr(cls, '_fields', ())
@@ -233,11 +253,37 @@ def _read_namedtuple(cls: type) -> ModelShape:
     return ModelShape(ModelKind.NAMEDTUPLE, None, fields)
 
 
+def _typeddict_qualifiers(cls: type) -> dict[str, object]:
+    # Under ``from __future__ import annotations`` CPython builds a class-syntax
+    # TypedDict from string annotations and never sees a Required/NotRequired
+    # qualifier, so ``__required_keys__`` is wrong for exactly those keys. The
+    # resolved hints (with extras kept) still carry the qualifier.
+    try:
+        hints = typing.get_type_hints(cls, include_extras=True)
+    except Exception:  # unresolvable names: __required_keys__ is all there is
+        return {}
+    return {name: typing.get_origin(hint) for name, hint in hints.items()}
+
+
+def _typeddict_presence(name: str, required_keys: frozenset[str], qualifier: object) -> Presence:
+    if qualifier is typing.NotRequired:
+        return Presence.MAY_BE_ABSENT
+    if qualifier is typing.Required or name in required_keys:
+        return Presence.REQUIRED
+    return Presence.MAY_BE_ABSENT
+
+
 def _read_typeddict(cls: type) -> ModelShape:
     hints = _hints(cls)
+    qualifiers = _typeddict_qualifiers(cls)
     required_keys: frozenset[str] = getattr(cls, '__required_keys__', frozenset())
     fields = tuple(
-        ModelField(name, _type_text(hints.get(name, raw)), name in required_keys, None)
+        ModelField(
+            name,
+            _type_text(hints.get(name, raw)),
+            _typeddict_presence(name, required_keys, qualifiers.get(name)),
+            None,
+        )
         for name, raw in _all_annotations(cls).items()
     )
     return ModelShape(ModelKind.TYPEDDICT, None, fields)
@@ -272,6 +318,16 @@ def describe_model(obj: object) -> ModelShape:
     return _READERS[kind](obj)
 
 
+def _status_text(field: ModelField) -> str:
+    match field.presence:
+        case Presence.REQUIRED:
+            return 'required'
+        case Presence.DEFAULT:
+            return f'default {field.default_text}'
+        case Presence.MAY_BE_ABSENT:
+            return 'optional (may be absent)'
+
+
 def render_model(target_text: str, shape: ModelShape) -> str:
     header = f'{target_text} — {shape.kind.value}'
     if shape.kind is ModelKind.PYDANTIC:
@@ -280,8 +336,9 @@ def render_model(target_text: str, shape: ModelShape) -> str:
     type_width = max((len(field.type_text) for field in shape.fields), default=0)
     lines = [header]
     for field in shape.fields:
-        status = 'required' if field.required else f'default {field.default_text}'
-        lines.append(f'{field.name:<{name_width}}  {field.type_text:<{type_width}}  {status}')
+        lines.append(
+            f'{field.name:<{name_width}}  {field.type_text:<{type_width}}  {_status_text(field)}'
+        )
     return '\n'.join(lines)
 
 # --- data loading and shape inference ----------------------------------------
