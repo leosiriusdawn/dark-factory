@@ -35,6 +35,7 @@ from orchestrator.evals.landed_test_report import (
 )
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.shadow_cell_readings import (
+    CellWindow,
     MissingResult,
     Reading,
     ScoredCell,
@@ -515,6 +516,8 @@ class ShadowReport:
     control: str | None = None
     architect_lines: tuple[ArchitectLine, ...] = ()
     """The architect shape's lines; empty for every other shape, as ``lines`` is for the architect."""
+    window: CellWindow | None = None
+    """The cells the report read; None for every cell."""
 
     @property
     def complete(self) -> bool:
@@ -531,6 +534,7 @@ class ShadowReport:
             'architect_lines': [line.to_dict() for line in self.architect_lines],
             'judging': None if self.judging is None else self.judging.to_dict(),
             'control': self.control,
+            'window': None if self.window is None else self.window.to_dict(),
         }
 
 
@@ -564,7 +568,6 @@ def _leg_one_terminal_kinds(shape_cells: ShapeCells) -> dict[LineKey, _KindSplit
     how it ended, keeping a candidate whose architect never finishes in view too.
     """
     leg_one = shape_cells.parents
-    _require_parents(shape_cells.cells, {cell.cell_id for cell in leg_one})
     kinds: defaultdict[LineKey, list[str]] = defaultdict(list)
     missing: defaultdict[LineKey, list[MissingResult]] = defaultdict(list)
     ended: defaultdict[LineKey, Counter[UnsettledEnd]] = defaultdict(Counter)
@@ -593,15 +596,6 @@ def _ends(ends: Counter[UnsettledEnd]) -> _EndCounts:
     return tuple((end, ends[end]) for end in UnsettledEnd if ends[end])
 
 
-def _require_parents(leg_two: Iterable[ShadowCell], leg_one_ids: set[str]) -> None:
-    for cell in leg_two:
-        if cell.parent_cell_id not in leg_one_ids:
-            raise ValueError(
-                f'consequence cell {cell.cell_id!r}: parent_cell_id {cell.parent_cell_id!r} '
-                f'names no architect cell of this project and candidate'
-            )
-
-
 def _counted(kinds: Iterable[str]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(Counter(kinds).items()))
 
@@ -614,15 +608,17 @@ async def read_shadow_report(
     candidate: str | None,
     n_min: int,
     control: str | None = None,
+    window: CellWindow | None = None,
 ) -> ShadowReport:
     """Report *project_id*'s *shape* cells in the runs.db at *db_path*, optionally one candidate's.
 
     *control* names the control arm's candidate (``shadow_eval.control``); its line is tagged CONTROL.
+    *window* restricts every cell read, leg-1 cells and judgements included.
     """
     shape_rule(shape)
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
-    shape_cells = read_shape_cells(RunStore(db_path), project_id, shape, candidate)
+    shape_cells = read_shape_cells(RunStore(db_path), project_id, shape, candidate, window=window)
     pairs = [
         r.cell for r in shape_cells.readings.values() if isinstance(r, ScoredCell) and r.paired
     ]
@@ -631,7 +627,8 @@ async def read_shadow_report(
         {} if shape is ShadowShape.ARCHITECT
         else await _production_costs(db_path, project_id, pairs)
     )
-    return _summarise(shape_cells, project_id, db_path, production_costs, n_min, control)
+    report = _summarise(shape_cells, project_id, db_path, production_costs, n_min, control)
+    return replace(report, window=window)
 
 
 def _summarise(

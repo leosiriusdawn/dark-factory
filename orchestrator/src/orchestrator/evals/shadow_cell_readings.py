@@ -6,12 +6,15 @@ that never settled is classified by how it ended. ``read_shape_cells`` does
 every read a report of one shape needs — the rows, each settled reading, a
 consequence shape's leg-1 cells and their terminal kinds, and the stored
 side-by-side judgements — so the layers above it summarise without reading.
+A ``CellWindow`` (PRD θ2 decision 12: split by served_model and at a change
+date on running_at) is applied to every row read, before any further read.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -33,6 +36,7 @@ from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShap
 __all__ = [
     'UNMEASURED_KIND',
     'CellOutcome',
+    'CellWindow',
     'MissingResult',
     'Reading',
     'ScoredCell',
@@ -219,6 +223,59 @@ def shape_rule(shape: ShadowShape) -> ShapeRule:
 
 
 @dataclass(frozen=True)
+class CellWindow:
+    """Which cells a report reads: those that started running in ``[running_from, running_before)``, served by ``served_model``.
+
+    A None bound is open. A cell that never started running has no
+    running_at, so it is outside any dated window; ``served_model`` matches
+    the cell's own served model, so a cell that recorded none is outside it.
+    """
+
+    running_from: datetime | None = None
+    running_before: datetime | None = None
+    served_model: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ('running_from', 'running_before'):
+            value = getattr(self, name)
+            if value is not None and value.utcoffset() is None:
+                raise ValueError(f'CellWindow: {name} must be timezone-aware (got naive {value!r})')
+        if (
+            self.running_from is not None and self.running_before is not None
+            and self.running_from >= self.running_before
+        ):
+            raise ValueError(
+                f'CellWindow: running_from must lie before running_before '
+                f'(got {self.running_from.isoformat()} >= {self.running_before.isoformat()})'
+            )
+        if self.served_model is not None and not self.served_model.strip():
+            raise ValueError(f'CellWindow: served_model must be None or non-blank (got {self.served_model!r})')
+
+    @property
+    def dated(self) -> bool:
+        return self.running_from is not None or self.running_before is not None
+
+    def admits(self, cell: ShadowCell) -> bool:
+        if self.served_model is not None and cell.served_model != self.served_model:
+            return False
+        if not self.dated:
+            return True
+        started = cell.running_at
+        if started is None:
+            return False
+        if self.running_from is not None and started < self.running_from:
+            return False
+        return self.running_before is None or started < self.running_before
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'running_from': None if self.running_from is None else self.running_from.isoformat(),
+            'running_before': None if self.running_before is None else self.running_before.isoformat(),
+            'served_model': self.served_model,
+        }
+
+
+@dataclass(frozen=True)
 class ShapeCells:
     """One shape's cells and everything read beside them, read once.
 
@@ -238,17 +295,30 @@ class ShapeCells:
 
 
 def read_shape_cells(
-    store: RunStore, project_id: str, shape: ShadowShape, candidate: str | None,
+    store: RunStore,
+    project_id: str,
+    shape: ShadowShape,
+    candidate: str | None,
+    *,
+    window: CellWindow | None = None,
 ) -> ShapeCells:
-    """Read *project_id*'s *shape* cells from *store*, optionally one candidate's, with every reading a report needs."""
+    """Read *project_id*'s *shape* cells from *store*, optionally one candidate's, with every reading a report needs.
+
+    *window* filters every row read — the shape's cells and its parent
+    shape's — before any result or judgement beside them is read.
+    """
     rule = shape_rule(shape)
+    admits = (lambda cell: True) if window is None else window.admits
     query = ShadowCellQuery(project_id, shape=shape, candidate=candidate)
-    cells = tuple(store.find_shadow_cells(query))
+    cells = tuple(filter(admits, store.find_shadow_cells(query)))
     parents: tuple[ShadowCell, ...] = ()
     if rule.parent_shape is not None:
-        parents = tuple(store.find_shadow_cells(
+        every_parent = store.find_shadow_cells(
             ShadowCellQuery(project_id, shape=rule.parent_shape, candidate=candidate),
-        ))
+        )
+        # Linkage is checked against every parent, so a window never strands a child.
+        _require_parents(cells, {parent.cell_id for parent in every_parent})
+        parents = tuple(filter(admits, every_parent))
     return ShapeCells(
         shape=shape,
         cells=cells,
@@ -268,6 +338,15 @@ def read_shape_cells(
             else StoredJudgements(records=(), unreadable=())
         ),
     )
+
+
+def _require_parents(children: Iterable[ShadowCell], parent_ids: set[str]) -> None:
+    for cell in children:
+        if cell.parent_cell_id not in parent_ids:
+            raise ValueError(
+                f'consequence cell {cell.cell_id!r}: parent_cell_id {cell.parent_cell_id!r} '
+                f'names no architect cell of this project and candidate'
+            )
 
 
 def read_settled_cell(cell: ShadowCell, rule: ShapeRule) -> Reading:

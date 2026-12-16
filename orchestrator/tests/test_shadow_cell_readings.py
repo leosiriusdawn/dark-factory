@@ -146,12 +146,13 @@ class TestJudgements:
 
 
 class TestValidation:
-    @pytest.mark.parametrize('field', ['running_from', 'running_before'])
-    def test_a_naive_date_is_refused_naming_it(self, field):
-        naive = datetime(2026, 10, 1, 12, 0)
+    def test_a_naive_start_bound_is_refused_naming_it(self):
+        with pytest.raises(ValueError, match='running_from'):
+            CellWindow(running_from=datetime(2026, 10, 1, 12, 0))
 
-        with pytest.raises(ValueError, match=field):
-            CellWindow(**{field: naive})
+    def test_a_naive_end_bound_is_refused_naming_it(self):
+        with pytest.raises(ValueError, match='running_before'):
+            CellWindow(running_before=datetime(2026, 10, 1, 12, 0))
 
     def test_an_empty_date_range_is_refused_naming_both_bounds(self):
         with pytest.raises(ValueError) as excinfo:
