@@ -124,6 +124,7 @@ async def assert_refused_before_anything(
 ) -> None:
     assert result.get('error_type') == 'ManifestRootRefused', result
     assert result['reason_code'] == reason_code, result
+    assert 'omit manifest_root' in result.get('hint', ''), result
     assert 'manifest_stamping' not in result
     task = await stack.call('get_task', {'id': task_id, 'project_root': str(root)})
     assert task['status'] == 'deferred'

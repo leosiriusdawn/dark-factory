@@ -893,6 +893,7 @@ async def test_commit_refuses_a_non_planning_hold(stack: Stack, target_status: s
 
     assert result['success'] is False, result
     _assert_invalid(_per_id(result)[held], held, 'not_planning_hold', 'deferral.kind')
+    assert 'set_task_status' in _per_id(result)[held]['hint'], result
     held_row = await stack.read(held)
     assert held_row['status'] == 'deferred'
     assert held_row['metadata']['deferral'] == stored

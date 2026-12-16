@@ -180,6 +180,7 @@ from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key
 from fused_memory.server.agent_tool_descriptions import (
     ADD_MEMORY_DESCRIPTION,
+    COMMIT_PLANNING_DESCRIPTION,
     GET_STATUSES_DESCRIPTION,
     SEARCH_DESCRIPTION,
     SET_TASK_STATUS_DESCRIPTION,
@@ -11328,7 +11329,7 @@ def create_mcp_server(
         """
         return await task_interceptor.cancel_ticket(ticket_id=ticket_id)
 
-    @mcp.tool()
+    @mcp.tool(description=COMMIT_PLANNING_DESCRIPTION)
     @mcp_tool_errors()
     async def commit_planning(
         project_root: str,

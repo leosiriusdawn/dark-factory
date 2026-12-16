@@ -166,3 +166,20 @@ A pending write to a deferred task first checks its metadata.delivered_checks: D
 
 Recipes: docs/task-authoring.md section 9 and the /cancel-with-children skill.
 """
+
+COMMIT_PLANNING_DESCRIPTION = """\
+Release a batch of tasks created with submit_task(planning_mode=True). It flips the comma-separated task_ids out of deferred atomically, so the scheduler sees the batch as one unit once its tasks and dependencies are wired.
+
+Args:
+- project_root: absolute path of the project root, as given to submit_task.
+- task_ids: comma-separated ids, e.g. "42,43,44". Each id runs the same gates as set_task_status.
+- target_status: 'pending' (the default) releases the batch for scheduling. 'deferred' keeps it parked and needs deferral (the set_task_status shape), which re-stamps each id. 'cancelled' discards it, with cancel_reason (the set_task_status shape) applied to every id. Any other value is refused.
+- agent_id: attribution (optional; derived from the MCP context when omitted).
+- manifest_root: the absolute path of a linked worktree of project_root's repository that holds the batch's PRD family, when that PRD is not on main yet. Omitted, capability-manifest sidecars are searched for in project_root. A path that is not such a worktree is refused with ManifestRootRefused and a reason_code, before anything is read or flipped.
+
+Release rule. A pending or cancelled commit releases only a planning hold, or a deferred task with no record. Any other hold is refused for that id with deferral_invalid, reason_code='not_planning_hold', and that task stays deferred: release it with set_task_status. Each released id echoes the record it removed as deferral_cleared (None when there was none).
+
+Delivered checks. A pending commit first checks every task's metadata.delivered_checks against main. A check that is already satisfied, or can never be, makes DeliveredCheckPolarityViolation reject the WHOLE batch, with nothing flipped: repair the named checks and commit again. delivered_check_warnings entries ({task_id, name, code, severity, message}) are advisory. Guide: docs/task-authoring.md section 3.3.
+
+Reply. {success, results: [{task_id, result}, ...]}, the multi-id set_task_status shape. A pending commit also stamps the capability-manifest sidecars of the batch's PRD-bound tasks and reports it under manifest_stamping (one report per sidecar), plus manifest_stamping_action_required when the batch needs repair. Stamping never blocks the release.
+"""
