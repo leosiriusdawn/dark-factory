@@ -13,8 +13,10 @@ not write at all.
 - ``merge_queue``: a run that finds an earlier legibility landing of its
   project still in flight skips; otherwise the root is a generation worktree
   of main's tip (``queue_landing.open_generation_tree``), the commit lands
-  through the queue (``queue_landing.land``), and the roll back quarantines
-  from that worktree, so the main checkout is never written.
+  through the queue (``queue_landing.land``), and the roll back
+  (``queue_landing.roll_back``) quarantines from that worktree, so the main
+  checkout is never written. A roll back there that cannot complete keeps the
+  worktree for recovery and names it in ``Rollback.left_in``.
 """
 from __future__ import annotations
 
@@ -67,15 +69,13 @@ def open_write_landing(
                 roll_back=roll_back_in(project_root),
             )
         case LandingRoute.MERGE_QUEUE:
-            with _queue_landing(cfg, project_root, roll_back_in) as landing:
+            with _queue_landing(cfg, project_root, label=label) as landing:
                 yield landing
 
 
 @contextlib.contextmanager
 def _queue_landing(
-    cfg: LegibilityConfig,
-    project_root: Path,
-    roll_back_in: Callable[[Path], Callable[[Sequence[str]], unlanded.Rollback]],
+    cfg: LegibilityConfig, project_root: Path, *, label: str,
 ) -> Iterator[WriteLanding | LandingSkipped]:
     in_flight = queue_landing.in_flight(project_root, cfg.project_id, port=cfg.escalation_port)
     if in_flight:
@@ -98,5 +98,7 @@ def _queue_landing(
                 project_root, tree, paths, message,
                 project_id=cfg.project_id, port=cfg.escalation_port,
             ),
-            roll_back=roll_back_in(tree.root),
+            roll_back=lambda paths: queue_landing.roll_back(
+                tree, paths, project_id=cfg.project_id, label=label,
+            ),
         )

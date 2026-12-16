@@ -15,16 +15,28 @@ legibility landing of its project may still land, and the run skips rather
 than stack a second request that would conflict with it. This mirrors
 ``scripts/memory-metadata-coverage-census.sh``'s generation worktree and its
 reclaim-before-measuring step.
+
+A write that does not land is put back with :func:`roll_back`, which
+quarantines it from the generation worktree. When that roll-back cannot
+complete, the worktree is KEPT (:meth:`GenerationTree.retain`): detached,
+still registered in the target repo's worktree list, under a
+``legibility-generation-*`` scratch dir, and named by the roll-back's failure
+text and :attr:`legibility.unlanded.Rollback.left_in`. Nothing expires a kept
+tree; recovering and removing one is the OPERATIONS.md runbook that
+``legibility/unlanded.py::RUNBOOK_SECTION`` names.
 """
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from _merge_queue_landing import (
@@ -32,6 +44,7 @@ from _merge_queue_landing import (
     land_files,
     reclaim_retained_deploys,
 )
+from legibility import unlanded
 from legibility.unlanded import CommitResult
 
 LANDING_TIMEOUT_SECS = 72000
@@ -60,6 +73,17 @@ class GenerationTree:
 
     root: Path
     base_sha: str
+    _kept: threading.Event = field(
+        default_factory=threading.Event, compare=False, repr=False,
+    )
+
+    def retain(self) -> None:
+        """Keep this tree, and its scratch dir, when its context exits."""
+        self._kept.set()
+
+    @property
+    def retained(self) -> bool:
+        return self._kept.is_set()
 
 
 class GenerationTreeUnavailable(Exception):
@@ -74,9 +98,11 @@ class GenerationTreeUnavailable(Exception):
 def open_generation_tree(repo: str | os.PathLike[str]) -> Iterator[GenerationTree]:
     """A detached worktree of *repo*'s main tip in a fresh scratch dir outside
     the checkout, removed with its scratch dir on exit, also when the body
-    raises. GenerationTreeUnavailable when main or the worktree is missing."""
+    raises, unless the body retained it (:meth:`GenerationTree.retain`).
+    GenerationTreeUnavailable when main or the worktree is missing."""
     scratch = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX))
     root = scratch / 'tree'
+    tree: GenerationTree | None = None
     try:
         base = _git(repo, 'rev-parse', '--verify', '--quiet', 'main^{commit}')
         if base.returncode != 0:
@@ -88,12 +114,38 @@ def open_generation_tree(repo: str | os.PathLike[str]) -> Iterator[GenerationTre
                 f'could not add a generation worktree of {base_sha} in {repo}: '
                 f'{added.stderr.strip()}',
             )
-        yield GenerationTree(root=root, base_sha=base_sha)
+        tree = GenerationTree(root=root, base_sha=base_sha)
+        yield tree
     finally:
-        if root.exists():
-            _git(repo, 'worktree', 'remove', '--force', str(root))
+        if tree is not None and tree.retained:
+            print(f'legibility: generation worktree {root} kept for recovery', file=sys.stderr)
+        else:
+            if root.exists():
+                _git(repo, 'worktree', 'remove', '--force', str(root))
+            shutil.rmtree(scratch, ignore_errors=True)
         _git(repo, 'worktree', 'prune')
-        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def roll_back(
+    tree: GenerationTree,
+    paths: Sequence[str | os.PathLike[str]],
+    *,
+    project_id: str,
+    label: str,
+) -> unlanded.Rollback:
+    """Put a write that did not land back, in *tree*
+    (``legibility/unlanded.py::roll_back`` run in its root). A roll-back that
+    is not restored retains *tree*, so every path its failure text names,
+    the outputs and any quarantine, still exists after the context exits."""
+    rollback = unlanded.roll_back(tree.root, paths, project_id=project_id, label=label)
+    if rollback.restored:
+        return rollback
+    tree.retain()
+    return dataclasses.replace(
+        rollback,
+        failure=f'{rollback.failure}; the generation worktree {tree.root} is kept for recovery',
+        left_in=tree.root,
+    )
 
 
 def in_flight(repo: str | os.PathLike[str], project_id: str, *, port: int | str) -> tuple[str, ...]:
