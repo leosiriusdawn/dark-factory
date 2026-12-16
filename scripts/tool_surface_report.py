@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Final, TypeGuard
 
 import _checkout as _checkout
-from shared.transcript_fields import is_non_empty_str, record_field
+from shared.transcript_fields import is_list, is_non_empty_str, record_field
 
 # ----------------------------------------------------------------------------- constants
 
@@ -64,6 +64,8 @@ _LINE_MARKERS: Final = (
 _META_LINES: Final = 40
 _META_LINE_MAX_BYTES: Final = 100_000
 _USAGE_INPUT_KEYS: Final = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+TOOL_SEARCH: Final = 'ToolSearch'
+_SELECT_PREFIX: Final = 'select:'
 
 
 def _compact_json(value: object) -> str:
@@ -76,6 +78,57 @@ def _unicode_json(value: object) -> str:
 
 def _is_dict(value: object) -> TypeGuard[dict]:
     return isinstance(value, dict)
+
+
+def select_names(query: object) -> tuple[str, ...]:
+    """The tool names a ToolSearch ``select:`` query asks for, in order; () for a keyword query."""
+    if not isinstance(query, str) or not query.lstrip().startswith(_SELECT_PREFIX):
+        return ()
+    listed = query.lstrip()[len(_SELECT_PREFIX):].split(',')
+    return tuple(dict.fromkeys(name.strip() for name in listed if name.strip()))
+
+
+def _result_text(content: object) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [b['text'] for b in content if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str)]
+        return ''.join(texts) if texts else None
+    return None
+
+
+def is_error_result(block: dict) -> bool:
+    """Whether a tool_result block reports a failed call.
+
+    Two shapes count. One is ``is_error`` set: an MCP ToolError, a pydantic
+    validation failure or a built-in tool's failure. The other is an ordinary
+    result whose text is a JSON object with a truthy top-level ``error`` or a
+    non-empty ``error_type``: the fused-memory and escalation servers' refusal
+    contract. ``{"error": null}`` and nested maps such as ``store_errors`` are
+    success replies.
+    """
+    if block.get('is_error'):
+        return True
+    text = _result_text(block.get('content'))
+    if text is None or 'error' not in text or not text.lstrip().startswith('{'):
+        return False
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error_type = payload.get('error_type')
+    return bool(payload.get('error')) or (isinstance(error_type, str) and bool(error_type))
+
+
+def _tool_reference_names(content: object) -> frozenset[str]:
+    if not isinstance(content, list):
+        return frozenset()
+    return frozenset(
+        b['tool_name'] for b in content
+        if isinstance(b, dict) and b.get('type') == 'tool_reference' and isinstance(b.get('tool_name'), str)
+    )
 
 
 # ----------------------------------------------------------------------------- extraction
@@ -153,6 +206,13 @@ class _Scanner:
         self.skill_listing_chars = 0
         self.agent_listing_chars = 0
         self.message_input: dict[str, list[int]] = {}
+        self.tool_names: dict[str, str] = {}
+        self.select_requests: dict[str, tuple[str, ...]] = {}
+        self.tool_calls: collections.Counter[str] = collections.Counter()
+        self.results_seen: set[str] = set()
+        self.loads: set[str] = set()
+        self.error_calls: collections.Counter[str] = collections.Counter()
+        self.toolsearch_misses: collections.Counter[str] = collections.Counter()
 
     def _wants(self, line: bytes) -> bool:
         if any(marker in line for marker in _LINE_MARKERS):
@@ -181,6 +241,8 @@ class _Scanner:
                 self._on_assistant(record)
             case 'attachment':
                 self._on_attachment(record)
+            case 'user':
+                self._on_user(record)
 
     def _glean_meta(self, record: dict) -> None:
         if self.entrypoint is None and isinstance(entrypoint := record.get('entrypoint'), str):
@@ -218,6 +280,43 @@ class _Scanner:
             values = [int(usage.get(key) or 0) for key in _USAGE_INPUT_KEYS]
             seen = self.message_input.get(message_id)
             self.message_input[message_id] = values if seen is None else [max(a, b) for a, b in zip(seen, values, strict=True)]
+        for position, block in enumerate(record_field(record, 'content', is_list) or ()):
+            if isinstance(block, dict) and block.get('type') == 'tool_use':
+                self._on_tool_use(block, f'{message_id}#{position}')
+
+    def _on_tool_use(self, block: dict, fallback_id: str) -> None:
+        name = block.get('name')
+        block_id = block.get('id')
+        use_id = block_id if isinstance(block_id, str) else fallback_id
+        if not isinstance(name, str) or use_id in self.tool_names:
+            return
+        self.tool_names[use_id] = name
+        self.tool_calls[name] += 1
+        tool_input = block.get('input')
+        requested = select_names(tool_input.get('query')) if name == TOOL_SEARCH and isinstance(tool_input, dict) else ()
+        if requested:
+            self.select_requests[use_id] = requested
+
+    def _on_user(self, record: dict) -> None:
+        for block in record_field(record, 'content', is_list) or ():
+            if isinstance(block, dict) and block.get('type') == 'tool_result':
+                self._on_tool_result(block)
+
+    def _on_tool_result(self, block: dict) -> None:
+        returned = _tool_reference_names(block.get('content'))
+        self.loads.update(returned)
+        use_id = block.get('tool_use_id')
+        if not isinstance(use_id, str) or use_id in self.results_seen:
+            return
+        name = self.tool_names.get(use_id)
+        if name is None:
+            return
+        self.results_seen.add(use_id)
+        if is_error_result(block):
+            self.error_calls[name] += 1
+        for missed in self.select_requests.get(use_id, ()):
+            if missed not in returned:
+                self.toolsearch_misses[missed] += 1
 
     def _on_attachment(self, record: dict) -> None:
         attached = record.get('attachment')
@@ -261,6 +360,10 @@ class _Scanner:
             cwd=self.cwd,
             n_bad_lines=self.n_bad_lines,
             error=error,
+            tool_calls=dict(self.tool_calls),
+            loads_via_toolsearch=tuple(sorted(self.loads)),
+            error_calls=dict(self.error_calls),
+            toolsearch_misses=dict(self.toolsearch_misses),
         )
 
 
