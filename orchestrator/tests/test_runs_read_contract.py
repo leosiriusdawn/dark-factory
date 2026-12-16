@@ -24,7 +24,7 @@ import inspect
 import pkgutil
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,7 +75,11 @@ from shared.runs_read.quality import (
     unrecognised_train_event_ids,
 )
 from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, read_runs_db
-from shared.runs_read.task_results import TaskResultRow, task_results_in_window
+from shared.runs_read.task_results import (
+    TaskResultRow,
+    review_cycle_totals,
+    task_results_in_window,
+)
 
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import (
@@ -148,6 +152,11 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
     assert (row.run_id, row.task_id, row.project_id) == (_RUN_ID, _TASK, _PROJECT)
     assert row.outcome == "done"
     assert row.completed_at.tzinfo is not None
+
+
+def _check_review_cycle_totals(totals: Mapping[str, int | None]) -> None:
+    assert dict(totals) == {_TASK: 0}
+    assert type(totals[_TASK]) is int
 
 
 def _check_done_merge_landings(rows: list[LandingEvent]) -> None:
@@ -262,6 +271,10 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.task_results.review_cycle_totals": _Row(
+        build=lambda: review_cycle_totals([_TASK]),
+        check_real=_check_review_cycle_totals,
     ),
     "shared.runs_read.quality.done_merge_landings": _Row(
         build=done_merge_landings,
