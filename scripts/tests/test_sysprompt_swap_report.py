@@ -77,6 +77,23 @@ def kept_and_swapped(tmp_path) -> Path:
     )
 
 
+@pytest.fixture
+def with_unverifiable(tmp_path) -> Path:
+    """One kept resume plus two resumes nothing can be compared with."""
+    t = SINCE + timedelta(minutes=1)
+    return _store(
+        tmp_path / 'runs.db',
+        [
+            _row(t, session_id='sess-kept'),
+            _row(t + timedelta(minutes=1), session_id='sess-kept', resumed=True),
+            # A resume whose session origin wrote no row.
+            _row(t + timedelta(minutes=2), session_id='sess-orphan', resumed=True),
+            # A resume that recorded no session id ('' is stored as NULL).
+            _row(t + timedelta(minutes=3), session_id='', resumed=True),
+        ],
+    )
+
+
 def _window_args() -> list[str]:
     return ['--since', SINCE.isoformat(), '--until', UNTIL.isoformat()]
 
@@ -98,6 +115,22 @@ def test_report_counts_per_role_and_lists_swaps(kept_and_swapped, capsys):
     assert 'id=4' in listing.split()
     assert SHA_A[:12] in listing
     assert SHA_B[:12] in listing
+
+
+def test_unverifiable_verdicts_count_in_the_denominator(with_unverifiable, capsys):
+    status = report.main(['--db', str(with_unverifiable), *_window_args()])
+    out = capsys.readouterr().out
+
+    assert status == report.EXIT_REPORT
+    assert 'resumed dispatches (attempts, not invocations): 3' in out
+    (architect,) = [
+        line for line in out.splitlines() if line.lstrip().startswith('architect')
+    ]
+    cells = architect.split()
+    assert 'kept=1' in cells
+    assert 'no_prior_dispatch=1' in cells
+    assert 'no_session_id=1' in cells
+    assert 'verified=1/3' in cells
 
 
 def test_header_names_the_resolved_window(kept_and_swapped, capsys):
@@ -138,6 +171,37 @@ def test_pre_3986_store_is_refused_not_reported(tmp_path, capsys):
         assert column in captured.err
     assert 'kept=' not in captured.out
     assert 'verified=' not in captured.out
+
+
+def test_store_without_invocations_table_is_unreadable(tmp_path, capsys):
+    db = tmp_path / 'tasks.db'
+    conn = sqlite3.connect(db)
+    conn.execute('CREATE TABLE tasks (id INTEGER PRIMARY KEY)')
+    conn.commit()
+    conn.close()
+
+    status = report.main(['--db', str(db), *_window_args()])
+    captured = capsys.readouterr()
+
+    assert status == report.EXIT_UNREADABLE_STORE
+    assert str(db) in captured.err
+    assert 'no invocations table' in captured.err
+    assert 'predates' not in captured.err
+    assert 'kept=' not in captured.out
+
+
+def test_explicit_db_does_not_resolve_the_default(
+    kept_and_swapped, monkeypatch, capsys
+):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError('default --db resolved despite an explicit --db')
+
+    monkeypatch.setattr(report, 'default_project_root', refuse)
+
+    status = report.main(['--db', str(kept_and_swapped), *_window_args()])
+
+    assert status == report.EXIT_REPORT
+    capsys.readouterr()
 
 
 def test_absent_store_is_unreadable(tmp_path, capsys):

@@ -109,6 +109,21 @@ class UnstampedStore(Exception):
         )
 
 
+class NoInvocationsTable(Exception):
+    """The store has no ``invocations`` table, so it is not a runs.db.
+
+    Distinct from :class:`UnstampedStore`: no CostStore migration will ever
+    add the stamp columns to a store that is the wrong file.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            'no invocations table: this is not a runs.db (a tasks.db, or '
+            "another tool's database?), so no migration will make it readable "
+            'here. Point --db at the runs.db a CostStore writes.'
+        )
+
+
 _COLUMNS = (
     'id AS row_id, role, task_id, session_id, resumed, sysprompt_sha, completed_at'
 )
@@ -125,7 +140,8 @@ def read_resume_checks(
     A session's earlier rows outside the window still serve as its origin.
     Every row is a dispatch, whatever its ``returned`` flag: a discarded
     attempt was still a process that received system-prompt bytes.
-    Raises :class:`UnstampedStore` when the stamp columns are absent, and
+    Raises :class:`NoInvocationsTable` when the store has no ``invocations``
+    table, :class:`UnstampedStore` when the stamp columns are absent, and
     ValueError for a naive datetime.
     """
     bounds = _window_bounds(since=since, until=until)
@@ -157,6 +173,8 @@ def _window_clause(start: str, end: str | None) -> tuple[str, list[str]]:
 
 def _require_stamp_columns(conn: sqlite3.Connection) -> None:
     present = {row[1] for row in conn.execute('PRAGMA table_info(invocations)')}
+    if not present:
+        raise NoInvocationsTable()
     missing = tuple(column for column in STAMP_COLUMNS if column not in present)
     if missing:
         raise UnstampedStore(missing)

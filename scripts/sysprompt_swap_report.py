@@ -30,6 +30,7 @@ import _checkout as _checkout
 from shared.project_layout import default_project_root, runs_db
 from shared.sysprompt_swap import (
     CharterVerdict,
+    NoInvocationsTable,
     ResumeCheck,
     UnstampedStore,
     read_resume_checks,
@@ -41,7 +42,7 @@ EXIT_REPORT = 0
 EXIT_UNSTAMPED_STORE = 3
 """The store predates task 3986's stamp columns, so nothing is verifiable."""
 EXIT_UNREADABLE_STORE = 4
-"""The store could not be opened as a runs.db."""
+"""The store could not be opened as a runs.db, or holds no invocations table."""
 
 DEFAULT_LOOKBACK = timedelta(days=7)
 DIGEST_PREFIX = 12
@@ -67,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--db',
         type=Path,
-        default=runs_db(default_project_root()),
+        default=None,
         help="runs.db to read (default: the main checkout's)",
     )
     parser.add_argument(
@@ -87,20 +88,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Resolved here, not in build_parser: an explicit --db, or --help, must
+    # not need this script's tree to resolve to a main checkout.
+    db = args.db if args.db is not None else runs_db(default_project_root())
     since = args.since or datetime.now(UTC) - DEFAULT_LOOKBACK
     try:
-        conn = connect_ro(args.db, store=SqliteStore.RUNS)
+        conn = connect_ro(db, store=SqliteStore.RUNS)
     except TaskDbUnreadable as exc:
         print(exc, file=sys.stderr)
         return EXIT_UNREADABLE_STORE
     try:
         checks = read_resume_checks(conn, since=since, until=args.until)
+    except NoInvocationsTable as exc:
+        print(f'{db}: {exc}', file=sys.stderr)
+        return EXIT_UNREADABLE_STORE
     except UnstampedStore as exc:
-        print(f'{args.db}: {exc}', file=sys.stderr)
+        print(f'{db}: {exc}', file=sys.stderr)
         return EXIT_UNSTAMPED_STORE
     finally:
         conn.close()
-    print(render_report(checks, db=args.db, since=since, until=args.until))
+    print(render_report(checks, db=db, since=since, until=args.until))
     return EXIT_REPORT
 
 

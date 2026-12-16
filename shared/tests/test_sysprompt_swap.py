@@ -16,6 +16,7 @@ from shared.cost_store import CostStore
 from shared.sysprompt_digest import sysprompt_sha
 from shared.sysprompt_swap import (
     CharterVerdict,
+    NoInvocationsTable,
     SessionDispatch,
     UnstampedStore,
     check_resumes,
@@ -250,6 +251,14 @@ class TestReadResumeChecks:
                     'resumed': True,
                     'session_id': '',
                 },
+                # Outside the half-open window on either side: the
+                # sessionless scan's own window clause must exclude them.
+                {
+                    'completed_at': SINCE - timedelta(microseconds=1),
+                    'resumed': True,
+                    'session_id': '',
+                },
+                {'completed_at': UNTIL, 'resumed': True, 'session_id': ''},
             ],
         )
         checks = _read(db, since=SINCE, until=UNTIL)
@@ -308,6 +317,15 @@ class TestReadResumeChecks:
             'sysprompt_sha',
         }
         assert len(excinfo.value.missing_columns) == 3
+
+    def test_store_without_invocations_table_is_not_unstamped(self, tmp_path):
+        db = tmp_path / 'tasks.db'
+        conn = sqlite3.connect(db)
+        conn.execute('CREATE TABLE tasks (id INTEGER PRIMARY KEY)')
+        conn.commit()
+        conn.close()
+        with pytest.raises(NoInvocationsTable, match='invocations'):
+            _read(db, since=SINCE)
 
     async def test_every_attempt_is_a_dispatch(self, tmp_path):
         db = await _store(
