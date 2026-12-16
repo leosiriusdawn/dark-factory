@@ -1375,9 +1375,12 @@ class ShadowCoordinator:
     async def _rerun_request(self, cell: ShadowCell) -> CellRequest | RerunRefusal:
         """What a re-run of *cell* is driven with, or the input it lacks.
 
-        The live task record, the resolved candidate and, for a shape that
-        runs one, the plan frozen at open: never production's plan now,
-        which has moved on.
+        The resolved candidate and what the cell was handed at open: the task
+        record and, for a shape that runs one, the plan. Never the live record
+        or production's plan now. Production's own run changes both, and a
+        planning architect's premise correction rewrites the description and
+        may retitle the task, so a re-run handed either would no longer be
+        paired with production's run.
         """
         try:
             candidate = self._deps.resolve_candidate(cell.candidate)
@@ -1387,13 +1390,11 @@ class ShadowCoordinator:
         if candidate is None:
             return RerunRefusal.UNKNOWN_CANDIDATE
         inputs = await asyncio.to_thread(self._deps.store.shadow_cell_inputs, cell.cell_id)
-        plan = None if inputs is None else inputs.plan
-        if cell.shape.requires_plan and plan is None:
+        if inputs is None:
+            return RerunRefusal.TASK_NOT_KEPT
+        if cell.shape.requires_plan and inputs.plan is None:
             return RerunRefusal.PLAN_NOT_KEPT
-        read = await self._read_live_task(cell.task_id)
-        if not isinstance(read, TaskFound):
-            return RerunRefusal.TASK_UNREADABLE
-        return CellRequest(cell=cell, task=dict(read.task), candidate=candidate, plan=plan)
+        return CellRequest(cell=cell, task=inputs.task, candidate=candidate, plan=inputs.plan)
 
     async def _announce_and_drive_reopened(self, reopened: Sequence[_Reopened]) -> None:
         """Release each re-opened cell's old worktree, announce it, then start its drive.

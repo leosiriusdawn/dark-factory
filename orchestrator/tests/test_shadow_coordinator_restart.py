@@ -168,7 +168,7 @@ _ORPHANS = ('dead-sampled', 'dead-opened', 'dead-running', 'no-run-id')
 
 
 @pytest.mark.asyncio
-async def test_a_held_cell_of_a_gone_run_opened_with_no_kept_plan_is_lost(rig, restart_rows):
+async def test_a_held_cell_of_a_gone_run_opened_with_nothing_kept_is_lost(rig, restart_rows):
     sweep = await rig.coordinator.reconcile_on_start()
 
     assert sweep.reopened == ()
@@ -181,7 +181,7 @@ async def test_a_held_cell_of_a_gone_run_opened_with_no_kept_plan_is_lost(rig, r
     ended = rig.events_of(EventType.shadow_cell_ended)
     assert sorted(event['data']['cell_id'] for event in ended) == sorted(sweep.lost)
     assert {event['data']['reason'] for event in ended} == {'lost_to_restarts'}
-    assert {event['data']['rerun_refused'] for event in ended} == {'plan_not_kept'}
+    assert {event['data']['rerun_refused'] for event in ended} == {'task_not_kept'}
     assert rig.runner.prepared == []
 
 
@@ -190,7 +190,6 @@ async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_r
     rig.store.insert_shadow_cell(
         _orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun'), inputs=_kept('rerun'),
     )
-    rig.reader.tasks['rerun'] = make_task('rerun')
 
     await rig.coordinator.reconcile_on_start()
     await rig.coordinator.join()
@@ -203,7 +202,6 @@ async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_r
 async def test_after_reconcile_only_this_run_holds_cells(rig, restart_rows):
     rerunnable = _orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun')
     rig.store.insert_shadow_cell(rerunnable, inputs=_kept(rerunnable.task_id))
-    rig.reader.tasks['rerun'] = make_task('rerun')
 
     sweep = await rig.coordinator.reconcile_on_start()
 
@@ -285,7 +283,6 @@ def _orphan(
 async def test_a_hard_killed_cell_re_runs_from_scratch_on_its_frozen_plan(rig):
     orphan = _orphan(rig)
     rig.store.insert_shadow_cell(orphan, inputs=_kept(orphan.task_id))
-    rig.reader.tasks['5387'] = make_task('5387')
     rig.plans.plans['5387'] = _PLAN_LIVE
 
     sweep = await rig.coordinator.reconcile_on_start()
@@ -319,8 +316,7 @@ async def test_a_re_run_settles_at_once_against_a_landing_made_while_it_was_inte
     config = shadow_config(shapes=[ShadowShape.ARCHITECT], candidates=['architect-opus-max'])
     rig = build_coordinator(tmp_path, costs, config=config)
     orphan = _orphan(rig, shape=ShadowShape.ARCHITECT, candidate='architect-opus-max')
-    rig.store.insert_shadow_cell(orphan)
-    rig.reader.tasks['5387'] = make_task('5387')
+    rig.store.insert_shadow_cell(orphan, inputs=_kept('5387', plan=None))
     rig.events.emit(EventType.merge_finalized, task_id='5387', data={
         'request_id': 'req-5387', 'branch': 'task/5387', 'state': 'done', 'merge_sha': 'f' * 40,
     })
@@ -341,7 +337,6 @@ async def test_a_re_run_settles_at_once_against_a_landing_made_while_it_was_inte
 async def test_a_second_reconcile_re_runs_nothing(rig):
     orphan = _orphan(rig)
     rig.store.insert_shadow_cell(orphan, inputs=_kept(orphan.task_id))
-    rig.reader.tasks['5387'] = make_task('5387')
     await rig.coordinator.reconcile_on_start()
     await rig.coordinator.join()
 
@@ -356,10 +351,9 @@ async def test_a_second_reconcile_re_runs_nothing(rig):
 
 
 def _rerunnable(rig: CoordinatorRig, **overrides) -> ShadowCell:
-    """Store a re-runnable orphan: its plan kept, its task readable, its candidate known."""
+    """Store a re-runnable orphan: its task and plan kept, its candidate known."""
     cell = _orphan(rig, **overrides)
     rig.store.insert_shadow_cell(cell, inputs=_kept(cell.task_id))
-    rig.reader.tasks[cell.task_id] = make_task(cell.task_id)
     return cell
 
 
@@ -394,14 +388,13 @@ def _isolation_down(rig: CoordinatorRig) -> ShadowCell:
 
 def _no_plan(rig: CoordinatorRig) -> ShadowCell:
     cell = _orphan(rig)
-    rig.store.insert_shadow_cell(cell)
-    rig.reader.tasks[cell.task_id] = make_task(cell.task_id)
+    rig.store.insert_shadow_cell(cell, inputs=_kept(cell.task_id, plan=None))
     return cell
 
 
-def _task_gone(rig: CoordinatorRig) -> ShadowCell:
+def _nothing_kept(rig: CoordinatorRig) -> ShadowCell:
     cell = _orphan(rig)
-    rig.store.insert_shadow_cell(cell, inputs=_kept(cell.task_id))
+    rig.store.insert_shadow_cell(cell)
     return cell
 
 
@@ -423,7 +416,7 @@ _LOST_CASES = {
     'isolation_unavailable': (_isolation_down, None),
     'plan_not_kept': (_no_plan, None),
     'unknown_candidate': (lambda rig: _rerunnable(rig, candidate='no-such-candidate'), None),
-    'task_unreadable': (_task_gone, None),
+    'task_not_kept': (_nothing_kept, None),
     'shape_not_rerun': (_steward, None),
     'attempts_spent': (
         lambda rig: _rerunnable(

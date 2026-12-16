@@ -37,7 +37,7 @@ class RerunRefusal(StrEnum):
     ATTEMPTS_SPENT = 'attempts_spent'
     UNKNOWN_CANDIDATE = 'unknown_candidate'
     PLAN_NOT_KEPT = 'plan_not_kept'
-    TASK_UNREADABLE = 'task_unreadable'
+    TASK_NOT_KEPT = 'task_not_kept'
 
 
 @dataclass(frozen=True)
