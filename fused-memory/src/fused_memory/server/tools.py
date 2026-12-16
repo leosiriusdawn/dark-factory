@@ -183,6 +183,7 @@ from fused_memory.server.agent_tool_descriptions import (
     GET_STATUSES_DESCRIPTION,
     SEARCH_DESCRIPTION,
     SUBMIT_TASK_DESCRIPTION,
+    UPDATE_TASK_DESCRIPTION,
 )
 from fused_memory.server.consolidation import (
     ProposalLimits,
@@ -11574,7 +11575,7 @@ def create_mcp_server(
                     result['manifest_stamping_action_required'] = action_required
         return with_polarity_warnings(result, PolarityVerdict(warnings=tuple(polarity_warnings)))
 
-    @mcp.tool()
+    @mcp.tool(description=UPDATE_TASK_DESCRIPTION)
     @mcp_tool_errors()
     async def update_task(
         id: str,

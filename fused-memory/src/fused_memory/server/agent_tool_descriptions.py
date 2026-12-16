@@ -97,7 +97,7 @@ planning_mode=True skips the ticket: the task is created at once in deferred, an
 
 Args:
 - project_root: absolute path of the project the task belongs to.
-- title, description, details: the task text. prompt: free text for the backend to expand instead.
+- title, description, details: the task text. Give title and description, or prompt: legacy free text whose first line becomes the title and whose whole text becomes the description.
 - dependencies: comma-separated task ids, e.g. "12,15".
 - priority: critical, high, medium (default), low or polish.
 - metadata: an object or a JSON string. docs/task-authoring.md is the full reference for its keys.
@@ -117,4 +117,26 @@ Refusals. Each comes back before anything is written, with its fix:
 Human gates. metadata.execution_class 'operational' (a one-time act no agent can carry out) or 'decision' (it needs a human ruling) turns the task into a gate that escalates to a human; the reply then carries routing_notice. A normal task whose declared files are all gitignored can be delivered by no commit: it is flagged (gitignored_deliverable_warning), and an agent's filing is converted into such a gate. Docs, comment and code edits are agent work: file them normally.
 
 Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project. If it does belong here, correct metadata.files. Only a task that must cite another project's paths and still be filed here (e.g. one about this guard) passes the TOP-LEVEL routing_override_reason=<why>; as a metadata key it has no effect. It skips every path-scope check, and every use files an audit escalation.
+"""
+
+UPDATE_TASK_DESCRIPTION = """\
+Update an existing task's text, priority, dependencies or metadata. Prefer the structured fields: each one you pass (not None) overwrites its value. A call that passes none of prompt, metadata, title, description, details, priority or dependencies is refused with NoFieldsToUpdateError and writes nothing; append, metadata_mode and tag alone do not make a write. Status changes go through set_task_status: a status argument here is refused (status_via_update_task).
+
+Args:
+- id: the task id. project_root: absolute path of the project root.
+- title, description, priority: REPLACE-ONLY. With append=True they are refused (AppendUnsupportedFieldError). To extend one, get_task, concatenate locally, and resend the complete new value with append omitted.
+- details: overwrites, or appends when append=True. prompt: legacy; written to details when details is omitted.
+- metadata: an object or a JSON string encoding one; anything else is refused (metadata_not_an_object) and nothing is written.
+- metadata_mode: 'merge' (the default: supplied keys overwrite, omitted keys are kept), 'additive' (lists are unioned, existing scalars win) or 'replace' (the whole blob is overwritten). To retire a key, read the task, drop the key and resend the remainder with 'replace'.
+- append: True appends details/prompt and means 'additive' for metadata. A bare append=False on a metadata write is refused: pass metadata_mode='replace' to confirm an overwrite, or 'merge'.
+- dependencies: a REPLACEMENT list of task ids. Each must exist and not be the task itself, and the list must not close a cycle (DependencyCycle names the cycle; remove one of its edges first).
+- tag: tag context (optional). agent_id: attribution (optional; derived from the MCP context when omitted).
+- client_op_id: an idempotency key. Repeat a timed-out call with the same key and it applies once.
+- expected_text_fp: the task_text_fp from the get_task read you composed against. If the text changed since, TaskTextBaseStale is returned: re-read, recompose against the fresh text and resend with the fresh token, never the same text. A reconciliation-stage write that replaces description or details must send it (ReconTaskTextBaseRequired), and its reply carries text_verified.
+
+Write-authority keys. Every metadata_mode must send done_provenance, declared_scope and deferral back exactly as read: adding, changing or dropping one is refused (done_provenance_via_update_task, declared_scope_write_authority, deferral_write_authority). Their writers are set_task_status (done_provenance, deferral) and submit_task (declared_scope). defects and defect_test_retirements are refused outright, echo included (defect_records_via_update_task): only declare_defect and record_defect_outcome write them.
+
+metadata.files names files, never directories (LockCharterViolation). A delivered_checks entry the write introduces or changes is checked first, except on a done or cancelled task: DeliveredCheckPolarityViolation refuses it, while delivered_check_warnings entries are advisory.
+
+Reply. A write that changes the text of an already-planned task carries amendment_advisory: the running agent does not see the change, and will_replan says whether the task re-plans at its next dispatch.
 """
