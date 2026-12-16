@@ -37,7 +37,7 @@ from _scene_git import commit, git, gitops_task_branch
 from escalation.queue import EscalationQueue
 
 from orchestrator.carrier_landing import CarrierLandingCloser, CarrierSettled
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import DeliveredChecksConfig, OrchestratorConfig, apply_reload
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
 from orchestrator.merge_lane import (
@@ -54,6 +54,12 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 BRANCH = f'task/{TASK_ID}'
 GATE_SOURCE = 'carrier-landing'
+
+#: A delivered check that no scene's main satisfies, so an armed gate withholds.
+NEVER_ON_MAIN_CHECK: dict[str, Any] = {
+    'name': 'carrier_cap', 'kind': 'grep', 'pattern': 'NEVER_ON_MAIN_TOKEN',
+    'expect': 'present', 'paths': ['README.md'],
+}
 
 
 class RefusingScheduler(ParkedScheduler):
@@ -110,7 +116,14 @@ class _Closing:
     def __post_init__(self) -> None:
         self.queue = EscalationQueue(self.tmp_path / 'esc')
 
-    def closer(self, git_ops: GitOps, **arming: Any) -> CarrierLandingCloser:
+    def closer(
+        self,
+        git_ops: GitOps,
+        *,
+        project_root: Path | None = None,
+        delivered_checks: DeliveredChecksConfig | None = None,
+    ) -> CarrierLandingCloser:
+        """The closer over *git_ops*; its delivered-checks gate is armed by the two keywords."""
         return CarrierLandingCloser(
             tasks=self.sched,
             git_ops=git_ops,
@@ -118,7 +131,8 @@ class _Closing:
             provenance_conflict_sink=self.conflicts,
             schedule=self.schedule,
             consume_landed_row=self.consumed.append,
-            **arming,
+            project_root=project_root,
+            delivered_checks=delivered_checks,
         )
 
     async def park(self, tid: str, metadata: dict[str, Any] | None = None) -> None:
@@ -274,17 +288,56 @@ class TestAlreadyOnMain:
         self, closing: _Closing,
     ) -> None:
         sc = landing_scene(closing.tmp_path / 'repo', REBASED_LANDING_SCENE)
-        check = {
-            'name': 'carrier_cap', 'kind': 'grep', 'pattern': 'NEVER_ON_MAIN_TOKEN',
-            'expect': 'present', 'paths': ['README.md'],
-        }
-        await closing.park(TASK_ID, {**sc.metadata, 'delivered_checks': [check]})
+        await closing.park(TASK_ID, {**sc.metadata, 'delivered_checks': [NEVER_ON_MAIN_CHECK]})
         closer = closing.closer(
-            _scene_git_ops(sc), project_root=sc.repo.root, check_timeout_secs=30.0,
+            _scene_git_ops(sc), project_root=sc.repo.root,
+            delivered_checks=DeliveredChecksConfig(check_timeout_secs=30.0),
         )
 
         result = await closer.settle(already_on_main())
 
+        assert result is CarrierSettled.CHECKS_WITHHELD
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
+
+    @pytest.mark.defect('review:13019:f237ce4da030')
+    async def test_a_reload_that_disarms_delivered_checks_reaches_a_running_closer(
+        self, closing: _Closing,
+    ) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', REBASED_LANDING_SCENE)
+        await closing.park(TASK_ID, {**sc.metadata, 'delivered_checks': [NEVER_ON_MAIN_CHECK]})
+        live = OrchestratorConfig(delivered_checks=DeliveredChecksConfig(enabled=True))
+        closer = closing.closer(
+            _scene_git_ops(sc), project_root=sc.repo.root,
+            delivered_checks=live.delivered_checks,
+        )
+
+        report = apply_reload(
+            live, OrchestratorConfig(delivered_checks=DeliveredChecksConfig(enabled=False)),
+        )
+        result = await closer.settle(already_on_main())
+
+        assert 'delivered_checks.enabled' in report['applied'], report
+        assert result is CarrierSettled.MARKED_DONE
+        assert closing.sched.provenance[TASK_ID]['kind'] == 'found_on_main'
+
+    @pytest.mark.defect('review:13019:f237ce4da030')
+    async def test_a_reload_that_arms_delivered_checks_reaches_a_running_closer(
+        self, closing: _Closing,
+    ) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', REBASED_LANDING_SCENE)
+        await closing.park(TASK_ID, {**sc.metadata, 'delivered_checks': [NEVER_ON_MAIN_CHECK]})
+        live = OrchestratorConfig(delivered_checks=DeliveredChecksConfig(enabled=False))
+        closer = closing.closer(
+            _scene_git_ops(sc), project_root=sc.repo.root,
+            delivered_checks=live.delivered_checks,
+        )
+
+        report = apply_reload(
+            live, OrchestratorConfig(delivered_checks=DeliveredChecksConfig(enabled=True)),
+        )
+        result = await closer.settle(already_on_main())
+
+        assert 'delivered_checks.enabled' in report['applied'], report
         assert result is CarrierSettled.CHECKS_WITHHELD
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
 

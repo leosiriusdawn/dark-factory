@@ -22,6 +22,7 @@ from _scene_git import git
 from _startup_harness import merge_lane_harness_factory
 
 from orchestrator.background_service import ManagedService
+from orchestrator.carrier_landing import CarrierLandingCloser
 from orchestrator.harness import Harness
 from orchestrator.merge_lane import UnawaitedLanding, UnawaitedLandingKind, UnawaitedLandingSink
 
@@ -81,3 +82,18 @@ async def test_a_landing_told_to_the_lanes_sink_marks_the_parked_carrier_merged(
     assert sched.statuses['c1'] == ['merge-deferred', 'done']
     provenance = sched.provenance['c1']
     assert (provenance['kind'], provenance['commit']) == ('merged', merge_sha)
+
+
+@pytest.mark.defect('review:13019:f237ce4da030')
+async def test_the_closer_reads_the_harness_live_delivered_checks_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # config.py::apply_reload writes a sub-model's leaves in place, keeping its
+    # identity (config.py::_set_leaf, I3), so holding the live sub-model is
+    # what lets a hot reload of delivered_checks reach the closer.
+    harness = merge_lane_harness_factory(tmp_path)()
+
+    sink = await _sink_handed_to_the_lane(harness, ParkedScheduler(), monkeypatch)
+
+    assert isinstance(sink, CarrierLandingCloser)
+    assert sink.delivered_checks is harness.config.delivered_checks
