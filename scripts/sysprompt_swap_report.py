@@ -61,7 +61,9 @@ def aware_datetime(value: str) -> datetime:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description="Report whether resumed dispatches kept their session's system prompt."
+    )
     parser.add_argument(
         '--db',
         type=Path,
