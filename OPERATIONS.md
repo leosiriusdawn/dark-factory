@@ -2306,6 +2306,17 @@ Every `merge_deep` leaf is green-tier hot-reloadable (see
 [§6](#6-config-reload-vs-restart)), so enabling and killing the feature are
 each one `reload_config` away — no restart, no drained queue.
 
+**Which hosts run a tip.** `merge_deep.chain_tip_hosts` is `any` (the
+default: a chain goes to whichever host lease the dispatch holds) or
+`remote_only`. Under `remote_only` a dispatch holding the LOCAL lease builds
+no chain and takes the ordinary adjacent verify, logged at INFO; it pays no
+queue scan, lane or seed. With every remote host quarantined or parked,
+`remote_only` means no chains at all, by design. It is green-tier: a
+`reload_config` takes effect at the next dispatch. The motive: a project whose
+local tips run far longer than its remote ones (reify) keeps long tips off the
+warm lanes. The field is
+`orchestrator/src/orchestrator/config.py::MergeDeepConfig.chain_tip_hosts` (task 7825).
+
 **Batch size comes from the cost rule.** The depth table and its
 pass-estimate window are removed (task 11055). The batch rule of
 `plans/merge-pool-batches-prd.md` 6.5
@@ -2338,7 +2349,8 @@ row's `chain_depth_reason` records basis `cost_rule`, `pass_estimate`
 (1 − the defect rate the rule sized at), `row` (always null, kept for the
 retired table's readers) and the queue depth; it is null when the rule did
 not size the round (a marked task, a dispatch that may not chain, the kill
-switch, a rule that raised).
+switch, a local lease under `chain_tip_hosts: remote_only`, a rule that
+raised).
 
 **What you do with it.** To stop chains on a live unit, set `chain_cap: 0`
 and `reload_config`; that is the whole intervention, and it takes effect on
