@@ -6347,6 +6347,125 @@ class TestDriftDetectorConclusion:
 
 
 # ---------------------------------------------------------------------------
+# task 8927: the drift check's result and parity payload name each first run's
+# failing tests and archived logs
+# ---------------------------------------------------------------------------
+
+_LOCAL_BOOM = 'tests/test_local.py::test_boom'
+_REMOTE_BOOM = 'tests/test_remote.py::test_bang'
+_LOCAL_LOG = '/srv/verify-logs/9827/drift/attempt-1.test-local.log'
+_REMOTE_LOG = '/srv/verify-logs/9827/drift/attempt-1.remote-laptop.stderr.log'
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorFailingNames:
+    """DriftCheckResult and verdict_parity_ok carry each first run's failing names and archive paths."""
+
+    async def test_an_agreement_on_red_names_both_sides_failing_tests_and_logs(self):
+        from orchestrator.verify_runner import DriftDetector
+        pool, _, _ = _make_drift_pool(
+            local_result=_make_fail_result(
+                category='test_failure', failing_test_ids=[_LOCAL_BOOM], archive_log_paths=[_LOCAL_LOG],
+            ),
+            remote_result=_make_fail_result(
+                category='test_failure', failing_test_ids=[_REMOTE_BOOM], archive_log_paths=[_REMOTE_LOG],
+            ),
+        )
+        event_store = MagicMock()
+
+        result = await DriftDetector(pool, event_store=event_store).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.verdict_parity_ok
+        data = kwargs['data']
+        assert data['local_failing_names'] == [_LOCAL_BOOM]
+        assert data['remote_failing_names'] == [_REMOTE_BOOM]
+        assert data['local_archive_paths'] == [_LOCAL_LOG]
+        assert data['remote_archive_paths'] == [_REMOTE_LOG]
+        assert (result.local_failing_names, result.remote_failing_names) == ((_LOCAL_BOOM,), (_REMOTE_BOOM,))
+        assert (result.local_archive_paths, result.remote_archive_paths) == ((_LOCAL_LOG,), (_REMOTE_LOG,))
+
+    async def test_an_agreement_on_green_carries_the_four_keys_empty(self):
+        from orchestrator.verify_runner import DriftDetector
+        pool, _, _ = _make_drift_pool()
+        event_store = MagicMock()
+
+        await DriftDetector(pool, event_store=event_store).check('sha1', _make_spec(), probe=UncalledProbe())
+
+        [(_, kwargs)] = _emitted(event_store)
+        data = kwargs['data']
+        for key in (
+            'local_failing_names', 'remote_failing_names', 'local_archive_paths', 'remote_archive_paths',
+        ):
+            assert data[key] == []
+
+    @pytest.mark.parametrize('failing_leg', list(DriftLeg))
+    async def test_a_divergence_carries_the_first_runs_names_and_paths(self, failing_leg):
+        from orchestrator.verify_runner import DriftDetector
+        pool, local_fake, remote_fake = _make_drift_pool(local_name='workstation')
+        first_red = _make_fail_result(
+            category='test_failure', failing_test_ids=[_LOCAL_BOOM], archive_log_paths=[_LOCAL_LOG],
+        )
+        rerun_red = _make_fail_result(
+            category='test_failure', failing_test_ids=[_REMOTE_BOOM], archive_log_paths=['/rerun.log'],
+        )
+        green = _make_pass_result(archive_log_paths=[_REMOTE_LOG])
+        failing_fake, passing_fake = (
+            (local_fake, remote_fake) if failing_leg is DriftLeg.LOCAL else (remote_fake, local_fake)
+        )
+        failing_fake.run_merge_verify = AsyncMock(side_effect=[first_red, rerun_red])
+        passing_fake.run_merge_verify = AsyncMock(return_value=green)
+
+        result = await DriftDetector(pool, escalation_queue=_drift_queue()).check(
+            'sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()),
+        )
+
+        assert result.outcome is DriftOutcome.DIVERGED
+        failing_side = ((_LOCAL_BOOM,), (_LOCAL_LOG,))
+        passing_side = ((), (_REMOTE_LOG,))
+        local_side, remote_side = (
+            (failing_side, passing_side) if failing_leg is DriftLeg.LOCAL else (passing_side, failing_side)
+        )
+        assert (result.local_failing_names, result.local_archive_paths) == local_side
+        assert (result.remote_failing_names, result.remote_archive_paths) == remote_side
+
+    @pytest.mark.parametrize('failing_leg', list(DriftLeg))
+    async def test_a_failing_first_run_that_names_nothing_has_no_failing_names(self, failing_leg):
+        from orchestrator.verify_runner import DriftDetector
+        pool, local_fake, remote_fake = _make_drift_pool()
+        failing_fake = local_fake if failing_leg is DriftLeg.LOCAL else remote_fake
+        failing_fake.run_merge_verify = AsyncMock(side_effect=[
+            _make_fail_result(category='lint_error', test_output=''), _make_pass_result(),
+        ])
+
+        result = await DriftDetector(pool, escalation_queue=_drift_queue()).check(
+            'sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()),
+        )
+
+        assert result.outcome is DriftOutcome.FLAKED
+        names = {DriftLeg.LOCAL: result.local_failing_names, DriftLeg.REMOTE: result.remote_failing_names}
+        assert names[failing_leg] is None
+        assert names[DriftLeg.REMOTE if failing_leg is DriftLeg.LOCAL else DriftLeg.LOCAL] == ()
+
+    async def test_a_check_with_no_eligible_remote_leaves_the_four_fields_empty(self):
+        from orchestrator.verify_runner import DriftDetector
+        local_fake = MagicMock(spec=VerifyRunner)
+        local_fake.name = 'local'
+        local_fake.is_local = True
+        local_fake.run_merge_verify = AsyncMock(return_value=_make_fail_result(failing_test_ids=[_LOCAL_BOOM]))
+
+        result = await DriftDetector(VerifyRunnerPool([local_fake])).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+
+        assert result.outcome is DriftOutcome.NO_RESULT
+        assert (result.local_failing_names, result.remote_failing_names) == ((), ())
+        assert (result.local_archive_paths, result.remote_archive_paths) == ((), ())
+
+
+# ---------------------------------------------------------------------------
 # ι step-9: DriftDetector INCONCLUSIVE — Invariant 5 (transport ≠ divergence)
 # ---------------------------------------------------------------------------
 
@@ -6548,6 +6667,8 @@ class TestDriftDetectorConcurrentLegs:
         assert set(kwargs['data']) == {
             'merge_sha', 'local_runner', 'remote_runner', 'passed',
             'local_category', 'remote_category',
+            'local_failing_names', 'remote_failing_names',
+            'local_archive_paths', 'remote_archive_paths',
         }
 
     async def test_unavailable_remote_is_benched_while_the_local_leg_still_runs(self):
