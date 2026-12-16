@@ -16,7 +16,7 @@ import io
 import json
 import sys
 import uuid
-from typing import Literal, NamedTuple, Required, TypedDict
+from typing import Literal, NamedTuple, NotRequired, Required, TypedDict
 
 import describe_shape
 import pytest
@@ -70,6 +70,15 @@ class _Pair(NamedTuple):
 class _Partial(TypedDict, total=False):
     optional_key: str
     required_key: Required[int]
+
+
+class _Mixed(TypedDict):
+    present: int
+    maybe: NotRequired[str]
+
+
+class _Child(_Mixed, total=False):
+    extra: str
 
 
 def _fields_by_name(shape):
@@ -239,6 +248,40 @@ def test_render_model_header_names_target_and_kind():
     assert "x:Y" in header
     assert "pydantic" in header
     assert "forbid" in header
+
+
+def _rendered_line(text, name):
+    lines = text.splitlines()[1:]
+    matches = [line for line in lines if line.split() and line.split()[0] == name]
+    assert len(matches) == 1, (name, lines)
+    return matches[0]
+
+
+@pytest.mark.defect("review:14067:ac820f5a512f")
+@pytest.mark.parametrize(
+    ("cls", "key"),
+    ((_Partial, "optional_key"), (_Mixed, "maybe"), (_Child, "extra")),
+    ids=("total-false", "not-required", "inherited-total-false"),
+)
+def test_render_model_marks_a_typeddict_key_that_may_be_absent_without_claiming_a_default(cls, key):
+    text = render_model("x:P", describe_model(cls))
+
+    line = _rendered_line(text, key)
+    assert "default" not in line, line
+    assert "may be absent" in line, line
+    for required_key in cls.__required_keys__:
+        assert _rendered_line(text, required_key).endswith("required"), (required_key, text)
+
+
+def test_render_model_status_column_names_required_fields_and_each_default():
+    text = render_model("x:Y", describe_model(_Sub))
+
+    for name, info in _Sub.model_fields.items():
+        if info.is_required():
+            assert _rendered_line(text, name).endswith("required"), (name, text)
+    note_default = _Sub.model_fields["note"].default
+    assert _rendered_line(text, "note").endswith(f"default {note_default!r}"), text
+    assert _rendered_line(text, "paths").endswith("default list()"), text
 
 
 @pytest.mark.parametrize(
