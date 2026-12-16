@@ -64,7 +64,7 @@ from typing import (
 from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_outcome_store
-from orchestrator.attempt_summary import attempt_summaries_from_wire
+from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -2185,9 +2185,12 @@ class RemoteRunner:
         *archive_root*, a red archives the remote stderr, the
         ``attempt-<spec.attempt_id>.remote-<name>.{test,lint,type}-<stamp>.log``
         streams and their ``.summary-<stamp>.json`` (role 'task'); a green archives
-        one ``.pass-summary-<stamp>.json``; either also archives each test leg's
-        ``<infix>[.<segment>].timings-<stamp>.json`` table, which is a cost
-        record, not a log.  The result's archive_log_paths name exactly those
+        one ``.pass-summary-<stamp>.json`` and each module's shipped attempt summary
+        record as ``<infix>.summary-<stamp>.json``, which
+        ``scripts/verify_budget_census.py::ARCHIVE_GLOB`` reads for per-leg durations
+        (:meth:`_archive_attempt_summaries`); either also archives each test leg's
+        ``<infix>[.<segment>].timings-<stamp>.json`` table.  Both are cost
+        records, not logs.  The result's archive_log_paths name exactly those
         log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
         With *archive_root* and an outcomes store, the verdict's per-test outcomes are
@@ -2239,6 +2242,7 @@ class RemoteRunner:
                     ),
                 )
                 archived = [pass_summary] if pass_summary is not None else []
+                self._archive_attempt_summaries(archive, outcome.result)
         result = dataclasses.replace(
             outcome.result,
             worktree_log_paths=[],
@@ -2661,6 +2665,29 @@ class RemoteRunner:
 
         self._archive_file(
             archive, 'timings', name_tail, lambda: json.dumps(timings.table.to_wire(), sort_keys=True),
+        )
+
+    def _archive_attempt_summaries(self, archive: _RemoteArchiveTarget, result: VerifyResult) -> None:
+        """Archive each module's attempt summary record *result* shipped, one file per module (task 14087).
+
+        Named ``attempt-<attempt_id>.remote-<safe_name><infix>.summary-<stamp>.json``,
+        the infix spelled as :meth:`_archive_case_timings` spells it, so
+        ``scripts/verify_budget_census.py`` keys the record on its module, as it
+        keys a local one. A dotted module prefix is refused with a WARNING
+        (:func:`_undotted`) and costs only its own record. A cost record, never a log path.
+        """
+        for summary in result.attempt_summaries or ():
+            self._archive_attempt_summary(archive, summary)
+
+    def _archive_attempt_summary(self, archive: _RemoteArchiveTarget, summary: AttemptSummary) -> None:
+        module = summary.module_prefix
+
+        def name_tail(stamp: str) -> str:
+            infix = verify._make_infix(None if module is None else _undotted(module, 'module prefix'))
+            return f'{infix}.summary-{stamp}.json'
+
+        self._archive_file(
+            archive, 'attempt summary', name_tail, lambda: json.dumps(summary.record, indent=2, sort_keys=True),
         )
 
     def _archive_failure_stderr(
