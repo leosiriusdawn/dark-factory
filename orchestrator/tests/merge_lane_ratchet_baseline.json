@@ -2908,6 +2908,7 @@
     "orchestrator/tests/test_workflow_resume_attribution.py": {"patch_targets": [], "private_reads": 6},
     "orchestrator/tests/test_workflow_review_suggestion_deferral.py": {"patch_targets": [], "private_reads": 28},
     "orchestrator/tests/test_workflow_sandbox_events.py": {"patch_targets": [], "private_reads": 3},
+    "orchestrator/tests/test_workflow_settle_on_queued_work.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_workflow_signature_loop_guard.py": {"patch_targets": [], "private_reads": 12},
     "orchestrator/tests/test_workflow_skew_surfacing.py": {"patch_targets": ["intake.enqueue_merge_request"], "private_reads": 17},
     "orchestrator/tests/test_workflow_stacked_worktree.py": {"patch_targets": [], "private_reads": 4},
