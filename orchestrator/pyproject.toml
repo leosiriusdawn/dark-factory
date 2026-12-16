@@ -318,6 +318,9 @@ dev = [
     # returns, because signal cannot interrupt it sooner.
     # Do not relax to >=6 or drop the <7 ceiling without re-measuring.
     "complexipy>=6.2,<7",
+    # jsonschema — tests/test_shadow_report_golden.py validates the shadow
+    # report's --json against the committed shadow_report.schema.json.
+    "jsonschema>=4.20",
     # lizard — per-function cyclomatic complexity for Cargo projects, read by
     # its one consumer scripts/rust_metrics_snapshot.py (run as
     # `python -m lizard`, its version recorded in the snapshot's params).
