@@ -26,6 +26,7 @@ __all__ = [
     'EvictionStage',
     'EvictionTarget',
     'evicted_slot_escalation',
+    'parks_for_a_human',
     'wedged_l1_due',
 ]
 
@@ -117,13 +118,23 @@ def _value(member: enum.StrEnum | None) -> str | None:
     return None if member is None else member.value
 
 
+def parks_for_a_human(target: EvictionTarget | None, cause: EvictionCause | None) -> bool:
+    """True when the eviction parks the task where only a resolved escalation re-pends it: the idle reaper's HOLD.
+
+    Known once the target is written, before the slot is cleared, so the
+    harness files that L1 first: a stop during the clear's graces must not
+    leave an 'infra-hold' row with no escalation to lift it.
+    """
+    return target is EvictionTarget.HOLD and cause is EvictionCause.IDLE
+
+
 def wedged_l1_due(result: EvictionResult) -> bool:
     """True when the eviction needs a human: the slot ignored every cancel, or the idle reaper parked the task."""
     if not result.evicted:
         return False
     if result.cleared_by is EvictionStage.FORCED:
         return True
-    return result.target is EvictionTarget.HOLD and result.cause is EvictionCause.IDLE
+    return parks_for_a_human(result.target, result.cause)
 
 
 def evicted_slot_escalation(
@@ -134,11 +145,25 @@ def evicted_slot_escalation(
     idle_secs: float | None,
     filing_claimant_run_id: str | None,
 ) -> Escalation:
-    """The ``workflow_slot_wedged`` L1 for an eviction :func:`wedged_l1_due` flags, on the real task id."""
+    """The ``workflow_slot_wedged`` L1 for an eviction :func:`wedged_l1_due` flags, on the real task id.
+
+    A *result* with no ``cleared_by`` is the one :func:`parks_for_a_human`
+    files before the slot is cleared; its text says so rather than naming a
+    stage.
+    """
     task_id = result.task_id
     target = _value(result.target)
     stage = _value(result.cleared_by)
     modules = list(result.modules)
+    if stage is None:
+        cleared = f'slot being cleared, {len(modules)} module lock(s) to release'
+        cleared_detail = (
+            'This escalation was filed before the slot was cleared, so it names '
+            'no clearing stage; the workflow_evicted event records it.'
+        )
+    else:
+        cleared = f'slot cleared by the {stage} stage, {len(modules)} module lock(s) released'
+        cleared_detail = f'The {stage!r} stage cleared it.'
     idle = 'unknown' if idle_secs is None else f'{idle_secs:.0f}s'
     culprit_line = result.culprit or 'none (no suspended slot task)'
     listing = await_listing(result.stuck) if result.stuck else '(no slot task listed)'
@@ -150,13 +175,13 @@ def evicted_slot_escalation(
         category=EscalationCategory.WORKFLOW_SLOT_WEDGED,
         summary=(
             f'Workflow for task {task_id} evicted ({cause.value}) to {target}; '
-            f'slot cleared by the {stage} stage, {len(modules)} module lock(s) released'
+            f'{cleared}'
         )[:200],
         detail=(
             f'Culprit: {culprit_line}\n\n'
             f'Task {task_id} was evicted by {cause.value} after {idle} without '
-            f'progress. Its row was written {target!r} before the slot was cleared, '
-            f'and the {stage!r} stage cleared it. No terminal status was written.\n\n'
+            f'progress. Its row was written {target!r} before the slot was cleared. '
+            f'{cleared_detail} No terminal status was written.\n\n'
             f'Modules held at eviction: {modules}\n\n'
             f'Every task of the slot, with the awaits it was suspended in '
             f'(outermost first):\n{listing}\n\n'

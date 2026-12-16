@@ -14,6 +14,7 @@ from orchestrator.workflow_eviction import (
     EvictionStage,
     EvictionTarget,
     evicted_slot_escalation,
+    parks_for_a_human,
     wedged_l1_due,
 )
 
@@ -29,7 +30,7 @@ def _evicted(
     *,
     target: EvictionTarget = EvictionTarget.RETRY,
     cause: EvictionCause = EvictionCause.IDLE,
-    cleared_by: EvictionStage = EvictionStage.SOFT,
+    cleared_by: EvictionStage | None = EvictionStage.SOFT,
     stuck: tuple[SuspendedTask, ...] = _STUCK,
 ) -> EvictionResult:
     return EvictionResult(
@@ -133,6 +134,17 @@ class TestWedgedL1Due:
         assert not wedged_l1_due(EvictionResult.refused(TID, refusal))
 
 
+class TestParksForAHuman:
+    def test_only_the_idle_hold_parks_for_a_human(self) -> None:
+        parked = {
+            (target, cause)
+            for target in EvictionTarget
+            for cause in EvictionCause
+            if parks_for_a_human(target, cause)
+        }
+        assert parked == {(EvictionTarget.HOLD, EvictionCause.IDLE)}
+
+
 class TestEvictedSlotEscalation:
     def _escalation(self, result: EvictionResult, cause: EvictionCause = EvictionCause.IDLE):
         return evicted_slot_escalation(
@@ -168,3 +180,11 @@ class TestEvictedSlotEscalation:
         assert "['lib', 'orchestrator']" in esc.detail
         assert 're-pends' in esc.detail
         assert 'slot-5153/body:' in esc.detail
+
+    def test_an_l1_filed_before_the_clear_names_no_stage(self) -> None:
+        esc = self._escalation(_evicted(target=EvictionTarget.HOLD, cleared_by=None))
+        assert 'slot being cleared' in esc.summary
+        assert 'None' not in esc.summary
+        assert 'filed before the slot was cleared' in esc.detail
+        assert "'None'" not in esc.detail
+        assert 're-pends' in esc.detail

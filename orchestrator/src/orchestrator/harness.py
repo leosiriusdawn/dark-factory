@@ -410,6 +410,7 @@ from orchestrator.workflow_eviction import (
     EvictionStage,
     EvictionTarget,
     evicted_slot_escalation,
+    parks_for_a_human,
     wedged_l1_due,
 )
 from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON
@@ -15705,8 +15706,9 @@ class Harness:
         """Drop every per-slot registration of *task_id*.
 
         Only the slot that owns them may call this: ``_run_slot``'s ``finally``
-        while its lease is still the registered one, or the watcher's
-        force-release of that slot.
+        while its lease is still the registered one, or
+        :meth:`_force_release_slot` (the terminal-status watcher's backstop, or
+        ``evict_workflow``'s FORCED stage).
 
         ``_workflow_cancel_at`` is deliberately NOT dropped: popping it at slot
         exit defeated the R3 reconcile grace window, which must cover the brief
@@ -15811,14 +15813,16 @@ class Harness:
         None when no lease or slot task is registered, or the slot task is
         done. The coroutine is left running, holding nothing: once its slot is
         unregistered its ``finally`` no longer acts on the task, and its lease
-        releases at most once. Same order as that ``finally``: unregister,
-        release, then reconcile the claimant lease, whose lock orders that
-        reconcile before a re-dispatch's stamp. Last, the lane the task id
-        holds is released by the in-memory map, since the ``run()`` that would
-        release it may never finish. Callers: ``_force_release_wedged_slot``
-        and ``evict_workflow``'s last stage. *cause* is recorded against the
-        released lease, so the slot's late cancel report carries it
-        (:meth:`_consume_cancel_reason`).
+        releases at most once. Order: unregister; release the lane the task id
+        holds, by the in-memory map, since the ``run()`` that would release it
+        may never finish; then release the lease; then reconcile the claimant
+        lease, whose lock orders that reconcile before a re-dispatch's stamp.
+        The lane goes while the permit is still held, so no re-dispatch of the
+        task (an eviction's 'pending' row) can have taken that lane yet,
+        whatever ``requeue_cooldown_secs`` is. Callers:
+        ``_force_release_wedged_slot`` and ``evict_workflow``'s last stage.
+        *cause* is recorded against the released lease, so the slot's late
+        cancel report carries it (:meth:`_consume_cancel_reason`).
         """
         lease = self._slot_lease_registry().get(task_id)
         slot_task = self._workflow_slot_tasks.get(task_id)
@@ -15828,9 +15832,9 @@ class Harness:
         self._force_released_slot_tasks().add(slot_task)
         self._force_release_causes()[lease] = cause
         self._unregister_slot(task_id)
+        await self.git_ops.release_lane_for_terminal_task(task_id)
         lease.release(requeued=requeued)
         await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
-        await self.git_ops.release_lane_for_terminal_task(task_id)
         return modules
 
     # How long the force-release backstop, the startup step and the stranded
@@ -15926,6 +15930,9 @@ class Harness:
         (:meth:`_force_release_slot`). The harness owns the row throughout
         (:meth:`_owning_task_row`). Never writes a terminal status; refuses
         unless a live slot is registered and the row reads 'in-progress'.
+        An idle HOLD's L1, the only thing that lifts its 'infra-hold', is filed
+        right after the write and before the graces, so a stop mid-clear
+        cannot strand the row unescalated; a FORCED clear's L1 is filed after.
         Vocabulary: ``orchestrator/src/orchestrator/workflow_eviction.py``.
         """
         slot_task = self._live_slot_task(task_id)
@@ -15948,6 +15955,15 @@ class Harness:
                 return EvictionResult.refused(
                     task_id, EvictionRefusal.STATUS_WRITE_REJECTED, observed_status=observed,
                 )
+            parked = parks_for_a_human(target, cause)
+            if parked:
+                self._file_eviction_l1(
+                    EvictionResult(
+                        task_id=task_id, evicted=True, target=target, cause=cause, cleared_by=None,
+                        modules=modules, refusal=None, observed_status=observed, stuck=stuck,
+                    ),
+                    cause=cause, idle_secs=idle_secs,
+                )
             cleared_by = await self._clear_evicted_slot(
                 task_id, slot_task, cause=cause, requeued=target is EvictionTarget.RETRY,
             )
@@ -15956,12 +15972,18 @@ class Harness:
             modules=modules, refusal=None, observed_status=observed, stuck=stuck,
         )
         self._record_eviction(result, idle_secs=idle_secs, reason=reason)
-        if wedged_l1_due(result):
-            self._file_slot_wedged_l1(task_id, lambda escalation_id: evicted_slot_escalation(
-                escalation_id=escalation_id, result=result, cause=cause, idle_secs=idle_secs,
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            ))
+        if wedged_l1_due(result) and not parked:
+            self._file_eviction_l1(result, cause=cause, idle_secs=idle_secs)
         return result
+
+    def _file_eviction_l1(
+        self, result: EvictionResult, *, cause: EvictionCause, idle_secs: float | None,
+    ) -> None:
+        """File *result*'s deduped ``workflow_slot_wedged`` L1 (:func:`evicted_slot_escalation`)."""
+        self._file_slot_wedged_l1(result.task_id, lambda escalation_id: evicted_slot_escalation(
+            escalation_id=escalation_id, result=result, cause=cause, idle_secs=idle_secs,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        ))
 
     def _live_slot_task(self, task_id: str) -> asyncio.Task | None:
         """*task_id*'s registered, not-done slot task when its workflow is active; else None."""
@@ -15973,8 +15995,17 @@ class Harness:
     async def _clear_evicted_slot(
         self, task_id: str, slot_task: asyncio.Task, *, cause: EvictionCause, requeued: bool,
     ) -> EvictionStage:
-        """Soft-cancel, then hard-cancel, then force-release *slot_task*, each after its grace; the stage that ended it."""
+        """Soft-cancel, then hard-cancel, then force-release *slot_task*, each after its grace; the stage that ended it.
+
+        The cancels are keyed by task id, so they are sent only while
+        *slot_task* is still the registered slot: one that ended during the
+        status write may already have a re-dispatch of the now non-terminal
+        row in its place, which a cancel would wrongly end. Such a slot
+        counts as cleared by the soft stage.
+        """
         settings = self.config.idle_workflow_reaper
+        if slot_task.done() or self._live_slot_task(task_id) is not slot_task:
+            return EvictionStage.SOFT
         self.cancel_workflow(task_id)
         await asyncio.wait({slot_task}, timeout=settings.soft_cancel_grace_secs)
         if slot_task.done():

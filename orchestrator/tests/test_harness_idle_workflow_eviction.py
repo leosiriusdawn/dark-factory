@@ -246,6 +246,7 @@ async def test_a_slot_ignoring_the_soft_cancel_is_hard_cancelled_with_the_evicti
         await rig.retire()
 
 
+@pytest.mark.defect('review:5153:9385ee5b5fd2')
 @virtual_clock_test
 async def test_a_slot_ignoring_every_cancel_is_force_released_with_one_wedged_l1(rig: _Rig):
     try:
@@ -293,6 +294,79 @@ async def test_an_idle_hold_writes_infra_hold_and_files_one_deduped_l1(rig: _Rig
 
             assert again.evicted is True
             assert len(rig.wedged_l1s()) == 1
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_a_stop_mid_grace_leaves_an_idle_hold_with_its_wedged_l1(rig: _Rig):
+    """A HOLD's L1 is filed before the graces, so cancelling the eviction mid-clear strands nothing."""
+    try:
+        _, _, workflow = await rig.launch(_ignores_soft_cancel)
+        eviction = asyncio.create_task(rig.evict(EvictionTarget.HOLD))
+        assert workflow.cancel_event is not None
+        await wait_responsive(workflow.cancel_event.wait(), timeout=BARRIER, label='the soft cancel never came')
+
+        eviction.cancel()
+        await asyncio.wait({eviction}, timeout=BARRIER)
+
+        assert eviction.cancelled()
+        assert rig.status_writes == ['infra-hold']
+        [l1] = rig.wedged_l1s()
+        assert l1.level == 1
+        assert 'filed before the slot was cleared' in l1.detail
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_a_forced_eviction_releases_the_lane_while_the_permit_is_still_held(rig: _Rig):
+    """No re-dispatch of the 'pending' row can hold the lane yet, whatever requeue_cooldown_secs is."""
+    try:
+        _, sem, _ = await rig.launch(_ignores_every_cancel)
+        permit_held_at_lane_release: list[bool] = []
+
+        async def _release_lane(task_id: str, **_kwargs: Any) -> bool:
+            permit_held_at_lane_release.append(sem.locked())
+            return True
+
+        rig.release_lane.side_effect = _release_lane
+
+        result = await rig.evict()
+
+        assert result.cleared_by is EvictionStage.FORCED
+        assert permit_held_at_lane_release == [True]
+        assert await _value_is_exactly_one(sem)
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_a_slot_ending_during_the_status_write_leaves_its_re_dispatch_uncancelled(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+):
+    """The cancels are keyed by task id, so they must not reach a re-dispatch that replaced the evicted slot."""
+    try:
+        first, _, _ = await rig.launch(_honours_soft_cancel(rig))
+        redispatched: list[_Workflow] = []
+
+        async def _status_write_racing_a_re_dispatch(task_id: str, status: str, **_kwargs: Any) -> None:
+            rig.status_writes.append(status)
+            first.cancel()
+            await asyncio.wait({first}, timeout=BARRIER)
+            _, _, again = await rig.launch(_honours_soft_cancel(rig))
+            redispatched.append(again)
+
+        monkeypatch.setattr(
+            rig.scheduler, 'set_task_status', AsyncMock(side_effect=_status_write_racing_a_re_dispatch),
+        )
+
+        result = await rig.evict()
+
+        assert result.cleared_by is EvictionStage.SOFT
+        [again] = redispatched
+        assert again.cancel_event is not None and not again.cancel_event.is_set()
+        assert rig.harness.is_workflow_active(TID)
     finally:
         await rig.retire()
 
