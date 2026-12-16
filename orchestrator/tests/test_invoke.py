@@ -1391,6 +1391,78 @@ class TestServerErrorStartupGraceForwarding:
 
 
 @pytest.mark.asyncio
+class TestRequiredMcpServersForwarding:
+    """invoke_agent and _invoke_claude_with_sandbox forward required_mcp_servers (task 14083)."""
+
+    _REQUIRED = frozenset({'plan-tools'})
+
+    async def test_non_sandbox_path_forwards_required_mcp_servers(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def capturing_invoke_claude_agent(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch(
+            'orchestrator.agents.invoke.invoke_claude_agent',
+            side_effect=capturing_invoke_claude_agent,
+        ):
+            await invoke_agent(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                backend='claude', sandbox_modules=None,
+                required_mcp_servers=self._REQUIRED,
+            )
+
+        assert captured_kwargs.get('required_mcp_servers') == self._REQUIRED, captured_kwargs
+
+    async def test_sandbox_path_puts_required_mcp_servers_on_the_watch(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def mock_run_subprocess(cmd, cwd, env, **kwargs):
+            captured_kwargs.update(kwargs)
+            return SubprocessResult(
+                stdout='', stderr='', returncode=0, duration_ms=50, timed_out=False,
+            )
+
+        with (
+            patch(
+                'orchestrator.agents.sandbox_dispatch.resolve_active_backend',
+                return_value='bwrap',
+            ),
+            patch(
+                'orchestrator.agents.sandbox_dispatch.wrap_command',
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
+            ),
+        ):
+            await invoke_agent(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                model='claude-sonnet-4-5', max_turns=5, max_budget_usd=1.0,
+                backend='claude', sandbox_modules=['m'], timeout_seconds=30.0,
+                runner=mock_run_subprocess,
+                required_mcp_servers=self._REQUIRED,
+            )
+
+        assert captured_kwargs['transcript'].required_mcp_servers == self._REQUIRED, (
+            captured_kwargs
+        )
+
+    async def test_a_non_claude_backend_accepts_and_ignores_it(self, tmp_path):
+        dummy_result = AgentResult(success=True, output='')
+        with patch(
+            'orchestrator.agents.invoke._invoke_codex',
+            new_callable=AsyncMock, return_value=dummy_result,
+        ) as mock_invoke_codex:
+            await invoke_agent(
+                prompt='p', system_prompt='s', cwd=tmp_path,
+                backend='codex', model='gpt-5.4',
+                required_mcp_servers=self._REQUIRED,
+            )
+
+        mock_invoke_codex.assert_awaited_once()
+        assert 'required_mcp_servers' not in mock_invoke_codex.call_args.kwargs
+
+
+@pytest.mark.asyncio
 class TestSpawnEnvForwarding:
     """invoke_agent and _invoke_claude_with_sandbox must thread spawn_env
     (CLAUDE_SPAWN_* identity vars) through to the Claude subprocess env.
