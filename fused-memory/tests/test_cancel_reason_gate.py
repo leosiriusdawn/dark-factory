@@ -196,13 +196,19 @@ async def test_a_repeat_bare_cancel_of_a_cancelled_task_is_a_no_op(stack: Stack)
 
 
 @pytest.mark.asyncio
-async def test_a_subtask_cancel_without_a_reason_is_refused(stack: Stack) -> None:
+@pytest.mark.defect('followup:8264:esc-8264-1-gate-tidy')
+async def test_a_reasonless_subtask_cancel_gets_the_dotted_id_refusal(stack: Stack) -> None:
+    """A dotted id is refused by the store for being dotted, so a reason would never help:
+    the caller must get that refusal, not cancel_reason_required."""
     parent = await stack.seed('pending', 'P')
-    await stack.seed('pending', 'C', dependencies=[parent])
 
-    result = await _cancel(stack, f'{parent}.1')
+    result = await stack.call(
+        'set_task_status', id=f'{parent}.1', status='cancelled', agent_id=_CANCELLER,
+    )
 
-    _assert_required(result, f'{parent}.1')
+    assert result['error_type'] == 'TaskmasterError', result
+    assert 'dotted task ids are not supported' in result['error'], result
+    assert result['error'] != 'cancel_reason_required', result
     assert (await stack.read(parent))['status'] == 'pending'
 
 
