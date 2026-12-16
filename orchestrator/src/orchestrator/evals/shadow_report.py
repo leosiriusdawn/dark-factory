@@ -63,11 +63,13 @@ __all__ = [
 UNMEASURED_KIND = 'unmeasured'
 _NO_FIGURE = '-'
 _UNREADABLE_FIGURE = '?'
+_UNMEASURED_FIGURE = 'unmeasured'
 _COLUMN_GAP = '  '
 _COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
-    'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
-    'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
+    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]',
+    '$/usable cand', '$/usable inc', 'abandoned $', 'credits/usable cand', 'credits/usable inc',
+    'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
 )
 _ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
@@ -89,13 +91,15 @@ class UnsettledEnd(StrEnum):
     """How a cell that never settled ended, as the report counts it, in column order.
 
     A cap_excluded cell the stuck-catcher ended is ``STUCK``, apart from the
-    limits that ended the others.
+    limits that ended the others. Likewise a failed cell that orchestrator
+    restarts ended is ``LOST_TO_RESTARTS``, apart from the runs that failed.
     """
 
     CAP_EXCLUDED = ShadowCellState.CAP_EXCLUDED.value
     STUCK = CellEndReason.STUCK.value
     EXPIRED = ShadowCellState.EXPIRED.value
     FAILED = ShadowCellState.FAILED.value
+    LOST_TO_RESTARTS = CellEndReason.LOST_TO_RESTARTS.value
 
 
 _UNSETTLED_ENDS: Mapping[ShadowCellState, UnsettledEnd] = MappingProxyType({
@@ -110,6 +114,9 @@ def _unsettled_end(cell: ShadowCell) -> UnsettledEnd | None:
     end = _UNSETTLED_ENDS.get(cell.state)
     if end is UnsettledEnd.CAP_EXCLUDED and _cap_reason(cell) is CellEndReason.STUCK:
         return UnsettledEnd.STUCK
+    # A FAILED reason such as runner_raised:X is no CellEndReason, so compare the string.
+    if end is UnsettledEnd.FAILED and cell.reason == CellEndReason.LOST_TO_RESTARTS.value:
+        return UnsettledEnd.LOST_TO_RESTARTS
     return end
 
 
@@ -283,6 +290,12 @@ class ReportLine:
     stuck: int
     expired: int
     failed: int
+    lost_to_restarts: int
+    rerun: int
+    """The line's cells with more than one attempt, however each ended."""
+    abandoned_cost_usd: float | None
+    """The abandoned attempts' spend over the line's cells; None when any is unmeasured."""
+    abandoned_cost_credits: float | None
     primary: PairedDifference
     candidate_cost: CostPerUsable
     incumbent_cost: CostPerUsable
@@ -320,6 +333,10 @@ class ReportLine:
             'stuck': self.stuck,
             'expired': self.expired,
             'failed': self.failed,
+            'lost_to_restarts': self.lost_to_restarts,
+            'rerun': self.rerun,
+            'abandoned_cost_usd': self.abandoned_cost_usd,
+            'abandoned_cost_credits': self.abandoned_cost_credits,
             'primary_outcome': {
                 'name': _shape_rule(self.key.shape).outcome_name,
                 'n': self.primary.n,
@@ -629,6 +646,10 @@ def _summarise_line(
         stuck=ends[UnsettledEnd.STUCK],
         expired=ends[UnsettledEnd.EXPIRED],
         failed=ends[UnsettledEnd.FAILED],
+        lost_to_restarts=ends[UnsettledEnd.LOST_TO_RESTARTS],
+        rerun=sum(cell.attempts > 1 for cell in cells),
+        abandoned_cost_usd=_abandoned(cell.abandoned_cost_usd for cell in cells),
+        abandoned_cost_credits=_abandoned(cell.abandoned_cost_credits for cell in cells),
         primary=bootstrap_mean_ci(
             [float(pair.usable) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
         ),
@@ -642,6 +663,16 @@ def _summarise_line(
         all_settled=all_settled,
         n_min=n_min,
     )
+
+
+def _abandoned(spends: Iterable[float | None]) -> float | None:
+    """The summed abandoned spend, None when any attempt's was not measured."""
+    total = 0.0
+    for spend in spends:
+        if spend is None:
+            return None
+        total += spend
+    return total
 
 
 def _candidate_cost(basis: CostBasis, pairs: Sequence[_ScoredCell]) -> CostPerUsable:
@@ -706,11 +737,12 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         line.key.incumbent,
         *(str(count) for count in (
             line.pairs, line.unpaired, line.unreviewed, line.cap_excluded, line.stuck,
-            line.expired, line.failed,
+            line.expired, line.failed, line.lost_to_restarts, line.rerun,
         )),
         _difference(line.primary),
         _dollars(line.candidate_cost),
         _dollars(line.incumbent_cost),
+        _abandoned_dollars(line),
         _credits(line.candidate_cost),
         _credits(line.incumbent_cost),
         _joined((
@@ -751,11 +783,24 @@ def _difference(primary: PairedDifference) -> str:
 
 
 def _dollars(cost: CostPerUsable) -> str:
-    """The only formatter of a dollar figure, so an imputed one can never print untagged."""
     if cost.usd_per_usable is None:
         return _NO_FIGURE
-    figure = f'{cost.usd_per_usable:.2f}'
-    return f'{figure} [imputed]' if cost.usd_imputed else figure
+    return _dollar_figure(cost.usd_per_usable, imputed=cost.usd_imputed)
+
+
+def _abandoned_dollars(line: ReportLine) -> str:
+    """'-' without a re-run cell, 'unmeasured' while any abandoned attempt's spend is unknown."""
+    if not line.rerun:
+        return _NO_FIGURE
+    if line.abandoned_cost_usd is None:
+        return _UNMEASURED_FIGURE
+    return _dollar_figure(line.abandoned_cost_usd, imputed=line.key.cost_basis.imputes_dollars)
+
+
+def _dollar_figure(usd: float, *, imputed: bool) -> str:
+    """The only formatter of a dollar figure, so an imputed one can never print untagged."""
+    figure = f'{usd:.2f}'
+    return f'{figure} [imputed]' if imputed else figure
 
 
 def _credits(cost: CostPerUsable) -> str:
