@@ -144,6 +144,7 @@ CONFIG_LOADING_ARGVS = [
     ['verify-merge', '--sha', '0' * 40, '--spec', '{}'],
     ['verify-task', '--sha', '0' * 40, '--spec', '{}'],
     ['cancel-verify', '--request-id', 'r'],
+    ['reap-verify-worktrees'],
     ['eval'],
     ['eval-ofat'],
     ['eval-matrix'],
