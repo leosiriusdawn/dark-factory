@@ -367,6 +367,6 @@ class TestByRunner:
         code, out, _err = run_main(capsys, '--root', str(tmp_path))
 
         assert code == 0
-        section = out.split('BY RUNNER', 1)[1].splitlines()
-        rows = [line.split()[0] for line in section[1:] if line.startswith('  ') and 'n=' in line]
+        section = out.split('BY RUNNER', 1)[1].split('\n\n', 1)[0].splitlines()
+        rows = [line.split()[0] for line in section[1:] if 'n=' in line]
         assert rows == ['local', 'laptop']

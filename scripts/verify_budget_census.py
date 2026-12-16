@@ -913,6 +913,21 @@ def resources_summary(legs: Iterable[Leg]) -> dict[str, Any]:
     }
 
 
+def by_runner(legs: Iterable[Leg]) -> list[dict[str, Any]]:
+    """Summarise *legs* per runner: one ``summarise_legs`` row each, plus ``runner``.
+
+    ``runner`` is ``RecordPath.runner``, ``None`` for this host's runs. Local
+    comes first, then the remote runners by name. A list, not a dict keyed by a
+    ``'local'`` string, so a runner named ``local`` cannot collide with this
+    host's runs.
+    """
+    groups: dict[str | None, list[Leg]] = {}
+    for leg in legs:
+        groups.setdefault(leg.where.runner, []).append(leg)
+    ordered = sorted(groups, key=lambda runner: (runner is not None, runner or ''))
+    return [{'runner': runner, **summarise_legs(groups[runner])} for runner in ordered]
+
+
 def by_day(legs: Iterable[Leg]) -> dict[str, dict[str, Any]]:
     """Summarise *legs* per UTC calendar day, keyed by ISO date string.
 
@@ -1288,6 +1303,7 @@ def build_report(
         'selected_outside_window': len(selection.legs) - len(legs),
         'overall': summarise_legs(legs),
         'resources': resources_summary(legs),
+        'by_runner': by_runner(legs),
         'by_day': by_day(legs),
         'by_load_band': by_load_band(legs),
         'load_movement': load_movement(legs),
@@ -1397,6 +1413,13 @@ def format_report(report: dict[str, Any]) -> str:
         )
 
     lines += _format_cost(report['resources'])
+
+    lines += ['', 'BY RUNNER (local = this host; any other name is a remote runner)']
+    lines += [_format_row(row['runner'] or 'local', row) for row in report['by_runner']]
+    lines.append(
+        "  NOTE: a remote runner's red runs are not archived per leg, so its "
+        'timed_out/failed counts are not measured.',
+    )
 
     lines += [
         '',
