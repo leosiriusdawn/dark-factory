@@ -18,11 +18,11 @@ from the rest of its run (ticket tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from shared.cost_store import CostStore
 
@@ -67,6 +67,7 @@ __all__ = [
     'ReportLine',
     'RunsDbMissingError',
     'ShadowReport',
+    'StratumLine',
     'is_underpowered',
     'read_shadow_report',
     'render_text',
@@ -102,6 +103,12 @@ _ARCHITECT_COLUMNS = (
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
 _LEG_ONE_PREFIX = 'leg1_'
 _SECONDS_PER_MINUTE = 60.0
+_STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"
+_STRATA_COLUMNS = (
+    'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
+    '$/outcome inc', 'tags',
+)
+_STRATUM_JOIN = '/'
 
 
 class LineTag(StrEnum):
@@ -259,6 +266,49 @@ class _KindSplit:
 
 
 @dataclass(frozen=True)
+class StratumLine:
+    """One line's figures over one stratum's cells, from the line's own summariser.
+
+    ``incumbent_cost`` is None on an architect line, which carries no production cost.
+    """
+
+    stratum: tuple[str, str, str]
+    unpaired: int
+    primary: PairedDifference
+    candidate_cost: CostPerOutcome
+    incumbent_cost: CostPerOutcome | None
+    tags: tuple[LineTag, ...]
+    shape: ShadowShape
+
+    @property
+    def pairs(self) -> int:
+        return self.primary.n
+
+    @classmethod
+    def of(cls, stratum: tuple[str, str, str], line: ReportLine | ArchitectLine) -> StratumLine:
+        return cls(
+            stratum=stratum,
+            unpaired=line.unpaired,
+            primary=line.primary,
+            candidate_cost=line.candidate_cost,
+            incumbent_cost=line.incumbent_cost if isinstance(line, ReportLine) else None,
+            tags=line.tags,
+            shape=line.key.shape,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'stratum': list(self.stratum),
+            'pairs': self.pairs,
+            'unpaired': self.unpaired,
+            'primary_outcome': _primary_dict(self.shape, self.primary),
+            'candidate_cost': self.candidate_cost.to_dict(),
+            'incumbent_cost': None if self.incumbent_cost is None else self.incumbent_cost.to_dict(),
+            'tags': [tag.value for tag in self.tags],
+        }
+
+
+@dataclass(frozen=True)
 class ReportLine:
     key: LineKey
     unpaired: int
@@ -288,6 +338,7 @@ class ReportLine:
     n_min: int
     control: str | None
     """The control arm's candidate name, if one is configured; its line is tagged CONTROL."""
+    strata: tuple[StratumLine, ...] = ()
 
     @property
     def pairs(self) -> int:
@@ -332,6 +383,7 @@ class ReportLine:
             ),
             'active_secs': self.active_time.to_dict(),
             'waited_secs': self.waited_time.to_dict(),
+            'strata': [stratum.to_dict() for stratum in self.strata],
         }
 
 
@@ -404,6 +456,7 @@ class ArchitectLine:
     result_missing: tuple[MissingResult, ...]
     n_min: int
     control: str | None
+    strata: tuple[StratumLine, ...] = ()
 
     @property
     def pairs(self) -> int:
@@ -435,6 +488,7 @@ class ArchitectLine:
             'terminal_kind': dict(self.terminal_kinds),
             'tags': [tag.value for tag in self.tags],
             'result_missing': [gap.to_dict() for gap in self.result_missing],
+            'strata': [stratum.to_dict() for stratum in self.strata],
         }
 
 
@@ -593,11 +647,14 @@ def _summarise(
     groups = _group_by_line(shape_cells.cells)
     keys = sorted(groups.keys() | splits.keys())
     judging = _judging(shape_cells.judgements)
+    readings = shape_cells.readings
     if shape_cells.shape is ShadowShape.ARCHITECT:
         architect_lines = tuple(
-            _summarise_architect_line(
-                key, groups.get(key, ()), shape_cells.readings, splits.get(key, _KindSplit()),
-                n_min, control,
+            _stratified(
+                lambda cells, split, key=key: _summarise_architect_line(
+                    key, cells, readings, split, n_min, control,
+                ),
+                groups.get(key, ()), splits.get(key, _KindSplit()),
             )
             for key in keys
         )
@@ -605,13 +662,36 @@ def _summarise(
             project_id, db_path, shape_cells.shape, n_min, (), judging, control, architect_lines,
         )
     lines = tuple(
-        _summarise_line(
-            key, groups.get(key, ()), shape_cells.readings, splits.get(key, _KindSplit()),
-            production_costs, n_min, control,
+        _stratified(
+            lambda cells, split, key=key: _summarise_line(
+                key, cells, readings, split, production_costs, n_min, control,
+            ),
+            groups.get(key, ()), splits.get(key, _KindSplit()),
         )
         for key in keys
     )
     return ShadowReport(project_id, db_path, shape_cells.shape, n_min, lines, judging, control)
+
+
+_Line = TypeVar('_Line', ReportLine, ArchitectLine)
+
+
+def _stratified(
+    summarise: Callable[[Sequence[ShadowCell], _KindSplit], _Line],
+    cells: Sequence[ShadowCell],
+    split: _KindSplit,
+) -> _Line:
+    """The line over *cells*, with one StratumLine per stratum from the SAME summariser over that stratum's cells.
+
+    A stratum shows no terminal kinds, so it is summarised with an empty split.
+    """
+    by_stratum: defaultdict[tuple[str, str, str], list[ShadowCell]] = defaultdict(list)
+    for cell in cells:
+        by_stratum[cell.stratum].append(cell)
+    return replace(summarise(cells, split), strata=tuple(
+        StratumLine.of(stratum, summarise(group, _KindSplit()))
+        for stratum, group in sorted(by_stratum.items())
+    ))
 
 
 def _judging(stored: StoredJudgements) -> JudgingReport | None:
@@ -800,6 +880,9 @@ def render_text(report: ShadowReport) -> str:
         sections.append(_all_settled_section(report.lines))
     if report.architect_lines:
         sections.append(_architect_section(report.architect_lines))
+    strata = _strata_rows((*report.lines, *report.architect_lines))
+    if strata:
+        sections.append('\n'.join((_STRATA_TITLE, _aligned([_STRATA_COLUMNS, *strata]))))
     if not report.lines and not report.architect_lines:
         sections.append('no shadow cells match')
     trailer = [*_missing_trailer(report), *_unreadable_landed_trailer(report)]
@@ -883,6 +966,23 @@ def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
         _joined(f'{kind}:{count}' for kind, count in line.terminal_kinds),
         _joined(tag.value for tag in line.tags),
     )
+
+
+def _strata_rows(lines: Iterable[ReportLine | ArchitectLine]) -> list[tuple[str, ...]]:
+    return [
+        (
+            line.key.candidate,
+            _STRATUM_JOIN.join(stratum.stratum),
+            str(stratum.pairs),
+            _difference(stratum.primary),
+            _variance(stratum.primary),
+            _dollars(stratum.candidate_cost),
+            _NO_FIGURE if stratum.incumbent_cost is None else _dollars(stratum.incumbent_cost),
+            _joined(tag.value for tag in stratum.tags),
+        )
+        for line in lines
+        for stratum in line.strata
+    ]
 
 
 def _all_settled_section(lines: Sequence[ReportLine]) -> str:
