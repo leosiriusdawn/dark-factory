@@ -72,6 +72,7 @@ from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.mcp_connect_limit import (
     MCP_TIMEOUT_ENV_VAR,
     parse_mcp_connect_limit_ms,
+    require_mcp_connect_limits_below_startup_grace,
 )
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
@@ -7339,6 +7340,16 @@ class OrchestratorConfig(BaseSettings):
                 'Raise timeouts.steward to >= steward_completion_timeout, or lower '
                 'steward_completion_timeout in your orchestrator.yaml.'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _mcp_connect_limit_below_startup_grace(self) -> 'OrchestratorConfig':
+        """See mcp_connect_limit.py::require_mcp_connect_limits_below_startup_grace."""
+        roles = sorted(KNOWN_ROLE_NAMES | set(self.role_env_overrides))
+        require_mcp_connect_limits_below_startup_grace(
+            {role: self.mcp_connect_limit_ms(role) for role in roles},
+            startup_grace_secs=self.timeouts.startup_grace_secs,
+        )
         return self
 
     @model_validator(mode='after')
