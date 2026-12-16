@@ -22,7 +22,7 @@ from merge_queue_fakes import (
 )
 from retained_deploy_fakes import retained_deploy
 
-pytestmark = [pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PROJECT_ID = 'demo_project'
 CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
