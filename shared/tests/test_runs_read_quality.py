@@ -269,6 +269,17 @@ class TestDispatchResults:
                            'Architect reported task already done'),
         ]
 
+    def test_rows_tied_on_completion_time_come_back_in_insertion_order(self, tmp_path):
+        """rows.py::_charter_class takes a window's last classified row, so ties keep rowid order."""
+        db = RunsDbBuilder(tmp_path / 'runs.db', with_charter_class=True)
+        db.task_result('301', 'run-1', 'blocked', at_hour(1), charter_class='stale_charter')
+        db.task_result('301', 'run-2', 'blocked', at_hour(1), charter_class='scope_drift')
+
+        rows = run_query(db.conn, dispatch_results(['301']))
+        db.close()
+
+        assert [row.charter_class for row in rows] == ['stale_charter', 'scope_drift']
+
     def test_a_null_execute_iterations_stays_none(self, db):
         db.conn.execute(
             "INSERT INTO task_results (run_id, task_id, project_id, outcome, completed_at,"
