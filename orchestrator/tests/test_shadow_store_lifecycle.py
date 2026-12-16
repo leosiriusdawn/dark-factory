@@ -442,6 +442,61 @@ class TestFindShadowCells:
         with pytest.raises(ValueError, match='states'):
             ShadowCellQuery(project_id='dark_factory', states=frozenset())
 
+    def _seed_reasons(self, store) -> None:
+        ended = {'run_ended_at': _OPENED_AT + timedelta(hours=1)}
+        rows = [
+            ('01JR0LOST', _S.FAILED, 'lost_to_restarts'),
+            ('01JR1RAISED', _S.FAILED, 'runner_raised:RuntimeError'),
+            ('01JR2AWAIT', _S.AWAITING_REFERENCE, None),
+            ('01JR3EXPIRED', _S.EXPIRED, 'settle_deadline'),
+        ]
+        for i, (cell_id, state, reason) in enumerate(rows):
+            store.insert_shadow_cell(_cell(
+                cell_id=cell_id, task_id=f'r{i}', state=state, reason=reason,
+                opened_at=_OPENED_AT + timedelta(minutes=i),
+                settle_deadline=_OPENED_AT + timedelta(minutes=i, hours=2),
+                **ended,
+            ))
+
+    def test_excluding_reasons_keeps_every_other_cell_and_a_null_reason(self, store):
+        self._seed_reasons(store)
+
+        found = store.find_shadow_cells(ShadowCellQuery(
+            project_id='dark_factory', excluding_reasons=frozenset({'lost_to_restarts'}),
+        ))
+
+        assert _ids(found) == ['01JR1RAISED', '01JR2AWAIT', '01JR3EXPIRED']
+
+    def test_excluding_reasons_composes_with_states(self, store):
+        self._seed_reasons(store)
+
+        found = store.find_shadow_cells(ShadowCellQuery(
+            project_id='dark_factory',
+            states=frozenset({_S.FAILED}),
+            excluding_reasons=frozenset({'lost_to_restarts'}),
+        ))
+
+        assert _ids(found) == ['01JR1RAISED']
+
+    def test_exclusion_happens_before_the_limit(self, store):
+        self._seed_reasons(store)
+        store.insert_shadow_cell(_cell(
+            cell_id='01JR4LOST', task_id='r4', state=_S.FAILED, reason='lost_to_restarts',
+            opened_at=_OPENED_AT + timedelta(minutes=4),
+            settle_deadline=_OPENED_AT + timedelta(minutes=4, hours=2),
+        ))
+
+        found = store.find_shadow_cells(ShadowCellQuery(
+            project_id='dark_factory', excluding_reasons=frozenset({'lost_to_restarts'}),
+            newest_first=True, limit=2,
+        ))
+
+        assert _ids(found) == ['01JR3EXPIRED', '01JR2AWAIT']
+
+    def test_an_empty_excluding_reasons_filter_is_refused(self):
+        with pytest.raises(ValueError, match='excluding_reasons'):
+            ShadowCellQuery(project_id='dark_factory', excluding_reasons=frozenset())
+
 
 class TestRunEndedAt:
     """``run_ended_at``: when the cell's run ended, added to an already-deployed table."""
