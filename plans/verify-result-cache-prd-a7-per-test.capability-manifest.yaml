@@ -340,7 +340,7 @@ tasks:
     binding: 'producer:R1 upstream: the report module and its store reading; producer:K2 upstream: the reporting key (the source model and fall-back places are K1''s)'
     verdict: PASS
   - name: merge-verify-events-on-main
-    binding: '`grep:orchestrator/src/orchestrator/event_store.py::EventType` `grep:orchestrator/src/orchestrator/verify_runner.py::VerifyRunnerPool` the event vocabulary that holds merge_verify and the dispatch that emits it with the verified commit'
+    binding: '`grep:shared/src/shared/run_events.py::EventType` `grep:orchestrator/src/orchestrator/verify_runner.py::VerifyRunnerPool` the event vocabulary that holds merge_verify and the dispatch that emits it with the verified commit'
     verdict: PASS
   - name: key-figures
     binding: 'built here: orchestrator/src/orchestrator/verify_cache/stage1_figures.py, the figures of A7.6 that come from observations and the source model'

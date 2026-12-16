@@ -49,7 +49,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "review_completed"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "emitted-from-the-review-loop"
         binding: "capability→producer θ — ReviewAggregation exists (artifacts.py::ReviewAggregation); no emit on main"
