@@ -306,6 +306,43 @@
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
   },
+  "eval-shadow consequence-view": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--candidate TEXT",
+        "The candidate architect whose consequence chains are the arm.  [required]"
+      ],
+      [
+        "--against TEXT",
+        "The candidate architect the arm is set against.  [required]"
+      ],
+      [
+        "--running-from [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running at or after this instant (UTC)."
+      ],
+      [
+        "--running-before [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running before this instant (UTC)."
+      ],
+      [
+        "--served-model TEXT",
+        "Read only cells served by this model."
+      ],
+      [
+        "--json",
+        "Emit the view as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "eval-shadow judge": {
     "options": [
       [
@@ -380,11 +417,23 @@
       ],
       [
         "--shape [implementer|architect|architect-consequence|end-to-end|steward]",
-        "Cell shape to report.  [default: implementer]"
+        "Report only this cell shape (default: every phase shape)."
       ],
       [
         "--candidate TEXT",
         "Report only this candidate."
+      ],
+      [
+        "--running-from [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running at or after this instant (UTC)."
+      ],
+      [
+        "--running-before [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running before this instant (UTC)."
+      ],
+      [
+        "--served-model TEXT",
+        "Read only cells served by this model."
       ],
       [
         "--json",
