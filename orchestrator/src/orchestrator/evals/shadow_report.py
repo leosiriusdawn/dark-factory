@@ -33,7 +33,7 @@ from orchestrator.evals.landed_test_report import (
     line_shares,
     read_arm_records,
 )
-from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
+from orchestrator.evals.paired_stats import PairedDifference, RatioDifference, bootstrap_mean_ci
 from orchestrator.evals.shadow_cell_readings import (
     CellWindow,
     MissingResult,
@@ -69,12 +69,18 @@ __all__ = [
     'RunsDbMissingError',
     'ShadowReport',
     'StratumLine',
+    'abandoned_figure',
+    'abandoned_spend',
     'cost_figure',
     'cost_per_outcome',
     'credits_figure',
+    'difference_dict',
     'difference_figure',
     'dollar_figure',
     'is_underpowered',
+    'kind_counts_figure',
+    'ratio_difference_dict',
+    'ratio_dollar_figure',
     'read_shadow_report',
     'render_text',
     'underpowered_wording',
@@ -762,8 +768,8 @@ def _summarise_line(
         failed=ends[UnsettledEnd.FAILED],
         lost_to_restarts=ends[UnsettledEnd.LOST_TO_RESTARTS],
         rerun=sum(cell.attempts > 1 for cell in cells),
-        abandoned_cost_usd=_abandoned(cell.abandoned_cost_usd for cell in cells),
-        abandoned_cost_credits=_abandoned(cell.abandoned_cost_credits for cell in cells),
+        abandoned_cost_usd=abandoned_spend(cell.abandoned_cost_usd for cell in cells),
+        abandoned_cost_credits=abandoned_spend(cell.abandoned_cost_credits for cell in cells),
         primary=bootstrap_mean_ci(
             [float(pair.succeeded) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
         ),
@@ -806,8 +812,8 @@ def _summarise_architect_line(
         failed=ends[UnsettledEnd.FAILED],
         lost_to_restarts=ends[UnsettledEnd.LOST_TO_RESTARTS],
         rerun=sum(cell.attempts > 1 for cell in cells),
-        abandoned_cost_usd=_abandoned(cell.abandoned_cost_usd for cell in cells),
-        abandoned_cost_credits=_abandoned(cell.abandoned_cost_credits for cell in cells),
+        abandoned_cost_usd=abandoned_spend(cell.abandoned_cost_usd for cell in cells),
+        abandoned_cost_credits=abandoned_spend(cell.abandoned_cost_credits for cell in cells),
         # Production planned every task it landed.
         primary=bootstrap_mean_ci(
             [float(pair.succeeded) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
@@ -828,7 +834,7 @@ def _ends_of(cells: Iterable[ShadowCell]) -> Counter[UnsettledEnd]:
     return Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
 
 
-def _abandoned(spends: Iterable[float | None]) -> float | None:
+def abandoned_spend(spends: Iterable[float | None]) -> float | None:
     """The summed abandoned spend, None when any attempt's was not measured."""
     total = 0.0
     for spend in spends:
@@ -966,7 +972,7 @@ def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
         cost_figure(line.candidate_cost),
         _abandoned_dollars(line),
         credits_figure(line.candidate_cost),
-        _joined(f'{kind}:{count}' for kind, count in line.terminal_kinds),
+        kind_counts_figure(line.terminal_kinds),
         _joined(tag.value for tag in line.tags),
     )
 
@@ -1042,11 +1048,56 @@ def _abandoned_dollars(line: ReportLine | ArchitectLine) -> str:
     A re-run cell abandoned its earlier attempts; a cell lost to restarts
     abandoned its final one too, even at its first attempt.
     """
-    if not (line.rerun or line.lost_to_restarts):
+    return abandoned_figure(
+        abandoned=bool(line.rerun or line.lost_to_restarts),
+        usd=line.abandoned_cost_usd,
+        imputed=line.key.cost_basis.imputes_dollars,
+    )
+
+
+def abandoned_figure(*, abandoned: bool, usd: float | None, imputed: bool) -> str:
+    """The one wording of abandoned spend: '-' when nothing was abandoned, 'unmeasured' while any of it is unknown."""
+    if not abandoned:
         return _NO_FIGURE
-    if line.abandoned_cost_usd is None:
+    if usd is None:
         return _UNMEASURED_FIGURE
-    return dollar_figure(line.abandoned_cost_usd, imputed=line.key.cost_basis.imputes_dollars)
+    return dollar_figure(usd, imputed=imputed)
+
+
+def kind_counts_figure(counts: Iterable[tuple[str, int]]) -> str:
+    """A terminal_kind split as kind:count pairs, '-' when empty."""
+    return _joined(f'{kind}:{count}' for kind, count in counts)
+
+
+def ratio_dollar_figure(cost: RatioDifference, *, imputed: bool) -> str:
+    """A dollar ratio-of-sums difference with its interval, through the one dollar formatter."""
+    if cost.difference is None:
+        return _NO_FIGURE
+    interval = None if cost.ci_low is None or cost.ci_high is None else (cost.ci_low, cost.ci_high)
+    return dollar_figure(cost.difference, imputed=imputed, signed=True, interval=interval)
+
+
+def difference_dict(difference: PairedDifference) -> dict[str, Any]:
+    """The machine form of a paired difference, as every shadow view carries it."""
+    return {
+        'n': difference.n,
+        'mean_difference': difference.mean,
+        'ci95_low': difference.ci_low,
+        'ci95_high': difference.ci_high,
+        'variance': difference.variance,
+    }
+
+
+def ratio_difference_dict(cost: RatioDifference, *, usd_imputed: bool) -> dict[str, Any]:
+    """The machine form of a dollar ratio-of-sums difference."""
+    return {
+        'n': cost.n,
+        'usd_difference': cost.difference,
+        'ci95_low': cost.ci_low,
+        'ci95_high': cost.ci_high,
+        'undefined_resamples': cost.undefined_resamples,
+        'usd_imputed': usd_imputed,
+    }
 
 
 def dollar_figure(

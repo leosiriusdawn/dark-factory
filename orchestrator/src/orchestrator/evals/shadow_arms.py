@@ -48,9 +48,11 @@ from orchestrator.evals.shadow_report import (
     cost_figure,
     cost_per_outcome,
     credits_figure,
+    difference_dict,
     difference_figure,
-    dollar_figure,
     is_underpowered,
+    ratio_difference_dict,
+    ratio_dollar_figure,
     variance_figure,
 )
 from orchestrator.evals.table_render import render_fixed_table
@@ -149,31 +151,14 @@ class ArmComparison:
             'against': self.against.to_dict(),
             'shared': self.shared,
             'headline': self.headline,
-            'outcome': _difference_dict(self.outcome),
-            'cost_difference': {
-                'n': self.cost.n,
-                'usd_difference': self.cost.difference,
-                'ci95_low': self.cost.ci_low,
-                'ci95_high': self.cost.ci_high,
-                'undefined_resamples': self.cost.undefined_resamples,
-                'usd_imputed': self.usd_imputed,
-            },
+            'outcome': difference_dict(self.outcome),
+            'cost_difference': ratio_difference_dict(self.cost, usd_imputed=self.usd_imputed),
             'arm_cost': self.arm_cost.to_dict(),
             'against_cost': self.against_cost.to_dict(),
-            'active_secs_difference': _difference_dict(self.active),
-            'waited_secs_difference': _difference_dict(self.waited),
+            'active_secs_difference': difference_dict(self.active),
+            'waited_secs_difference': difference_dict(self.waited),
             'tags': [tag.value for tag in self.tags],
         }
-
-
-def _difference_dict(difference: PairedDifference) -> dict[str, Any]:
-    return {
-        'n': difference.n,
-        'mean_difference': difference.mean,
-        'ci95_low': difference.ci_low,
-        'ci95_high': difference.ci_high,
-        'variance': difference.variance,
-    }
 
 
 def compare_arms(
@@ -279,7 +264,7 @@ def _row(comparison: ArmComparison) -> dict[str, str]:
         str(comparison.shared),
         difference_figure(comparison.outcome),
         variance_figure(comparison.outcome),
-        _cost_difference(comparison),
+        ratio_dollar_figure(comparison.cost, imputed=comparison.usd_imputed),
         cost_figure(comparison.arm_cost),
         cost_figure(comparison.against_cost),
         credits_figure(comparison.arm_cost),
@@ -289,16 +274,6 @@ def _row(comparison: ArmComparison) -> dict[str, str]:
         ','.join(tag.value for tag in comparison.tags) or _NO_FIGURE,
     )
     return dict(zip(_COLUMNS, cells, strict=True))
-
-
-def _cost_difference(comparison: ArmComparison) -> str:
-    cost = comparison.cost
-    if cost.difference is None:
-        return _NO_FIGURE
-    interval = None if cost.ci_low is None or cost.ci_high is None else (cost.ci_low, cost.ci_high)
-    return dollar_figure(
-        cost.difference, imputed=comparison.usd_imputed, signed=True, interval=interval,
-    )
 
 
 def _minutes(difference: PairedDifference) -> str:
