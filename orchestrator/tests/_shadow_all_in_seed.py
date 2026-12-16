@@ -29,25 +29,30 @@ from typing import Any
 import yaml
 from _shadow_report_seed import (
     BLOCKED_REVIEW_METRICS,
+    KEPT_TIP,
     SeededProject,
     seed_scored_cell,
 )
 from shared.config_models import UsageCapConfig
 
 from orchestrator.evals import configs
+from orchestrator.evals.credits import CreditPlan
 from orchestrator.evals.price_sheet import (
     ChatGptLogin,
     ClaudeSeat,
+    CreditPlanPrice,
     LevelTwoShare,
     Period,
     PriceSheet,
 )
 from orchestrator.evals.shadow_cell_pricing import PurchaseRules
 from orchestrator.run_store import ShadowCell
+from orchestrator.shadow_types import CostBasis
 
 CONTROL = 'implementer-opus-xhigh-control'
 DEEPSEEK = 'deepseek-flash-endpoint'
 CODEX = 'codex-gpt6.2-sol'
+GLM = 'glm-5.3-endpoint'
 TASKS = tuple(f'{7100 + index}' for index in range(1, 7))
 """t1..t6."""
 
@@ -61,6 +66,8 @@ RULES = PurchaseRules(
 
 SEAT_RATE = 0.12
 """Dollars per list dollar: a 12-dollar weekly seat price over a 100-dollar weekly limit."""
+USD_PER_CREDIT = 0.01
+"""A 10-dollar weekly GLM Coding Plan granting 1000 credits a week."""
 VERIFY_USD_PER_HOUR = 2.0
 ESCALATION_CHARGE = 10.0
 LEVEL_TWO_SHARE = 0.5
@@ -70,7 +77,11 @@ SHEET = PriceSheet(
         monthly_price=52.0, usd_per_currency_unit=1.0,
         weekly_limit_list_usd=100.0, scoped_weekly_limit_list_usd=10.0,
     ),
-    credit_plans={},
+    credit_plans={
+        CreditPlan.GLM_CODING_PLAN: CreditPlanPrice(
+            price_usd=10.0, price_period=Period.WEEK, credits=1000.0, credits_period=Period.WEEK,
+        ),
+    },
     chatgpt_login=ChatGptLogin(price_usd=10.0, period=Period.WEEK, weekly_capacity_list_usd=None),
     verify_usd_per_hour=VERIFY_USD_PER_HOUR,
     escalation_charge_usd=ESCALATION_CHARGE,
@@ -94,6 +105,8 @@ class SeededArm:
     verify_wall_secs: float
     active_secs: float
     not_usable: frozenset[str]
+    cost_basis: CostBasis = CostBasis.METERED
+    cost_credits: float = 0.0
 
     @property
     def model_spend(self) -> float:
@@ -127,6 +140,17 @@ CODEX_ARM = SeededArm(
     },
     verify_wall_secs=1800.0, active_secs=1200.0, not_usable=frozenset({TASKS[4]}),
 )
+GLM_ARM = SeededArm(
+    GLM,
+    {
+        'implementer': (configs.GLM_MODEL, 1.0, 'price_table'),
+        'debugger': (configs.GLM_MODEL, 0.5, 'price_table'),
+        'reviewer': ('opus', 2.0, 'cli'),
+    },
+    verify_wall_secs=1800.0, active_secs=900.0, not_usable=frozenset({TASKS[2]}),
+    cost_basis=CostBasis.SUBSCRIPTION, cost_credits=100.0,
+)
+"""A credit-plan arm, seeded only where a test asks for it: its list dollars are imputed."""
 ARMS = (CONTROL_ARM, DEEPSEEK_ARM, CODEX_ARM)
 
 
@@ -168,23 +192,28 @@ def seed_arm_cell(
     project: SeededProject, arm: SeededArm, task_id: str, *, metrics: Mapping[str, Any] | None = None,
     **overrides: Any,
 ) -> ShadowCell:
-    """One of *arm*'s implementer cells on *task_id*; *metrics* replace the seeded ones by key."""
-    return seed_scored_cell(
-        project,
-        metrics={**arm_metrics(arm, task_id), **(metrics or {})},
-        candidate=arm.candidate,
-        configured_model=arm.configured_model,
-        task_id=task_id,
-        cost_usd=arm.model_spend,
-        **overrides,
-    )
+    """One of *arm*'s implementer cells on *task_id*, its tip kept; *metrics* replace the seeded ones by key."""
+    fields: dict[str, Any] = {
+        'candidate': arm.candidate,
+        'configured_model': arm.configured_model,
+        'task_id': task_id,
+        'cost_basis': arm.cost_basis,
+        'cost_usd': arm.model_spend,
+        'cost_credits': arm.cost_credits,
+        'tip_sha': KEPT_TIP,
+    }
+    fields.update(overrides)
+    return seed_scored_cell(project, metrics={**arm_metrics(arm, task_id), **(metrics or {})}, **fields)
 
 
-def seed_all_in_store(project: SeededProject, arms: Sequence[SeededArm] = ARMS) -> None:
-    """Every arm's cell on every task t1..t6."""
-    for task_id in TASKS:
-        for arm in arms:
-            seed_arm_cell(project, arm, task_id)
+def seed_all_in_store(
+    project: SeededProject, arms: Sequence[SeededArm] = ARMS,
+) -> dict[tuple[str, str], ShadowCell]:
+    """Every arm's cell on every task t1..t6, by (candidate, task id)."""
+    return {
+        (arm.candidate, task_id): seed_arm_cell(project, arm, task_id)
+        for task_id in TASKS for arm in arms
+    }
 
 
 def write_sheet_file(tmp_path: Path, **overrides: Any) -> Path:

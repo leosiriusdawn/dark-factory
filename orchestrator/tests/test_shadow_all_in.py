@@ -22,6 +22,7 @@ from _shadow_all_in_seed import (
     DEEPSEEK,
     DEEPSEEK_ARM,
     ESCALATION_CHARGE,
+    GLM_ARM,
     LEVEL_TWO_SHARE,
     RULES,
     SEAT_RATE,
@@ -32,11 +33,15 @@ from _shadow_all_in_seed import (
     seed_all_in_store,
     seed_arm_cell,
 )
+from _shadow_judge_seed import seat, write_judgement
 from _shadow_report_seed import (
     PROJECT_ID,
     UNREVIEWED_METRICS,
     SeededProject,
     make_project,
+    passing_landed_test,
+    titled_rows,
+    write_landed_record,
 )
 
 from orchestrator.evals import configs
@@ -44,14 +49,17 @@ from orchestrator.evals.paired_stats import bootstrap_ratio_of_sums
 from orchestrator.evals.price_sheet import MissingPriceSheet
 from orchestrator.evals.shadow_all_in import (
     ADOPTION_CONFIDENCE,
+    ALL_IN_TABLE_HEADER,
     AllInLine,
     AllInPricing,
     AllInReport,
     build_all_in,
+    render_all_in,
 )
 from orchestrator.evals.shadow_arms import ArmKey
 from orchestrator.evals.shadow_cell_pricing import PriceBasis
 from orchestrator.evals.shadow_cell_readings import read_shape_cells
+from orchestrator.evals.shadow_judge_records import JudgeName, Side
 from orchestrator.shadow_types import CostBasis, ShadowShape
 
 SHEET_PATH = Path('/sheets/eval-price-sheet.yaml')
@@ -256,3 +264,134 @@ class TestActiveTime:
         seed_arm_cell(project, CONTROL_ARM, '7204')
 
         assert line_of(report_of(project), DEEPSEEK).active_minutes is None
+
+
+# The all-in table's columns, spelled out as the pin rather than imported from the module.
+ALL_IN_COLUMNS = (
+    'candidate', 'control', 'tasks', 'not shared', 'unmeasured',
+    'plan $/finished cand', 'plan $/finished ctl', 'plan ratio [90% CI]', 'plan below 1',
+    'list $/finished cand', 'list $/finished ctl', 'list ratio [90% CI]', 'list below 1',
+    'opus win (n)', 'sol win (n)', 'landed cand unmod/adapt/np/fail', 'landed ctl unmod/adapt/np/fail',
+    'active min/finished',
+)
+ALL_IN_TITLE_START = 'all-in cost per finished task'
+
+
+def rows_of(text: str) -> dict[str, dict[str, str]]:
+    header, rows = titled_rows(text, ALL_IN_TABLE_HEADER)
+    assert header == ALL_IN_COLUMNS
+    return {row['candidate']: row for row in rows}
+
+
+class TestJudgingBeside:
+    def test_the_candidates_judging_win_rates_sit_on_its_line(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        cells = seed_all_in_store(project)
+        for task in TASKS[:3]:
+            candidate = cells[(DEEPSEEK, task)]
+            write_judgement(
+                candidate, cells[(CONTROL, task)],
+                seat(candidate, JudgeName.OPUS, Side.CANDIDATE), seat(candidate, JudgeName.SOL, Side.CONTROL),
+            )
+
+        report = report_of(project)
+        judging = line_of(report, DEEPSEEK).judging
+        assert judging is not None
+        assert judging.tallies[JudgeName.OPUS].win_rate.mean == 1.0
+        assert judging.tallies[JudgeName.SOL].win_rate.n == 3
+        rows = rows_of('\n'.join(render_all_in(report)))
+        assert (rows[DEEPSEEK]['opus win (n)'], rows[DEEPSEEK]['sol win (n)']) == ('1.00 (n=3)', '0.00 (n=3)')
+        assert (rows[CODEX]['opus win (n)'], rows[CODEX]['sol win (n)']) == ('-', '-')
+        assert line_of(report, CODEX).judging is None
+
+
+class TestLandedBeside:
+    def test_the_candidates_and_controls_landed_shares_sit_on_its_line(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        cells = seed_all_in_store(project)
+        for candidate in (DEEPSEEK, CONTROL):
+            write_landed_record(cells[(candidate, TASKS[0])], passing_landed_test('test_sum'))
+
+        report = report_of(project)
+        landed = line_of(report, DEEPSEEK).landed
+        assert landed is not None
+        assert (landed.arm.pass_unmodified, landed.control.pass_unmodified) == (1.0, 1.0)
+        rows = rows_of('\n'.join(render_all_in(report)))
+        assert rows[DEEPSEEK]['landed cand unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0%'
+        assert rows[DEEPSEEK]['landed ctl unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0%'
+        assert rows[CODEX]['landed cand unmod/adapt/np/fail'] == '-'
+
+
+class TestRendered:
+    def test_the_section_names_the_measure_and_every_term_it_used(self, project: SeededProject) -> None:
+        lines = render_all_in(report_of(project))
+
+        assert lines[0].startswith(ALL_IN_TITLE_START)
+        text = '\n'.join(lines)
+        assert str(SHEET_PATH) in text
+        assert 'escalation charge 10.00' in text
+        assert 'level-2 share 0.50 (2026-11-01 to 2026-12-01, n=8)' in text
+        assert 'verify 2.00/hour' in text
+        assert 'adopt' not in text.lower()
+
+    def test_one_row_per_arm_with_both_bases_side_by_side_and_active_time_last(
+        self, project: SeededProject,
+    ) -> None:
+        rows = rows_of('\n'.join(render_all_in(report_of(project))))
+
+        assert set(rows) == {CONTROL, DEEPSEEK, CODEX}
+        row = rows[DEEPSEEK]
+        arm = [arm_all_in(DEEPSEEK_ARM, task, list_direct) for task in TASKS]
+        assert row['list $/finished cand'] == f'{math.fsum(arm) / len(TASKS):.2f}'
+        assert row['control'] == CONTROL
+        assert row['tasks'] == '6'
+        assert row['plan below 1'] == 'no'
+        assert row['list ratio [90% CI]'].count('[') == 1
+        assert rows[CONTROL]['list ratio [90% CI]'] == '-'
+
+    def test_an_unpriced_basis_prints_its_reason_never_a_number(self, project: SeededProject) -> None:
+        row = rows_of('\n'.join(render_all_in(report_of(project))))[CODEX]
+
+        assert row['plan $/finished cand'].startswith('unpriced: ')
+        assert 'ChatGPT login' in row['plan $/finished cand']
+        for column in ('plan $/finished ctl', 'plan ratio [90% CI]', 'plan below 1'):
+            assert not any(character.isdigit() for character in row[column])
+
+    def test_a_subscription_arms_list_dollars_are_tagged_imputed(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        seed_all_in_store(project, arms=(CONTROL_ARM, GLM_ARM))
+
+        row = rows_of('\n'.join(render_all_in(report_of(project))))[f'{GLM_ARM.candidate} (subscription)']
+
+        assert row['list $/finished cand'].endswith('[imputed]')
+        assert not row['plan $/finished cand'].endswith('[imputed]')
+        assert not row['list $/finished ctl'].endswith('[imputed]')
+
+    def test_without_a_sheet_the_plan_basis_is_said_unavailable(self, project: SeededProject) -> None:
+        report = report_of(project, pricing=AllInPricing(sheet=MISSING, rules=RULES, path=MISSING.path))
+        text = '\n'.join(render_all_in(report))
+
+        assert f'plan basis unavailable: {MISSING.reason}' in text
+        assert 'verify and escalation terms excluded' in text
+
+    def test_no_control_says_why(self, project: SeededProject) -> None:
+        lines = render_all_in(report_of(project, control=None))
+        assert lines[0].startswith(ALL_IN_TITLE_START)
+        assert any('shadow_eval.control' in line for line in lines)
+
+
+class TestMachineForm:
+    def test_every_figure_is_in_the_dict(self, project: SeededProject) -> None:
+        document = report_of(project).to_dict()
+
+        assert document['control'] == CONTROL
+        assert document['confidence'] == ADOPTION_CONFIDENCE
+        assert document['price_sheet']['path'] == str(SHEET_PATH)
+        assert document['price_sheet']['level_two_share']['share'] == LEVEL_TWO_SHARE
+        [line] = [line for line in document['lines'] if line['arm']['candidate'] == DEEPSEEK]
+        assert line['tasks'] == list(TASKS)
+        assert set(line) >= {'plan', 'list', 'active_minutes', 'judging', 'landed', 'not_shared', 'unmeasured'}
+        assert line['list']['ratio']['n'] == len(TASKS)
+        assert line['plan']['interval_below_one'] is False
+        [control] = document['control_lines']
+        assert control['list']['ratio'] is None
