@@ -56,6 +56,7 @@ class CellEndReason(StrEnum):
     RUNNER_RAISED = 'runner_raised'
     CANCELLED_AT_SHUTDOWN = 'cancelled_at_shutdown'
     STUCK = 'stuck'
+    LOST_TO_RESTARTS = 'lost_to_restarts'
 
 
 def runner_raised_reason(exc: BaseException) -> str:
