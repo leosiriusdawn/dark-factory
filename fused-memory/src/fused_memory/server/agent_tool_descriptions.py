@@ -89,3 +89,32 @@ topic_anchored: True marks a topic's canonical record pinned into the window by 
 
 task_facts gives the live status of the tasks the results are about or mention, read from the task store: status words inside memory text are history. It is {'unavailable': <reason>} when no task store is configured or the read failed.
 """
+
+SUBMIT_TASK_DESCRIPTION = """\
+Create a task. The reply is {'ticket': 'tkt_<id>'}: call resolve_ticket with it for the outcome (a created task_id, combined into an existing task, or dropped). An open answer means not decided yet: resolve the SAME ticket again and never re-submit. A ticket the curator cannot judge yet parks as awaiting_curation and is curated later.
+
+planning_mode=True skips the ticket: the task is created at once in deferred, and the reply is {'task_id': <id>, 'status': 'deferred', 'planning_mode': True}. Wire the batch's dependencies with add_dependency, then release it with commit_planning.
+
+Args:
+- project_root: absolute path of the project the task belongs to.
+- title, description, details: the task text. prompt: free text for the backend to expand instead.
+- dependencies: comma-separated task ids, e.g. "12,15".
+- priority: critical, high, medium (default), low or polish.
+- metadata: an object or a JSON string. docs/task-authoring.md is the full reference for its keys.
+- tag: tag context (optional).
+- planning_mode: see above (default False).
+- routing_override_reason: see Path scope (default '').
+- task_kind: 'normal' (default) or 'deterministic'.
+- agent_id: attribution (optional; derived from the MCP context when omitted).
+
+Refusals. Each comes back before anything is written, with its fix:
+- RetiredMetadataKey: metadata.modules is retired. Declare FILE paths in metadata.files.
+- LockCharterViolation: metadata.files names files, never directories.
+- SimpleTaskFilesRequired: metadata.complexity='simple' (the one-agent fast path, for a single coherent edit) needs a non-empty metadata.files; files=[] does not satisfy it. Or omit complexity.
+- ValidationError on task_kind: a deterministic task needs metadata.before_done ({'script': <executable path under project_root>, 'timeout_secs': <n>}) and/or always_escalates=True; a normal task may carry neither.
+- DeliveredCheckPolarityViolation: a metadata.delivered_checks entry is already satisfied, or can never be. Repair it and resubmit. delivered_check_warnings entries in a successful reply are advisory.
+
+Human gates. metadata.execution_class 'operational' (a one-time act no agent can carry out) or 'decision' (it needs a human ruling) turns the task into a gate that escalates to a human; the reply then carries routing_notice. A normal task whose declared files are all gitignored can be delivered by no commit: it is flagged (gitignored_deliverable_warning), and an agent's filing is converted into such a gate. Docs, comment and code edits are agent work: file them normally.
+
+Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project. If it does belong here, correct metadata.files. Only a task that must cite another project's paths and still be filed here (e.g. one about this guard) passes the TOP-LEVEL routing_override_reason=<why>; as a metadata key it has no effect. It skips every path-scope check, and every use files an audit escalation.
+"""

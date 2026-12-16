@@ -85,7 +85,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'set_task_claimant': 1000,
         'set_task_priority_override': 750,
         'set_task_status': 8500,
-        'submit_task': 4250,
+        'submit_task': 3250,
         'trigger_reconciliation': 1750,
         'unhalt_reconciliation': 1000,
         'update_edge': 2000,

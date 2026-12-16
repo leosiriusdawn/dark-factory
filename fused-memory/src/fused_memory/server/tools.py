@@ -182,6 +182,7 @@ from fused_memory.server.agent_tool_descriptions import (
     ADD_MEMORY_DESCRIPTION,
     GET_STATUSES_DESCRIPTION,
     SEARCH_DESCRIPTION,
+    SUBMIT_TASK_DESCRIPTION,
 )
 from fused_memory.server.consolidation import (
     ProposalLimits,
@@ -10198,7 +10199,7 @@ def create_mcp_server(
             **claimant_kwargs,
         )
 
-    @mcp.tool()
+    @mcp.tool(description=SUBMIT_TASK_DESCRIPTION)
     @mcp_tool_errors()
     async def submit_task(
         project_root: str,
