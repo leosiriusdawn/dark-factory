@@ -153,6 +153,38 @@ def test_the_queue_route_quarantines_a_refused_write_from_the_generation_tree(
     assert_target_checkout_clean(repo)
 
 
+def _block_the_quarantine():
+    """Make only the quarantine unwritable: a regular file where its directory
+    goes."""
+    blocker = unlanded.quarantine_root(PROJECT_ID)
+    blocker.parent.mkdir(parents=True, exist_ok=True)
+    blocker.write_text('not a directory\n')
+
+
+def test_an_incomplete_queue_route_roll_back_keeps_the_written_outputs(repo, private_tempdir):
+    base = main_tip(repo)
+    _block_the_quarantine()
+    queue = FakeMergeQueue(repo, states=[{'state': 'blocked', 'reason': 'verify failed'}])
+
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        cfg = _cfg(repo, LandingRoute.MERGE_QUEUE, port=server.port)
+        with landing_route.open_write_landing(cfg, label=LABEL) as landing:
+            assert isinstance(landing, landing_route.WriteLanding)
+            (Path(landing.root) / CODEBOOK).write_bytes(NIGHT)
+            result = landing.commit([CODEBOOK], 'legibility: night')
+            rollback = landing.roll_back([CODEBOOK])
+
+    assert not result.ok
+    assert rollback.restored is False
+    assert rollback.quarantine_dir is None
+    assert rollback.left_in is not None
+    assert Path(rollback.left_in) == Path(landing.root)
+    assert (Path(landing.root) / CODEBOOK).read_bytes() == NIGHT
+    assert str(landing.root) in rollback.describe()
+    assert main_tip(repo) == base
+    assert git(repo, 'status', '--porcelain') == ''
+
+
 # ---------------------------------------------------------------------------
 # (d) The queue route without a generation tree
 # ---------------------------------------------------------------------------

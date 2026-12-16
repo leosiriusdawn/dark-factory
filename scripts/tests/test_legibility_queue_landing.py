@@ -12,7 +12,7 @@ import subprocess
 
 import pytest
 from config_reload_script_fakes import FakeEscalationMcp, git, init_repo
-from legibility import queue_landing
+from legibility import queue_landing, unlanded
 from legibility.unlanded import CommitResult
 from merge_queue_fakes import (
     FakeMergeQueue,
@@ -105,6 +105,69 @@ def test_a_repo_without_main_cannot_open_a_generation_tree(tmp_path, private_tem
 
     assert raised.value.reason
     assert os.listdir(private_tempdir) == []
+
+
+def _block_the_quarantine():
+    """Make only the quarantine unwritable: a regular file where its directory
+    goes, so its mkdir raises while the rest of the state root stays
+    writable."""
+    blocker = unlanded.quarantine_root(PROJECT_ID)
+    blocker.parent.mkdir(parents=True, exist_ok=True)
+    blocker.write_text('not a directory\n')
+
+
+def test_a_retained_generation_tree_outlives_its_context(repo, private_tempdir):
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        assert not tree.retained
+        tree.retain()
+        assert tree.retained
+
+    assert (tree.root / CODEBOOK).read_bytes() == NIGHT
+    assert str(tree.root) in _worktrees(repo) or str(tree.root.resolve()) in _worktrees(repo)
+
+
+def test_a_retained_generation_tree_outlives_a_body_that_raises(repo, private_tempdir):
+    with pytest.raises(RuntimeError), queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        tree.retain()
+        raise RuntimeError('the run failed')
+
+    assert (tree.root / CODEBOOK).read_bytes() == NIGHT
+    assert str(tree.root) in _worktrees(repo) or str(tree.root.resolve()) in _worktrees(repo)
+
+
+def test_a_roll_back_that_cannot_quarantine_keeps_the_generation_tree(repo, private_tempdir):
+    _block_the_quarantine()
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        rollback = queue_landing.roll_back(
+            tree, [CODEBOOK], project_id=PROJECT_ID, label='trickle-2026-12-15',
+        )
+
+    assert rollback.restored is False
+    assert rollback.quarantine_dir is None
+    assert rollback.left_in == tree.root
+    assert str(tree.root) in rollback.describe()
+    assert (tree.root / CODEBOOK).read_bytes() == NIGHT
+    assert git(repo, 'status', '--porcelain') == ''
+
+
+def test_a_roll_back_that_completes_removes_the_generation_tree(repo, private_tempdir):
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        rollback = queue_landing.roll_back(
+            tree, [CODEBOOK], project_id=PROJECT_ID, label='trickle-2026-12-15',
+        )
+        assert not tree.retained
+
+    assert rollback.restored is True
+    assert rollback.left_in is None
+    assert rollback.quarantine_dir is not None
+    assert (rollback.quarantine_dir / CODEBOOK).read_bytes() == NIGHT
+    assert not tree.root.exists()
+    assert len(_worktrees(repo)) == 1
 
 
 # ---------------------------------------------------------------------------

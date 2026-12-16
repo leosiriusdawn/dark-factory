@@ -6855,6 +6855,39 @@ class TestRunNightlyMergeQueueRoute:
         assert launches == []
         assert_target_checkout_clean(repo)
 
+    def test_an_incomplete_roll_back_keeps_the_nights_codebook_where_the_alarm_says(
+            self, tmp_path, private_tempdir):
+
+        blocker = unlanded.quarantine_root('testproj')
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text('not a directory\n')
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(
+                repo, states=[{'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+            )
+            server.tool_handlers.update(queue.handlers())
+            base = _main_sha(repo)
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+        rollback = result.rollback
+        assert rollback is not None
+        assert rollback.quarantine_dir is None
+        assert rollback.left_in is not None
+        assert str(rollback.left_in) in _one_escalation(posted)['detail']
+        kept = codebook.load(Path(rollback.left_in) / _QUEUE_CODEBOOK)
+        [entry] = [e for e in kept['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert _main_sha(repo) == base
+        assert _git_porcelain(repo) == ''
+        assert launches == []
+
     def test_a_night_that_finds_a_landing_in_flight_ends_before_sampling(
             self, tmp_path, private_tempdir):
 
