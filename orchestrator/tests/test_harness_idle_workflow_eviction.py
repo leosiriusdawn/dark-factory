@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _cancel_immune import ignore_cancels_until
+from _orch_helpers import wait_responsive
 from _workflow_helpers import _build_harness
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -125,8 +126,7 @@ class _Rig:
         with patch('orchestrator.harness.build_workflow', side_effect=_build):
             slot = self.harness._launch_slot(assignment, SlotLease(TID, self.scheduler, sem), self.reports)
             self.slots.append(slot)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(workflow.entered.wait(), BARRIER)
+            await wait_responsive(workflow.entered.wait(), timeout=BARRIER, label='the workflow never parked')
         assert workflow.entered.is_set(), 'the workflow never parked'
         assert self.harness.is_workflow_active(TID)
         return slot, sem, workflow
