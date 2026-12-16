@@ -1,0 +1,149 @@
+"""Holder tasks as a class: every registered holder gets the follow-up holder's protection (task 11766).
+
+A holder is a task whose metadata carries a registered marker. ``followup_holder`` is built in;
+others are registered in fused-memory config ``holders.markers``. See docs/task-authoring.md §3.4.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
+
+from fused_memory.config.holders import HoldersConfig
+from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.middleware.followup_hold import (
+    HolderProtectedError,
+    HolderProtection,
+    holder_marker,
+    protected_status,
+    protected_update,
+    registered_markers,
+)
+
+pytestmark = pytest.mark.medium
+
+_OLD_CORE = 'old_core_holder'
+_OLD_CORE_MARKER = {'project_id': 'reify', 'decided_by': 'Leo', 'decided_at': '2026-11-24'}
+_WATCH = 'The old evaluation core holder never dispatches.'
+_STORED_HOLDER: dict[str, Any] = {
+    _OLD_CORE: _OLD_CORE_MARKER, 'deferred_watch': _WATCH, 'task_kind': 'deterministic',
+}
+_FOLLOWUP_MARKER = {'project_id': 'dark_factory', 'minted_at': '2026-11-08T00:00:00+00:00'}
+M = registered_markers([_OLD_CORE])
+_HOLDER_ROW = {'id': 9, 'status': 'pending', 'metadata': _STORED_HOLDER}
+
+
+def test_the_follow_up_marker_is_always_registered() -> None:
+    assert registered_markers([]) == {FOLLOWUP_HOLDER_METADATA_KEY}
+    assert registered_markers([_OLD_CORE]) == {FOLLOWUP_HOLDER_METADATA_KEY, _OLD_CORE}
+
+
+@pytest.mark.parametrize('metadata', [_STORED_HOLDER, json.dumps(_STORED_HOLDER)], ids=['dict', 'json-string'])
+def test_a_registered_marker_names_the_holder_kind(metadata: Any) -> None:
+    assert holder_marker(metadata, M) == _OLD_CORE
+
+
+def test_the_follow_up_marker_names_the_follow_up_kind() -> None:
+    assert holder_marker({FOLLOWUP_HOLDER_METADATA_KEY: _FOLLOWUP_MARKER}, M) == FOLLOWUP_HOLDER_METADATA_KEY
+
+
+@pytest.mark.parametrize(('metadata', 'markers'), [
+    (_STORED_HOLDER, registered_markers([])),
+    ({_OLD_CORE: None, 'deferred_watch': _WATCH}, M),
+    ({'files': ['a.py']}, M),
+    (None, M),
+], ids=['marker-not-registered', 'marker-null', 'plain-metadata', 'metadata-none'])
+def test_a_row_without_a_registered_marker_names_no_kind(metadata: Any, markers: frozenset[str]) -> None:
+    assert holder_marker(metadata, markers) is None
+
+
+@pytest.mark.parametrize('status', ['done', 'cancelled', 'deferred'])
+def test_a_registered_holder_refuses_a_protected_status(status: str) -> None:
+    assert protected_status(_HOLDER_ROW, status, release_holder=False, markers=M) is HolderProtection.STATUS
+
+
+@pytest.mark.parametrize('status', ['done', 'cancelled', 'deferred'])
+def test_an_explicit_release_lifts_a_registered_holders_protection(status: str) -> None:
+    assert protected_status(_HOLDER_ROW, status, release_holder=True, markers=M) is None
+
+
+@pytest.mark.parametrize('status', ['pending', 'in-progress'])
+def test_a_registered_holders_unprotected_status_is_not_judged(status: str) -> None:
+    assert protected_status(_HOLDER_ROW, status, release_holder=False, markers=M) is None
+
+
+@pytest.mark.parametrize('status', ['done', 'cancelled', 'deferred'])
+def test_an_unregistered_marker_is_not_protected(status: str) -> None:
+    assert protected_status(_HOLDER_ROW, status, release_holder=False, markers=registered_markers([])) is None
+
+
+@pytest.mark.parametrize(('payload', 'replace', 'expected'), [
+    ({'deferred_watch': None}, False, 'DEFERRED_WATCH'),
+    ({'trigger_met': True}, False, 'TRIGGER_MET'),
+    ({_OLD_CORE: None}, False, 'MARKER'),
+    ({key: value for key, value in _STORED_HOLDER.items() if key != _OLD_CORE}, True, 'MARKER'),
+], ids=['merge-strips-watch', 'merge-sets-trigger-met', 'merge-strips-marker', 'replace-drops-marker'])
+def test_an_update_that_would_ungate_a_registered_holder_is_refused(
+    payload: Any, replace: bool, expected: str,
+) -> None:
+    assert protected_update(_STORED_HOLDER, payload, replace=replace, markers=M) is HolderProtection[expected]
+
+
+@pytest.mark.parametrize(('payload', 'replace'), [
+    ({'x_note': 'kept'}, False),
+    ({**_STORED_HOLDER, 'x_note': 'kept'}, True),
+], ids=['merge-unrelated', 'replace-echo-plus-x-key'])
+def test_an_update_that_keeps_a_registered_holder_gated_is_allowed(payload: Any, replace: bool) -> None:
+    assert protected_update(_STORED_HOLDER, payload, replace=replace, markers=M) is None
+
+
+def test_the_general_refusal_names_the_marker() -> None:
+    error = HolderProtectedError(
+        holder_id='9', marker=_OLD_CORE, protection=HolderProtection.STATUS, attempted_status='done', held_count=3,
+    )
+
+    wire = error.to_error_dict()
+
+    assert {key: wire[key] for key in wire if key != 'hint'} == {
+        'success': False,
+        'error': 'holder_protected',
+        'error_type': 'HolderProtectedError',
+        'holder_id': '9',
+        'marker': _OLD_CORE,
+        'protection': 'protected_status',
+        'attempted_status': 'done',
+        'held_count': 3,
+    }
+    assert 'release_holder=True' in wire['hint']
+    assert error.event_payload() == {
+        'holder_id': '9', 'marker': _OLD_CORE, 'attempted_status': 'done', 'protection': 'protected_status',
+        'held_count': 3,
+    }
+
+
+def test_no_marker_is_registered_by_default() -> None:
+    assert FusedMemoryConfig().holders.markers == []
+
+
+def test_a_registered_marker_is_kept() -> None:
+    config = FusedMemoryConfig.model_validate({'holders': {'markers': [_OLD_CORE]}})
+
+    assert config.holders.markers == [_OLD_CORE]
+    assert HoldersConfig(markers=[_OLD_CORE]).markers == [_OLD_CORE]
+
+
+@pytest.mark.parametrize('marker', ['followup_hold', 'deferred_watch', 'trigger_met', '', 'bad key!'])
+def test_a_reserved_or_malformed_marker_is_refused(marker: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        FusedMemoryConfig.model_validate({'holders': {'markers': [marker]}})
+
+    assert repr(marker) in str(caught.value)
+
+
+def test_an_unknown_holders_key_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        FusedMemoryConfig.model_validate({'holders': {'marker': [_OLD_CORE]}})
