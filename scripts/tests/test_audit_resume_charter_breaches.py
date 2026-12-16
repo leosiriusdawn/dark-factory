@@ -511,6 +511,9 @@ class TestBashGitMutation:
             'grep -n "git commit" notes.md',
             "echo 'unterminated",
             "cat > /tmp/m <<'EOF'\nit's a read\nEOF\ngit log -1",
+            # A here-doc body not fed to a shell is data, whatever git it mentions.
+            "cat > notes.md <<'EOF'\nthen run git push origin main, it's safe\nEOF",
+            "git log -1 > /dev/null; cat > m <<EOF\ngit commit -m x\nEOF",
             'x=$((1<<2)); git status',
             'git worktree list | head -20',
             'git -C /home/leo/src/reify worktree list | grep -i 5854',

@@ -372,31 +372,44 @@ _RAW_GIT_SUBCOMMAND = re.compile(
 )
 
 
+def _feeds_a_shell(line: str, operator_at: int) -> bool:
+    """Whether the here-doc operator at *operator_at* feeds a shell (`bash <<EOF`)."""
+    words = re.split(r'[;&|()]', line[:operator_at])[-1].split()
+    start = _command_start(words)
+    return start < len(words) and words[start] in _SHELLS
+
+
 def _split_heredocs(command: str) -> tuple[str, list[str]]:
-    """*command* with every here-doc body removed, and the removed bodies.
+    """*command* with every here-doc body removed, and the bodies fed to a shell.
 
     shlex does not understand here-docs, so a body line holding a lone apostrophe
-    (`fix: don't drop the lane`) would make the whole command untokenisable.
+    (`fix: don't drop the lane`) would make the whole command untokenisable. A
+    body fed to `bash`/`sh` is a script and is returned for examination; any
+    other body (a commit message, a file written with `cat >`) is data.
     """
     kept: list[str] = []
-    bodies: list[str] = []
-    pending: list[tuple[str, bool]] = []
+    scripts: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []
     body: list[str] = []
     for line in command.split('\n'):
         if pending:
-            delimiter, strip_tabs = pending[0]
+            delimiter, strip_tabs, is_script = pending[0]
             if (line.lstrip('\t') if strip_tabs else line) == delimiter:
-                bodies.append('\n'.join(body))
+                if is_script:
+                    scripts.append('\n'.join(body))
                 body = []
                 pending.pop(0)
             else:
                 body.append(line)
             continue
         kept.append(line)
-        pending = [(match[3], bool(match[1])) for match in _HEREDOC.finditer(line)]
-    if pending:
-        bodies.append('\n'.join(body))
-    return '\n'.join(kept), bodies
+        pending = [
+            (match[3], bool(match[1]), _feeds_a_shell(line, match.start()))
+            for match in _HEREDOC.finditer(line)
+        ]
+    if pending and pending[0][2]:
+        scripts.append('\n'.join(body))
+    return '\n'.join(kept), scripts
 
 
 def _raw_git_mutation(text: str) -> bool:
@@ -475,14 +488,14 @@ def _mutates(git_args: list[str]) -> bool:
 def is_git_mutation(command: str) -> bool:
     """Whether any simple command in a shell line runs a mutating git subcommand.
 
-    The script of a `bash -c` / `sh -lc` segment, and every here-doc body (it may
-    feed a shell), are examined the same way. A line the tokeniser still cannot
+    The script of a `bash -c` / `sh -lc` segment, and a here-doc body fed to a
+    shell, are examined the same way; any other here-doc body is data. A line the tokeniser still cannot
     read (an unterminated quote) fails closed: it is captured when its raw text
     names a mutating git subcommand (_raw_git_mutation), since for an audit
     population omission is the dangerous direction.
     """
-    stripped, bodies = _split_heredocs(command)
-    if any(is_git_mutation(body) for body in bodies):
+    stripped, scripts = _split_heredocs(command)
+    if any(is_git_mutation(script) for script in scripts):
         return True
     tokens = _shell_tokens(_REDIRECTION_FD.sub('', stripped))
     if tokens is None:
