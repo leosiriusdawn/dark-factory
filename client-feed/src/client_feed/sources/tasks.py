@@ -20,6 +20,7 @@ from typing import Any, Final, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 from shared.project_layout import tasks_db
+from shared.tasks_db_readonly import SqliteStore
 
 from client_feed.contract import CommitSha, RepoPath, Source, TaskStatus, WaitingOn
 from client_feed.defect_ref import PortalReport, parse_portal_ref, portal_ref_prefix
@@ -194,7 +195,7 @@ def _cursor(
 def read_tasks(root: Path, *, since: str | None, escalations: OpenEscalations) -> TasksRead:
     """Every task of the pinned tag updated after `since`, projected to its allowlisted fields."""
     window = (TASK_TAG, since, since)
-    with read_only(root, tasks_db(root), source=Source.TASKS) as conn:
+    with read_only(root, tasks_db(root), source=Source.TASKS, store=SqliteStore.TASKS) as conn:
         rows = conn.execute(_TASKS_SQL, window).fetchall()
         dependencies = conn.execute(_DEPENDENCIES_SQL, (TASK_TAG, *window)).fetchall()
     context = _Context(root=root, depends_on=_grouped(dependencies), escalations=escalations)
@@ -313,7 +314,7 @@ def read_defect_carriers(root: Path, *, project_id: str) -> tuple[DefectCarrier,
     every task's metadata; the carriers' edges and their gates are looked up by task id.
     """
     prefix = portal_ref_prefix(project_id)
-    with read_only(root, tasks_db(root), source=Source.TASKS) as conn:
+    with read_only(root, tasks_db(root), source=Source.TASKS, store=SqliteStore.TASKS) as conn:
         held = conn.execute(_HELD_REFS_SQL, {'tag': TASK_TAG, 'prefix': prefix}).fetchall()
         lowest = _lowest_holders(held, project_id=project_id)
         carriers = (holder.task_id for holder in lowest.values())

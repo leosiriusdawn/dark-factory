@@ -504,7 +504,7 @@ def test_a_missing_tasks_db_is_named_tasks_and_the_events_and_git_still_publish(
 def test_skipped_rows_are_named_with_their_counts_and_the_other_rows_publish(
     project: Project, caplog: pytest.LogCaptureFixture
 ) -> None:
-    project.runs.emit('merge_verify', at=at(31), task_id=7, phase='merge', data='{not json')
+    project.runs.emit('merge_verify', at=at(31), task_id=7, phase='merge', data={'passed': 'yes'})
     project.tasks.add(12, title='Odd', status='exploding', updated_at='2026-10-21T09:45:00.000Z')
 
     with caplog.at_level(logging.WARNING):
