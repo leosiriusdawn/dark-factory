@@ -426,7 +426,7 @@ def _reads_a_script(command: str) -> bool:
     words = _shell_tokens(command)
     if words is None:
         words = command.split()
-    start = _command_start(words, _EXAMINED_COMMANDS | _SCRIPT_READERS)
+    start = _command_start(words, stop_at=_EXAMINED_COMMANDS | _SCRIPT_READERS)
     return start < len(words) and words[start] in _SCRIPT_READERS
 
 
@@ -508,10 +508,10 @@ def _segments(tokens: list[str]) -> Iterator[list[str]]:
     yield segment
 
 
-def _command_start(segment: list[str], commands: frozenset[str]) -> int:
+def _command_start(segment: list[str], *, stop_at: frozenset[str]) -> int:
     """Where *segment*'s command word is, past shell keywords (`do`, `then`, ...),
     NAME=value assignments and a wrapper (`setsid`, `timeout 60`, ...) with its arguments,
-    which run up to the first word in *commands*."""
+    which run up to the first word in *stop_at*."""
     start = 0
     while start < len(segment) and (
         segment[start] in _SHELL_COMMAND_PREFIXES or _ASSIGNMENT.match(segment[start])
@@ -519,7 +519,7 @@ def _command_start(segment: list[str], commands: frozenset[str]) -> int:
         start += 1
     if start < len(segment) and segment[start] in _COMMAND_WRAPPERS:
         wrapped = next(
-            (i for i in range(start + 1, len(segment)) if segment[i] in commands),
+            (i for i in range(start + 1, len(segment)) if segment[i] in stop_at),
             None,
         )
         if wrapped is not None:
@@ -529,7 +529,7 @@ def _command_start(segment: list[str], commands: frozenset[str]) -> int:
 
 def _shell_script(segment: list[str]) -> str | None:
     """The script string of a `bash -c '<script>'` (or `sh -lc ...`) segment, else None."""
-    start = _command_start(segment, _EXAMINED_COMMANDS)
+    start = _command_start(segment, stop_at=_EXAMINED_COMMANDS)
     if segment[start:start + 1] and segment[start] in _SHELLS:
         args = segment[start + 1:]
         for index, arg in enumerate(args[:-1]):
@@ -540,7 +540,7 @@ def _shell_script(segment: list[str]) -> str | None:
 
 def _git_args(segment: list[str]) -> list[str]:
     """The subcommand and its arguments when *segment* runs git, else []."""
-    start = _command_start(segment, _EXAMINED_COMMANDS)
+    start = _command_start(segment, stop_at=_EXAMINED_COMMANDS)
     if segment[start:start + 1] != ['git']:
         return []
     rest = segment[start + 1:]

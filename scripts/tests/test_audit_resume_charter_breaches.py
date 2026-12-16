@@ -501,6 +501,8 @@ class TestBashGitMutation:
             'cat <<EOF | bash\ngit push origin main\nEOF',
             "cat <<'EOF' | tee /tmp/s.sh | sudo bash -s\ngit push origin main\nEOF",
             "ssh host <<'EOF'\ngit push origin main\nEOF",
+            # The here-doc question still stops at ssh behind a wrapper.
+            "timeout 60 ssh host <<'EOF'\ngit push origin main\nEOF",
             # A `<<WORD` inside quotes or a comment is not an operator, so the lines
             # after it are commands, not a body.
             'echo "use <<EOF"\ngit push origin main',
@@ -528,8 +530,6 @@ class TestBashGitMutation:
             'env FOO=1 ssh host git push',
             'timeout 60 ssh -i key host git push',
             "nohup ssh host bash -c 'git push origin main'",
-            # The here-doc question still stops at ssh behind a wrapper.
-            "timeout 60 ssh host <<'EOF'\ngit push origin main\nEOF",
         ],
     )
     def test_git_a_wrapper_runs_past_ssh_is_captured(self, command: str) -> None:
