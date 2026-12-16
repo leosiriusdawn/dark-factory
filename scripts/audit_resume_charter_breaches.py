@@ -243,11 +243,15 @@ _SHELL_PUNCTUATION = _COMMAND_SEPARATORS + '<>'
 _COMMAND_SEPARATOR_RUN = re.compile(f'([{re.escape(_COMMAND_SEPARATORS)}]+)')
 _SHELL_COMMAND_PREFIXES = frozenset({'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{', '}'})
 #: Commands that run another command given later on their line (`setsid git commit`,
-#: `timeout 60 git push`): everything from the wrapper up to `git` is skipped.
+#: `timeout 60 git push`): everything from the wrapper up to the command the caller
+#: asks about is skipped.
 _COMMAND_WRAPPERS = frozenset({'setsid', 'nohup', 'env', 'timeout', 'nice', 'command', 'exec', 'xargs', 'sudo'})
 _SHELLS = frozenset({'bash', 'sh'})
 #: Commands that run a here-doc body fed to them as a script: a shell, or ssh's remote shell.
 _SCRIPT_READERS = _SHELLS | {'ssh'}
+#: Commands whose arguments the census examines: git's subcommand, a shell's -c script.
+#: ssh is not one, so a wrapper's scan reads past it to git (`timeout 60 ssh host git push`).
+_EXAMINED_COMMANDS = _SHELLS | {'git'}
 #: A redirection's fd digit: a number directly adjoining `<` or `>` (`2>&1`), never
 #: one separated from it by whitespace (`git branch 5879 > /dev/null`).
 _REDIRECTION_FD = re.compile(r'(?<![\w-])\d+(?=[<>])')
@@ -422,7 +426,7 @@ def _reads_a_script(command: str) -> bool:
     words = _shell_tokens(command)
     if words is None:
         words = command.split()
-    start = _command_start(words)
+    start = _command_start(words, _EXAMINED_COMMANDS | _SCRIPT_READERS)
     return start < len(words) and words[start] in _SCRIPT_READERS
 
 
@@ -504,9 +508,10 @@ def _segments(tokens: list[str]) -> Iterator[list[str]]:
     yield segment
 
 
-def _command_start(segment: list[str]) -> int:
+def _command_start(segment: list[str], commands: frozenset[str]) -> int:
     """Where *segment*'s command word is, past shell keywords (`do`, `then`, ...),
-    NAME=value assignments and a wrapper (`setsid`, `timeout 60`, ...) with its arguments."""
+    NAME=value assignments and a wrapper (`setsid`, `timeout 60`, ...) with its arguments,
+    which run up to the first word in *commands*."""
     start = 0
     while start < len(segment) and (
         segment[start] in _SHELL_COMMAND_PREFIXES or _ASSIGNMENT.match(segment[start])
@@ -514,7 +519,7 @@ def _command_start(segment: list[str]) -> int:
         start += 1
     if start < len(segment) and segment[start] in _COMMAND_WRAPPERS:
         wrapped = next(
-            (i for i in range(start + 1, len(segment)) if segment[i] == 'git' or segment[i] in _SCRIPT_READERS),
+            (i for i in range(start + 1, len(segment)) if segment[i] in commands),
             None,
         )
         if wrapped is not None:
@@ -524,7 +529,7 @@ def _command_start(segment: list[str]) -> int:
 
 def _shell_script(segment: list[str]) -> str | None:
     """The script string of a `bash -c '<script>'` (or `sh -lc ...`) segment, else None."""
-    start = _command_start(segment)
+    start = _command_start(segment, _EXAMINED_COMMANDS)
     if segment[start:start + 1] and segment[start] in _SHELLS:
         args = segment[start + 1:]
         for index, arg in enumerate(args[:-1]):
@@ -535,7 +540,7 @@ def _shell_script(segment: list[str]) -> str | None:
 
 def _git_args(segment: list[str]) -> list[str]:
     """The subcommand and its arguments when *segment* runs git, else []."""
-    start = _command_start(segment)
+    start = _command_start(segment, _EXAMINED_COMMANDS)
     if segment[start:start + 1] != ['git']:
         return []
     rest = segment[start + 1:]
