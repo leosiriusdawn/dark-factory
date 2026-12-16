@@ -1282,7 +1282,9 @@ narrows it to one, and `--shape steward` still prints the steward view. Its sect
 
 `orchestrator eval-shadow consequence-view --candidate <architect> --against <architect>` is
 the Fable-as-architect gate view. Both commands take `--running-from`, `--running-before` and
-`--served-model`, and both exit 1 when incomplete. The machine form of both, and of the
+`--served-model`, and both exit 1 when incomplete. `--served-model` keeps a consequence chain by
+its leg 1's model, because the incumbent implementer serves every leg 2. The steward shape
+refuses all three options, since its view reads no window. The machine form of both, and of the
 judging dict `eval-shadow judge --json` prints, lives only in
 `orchestrator/src/orchestrator/evals/shadow_report.schema.json`. The `UNDERPOWERED` tag stays
 the one home of the `n_min` comparison

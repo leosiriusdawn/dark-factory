@@ -286,6 +286,29 @@ def test_an_incomplete_steward_view_exits_1_in_both_forms(project, tmp_path):
     assert json.loads(as_json.stdout)['complete'] is False
 
 
+@pytest.mark.parametrize('option', [
+    ['--running-from', '2026-10-01'], ['--running-before', '2026-10-01'], ['--served-model', 'glm-5.3'],
+])
+def test_the_steward_view_refuses_a_window_rather_than_dropping_it(project, tmp_path, option):
+    # The steward view reads no window yet; an ignored filter would print an
+    # unwindowed view as if it were windowed (INV-11).
+    _seed_steward_pairs(project)
+    config = str(write_config(tmp_path, project.project_root, 1))
+
+    result = _report('--config', config, '--shape', 'steward', *option)
+
+    assert result.exit_code == 2, result.output
+    assert option[0] in result.output and 'steward' in result.output
+
+
+def test_the_served_model_help_says_a_consequence_chain_is_kept_by_leg_one():
+    for command in ('report', 'consequence-view'):
+        result = CliRunner().invoke(main, ['eval-shadow', command, '--help'])
+
+        assert result.exit_code == 0, result.output
+        assert 'leg 1' in ' '.join(result.output.split()), command
+
+
 def test_the_steward_view_refuses_a_project_with_no_runs_db(tmp_path):
     result = _report('--config', str(write_config(tmp_path, tmp_path, 1)), '--shape', 'steward')
 

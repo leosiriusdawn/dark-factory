@@ -229,6 +229,9 @@ class CellWindow:
     A None bound is open. A cell that never started running has no
     running_at, so it is outside any dated window; ``served_model`` matches
     the cell's own served model, so a cell that recorded none is outside it.
+    A consequence chain is the exception for ``served_model``: its leg 1 is
+    served by the candidate architect's model and its leg 2 by the incumbent
+    implementer's, so ``read_shape_cells`` keeps a leg 2 by its leg 1's model.
     """
 
     running_from: datetime | None = None
@@ -256,8 +259,14 @@ class CellWindow:
         return self.running_from is not None or self.running_before is not None
 
     def admits(self, cell: ShadowCell) -> bool:
-        if self.served_model is not None and cell.served_model != self.served_model:
-            return False
+        return self.serves(cell) and self.admits_run_start(cell)
+
+    def serves(self, cell: ShadowCell) -> bool:
+        """Whether *cell* was served by the window's model, whatever its dates."""
+        return self.served_model is None or cell.served_model == self.served_model
+
+    def admits_run_start(self, cell: ShadowCell) -> bool:
+        """Whether *cell* started running inside the date bounds, whatever its model."""
         if not self.dated:
             return True
         return cell.running_at is not None and self.admits_instant(cell.running_at)
@@ -344,20 +353,30 @@ def read_shape_cells(
     """Read *project_id*'s *shape* cells from *store*, optionally one candidate's, with every reading a report needs.
 
     *window* filters every row read — the shape's cells and its parent
-    shape's — before any result or judgement beside them is read.
+    shape's — before any result or judgement beside them is read. A child
+    cell (a consequence leg 2) is kept by its own start date and its parent's
+    served model, because the window's model names the candidate under test,
+    which serves leg 1 only (CellWindow).
     """
     rule = shape_rule(shape)
-    admits = (lambda cell: True) if window is None else window.admits
+    window = CellWindow() if window is None else window
     query = ShadowCellQuery(project_id, shape=shape, candidate=candidate)
-    cells = tuple(filter(admits, store.find_shadow_cells(query)))
+    found = store.find_shadow_cells(query)
     parents: tuple[ShadowCell, ...] = ()
-    if rule.parent_shape is not None:
-        every_parent = store.find_shadow_cells(
-            ShadowCellQuery(project_id, shape=rule.parent_shape, candidate=candidate),
-        )
+    if rule.parent_shape is None:
+        cells = tuple(filter(window.admits, found))
+    else:
+        every_parent = {
+            parent.cell_id: parent
+            for parent in store.find_shadow_cells(
+                ShadowCellQuery(project_id, shape=rule.parent_shape, candidate=candidate),
+            )
+        }
+        dated = [cell for cell in found if window.admits_run_start(cell)]
         # Linkage is checked against every parent, so a window never strands a child.
-        _require_parents(cells, {parent.cell_id for parent in every_parent})
-        parents = tuple(filter(admits, every_parent))
+        parent_of = _parents_of(dated, every_parent)
+        cells = tuple(cell for cell in dated if window.serves(parent_of[cell.cell_id]))
+        parents = tuple(filter(window.admits, every_parent.values()))
     return ShapeCells(
         shape=shape,
         cells=cells,
@@ -379,13 +398,20 @@ def read_shape_cells(
     )
 
 
-def _require_parents(children: Iterable[ShadowCell], parent_ids: set[str]) -> None:
+def _parents_of(
+    children: Iterable[ShadowCell], parents: Mapping[str, ShadowCell],
+) -> dict[str, ShadowCell]:
+    """Each child's parent by the child's cell id; raises naming a child whose parent is not in *parents*."""
+    found: dict[str, ShadowCell] = {}
     for cell in children:
-        if cell.parent_cell_id not in parent_ids:
+        parent = None if cell.parent_cell_id is None else parents.get(cell.parent_cell_id)
+        if parent is None:
             raise ValueError(
                 f'consequence cell {cell.cell_id!r}: parent_cell_id {cell.parent_cell_id!r} '
                 f'names no architect cell of this project and candidate'
             )
+        found[cell.cell_id] = parent
+    return found
 
 
 def read_settled_cell(cell: ShadowCell, rule: ShapeRule) -> Reading:

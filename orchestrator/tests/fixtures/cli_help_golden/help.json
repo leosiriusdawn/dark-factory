@@ -330,7 +330,7 @@
       ],
       [
         "--served-model TEXT",
-        "Read only cells served by this model."
+        "Read only cells served by this model. A consequence chain is kept by its leg 1 (the candidate architect's) model, since the incumbent implementer serves every leg 2."
       ],
       [
         "--json",
@@ -433,7 +433,7 @@
       ],
       [
         "--served-model TEXT",
-        "Read only cells served by this model."
+        "Read only cells served by this model. A consequence chain is kept by its leg 1 (the candidate architect's) model, since the incumbent implementer serves every leg 2."
       ],
       [
         "--json",

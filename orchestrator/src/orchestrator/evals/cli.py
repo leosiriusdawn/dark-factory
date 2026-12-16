@@ -721,7 +721,9 @@ def _window_options(command):
                   help='Read only cells that started running at or after this instant (UTC).')
     @click.option('--running-before', type=click.DateTime(_WINDOW_DATE_FORMATS), default=None,
                   help='Read only cells that started running before this instant (UTC).')
-    @click.option('--served-model', default=None, help='Read only cells served by this model.')
+    @click.option('--served-model', default=None,
+                  help='Read only cells served by this model. A consequence chain is kept by its leg 1 '
+                       "(the candidate architect's) model, since the incumbent implementer serves every leg 2.")
     @functools.wraps(command)
     def windowed(*args, running_from, running_before, served_model, **kwargs):
         kwargs['window'] = _cell_window(running_from, running_before, served_model)
@@ -776,6 +778,13 @@ def eval_shadow_report_cmd(config, shape, candidate, window, as_json):
     project_id = config.fused_memory.project_id
     n_min = config.shadow_eval.n_min
     chosen = None if shape is None else ShadowShape(shape)
+    if chosen is not None and chosen.subject is ShadowSubject.L0 and window is not None:
+        # The steward view reads no window yet: refuse rather than print an
+        # unwindowed view as if it were windowed (INV-11).
+        raise click.UsageError(
+            f'--running-from, --running-before and --served-model do not apply to --shape {chosen.value}: '
+            f'the steward view reads every cell'
+        )
     try:
         if chosen is not None and chosen.subject is ShadowSubject.L0:
             report = read_steward_report(

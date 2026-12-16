@@ -280,12 +280,14 @@ def seed_consequence_chain(
     leg_two_metrics: Mapping[str, Any] | None = None,
     leg_two_reference: ReferenceKind = ReferenceKind.LANDED,
     with_leg_two: bool = True,
+    leg_two_overrides: Mapping[str, Any] | None = None,
     **overrides: Any,
 ) -> ConsequenceChain:
     """A settled leg-1 architect cell resolved to *terminal_kind*, and optionally its leg 2.
 
     Leg 1's result carries only what an architect run measures; leg 2 is linked
     through ``parent_cell_id`` and scored on the implementer gates.
+    *overrides* apply to both legs; *leg_two_overrides* to leg 2 alone, over them.
     """
     first = build_cell(shape=ShadowShape.ARCHITECT, **overrides)
     leg_one = replace(
@@ -302,7 +304,7 @@ def seed_consequence_chain(
         parent_cell_id=leg_one.cell_id,
         plan_source=PlanSource.CANDIDATE,
         reference_kind=leg_two_reference,
-        **{**overrides, 'task_id': leg_one.task_id},
+        **{**overrides, **(leg_two_overrides or {}), 'task_id': leg_one.task_id},
     )
     return ConsequenceChain(leg_one, leg_two)
 

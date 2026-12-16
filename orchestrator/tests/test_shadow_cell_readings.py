@@ -127,6 +127,41 @@ class TestConsequenceLines:
         assert whole.terminal_kinds == (('declined', 1), ('planned', 1))
         assert after.terminal_kinds == (('planned', 1),)
 
+    def test_a_served_model_window_reads_a_chain_by_its_leg_one_model(self, project):
+        # Leg 1 is served by the candidate architect's model and leg 2 by the
+        # incumbent implementer's, so the window keeps a chain by leg 1 alone:
+        # filtering leg 2 by the architect's model would leave no pairs.
+        kept = seed_consequence_chain(
+            project, terminal_kind='planned', **_ran(_CHANGE, 'fable-5.2'),
+            leg_two_overrides={'served_model': 'opus-4.8'},
+        )
+        seed_consequence_chain(
+            project, terminal_kind='planned', **_ran(_CHANGE, 'opus-4.8'),
+            leg_two_overrides={'served_model': 'opus-4.8'},
+        )
+
+        cells = read_shape_cells(
+            project.store, PROJECT_ID, ShadowShape.ARCHITECT_CONSEQUENCE, None,
+            window=CellWindow(served_model='fable-5.2'),
+        )
+
+        assert kept.leg_two is not None
+        assert [cell.cell_id for cell in cells.cells] == [kept.leg_two.cell_id]
+        assert [cell.cell_id for cell in cells.parents] == [kept.leg_one.cell_id]
+
+    def test_a_served_model_window_naming_the_implementer_reads_no_chain(self, project):
+        seed_consequence_chain(
+            project, terminal_kind='planned', **_ran(_CHANGE, 'fable-5.2'),
+            leg_two_overrides={'served_model': 'opus-4.8'},
+        )
+
+        cells = read_shape_cells(
+            project.store, PROJECT_ID, ShadowShape.ARCHITECT_CONSEQUENCE, None,
+            window=CellWindow(served_model='opus-4.8'),
+        )
+
+        assert (cells.cells, cells.parents) == ((), ())
+
 
 class TestJudgements:
     def test_only_the_windowed_cells_judgements_are_read(self, project):
