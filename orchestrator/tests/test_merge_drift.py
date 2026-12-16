@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _drift_lanes import registered_drift_lanes
-from _gate_fixtures import TEST_DEPLOYED_SHA
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -49,6 +49,7 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
+from shared.project_layout import verify_logs_dir
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify
@@ -66,9 +67,16 @@ from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import lane_lock_path
-from orchestrator.verify_runner import DriftDetector, HostAllocator, RunnerUnavailable
+from orchestrator.verify_runner import (
+    DriftDetector,
+    HostAllocator,
+    RemoteRunner,
+    RunnerUnavailable,
+    result_to_json,
+)
 from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF
 
 pytestmark = pytest.mark.medium
@@ -2361,3 +2369,70 @@ class TestTheLaneOwnsTheDriftCheck:
             assert verifier.entered_count == 1
             assert scene.store.load() == DriftCheckState(land_count=1)
         assert scene.events.types().count(EventType.verdict_parity_ok) == 1
+
+
+# ---------------------------------------------------------------------------
+# task 8927: each drift leg archives under data/verify-logs/<task_id>/drift/
+# as a drift_check run, and the divergence escalation names the failing tests
+# and the archived logs
+# ---------------------------------------------------------------------------
+
+_DRIFT_PROBE_BOOM = 'tests/test_drift_probe.py::test_boom'
+_REMOTE_DRIFT_RED = VerifyResult(
+    passed=False, test_output=f'FAILED {_DRIFT_PROBE_BOOM} - AssertionError', lint_output='',
+    type_output='', summary='Failures: tests failed', category='test_failure',
+    failing_leg_categories=['test_failure'],
+)
+
+
+def _laptop_runner_answering(tmp_path: Path, verdict: VerifyResult, ssh_stderr: str) -> RemoteRunner:
+    """A REAL RemoteRunner named 'laptop' whose transport answers every git call, and every ssh verify with *verdict*."""
+
+    async def transport(argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+        if argv[0] == 'git':
+            return (0, '', '')
+        return (0, result_to_json(verdict), ssh_stderr)
+
+    return gated_remote_runner('laptop', 'laptop.local', 'origin', tmp_path, run=transport)
+
+
+@pytest.mark.asyncio
+class TestDriftLegsArchiveAndNameTheirFailures:
+    """A drift leg archives where a reader can find it, and a divergence names what failed."""
+
+    async def test_the_local_leg_archives_under_the_drift_subdirectory_as_a_drift_check_run(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        handed: list[dict[str, Any]] = []
+
+        async def record(_wt: Path, _config: Any, _modules: Any, _task_files: Any, **options: Any) -> VerifyResult:
+            handed.append(options)
+            return _PASS
+
+        await _finished(await scene.land(scene.check(FakeVerifier(delegates_to(record))), _laptop_verdict()))
+
+        (options,) = handed
+        assert options['task_id'] == 'task-11001'
+        assert options['archive_root'] == verify_logs_dir(tmp_path) == tmp_path / 'data' / 'verify-logs'
+        assert options['archive_subdir'] == 'drift'
+        assert options['dispatch_reason'] == RunnerReason.DRIFT_CHECK
+
+    async def test_a_remote_divergence_names_its_failing_test_and_its_archived_logs(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        laptop = _laptop_runner_answering(tmp_path, _REMOTE_DRIFT_RED, f'remote stderr: FAILED {_DRIFT_PROBE_BOOM}')
+        scene.allocator = HostAllocator([laptop], quarantine=scene.quarantine)
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_diverged]
+        (escalation,) = scene.escalations.submitted
+        assert _DRIFT_PROBE_BOOM in escalation.detail
+        drift_dir = tmp_path / 'data' / 'verify-logs' / 'task-11001' / 'drift'
+        archived = sorted(path for path in drift_dir.rglob('*') if path.is_file()) if drift_dir.exists() else []
+        named = [path for path in archived if str(path) in escalation.detail]
+        assert named, f'the escalation names no archived log under {drift_dir}: {escalation.detail}'
+        assert all(path.is_file() for path in named)
+        (diverged,) = scene.event_store.data_for(EventType.drift_check_diverged)
+        assert diverged['remote']['failing_names'] == [_DRIFT_PROBE_BOOM]
+        assert diverged['remote']['archive_paths'], 'the remote run must name its archived logs'
