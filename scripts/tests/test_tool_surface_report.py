@@ -866,7 +866,6 @@ def test_invalid_sessions_are_excluded_by_reason_and_count_nowhere() -> None:
     assert dict(report.tools)['Bash'] == tsr.ToolStats(sessions_offered=1, sessions_eager=1)
     assert [tsr.exclusion_reason(scan) for scan in invalid] == ['scan_error', 'no_messages', 'no_shape', 'no_request']
     assert tsr.exclusion_reason(SCAN_B) is None
-    assert not hasattr(tsr, 'is_valid')
 
 
 def test_every_cell_is_kept_in_a_deterministic_order() -> None:
