@@ -303,24 +303,24 @@ start it explicitly the first time. Once running:
 
 ## 8. Skill wiring
 
-Dark Factory's operator workflows are Claude Code **skills**, and there are
-two independent wiring mechanisms — know both, because `setup-host.sh` only
-completes one of them fully:
+Dark Factory's operator workflows are wired by `setup-host.sh` §8 as
+whole-directory symlinks under **`~/.claude/skills/<name>`** (a `SKILL.md`
+plus its `references/` and `scripts/` living together in one folder). Using
+directory symlinks everywhere lets tools that share `~/.claude/skills`
+(such as Codex via `~/.agents/skills` and Antigravity via
+`~/.gemini/config/skills`) discover every operator skill from a single
+source.
 
-1. **`~/.claude/commands/*.md` symlinks** — the classic slash-command
-   mechanism, one symlink per `SKILL.md` (plus a `*-references` directory
-   symlink for skills that have one). `setup-host.sh` §9 wires: `orchestrate`,
-   `reflect`, `unblock`, `unblock-low-risk`, `review`, `review-briefing`,
-   `escalation-watcher`, `recon-escalation-watcher`, `merge-queue`, `spawn`,
-   `study`, `do`, `census`, `warm`. This step is idempotent — safe to re-run
-   after pulling skill changes.
-2. **`~/.claude/skills/<name>/` symlinks** — the newer, self-contained Skill
-   directory mechanism (a `SKILL.md` plus `references/`/`scripts/` living
-   together in one folder, matched as a directory rather than a single
-   file). `setup-host.sh` §8 wires these this way: `factory-init`,
-   `prd`, `hotspot-survey`, `review-all`, `cancel-with-children`.
+`setup-host.sh` §8 wires: `cancel-with-children`, `census`,
+`curate-fused-memories`, `do`, `escalation-watcher`, `factory-init`,
+`hotspot-survey`, `merge-queue`, `orchestrate`, `prd`,
+`recon-escalation-watcher`, `reflect`, `review`, `review-all`,
+`review-briefing`, `spawn`, `study`, `team`, `unblock`,
+`unblock-low-risk`, `warm`. It also removes any legacy `~/.claude/commands/`
+symlinks that pointed into `skills/` so Claude Code does not surface
+duplicate slash commands, while leaving non-dark-factory files untouched.
 
-Both are idempotent `ln -sfn` symlinks back into this repo's `skills/`
+Each symlink is an idempotent `ln -sfn` back into this repo's `skills/`
 directory, so a `git pull` here is picked up immediately — no re-run needed
 unless a *new* skill is added (then re-run `setup-host.sh`, or symlink it
 yourself: `ln -sfn <dark-factory>/skills/<name> ~/.claude/skills/<name>`).
@@ -329,11 +329,9 @@ all — `escalation-watcher-auto` and `unblock-auto` are sub-agent-only,
 launched internally by the orchestrator and by `/escalation-watcher`
 respectively.
 
-Confirm the wiring landed, from the checkout root. The second line lists
-every skill directory linked into this checkout:
+Confirm the wiring landed, from the checkout root:
 
 ```bash
-ls -la ~/.claude/commands/ | grep -E 'orchestrate|review|unblock|reflect|merge-queue'
 ls -la ~/.claude/skills/ | grep -F -- "-> $PWD/skills/"
 ```
 

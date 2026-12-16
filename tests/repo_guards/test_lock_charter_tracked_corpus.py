@@ -62,8 +62,11 @@ def _tracked_entries(repo_root: Path) -> tuple[list[str], list[str]] | None:
         meta, _, path = entry.partition('\t')
         if not path:
             continue
-        if meta.split(' ', 1)[0] == '160000':
+        mode = meta.split(' ', 1)[0]
+        if mode == '160000':
             gitlinks.append(path)
+        elif mode == '120000' and (repo_root / path).is_dir():
+            continue
         else:
             paths.append(path)
     return paths, gitlinks
