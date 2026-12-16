@@ -160,3 +160,15 @@ Replies. Each carries id, status, level and action; get_escalation(id) reads the
 - '{STATUS_ACCEPTED_UNPERSISTED}' with persist_check: see action above.
 A reply with only an error filed nothing: fix what it names and resend.
 """
+
+ESCALATE_INFO_DESCRIPTION = f"""\
+Report a non-blocking observation, then keep working. severity defaults to 'info'.
+
+{_FILING_CONTRACT}- note_to_file: True files a record that requests nothing, info severity only (else note_to_file_requires_info, and nothing is written). It is archived at filing, so no reviewer, steward or watcher reads it, and the task is untouched.
+
+Replies. Each carries id, status and level, and no action key: carry on whatever the branch.
+- note to file: status 'resolved', resolution_class '{NOTE_TO_FILE_CLASS}'.
+- 'queued'; 'dedup_skipped' (parent_id, child_id); auto-resolved (the task is already terminal); already resolved at filing (status is the record's real status).
+- '{STATUS_ACCEPTED_UNPERSISTED}' with persist_check: nothing is confirmed on disk.
+A reply with only an error filed nothing: fix what it names and resend.
+"""

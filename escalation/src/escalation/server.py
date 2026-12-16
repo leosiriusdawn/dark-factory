@@ -69,6 +69,7 @@ from escalation.abandon_children import (
 from escalation.action_effects import effect_for
 from escalation.agent_tool_descriptions import (
     ESCALATE_BLOCKER_DESCRIPTION,
+    ESCALATE_INFO_DESCRIPTION,
     MERGE_REQUEST_DESCRIPTION,
     PROMOTE_TO_L2_DESCRIPTION,
     RESOLVE_ISSUE_DESCRIPTION,
@@ -2240,7 +2241,7 @@ def create_server(
 
     # --- Agent-side tools ---
 
-    @mcp.tool()
+    @mcp.tool(description=ESCALATE_INFO_DESCRIPTION)
     async def escalate_info(
         task_id: str,
         agent_role: str,
