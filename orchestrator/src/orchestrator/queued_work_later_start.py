@@ -32,6 +32,15 @@ branch's recorded base), and the first-enqueue time from
 clears (``recut_ruling.py::first_enqueue_cleared``).  Rows 34 and 36 in
 ``orchestrator/tests/test_restart_start_on_queued_work.py`` restart through a
 fresh scheduler.
+
+INV-15 (c), dropped (plans/start-on-queued-work-prd.md 5.8): the row of
+unknowns in a row (:class:`UnknownStreaks`, held by the scheduler,
+``scheduler.py::Scheduler.observe_later_start``) is dropped at a restart.  The
+row then starts again from zero, so a task gets up to
+``early_start.requeue_streak_alert`` more uncounted unknowns before one
+counts.  The row also starts from zero whenever the scheduler clears the
+task's requeue history (``scheduler.py::Scheduler.clear_requeue_count``, e.g.
+a human resolution of an exhausted cap).  Owner: task 12591 (T7).
 """
 
 from __future__ import annotations
@@ -143,8 +152,7 @@ class UnknownStreaks:
     *threshold* (``early_start.requeue_streak_alert``, passed per observe so
     a reload applies), the requeue counts against the requeue cap, whose
     exhaustion blocks the task with an escalation that holds.
-    :meth:`forget` ends the row from outside a later start.  In memory only,
-    like the storm escape: dropped at a restart.
+    :meth:`forget` ends the row from outside a later start.
     """
 
     def __init__(self) -> None:
