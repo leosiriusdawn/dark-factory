@@ -12,6 +12,7 @@ To run just this suite:
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import sys
 import uuid
@@ -24,7 +25,12 @@ from describe_shape import (
     EXIT_UNANSWERED,
     ShapeUnanswerable,
     describe_model,
+    infer_shape,
+    load_documents,
+    parse_path,
     render_model,
+    render_path,
+    render_shape,
     resolve_target,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -260,3 +266,293 @@ def test_main_model_missing_dependency_exits_unanswered(tmp_path, monkeypatch, c
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "surely_absent_dependency_14067" in captured.err
+
+
+# ===========================================================================
+# data half
+# ===========================================================================
+
+
+def _write_jsonl(path, records):
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    return path
+
+
+def _run_data(capsys, *args):
+    code = describe_shape.main(["data", *map(str, args)])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _line(out, path):
+    """The output line whose first token is *path*, or None."""
+    for line in out.splitlines()[1:]:
+        tokens = line.split()
+        if tokens and tokens[0] == path:
+            return line
+    return None
+
+
+# (a) loading ----------------------------------------------------------------
+
+
+def test_one_json_object_loads_as_one_json_document(tmp_path):
+    path = tmp_path / "doc.json"
+    path.write_text(json.dumps({"a": {"b": 1}}, indent=2), encoding="utf-8")
+
+    documents = load_documents(path, name=str(path))
+
+    assert documents.form == "json"
+    assert documents.values == ({"a": {"b": 1}},)
+
+
+def test_json_lines_with_a_blank_line_load_as_jsonl_records(tmp_path):
+    path = tmp_path / "recs.jsonl"
+    path.write_text('{"a": 1}\n\n{"a": 2}\n{"a": 3}\n', encoding="utf-8")
+
+    documents = load_documents(path, name=str(path))
+
+    assert documents.form == "jsonl"
+    assert len(documents.values) == 3
+
+
+def test_a_bad_jsonl_line_is_refused_naming_the_file_and_line(tmp_path):
+    path = tmp_path / "bad.jsonl"
+    path.write_text('{"a": 1}\nnot json\n{"a": 3}\n', encoding="utf-8")
+
+    with pytest.raises(ShapeUnanswerable) as excinfo:
+        load_documents(path, name=str(path))
+
+    message = str(excinfo.value)
+    assert str(path) in message
+    assert "line 2" in message
+
+
+def test_an_empty_file_is_refused_as_holding_no_json_document(tmp_path):
+    path = tmp_path / "empty.json"
+    path.write_text("  \n", encoding="utf-8")
+
+    with pytest.raises(ShapeUnanswerable) as excinfo:
+        load_documents(path, name=str(path))
+
+    assert "no JSON document" in str(excinfo.value)
+
+
+def test_a_missing_path_is_refused_naming_it(tmp_path):
+    path = tmp_path / "absent.jsonl"
+
+    with pytest.raises(ShapeUnanswerable) as excinfo:
+        load_documents(path, name=str(path))
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_dash_reads_stdin(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"a": 1}\n{"a": 2}\n'))
+
+    code, out, _ = _run_data(capsys, "-")
+
+    assert code == EXIT_OK
+    assert "JSONL" in out.splitlines()[0]
+
+
+# (b) sighting 3: the type a value arrives as ---------------------------------
+
+
+def test_a_nested_object_is_reported_as_dict_not_str(tmp_path, capsys):
+    path = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {"type": "api-request-blob", "message": {"role": "user"}},
+            {"type": "assistant", "message": {"role": "assistant"}},
+        ],
+    )
+
+    code, out, _ = _run_data(capsys, path)
+
+    assert code == EXIT_OK
+    line = _line(out, ".message")
+    assert line is not None, out
+    assert "dict 2" in line
+    assert "str" not in line.split()
+
+
+# (c) sighting 2: how often a key is present ----------------------------------
+
+
+def test_key_presence_is_counted_against_parent_dicts(tmp_path, capsys):
+    path = _write_jsonl(
+        tmp_path / "rows.jsonl",
+        [
+            {"type": "a", "merge_retry_pending": {"resolved_at": None}},
+            {"type": "b"},
+            {"type": "c"},
+        ],
+    )
+
+    code, out, _ = _run_data(capsys, path, "--depth", "2")
+
+    assert code == EXIT_OK
+    assert "present 1/3" in (_line(out, ".merge_retry_pending") or ""), out
+    assert "present 3/3" in (_line(out, ".type") or ""), out
+    resolved = _line(out, ".merge_retry_pending.resolved_at")
+    assert resolved is not None, out
+    assert "None 1" in resolved
+
+
+# (d) mixed and list types -----------------------------------------------------
+
+
+def test_a_key_with_mixed_types_reports_each_with_its_count(tmp_path, capsys):
+    path = _write_jsonl(tmp_path / "mixed.jsonl", [{"v": "x"}, {"v": None}, {"v": "y"}])
+
+    _, out, _ = _run_data(capsys, path)
+
+    line = _line(out, ".v") or ""
+    assert "str 2" in line, out
+    assert "None 1" in line, out
+
+
+def test_list_items_get_an_item_path_with_presence_against_item_dicts(tmp_path, capsys):
+    path = tmp_path / "doc.json"
+    path.write_text(json.dumps({"steps": [{"a": 1}, {"a": 2, "b": "x"}]}), encoding="utf-8")
+
+    _, out, _ = _run_data(capsys, path, "--depth", "2")
+
+    assert "list 1" in (_line(out, ".steps") or ""), out
+    assert "dict 2" in (_line(out, ".steps[]") or ""), out
+    assert "present 2/2" in (_line(out, ".steps[].a") or ""), out
+    assert "present 1/2" in (_line(out, ".steps[].b") or ""), out
+
+
+def test_infer_shape_counts_types_in_first_seen_order():
+    root = infer_shape([{"a": 1}, {"a": "x"}, {"a": 2}])
+
+    assert root.types == (("dict", 3),)
+    keys = dict(root.keys)
+    assert keys["a"].types == (("int", 2), ("str", 1))
+    assert keys["a"].present == 3
+
+
+# (e) path notation ------------------------------------------------------------
+
+
+def test_render_path_notation():
+    key, items = describe_shape.Key, describe_shape.Items
+    assert render_path(()) == "."
+    assert render_path((key("key"),)) == ".key"
+    assert render_path((key("a b"),)) == '."a b"'
+    assert render_path((key("steps"), items())) == ".steps[]"
+
+
+@pytest.mark.parametrize("text", (".", ".message.content[]", '."a b"[].x'))
+def test_parse_path_is_the_inverse_of_render_path(text):
+    assert render_path(parse_path(text)) == text
+
+
+@pytest.mark.parametrize("text", ("message", ".a[", ".a..b"))
+def test_malformed_paths_are_refused_naming_the_text(text):
+    with pytest.raises(ShapeUnanswerable) as excinfo:
+        parse_path(text)
+
+    assert repr(text) in str(excinfo.value)
+
+
+# (f) depth and focus ----------------------------------------------------------
+
+
+def test_default_depth_elides_nested_keys_naming_the_expanding_path(tmp_path, capsys):
+    path = _write_jsonl(
+        tmp_path / "t.jsonl",
+        [{"type": "x", "message": {"role": "user", "content": {"text": "hi"}}}],
+    )
+
+    code, out, _ = _run_data(capsys, path)
+
+    assert code == EXIT_OK
+    assert _line(out, ".message.role") is None, out
+    line = _line(out, ".message") or ""
+    assert "+3 deeper paths" in line, out
+    assert "--path .message" in line, out
+
+
+def test_item_steps_do_not_consume_depth(tmp_path, capsys):
+    path = tmp_path / "doc.json"
+    path.write_text(json.dumps({"steps": [{"a": 1}]}), encoding="utf-8")
+
+    _, out, _ = _run_data(capsys, path)
+
+    line = _line(out, ".steps[]")
+    assert line is not None, out
+    assert "--path .steps[]" in line, out
+    assert _line(out, ".steps[].a") is None, out
+
+
+def test_focus_prints_only_that_subtree_with_absolute_paths(tmp_path, capsys):
+    path = _write_jsonl(
+        tmp_path / "t.jsonl",
+        [{"type": "x", "message": {"role": "user", "content": {"text": "hi"}}}],
+    )
+
+    code, out, _ = _run_data(capsys, path, "--path", ".message")
+
+    assert code == EXIT_OK
+    assert _line(out, ".type") is None, out
+    assert _line(out, ".message") is not None, out
+    assert _line(out, ".message.role") is not None, out
+    assert _line(out, ".message.content.text") is None, out
+
+
+def test_focus_on_an_absent_path_is_refused_naming_the_parents_keys(tmp_path, capsys):
+    path = _write_jsonl(tmp_path / "t.jsonl", [{"type": "x", "message": {"role": "u"}}])
+
+    code, out, err = _run_data(capsys, path, "--path", ".nope")
+
+    assert code == EXIT_UNANSWERED
+    assert out == ""
+    assert ".nope" in err
+    assert "type" in err and "message" in err
+
+
+def test_a_depth_below_one_is_a_usage_error(tmp_path):
+    path = _write_jsonl(tmp_path / "t.jsonl", [{"a": 1}])
+
+    with pytest.raises(SystemExit) as excinfo:
+        describe_shape.main(["data", str(path), "--depth", "0"])
+
+    assert excinfo.value.code == 2
+
+
+def test_unreadable_data_exits_unanswered_on_stderr(tmp_path, capsys):
+    code, out, err = _run_data(capsys, tmp_path / "absent.jsonl")
+
+    assert code == EXIT_UNANSWERED
+    assert out == ""
+    assert "absent.jsonl" in err
+
+
+# (g) header -------------------------------------------------------------------
+
+
+def test_header_names_the_source_and_form(tmp_path, capsys):
+    jsonl = _write_jsonl(tmp_path / "t.jsonl", [{"a": 1}, {"a": 2}])
+    doc = tmp_path / "d.json"
+    doc.write_text('{"a": 1}', encoding="utf-8")
+
+    _, out, _ = _run_data(capsys, jsonl)
+    header = out.splitlines()[0]
+    assert str(jsonl) in header and "2 JSONL records" in header
+
+    _, out, _ = _run_data(capsys, doc)
+    header = out.splitlines()[0]
+    assert str(doc) in header and "one JSON document" in header
+
+
+def test_render_shape_matches_main_output(tmp_path, capsys):
+    path = _write_jsonl(tmp_path / "t.jsonl", [{"a": {"b": 1}}])
+    documents = load_documents(path, name=str(path))
+
+    text = render_shape(documents, infer_shape(documents.values), focus=(), depth=1)
+
+    _, out, _ = _run_data(capsys, path)
+    assert text == out.rstrip("\n")
