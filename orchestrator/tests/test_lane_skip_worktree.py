@@ -9,6 +9,7 @@ repos and pin that a committed ``.mcp.json`` change no longer breaks them.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -109,6 +110,24 @@ class TestLaneRebaseOverAFlaggedFile:
         assert _carries(wt, main_tip)
         assert _own_subjects(wt) == 'own work'
         assert (wt / MCP_FILE).read_text() == 'v2\n'
+
+    async def test_rebase_past_an_abandoned_index_lock_onto_a_main_that_changed_the_flagged_file(
+        self, task_worktree: TaskWorktree,
+    ) -> None:
+        """The preflight that sweeps an abandoned index.lock runs before the flag
+        lift, which that lock would otherwise refuse."""
+        wt = task_worktree.worktree
+        lock = wt / git(wt, 'rev-parse', '--git-path', 'index.lock')
+        lock.touch()
+        os.utime(lock, (0, 0))
+        main_tip = commit_on_main(task_worktree.repo, {MCP_FILE: 'v2\n'}, 'mcp v2')
+
+        assert await task_worktree.git_ops.rebase_onto_main(wt) is True
+
+        assert not lock.exists()
+        assert _carries(wt, main_tip)
+        assert (wt / MCP_FILE).read_text() == 'v2\n'
+        assert MCP_FILE not in skip_worktree_paths(wt)
 
 
 DEBUG_PORT_SCRIPT = 'scripts/setup-worktree-debug-port.sh'

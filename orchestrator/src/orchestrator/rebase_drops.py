@@ -55,6 +55,7 @@ its runner, and nothing here imports git_ops or merge_lane.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Iterable, Sequence
@@ -62,7 +63,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypeVar
 
-from orchestrator.rebase_recovery import guarded_rebase
+from orchestrator.rebase_recovery import guarded_rebase, preflight_rebase_recovery
 from orchestrator.ref_ledger import (
     BRANCH_REF_NAMESPACE,
     GitReadError,
@@ -201,7 +202,8 @@ async def run_rebase_reporting_drops(
     ``orchestrator/src/orchestrator/rebase_recovery.py::guarded_rebase``.
     Skip-worktree flags are lifted around the rebase, and re-flagged when it
     left the path unchanged (see ``orchestrator/src/orchestrator/skip_worktree.py``).
-    Measuring the drops never
+    The recovery preflight runs first, so the abandoned ``index.lock`` it
+    sweeps cannot refuse that lift.  Measuring the drops never
     raises and never changes ``ok``; a measurement that fails before any drop
     is detected is logged and reports no drops.
     """
@@ -209,6 +211,7 @@ async def run_rebase_reporting_drops(
         _read_baseline(run, worktree, onto, upstream), None, 'rebase drops', worktree,
     )
     args = (onto,) if upstream is None else ('--onto', onto, upstream)
+    await asyncio.to_thread(preflight_rebase_recovery, worktree)
     async with skip_worktree_cleared(run, worktree):
         rc, _, err = await guarded_rebase(run, worktree, *args)
     if rc != 0:
