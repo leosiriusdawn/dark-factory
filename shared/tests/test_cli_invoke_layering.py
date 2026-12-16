@@ -68,6 +68,7 @@ LOWER_MODULES = (
     'shared.cli_result',
     'shared.agent_failure',
     'shared.transcript',
+    'shared.transcript_archive',
 )
 
 #: The modules whose function bodies may not import a first-party module.
@@ -77,6 +78,7 @@ NO_FUNCTION_LOCAL_IMPORT_MODULES = (
     'shared.agent_failure',
     'shared.cli_invoke',
     'shared.transcript',
+    'shared.transcript_archive',
 )
 
 #: (file name, imported module) pairs still imported inside a function, each
