@@ -141,9 +141,9 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
         "None; watchdog handles None as 'no elapsed time' (marked noqa:BLE001 in source)",
     ),
     (
-        "shared/src/shared/cli_invoke.py",
-        "_resolve_transcript_path",
-        "c13b0ae5dbc0",
+        "shared/src/shared/transcript.py",
+        "transcript_path",
+        "a8d1e062d1a7",
         "debug-logged fail-safe: glob error returns None; caller treats None "
         "as missing transcript (non-fatal optional lookup)",
     ),
