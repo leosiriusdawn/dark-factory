@@ -66,9 +66,9 @@ LANDED_SHA = 'b' * 40
 # The contracted C5 columns, spelled out as the pin rather than imported from the report.
 CONTRACTED_COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
-    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]',
+    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]', 'pair var',
     '$/usable cand', '$/usable inc', 'abandoned $', 'credits/usable cand', 'credits/usable inc',
-    'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
+    'terminal_kind', 'landed unmod/adapt/np/fail', 'iter/step', 'active min', 'waited min', 'tags',
 )
 
 # The all-settled section's title and columns, spelled out as the pin like CONTRACTED_COLUMNS.

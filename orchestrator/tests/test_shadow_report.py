@@ -7,6 +7,7 @@ and real production invocations, all seeded through ``_shadow_report_seed``.
 from __future__ import annotations
 
 import json
+import statistics
 from datetime import timedelta
 from pathlib import Path
 
@@ -73,6 +74,7 @@ def project(tmp_path: Path) -> SeededProject:
 
 async def _report(
     project: SeededProject, *, candidate: str | None = None, n_min: int = 12,
+    control: str | None = None,
 ) -> ShadowReport:
     return await read_shadow_report(
         project.db_path,
@@ -80,6 +82,7 @@ async def _report(
         shape=ShadowShape.IMPLEMENTER,
         candidate=candidate,
         n_min=n_min,
+        control=control,
     )
 
 
@@ -246,7 +249,7 @@ class TestRestarts:
 
         report = await _report(project)
 
-        assert _line(report, CANDIDATE).candidate_cost.usd_per_usable == 2.0
+        assert _line(report, CANDIDATE).candidate_cost.usd_per_outcome == 2.0
         assert table_row(render_text(report), CANDIDATE)['$/usable cand'] == '2.00'
 
     @pytest.mark.asyncio
@@ -312,8 +315,8 @@ class TestReviewVerdict:
 
         assert (line.pairs, line.unpaired, line.unreviewed) == (1, 0, 1)
         assert (line.primary.n, line.primary.mean) == (1, 0.0)
-        assert line.candidate_cost.usd_per_usable == 4.0
-        assert line.incumbent_cost.usd_per_usable == 0.0
+        assert line.candidate_cost.usd_per_outcome == 4.0
+        assert line.incumbent_cost.usd_per_outcome == 0.0
         assert line.to_dict()['unreviewed'] == 1
         assert table_row(render_text(report), CANDIDATE)['unreviewed'] == '1'
 
@@ -362,8 +365,8 @@ class TestCostPerUsable:
 
         line = _line(await _report(project), CANDIDATE)
 
-        assert line.candidate_cost.usd_per_usable == 3.0
-        assert line.incumbent_cost.usd_per_usable == 5.0
+        assert line.candidate_cost.usd_per_outcome == 3.0
+        assert line.incumbent_cost.usd_per_outcome == 5.0
 
     @pytest.mark.asyncio
     async def test_no_usable_outcome_has_no_cost_per_usable(self, project):
@@ -372,10 +375,40 @@ class TestCostPerUsable:
 
         report = await _report(project)
 
-        assert _line(report, CANDIDATE).candidate_cost.usd_per_usable is None
+        assert _line(report, CANDIDATE).candidate_cost.usd_per_outcome is None
         idle = _line(report, OTHER_CANDIDATE)
-        assert idle.candidate_cost.usd_per_usable is None
-        assert idle.incumbent_cost.usd_per_usable is None
+        assert idle.candidate_cost.usd_per_outcome is None
+        assert idle.incumbent_cost.usd_per_outcome is None
+
+
+class TestCostPerOutcome:
+    """Both cost columns are one quantity: a side's dollars over that side's usable outcomes on the pairs."""
+
+    @pytest.mark.asyncio
+    async def test_production_is_costed_over_its_own_usable_outcomes_not_the_candidates(
+        self, project,
+    ):
+        pairs = [
+            seed_scored_cell(project, cost_usd=1.0),
+            seed_scored_cell(project, cost_usd=2.0, metrics={'tests_pass': False}),
+        ]
+        for cell in pairs:
+            await seed_production_cost(project.db_path, PROJECT_ID, cell.task_id, 4.0, _AFTER_OPEN)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        # The candidate made one usable outcome for $3; production landed both for $8.
+        assert line.candidate_cost.usd_per_outcome == 3.0
+        assert line.incumbent_cost.usd_per_outcome == 4.0
+
+    @pytest.mark.asyncio
+    async def test_the_json_names_the_figure_per_outcome(self, project):
+        seed_scored_cell(project, cost_usd=1.0)
+
+        [line] = (await _report(project)).to_dict()['lines']
+
+        assert line['candidate_cost']['usd_per_outcome'] == 1.0
+        assert 'usd_per_usable' not in line['candidate_cost']
 
 
 class TestCostBasis:
@@ -392,13 +425,13 @@ class TestCostBasis:
 
         assert (len(report.lines), imputed.pairs, metered.pairs) == (2, 2, 1)
         assert imputed.candidate_cost.usd_imputed is True
-        assert imputed.candidate_cost.credits_per_usable == 3.0
+        assert imputed.candidate_cost.credits_per_outcome == 3.0
         assert metered.candidate_cost.usd_imputed is False
-        assert metered.candidate_cost.credits_per_usable is None
+        assert metered.candidate_cost.credits_per_outcome is None
         for line in report.lines:
             incumbent = line.incumbent_cost
             assert incumbent.cost_basis is CostBasis.METERED
-            assert (incumbent.usd_imputed, incumbent.credits_per_usable) == (False, None)
+            assert (incumbent.usd_imputed, incumbent.credits_per_outcome) == (False, None)
 
 
 class TestUnderpowered:
@@ -596,9 +629,9 @@ _LINE_KEYS = {
     'cap_excluded', 'stuck', 'expired', 'failed', 'lost_to_restarts', 'rerun', 'abandoned_cost_usd',
     'abandoned_cost_credits', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests', 'landed_tests_unreadable',
-    'all_settled',
+    'all_settled', 'iterations_per_step', 'active_secs', 'waited_secs',
 }
-_COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
+_COST_KEYS = {'usd_per_outcome', 'usd_imputed', 'credits_per_outcome', 'cost_basis'}
 
 
 class TestToDict:
@@ -614,7 +647,7 @@ class TestToDict:
         for line in payload['lines']:
             assert set(line) == _LINE_KEYS
             assert set(line['primary_outcome']) == {
-                'name', 'n', 'mean_difference', 'ci95_low', 'ci95_high',
+                'name', 'n', 'mean_difference', 'ci95_low', 'ci95_high', 'variance',
             }
             assert line['primary_outcome']['name'] == 'usable'
             assert set(line['candidate_cost']) == _COST_KEYS
@@ -722,7 +755,7 @@ class TestArchitectConsequence:
 
         assert (line.pairs, line.unpaired) == (2, 1)
         assert (line.primary.n, line.primary.mean) == (2, -0.5)
-        assert line.incumbent_cost.usd_per_usable == 5.0
+        assert line.incumbent_cost.usd_per_outcome == 5.0
 
     @pytest.mark.asyncio
     async def test_the_terminal_kind_split_is_over_the_leg_one_population(self, seeded):
@@ -846,8 +879,8 @@ class TestEndToEnd:
         assert line.key.shape is ShadowShape.END_TO_END
         assert line.pairs == 1
         assert line.to_dict()['primary_outcome']['name'] == 'usable'
-        assert line.candidate_cost.usd_per_usable == 7.5
-        assert line.incumbent_cost.usd_per_usable == 5.0
+        assert line.candidate_cost.usd_per_outcome == 7.5
+        assert line.incumbent_cost.usd_per_outcome == 5.0
 
     @pytest.mark.asyncio
     async def test_a_cell_with_no_landed_reference_is_unpaired(self, project):
@@ -1126,3 +1159,134 @@ async def test_an_unreadable_judgement_is_listed_and_leaves_the_c5_lines_alone(p
     assert broken.cell_id in judging and str(judgements_path(broken.result_path)) in judging
     assert report.judging is not None and not report.judging.complete
     assert report.complete is complete_before is True
+
+
+class TestPairVariance:
+    @pytest.mark.asyncio
+    async def test_the_primary_difference_carries_the_observed_pair_variance(self, project):
+        for _ in range(3):
+            seed_scored_cell(project)
+        seed_scored_cell(project, metrics=BLOCKED_REVIEW_METRICS)
+
+        report = await _report(project)
+        line = _line(report, CANDIDATE)
+
+        assert line.primary.variance == statistics.variance([0.0, 0.0, 0.0, -1.0])
+        [payload] = report.to_dict()['lines']
+        assert payload['primary_outcome']['variance'] == line.primary.variance
+        assert table_row(render_text(report), CANDIDATE)['pair var'] == '0.250'
+
+    @pytest.mark.asyncio
+    async def test_below_two_pairs_the_variance_prints_a_dash(self, project):
+        seed_scored_cell(project)
+
+        report = await _report(project)
+
+        assert _line(report, CANDIDATE).primary.variance is None
+        assert table_row(render_text(report), CANDIDATE)['pair var'] == '-'
+
+
+class TestIterationsPerStep:
+    @pytest.mark.asyncio
+    async def test_iterations_per_step_is_a_ratio_of_sums_over_cells_with_a_plan(self, project):
+        seed_scored_cell(project, metrics={'iterations': 3, 'plan_steps': 3})
+        seed_scored_cell(project, metrics={'iterations': 4, 'plan_steps': 2})
+        seed_scored_cell(project, metrics={'iterations': 9, 'plan_steps': 0})
+
+        report = await _report(project)
+        figure = _line(report, CANDIDATE).iterations_per_step
+
+        assert figure is not None
+        assert (figure.cells, figure.ratio, figure.max) == (2, 7 / 5, 2.0)
+        [payload] = report.to_dict()['lines']
+        assert payload['iterations_per_step'] == {'cells': 2, 'ratio': 7 / 5, 'max': 2.0}
+        cell = table_row(render_text(report), CANDIDATE)['iter/step']
+        assert '1.40' in cell and '2.00' in cell
+
+    @pytest.mark.asyncio
+    async def test_a_line_with_no_planned_cell_has_no_figure(self, project):
+        seed_scored_cell(project)
+
+        report = await _report(project)
+
+        assert _line(report, CANDIDATE).iterations_per_step is None
+        assert report.to_dict()['lines'][0]['iterations_per_step'] is None
+        assert table_row(render_text(report), CANDIDATE)['iter/step'] == '-'
+
+    @pytest.mark.asyncio
+    async def test_each_harness_variant_is_its_own_line_without_parsing_its_name(self, project):
+        seed_scored_cell(project, candidate='impl-x', metrics={'iterations': 6, 'plan_steps': 2})
+        seed_scored_cell(
+            project, candidate='impl-x@one-step', metrics={'iterations': 2, 'plan_steps': 2},
+        )
+
+        report = await _report(project)
+        whole = _line(report, 'impl-x').iterations_per_step
+        one_step = _line(report, 'impl-x@one-step').iterations_per_step
+
+        assert whole is not None and one_step is not None
+        assert (whole.ratio, one_step.ratio) == (3.0, 1.0)
+
+
+class TestCellTime:
+    @pytest.mark.asyncio
+    async def test_active_and_waited_means_leave_out_cells_that_recorded_none(self, project):
+        seed_scored_cell(project, metrics={'active_secs': 600.0, 'waited_secs': 60.0})
+        seed_scored_cell(project, metrics={'active_secs': 1200.0})
+        seed_scored_cell(project)
+
+        report = await _report(project)
+        line = _line(report, CANDIDATE)
+
+        assert (line.active_time.mean, line.active_time.cells) == (900.0, 2)
+        assert (line.waited_time.mean, line.waited_time.cells) == (60.0, 1)
+        [payload] = report.to_dict()['lines']
+        assert payload['active_secs'] == {'mean': 900.0, 'cells': 2}
+        assert payload['waited_secs'] == {'mean': 60.0, 'cells': 1}
+        row = table_row(render_text(report), CANDIDATE)
+        assert row['active min'].startswith('15.0')
+        assert row['waited min'].startswith('1.0')
+
+    @pytest.mark.asyncio
+    async def test_no_recorded_time_prints_a_dash(self, project):
+        seed_scored_cell(project)
+
+        report = await _report(project)
+        line = _line(report, CANDIDATE)
+
+        assert (line.active_time.mean, line.active_time.cells) == (None, 0)
+        row = table_row(render_text(report), CANDIDATE)
+        assert (row['active min'], row['waited min']) == ('-', '-')
+
+    @pytest.mark.asyncio
+    async def test_time_columns_come_after_the_cost_columns(self, project):
+        seed_scored_cell(project)
+
+        header = table_header(render_text(await _report(project)))
+
+        assert header.index('active min') > header.index('credits/usable inc')
+        assert header.index('waited min') > header.index('active min')
+
+
+class TestControlTag:
+    @pytest.mark.asyncio
+    async def test_only_the_control_line_is_tagged_control(self, project):
+        seed_scored_cell(project, candidate='ctl')
+        seed_scored_cell(project, candidate=CANDIDATE)
+
+        report = await _report(project, control='ctl')
+
+        assert LineTag.CONTROL in _line(report, 'ctl').tags
+        assert LineTag.CONTROL not in _line(report, CANDIDATE).tags
+        tags = {line['candidate']: line['tags'] for line in report.to_dict()['lines']}
+        assert 'CONTROL' in tags['ctl']
+        assert 'CONTROL' not in tags[CANDIDATE]
+        assert report.control == 'ctl'
+
+    @pytest.mark.asyncio
+    async def test_without_a_control_no_line_is_tagged(self, project):
+        seed_scored_cell(project, candidate='ctl')
+
+        report = await _report(project)
+
+        assert LineTag.CONTROL not in _line(report, 'ctl').tags
