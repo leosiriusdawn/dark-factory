@@ -732,8 +732,9 @@ class TestTheRestack:
 
         verdict, settling = await _settle_to_the_end(scene, verify=[False])
 
-        assert verdict == VerifyRed(after_restack=True)
         base, edges = await _base_edges(scene)
+        assert verdict == VerifyRed(restacked_onto=base)
+        assert verdict.after_restack
         assert base is not None and base != scene.base
         assert edges == frozenset({BaseEdge('S', new_tip, BaseEdgeKind.LOCK)})
         assert settling.verify.calls == 1
