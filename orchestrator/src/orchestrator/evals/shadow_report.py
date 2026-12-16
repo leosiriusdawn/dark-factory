@@ -69,10 +69,16 @@ __all__ = [
     'RunsDbMissingError',
     'ShadowReport',
     'StratumLine',
+    'cost_figure',
+    'cost_per_outcome',
+    'credits_figure',
+    'difference_figure',
+    'dollar_figure',
     'is_underpowered',
     'read_shadow_report',
     'render_text',
     'underpowered_wording',
+    'variance_figure',
 ]
 
 _NO_FIGURE = '-'
@@ -834,7 +840,7 @@ def _abandoned(spends: Iterable[float | None]) -> float | None:
 
 def _candidate_cost(basis: CostBasis, pairs: Sequence[ScoredCell]) -> CostPerOutcome:
     """The row's own spend is the authority (PRD decision 11), never the result JSON's."""
-    return _cost_per_outcome(
+    return cost_per_outcome(
         usd=sum(pair.cell.cost_usd for pair in pairs),
         credits=sum(pair.cell.cost_credits for pair in pairs) if basis.imputes_dollars else None,
         outcomes=sum(pair.succeeded for pair in pairs),
@@ -846,7 +852,7 @@ def _incumbent_cost(
     production_costs: Mapping[str, float], pairs: Sequence[ScoredCell],
 ) -> CostPerOutcome:
     """Production's spend on the pairs over production's usable outcomes on them."""
-    return _cost_per_outcome(
+    return cost_per_outcome(
         usd=sum(production_costs[pair.cell.cell_id] for pair in pairs),
         credits=None,
         outcomes=sum(_PRODUCTION_USABLE_ON_A_PAIR for _ in pairs),
@@ -854,7 +860,7 @@ def _incumbent_cost(
     )
 
 
-def _cost_per_outcome(
+def cost_per_outcome(
     *, usd: float, credits: float | None, outcomes: float, basis: CostBasis,
 ) -> CostPerOutcome:
     """The one place a side's spend becomes a cost per outcome, so both columns are one quantity."""
@@ -920,13 +926,13 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
             line.pairs, line.unpaired, line.unreviewed, line.cap_excluded, line.stuck,
             line.expired, line.failed, line.lost_to_restarts, line.rerun,
         )),
-        _difference(line.primary),
-        _variance(line.primary),
-        _dollars(line.candidate_cost),
-        _dollars(line.incumbent_cost),
+        difference_figure(line.primary),
+        variance_figure(line.primary),
+        cost_figure(line.candidate_cost),
+        cost_figure(line.incumbent_cost),
         _abandoned_dollars(line),
-        _credits(line.candidate_cost),
-        _credits(line.incumbent_cost),
+        credits_figure(line.candidate_cost),
+        credits_figure(line.incumbent_cost),
         _joined((
             *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
             *(f'{_LEG_ONE_PREFIX}{end.value}:{count}' for end, count in line.leg_one_ended),
@@ -954,12 +960,12 @@ def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
             line.settled, line.pairs, line.unpaired, line.cap_excluded, line.stuck, line.expired,
             line.failed, line.lost_to_restarts, line.rerun,
         )),
-        _difference(line.primary),
-        _variance(line.primary),
+        difference_figure(line.primary),
+        variance_figure(line.primary),
         _NO_FIGURE if quality.mean is None else f'{quality.mean:.2f} ({quality.n})',
-        _dollars(line.candidate_cost),
+        cost_figure(line.candidate_cost),
         _abandoned_dollars(line),
-        _credits(line.candidate_cost),
+        credits_figure(line.candidate_cost),
         _joined(f'{kind}:{count}' for kind, count in line.terminal_kinds),
         _joined(tag.value for tag in line.tags),
     )
@@ -971,10 +977,10 @@ def _strata_rows(lines: Iterable[ReportLine | ArchitectLine]) -> list[tuple[str,
             line.key.candidate,
             _STRATUM_JOIN.join(stratum.stratum),
             str(stratum.pairs),
-            _difference(stratum.primary),
-            _variance(stratum.primary),
-            _dollars(stratum.candidate_cost),
-            _NO_FIGURE if stratum.incumbent_cost is None else _dollars(stratum.incumbent_cost),
+            difference_figure(stratum.primary),
+            variance_figure(stratum.primary),
+            cost_figure(stratum.candidate_cost),
+            _NO_FIGURE if stratum.incumbent_cost is None else cost_figure(stratum.incumbent_cost),
             _joined(tag.value for tag in stratum.tags),
         )
         for line in lines
@@ -1002,7 +1008,7 @@ def _landed_figure(line: ReportLine) -> str:
     return _NO_FIGURE if line.landed_tests is None else headline_shares(line.landed_tests)
 
 
-def _difference(primary: PairedDifference) -> str:
+def difference_figure(primary: PairedDifference) -> str:
     if primary.mean is None:
         return _NO_FIGURE
     if primary.ci_low is None or primary.ci_high is None:
@@ -1010,7 +1016,7 @@ def _difference(primary: PairedDifference) -> str:
     return f'{primary.mean:+.3f} [{primary.ci_low:+.3f}, {primary.ci_high:+.3f}]'
 
 
-def _variance(primary: PairedDifference) -> str:
+def variance_figure(primary: PairedDifference) -> str:
     return _NO_FIGURE if primary.variance is None else f'{primary.variance:.3f}'
 
 
@@ -1024,10 +1030,10 @@ def _minutes(time: CellTime) -> str:
     return f'{time.mean / _SECONDS_PER_MINUTE:.1f} (n={time.cells})'
 
 
-def _dollars(cost: CostPerOutcome) -> str:
+def cost_figure(cost: CostPerOutcome) -> str:
     if cost.usd_per_outcome is None:
         return _NO_FIGURE
-    return _dollar_figure(cost.usd_per_outcome, imputed=cost.usd_imputed)
+    return dollar_figure(cost.usd_per_outcome, imputed=cost.usd_imputed)
 
 
 def _abandoned_dollars(line: ReportLine | ArchitectLine) -> str:
@@ -1040,16 +1046,28 @@ def _abandoned_dollars(line: ReportLine | ArchitectLine) -> str:
         return _NO_FIGURE
     if line.abandoned_cost_usd is None:
         return _UNMEASURED_FIGURE
-    return _dollar_figure(line.abandoned_cost_usd, imputed=line.key.cost_basis.imputes_dollars)
+    return dollar_figure(line.abandoned_cost_usd, imputed=line.key.cost_basis.imputes_dollars)
 
 
-def _dollar_figure(usd: float, *, imputed: bool) -> str:
-    """The only formatter of a dollar figure, so an imputed one can never print untagged."""
-    figure = f'{usd:.2f}'
+def dollar_figure(
+    usd: float,
+    *,
+    imputed: bool,
+    signed: bool = False,
+    interval: tuple[float, float] | None = None,
+) -> str:
+    """The only formatter of a dollar figure, so an imputed one can never print untagged.
+
+    *signed* prints a difference with its sign; *interval* appends its bounds.
+    """
+    spec = '+.2f' if signed else '.2f'
+    figure = format(usd, spec)
+    if interval is not None:
+        figure = f'{figure} [{format(interval[0], spec)}, {format(interval[1], spec)}]'
     return f'{figure} [imputed]' if imputed else figure
 
 
-def _credits(cost: CostPerOutcome) -> str:
+def credits_figure(cost: CostPerOutcome) -> str:
     return _NO_FIGURE if cost.credits_per_outcome is None else f'{cost.credits_per_outcome:.2f}'
 
 
