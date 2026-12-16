@@ -512,25 +512,22 @@ class _Decision(NamedTuple):
 
 def _decision(row: RoutingDecisionRow) -> _Decision | None:
     """One routing_decision row, or None when it cannot be read as one; an unknown layer cannot."""
-    event_id, timestamp, role, layer = row.event_id, row.timestamp, row.role, row.source_layer
-    model, effort, budget, turns = row.model, row.effort, row.budget_usd, row.max_turns
-    rule_id, digest = row.rule_id, row.prompt_digest
-    texts = (role, model, effort)
     if not (
-        isinstance(event_id, int) and isinstance(timestamp, str)
-        and all(isinstance(text, str) and text for text in texts)
-        and isinstance(layer, str) and layer in SourceLayer
-        and isinstance(budget, (int, float)) and isinstance(turns, int)
-        and (rule_id is None or isinstance(rule_id, str))
-        and (digest is None or isinstance(digest, str))
+        isinstance(row.timestamp, str)
+        and all(isinstance(text, str) and text for text in (row.role, row.model, row.effort))
+        and isinstance(row.source_layer, str) and row.source_layer in SourceLayer
+        and isinstance(row.budget_usd, (int, float)) and isinstance(row.max_turns, int)
+        and (row.rule_id is None or isinstance(row.rule_id, str))
+        and (row.prompt_digest is None or isinstance(row.prompt_digest, str))
     ):
         return None
     try:
-        at = parse_utc(timestamp)
+        at = parse_utc(row.timestamp)
     except ValueError:
         return None
-    return _Decision(event_id, at, str(role), SourceLayer(layer), str(model), str(effort),
-                     float(budget), turns, rule_id, digest)
+    return _Decision(row.event_id, at, str(row.role), SourceLayer(row.source_layer),
+                     str(row.model), str(row.effort), float(row.budget_usd), row.max_turns,
+                     row.rule_id, row.prompt_digest)
 
 
 def fold_routing_decisions(
@@ -660,11 +657,11 @@ def read_config_changes(conn: sqlite3.Connection) -> ConfigChanges:
         event_id = row.event_id
         for section, applied in _RELOAD_SECTIONS:
             entries = report.get(section) or {}
-            if not isinstance(entries, dict):
+            if not isinstance(entries, Mapping):
                 skipped += 1
                 continue
             for path, entry in entries.items():
-                if isinstance(entry, dict) and {'old', 'new'} <= set(entry):
+                if isinstance(entry, Mapping) and {'old', 'new'} <= set(entry):
                     changes.append(ConfigChange(event_id, at, path, entry['old'], entry['new'],
                                                 applied))
                 else:

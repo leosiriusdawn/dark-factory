@@ -15,9 +15,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from pathlib import Path
-from types import MappingProxyType
 from typing import TypeVar
 
 import pytest
@@ -166,7 +165,7 @@ class TestConfigReloads:
         assert [row.event_id for row in rows] == [2, 3]
         assert all(isinstance(row, ConfigReloadRow) for row in rows)
         report = rows[0].report
-        assert isinstance(report, MappingProxyType)
+        assert report is not None and not isinstance(report, MutableMapping)
         assert report['applied'] == applied
 
     @pytest.mark.parametrize('data', ['{not json', '[1, 2]', '"text"'])
@@ -209,7 +208,7 @@ class TestRunCodeShas:
 
 
 def _save_attempts(db: Path, attempts: list[tuple[str, str, bool]]) -> None:
-    """One 'opus' invocation per (started_at, model_id, returned) entry, through the real CostStore.
+    """One 'opus' attempt per (started_at, model_id, returned) entry, through the real CostStore.
 
     Consecutive entries share an invocation id until a returned attempt closes it.
     """

@@ -69,7 +69,10 @@ class RoutingDecisionRow:
 
 @dataclass(frozen=True)
 class ConfigReloadRow:
-    """One config_reload event; *report* is its read-only payload, None when not a JSON object."""
+    """One config_reload event; *report* is its payload, None when not a JSON object.
+
+    Only the top level of *report* is read-only: its nested sections stay plain parsed JSON.
+    """
 
     event_id: int
     timestamp: StoredValue
