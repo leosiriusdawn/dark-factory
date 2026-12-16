@@ -80,9 +80,16 @@ def _scheduler(schedulers: Schedulers, config: OrchestratorConfig, store: EventS
     return scheduler
 
 
-def _scene(schedulers: Schedulers, tmp_path: Path, *, status: str = 'in-progress') -> _Scene:
-    """Step 1c0a's harness over a real Scheduler built from the harness's own config."""
+def _scene(
+    schedulers: Schedulers, tmp_path: Path, *, status: str = 'in-progress', switch: bool | None = None,
+) -> _Scene:
+    """Step 1c0a's harness over a real Scheduler built from the harness's own config.
+
+    *switch*, when given, pins ``early_start.enabled``; None leaves the code default.
+    """
     h = merge_lane_harness_factory(tmp_path)()
+    if switch is not None:
+        h.config.early_start.enabled = switch
     store = EventStore(tmp_path / 'runs.db', 'run-test')
     scheduler = _scheduler(schedulers, h.config, store, status=status)
     h.scheduler = scheduler
@@ -135,7 +142,7 @@ class TestRestoreAtStartup:
     async def test_in_progress_task_holds_its_journalled_files_after_recovery(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        h, scheduler, store = _scene(schedulers, tmp_path)
+        h, scheduler, store = _scene(schedulers, tmp_path, switch=False)
         await journal_merge_request(h, _TID, task_files=_FILES)
 
         await h._recover_pending_merges()
@@ -200,7 +207,7 @@ class TestRestoreToleratesWhatItCannotTake:
     async def test_a_key_already_taken_is_left_unheld_and_named(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        h, scheduler, store = _scene(schedulers, tmp_path)
+        h, scheduler, store = _scene(schedulers, tmp_path, switch=False)
         files = {'40': ['shared.py', 'a.py'], '41': ['shared.py', 'b.py']}
         for tid, task_files in files.items():
             await journal_merge_request(h, tid, task_files=task_files)
@@ -434,7 +441,7 @@ class TestRestoredHoldEndsWithItsRequest:
     async def test_a_task_dispatched_since_the_restore_keeps_its_workflows_locks(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        h, scheduler, _store = _scene(schedulers, tmp_path)
+        h, scheduler, _store = _scene(schedulers, tmp_path, switch=False)
         block_write = _stub_routing_writes(scheduler)
         request = _request()
         await recover_requests(h, request)
@@ -453,7 +460,7 @@ class TestRestoredHoldEndsWithItsRequest:
     async def test_a_dispatch_supersedes_the_restored_hold_for_good(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        h, scheduler, _store = _scene(schedulers, tmp_path)
+        h, scheduler, _store = _scene(schedulers, tmp_path, switch=False)
         block_write = _stub_routing_writes(scheduler)
         request = _request()
         await recover_requests(h, request)
@@ -664,10 +671,18 @@ class _ClaimScene(NamedTuple):
     wait: RejoinWaitPass
 
 
-def _claim_scene(schedulers: Schedulers, tmp_path: Path, *, status: str, others: list[dict] | None = None) -> _ClaimScene:
-    """A real Scheduler over a task store holding task _TID as *status*, and *others*, applying its writes."""
+def _claim_scene(
+    schedulers: Schedulers, tmp_path: Path, *,
+    status: str, others: list[dict] | None = None, switch: bool | None = None,
+) -> _ClaimScene:
+    """A real Scheduler over a task store holding task _TID as *status*, and *others*, applying its writes.
+
+    *switch*, when given, pins ``early_start.enabled``; None leaves the code default.
+    """
     h = merge_lane_harness_factory(tmp_path)()
     h.config.psi_admission = PsiAdmissionConfig(enabled=False)
+    if switch is not None:
+        h.config.early_start.enabled = switch
     store = EventStore(tmp_path / 'runs.db', 'run-test')
     session = AppliedWritesTaskStoreSession(
         [make_task(_TID, 'medium', _FILES, status=status), *(others or [])],
@@ -733,7 +748,7 @@ class TestAStampOwnerOutlivesARefusedClaim:
         assert _TID not in _held(claim.scene.scheduler)
 
     async def test_hand_to_stamp_during_a_refused_claim_moves_the_owner(self, schedulers: Schedulers, tmp_path: Path) -> None:
-        claim = _claim_scene(schedulers, tmp_path, status='in-progress')
+        claim = _claim_scene(schedulers, tmp_path, status='in-progress', switch=False)
         request = _Restorable(result=asyncio.get_running_loop().create_future())
         await claim.holds.restore([request])
         claim.session.set_status(_TID, 'pending')
@@ -791,10 +806,10 @@ class TestAStampOwnerOutlivesARefusedClaim:
 
 async def _request_owned_pending_claim_scene(
     schedulers: Schedulers,
-    tmp_path: Path, others: list[dict] | None = None,
+    tmp_path: Path, others: list[dict] | None = None, *, switch: bool | None = None,
 ) -> tuple[_ClaimScene, _Restorable]:
     """A claim scene whose task, pending again, holds the hold its unfinished request restored."""
-    claim = _claim_scene(schedulers, tmp_path, status='in-progress', others=others)
+    claim = _claim_scene(schedulers, tmp_path, status='in-progress', others=others, switch=switch)
     request = _Restorable(result=asyncio.get_running_loop().create_future())
     await claim.holds.restore([request])
     claim.session.set_status(_TID, 'pending')
@@ -808,7 +823,7 @@ class TestARequestSettledUnderAClaimEndsItsHold:
     async def test_a_request_blocked_during_its_tasks_confirmation_is_released_after_the_refusal(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        claim = _claim_scene(schedulers, tmp_path, status='in-progress')
+        claim = _claim_scene(schedulers, tmp_path, status='in-progress', switch=False)
         h, scheduler, store = claim.scene
         request = _request()
         await recover_requests(h, request)
@@ -836,7 +851,7 @@ class TestARequestSettledUnderAClaimEndsItsHold:
     async def test_a_request_ended_during_a_refused_claim_is_released_by_the_next_pass(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        claim, request = await _request_owned_pending_claim_scene(schedulers, tmp_path)
+        claim, request = await _request_owned_pending_claim_scene(schedulers, tmp_path, switch=False)
 
         async def end_request() -> None:
             claim.holds.release(_TID, request.request_id)
@@ -860,7 +875,7 @@ class TestARequestSettledUnderAClaimEndsItsHold:
         other_tid, other_files = '41', ['c.py']
         claim, request = await _request_owned_pending_claim_scene(
             schedulers,
-            tmp_path, others=[make_task(other_tid, 'medium', other_files, status='pending')],
+            tmp_path, others=[make_task(other_tid, 'medium', other_files, status='pending')], switch=False,
         )
 
         async def end_request() -> None:
@@ -885,7 +900,7 @@ class TestARequestSettledUnderAClaimEndsItsHold:
     async def test_a_request_ended_during_a_confirmed_claim_leaves_the_workflow_its_locks(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        claim, request = await _request_owned_pending_claim_scene(schedulers, tmp_path)
+        claim, request = await _request_owned_pending_claim_scene(schedulers, tmp_path, switch=False)
 
         async def end_request() -> None:
             claim.holds.release(_TID, request.request_id)
