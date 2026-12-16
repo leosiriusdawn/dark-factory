@@ -55,6 +55,7 @@ from _merge_lane_fakes import (
 from _scan_scene import (
     T,
     answers_by_tree,
+    event_rows,
     fails_where,
     holding,
     holding_all,
@@ -122,7 +123,9 @@ def _landed_kinds(scene: RestartScene, reqs: Mapping[str, MergeRequest]) -> dict
 class ObservingRemote(TreeKeyedRemote):
     """A remote host recording what ``observe`` reads at each verify, as ``TreeKeyedVerifier`` does locally."""
 
-    def __init__(self, name: str, repo: Path, *, verdict: TreeVerdict, observe: Callable[[], object]) -> None:
+    def __init__(
+        self, name: str, repo: Path, *, verdict: TreeVerdict, observe: Callable[[], object] = lambda: None,
+    ) -> None:
         super().__init__(
             name, repo, verdict=verdict, hold=no_tree, release=asyncio.Event(), entered=asyncio.Event(),
         )
@@ -315,20 +318,20 @@ class TestUnstackedScanVerdicts:
         runner = TreeScanRunner(answers_by_tree(row.answers, ids), repo=scene.config.project_root)
         red = row.red()
         verifier = TreeKeyedVerifier(red)
-        observe: list[Callable[[], object]] = [lambda: None]
-        remotes = (
-            [ObservingRemote('laptop', scene.config.project_root, verdict=red, observe=lambda: observe[0]())]
-            if row.remote else []
-        )
+        remotes = [ObservingRemote('laptop', scene.config.project_root, verdict=red)] if row.remote else []
         async with scanning(scene, verifier, runner, remote_runners=remotes) as run:
-            observe[0] = verifier.observe = lambda: _alone_reasons(run, reqs)
+            verifier.observe = lambda: _alone_reasons(run, reqs)
+            for remote in remotes:
+                remote.observe = verifier.observe
             run.put(*reqs.values())
             outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
 
         assert {name: out.status for name, out in outcomes.items()} == {
             name: 'blocked' if name in row.blocked else 'done' for name in _BATCH
         }
-        verifies = remotes[0].observed if remotes else [observed for _owner, _files, observed in verifier.calls]
+        observed_at_verifies = (
+            remotes[0].observed if remotes else [observed for _owner, _files, observed in verifier.calls]
+        )
         later_trees = [files for _owner, files, _observed in verifier.calls[1:]]
         for name, check in row.blocked.items():
             assert outcomes[name].block_category is MergeBlockCategory.POST_MERGE_VERIFY, name
@@ -343,7 +346,7 @@ class TestUnstackedScanVerdicts:
         for name in row.alone:
             assert chain_items(scene, name)[-1:] == [1], name
             assert name == 'S' or chain_items(scene, name) == [1], name
-        alone_at_verify = [observed for observed in verifies[1:] if isinstance(observed, dict)]
+        alone_at_verify = [observed for observed in observed_at_verifies[1:] if isinstance(observed, dict)]
         for name in row.alone:
             reasons = [observed[name] for observed in alone_at_verify if observed[name] is not None]
             assert reasons, f'{name} was never alone at a verify'
@@ -560,8 +563,7 @@ def _seen_at_last_verify(verifier: TreeKeyedVerifier, name: str) -> Any:
 
 def _red_observation(scene: RestartScene) -> dict[str, Any]:
     """The one ``merge_observation`` row whose verdict did not pass."""
-    rows = scene.events('reader').fetch_events_after([EventType.merge_observation], 0, 100_000)
-    (red,) = [row['data'] for row in rows if row['data']['facts']['evidence'] != 'pass']
+    (red,) = [row for row in event_rows(scene, EventType.merge_observation) if row['facts']['evidence'] != 'pass']
     return red
 
 
@@ -871,10 +873,12 @@ class TestRow31:
             left_while_verifying = (reqs['L'].result.done(), ids['L'] in run.lane.batch_state.pending_convictions())
             own.release.set()
             outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
+            pending_after = dict(run.lane.batch_state.pending_convictions())
 
         (scan,) = scan_rows(scene)
         assert scan['verdict']['members'][ids['L']] == 'culprit'
         assert left_while_verifying == (False, True)
+        assert ids['L'] not in pending_after
         assert {name: out.status for name, out in outcomes.items()} == {'S': 'done', 'L': 'done'}
         for change in ('blocked', 'convicted'):
             assert ids['L'] not in {row['request_id'] for row in batch_rows(scene, change)}, change
@@ -955,8 +959,7 @@ class CheckpointReadFailsOnceStore(EventStore):
 
 
 def _rebuilds(scene: RestartScene) -> list[dict[str, Any]]:
-    rows = scene.events('reader').fetch_events_after([EventType.merge_batch_state_rebuild], 0, 1000)
-    return [row['data'] for row in rows]
+    return event_rows(scene, EventType.merge_batch_state_rebuild)
 
 
 class TestRow41:
@@ -1170,10 +1173,6 @@ def _a_minute_after_the_last_row(db: Path) -> datetime:
         )
 
 
-def _rows(scene: RestartScene, event_type: EventType) -> list[dict[str, Any]]:
-    return [row['data'] for row in scene.events('reader').fetch_events_after([event_type], 0, 100_000)]
-
-
 def _in_flight_trees(run: Running) -> list[frozenset[str]]:
     """The request ids of each tree an in-flight entry verifies."""
     return [
@@ -1248,7 +1247,7 @@ class TestTheReadoutOverALaneThatScansAndSizes:
             statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
 
         assert statuses == {**dict.fromkeys(_READOUT_SCENE, 'done'), 'H2': 'blocked'}
-        cancels = _rows(scene, EventType.merge_verify_cancelled)
+        cancels = event_rows(scene, EventType.merge_verify_cancelled)
         assert ('cascade', 2) in [(row['cause'], row['batch_size']) for row in cancels]
         assert _landed_kinds(scene, reqs)['H1'] == 'cleared'
         assert chain_items(scene, 'H1')[-1] == 3
@@ -1256,9 +1255,11 @@ class TestTheReadoutOverALaneThatScansAndSizes:
         db = scene.events_db
         out = _sections(_run_readout(db, capsys))
         assert [title for title in out] == [section.title for section in readout.SECTIONS]
+        (no_rows_line,) = readout.no_rows('\0')
+        head, tail = no_rows_line.split('\0')
         for title, lines in out.items():
             assert lines, title
-            assert not [line for line in lines if line.endswith(' rows yet')], (title, lines)
+            assert not [line for line in lines if line.startswith(head) and line.endswith(tail)], (title, lines)
 
         (scan,) = scan_rows(scene)
         scanned = {(s['check']['kind'], s['check']['module']) for tree in scan['trees'] for s in tree['statuses']}
@@ -1266,10 +1267,10 @@ class TestTheReadoutOverALaneThatScansAndSizes:
         assert scan['verdict']['members'] == {ids['H1']: 'cleared', ids['H2']: 'culprit'}
         assert out['red batches'][:2] == ['  by scan outcome:', '    attributed: 1']
 
-        chained = [row for row in _rows(scene, EventType.merge_verify) if row['chain_items'] >= 2]
+        chained = [row for row in event_rows(scene, EventType.merge_verify) if row['chain_items'] >= 2]
         assert len(chained) >= 3
         assert {row['chain_depth_reason']['basis'] for row in chained} == {'cost_rule'}
-        plans = [row for row in _rows(scene, EventType.merge_observation) if row['rule_plan'] is not None]
+        plans = [row for row in event_rows(scene, EventType.merge_observation) if row['rule_plan'] is not None]
         assert out['rates'][-1] == f'  from {len(plans)} plans'
         assert 'cleared' in {row['kind'] for row in batch_rows(scene, 'landed')}
 
@@ -1430,28 +1431,50 @@ ROWS: dict[int, tuple[str, ...]] = {
 _REPO = Path(__file__).resolve().parents[2]
 
 
-def _defined(path: Path) -> set[str]:
-    """``<function>`` and ``<Class>::<function>`` for every test function *path* defines, read by ast, never imported."""
-    names: set[str] = set()
-    for node in ast.parse(path.read_text(), filename=str(path)).body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.ClassDef):
-            names.update(
-                f'{node.name}::{item.name}' for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-            )
-    return names
+def _param_ids(node: ast.AST, assigned: dict[str, ast.expr]) -> set[str]:
+    """Every literal ``id=`` under *node*, following a bare name to the module-level value *assigned* gives it."""
+    ids: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in assigned:
+            ids |= _param_ids(assigned[sub.id], {})
+        elif isinstance(sub, ast.keyword) and sub.arg == 'id' and isinstance(sub.value, ast.Constant):
+            ids.add(str(sub.value.value))
+    return ids
+
+
+def _defined(path: Path) -> dict[str, set[str]]:
+    """``<function>`` and ``<Class>::<function>`` for every test function *path* defines, each with the literal
+    parameter ids its decorators name (a ``pytest.param(..., id=...)`` inline or in a module-level list), read by
+    ast, never imported."""
+    tree = ast.parse(path.read_text(), filename=str(path))
+    assigned = {
+        target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+        for target in node.targets if isinstance(target, ast.Name)
+    }
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    found = [(node.name, node) for node in tree.body if isinstance(node, functions)] + [
+        (f'{node.name}::{item.name}', item) for node in tree.body if isinstance(node, ast.ClassDef)
+        for item in node.body if isinstance(item, functions)
+    ]
+    return {
+        name: set().union(*(_param_ids(decorator, assigned) for decorator in function.decorator_list))
+        for name, function in found
+    }
 
 
 def _unresolved(node_id: str) -> str | None:
-    """Why *node_id* names no test: its file is not under orchestrator/tests, or the file defines no such test."""
+    """Why *node_id* names no test: its file is not under orchestrator/tests, the file defines no such test, or
+    the test has no parameter of the bracketed id."""
     file, _, test = node_id.partition('::')
     path = _REPO / file
     if not file.startswith('orchestrator/tests/') or not path.is_file():
         return f'{file} is no file under orchestrator/tests'
-    if test.split('[', 1)[0] not in _defined(path):
-        return f'{file} defines no {test}'
+    function, bracket, param = test.partition('[')
+    defined = _defined(path)
+    if function not in defined:
+        return f'{file} defines no {function}'
+    if bracket and param.removesuffix(']') not in defined[function]:
+        return f'{file}::{function} has no parameter {param.removesuffix("]")}'
     return None
 
 
@@ -1466,3 +1489,15 @@ class TestTheRowMap:
             if (why := _unresolved(node_id)) is not None
         }
         assert unresolved == {}
+
+    @pytest.mark.parametrize('node_id', [
+        pytest.param(f'{_SCANS}[row6_no_such_row]', id='an_id_this_module_does_not_name'),
+        pytest.param(f'{_SCAN}::TestChainSnapshotHidesAScan::test_no_such_test', id='a_test_another_module_lacks'),
+        pytest.param(
+            'orchestrator/tests/test_merge_lane_scan_lane.py::TestWhatIsScanned::test_what_cannot_be_scanned_begins_nothing'
+            '[no_such_param]', id='an_id_another_module_does_not_name',
+        ),
+        pytest.param('orchestrator/tests/no_such_file.py::test_t', id='no_such_file'),
+    ])
+    async def test_a_node_id_naming_no_test_is_reported(self, node_id: str) -> None:
+        assert _unresolved(node_id) is not None

@@ -61,6 +61,7 @@ __all__ = [
     'T',
     'absent_on_root',
     'answers_by_tree',
+    'event_rows',
     'fails_where',
     'holding',
     'holding_all',
@@ -255,22 +256,25 @@ async def submit_together(run: Running, events: EventStore, *requests: MergeRequ
     run.put(*(staged.get_nowait() for _ in requests))
 
 
+def event_rows(scene: RestartScene, event_type: EventType, task_id: str | None = None) -> list[dict[str, Any]]:
+    """The data of every *event_type* row, of a verify *task_id* owned when given, from every run, oldest first."""
+    rows = scene.events('reader').fetch_events_after([event_type], 0, _EVERY_ROW)
+    return [row['data'] for row in rows if task_id is None or row['task_id'] == task_id]
+
+
 def scan_rows(scene: RestartScene) -> list[dict[str, Any]]:
     """The data of every ``merge_scan`` row, from every run, oldest first."""
-    rows = scene.events('reader').fetch_events_after([EventType.merge_scan], 0, _EVERY_ROW)
-    return [row['data'] for row in rows]
+    return event_rows(scene, EventType.merge_scan)
 
 
 def observations(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
     """The data of every ``merge_observation`` row of a verify *task_id* owned, from every run, oldest first."""
-    rows = scene.events('reader').fetch_events_after([EventType.merge_observation], 0, _EVERY_ROW)
-    return [row['data'] for row in rows if row['task_id'] == task_id]
+    return event_rows(scene, EventType.merge_observation, task_id)
 
 
 def verifies(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
     """The data of every ``merge_verify`` row of a verify *task_id* owned, from every run, oldest first."""
-    rows = scene.events('reader').fetch_events_after([EventType.merge_verify], 0, _EVERY_ROW)
-    return [row['data'] for row in rows if row['task_id'] == task_id]
+    return event_rows(scene, EventType.merge_verify, task_id)
 
 
 def recorded_rates(wire: dict[str, Any]) -> Rates:
