@@ -5,6 +5,7 @@ Every source here is text parsed in memory or written to disk; no git process ru
 from __future__ import annotations
 
 import ast
+import gc
 import posixpath
 import subprocess
 import sys
@@ -181,6 +182,59 @@ def test_importers_are_resolved_only_for_a_module_that_makes_a_history_call() ->
     )
     with pytest.raises(AssertionError, match='makes no history call'):
         synthetic.importing_test_files(synthetic.by_path()['pkg/tests/_plain.py'])
+
+
+# ─── The sweep pauses the cyclic collector ──────────────────────────────────
+
+
+def _recording_source(rel_path: str, text: str, enabled_at_each_read: list[bool]) -> SweepSource:
+    def read() -> str:
+        enabled_at_each_read.append(gc.isenabled())
+        return text
+
+    return SweepSource(rel_path=rel_path, root=_SYNTHETIC_ROOT, read=read)
+
+
+def test_the_sweep_pauses_the_cyclic_collector_while_it_reads() -> None:
+    enabled_at_each_read: list[bool] = []
+    gc.enable()
+    try:
+        sweep_sources(frozenset({_SYNTHETIC_ROOT}), [
+            _recording_source('pkg/tests/_history.py', _HISTORY_HELPER_SOURCE, enabled_at_each_read),
+            _recording_source(
+                'pkg/tests/test_reads.py', 'from _history import base\n', enabled_at_each_read,
+            ),
+        ])
+        assert gc.isenabled()
+    finally:
+        gc.enable()
+
+    assert enabled_at_each_read
+    assert not any(enabled_at_each_read)
+
+
+def test_a_sweep_started_with_the_collector_disabled_leaves_it_disabled() -> None:
+    gc.disable()
+    try:
+        _swept(text_source('pkg/tests/_history.py', _SYNTHETIC_ROOT, _HISTORY_HELPER_SOURCE))
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_a_sweep_that_fails_on_an_unreadable_file_still_restores_the_collector() -> None:
+    def unreadable() -> str:
+        raise OSError('the file vanished mid-sweep')
+
+    gc.enable()
+    try:
+        with pytest.raises(UnreadableGateFile):
+            sweep_sources(frozenset({_SYNTHETIC_ROOT}), [
+                SweepSource(rel_path='pkg/tests/_reads.py', root=_SYNTHETIC_ROOT, read=unreadable),
+            ])
+        assert gc.isenabled()
+    finally:
+        gc.enable()
 
 
 # ─── The prefilter must not blind the census ────────────────────────────────
