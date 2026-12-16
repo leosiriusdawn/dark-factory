@@ -37,6 +37,7 @@ Harness notes (see plan pre-1):
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -83,7 +84,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 
-from orchestrator.config import MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import MergeDeepConfig, OrchestratorConfig, apply_reload
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
@@ -99,6 +100,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
+from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium
 
@@ -455,6 +457,111 @@ class TestDeepChainPlacementGate:
         await place_and_build(worker, item)
 
         assert scans, 'the flipped-on cap must be observed on the very next call'
+
+    # ── merge_deep.chain_tip_hosts (task 7825) ──────────────────────────────
+    # The knob is set on the config ``_fixture`` returns: the same object every
+    # request holds, which is exactly what ``_set_leaf`` mutates on reload.
+
+    async def test_remote_only_declines_a_local_lease_before_any_work(
+        self, git_repo, monkeypatch, caplog,
+    ):
+        """Under remote_only a local lease takes the adjacent verify, at no cost.
+
+        No queue scan, no build, no ``_spec-`` lane and so no seed; one INFO
+        line names the knob and the dispatching task.
+        """
+        worker, item, config, built, lanes, scans = await self._fixture(
+            git_repo, monkeypatch, chain_cap=6, queued=5,
+        )
+        config.merge_deep.chain_tip_hosts = 'remote_only'
+        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+
+        placement = await place_and_build(worker, item, verify_is_local=True)
+
+        assert placement.chain is None
+        assert placement.depth_reason is None, 'the host guard declines before the policy is asked'
+        assert built == []
+        assert lanes == []
+        assert scans == [], 'the host guard must precede the O(n) queue scan'
+        declines = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.merge_lane' and r.levelno == logging.INFO
+            and 'chain_tip_hosts' in r.getMessage()
+        ]
+        assert len(declines) == 1, [r.getMessage() for r in caplog.records]
+        message = declines[0].getMessage()
+        assert 'remote_only' in message
+        assert '101' in message
+
+    @pytest.mark.parametrize(
+        ('hosts', 'is_local'),
+        [('any', True), ('any', False), ('remote_only', False)],
+        ids=['any-local', 'any-remote', 'remote_only-remote'],
+    )
+    async def test_an_allowed_host_reaches_the_chain_build(
+        self, git_repo, monkeypatch, caplog, hosts, is_local,
+    ):
+        """The guard declines only a local lease under remote_only, nothing else."""
+        worker, item, config, built, _lanes, scans = await self._fixture(
+            git_repo, monkeypatch, chain_cap=6, queued=5,
+        )
+        config.merge_deep.chain_tip_hosts = hosts
+        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+
+        await place_and_build(worker, item, verify_is_local=is_local)
+
+        assert len(built) == 1
+        assert built[0]['verify_is_local'] is is_local
+        assert len(built[0]['members']) == 5
+        assert scans == [5]
+        assert not any('chain_tip_hosts' in r.getMessage() for r in caplog.records)
+
+    async def test_the_kill_switch_precedes_the_host_guard(self, git_repo, monkeypatch, caplog):
+        """chain_cap=0 stays byte-identical: the host guard neither runs nor logs."""
+        worker, item, config, built, lanes, scans = await self._fixture(
+            git_repo, monkeypatch, chain_cap=0, queued=5,
+        )
+        config.merge_deep.chain_tip_hosts = 'remote_only'
+        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+
+        placement = await place_and_build(worker, item, verify_is_local=True)
+
+        assert placement.chain is None
+        assert placement.depth_reason is None
+        assert built == []
+        assert lanes == []
+        assert scans == []
+        assert not any('chain_tip_hosts' in r.getMessage() for r in caplog.records)
+
+    async def test_a_reload_flips_chain_tip_hosts_at_the_next_dispatch(
+        self, git_repo, monkeypatch,
+    ):
+        """The leaf is green-tier and read live: a reload flips the very next
+        dispatch, in both directions, with no worker rebuild.
+        """
+        worker, item, config, built, _lanes, scans = await self._fixture(
+            git_repo, monkeypatch, chain_cap=6, queued=5,
+        )
+
+        await place_and_build(worker, item, verify_is_local=True)
+        assert len(built) == 1, 'under any, a local lease reaches the build'
+
+        fresh = _make_config(git_repo, chain_cap=6)
+        fresh.merge_deep.chain_tip_hosts = 'remote_only'
+        report = apply_reload(config, fresh)
+        assert report['applied']['merge_deep.chain_tip_hosts'] == {'old': 'any', 'new': 'remote_only'}
+        n_scans = len(scans)
+
+        await place_and_build(worker, item, verify_is_local=True)
+        assert len(built) == 1, 'remote_only declines the next local dispatch'
+        assert len(scans) == n_scans, 'and declines it before the queue scan'
+
+        back = _make_config(git_repo, chain_cap=6)
+        report = apply_reload(config, back)
+        assert report['applied']['merge_deep.chain_tip_hosts'] == {'old': 'remote_only', 'new': 'any'}
+
+        await place_and_build(worker, item, verify_is_local=True)
+        assert len(built) == 2, 'reloaded back to any, the next local dispatch builds again'
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2041,7 +2148,6 @@ class TestDeepDispatchRoundsIntegration:
         ``_deep_chain_placement`` call in ``VerifyDispatcher.dispatch``: the speculative
         slot-2 item, and the head alone in the verify frontier (PRD D5).
         """
-        from orchestrator.verify_runner import HostLease
         from orchestrator.warm_lane_pool import LaneState
 
         repo = await _fresh_repo(tmp_path, f'{locality}-{owner}')
@@ -2072,6 +2178,49 @@ class TestDeepDispatchRoundsIntegration:
             assert chain.lane.name.startswith('_spec-')
             assert scene.lanes == [scene.built[-1]['head_merge_commit']]
         assert all(state is LaneState.FREE for state in _lane_states(scene.git_ops))
+
+    @pytest.mark.parametrize('locality', ['local', 'remote'])
+    async def test_remote_only_keeps_a_local_lease_on_the_adjacent_verify(
+        self, tmp_path: Path, monkeypatch, locality: str,
+    ):
+        """merge_deep.chain_tip_hosts=remote_only, end to end (task 7825).
+
+        Both rounds go through ``VerifyDispatcher.dispatch``.  The local lease
+        comes from the worker's own host allocator, the remote one from
+        ``_StubRemoteAllocator``.  A local lease's round is today's adjacent
+        verify: it agrees with a ``chain_cap=0`` dispatch of the same fixture
+        on every ``_round_transcript`` observable, builds nothing and takes one
+        warm-swap ``_spec-`` acquire for the item's own merge commit.  A remote
+        lease's round still chains.
+        """
+        repo = await _fresh_repo(tmp_path, f'remote-only-{locality}')
+        allocator = (
+            _StubRemoteAllocator(HostLease(
+                name='laptop', runner=_fake_pass_runner(), is_local=False,
+            ))
+            if locality == 'remote' else None
+        )
+        scene = await _make_deep_scene(
+            repo, chain_cap=6, script=[True], monkeypatch=monkeypatch,
+            allocator=allocator,
+        )
+        scene.config.merge_deep.chain_tip_hosts = 'remote_only'
+
+        rec = await scene.round_(tag=locality)
+
+        if locality == 'local':
+            flat = await _make_deep_scene(
+                await _fresh_repo(tmp_path, 'remote-only-flat'), chain_cap=0,
+                script=[True], monkeypatch=monkeypatch,
+            )
+            await flat.round_(tag='flat')
+            assert _round_transcript(scene, 0) == _round_transcript(flat, 0)
+            assert rec['dispatch_facts'].chain_depth_reason is None
+            assert scene.built == []
+            assert scene.lanes == [rec['item'].merge_result.merge_commit]
+        else:
+            assert rec['chain'] is not None and rec['chain'].links, 'the remote round must chain'
+            assert scene.built[-1]['verify_is_local'] is False
 
     async def test_an_unchained_round_is_byte_identical_to_a_cap_zero_dispatch(
         self, tmp_path: Path, monkeypatch,
@@ -2140,8 +2289,6 @@ class TestDeepDispatchRoundsIntegration:
         round is where the frontier DOES matter, by policy: PRD D5 chains a
         head only when it is alone in the frontier (boundary row 9).
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, f'events{frontier}')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2213,8 +2360,6 @@ class TestDeepDispatchRoundsIntegration:
         one item.  The frozen-prefix height it used to (wrongly) fold in is
         still carried, unchanged, by the separate always-present ``depth``.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'flat-frontier')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2253,8 +2398,6 @@ class TestDeepDispatchRoundsIntegration:
         ζ's "first deep verify observed" signal on day one under the shipped
         ``chain_cap=0``.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'canary')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2313,8 +2456,6 @@ class TestDeepDispatchRoundsIntegration:
         fact about the verified tree — the dispatching item plus the links that
         were actually built — and carries no frontier contribution at all.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'deep-frontier')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2367,8 +2508,6 @@ class TestDeepDispatchRoundsIntegration:
         At the start rates (q 0.14, scanning off) a new front over five new
         requests takes four items (B3), past the cap of one.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'switch')
         lease = HostLease(name='laptop', runner=_fake_pass_runner(), is_local=False)
         scene = await _make_deep_scene(
