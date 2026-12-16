@@ -34,6 +34,7 @@ from _shadow_report_seed import (
     SETTLED_AT,
     SeededProject,
     seed_scored_cell,
+    titled_rows,
 )
 from shared.config_models import UsageCapConfig
 
@@ -47,6 +48,7 @@ from orchestrator.evals.price_sheet import (
     Period,
     PriceSheet,
 )
+from orchestrator.evals.shadow_all_in import ALL_IN_TABLE_HEADER
 from orchestrator.evals.shadow_cell_pricing import PurchaseRules
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import CostBasis
@@ -226,3 +228,21 @@ def write_sheet_file(tmp_path: Path, **overrides: Any) -> Path:
     path = tmp_path / 'eval-price-sheet.yaml'
     path.write_text(yaml.safe_dump(document))
     return path
+
+
+# The all-in table's columns, spelled out as the pin rather than imported from the module.
+ALL_IN_COLUMNS = (
+    'candidate', 'control', 'tasks', 'not shared', 'unmeasured',
+    'plan $/finished cand', 'plan $/finished ctl', 'plan ratio [90% CI]', 'plan below 1',
+    'list $/finished cand', 'list $/finished ctl', 'list ratio [90% CI]', 'list below 1',
+    'opus win (n)', 'sol win (n)', 'landed cand unmod/adapt/np/fail', 'landed ctl unmod/adapt/np/fail',
+    'active min/finished',
+)
+ALL_IN_TITLE_START = 'all-in cost per finished task'
+
+
+def all_in_rows(text: str) -> dict[str, dict[str, str]]:
+    """The all-in table's rows in *text*, by candidate label, each keyed by the pinned columns."""
+    header, rows = titled_rows(text, ALL_IN_TABLE_HEADER)
+    assert header == ALL_IN_COLUMNS
+    return {row['candidate']: row for row in rows}

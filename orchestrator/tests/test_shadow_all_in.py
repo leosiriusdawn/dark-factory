@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from _shadow_all_in_seed import (
+    ALL_IN_TITLE_START,
     CODEX,
     CODEX_ARM,
     CONTROL,
@@ -30,6 +31,7 @@ from _shadow_all_in_seed import (
     TASKS,
     VERIFY_USD_PER_HOUR,
     SeededArm,
+    all_in_rows,
     seed_all_in_store,
     seed_arm_cell,
 )
@@ -40,7 +42,6 @@ from _shadow_report_seed import (
     SeededProject,
     make_project,
     passing_landed_test,
-    titled_rows,
     write_landed_record,
 )
 
@@ -49,7 +50,6 @@ from orchestrator.evals.paired_stats import bootstrap_ratio_of_sums
 from orchestrator.evals.price_sheet import MissingPriceSheet
 from orchestrator.evals.shadow_all_in import (
     ADOPTION_CONFIDENCE,
-    ALL_IN_TABLE_HEADER,
     AllInLine,
     AllInPricing,
     AllInReport,
@@ -266,23 +266,6 @@ class TestActiveTime:
         assert line_of(report_of(project), DEEPSEEK).active_minutes is None
 
 
-# The all-in table's columns, spelled out as the pin rather than imported from the module.
-ALL_IN_COLUMNS = (
-    'candidate', 'control', 'tasks', 'not shared', 'unmeasured',
-    'plan $/finished cand', 'plan $/finished ctl', 'plan ratio [90% CI]', 'plan below 1',
-    'list $/finished cand', 'list $/finished ctl', 'list ratio [90% CI]', 'list below 1',
-    'opus win (n)', 'sol win (n)', 'landed cand unmod/adapt/np/fail', 'landed ctl unmod/adapt/np/fail',
-    'active min/finished',
-)
-ALL_IN_TITLE_START = 'all-in cost per finished task'
-
-
-def rows_of(text: str) -> dict[str, dict[str, str]]:
-    header, rows = titled_rows(text, ALL_IN_TABLE_HEADER)
-    assert header == ALL_IN_COLUMNS
-    return {row['candidate']: row for row in rows}
-
-
 class TestJudgingBeside:
     def test_the_candidates_judging_win_rates_sit_on_its_line(self, tmp_path: Path) -> None:
         project = make_project(tmp_path)
@@ -299,7 +282,7 @@ class TestJudgingBeside:
         assert judging is not None
         assert judging.tallies[JudgeName.OPUS].win_rate.mean == 1.0
         assert judging.tallies[JudgeName.SOL].win_rate.n == 3
-        rows = rows_of('\n'.join(render_all_in(report)))
+        rows = all_in_rows('\n'.join(render_all_in(report)))
         assert (rows[DEEPSEEK]['opus win (n)'], rows[DEEPSEEK]['sol win (n)']) == ('1.00 (n=3)', '0.00 (n=3)')
         assert (rows[CODEX]['opus win (n)'], rows[CODEX]['sol win (n)']) == ('-', '-')
         assert line_of(report, CODEX).judging is None
@@ -316,7 +299,7 @@ class TestLandedBeside:
         landed = line_of(report, DEEPSEEK).landed
         assert landed is not None
         assert (landed.arm.pass_unmodified, landed.control.pass_unmodified) == (1.0, 1.0)
-        rows = rows_of('\n'.join(render_all_in(report)))
+        rows = all_in_rows('\n'.join(render_all_in(report)))
         assert rows[DEEPSEEK]['landed cand unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0%'
         assert rows[DEEPSEEK]['landed ctl unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0%'
         assert rows[CODEX]['landed cand unmod/adapt/np/fail'] == '-'
@@ -337,7 +320,7 @@ class TestRendered:
     def test_one_row_per_arm_with_both_bases_side_by_side_and_active_time_last(
         self, project: SeededProject,
     ) -> None:
-        rows = rows_of('\n'.join(render_all_in(report_of(project))))
+        rows = all_in_rows('\n'.join(render_all_in(report_of(project))))
 
         assert set(rows) == {CONTROL, DEEPSEEK, CODEX}
         row = rows[DEEPSEEK]
@@ -350,7 +333,7 @@ class TestRendered:
         assert rows[CONTROL]['list ratio [90% CI]'] == '-'
 
     def test_an_unpriced_basis_prints_its_reason_never_a_number(self, project: SeededProject) -> None:
-        row = rows_of('\n'.join(render_all_in(report_of(project))))[CODEX]
+        row = all_in_rows('\n'.join(render_all_in(report_of(project))))[CODEX]
 
         assert row['plan $/finished cand'].startswith('unpriced: ')
         assert 'ChatGPT login' in row['plan $/finished cand']
@@ -361,7 +344,7 @@ class TestRendered:
         project = make_project(tmp_path)
         seed_all_in_store(project, arms=(CONTROL_ARM, GLM_ARM))
 
-        row = rows_of('\n'.join(render_all_in(report_of(project))))[f'{GLM_ARM.candidate} (subscription)']
+        row = all_in_rows('\n'.join(render_all_in(report_of(project))))[f'{GLM_ARM.candidate} (subscription)']
 
         assert row['list $/finished cand'].endswith('[imputed]')
         assert not row['plan $/finished cand'].endswith('[imputed]')

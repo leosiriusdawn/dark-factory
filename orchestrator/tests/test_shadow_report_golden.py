@@ -22,6 +22,7 @@ from _shadow_full_report_seed import CONTROL, FABLE, N_MIN, OPUS, PHASE_SHAPES, 
 from _shadow_report_seed import PROJECT_ID, SeededProject, make_project
 
 import orchestrator.evals.shadow_report as shadow_report_module
+from orchestrator.evals.shadow_all_in import ALL_IN_TITLE
 from orchestrator.evals.shadow_consequence_view import (
     read_consequence_view,
     render_consequence_view,
@@ -115,7 +116,10 @@ def test_a_view_claiming_the_report_kind_fails_the_schema(rendered, validator):
 def test_the_golden_report_shows_what_the_store_was_seeded_to_show():
     golden = FULL_REPORT_GOLDEN.read_text()
 
-    for needle in ('UNDERPOWERED', '[imputed]', 'CONTROL', 'lost to restarts', JUDGING_TITLE):
+    for needle in (
+        'UNDERPOWERED', '[imputed]', 'CONTROL', 'lost to restarts', JUDGING_TITLE, ALL_IN_TITLE,
+        'plan basis',
+    ):
         assert needle in golden
 
 
