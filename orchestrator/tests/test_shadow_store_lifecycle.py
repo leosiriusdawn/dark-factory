@@ -471,6 +471,116 @@ class TestRunEndedAt:
         assert ended.run_ended_at == _AT
 
 
+_PLAN = {'task_id': '5387', 'steps': [{'id': 'step-1', 'status': 'pending'}], 'prerequisites': []}
+_HELD_ROWS = {
+    'sampled': {'state': _S.SAMPLED},
+    'opened': {'state': _S.OPENED, 'worktree_path': Path('/tmp/eval/shadow_5387_a/attempt-1')},
+    'running': {
+        'state': _S.RUNNING,
+        'worktree_path': Path('/tmp/eval/shadow_5387_a/attempt-1'),
+        'running_at': _OPENED_AT + timedelta(minutes=3),
+    },
+}
+
+
+def _held(state: str, **overrides) -> ShadowCell:
+    return _cell(
+        **{
+            **_HELD_ROWS[state],
+            'run_id': 'run-dead',
+            'parent_cell_id': None,
+            'stratum': ('df', 'bugfix', 'targeted'),
+            **overrides,
+        },
+    )
+
+
+class TestReopenShadowCell:
+    """The one backward edge: a held cell of a gone run re-opened in place (task 11773)."""
+
+    @pytest.mark.parametrize('state', sorted(_HELD_ROWS))
+    def test_a_held_cell_of_a_gone_run_reopens_as_a_fresh_attempt(self, store, state):
+        stored = _held(state)
+        store.insert_shadow_cell(stored, plan=_PLAN)
+
+        reopened = store.reopen_shadow_cell(
+            _CELL_ID, expected=stored.state, expected_run_id='run-dead', run_id='run-new',
+        )
+
+        assert reopened is not None
+        assert store.get_shadow_cell(_CELL_ID) == reopened
+        assert reopened.state is _S.SAMPLED
+        assert reopened.run_id == 'run-new'
+        assert reopened.attempts == stored.attempts + 1
+        assert (reopened.worktree_path, reopened.running_at) == (None, None)
+        assert (reopened.cost_usd, reopened.cost_credits) == (0.0, 0.0)
+        assert (reopened.abandoned_cost_usd, reopened.abandoned_cost_credits) == (None, None)
+        for name in (
+            'cell_id', 'opened_at', 'settle_deadline', 'base_sha', 'parent_cell_id',
+            'configured_model', 'stratum',
+        ):
+            assert getattr(reopened, name) == getattr(stored, name), name
+        assert store.shadow_cell_plan(_CELL_ID) == _PLAN
+
+    def test_a_second_reopen_counts_on_from_the_stored_attempts(self, store):
+        store.insert_shadow_cell(
+            _held('running', attempts=2, abandoned_cost_usd=None, abandoned_cost_credits=None),
+        )
+        reopened = store.reopen_shadow_cell(
+            _CELL_ID, expected=_S.RUNNING, expected_run_id='run-dead', run_id='run-new',
+        )
+        assert reopened is not None
+        assert reopened.attempts == 3
+
+    @pytest.mark.parametrize(
+        'expected,expected_run_id',
+        [(_S.OPENED, 'run-dead'), (_S.RUNNING, 'run-other')],
+        ids=['state-moved', 'run-differs'],
+    )
+    def test_a_lost_compare_and_set_writes_nothing(self, store, db_path, expected, expected_run_id):
+        stored = _held('running')
+        store.insert_shadow_cell(stored)
+        before = _raw_row(db_path, _CELL_ID)
+
+        result = store.reopen_shadow_cell(
+            _CELL_ID, expected=expected, expected_run_id=expected_run_id, run_id='run-new',
+        )
+
+        assert result is None
+        assert _raw_row(db_path, _CELL_ID) == before
+
+    @pytest.mark.parametrize('state', [_S.AWAITING_REFERENCE, _S.SETTLED, _S.FAILED])
+    def test_a_state_no_run_holds_is_refused(self, store, state):
+        store.insert_shadow_cell(_held('running'))
+        with pytest.raises(ValueError) as excinfo:
+            store.reopen_shadow_cell(
+                _CELL_ID, expected=state, expected_run_id='run-dead', run_id='run-new',
+            )
+        assert _CELL_ID in str(excinfo.value)
+        assert state.value in str(excinfo.value)
+
+    def test_a_run_reopens_only_another_runs_cell(self, store):
+        store.insert_shadow_cell(_held('running'))
+        with pytest.raises(ValueError, match='run-dead'):
+            store.reopen_shadow_cell(
+                _CELL_ID, expected=_S.RUNNING, expected_run_id='run-dead', run_id='run-dead',
+            )
+
+    def test_an_unknown_cell_raises_key_error(self, store):
+        with pytest.raises(KeyError, match='01JNOSUCH'):
+            store.reopen_shadow_cell(
+                '01JNOSUCH', expected=_S.RUNNING, expected_run_id='run-dead', run_id='run-new',
+            )
+
+    def test_a_row_without_a_run_id_reopens_against_none(self, store):
+        store.insert_shadow_cell(_held('opened', run_id=None))
+        reopened = store.reopen_shadow_cell(
+            _CELL_ID, expected=_S.OPENED, expected_run_id=None, run_id='run-new',
+        )
+        assert reopened is not None
+        assert reopened.run_id == 'run-new'
+
+
 _ATTEMPT_COLUMNS = ('attempts', 'abandoned_cost_usd', 'abandoned_cost_credits')
 
 
