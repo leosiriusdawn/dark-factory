@@ -130,22 +130,60 @@ def test_a_role_override_past_the_grace_is_refused():
         assert fragment in message, (fragment, message)
 
 
-def test_the_default_limit_past_a_lowered_grace_is_refused():
+def test_the_default_limit_past_a_lowered_grace_is_refused_once_as_the_code_default():
     message = _refusal(timeouts=TimeoutsConfig(startup_grace_secs=80.0))
-    assert 'architect' in message
-    assert str(DEFAULT_MCP_CONNECT_LIMIT_MS) in message
-    assert '80' in message
+    fragment = f'code default: MCP_TIMEOUT={DEFAULT_MCP_CONNECT_LIMIT_MS} ms'
+    assert fragment in message, (fragment, message)
+    assert message.count('MCP_TIMEOUT=') == 1, message
+    assert 'startup_grace_secs=80 s' in message
+    for role in KNOWN_ROLE_NAMES:
+        assert f'{role}:' not in message, (role, message)
 
 
-def test_an_env_overrides_limit_past_the_grace_names_only_its_roles():
+def test_lowering_every_role_override_does_not_hide_the_code_default():
+    # The steward and deep reviewer read no override map, so per-role entries
+    # cannot bring them under a grace the code default breaks.
+    message = _refusal(
+        timeouts=TimeoutsConfig(startup_grace_secs=80.0),
+        role_env_overrides={
+            role: {'MCP_TIMEOUT': '30000'} for role in KNOWN_ROLE_NAMES
+        },
+    )
+    assert f'code default: MCP_TIMEOUT={DEFAULT_MCP_CONNECT_LIMIT_MS} ms' in message
+    assert "role_env_overrides['" not in message, message
+
+
+def test_an_env_overrides_limit_past_the_grace_is_named_by_its_route():
     message = _refusal(env_overrides={'MCP_TIMEOUT': '100000'}, role_env_overrides={})
-    for fragment in (
-        'implementer: MCP_TIMEOUT=100000 ms',
-        'debugger: MCP_TIMEOUT=100000 ms',
-    ):
-        assert fragment in message, (fragment, message)
-    fragment = 'architect: MCP_TIMEOUT'
-    assert fragment not in message, (fragment, message)
+    fragment = 'env_overrides (read by debugger, implementer): MCP_TIMEOUT=100000 ms'
+    assert fragment in message, (fragment, message)
+    assert 'code default: MCP_TIMEOUT' not in message, message
+    assert "role_env_overrides['" not in message, message
+
+
+def test_an_env_overrides_limit_shadowed_for_both_its_roles_is_not_checked():
+    OrchestratorConfig(
+        env_overrides={'MCP_TIMEOUT': '100000'},
+        role_env_overrides={
+            'implementer': {'MCP_TIMEOUT': '60000'},
+            'debugger': {'MCP_TIMEOUT': '60000'},
+        },
+    )
+
+
+def test_an_env_overrides_limit_names_only_the_role_still_reading_it():
+    message = _refusal(
+        env_overrides={'MCP_TIMEOUT': '100000'},
+        role_env_overrides={'implementer': {'MCP_TIMEOUT': '60000'}},
+    )
+    fragment = 'env_overrides (read by debugger): MCP_TIMEOUT=100000 ms'
+    assert fragment in message, (fragment, message)
+
+
+def test_a_retired_role_entry_is_not_checked():
+    OrchestratorConfig(
+        role_env_overrides={'module_tagger': {'MCP_TIMEOUT': '100000'}},
+    )
 
 
 def test_a_malformed_limit_is_refused_naming_its_route_and_value():

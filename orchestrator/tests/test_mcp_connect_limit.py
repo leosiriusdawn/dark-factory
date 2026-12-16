@@ -138,7 +138,7 @@ class TestParseMcpConnectLimitMs:
             parse_mcp_connect_limit_ms(raw, source=source)
         message = str(excinfo.value)
         assert source in message
-        assert repr(raw) in message or raw in message
+        assert repr(raw) in message
 
 
 class TestRequireMcpConnectLimitsBelowStartupGrace:

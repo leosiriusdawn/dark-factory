@@ -4535,18 +4535,22 @@ A start is pure CPU: about 2 s at loadavg ~100, and 4-26 s of CPU at loadavg
 
 Two config routes set it, and both are restart tier:
 
-- `role_env_overrides.<role>.MCP_TIMEOUT` reaches any role, keyed by its
-  dispatch role name.
+- `role_env_overrides.<role>.MCP_TIMEOUT` reaches any TaskWorkflow role,
+  keyed by its dispatch role name.
 - `env_overrides.MCP_TIMEOUT` reaches only the implementer and debugger
   (`orchestrator/src/orchestrator/config.py::ENV_OVERRIDE_ROLES`), and NOT the
   architect.
 
-A `role_env_overrides` entry wins over `env_overrides`.
+A `role_env_overrides` entry wins over `env_overrides`. The steward and the
+deep reviewer read neither map and always run at the code default.
 
-The invariant (`mcp-connect-limit-below-startup-grace`): for every role, the
-effective limit plus a 30 s margin must not exceed
-`timeouts.startup_grace_secs`. A config that breaks it is refused at load,
-naming each role and both values. `startup_grace_secs` is green tier, so a
+The invariant (`mcp-connect-limit-below-startup-grace`): the code default,
+and every configured route (each `role_env_overrides` entry other than a
+retired role's, and `env_overrides` while the implementer or debugger still
+reads it), plus a 30 s margin must not exceed `timeouts.startup_grace_secs`.
+A config that breaks it is refused at load, naming each violating route
+(`code default`, `role_env_overrides['architect']`, ...) and both values. A
+`code default` violation is fixed only by raising the grace. `startup_grace_secs` is green tier, so a
 reload that lowers it under a live limit is refused as a hybrid-invariant
 error and rolled back.
 

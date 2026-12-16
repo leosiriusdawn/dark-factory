@@ -17,6 +17,11 @@ MCP_CONNECT_LIMIT_GRACE_MARGIN_SECS: float = 30.0
 
 MCP_CONNECT_LIMIT_INVARIANT = 'mcp-connect-limit-below-startup-grace'
 
+# The route label under which the invariant checks DEFAULT_MCP_CONNECT_LIMIT_MS:
+# every dispatch that no override reaches (steward, deep reviewer, any role
+# without an entry) runs at it.
+MCP_CONNECT_LIMIT_DEFAULT_ROUTE = 'code default'
+
 
 def apply_mcp_startup_env(
     env_overrides: dict[str, str] | None,
@@ -53,28 +58,29 @@ def require_mcp_connect_limits_below_startup_grace(
     *,
     startup_grace_secs: float,
 ) -> None:
-    """Refuse any role whose limit plus the margin exceeds the startup grace.
+    """Refuse any route whose limit plus the margin exceeds the startup grace.
 
-    In headless mode the CLI holds turn 1 for up to the connect limit, and
-    a transcript with zero assistant turns is killed at the startup grace,
-    so a limit that does not leave the margin turns a hung server into a
-    startup-grace kill.
+    *limits_ms* maps a route label (the code default, or the config entry
+    that sets the limit) to its limit in ms.  In headless mode the CLI holds
+    turn 1 for up to the connect limit, and a transcript with zero assistant
+    turns is killed at the startup grace, so a limit that does not leave the
+    margin turns a hung server into a startup-grace kill.
     """
     violators = sorted(
-        role for role, limit_ms in limits_ms.items()
+        route for route, limit_ms in limits_ms.items()
         if limit_ms / 1000 + MCP_CONNECT_LIMIT_GRACE_MARGIN_SECS > startup_grace_secs
     )
     if not violators:
         return
     listed = '; '.join(
-        f'{role}: {MCP_TIMEOUT_ENV_VAR}={limits_ms[role]} ms' for role in violators
+        f'{route}: {MCP_TIMEOUT_ENV_VAR}={limits_ms[route]} ms' for route in violators
     )
     raise ValueError(
         f'{MCP_CONNECT_LIMIT_INVARIANT}: {listed}. Each limit plus a '
         f'{MCP_CONNECT_LIMIT_GRACE_MARGIN_SECS:g} s margin must not exceed '
-        f'timeouts.startup_grace_secs={startup_grace_secs:g} s. Lower that '
-        f"role's {MCP_TIMEOUT_ENV_VAR} under role_env_overrides (or "
-        f'env_overrides for implementer/debugger), or raise '
-        f'timeouts.startup_grace_secs: the CLI holds turn 1 for up to the '
-        f'limit and a 0-turn transcript is killed at the grace.'
+        f'timeouts.startup_grace_secs={startup_grace_secs:g} s. Lower the '
+        f'{MCP_TIMEOUT_ENV_VAR} on each named config route, or raise '
+        f'timeouts.startup_grace_secs (the only fix for a '
+        f"'{MCP_CONNECT_LIMIT_DEFAULT_ROUTE}' violation): the CLI holds turn 1 "
+        f'for up to the limit and a 0-turn transcript is killed at the grace.'
     )

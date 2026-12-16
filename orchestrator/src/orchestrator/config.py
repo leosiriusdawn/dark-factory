@@ -70,6 +70,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.mcp_connect_limit import (
+    MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
     MCP_TIMEOUT_ENV_VAR,
     parse_mcp_connect_limit_ms,
     require_mcp_connect_limits_below_startup_grace,
@@ -7344,11 +7345,37 @@ class OrchestratorConfig(BaseSettings):
 
     @model_validator(mode='after')
     def _mcp_connect_limit_below_startup_grace(self) -> 'OrchestratorConfig':
-        """See mcp_connect_limit.py::require_mcp_connect_limits_below_startup_grace."""
-        roles = sorted(KNOWN_ROLE_NAMES | set(self.role_env_overrides))
+        """Check the code default and each configured MCP_TIMEOUT route against the grace.
+
+        Checks routes, not role names: the steward and deep reviewer read
+        neither override map, so a per-role resolution for them would judge a
+        value no dispatch uses. A retired role's entry is skipped, and
+        env_overrides only while some ENV_OVERRIDE_ROLES role still reads it.
+        See mcp_connect_limit.py::require_mcp_connect_limits_below_startup_grace.
+        """
+        routes: dict[str, int] = {
+            MCP_CONNECT_LIMIT_DEFAULT_ROUTE: parse_mcp_connect_limit_ms(
+                None, source=MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
+            ),
+        }
+        for role_name, role_env in self.role_env_overrides.items():
+            if role_name in RETIRED_ROLE_NAMES or MCP_TIMEOUT_ENV_VAR not in role_env:
+                continue
+            source = f"role_env_overrides['{role_name}']"
+            routes[source] = parse_mcp_connect_limit_ms(
+                role_env[MCP_TIMEOUT_ENV_VAR], source=source,
+            )
+        env_override_readers = sorted(
+            role for role in ENV_OVERRIDE_ROLES
+            if MCP_TIMEOUT_ENV_VAR not in self.role_env_overrides.get(role, {})
+        )
+        if MCP_TIMEOUT_ENV_VAR in self.env_overrides and env_override_readers:
+            source = f"env_overrides (read by {', '.join(env_override_readers)})"
+            routes[source] = parse_mcp_connect_limit_ms(
+                self.env_overrides[MCP_TIMEOUT_ENV_VAR], source=source,
+            )
         require_mcp_connect_limits_below_startup_grace(
-            {role: self.mcp_connect_limit_ms(role) for role in roles},
-            startup_grace_secs=self.timeouts.startup_grace_secs,
+            routes, startup_grace_secs=self.timeouts.startup_grace_secs,
         )
         return self
 
