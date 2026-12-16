@@ -1,0 +1,259 @@
+"""Tests for scripts/legibility/queue_landing.py: a legibility write lands on
+its target's main through that target's merge queue, from a detached
+generation worktree, so the main checkout is never written.
+
+Driven in-process against a real temp git repo with main checked out, over the
+real MCP transport to `FakeEscalationMcp`, with a `FakeMergeQueue` behind it
+that lands for real."""
+from __future__ import annotations
+
+import os
+import subprocess
+
+import pytest
+from config_reload_script_fakes import FakeEscalationMcp, git, init_repo
+from legibility import queue_landing
+from legibility.unlanded import CommitResult
+from merge_queue_fakes import (
+    FakeMergeQueue,
+    assert_no_landing_left_behind,
+    assert_target_checkout_clean,
+    main_tip,
+)
+from retained_deploy_fakes import retained_deploy
+
+pytestmark = [pytest.mark.medium]
+
+PROJECT_ID = 'demo_project'
+CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
+SEED = b'entries: []\n'
+NIGHT = b'entries:\n- id: c1\n'
+MESSAGE = 'legibility: trickle 2026-12-15'
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A target checkout with main checked out, tracking CODEBOOK as SEED."""
+    checkout = init_repo(tmp_path)
+    (checkout / CODEBOOK).parent.mkdir(parents=True)
+    (checkout / CODEBOOK).write_bytes(SEED)
+    git(checkout, 'add', CODEBOOK)
+    git(checkout, 'commit', '-q', '-m', 'seed the codebook')
+    return checkout
+
+
+def _worktrees(repo):
+    return [line.removeprefix('worktree ')
+            for line in git(repo, 'worktree', 'list', '--porcelain').splitlines()
+            if line.startswith('worktree ')]
+
+
+def _land(repo, tree, queue, paths=(CODEBOOK,)):
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        return queue_landing.land(
+            repo, tree, list(paths), MESSAGE, project_id=PROJECT_ID, port=server.port,
+        )
+
+
+# ---------------------------------------------------------------------------
+# (a) The generation tree
+# ---------------------------------------------------------------------------
+
+def test_a_generation_tree_is_a_detached_worktree_of_mains_tip_outside_the_checkout(
+        repo, private_tempdir):
+    base = main_tip(repo)
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        assert isinstance(tree, queue_landing.GenerationTree)
+        assert tree.base_sha == base
+        assert not tree.root.resolve().is_relative_to(repo.resolve())
+        assert str(tree.root) in _worktrees(repo) or str(tree.root.resolve()) in _worktrees(repo)
+        assert git(tree.root, 'rev-parse', 'HEAD').strip() == base
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        assert git(repo, 'status', '--porcelain') == ''
+        root = tree.root
+
+    assert not root.exists()
+    assert len(_worktrees(repo)) == 1
+    assert os.listdir(private_tempdir) == [], 'the generation scratch dir was left behind'
+
+
+def test_a_generation_tree_is_detached(repo, private_tempdir):
+    with queue_landing.open_generation_tree(repo) as tree:
+        detached = subprocess.run(
+            ['git', '-C', str(tree.root), 'symbolic-ref', '-q', 'HEAD'], capture_output=True,
+        ).returncode != 0
+    assert detached, 'the generation tree has a branch checked out'
+
+
+def test_a_generation_tree_is_removed_when_the_body_raises(repo, private_tempdir):
+    with pytest.raises(RuntimeError), queue_landing.open_generation_tree(repo) as tree:
+        root = tree.root
+        raise RuntimeError('the run failed')
+
+    assert not root.exists()
+    assert len(_worktrees(repo)) == 1
+    assert os.listdir(private_tempdir) == []
+
+
+def test_a_repo_without_main_cannot_open_a_generation_tree(tmp_path, private_tempdir):
+    bare = init_repo(tmp_path)
+
+    with pytest.raises(queue_landing.GenerationTreeUnavailable) as raised, \
+            queue_landing.open_generation_tree(bare):
+        pytest.fail('a generation tree opened without a main branch')
+
+    assert raised.value.reason
+    assert os.listdir(private_tempdir) == []
+
+
+# ---------------------------------------------------------------------------
+# (b) A landing through the queue
+# ---------------------------------------------------------------------------
+
+def test_a_changed_codebook_lands_on_main_as_one_commit_through_the_queue(repo, private_tempdir):
+    base = main_tip(repo)
+    queue = FakeMergeQueue(repo, states=['verifying', 'done'])
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        result = _land(repo, tree, queue)
+        assert_target_checkout_clean(repo)
+
+    assert result == CommitResult(ok=True, sha=main_tip(repo), stderr='', attempts=1)
+    assert result.sha == queue.merge_sha
+    assert git(repo, 'show', f'main:{CODEBOOK}').encode() == NIGHT
+    assert (repo / CODEBOOK).read_bytes() == NIGHT
+    (submitted,) = queue.calls_to('merge_request')
+    assert git(repo, 'diff', '--name-only', base, 'main').split() == [CODEBOOK]
+    assert submitted['branch']
+    assert_target_checkout_clean(repo)
+
+
+def test_an_absolute_path_inside_the_tree_is_accepted(repo, private_tempdir):
+    queue = FakeMergeQueue(repo)
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        result = _land(repo, tree, queue, paths=[str(tree.root / CODEBOOK)])
+
+    assert result.ok
+    assert git(repo, 'show', f'main:{CODEBOOK}').encode() == NIGHT
+
+
+def test_a_new_file_in_the_tree_lands(repo, private_tempdir):
+    queue = FakeMergeQueue(repo)
+    record = 'plans/legibility-census-2026-12-15.json'
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / record).parent.mkdir(parents=True)
+        (tree.root / record).write_bytes(b'{}\n')
+        result = _land(repo, tree, queue, paths=[record])
+
+    assert result.ok
+    assert git(repo, 'show', f'main:{record}') == '{}\n'
+
+
+# ---------------------------------------------------------------------------
+# (c) A refused landing
+# ---------------------------------------------------------------------------
+
+def test_a_queue_refusal_returns_a_failed_result_carrying_its_reason(repo, private_tempdir):
+    base = main_tip(repo)
+    queue = FakeMergeQueue(
+        repo, states=['verifying', {'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+    )
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        result = _land(repo, tree, queue)
+
+    assert result.ok is False
+    assert result.sha is None
+    assert result.attempts == 1
+    assert 'not_landed' in result.stderr
+    assert 'verify failed: 2 tests' in result.stderr
+    assert main_tip(repo) == base
+    assert_target_checkout_clean(repo)
+
+
+# ---------------------------------------------------------------------------
+# (d) Unchanged paths
+# ---------------------------------------------------------------------------
+
+def test_an_unchanged_path_is_dropped_from_the_landing(repo, private_tempdir):
+    queue = FakeMergeQueue(repo)
+    other = 'docs/legibility/census-state.json'
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / other).write_bytes(b'{"last": "2026-12-15"}\n')
+        result = _land(repo, tree, queue, paths=[CODEBOOK, other])
+
+    assert result.ok
+    landed = git(repo, 'show', '--name-only', '--format=', result.sha + '^2').split()
+    assert landed == [other]
+
+
+def test_nothing_changed_makes_no_queue_call(repo, private_tempdir):
+    base = main_tip(repo)
+    queue = FakeMergeQueue(repo)
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        result = _land(repo, tree, queue)
+
+    assert result.ok is False
+    assert result.sha is None
+    assert 'nothing to land' in result.stderr
+    assert queue.calls == []
+    assert main_tip(repo) == base
+
+
+# ---------------------------------------------------------------------------
+# (e) An earlier landing still in flight
+# ---------------------------------------------------------------------------
+
+def test_a_retained_deploy_of_the_project_is_in_flight_while_it_may_still_land(
+        repo, private_tempdir):
+    branch, _ = retained_deploy(repo, {CODEBOOK: NIGHT},
+                                label=queue_landing.landing_label(PROJECT_ID))
+    bare = branch.removeprefix('task/')
+
+    live = FakeMergeQueue(repo, states={bare: ['queued']})
+    with FakeEscalationMcp(tool_handlers=live.handlers()) as server:
+        assert queue_landing.in_flight(repo, PROJECT_ID, port=server.port) == (branch,)
+
+    settled = FakeMergeQueue(repo, states={bare: [{'state': 'blocked', 'reason': 'stale'}]})
+    with FakeEscalationMcp(tool_handlers=settled.handlers()) as server:
+        assert queue_landing.in_flight(repo, PROJECT_ID, port=server.port) == ()
+        assert queue_landing.in_flight(repo, PROJECT_ID, port=server.port) == ()
+    assert_no_landing_left_behind(repo)
+
+
+def test_another_projects_deploy_is_not_in_flight_for_this_one(repo, private_tempdir):
+    retained_deploy(repo, {CODEBOOK: NIGHT}, label=queue_landing.landing_label('other'))
+
+    queue = FakeMergeQueue(repo, states={})
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        assert queue_landing.in_flight(repo, PROJECT_ID, port=server.port) == ()
+    assert queue.calls == []
+
+
+# ---------------------------------------------------------------------------
+# (f) One label per project
+# ---------------------------------------------------------------------------
+
+def test_one_landing_label_per_project():
+    assert queue_landing.landing_label(PROJECT_ID) == f'legibility-{PROJECT_ID}'
+    assert queue_landing.landing_label('a') != queue_landing.landing_label('b')
+
+
+def test_a_landing_is_made_on_a_deploy_branch_of_the_projects_label(repo, private_tempdir):
+    queue = FakeMergeQueue(repo)
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        assert _land(repo, tree, queue).ok
+
+    (submitted,) = queue.calls_to('merge_request')
+    assert submitted['branch'].startswith(f'deploy-legibility-{PROJECT_ID}-'), submitted
+    assert queue.branch.startswith(f'task/deploy-legibility-{PROJECT_ID}-')
