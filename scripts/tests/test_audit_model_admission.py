@@ -901,6 +901,40 @@ def test_a_later_merger_runs_discarded_attempt_still_ends_this_runs_window(
     assert outcome.state == 'blocked'
 
 
+def test_a_merge_finalized_before_this_runs_returned_attempt_is_still_its_own(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """The mirror of the test above: this run's window opens at its FIRST attempt.
+
+    That start already closes the earlier merger run's window, so a merge
+    finalized between this run's first and returned attempts belongs to this
+    run, never to no run at all.
+    """
+    save_invocation_attempts(
+        runs_db_path, model='opus', task_id='4377', invocation_id=None, attempts=(
+            (1.0, _at(hours=1), _at(hours=1, minutes=30)),
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-fable', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=25)),
+            (1.5, _at(hours=3), _at(hours=3, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(branch='4377', state='done', merge_sha='d411f107'),
+    )
+
+    [earlier] = audit_model_admission.scan_invocations(runs_db, model='opus', since=APPLY)
+    [run] = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert earlier.merge_outcome is None
+    assert run.started_at == _at(hours=3)
+    assert run.merge_outcome is not None
+    assert run.merge_outcome.merge_sha == 'd411f107'
+
+
 def test_single_shot_runs_without_an_invocation_id_keep_their_own_cost(
     runs_db, runs_db_path, save_invocation_attempts,
 ):

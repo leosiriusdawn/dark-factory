@@ -521,7 +521,11 @@ def scan_invocations(
 
     MERGE OUTCOME, for merger runs, from the `merge_finalized` events inside
     this run's attribution window — see :func:`_merge_outcome` for the window
-    and :func:`_merger_starts_by_task` for the boundary that closes it.
+    and :func:`_merger_starts_by_task` for the boundary that closes it.  The
+    window opens at the run's FIRST attempt completed in the window, not its
+    returned one: that first start is already the boundary closing the
+    previous run's window, so a merge finalized between the two would
+    otherwise belong to no run.
     Matched on task_id ALONE — the producer leaves these events' `role` column
     empty — which is exactly why the window has to do the attributing.  A
     merge finalized at or after *until* is not attributed, so a later re-run
@@ -542,7 +546,12 @@ def scan_invocations(
     returned attempt is not in it. The other fields are the returned
     attempt's: the flat role ceiling bounds one CLI process, every attempt
     is its own process, and the end event is matched from the returned
-    attempt's start.
+    attempt's start. Only the merge window's lower bound is the invocation's,
+    as above.
+
+    The inner select names only the columns the record needs, because its
+    window functions keep SQLite from flattening it and every column it
+    selects is materialised for the sort.
     """
     ceilings = DEFAULT_ROLE_CEILINGS_SECS if role_ceilings_secs is None else role_ceilings_secs
     ends = _by_task(load_events(conn, 'invocation_end', since))
@@ -554,15 +563,19 @@ def scan_invocations(
     key = invocation_key_sql_sync(conn)
     cursor = conn.execute(
         'SELECT task_id, project_id, role, account_name, invocation_cost_usd, '
-        'duration_ms, capped, started_at, completed_at FROM ('
-        f'SELECT *, SUM(cost_usd) OVER (PARTITION BY {key}) AS invocation_cost_usd '
-        f'FROM invocations WHERE model = ? AND {bounds}'
-        f') WHERE {returned} ORDER BY completed_at, id',
+        'duration_ms, capped, started_at, first_started_at, completed_at FROM ('
+        'SELECT id, task_id, project_id, role, account_name, duration_ms, capped, '
+        f'started_at, completed_at, {returned} AS is_returned, '
+        'SUM(cost_usd) OVER invocation AS invocation_cost_usd, '
+        'MIN(started_at) OVER invocation AS first_started_at '
+        f'FROM invocations WHERE model = ? AND {bounds} '
+        f'WINDOW invocation AS (PARTITION BY {key})'
+        ') WHERE is_returned ORDER BY completed_at, id',
         (model, *params),
     )
     records = []
     for (task_id, project_id, role, account_name, cost_usd, duration_ms,
-         capped, started_at, completed_at) in cursor:
+         capped, started_at, first_started_at, completed_at) in cursor:
         end = next(
             (row.payload for row in ends.get(task_id, ())
              if row.role == role and row.timestamp >= started_at),
@@ -577,7 +590,7 @@ def scan_invocations(
             later_starts = merger_starts.get(task_id, ())
             merge = _merge_outcome(
                 merges.get(task_id, ()),
-                after=started_at,
+                after=first_started_at,
                 before=next((s for s in later_starts if s > started_at), None),
             )
         ceiling_secs = ceilings.get(role)
