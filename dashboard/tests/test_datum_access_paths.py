@@ -666,6 +666,44 @@ def test_a_local_or_attribute_named_like_a_read_is_not_a_use():
     assert find_quality_source_uses(source) == []
 
 
+def test_a_read_model_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.quality import done_merge_landings\n'
+        'def tick(conn):\n'
+        '    return done_merge_landings()\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'done_merge_landings')]
+
+
+def test_a_read_model_flake_constructor_reached_through_an_aliased_module_is_a_use():
+    source = (
+        'from shared.runs_read import flake as rf\n'
+        'def tick(ids):\n'
+        '    return rf.flake_verdicts(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'flake_verdicts')]
+
+
+def test_a_read_model_constructor_reached_through_its_dotted_module_path_is_one_use():
+    source = (
+        'import shared.runs_read.quality\n'
+        'def tick(ids):\n'
+        '    return shared.runs_read.quality.review_results(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'review_results')]
+
+
+def test_a_read_model_name_from_another_module_is_not_a_use():
+    source = (
+        'from shared.runs_read.events import done_merge_landings\n'
+        'from elsewhere import flake_verdicts\n'
+        'import shared.runs_read.events as ev\n'
+        'def f(ids):\n'
+        '    return done_merge_landings(), flake_verdicts(ids), ev.review_results(ids)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
 def _real_quality_uses() -> dict[str, list[AccessUse]]:
     return {
         module: find_quality_source_uses(path.read_text())
