@@ -248,6 +248,25 @@ class ShadowCell:
             )
 
 
+@dataclass(frozen=True)
+class ShadowCellInputs:
+    """What a cell was handed at open that production changes while it runs, kept so a re-run after a restart is driven with the same copies."""
+
+    task: dict[str, Any]
+    plan: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.task, Mapping):
+            raise ValueError(
+                f'ShadowCellInputs.task must be a mapping (got {type(self.task).__name__})'
+            )
+        if self.plan is not None and not isinstance(self.plan, Mapping):
+            raise ValueError(
+                'ShadowCellInputs.plan must be None or a mapping '
+                f'(got {type(self.plan).__name__})'
+            )
+
+
 _REASON_REQUIRED_STATES = ', '.join(
     f"'{state.value}'" for state in ShadowCellState if state.requires_reason
 )
@@ -313,9 +332,10 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
 CREATE INDEX IF NOT EXISTS idx_shadow_cells_project_state
     ON shadow_cells(project_id, state);
 
-CREATE TABLE IF NOT EXISTS shadow_cell_plans (
+CREATE TABLE IF NOT EXISTS shadow_cell_inputs (
     cell_id   TEXT PRIMARY KEY REFERENCES shadow_cells(cell_id),
-    plan_json TEXT NOT NULL
+    task_json TEXT NOT NULL,
+    plan_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS shadow_storm (
@@ -1475,12 +1495,12 @@ class RunStore:
     # ------------------------------------------------------------------ #
 
     def insert_shadow_cell(
-        self, cell: ShadowCell, *, plan: Mapping[str, Any] | None = None,
+        self, cell: ShadowCell, *, inputs: ShadowCellInputs | None = None,
     ) -> None:
         """Insert a new cell; an existing ``cell_id`` raises ``sqlite3.IntegrityError``.
 
         A ``parent_cell_id`` must name a stored cell of the same project, task
-        and base, else ``ValueError`` and nothing is written. A *plan* is
+        and base, else ``ValueError`` and nothing is written. *inputs* are
         frozen in the same transaction, so a refused insert writes neither.
         """
         conn = self._connect()
@@ -1491,28 +1511,41 @@ class RunStore:
                 if cell.parent_cell_id is not None:
                     _require_valid_parent(conn, cell)
                 conn.execute(_INSERT_SHADOW_CELL_SQL, _shadow_cell_to_row(cell))
-                if plan is not None:
+                if inputs is not None:
                     conn.execute(
-                        'INSERT INTO shadow_cell_plans (cell_id, plan_json) VALUES (?, ?)',
-                        (cell.cell_id, json.dumps(plan)),
+                        'INSERT INTO shadow_cell_inputs (cell_id, task_json, plan_json) '
+                        'VALUES (?, ?, ?)',
+                        (
+                            cell.cell_id,
+                            json.dumps(inputs.task),
+                            None if inputs.plan is None else json.dumps(inputs.plan),
+                        ),
                     )
         finally:
             conn.close()
 
-    def shadow_cell_plan(self, cell_id: str) -> dict[str, Any] | None:
-        """The plan the cell was handed at open, or ``None`` when none was kept.
+    def shadow_cell_inputs(self, cell_id: str) -> ShadowCellInputs | None:
+        """What the cell was handed at open, or ``None`` when nothing was kept.
 
-        Production's plan for an implementer cell, the candidate's for
-        consequence leg 2: kept so a re-run after a restart runs the same copy.
+        The task record, and production's plan for an implementer cell or the
+        candidate's for consequence leg 2: kept so a re-run after a restart is
+        driven with the same copies.
         """
         conn = self._connect()
         try:
             row = conn.execute(
-                'SELECT plan_json FROM shadow_cell_plans WHERE cell_id = ?', (cell_id,)
+                'SELECT task_json, plan_json FROM shadow_cell_inputs WHERE cell_id = ?',
+                (cell_id,),
             ).fetchone()
         finally:
             conn.close()
-        return None if row is None else json.loads(row[0])
+        if row is None:
+            return None
+        task_json, plan_json = row
+        return ShadowCellInputs(
+            task=json.loads(task_json),
+            plan=None if plan_json is None else json.loads(plan_json),
+        )
 
     def get_shadow_cell(self, cell_id: str) -> ShadowCell | None:
         conn = self._connect()

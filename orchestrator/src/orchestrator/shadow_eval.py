@@ -41,6 +41,7 @@ from orchestrator.run_store import (
     CellChange,
     RunStore,
     ShadowCell,
+    ShadowCellInputs,
     ShadowCellQuery,
     ShadowStormRecord,
 )
@@ -853,7 +854,8 @@ class ShadowCoordinator:
             cell = self._sampled_cell(block, spec, candidate)
             try:
                 await asyncio.to_thread(
-                    self._deps.store.insert_shadow_cell, cell, plan=spec.plan,
+                    self._deps.store.insert_shadow_cell, cell,
+                    inputs=ShadowCellInputs(task=spec.task, plan=spec.plan),
                 )
             except sqlite3.IntegrityError:
                 opening.skips.append((candidate.name, ShadowSkipReason.ALREADY_OPEN))
@@ -1384,11 +1386,10 @@ class ShadowCoordinator:
             candidate = None
         if candidate is None:
             return RerunRefusal.UNKNOWN_CANDIDATE
-        plan = None
-        if cell.shape.requires_plan:
-            plan = await asyncio.to_thread(self._deps.store.shadow_cell_plan, cell.cell_id)
-            if plan is None:
-                return RerunRefusal.PLAN_NOT_KEPT
+        inputs = await asyncio.to_thread(self._deps.store.shadow_cell_inputs, cell.cell_id)
+        plan = None if inputs is None else inputs.plan
+        if cell.shape.requires_plan and plan is None:
+            return RerunRefusal.PLAN_NOT_KEPT
         read = await self._read_live_task(cell.task_id)
         if not isinstance(read, TaskFound):
             return RerunRefusal.TASK_UNREADABLE

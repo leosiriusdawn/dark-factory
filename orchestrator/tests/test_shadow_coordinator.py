@@ -46,7 +46,13 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.run_store import (
+    CellChange,
+    RunStore,
+    ShadowCell,
+    ShadowCellInputs,
+    ShadowCellQuery,
+)
 from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
@@ -732,11 +738,13 @@ class _SecondInsertLocked(RunStore):
         super().__init__(db_path)
         self.inserts = 0
 
-    def insert_shadow_cell(self, cell: ShadowCell, *, plan: dict | None = None) -> None:
+    def insert_shadow_cell(
+        self, cell: ShadowCell, *, inputs: ShadowCellInputs | None = None,
+    ) -> None:
         self.inserts += 1
         if self.inserts == 2:
             raise sqlite3.OperationalError('database is locked')
-        super().insert_shadow_cell(cell, plan=plan)
+        super().insert_shadow_cell(cell, inputs=inputs)
 
 
 @pytest.mark.asyncio

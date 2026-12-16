@@ -32,7 +32,7 @@ from shared.psi import PsiSample
 
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.event_store import EventType
-from orchestrator.run_store import ShadowCell, ShadowCellQuery
+from orchestrator.run_store import ShadowCell, ShadowCellInputs, ShadowCellQuery
 from orchestrator.shadow_eval import EXPIRE_BATCH_LIMIT, ExpireSweep, RestartSweep
 from orchestrator.shadow_types import (
     CostBasis,
@@ -187,7 +187,9 @@ async def test_a_held_cell_of_a_gone_run_opened_with_no_kept_plan_is_lost(rig, r
 
 @pytest.mark.asyncio
 async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_rows):
-    rig.store.insert_shadow_cell(_orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun'), plan=_PLAN_A)
+    rig.store.insert_shadow_cell(
+        _orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun'), inputs=_kept('rerun'),
+    )
     rig.reader.tasks['rerun'] = make_task('rerun')
 
     await rig.coordinator.reconcile_on_start()
@@ -200,7 +202,7 @@ async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_r
 @pytest.mark.asyncio
 async def test_after_reconcile_only_this_run_holds_cells(rig, restart_rows):
     rerunnable = _orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun')
-    rig.store.insert_shadow_cell(rerunnable, plan=_PLAN_A)
+    rig.store.insert_shadow_cell(rerunnable, inputs=_kept(rerunnable.task_id))
     rig.reader.tasks['rerun'] = make_task('rerun')
 
     sweep = await rig.coordinator.reconcile_on_start()
@@ -234,6 +236,13 @@ _PLAN_LIVE = {
     'steps': [{'id': 'step-1', 'type': 'impl', 'status': 'done', 'description': 'moved on'}],
     'prerequisites': [],
 }
+
+
+def _kept(task_id: str, plan: dict | None = _PLAN_A) -> ShadowCellInputs:
+    """What a cell of *task_id* was handed at open, as the store keeps it."""
+    return ShadowCellInputs(task=make_task(task_id), plan=plan)
+
+
 _SEEDED_BASE = 'b' * 40
 _DEAD_WORKTREE = Path('/tmp/eval-worktrees/shadow_5387_dead/attempt-1')
 
@@ -275,7 +284,7 @@ def _orphan(
 @pytest.mark.asyncio
 async def test_a_hard_killed_cell_re_runs_from_scratch_on_its_frozen_plan(rig):
     orphan = _orphan(rig)
-    rig.store.insert_shadow_cell(orphan, plan=_PLAN_A)
+    rig.store.insert_shadow_cell(orphan, inputs=_kept(orphan.task_id))
     rig.reader.tasks['5387'] = make_task('5387')
     rig.plans.plans['5387'] = _PLAN_LIVE
 
@@ -331,7 +340,7 @@ async def test_a_re_run_settles_at_once_against_a_landing_made_while_it_was_inte
 @pytest.mark.asyncio
 async def test_a_second_reconcile_re_runs_nothing(rig):
     orphan = _orphan(rig)
-    rig.store.insert_shadow_cell(orphan, plan=_PLAN_A)
+    rig.store.insert_shadow_cell(orphan, inputs=_kept(orphan.task_id))
     rig.reader.tasks['5387'] = make_task('5387')
     await rig.coordinator.reconcile_on_start()
     await rig.coordinator.join()
@@ -349,7 +358,7 @@ async def test_a_second_reconcile_re_runs_nothing(rig):
 def _rerunnable(rig: CoordinatorRig, **overrides) -> ShadowCell:
     """Store a re-runnable orphan: its plan kept, its task readable, its candidate known."""
     cell = _orphan(rig, **overrides)
-    rig.store.insert_shadow_cell(cell, plan=_PLAN_A)
+    rig.store.insert_shadow_cell(cell, inputs=_kept(cell.task_id))
     rig.reader.tasks[cell.task_id] = make_task(cell.task_id)
     return cell
 
@@ -392,7 +401,7 @@ def _no_plan(rig: CoordinatorRig) -> ShadowCell:
 
 def _task_gone(rig: CoordinatorRig) -> ShadowCell:
     cell = _orphan(rig)
-    rig.store.insert_shadow_cell(cell, plan=_PLAN_A)
+    rig.store.insert_shadow_cell(cell, inputs=_kept(cell.task_id))
     return cell
 
 
