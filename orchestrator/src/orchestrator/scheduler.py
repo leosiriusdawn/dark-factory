@@ -1579,10 +1579,6 @@ def _row_declared_file_set(task: Mapping[str, Any]) -> frozenset[str]:
     return _declared_file_set(_row_files(task))
 
 
-#: The metadata keys a landing ends: Scheduler._reset_landing_scoped_metadata resets them.
-_LANDING_SCOPED_KEYS: tuple[str, ...] = (MERGE_REJOIN_METADATA_KEY, MERGE_CARRIER_HOLD_KEY)
-
-
 def _landing_scoped_reset(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """The one metadata update that resets what a landing ends; empty when nothing needs it."""
     reset: dict[str, Any] = {}
@@ -3020,7 +3016,7 @@ class Scheduler:
         except Exception:
             logger.warning(
                 'Task %s is done, but resetting its landing-scoped metadata %s raised',
-                task_id, sorted(reset or _LANDING_SCOPED_KEYS), exc_info=True,
+                task_id, sorted(reset) or '(row unread)', exc_info=True,
             )
             return
         if not written:
