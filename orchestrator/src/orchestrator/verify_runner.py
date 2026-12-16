@@ -3991,6 +3991,13 @@ class DriftCheckResult:
                    category, so '' never means "missing".  A non-empty value such
                    as 'merge_flake_suppressed' marks an arm whose verdict came
                    from a sentinel path rather than a clean first-pass run.
+    local_failing_names / remote_failing_names:
+                   The tests each FIRST run failed (drift_conclusion.DriftLegRun
+                   .failing_names): () when that leg passed or nothing was
+                   compared; None when the leg failed and named no test.
+    local_archive_paths / remote_archive_paths:
+                   Each first run's archived logs on this host; () when it
+                   archived nothing or nothing was compared.
     escalated:     True when a new divergence escalation was submitted.
     reason:        Why a NO_RESULT outcome concluded nothing; None otherwise.
     """
@@ -4003,6 +4010,10 @@ class DriftCheckResult:
     # remote_category) -- the sibling record of the same two-arm comparison.
     local_category: str = ''
     remote_category: str = ''
+    local_failing_names: tuple[str, ...] | None = ()
+    remote_failing_names: tuple[str, ...] | None = ()
+    local_archive_paths: tuple[str, ...] = ()
+    remote_archive_paths: tuple[str, ...] = ()
     escalated: bool = False
     reason: NoResultReason | None = None
 
@@ -4089,9 +4100,10 @@ def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any
         return data
     local, remote = finding.local, finding.remote
     assert local is not None and remote is not None
-    # verdict_parity_ok's drift-detective payload, unchanged.  Both *_category
-    # keys are emitted UNCONDITIONALLY ('' for a clean arm) so a consumer never
-    # has to tell an absent key apart from a clean result.
+    # verdict_parity_ok's drift-detective payload.  Every per-arm key is
+    # emitted UNCONDITIONALLY ('' / [] for a clean arm; failing names None for
+    # a red arm that named no test) so a consumer never has to tell an absent
+    # key apart from a clean result.
     return {
         'merge_sha': finding.merge_sha,
         'local_runner': local.host,
@@ -4099,7 +4111,15 @@ def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any
         'passed': local.passed,
         'local_category': local.category,
         'remote_category': remote.category,
+        'local_failing_names': _names_wire(local.failing_names),
+        'remote_failing_names': _names_wire(remote.failing_names),
+        'local_archive_paths': list(local.archive_paths),
+        'remote_archive_paths': list(remote.archive_paths),
     }
+
+
+def _names_wire(names: tuple[str, ...] | None) -> list[str] | None:
+    return None if names is None else list(names)
 
 
 def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
@@ -4118,6 +4138,10 @@ def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
         remote_passed=remote.passed,
         local_category=local.category,
         remote_category=remote.category,
+        local_failing_names=local.failing_names,
+        remote_failing_names=remote.failing_names,
+        local_archive_paths=local.archive_paths,
+        remote_archive_paths=remote.archive_paths,
         escalated=escalated,
     )
 
@@ -4180,9 +4204,10 @@ class DriftDetector:
         because its sibling failed; an unexpected leg exception is raised once
         both legs have ended.
 
-        Side-effects, None-safe: one outcome event (verdict_parity_ok keeps its
+        Side-effects, None-safe: one outcome event (verdict_parity_ok carries
         {merge_sha, local_runner, remote_runner, passed, local_category,
-        remote_category} payload; drift_check_* carry
+        remote_category, local_failing_names, remote_failing_names,
+        local_archive_paths, remote_archive_paths}; drift_check_* carry
         DriftFinding.event_data), and on DIVERGED alone the dedup'd L1
         escalation.  No eligible remote or a RunnerUnavailable leg is
         NO_RESULT; a remote RunnerUnavailable is also reported through
