@@ -264,6 +264,7 @@ from fused_memory.server.task_facts_reply import (
     written_task_facts,
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
+from fused_memory.server.tool_schema_cache import SchemaCachingFastMCP
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
 from fused_memory.server.topic_ordinal import (
     TOPIC_ORDINAL_ACK_KEY,
@@ -1548,7 +1549,7 @@ def create_mcp_server(
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
-    mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
+    mcp = SchemaCachingFastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
     _read_deadline = (
         read_deadline if read_deadline is not None else ReadDeadline.from_config(ServerConfig())
     )

@@ -44,6 +44,7 @@ from fused_memory.topic_slug import (
     TOPIC_SLUG_RE,
     is_valid_topic_slug,
 )
+from fused_memory.utils.safe_yaml import SAFE_YAML_LOADER
 
 # Config path used when the ``CONFIG_PATH`` env var is unset. Single-sourced here
 # so both ``settings_customise_sources`` (the actual loader) and the reload_config
@@ -129,8 +130,10 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
             return {}
         try:
             with open(self.config_path, encoding='utf-8') as f:
-                raw_config = yaml.safe_load(f) or {}
-        except (yaml.YAMLError, OSError) as e:
+                raw_config = yaml.load(f, Loader=SAFE_YAML_LOADER) or {}
+        # Bytes that are not UTF-8 fail in the text handle's codec, before YAML
+        # sees them, as a UnicodeDecodeError: neither a YAMLError nor an OSError.
+        except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             raise RuntimeError(f'Failed to load configuration from {self.config_path}: {e}') from e
         if isinstance(raw_config, dict) and PROVENANCE_FIELD in raw_config:
             raise _provenance_forged(str(self.config_path))
