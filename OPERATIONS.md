@@ -2751,6 +2751,8 @@ these owners:
 - a live claimant holds it (`claimant_run_id` with a heartbeat inside
   `claimant_liveness_ttl_secs`);
 - an open escalation pins it;
+- it carries a carrier hold, `metadata.merge_carrier_hold: true` (task
+  13019). Only the literal `true` holds;
 - a peer of its declared train (`metadata.train`) is still active in any
   other non-terminal status (`pending`, `in-progress`, `blocked`,
   `infra-hold`, …), or is itself held.
@@ -2795,10 +2797,37 @@ failure:
   you resolve it. Inspect the branch against main, settle the member's status
   by hand, then close the escalation.
 
+**A carrier is marked done when its request lands (task 13019).** No
+workflow awaits a request submitted with `merge_request`. The merge lane
+therefore reports each such single request that settles on main, and the
+harness writes the done itself as the request settles
+(`orchestrator/src/orchestrator/carrier_landing.py::CarrierLandingCloser`).
+It acts only on a task that is still `merge-deferred` and that no workflow
+holds:
+
+- **The lane landed it** → `done`, provenance kind `merged`, at the commit
+  the lane advanced main to. This holds for a rebased landing too.
+- **The lane found it already landed** → `done`, provenance kind
+  `found_on_main`, at the commit on main that patch-id evidence attributes
+  the work to. An unattributable landing files a
+  `provenance_unattributed` escalation instead, and the task stays parked.
+  One example is a branch fast-forwarded onto main whose commits cite no
+  task.
+
+Neither write files a `merge_deferred_abandoned` record. A done task is not
+`merge-deferred`, so the sweep never lists it.
+
+One gap: if a carrier's branch tip is already on main when you submit it,
+`merge_request` answers `already_merged` at the door and never enqueues it.
+The closer never sees that carrier, so stamp it done by hand.
+
 **Holding a member during a hand-carry.** `merge-deferred` is no longer a
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
 To keep the sweep off a member you are carrying by hand, do one of these:
 
+- set `metadata.merge_carrier_hold: true` with `update_task`, and set it to
+  `false` to release the member. `Scheduler.mark_done` resets it to `false`
+  when the task goes done, so a landed carrier never keeps it;
 - set a live claimant with `set_task_claimant` and keep its heartbeat fresh;
 - keep a non-`info` escalation at L1 or above open on it. An `info` record
   never pins, and neither does an L0 whose filing incarnation is dead.
@@ -2806,7 +2835,8 @@ To keep the sweep off a member you are carrying by hand, do one of these:
 A carrier walked to `merge-deferred` and submitted with `merge_request` is
 held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
-a train that derailed). Re-read the task after any non-landed outcome.
+a train that derailed). A carrier hold covers that gap as well. Re-read the
+task after any non-landed outcome.
 
 ### Restart rejoin: a recovered merge request that failed fixably (task 10216)
 
