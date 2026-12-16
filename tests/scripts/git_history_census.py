@@ -289,43 +289,62 @@ def imported_module_stems(tree: ast.Module) -> frozenset[str]:
 
 # ─── The text prefilter ─────────────────────────────────────────────────────
 
-_GIT_OR_MARKER_NAMES = ('git', MARKER)
+_GIT_ENDING_A_NAME = re.compile(r'git(?![A-Za-z0-9_])')
 _ESCAPE_SPELLING_A_LETTER_OF_GIT = re.compile(
-    r'\\(?:x6[79]|x74|u00(?:6[79]|74)|U000000(?:6[79]|74)|1(?:47|51)|164|N|\r|\n)'
+    r'\\(?:x6[79]|x74|u00(?:6[79]|74)|U000000(?:6[79]|74)|1(?:47|51)|164|N)'
 )
-_BETWEEN_ADJACENT_LITERALS = r"""['"](?:[\s'"rRuUfF]|\\\n|#[^\n]*)*['"]"""
-_GIT_SPLIT_ACROSS_ADJACENT_LITERALS = re.compile(
-    f'g{_BETWEEN_ADJACENT_LITERALS}it'
-    f'|gi{_BETWEEN_ADJACENT_LITERALS}t'
-    f'|g{_BETWEEN_ADJACENT_LITERALS}i{_BETWEEN_ADJACENT_LITERALS}t'
+_LINE_CONTINUATION = r'\\(?:\r\n?|\n)'
+_BETWEEN_ADJACENT_LITERALS = rf"""['"](?:[\s'"rRuUfF]|{_LINE_CONTINUATION}|#[^\r\n]*+)*['"]"""
+_GAP_BETWEEN_LETTERS = (
+    f'(?:(?:{_LINE_CONTINUATION})+(?:{_BETWEEN_ADJACENT_LITERALS}(?:{_LINE_CONTINUATION})*)?'
+    f'|{_BETWEEN_ADJACENT_LITERALS}(?:{_LINE_CONTINUATION})*)'
 )
+_GIT_WITH_ITS_LETTERS_SPLIT = re.compile(
+    f'g{_GAP_BETWEEN_LETTERS}i(?:{_GAP_BETWEEN_LETTERS})?t|gi{_GAP_BETWEEN_LETTERS}t'
+)
+
+
+def _holds_as_written_or_normalised(source: str, holds: Callable[[str], bool]) -> bool:
+    """Whether *holds* is true of *source* as written or as the parser compares identifiers (NFKC).
+
+    The NFKC form is computed at most once, and only for text it changes.
+    """
+    return holds(source) or (
+        not source.isascii()
+        and not unicodedata.is_normalized('NFKC', source)
+        and holds(unicodedata.normalize('NFKC', source))
+    )
 
 
 def _mentions_any(source: str, words: Iterable[str]) -> bool:
     """Whether a word is in *source* as written or as the parser compares identifiers (NFKC)."""
     words = tuple(words)
-    if any(word in source for word in words):
-        return True
-    return not source.isascii() and any(
-        word in unicodedata.normalize('NFKC', source) for word in words
-    )
+    return _holds_as_written_or_normalised(source, lambda text: any(word in text for word in words))
+
+
+def _names_git_or_the_marker(text: str) -> bool:
+    return MARKER in text or _GIT_ENDING_A_NAME.search(text) is not None
 
 
 def may_hold_a_history_call_or_marker(source: str) -> bool:
     """False proves :func:`history_calls` and :func:`applied_marker_names` find nothing in *source*.
 
-    Every detected call needs the word ``git`` (an argv's first element, a helper callee
-    ``git``/``*_git``, a shelled ``git log ...`` string) and every marker the name
-    :data:`MARKER`, which contains it. A callee or marker is an identifier, so the word is
-    in the NFKC-normalised text. A string constant is not normalised but can be written
-    without the contiguous word: through an escape that spells one of its letters
-    (``'\\x67it'``), a backslash-newline continuation, or adjacent literals (``'g' 'it'``).
-    Each such form admits the file, so the filter only ever over-admits.
+    Every marker is an identifier naming :data:`MARKER`. Every detected call needs ``git``
+    to end where a name ends, in the text the detector reads: an argv's first element is
+    exactly ``'git'``, a helper callee is ``git``, ``_git`` or ``*_git``, and a shelled
+    string has ``git`` then a space. An identifier and a string value both continue
+    through an ASCII letter, digit or underscore, so a contiguous ``git`` followed by one
+    (``git_ops``, ``github``) is never a detection. Identifiers are compared NFKC-normalised,
+    so both forms are searched. A string constant is not normalised, and can spell ``git``
+    without its contiguous letters: through an escape for one letter (``'\\x67it'``), or
+    a break between letters that its value does not keep, a backslash-newline continuation
+    or adjacent literals (``'g' 'it'``). Each such form admits the file, so the filter only
+    ever over-admits.
     """
     return (
-        _mentions_any(source, _GIT_OR_MARKER_NAMES)
+        _holds_as_written_or_normalised(source, _names_git_or_the_marker)
         or _ESCAPE_SPELLING_A_LETTER_OF_GIT.search(source) is not None
-        or _GIT_SPLIT_ACROSS_ADJACENT_LITERALS.search(source) is not None
+        or _GIT_WITH_ITS_LETTERS_SPLIT.search(source) is not None
     )
 
 
