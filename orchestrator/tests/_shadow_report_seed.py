@@ -332,6 +332,10 @@ def seed_architect_cell(
     return seeded
 
 
+COST_PER_OUTCOME_KEYS = frozenset({'usd_per_outcome', 'usd_imputed', 'credits_per_outcome', 'cost_basis'})
+"""The keys of a CostPerOutcome's machine form, as every shadow view carries it."""
+
+
 def architect_rows(text: str) -> list[dict[str, str]]:
     """The architect section's rows, each keyed by its header's column names."""
     return section_rows(text, ARCHITECT_TITLE)
