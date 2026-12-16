@@ -9623,11 +9623,11 @@ class GitOps:
         orchestrator/src/orchestrator/harness.py::Harness._sweep_orphaned_transcripts
         rather than deleted unarchived.
         """
+        # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
+        await skip_worktree.clear_skip_worktree(_run, lane_dir)
         # -f (force) discards local modifications to tracked files before the
         # branch switch — required when the lane is being reused from a prior
         # task that left uncommitted work.  -B creates or resets the branch.
-        # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
-        await skip_worktree.clear_skip_worktree(_run, lane_dir)
         rc, _, err = await _run(
             ['git', 'checkout', '-f', '-B', full_branch, target_commit],
             cwd=lane_dir,
