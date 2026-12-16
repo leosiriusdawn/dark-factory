@@ -9,6 +9,7 @@ the filing rather than letting it through unheld.
 
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import tomllib
 from collections.abc import Collection, Iterable, Mapping
@@ -167,7 +168,8 @@ async def path_hold_kwargs(
     files = extract_files(fields)
     if fields.get(rule.release_key) or not files:
         return dict(kwargs)
-    if not matches_held_path(files, held_paths(project_root, rule.paths_file), project_root=project_root):
+    listed = await asyncio.to_thread(held_paths, project_root, rule.paths_file)
+    if not matches_held_path(files, listed, project_root=project_root):
         return dict(kwargs)
     try:
         holder = await tm.get_task(str(rule.holder), project_root)
