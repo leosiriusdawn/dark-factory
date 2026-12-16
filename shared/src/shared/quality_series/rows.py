@@ -13,15 +13,14 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from itertools import groupby
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Generic, TypeVar
 
-from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.git_lines import (
     GitObjectMissing,
     GitTimeout,
@@ -29,7 +28,25 @@ from shared.quality_series.git_lines import (
     ModuleLines,
     landed_lines,
 )
-from shared.quality_series.landings import Landing, parse_utc
+from shared.quality_series.landings import Landing
+from shared.runs_read.flake import first_flake_observed_at, flake_verdicts
+from shared.runs_read.quality import (
+    AttemptCost,
+    DispatchResult,
+    dispatch_results,
+    first_categorised_block_at,
+    first_invocation_started_at,
+    first_merge_verify_at,
+    first_review_completed_at,
+    first_turns_report_at,
+    invocation_attempt_costs,
+    invocation_turns,
+    merge_verify_results,
+    post_merge_rejections,
+    returned_invocations,
+    review_results,
+)
+from shared.runs_read.query import run_query
 
 __all__ = [
     'FIRST_UNIT_GIT_FLOOR_S',
@@ -74,27 +91,15 @@ class SourceEpochs:
     invocations: datetime | None
 
 
-_EPOCH_SQL = {
-    # The first categorised block of any category, so a project that never had a post-merge
-    # rejection reads 0 rejections per landing, not unknown.
-    'rejections': "SELECT MIN(timestamp) FROM events WHERE event_type = 'merge_blocked'"
-                  " AND json_extract(data, '$.category') IS NOT NULL",
-    'merge_verify': "SELECT MIN(timestamp) FROM events WHERE event_type = 'merge_verify'",
-    'review_completed': "SELECT MIN(timestamp) FROM events WHERE event_type = 'review_completed'",
-    'flake_occurrence': 'SELECT MIN(observed_at) FROM flake_occurrence',
-    'invocation_turns': "SELECT MIN(timestamp) FROM events WHERE event_type = 'invocation_end'"
-                        " AND json_extract(data, '$.turns') IS NOT NULL",
-    'invocations': 'SELECT MIN(started_at) FROM invocations',
-}
-
-
-def _first_time(conn: sqlite3.Connection, sql: str) -> datetime | None:
-    first = conn.execute(sql).fetchone()[0]
-    return None if first is None else parse_utc(first)
-
-
 def _read_epochs(conn: sqlite3.Connection) -> SourceEpochs:
-    return SourceEpochs(**{source: _first_time(conn, sql) for source, sql in _EPOCH_SQL.items()})
+    return SourceEpochs(
+        rejections=run_query(conn, first_categorised_block_at()),
+        merge_verify=run_query(conn, first_merge_verify_at()),
+        review_completed=run_query(conn, first_review_completed_at()),
+        flake_occurrence=run_query(conn, first_flake_observed_at()),
+        invocation_turns=run_query(conn, first_turns_report_at()),
+        invocations=run_query(conn, first_invocation_started_at()),
+    )
 
 
 def _covers(epoch: datetime | None, landing: Landing) -> bool:
@@ -254,73 +259,12 @@ class _Timeline(Generic[T]):
         return self._values[index] if index < len(self._values) else None
 
 
-_CHUNK = 500
-
-
-def _chunks(task_ids: Sequence[str]) -> Iterator[Sequence[str]]:
-    for start in range(0, len(task_ids), _CHUNK):
-        yield task_ids[start:start + _CHUNK]
-
-
-def _timelines(
-    conn: sqlite3.Connection,
-    sql: str,
-    task_ids: Sequence[str],
-    value: Callable[[tuple[Any, ...]], T],
-) -> dict[str, _Timeline[T]]:
-    """Rows of ``sql`` (selecting task_id, timestamp, then value columns) per task id.
-
-    ``sql`` ends in ``task_id IN ({})``, filled with one placeholder per id of each chunk.
-    """
+def _timelines(entries: Iterable[tuple[str, datetime, T]]) -> dict[str, _Timeline[T]]:
+    """(task_id, time, value) entries, in read order, as one timeline per task id."""
     by_task: dict[str, list[tuple[datetime, T]]] = {}
-    for chunk in _chunks(task_ids):
-        query = sql.format(', '.join('?' for _ in chunk))
-        for row in conn.execute(query, tuple(chunk)):
-            by_task.setdefault(str(row[0]), []).append((parse_utc(row[1]), value(row[2:])))
+    for task_id, at, value in entries:
+        by_task.setdefault(task_id, []).append((at, value))
     return {task_id: _Timeline(timed) for task_id, timed in by_task.items()}
-
-
-_REJECTIONS_SQL = """
-SELECT task_id, timestamp FROM events
- WHERE event_type = 'merge_blocked' AND json_extract(data, '$.category') = 'post_merge_verify'
-   AND task_id IN ({})
-"""
-_VERIFY_SQL = """
-SELECT task_id, timestamp, json_extract(data, '$.passed') FROM events
- WHERE event_type = 'merge_verify' AND task_id IN ({})
-"""
-_REVIEW_SQL = """
-SELECT task_id, timestamp, json_extract(data, '$.cycle'),
-       json_extract(data, '$.has_blocking_issues')
-  FROM events
- WHERE event_type = 'review_completed' AND task_id IN ({})
-"""
-_FLAKE_SQL = 'SELECT task_id, observed_at, verdict FROM flake_occurrence WHERE task_id IN ({})'
-# {returned}: shared/src/shared/invocation_attempts.py, filled per store like charter_column.
-_INVOCATIONS_SQL = (
-    'SELECT task_id, started_at, role, cost_usd, {returned} FROM invocations '
-    'WHERE task_id IN ({{}})'
-)
-_TURNS_SQL = f"""
-SELECT task_id, timestamp, json_extract(data, '$.turns'), json_extract(data, '$.capped_reason')
-  FROM events
- WHERE event_type = 'invocation_end'
-   AND role IN ({', '.join(repr(role) for role in IMPLEMENTER_CLASS_ROLES)})
-   AND json_extract(data, '$.turns') IS NOT NULL
-   AND task_id IN ({{}})
-"""
-_DISPATCH_SQL = """
-SELECT task_id, completed_at, outcome, execute_iterations FROM task_results
- WHERE completed_at IS NOT NULL AND completed_at != '' AND task_id IN ({})
-"""
-_CHARTER_SQL = """
-SELECT task_id, completed_at, task_id, {charter_column}, block_reason FROM task_results
- WHERE completed_at IS NOT NULL AND completed_at != '' AND task_id IN ({{}})
-"""
-
-
-def _has_charter_column(conn: sqlite3.Connection) -> bool:
-    return any(row[1] == 'charter_class' for row in conn.execute('PRAGMA table_info(task_results)'))
 
 
 @dataclass(frozen=True)
@@ -329,8 +273,8 @@ class _Charter:
     source: CharterClassSource
 
 
-def _charter(values: tuple[Any, ...]) -> _Charter | None:
-    task_id, column, block_reason = values
+def _charter(result: DispatchResult) -> _Charter | None:
+    task_id, column, block_reason = result.task_id, result.charter_class, result.block_reason
     if column is not None:
         try:
             return _Charter(CharterClass(column), CharterClassSource.CHARTER_CLASS)
@@ -372,15 +316,6 @@ class _Review:
 
 
 @dataclass(frozen=True)
-class _Invocation:
-    """One attempt; ``returned`` marks the one that stands for its invocation."""
-
-    role: str
-    cost_usd: float
-    returned: bool
-
-
-@dataclass(frozen=True)
 class _Turns:
     turns: int
     capped: bool
@@ -395,33 +330,49 @@ class _Sources:
     verifies: dict[str, _Timeline[bool]]
     reviews: dict[str, _Timeline[_Review]]
     flakes: dict[str, _Timeline[str]]
-    invocations: dict[str, _Timeline[_Invocation]]
+    attempt_costs: dict[str, _Timeline[AttemptCost]]
+    returned_roles: dict[str, _Timeline[str]]
     turns: dict[str, _Timeline[_Turns]]
     dispatches: dict[str, _Timeline[_Dispatch]]
     charters: dict[str, _Timeline[_Charter | None]]
 
     @classmethod
     def load(cls, conn: sqlite3.Connection, task_ids: Sequence[str]) -> _Sources:
+        dispatches = run_query(conn, dispatch_results(task_ids))
         return cls(
             epochs=_read_epochs(conn),
-            rejections=_timelines(conn, _REJECTIONS_SQL, task_ids, lambda _: True),
-            verifies=_timelines(conn, _VERIFY_SQL, task_ids, lambda v: bool(v[0])),
-            reviews=_timelines(conn, _REVIEW_SQL, task_ids,
-                               lambda v: _Review(int(v[0]), bool(v[1]))),
-            flakes=_timelines(conn, _FLAKE_SQL, task_ids, lambda v: str(v[0])),
-            invocations=_timelines(
-                conn, _INVOCATIONS_SQL.format(returned=returned_attempt_sql_sync(conn)), task_ids,
-                lambda v: _Invocation(str(v[0]), float(v[1]), bool(v[2])),
+            rejections=_timelines(
+                (r.task_id, r.at, True) for r in run_query(conn, post_merge_rejections(task_ids))
             ),
-            turns=_timelines(conn, _TURNS_SQL, task_ids,
-                             lambda v: _Turns(int(v[0]), v[1] == TURNS_CAP_REASON)),
+            verifies=_timelines(
+                (r.task_id, r.at, r.passed) for r in run_query(conn, merge_verify_results(task_ids))
+            ),
+            reviews=_timelines(
+                (r.task_id, r.at, _Review(r.cycle, r.blocking))
+                for r in run_query(conn, review_results(task_ids))
+            ),
+            flakes=_timelines(
+                (r.task_id, r.observed_at, r.verdict)
+                for r in run_query(conn, flake_verdicts(task_ids))
+            ),
+            attempt_costs=_timelines(
+                (r.task_id, r.started_at, r)
+                for r in run_query(conn, invocation_attempt_costs(task_ids))
+            ),
+            returned_roles=_timelines(
+                (r.task_id, r.started_at, r.role)
+                for r in run_query(conn, returned_invocations(task_ids))
+            ),
+            turns=_timelines(
+                (r.task_id, r.at, _Turns(r.turns, r.capped_reason == TURNS_CAP_REASON))
+                for r in run_query(conn, invocation_turns(task_ids, roles=IMPLEMENTER_CLASS_ROLES))
+            ),
             dispatches=_timelines(
-                conn, _DISPATCH_SQL, task_ids,
-                lambda v: _Dispatch(v[0] == DISPATCH_DONE_OUTCOME, int(v[1] or 0)),
+                (r.task_id, r.completed_at,
+                 _Dispatch(r.outcome == DISPATCH_DONE_OUTCOME, int(r.execute_iterations or 0)))
+                for r in dispatches
             ),
-            charters=_timelines(conn, _CHARTER_SQL.format(
-                charter_column='charter_class' if _has_charter_column(conn) else 'NULL',
-            ), task_ids, _charter),
+            charters=_timelines((r.task_id, r.completed_at, _charter(r)) for r in dispatches),
         )
 
 
@@ -473,7 +424,7 @@ def _outcomes(sources: _Sources, unit: _UnitOutcomes, landing: Landing) -> Outco
     )
 
 
-def _usd_by_role(invocations: list[_Invocation]) -> tuple[tuple[str, float], ...]:
+def _usd_by_role(invocations: list[AttemptCost]) -> tuple[tuple[str, float], ...]:
     by_role: dict[str, float] = {}
     for invocation in invocations:
         by_role[invocation.role] = by_role.get(invocation.role, 0.0) + invocation.cost_usd
@@ -535,13 +486,15 @@ def _cost(
     sources: _Sources, landing: Landing, repo: str | os.PathLike[str], lines: LandedLines | None
 ) -> Cost:
     epochs = sources.epochs
-    invocations = (_window(sources.invocations, landing)
+    invocations = (_window(sources.attempt_costs, landing)
                    if _covers(epochs.invocations, landing) else [])
+    returned_roles = (_window(sources.returned_roles, landing)
+                      if _covers(epochs.invocations, landing) else [])
     turns = (_window(sources.turns, landing)
              if _covers(epochs.invocation_turns, landing) else [])
     dispatches = _landing_dispatches(sources, landing)
     by_role = _usd_by_role(invocations)
-    implementer = sum(1 for i in invocations if i.returned and i.role in IMPLEMENTER_CLASS_ROLES)
+    implementer = sum(1 for role in returned_roles if role in IMPLEMENTER_CLASS_ROLES)
     review_rounds, review_rounds_source = _review_rounds(sources, landing, repo)
     charter = _charter_class(sources, landing)
     return Cost(
