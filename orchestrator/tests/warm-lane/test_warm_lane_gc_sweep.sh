@@ -5,7 +5,9 @@
 # Blocks:
 #   A — CLI guard: --help exits 0 and prints usage; unknown flag exits 2; a
 #         MISSING sibling scripts/lib_live_refs.sh fails LOUD with exit 2
-#         (wiring error) before argv is parsed (task 5572 review)
+#         (wiring error) before argv is parsed (task 5572 review); --help
+#         renders the retired worktrees env names from the lib's
+#         WARM_LANE_WORKTREES_RETIRED array (A5, task 14277)
 #   B — fail-open: non-existent --mount dir → exit 0, warn on stderr, gc-script NOT invoked
 #   C — happy path: existing --mount dir → exit 0, gc-script invoked as
 #         reclaim --mount <dir>
@@ -289,6 +291,30 @@ assert "A4: missing sibling lib_live_refs.sh exits 2 (wiring error, not runtime 
     test "$A4_RC" -eq 2
 assert "A4: stderr names the missing library (fail LOUD, not silent)" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_live_refs.sh not found"' _ "$A4_ERR"
+
+# A5 (task 14277 review, dark-factory-native): mirrors test_warm_lane_gc.sh's
+# A14. --help's exit-2 entry renders the retired worktrees env names from
+# WARM_LANE_WORKTREES_RETIRED in scripts/lib_warm_lane_worktrees.sh, the list's
+# one home. The copy stages both libs and appends a made-up fifth name to the
+# copied lib's array: --help must name it.
+A5_DIR="$(mktemp -d /tmp/test-gc-sweep-a5-XXXXXX)"
+_TMPDIRS+=("$A5_DIR")
+cp "$SCRIPT" "$A5_DIR/warm-lane-gc-sweep.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
+    "$A5_DIR/"
+printf '%s\n' 'WARM_LANE_WORKTREES_RETIRED+=(DF_TEST_A5_RETIRED_PROBE)' \
+    >> "$A5_DIR/lib_warm_lane_worktrees.sh"
+A5_RC=0
+A5_ERR="$(bash "$A5_DIR/warm-lane-gc-sweep.sh" --help 2>&1 >/dev/null)" || A5_RC=$?
+assert "A5: --help exits 0 with a fifth retired name in the lib's array" \
+    test "$A5_RC" -eq 0
+assert "A5: --help names a retired name added only to the lib's array" \
+    bash -c 'printf "%s\n" "$1" | grep -qF DF_TEST_A5_RETIRED_PROBE' _ "$A5_ERR"
+assert "A5: --help names every retired name in the shipped lib's array" \
+    bash -c 'source "$2/lib_warm_lane_worktrees.sh" || exit 1
+             for n in "${WARM_LANE_WORKTREES_RETIRED[@]}"; do
+                 printf "%s\n" "$1" | grep -qF "$n" || exit 1
+             done' _ "$A5_ERR" "$WARM_LANE_SCRIPTS_DIR"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block B — fail-open: non-existent --mount dir

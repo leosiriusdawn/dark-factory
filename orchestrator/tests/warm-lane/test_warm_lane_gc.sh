@@ -20,7 +20,8 @@
 #       (wiring error) before argv is parsed (A9, task 5572 review); so does a
 #       missing sibling scripts/lib_warm_lane_worktrees.sh (A13, a port of reify
 #       task 8635's A11, renamed because test_warm_lane_gc_native.sh owns
-#       A10-A12; task 14277)
+#       A10-A12; task 14277); --help renders the retired worktrees env names
+#       from the lib's WARM_LANE_WORKTREES_RETIRED array (A14, task 14277)
 #   B — reset a divergent FREE lane (seed-script invoked with resolved gen path)
 #   C — remove an orphaned-landed clean worktree
 #   D — always-reclaim (task 5326): a DIRTY POOL LANE is now RECLAIMED (reset),
@@ -475,6 +476,32 @@ assert "A13: missing sibling lib_warm_lane_worktrees.sh exits 2 (wiring error, e
     test "$A13_RC" -eq 2
 assert "A13: stderr names the missing worktrees-contract library" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_warm_lane_worktrees.sh not found"' _ "$A13_ERR"
+
+# A14 (task 14277 review, dark-factory-native): --help's exit-2 entry renders
+# the retired worktrees env names from WARM_LANE_WORKTREES_RETIRED in
+# scripts/lib_warm_lane_worktrees.sh, the list's one home, rather than typing
+# them out again. The copy stages all four libs and appends a made-up fifth name
+# to the copied lib's array: --help must name it, so retiring a name is a
+# one-place edit that --help cannot under-report.
+A14_DIR="$(mktemp -d /tmp/test-gc-a14-XXXXXX)"
+_TMPDIRS+=("$A14_DIR")
+cp "$SCRIPT" "$A14_DIR/warm-lane-gc.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" \
+    "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
+    "$A14_DIR/"
+printf '%s\n' 'WARM_LANE_WORKTREES_RETIRED+=(DF_TEST_A14_RETIRED_PROBE)' \
+    >> "$A14_DIR/lib_warm_lane_worktrees.sh"
+A14_RC=0
+A14_ERR="$(bash "$A14_DIR/warm-lane-gc.sh" --help 2>&1 >/dev/null)" || A14_RC=$?
+assert "A14: --help exits 0 with a fifth retired name in the lib's array" \
+    test "$A14_RC" -eq 0
+assert "A14: --help names a retired name added only to the lib's array" \
+    bash -c 'printf "%s\n" "$1" | grep -qF DF_TEST_A14_RETIRED_PROBE' _ "$A14_ERR"
+assert "A14: --help names every retired name in the shipped lib's array" \
+    bash -c 'source "$2/lib_warm_lane_worktrees.sh" || exit 1
+             for n in "${WARM_LANE_WORKTREES_RETIRED[@]}"; do
+                 printf "%s\n" "$1" | grep -qF "$n" || exit 1
+             done' _ "$A14_ERR" "$WARM_LANE_SCRIPTS_DIR"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block B — reset a divergent FREE lane

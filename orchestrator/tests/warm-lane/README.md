@@ -148,6 +148,11 @@ reify main when copied). It is the test half of
   default; and the no-half-fill rule.
 - **`test_warm_lane_gc_sweep.sh`** gains **Block E** (E1-E5, 18 asserts).
   E5 stages `lib_live_refs.sh` from `$WARM_LANE_SCRIPTS_DIR`, per Delta 1.
+- Two dark-factory-native cases, **gc A14** and **sweep A5** (3 asserts each),
+  pin that each script's `--help` renders the retired names from the lib's
+  `WARM_LANE_WORKTREES_RETIRED` array rather than typing them out. Each copies
+  the script and its libs into a temp dir, appends a made-up fifth name to the
+  copied lib's array, and asserts `--help` names it.
 - Both ported suites carry reify's six-name ambient-env scrub verbatim, right
   after their banner line, so they stay diffable against reify.
   `test_warm_lane_gc_native.sh` gets no scrub of its own: the pytest driver's
