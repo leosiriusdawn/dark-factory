@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
@@ -312,6 +312,14 @@ _GATE_MARKER_KEYS = ('execution_class', 'operational_mode', 'task_kind', 'always
 # The retired ``metadata.modules`` is deliberately absent
 # (plans/metadata-modules-retirement-prd.md decision 6).
 _DELIVERABLE_SIGNAL_KEYS = ('files', 'files_to_modify')
+
+
+class JournalledRefusal(Protocol):
+    """A gate refusal the interceptor journals as a failed status write and returns as its wire dict."""
+
+    def journal_text(self) -> str: ...
+
+    def to_error_dict(self) -> dict[str, Any]: ...
 
 
 class _CombineRewrite(TypedDict):
@@ -1637,7 +1645,7 @@ class TaskInterceptor:
             now=datetime.now(UTC),
         )
         if isinstance(deferral_call, deferral_gate.DeferralInvalidRefusal):
-            return await self._journal_deferral_refusal(
+            return await self._journal_gate_refusal(
                 deferral_call,
                 project_root,
                 {'task_id': task_id, 'status': status, 'tag': tag},
@@ -1653,7 +1661,7 @@ class TaskInterceptor:
             cause=_cancel_cause,
         )
         if isinstance(reason, cancel_reason_gate.ReasonRefusal):
-            return await self._journal_cancel_reason_refusal(
+            return await self._journal_gate_refusal(
                 reason, project_root, {'task_id': task_id, 'status': status, 'tag': tag}, agent_id,
             )
 
@@ -1815,32 +1823,14 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', result)
             return result
 
-    async def _journal_deferral_refusal(
+    async def _journal_gate_refusal(
         self,
-        refusal: deferral_gate.GateRefusal,
+        refusal: JournalledRefusal,
         project_root: str,
         params: dict[str, Any],
         agent_id: str | None,
     ) -> dict:
-        """Journal a deferral refusal as a ``success=False`` row and return its wire dict."""
-        await self._log_write_op_row(
-            'set_task_status',
-            project_root,
-            params,
-            agent_id=agent_id,
-            success=False,
-            error=refusal.journal_text(),
-        )
-        return refusal.to_error_dict()
-
-    async def _journal_cancel_reason_refusal(
-        self,
-        refusal: cancel_reason_gate.ReasonRefusal,
-        project_root: str,
-        params: dict[str, Any],
-        agent_id: str | None,
-    ) -> dict:
-        """Journal a cancel-reason refusal as a ``success=False`` row and return its wire dict."""
+        """Journal a gate refusal as a ``success=False`` row and return its wire dict."""
         await self._log_write_op_row(
             'set_task_status',
             project_root,
@@ -2071,7 +2061,7 @@ class TaskInterceptor:
                     case deferral_gate.NoWrite():
                         pass
                     case refusal:
-                        return await self._journal_deferral_refusal(
+                        return await self._journal_gate_refusal(
                             refusal, project_root, _journal_params, agent_id,
                         )
                 if unchanged is None and status == 'done' and done_provenance:
@@ -2382,7 +2372,7 @@ class TaskInterceptor:
                     stored_metadata=stored_metadata,
                 )
                 if isinstance(stamp, cancel_reason_gate.ReasonRefusal):
-                    return await self._journal_cancel_reason_refusal(
+                    return await self._journal_gate_refusal(
                         stamp, project_root, _journal_params, agent_id,
                     )
                 if stamp is not None:
@@ -2401,7 +2391,7 @@ class TaskInterceptor:
                 agent_id=agent_id,
             )
             if isinstance(deferral_write, deferral_gate.GateRefusal):
-                return await self._journal_deferral_refusal(
+                return await self._journal_gate_refusal(
                     deferral_write, project_root, _journal_params, agent_id,
                 )
             audit_fields.update(deferral_write.audit_fields)
