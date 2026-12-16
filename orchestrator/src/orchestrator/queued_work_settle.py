@@ -635,7 +635,9 @@ class QueuedWorkSettle:
         #: The settle's whole wait at merge entry, over every run; early_start_settled reports it.
         self._waited_secs = 0.0
         self._restacks = 0
-        self._cut: list[EdgeAnswer] = []
+        #: The final answers of edges a re-stack left out of the new base because they had landed or
+        #: were cut; early_start_settled reports them beside the last round's answers.
+        self._left_out_by_restacks: list[EdgeAnswer] = []
         self._start: BuiltOnStart | None = None
         #: The register moment the task was last built on its edges (a re-stack); None for its claim.
         self._built_at: int | None = None
@@ -838,7 +840,7 @@ class QueuedWorkSettle:
         if result.blocks:
             return Blocked(f'{SETTLE_BLOCK_REASON_PREFIX}: {result.failure_message()}')
         self._restacks += 1
-        self._cut.extend(answer for answer in answers if answer.state is EdgeState.DROPPED_OUT)
+        self._left_out_by_restacks.extend(answer for answer in answers if answer.state in _SETTLED_OUTCOME)
         self._entry = SettleEntry(SettleEntryState.STACKED, built.commit, built.edges)
         self._start = BuiltOnStart(built.main, now)
         self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
@@ -941,7 +943,7 @@ class QueuedWorkSettle:
                 f'{replay.outcome.value}: {replay.detail or ", ".join(replay.conflicted_paths)}',
             )
         self._scheduler.keep_edges(self._task_id, ())
-        edges = (*self._cut, *answers)
+        edges = (*self._left_out_by_restacks, *answers)
         verify_rerun = conflict_resolved or not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in edges)
         settled = Settled(
             edges=edges, restacks=self._restacks, waited_secs=self._waited_secs,
