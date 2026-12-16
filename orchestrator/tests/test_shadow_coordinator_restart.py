@@ -22,8 +22,11 @@ from _shadow_coordinator_doubles import (
     make_task,
     shadow_config,
 )
+from _steward_shadow_doubles import steward_cell
 from shared.cost_store import CostStore
+from shared.psi import PsiSample
 
+from orchestrator.config import PsiAdmissionConfig
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import EXPIRE_BATCH_LIMIT, ExpireSweep, RestartSweep
@@ -33,6 +36,7 @@ from orchestrator.shadow_types import (
     ReferenceKind,
     ShadowCellState,
     ShadowShape,
+    ShadowStormCause,
 )
 from orchestrator.workflow_types import WorkflowState
 
@@ -160,18 +164,21 @@ _ORPHANS = ('dead-sampled', 'dead-opened', 'dead-running', 'no-run-id')
 
 
 @pytest.mark.asyncio
-async def test_a_restart_fails_every_held_cell_of_a_gone_run(rig, restart_rows):
-    reconciled = (await rig.coordinator.reconcile_on_start()).lost
+async def test_a_held_cell_of_a_gone_run_opened_with_no_kept_plan_is_lost(rig, restart_rows):
+    sweep = await rig.coordinator.reconcile_on_start()
 
-    assert sorted(reconciled) == sorted(restart_rows[name].cell_id for name in _ORPHANS)
+    assert sweep.reopened == ()
+    assert sorted(sweep.lost) == sorted(restart_rows[name].cell_id for name in _ORPHANS)
     for name in _ORPHANS:
         row = _row(rig, restart_rows[name].cell_id)
         assert row.state is _S.FAILED
-        assert row.reason == 'orphaned_by_restart'
+        assert row.reason == 'lost_to_restarts'
         assert row.settled_at is None
     ended = rig.events_of(EventType.shadow_cell_ended)
-    assert sorted(event['data']['cell_id'] for event in ended) == sorted(reconciled)
-    assert {event['data']['reason'] for event in ended} == {'orphaned_by_restart'}
+    assert sorted(event['data']['cell_id'] for event in ended) == sorted(sweep.lost)
+    assert {event['data']['reason'] for event in ended} == {'lost_to_restarts'}
+    assert {event['data']['rerun_refused'] for event in ended} == {'plan_not_kept'}
+    assert rig.runner.prepared == []
 
 
 @pytest.mark.asyncio
@@ -328,3 +335,116 @@ async def test_a_second_reconcile_re_runs_nothing(rig):
     assert await rig.coordinator.reconcile_on_start() == RestartSweep(reopened=(), lost=())
     await rig.coordinator.join()
     assert len(rig.runner.prepared) == 1
+
+
+# --------------------------------------------------------------------------- #
+# An orphan that cannot or may not re-run is lost to restarts (task 11773)     #
+# --------------------------------------------------------------------------- #
+
+
+def _rerunnable(rig: CoordinatorRig, **overrides) -> ShadowCell:
+    """Store a re-runnable orphan: its plan kept, its task readable, its candidate known."""
+    cell = _orphan(rig, **overrides)
+    rig.store.insert_shadow_cell(cell, plan=_PLAN_A)
+    rig.reader.tasks[cell.task_id] = make_task(cell.task_id)
+    return cell
+
+
+def _paused(rig: CoordinatorRig) -> ShadowCell:
+    rig.store.pause_shadow_storm(
+        PROJECT_ID, ShadowStormCause.FAILURE_STREAK, 'three failures', rig.clock.now(),
+    )
+    return _rerunnable(rig)
+
+
+def _budget_spent(rig: CoordinatorRig) -> ShadowCell:
+    rig.store.insert_shadow_cell(_orphan(
+        rig, cell_id='01JSPENTAAAAAAAAAAAAAAAAAA', task_id='spent',
+        state=_S.AWAITING_REFERENCE, run_id=RUN_ID, worktree_path=None,
+        run_ended_at=rig.clock.now() - timedelta(minutes=5),
+        cost_usd=rig.config.daily_budget_usd,
+    ))
+    return _rerunnable(rig)
+
+
+def _saturated(rig: CoordinatorRig) -> ShadowCell:
+    rig.host[0] = PsiSample(
+        cpu_some10=0.0, mem_some10=0.0, mem_full10=95.0, io_some10=0.0, read_ok=True,
+    )
+    return _rerunnable(rig)
+
+
+def _isolation_down(rig: CoordinatorRig) -> ShadowCell:
+    rig.isolation[0] = False
+    return _rerunnable(rig)
+
+
+def _no_plan(rig: CoordinatorRig) -> ShadowCell:
+    cell = _orphan(rig)
+    rig.store.insert_shadow_cell(cell)
+    rig.reader.tasks[cell.task_id] = make_task(cell.task_id)
+    return cell
+
+
+def _task_gone(rig: CoordinatorRig) -> ShadowCell:
+    cell = _orphan(rig)
+    rig.store.insert_shadow_cell(cell, plan=_PLAN_A)
+    return cell
+
+
+def _steward(rig: CoordinatorRig) -> ShadowCell:
+    cell = steward_cell(
+        state=_S.RUNNING, run_id='run-dead', opened_at=rig.clock.now() - timedelta(hours=1),
+        running_at=rig.clock.now() - timedelta(minutes=50),
+        settle_deadline=rig.clock.now() + timedelta(hours=100),
+    )
+    rig.store.insert_shadow_cell(cell)
+    return cell
+
+
+_LOST_CASES = {
+    'paused': (_paused, None),
+    'budget_exhausted': (_budget_spent, None),
+    'host_saturated': (_saturated, None),
+    'shape_disabled': (_rerunnable, {'enabled': False}),
+    'isolation_unavailable': (_isolation_down, None),
+    'plan_not_kept': (_no_plan, None),
+    'unknown_candidate': (lambda rig: _rerunnable(rig, candidate='no-such-candidate'), None),
+    'task_unreadable': (_task_gone, None),
+    'shape_not_rerun': (_steward, None),
+    'attempts_spent': (
+        lambda rig: _rerunnable(
+            rig, attempts=3, abandoned_cost_usd=None, abandoned_cost_credits=None,
+        ),
+        None,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('refusal', sorted(_LOST_CASES))
+async def test_an_orphan_that_may_not_re_run_is_lost_to_restarts_naming_why(
+    tmp_path, costs, refusal,
+):
+    seed, config = _LOST_CASES[refusal]
+    psi = PsiAdmissionConfig(enabled=True, mem_full_avg10=10.0)
+    rig = build_coordinator(
+        tmp_path, costs, psi_config=psi,
+        config=None if config is None else shadow_config(**config),
+    )
+    orphan = seed(rig)
+
+    sweep = await rig.coordinator.reconcile_on_start()
+    await rig.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(), lost=(orphan.cell_id,))
+    row = _row(rig, orphan.cell_id)
+    assert (row.state, row.reason) == (_S.FAILED, 'lost_to_restarts')
+    assert row.run_ended_at == rig.clock.now()
+    assert row.settled_at is None
+    assert rig.runner.prepared == []
+    [ended] = rig.events_of(EventType.shadow_cell_ended)
+    assert ended['data']['cell_id'] == orphan.cell_id
+    assert ended['data']['reason'] == 'lost_to_restarts'
+    assert ended['data']['rerun_refused'] == refusal
+    assert ended['data']['attempts'] == orphan.attempts
