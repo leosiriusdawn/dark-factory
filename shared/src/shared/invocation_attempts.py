@@ -14,6 +14,11 @@ the always-true literal ``1``. The ``DEFAULT 1`` in :data:`ATTEMPT_COLUMNS`
 makes a migrated legacy row read the same way. Rationale:
 ``plans/review-all-s20-cli-invocation-and-usage-gate-prd.md`` D6 and C7.
 
+The rows of one invocation share :func:`invocation_key_expression`'s key.
+A row with no ``invocation_id`` is its own one-attempt invocation. A reader
+that reports an invocation's cost sums over the key, for example
+``SUM(cost_usd) OVER (PARTITION BY <key>)``, then keeps the returned row.
+
 Stdlib-only at module level: ``shared.quality_series.rows`` is a pure-stdlib
 leaf and imports this.
 """
@@ -30,6 +35,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     'ATTEMPT_COLUMNS',
+    'invocation_key_expression',
+    'invocation_key_sql_sync',
     'returned_attempt_predicate',
     'returned_attempt_sql',
     'returned_attempt_sql_sync',
@@ -51,6 +58,21 @@ _COLUMNS_SQL = "SELECT name FROM pragma_table_info('invocations')"
 _EVERY_ROW = '1'
 
 
+def _checked_alias(alias: str | None) -> str:
+    """Return the column prefix for *alias*: ``'alias.'``, or ``''`` for None.
+
+    *alias* must be a bare SQL identifier, because it is interpolated.
+    """
+    if alias is None:
+        return ''
+    if not _IDENTIFIER.fullmatch(alias):
+        raise ValueError(
+            f'alias {alias!r} is not a bare SQL identifier ({_IDENTIFIER.pattern}); '
+            'it is interpolated into invocation_attempts SQL'
+        )
+    return f'{alias}.'
+
+
 def returned_attempt_predicate(columns: Collection[str], *, alias: str | None = None) -> str:
     """Return the SQL boolean that keeps an invocation's returned attempt.
 
@@ -59,20 +81,41 @@ def returned_attempt_predicate(columns: Collection[str], *, alias: str | None = 
     them. It is usable in WHERE, in CASE WHEN and as a SELECT expression.
     ``alias`` must be a bare SQL identifier, because it is interpolated.
     """
-    if alias is not None and not _IDENTIFIER.fullmatch(alias):
-        raise ValueError(
-            f'alias {alias!r} is not a bare SQL identifier ({_IDENTIFIER.pattern}); '
-            'it is interpolated into the returned-attempt predicate'
-        )
+    prefix = _checked_alias(alias)
     if 'returned' not in columns:
         return _EVERY_ROW
-    return f'{alias}.returned = 1' if alias else 'returned = 1'
+    return f'{prefix}returned = 1'
+
+
+def invocation_key_expression(columns: Collection[str], *, alias: str | None = None) -> str:
+    """Return the SQL expression that is equal across one invocation's attempts.
+
+    ``columns`` are the ``invocations`` table's column names. With an
+    ``invocation_id`` column the key is ``'inv:' || invocation_id``, or
+    ``'row:' || id`` where that is NULL; without one it is ``'row:' || id``,
+    every row its own invocation. The two prefixes keep a row id from ever
+    equalling an invocation id. ``alias`` must be a bare SQL identifier.
+    """
+    prefix = _checked_alias(alias)
+    row_key = f"'row:' || {prefix}id"
+    if 'invocation_id' not in columns:
+        return row_key
+    return (
+        f'CASE WHEN {prefix}invocation_id IS NULL THEN {row_key} '
+        f"ELSE 'inv:' || {prefix}invocation_id END"
+    )
 
 
 def returned_attempt_sql_sync(conn: sqlite3.Connection, *, alias: str | None = None) -> str:
     """Probe ``conn``'s ``invocations`` table and return its returned-attempt predicate."""
     columns = {row[0] for row in conn.execute(_COLUMNS_SQL).fetchall()}
     return returned_attempt_predicate(columns, alias=alias)
+
+
+def invocation_key_sql_sync(conn: sqlite3.Connection, *, alias: str | None = None) -> str:
+    """Probe ``conn``'s ``invocations`` table and return its invocation key."""
+    columns = {row[0] for row in conn.execute(_COLUMNS_SQL).fetchall()}
+    return invocation_key_expression(columns, alias=alias)
 
 
 async def returned_attempt_sql(db: aiosqlite.Connection, *, alias: str | None = None) -> str:
