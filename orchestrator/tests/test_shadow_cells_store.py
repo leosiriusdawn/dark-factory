@@ -389,6 +389,9 @@ class TestShadowCellsTable:
         assert row['settle_deadline'] == '2026-10-26T12:00:00+00:00'
 
 
+# Columns task 11773 added; a db built to an older shape lacks them.
+_ATTEMPT_COLUMNS = ('attempts', 'abandoned_cost_usd', 'abandoned_cost_credits')
+
 _RAW_COLUMNS = (
     'cell_id', 'parent_cell_id', 'project_id', 'task_id', 'shape', 'candidate', 'incumbent',
     'stratum', 'base_sha', 'state', 'reason', 'cost_basis', 'cost_usd', 'cost_credits',
@@ -626,7 +629,8 @@ class TestPerL0Key:
 
 
 _PRE_5820_COLUMNS = tuple(
-    f.name for f in dataclasses.fields(ShadowCell) if f.name not in ('escalation_id', 'tip_sha')
+    f.name for f in dataclasses.fields(ShadowCell)
+    if f.name not in ('escalation_id', 'tip_sha', *_ATTEMPT_COLUMNS)
 )
 
 
@@ -747,7 +751,7 @@ class TestTipSha:
 
 def _pre_11768_runs_db(db_path: Path) -> None:
     """A runs.db whose shadow_cells predates task 11768: no tip_sha, nor any later column."""
-    later = {'tip_sha', 'attempts', 'abandoned_cost_usd', 'abandoned_cost_credits'}
+    later = {'tip_sha', *_ATTEMPT_COLUMNS}
     columns = [f.name for f in dataclasses.fields(ShadowCell) if f.name not in later]
     conn = sqlite3.connect(db_path)
     try:

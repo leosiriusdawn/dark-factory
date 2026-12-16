@@ -53,6 +53,9 @@ def _utc_iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat()
 
 
+_ABANDONED_COST_FIELDS = ('abandoned_cost_usd', 'abandoned_cost_credits')
+
+
 class RunExitKind(StrEnum):
     STARTUP_CRASH = 'startup_crash'
     CANCELLED = 'cancelled'
@@ -121,6 +124,9 @@ class ShadowCell:
     owner: str = _SHADOW_CELL_DEFAULT_OWNER
     escalation_id: str | None = None
     tip_sha: str | None = None
+    attempts: int = 1
+    abandoned_cost_usd: float | None = 0.0
+    abandoned_cost_credits: float | None = 0.0
 
     def __post_init__(self) -> None:
         self._check_identity()
@@ -129,6 +135,7 @@ class ShadowCell:
         self._check_tip_sha()
         self._check_timestamps()
         self._check_costs()
+        self._check_attempts()
         self._check_stratum()
         if self.state.requires_reason and _is_blank(self.reason):
             self._refuse(f'state {self.state.value!r} requires a non-blank reason (got {self.reason!r})')
@@ -209,6 +216,25 @@ class ShadowCell:
                 f'(got cost_credits={self.cost_credits!r})'
             )
 
+    def _check_attempts(self) -> None:
+        attempts = self.attempts
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+            self._refuse(f'attempts must be an int >= 1 (got attempts={attempts!r})')
+        for name in _ABANDONED_COST_FIELDS:
+            value = getattr(self, name)
+            if attempts == 1 and value != 0:
+                self._refuse(
+                    f'a first attempt abandoned nothing, so {name} must be 0 '
+                    f'(got attempts=1, {name}={value!r})'
+                )
+            if value is not None and not value >= 0:
+                self._refuse(f'{name} must be None (unmeasured) or >= 0 (got {value!r})')
+        if self.cost_basis is CostBasis.METERED and self.abandoned_cost_credits not in (0, None):
+            self._refuse(
+                f'a {CostBasis.METERED.value} arm meters dollars, never credits '
+                f'(got abandoned_cost_credits={self.abandoned_cost_credits!r})'
+            )
+
     def _check_stratum(self) -> None:
         parts = self.stratum
         if len(parts) != 3 or any(
@@ -228,6 +254,15 @@ _SQL_BLANK_CHARS = f"char({', '.join(str(ord(c)) for c in _BLANK_CHARS)})"
 _MODEL_COLUMN_DDL = {
     column: f"TEXT CHECK ({column} IS NULL OR trim({column}, {_SQL_BLANK_CHARS}) <> '')"
     for column in ('configured_model', 'served_model')
+}
+
+# Shared by the fresh DDL and the pre-11773 migration; NULL abandoned cost = unmeasured.
+_ATTEMPT_COLUMN_DDL = {
+    'attempts': 'INTEGER NOT NULL DEFAULT 1 CHECK (attempts >= 1)',
+    **{
+        column: f'REAL DEFAULT 0 CHECK ({column} IS NULL OR {column} >= 0)'
+        for column in _ABANDONED_COST_FIELDS
+    },
 }
 
 _SHADOW_CELLS_SCHEMA = f"""
@@ -262,6 +297,9 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     owner           TEXT NOT NULL DEFAULT '{_SHADOW_CELL_DEFAULT_OWNER}',
     escalation_id   TEXT,
     tip_sha         TEXT,
+    attempts        {_ATTEMPT_COLUMN_DDL['attempts']},
+    abandoned_cost_usd {_ATTEMPT_COLUMN_DDL['abandoned_cost_usd']},
+    abandoned_cost_credits {_ATTEMPT_COLUMN_DDL['abandoned_cost_credits']},
     CHECK (state NOT IN ({_REASON_REQUIRED_STATES})
            OR trim(coalesce(reason, ''), {_SQL_BLANK_CHARS}) <> ''),
     CHECK (cost_basis <> '{CostBasis.METERED.value}' OR cost_credits = 0),
@@ -787,6 +825,7 @@ class RunStore:
             self._migrate_shadow_cells_model_columns(conn)
             self._migrate_shadow_cells_escalation_key(conn)
             self._migrate_shadow_cells_tip_sha(conn)
+            self._migrate_shadow_cells_attempts(conn)
         finally:
             conn.close()
 
@@ -963,6 +1002,17 @@ class RunStore:
         if add_column_if_missing_sync(conn, 'shadow_cells', 'tip_sha', 'TEXT'):
             conn.commit()
             logger.info('RunStore: migrated shadow_cells — added tip_sha')
+
+    def _migrate_shadow_cells_attempts(self, conn: sqlite3.Connection) -> None:
+        """Add ``attempts`` and the abandoned spend to a pre-11773 ``shadow_cells``; its rows read one attempt."""
+        added = [
+            column
+            for column, column_ddl in _ATTEMPT_COLUMN_DDL.items()
+            if add_column_if_missing_sync(conn, 'shadow_cells', column, column_ddl)
+        ]
+        if added:
+            conn.commit()
+            logger.info('RunStore: migrated shadow_cells — added %s', ', '.join(added))
 
     def start_run(
         self,
