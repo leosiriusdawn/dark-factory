@@ -67,6 +67,13 @@ from escalation.abandon_children import (
     unverified,
 )
 from escalation.action_effects import effect_for
+from escalation.agent_tool_descriptions import (
+    ESCALATE_BLOCKER_DESCRIPTION,
+    ESCALATE_INFO_DESCRIPTION,
+    MERGE_REQUEST_DESCRIPTION,
+    PROMOTE_TO_L2_DESCRIPTION,
+    RESOLVE_ISSUE_DESCRIPTION,
+)
 from escalation.authority import (
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
@@ -301,6 +308,11 @@ def _info_only_refusal(members: dict[str, Escalation | None]) -> dict[str, Any]:
         'members': list(usable),
         'unusable': unusable,
         'derived_severity': 'info',
+        'next_action': (
+            "close the listed info members at L1 (resolve_issue action='close_only'), "
+            'or, if your analysis finds the cluster collectively blocking, re-issue '
+            'promote_to_l2 with an explicit severity'
+        ),
     }
 
 
@@ -2229,7 +2241,7 @@ def create_server(
 
     # --- Agent-side tools ---
 
-    @mcp.tool()
+    @mcp.tool(description=ESCALATE_INFO_DESCRIPTION)
     async def escalate_info(
         task_id: str,
         agent_role: str,
@@ -2341,7 +2353,7 @@ def create_server(
         # No 'action' key — that is only on the blocker path.
         return await _chokepoint_or_submit(esc, terminal_state_is_the_bug)
 
-    @mcp.tool()
+    @mcp.tool(description=ESCALATE_BLOCKER_DESCRIPTION)
     async def escalate_blocker(
         task_id: str,
         agent_role: str,
@@ -2546,7 +2558,7 @@ def create_server(
             )
         return payload
 
-    @mcp.tool()
+    @mcp.tool(description=RESOLVE_ISSUE_DESCRIPTION)
     def resolve_issue(
         escalation_id: str,
         resolution: str,
@@ -2652,8 +2664,8 @@ def create_server(
         Every success return carries ``granted_files_delivery``, one of
         ``escalation.grant_delivery.GrantDelivery``, plus a
         ``granted_files_delivery_reason`` only when there is a shortfall to
-        explain (task 5650).  Like ``late_resolution_captured`` the key is
-        always present, so index it.  ``scheduled`` means ROUTED, not landed:
+        explain (task 5650).  The key is always present, ``park`` included, so
+        index it.  ``scheduled`` means ROUTED, not landed:
         delivery is asynchronous, and a shortfall found there is appended to
         the record's ``resolution`` under
         ``escalation.grant_delivery.GRANT_NOT_DELIVERED_MARKER``.  ``park``
@@ -2728,7 +2740,8 @@ def create_server(
         Read ``late_resolution_captured`` in the returned dict rather than
         assuming a non-error return means the resolution took effect: the
         returned record looks identically healthy on both paths.  The key is
-        always present (``False`` on the ordinary applied path); a
+        present on every resolve or dismiss return (``False`` on the ordinary
+        applied path) and absent on ``park``, which never closes the record; a
         ``late_resolution_reason`` string naming the sweep that won is added only
         when it is ``True``.  Note the compact projection
         ``_COMPACT_ESCALATION_FIELDS`` is a fixed ALLOWLIST and is deliberately
@@ -2905,7 +2918,7 @@ def create_server(
                 'error': (
                     "'terminate' was removed; state your intent: "
                     "action='resume'|'restart'|'park'|'abandon'|'close_only' "
-                    "— see resolve_issue docstring."
+                    "— see resolve_issue's description."
                 )
             }
 
@@ -3195,7 +3208,8 @@ def create_server(
                     )
         # Tell the caller whether its text APPLIED or was merely CAPTURED — the
         # returned record looks identically healthy either way (task 4495).  The
-        # flag is always present so a caller can index it rather than `.get()` a
+        # flag is always present on this resolve/dismiss path (park returned
+        # above without it) so a caller can index it rather than `.get()` a
         # default that would read a typo'd key as "fine"; the human-readable
         # reason is added only when there is something to explain.
         payload = esc.to_dict()
@@ -3862,7 +3876,7 @@ def create_server(
 
     # --- L2 promotion tool ---
 
-    @mcp.tool()
+    @mcp.tool(description=PROMOTE_TO_L2_DESCRIPTION)
     async def promote_to_l2(
         task_id: str,
         agent_role: str,
@@ -4098,7 +4112,9 @@ def create_server(
              'members': [<the info members the derivation used>],
              'unusable': [<ids that did not resolve, or carry an
                            out-of-vocabulary severity>],
-             'derived_severity': 'info'}
+             'derived_severity': 'info',
+             'next_action': <close the members at L1, or re-issue with an
+                             explicit severity>}
 
         Error::
 
@@ -4408,7 +4424,7 @@ def create_server(
 
     # --- Merge queue tools ---
 
-    @mcp.tool()
+    @mcp.tool(description=MERGE_REQUEST_DESCRIPTION)
     async def merge_request(
         task_id: str,
         branch: str,

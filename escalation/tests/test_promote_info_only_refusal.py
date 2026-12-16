@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 from _filing_tools import call_promote
@@ -100,12 +101,33 @@ async def test_silent_all_info_promote_is_refused(queue, server, member_ids):
         'members': distinct,
         'unusable': [],
         'derived_severity': 'info',
+        'next_action': mock.ANY,
     }
     assert _level_two_records(queue) == []
     for esc_id in distinct:
         member = queue.get(esc_id)
         assert member is not None
         assert (member.status, member.level, member.severity) == ('pending', 1, 'info')
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_names_both_ways_forward(queue, server):
+    """The refusal teaches its own remedy: the agent text no longer states it.
+
+    The two ways forward are D4's: close the info members at L1, or re-issue
+    with an explicit severity when the cluster is collectively blocking. The
+    assertions name the identifiers an agent acts on (the tool and action that
+    close a member, the tool and argument that re-issue), not the prose around
+    them.
+    """
+    _seed_member(queue, 'esc-info-1', severity='info')
+
+    result = await call_promote(server, **_promote_args(['esc-info-1']))
+
+    assert result['code'] == 'info_only_cluster', result
+    next_action = result['next_action']
+    for identifier in ('resolve_issue', 'close_only', 'promote_to_l2', 'severity'):
+        assert identifier in next_action, (identifier, next_action)
 
 
 @pytest.mark.asyncio
