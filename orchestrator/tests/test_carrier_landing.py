@@ -356,9 +356,16 @@ class _Lane:
             self.git_ops, self.queue, unawaited_landing_sink=self.closing.closer(self.git_ops),
         )
 
-    async def parked_carrier(self, tid: str, *, awaited_by_workflow: bool = False) -> MergeRequest:
-        """Cut *tid*'s branch with one commit, park the task and submit its single request."""
-        await gitops_task_branch(self.git_ops, tid, {f'{tid}.txt': f'# {tid}\n'}, f'Add {tid}')
+    async def parked_carrier(
+        self, tid: str, *, awaited_by_workflow: bool = False, subject: str | None = None,
+    ) -> MergeRequest:
+        """Cut *tid*'s branch with one commit, park the task and submit its single request.
+
+        The commit's *subject* defaults to one that cites no task.
+        """
+        await gitops_task_branch(
+            self.git_ops, tid, {f'{tid}.txt': f'# {tid}\n'}, subject or f'Add {tid}',
+        )
         await self.closing.park(tid)
         req = single_request(self.config, tid, awaited_by_workflow=awaited_by_workflow)
         await submit_single(self.registry, req, self.queue)
@@ -397,15 +404,34 @@ class TestThroughTheLane:
         provenance = lane.closing.sched.provenance['k1']
         assert (provenance['kind'], provenance['commit']) == ('merged', outcome.merge_sha)
 
-    async def test_a_tip_already_on_main_marks_the_carrier_found_on_main(self, lane: _Lane) -> None:
-        req = await lane.parked_carrier('k2')
+    async def test_a_citing_tip_already_on_main_marks_the_carrier_found_on_main(
+        self, lane: _Lane,
+    ) -> None:
+        req = await lane.parked_carrier('k2', subject='feat(k2): add k2')
+        tip = git(lane.repo, 'rev-parse', 'task/k2')
         git(lane.repo, 'merge', '--ff-only', 'task/k2')
 
         outcome = await lane.settle(req)
 
         assert outcome.status == 'already_merged', outcome
         assert lane.closing.sched.statuses['k2'] == ['merge-deferred', 'done']
-        assert lane.closing.sched.provenance['k2']['kind'] == 'found_on_main'
+        provenance = lane.closing.sched.provenance['k2']
+        assert (provenance['kind'], provenance['commit']) == ('found_on_main', tip)
+
+    async def test_an_uncited_tip_already_on_main_escalates_and_stays_parked(
+        self, lane: _Lane,
+    ) -> None:
+        # A fast-forwarded tip has no patch-id twin on main, only itself, and
+        # landing evidence never anchors on the tip (landing_evidence.py::
+        # _resolve_main_reachable_evidence). With no citation it is unattributable.
+        req = await lane.parked_carrier('k6')
+        git(lane.repo, 'merge', '--ff-only', 'task/k6')
+
+        outcome = await lane.settle(req)
+
+        assert outcome.status == 'already_merged', outcome
+        assert lane.closing.sched.statuses['k6'] == ['merge-deferred']
+        assert lane.closing.unattributed('k6') == ['provenance_unattributed']
 
     async def test_a_cherry_picked_landing_marks_the_carrier_found_on_main(
         self, lane: _Lane,
