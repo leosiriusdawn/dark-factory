@@ -7,13 +7,15 @@ others are registered in fused-memory config ``holders.markers``. See docs/task-
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
-from _submit_stack import Stack
+import pytest_asyncio
+from _submit_stack import Stack, built_stack
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
-from _submit_stack import stack as stack
 from pydantic import ValidationError
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 
@@ -208,9 +210,22 @@ async def _depend_on(stack: Stack, task_id: str, holder: str) -> None:
     assert 'error' not in added, added
 
 
-async def _arrange_registered(stack: Stack, *, register: bool = True) -> tuple[str, list[str]]:
-    """A registered holder and its two live dependents; a third dependent is cancelled."""
-    stack.config.holders = HoldersConfig(markers=[_OLD_CORE] if register else [])
+@pytest_asyncio.fixture
+async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
+    """The submit stack, built with ``old_core_holder`` registered, as the deployed config registers it."""
+    async with built_stack(tmp_path, holders=HoldersConfig(markers=[_OLD_CORE])) as built:
+        yield built
+
+
+@pytest_asyncio.fixture
+async def unregistered_stack(tmp_path: Path) -> AsyncIterator[Stack]:
+    """The submit stack, built with no holder marker registered besides the built-in one."""
+    async with built_stack(tmp_path, holders=HoldersConfig()) as built:
+        yield built
+
+
+async def _arrange_registered(stack: Stack) -> tuple[str, list[str]]:
+    """A holder carrying ``old_core_holder`` and its two live dependents; a third dependent is cancelled."""
     holder = await _seed_holder(stack)
     held = [await stack.seed('Rework the engine', {}), await stack.seed('Port the evaluator', {})]
     dropped = await stack.seed('Retire the shim', {})
@@ -334,9 +349,10 @@ async def test_a_released_registered_holder_settles_its_edges_without_promotion(
 
 @pytest.mark.asyncio
 async def test_an_unregistered_marker_protects_nothing(
-    stack: Stack, curator_creates: list[PreparedCandidate],
+    unregistered_stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    holder, _held = await _arrange_registered(stack, register=False)
+    stack = unregistered_stack
+    holder, _held = await _arrange_registered(stack)
     gate = stack.file_resolved_gate(holder, 'the old core is retired')
 
     answer = await stack.call(

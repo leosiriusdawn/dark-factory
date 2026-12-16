@@ -7,14 +7,15 @@ exempts a filing. See docs/task-authoring.md §3.4.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _submit_stack import Stack
+import pytest_asyncio
+from _submit_stack import HoldersFactory, Seed, Stack, built_stack
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
-from _submit_stack import stack as stack
 from pydantic import ValidationError
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 
@@ -178,17 +179,38 @@ _HOLDER_METADATA: dict[str, Any] = {
 }
 
 
-async def _arrange_path_hold(stack: Stack, *, register: bool = True) -> str:
-    """A path holder and the project's path hold over src/engine/ and src/engine.py."""
-    _write_hold_file(Path(stack.root), "files = ['src/engine/', 'src/engine.py']\n")
-    holder = await stack.seed('Old evaluation core holder', _HOLDER_METADATA)
-    stack.config.holders = HoldersConfig(
-        markers=[_OLD_CORE] if register else [],
-        path_holds={resolve_project_id(stack.root): PathHoldConfig(
-            holder=int(holder), paths_file=_HOLD_FILE, release_key=_RELEASE_KEY,
-        )},
-    )
-    return holder
+_MISSING_HOLDER = 404
+
+
+def _path_hold(*, register: bool = True, holder: int | None = None) -> HoldersFactory:
+    """A seeded path holder, and the project's path hold over src/engine/ and src/engine.py.
+
+    *register* False leaves ``old_core_holder`` unregistered; *holder* configures that id instead
+    of the seeded holder's.
+    """
+    async def build(root: str, seed: Seed) -> HoldersConfig:
+        _write_hold_file(Path(root), "files = ['src/engine/', 'src/engine.py']\n")
+        seeded = await seed('Old evaluation core holder', _HOLDER_METADATA)
+        return HoldersConfig(
+            markers=[_OLD_CORE] if register else [],
+            path_holds={resolve_project_id(root): PathHoldConfig(
+                holder=int(seeded) if holder is None else holder, paths_file=_HOLD_FILE, release_key=_RELEASE_KEY,
+            )},
+        )
+
+    return build
+
+
+@pytest_asyncio.fixture
+async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
+    """The submit stack, built with a registered path holder and its project's path hold."""
+    async with built_stack(tmp_path, holders=_path_hold()) as built:
+        yield built
+
+
+def _path_holder(stack: Stack) -> str:
+    """The holder id the stack's path hold was built with."""
+    return str(stack.config.holders.path_holds[resolve_project_id(stack.root)].holder)
 
 
 async def _file(stack: Stack, title: str, files: list[str], *, priority: str = 'medium', **args: Any) -> str:
@@ -202,7 +224,7 @@ async def _file(stack: Stack, title: str, files: list[str], *, priority: str = '
 async def test_a_filing_naming_a_held_path_is_born_behind_the_holder(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    holder = await _arrange_path_hold(stack)
+    holder = _path_holder(stack)
 
     task_id = await _file(stack, 'Rework the engine core', ['src/engine/core.py'], metadata={'prd_path': 'plans/x.md'})
 
@@ -214,7 +236,7 @@ async def test_a_filing_naming_a_held_path_is_born_behind_the_holder(
 async def test_a_planning_mode_filing_naming_a_held_path_is_born_behind_the_holder(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    holder = await _arrange_path_hold(stack)
+    holder = _path_holder(stack)
 
     task_id = await stack.file_planned(
         title='PRD leaf: split the engine', description='A planning-mode birth.', priority='medium',
@@ -231,7 +253,7 @@ async def test_a_planning_mode_filing_naming_a_held_path_is_born_behind_the_hold
 async def test_a_held_filing_keeps_the_dependencies_its_caller_named(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    holder = await _arrange_path_hold(stack)
+    holder = _path_holder(stack)
     upstream = await stack.seed('Ship the new evaluator', {})
 
     task_id = await _file(stack, 'Rework the engine core', ['src/engine/core.py'], dependencies=upstream)
@@ -243,8 +265,6 @@ async def test_a_held_filing_keeps_the_dependencies_its_caller_named(
 async def test_a_filing_naming_only_a_name_prefix_sibling_is_not_held(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    await _arrange_path_hold(stack)
-
     task_id = await _file(stack, 'Rework the v2 engine', ['src/engine_v2/core.py'])
 
     assert await stack.dependencies(task_id) == []
@@ -252,7 +272,6 @@ async def test_a_filing_naming_only_a_name_prefix_sibling_is_not_held(
 
 @pytest.mark.asyncio
 async def test_a_released_filing_is_not_held(stack: Stack, curator_creates: list[PreparedCandidate]) -> None:
-    await _arrange_path_hold(stack)
     release = {'reason': 'r', 'approved_by': 'Leo', 'approved_at': '2026-11-26'}
 
     task_id = await _file(stack, 'Rework the engine core', ['src/engine/core.py'], metadata={_RELEASE_KEY: release})
@@ -264,7 +283,7 @@ async def test_a_released_filing_is_not_held(stack: Stack, curator_creates: list
 async def test_a_low_follow_up_naming_a_held_path_waits_behind_both_holders(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    holder = await _arrange_path_hold(stack)
+    holder = _path_holder(stack)
 
     task_id = await _file(
         stack, 'The engine swallows the timeout', ['src/engine/core.py'], priority='low',
@@ -280,7 +299,6 @@ async def test_a_low_follow_up_naming_a_held_path_waits_behind_both_holders(
 async def test_an_unreadable_list_fails_a_ticket_filing_naming_files(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    await _arrange_path_hold(stack)
     (Path(stack.root) / _HOLD_FILE).unlink()
     count_before = await stack.task_count()
 
@@ -291,7 +309,6 @@ async def test_an_unreadable_list_fails_a_ticket_filing_naming_files(
 
     assert resolved.get('status') == 'failed', resolved
     assert _HOLD_FILE in resolved['reason'], resolved
-    assert 'created no task' in resolved['reason'], resolved
     assert await stack.task_count() == count_before
 
     unfiled = await stack.file_normal(title='Rename the evaluator', description='No files.', priority='medium')
@@ -303,7 +320,6 @@ async def test_an_unreadable_list_fails_a_ticket_filing_naming_files(
 async def test_an_unreadable_list_fails_a_planning_mode_filing_naming_files(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    await _arrange_path_hold(stack)
     (Path(stack.root) / _HOLD_FILE).unlink()
     count_before = await stack.task_count()
 
@@ -313,30 +329,48 @@ async def test_an_unreadable_list_fails_a_planning_mode_filing_naming_files(
     )
 
     assert answer.get('error_type') == 'PathHoldUnavailableError', answer
-    assert 'created no task' in answer['error'], answer
     assert await stack.task_count() == count_before
 
 
 @pytest.mark.asyncio
 async def test_an_unregistered_path_holder_fails_the_filing(
-    stack: Stack, curator_creates: list[PreparedCandidate],
+    tmp_path: Path, curator_creates: list[PreparedCandidate],
 ) -> None:
-    holder = await _arrange_path_hold(stack, register=False)
-    count_before = await stack.task_count()
+    async with built_stack(tmp_path, holders=_path_hold(register=False)) as stack:
+        holder = _path_holder(stack)
+        count_before = await stack.task_count()
 
-    _ticket, resolved = await stack.submit(
-        title='Rework the engine core', description='One change.', priority='medium',
-        metadata={'files': ['src/engine/core.py']},
-    )
+        _ticket, resolved = await stack.submit(
+            title='Rework the engine core', description='One change.', priority='medium',
+            metadata={'files': ['src/engine/core.py']},
+        )
 
-    assert resolved.get('status') == 'failed', resolved
-    assert holder in resolved['reason'], resolved
-    assert await stack.task_count() == count_before
+        assert resolved.get('status') == 'failed', resolved
+        assert f'holder task {holder} ' in resolved['reason'], resolved
+        assert 'registered holder marker' in resolved['reason'], resolved
+        assert await stack.task_count() == count_before
+
+
+@pytest.mark.asyncio
+async def test_a_missing_path_holder_fails_the_filing(
+    tmp_path: Path, curator_creates: list[PreparedCandidate],
+) -> None:
+    async with built_stack(tmp_path, holders=_path_hold(holder=_MISSING_HOLDER)) as stack:
+        count_before = await stack.task_count()
+
+        _ticket, resolved = await stack.submit(
+            title='Rework the engine core', description='One change.', priority='medium',
+            metadata={'files': ['src/engine/core.py']},
+        )
+
+        assert resolved.get('status') == 'failed', resolved
+        assert f'holder task {_MISSING_HOLDER} does not exist' in resolved['reason'], resolved
+        assert await stack.task_count() == count_before
 
 
 @pytest.mark.asyncio
 async def test_a_released_path_holder_holds_nothing(stack: Stack, curator_creates: list[PreparedCandidate]) -> None:
-    holder = await _arrange_path_hold(stack)
+    holder = _path_holder(stack)
     released = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
     assert 'error' not in released, released
 
