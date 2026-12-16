@@ -25,10 +25,12 @@ from _fm_cancel_children_stack import (
     Stack,
     StackBuilder,
     StackFactory,
+    assert_nothing_written,
     canceller_entry,
     recording_journal,
     scripted,
     stamp_entries,
+    store_snapshot,
 )
 from mcp.server.fastmcp.exceptions import ToolError
 from shared.cancel_dispositions import (
@@ -318,34 +320,6 @@ async def _family(stack: Stack) -> Family:
     )
 
 
-@dataclass(frozen=True)
-class StoreSnapshot:
-    statuses: dict[str, str]
-    edges: dict[int, list[int]]
-    stamped: frozenset[str]
-
-
-async def _snapshot(stack: Stack) -> StoreSnapshot:
-    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
-    return StoreSnapshot(
-        statuses={str(task['id']): task['status'] for task in tasks},
-        edges=await stack.backend.get_dependency_edges(stack.root),
-        stamped=frozenset(
-            str(task['id']) for task in tasks
-            if 'cancel_dispositions' in (task.get('metadata') or {})
-        ),
-    )
-
-
-async def _assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
-    assert await _snapshot(stack) == before
-    assert before.stamped == frozenset()
-    assert [
-        event for event in await stack.events('task_status_changed')
-        if event.payload.get('task_id') == parent
-    ] == []
-
-
 async def _cancel(stack: Stack, task_id: str, **args: Any) -> dict[str, Any]:
     return await stack.call('set_task_status', id=task_id, status='cancelled', **args)
 
@@ -364,7 +338,7 @@ async def test_a_bare_cancel_of_a_parent_with_live_children_is_undispositioned(
 ) -> None:
     stack = await build_stack()
     family = await _family(stack)
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     result = await _cancel(stack, family.parent)
 
@@ -382,7 +356,7 @@ async def test_a_bare_cancel_of_a_parent_with_live_children_is_undispositioned(
     assert '\n' not in result['hint']
     for needle in ('/cancel-with-children', 'children={', "resolve_issue(action='abandon'"):
         assert needle in result['hint'], result['hint']
-    await _assert_nothing_written(stack, before, family.parent)
+    await assert_nothing_written(stack, before, family.parent)
 
 
 @pytest.mark.asyncio
@@ -391,20 +365,20 @@ async def test_a_partial_map_names_only_the_children_it_leaves_out(
 ) -> None:
     stack = await build_stack()
     family = await _family(stack)
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     result = await _cancel(stack, family.parent, children={family.spawned: {'action': 'keep'}})
 
     _assert_refusal(result, 'cancel_children_undispositioned', family.parent)
     assert result['undispositioned'] == [family.dependent]
-    await _assert_nothing_written(stack, before, family.parent)
+    await assert_nothing_written(stack, before, family.parent)
 
 
 @pytest.mark.asyncio
 async def test_a_key_outside_the_family_is_unknown(build_stack: StackBuilder) -> None:
     stack = await build_stack()
     family = await _family(stack)
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     keyed = await _cancel(stack, family.parent, children={
         family.spawned: {'action': 'keep'},
@@ -419,7 +393,7 @@ async def test_a_key_outside_the_family_is_unknown(build_stack: StackBuilder) ->
     assert {row['id'] for row in keyed['children']} == {int(family.spawned), int(family.dependent)}
     _assert_refusal(co_cancelled, 'cancel_children_unknown', family.parent)
     assert co_cancelled['unknown'] == [family.unrelated]
-    await _assert_nothing_written(stack, before, family.parent)
+    await assert_nothing_written(stack, before, family.parent)
 
 
 @pytest.mark.asyncio
@@ -430,7 +404,7 @@ async def test_folding_or_mooting_a_child_with_live_children_is_nested(
     stack = await build_stack()
     family = await _family(stack)
     grandchild = await stack.seed('pending', 'G', dependencies=[family.spawned])
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
     disposition: dict[str, Any] = {'action': action}
     if action == 'fold':
         disposition['into'] = int(family.superseder)
@@ -445,7 +419,7 @@ async def test_folding_or_mooting_a_child_with_live_children_is_nested(
     assert [(row['id'], row['relation']) for row in result['grandchildren']] == [
         (int(grandchild), 'dependent'),
     ]
-    await _assert_nothing_written(stack, before, family.parent)
+    await assert_nothing_written(stack, before, family.parent)
 
 
 def _invalid_cases(family: Family, cancelled: str, cycle_target: str) -> list[tuple[dict[str, Any], str, str]]:
@@ -500,7 +474,7 @@ async def test_an_invalid_map_is_refused_with_its_field_and_reason(
     family = await _family(stack)
     cancelled = await stack.seed('cancelled', 'gone')
     cycle_target = await stack.seed('pending', 'S2', dependencies=[family.dependent])
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     for args, reason_code, field_path in _invalid_cases(family, cancelled, cycle_target):
         result = await _cancel(stack, family.parent, **args)
@@ -508,7 +482,7 @@ async def test_an_invalid_map_is_refused_with_its_field_and_reason(
         _assert_refusal(result, 'cancel_children_invalid', family.parent)
         assert (result['reason_code'], result['field']) == (reason_code, field_path), args
         assert 'value' in result
-    await _assert_nothing_written(stack, before, family.parent)
+    await assert_nothing_written(stack, before, family.parent)
 
 
 @pytest.mark.asyncio
@@ -1182,7 +1156,7 @@ async def test_a_late_call_still_refuses_unknown_nested_and_invalid(
     stack = await build_stack()
     late = await _late_family(stack)
     grandchild = await stack.seed('pending', 'G', dependencies=[late.dependent])
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     unknown = await _cancel(stack, late.parent, children={late.unrelated: {'action': 'keep'}})
     nested = await _cancel(stack, late.parent, children={late.dependent: {'action': 'moot'}})
@@ -1196,7 +1170,7 @@ async def test_a_late_call_still_refuses_unknown_nested_and_invalid(
     assert [row['id'] for row in nested['grandchildren']] == [int(grandchild)]
     _assert_refusal(invalid, 'cancel_children_invalid', late.parent)
     assert invalid['reason_code'] == 'target_is_parent'
-    assert await _snapshot(stack) == before
+    assert await store_snapshot(stack) == before
 
 
 @pytest.mark.asyncio
@@ -1273,13 +1247,13 @@ async def test_a_backstop_disposition_never_cancels_a_live_parent(
     stack = await build_stack()
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C', {'spawned_from': parent})
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     result = await _backstop_moot(stack, parent, child)
 
     _assert_refusal(result, 'cancel_children_invalid', parent)
     assert (result['field'], result['value']) == ('status', 'pending'), result
-    await _assert_nothing_written(stack, before, parent)
+    await assert_nothing_written(stack, before, parent)
 
 
 # Comma-separated cancels and commit_planning (PRD §4.10, rows 7-9).
@@ -1303,13 +1277,13 @@ async def test_dispositions_on_a_csv_cancel_are_refused(
         'superseded_by': {'superseded_by': [int(family.superseder)]},
         'co_cancelled': {'co_cancelled': [int(family.spawned)]},
     }[carried]
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     result = await _cancel(stack, batch, **args)
 
     _assert_refusal(result, 'cancel_children_invalid', batch)
     assert (result['reason_code'], result['field']) == ('csv_not_allowed', 'task_id')
-    assert await _snapshot(stack) == before
+    assert await store_snapshot(stack) == before
 
 
 @pytest.mark.asyncio

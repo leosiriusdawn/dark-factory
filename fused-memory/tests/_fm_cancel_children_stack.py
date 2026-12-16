@@ -213,6 +213,41 @@ async def stamp_entries(stack: Stack, task_id: str, *entries: CancelDispositionE
     )
 
 
+STAMPED_KEYS = frozenset({'cancel_dispositions', 'cancel_reason'})
+"""The metadata keys whose presence makes a task count as stamped in a StoreSnapshot."""
+
+
+@dataclass(frozen=True)
+class StoreSnapshot:
+    """Every task's status, every dependency edge, and the ids carrying a STAMPED_KEYS key."""
+
+    statuses: dict[str, str]
+    edges: dict[int, list[int]]
+    stamped: frozenset[str]
+
+
+async def store_snapshot(stack: Stack) -> StoreSnapshot:
+    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
+    return StoreSnapshot(
+        statuses={str(task['id']): task['status'] for task in tasks},
+        edges=await stack.backend.get_dependency_edges(stack.root),
+        stamped=frozenset(
+            str(task['id']) for task in tasks
+            if STAMPED_KEYS & set(task.get('metadata') or {})
+        ),
+    )
+
+
+async def assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
+    """The store still reads *before*, nothing in it was stamped, and *parent* never moved."""
+    assert await store_snapshot(stack) == before
+    assert before.stamped == frozenset()
+    assert [
+        event for event in await stack.events('task_status_changed')
+        if event.payload.get('task_id') == parent
+    ] == []
+
+
 class StackFactory:
     """Builds Stacks under one directory; close() closes every one it built."""
 

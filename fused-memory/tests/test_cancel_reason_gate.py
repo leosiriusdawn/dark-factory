@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
-from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
+from _fm_cancel_children_stack import (
+    Stack,
+    StackBuilder,
+    StackFactory,
+    assert_nothing_written,
+    store_snapshot,
+)
 from shared.cancel_dispositions import (
     CALLER_REASON_KINDS,
     CancelReasonKind,
@@ -288,46 +293,18 @@ async def test_a_live_reload_of_the_leaf_binds_the_next_cancel(build_stack: Stac
 # --- the children gate: refused before any child write -----------------------------
 
 
-@dataclass(frozen=True)
-class StoreSnapshot:
-    statuses: dict[str, str]
-    edges: dict[int, list[int]]
-    stamped: frozenset[str]
-
-
-async def _snapshot(stack: Stack) -> StoreSnapshot:
-    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
-    return StoreSnapshot(
-        statuses={str(task['id']): task['status'] for task in tasks},
-        edges=await stack.backend.get_dependency_edges(stack.root),
-        stamped=frozenset(
-            str(task['id']) for task in tasks
-            if {'cancel_dispositions', 'cancel_reason'} & set(task.get('metadata') or {})
-        ),
-    )
-
-
-async def _assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
-    assert await _snapshot(stack) == before
-    assert before.stamped == frozenset()
-    assert [
-        event for event in await stack.events('task_status_changed')
-        if event.payload.get('task_id') == parent
-    ] == []
-
-
 @pytest.mark.asyncio
 async def test_a_children_map_without_a_reason_is_refused_before_any_child_write(
     stack: Stack,
 ) -> None:
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C1', dependencies=[parent])
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     result = await _cancel(stack, parent, children={child: {'action': 'keep'}})
 
     _assert_required(result, parent)
-    await _assert_nothing_written(stack, before, parent)
+    await assert_nothing_written(stack, before, parent)
 
 
 @pytest.mark.asyncio
