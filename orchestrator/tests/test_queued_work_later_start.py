@@ -1,19 +1,33 @@
-"""The later-start question of plans/start-on-queued-work-prd.md 5.8, as pure functions.
+"""The later-start question of plans/start-on-queued-work-prd.md 5.8, as pure functions and of a real repository.
 
 A task whose old stack-base record names a dependency edge asks, at its next
 start, where that work is: covered (landed, or its task's current attempt is
 sealed), never landing (done or cancelled and not landed: re-cut), waiting
 (requeue, uncounted) or unknown (requeue, uncounted). Lock edges are never
 asked: the claim rebuilds them.
+
+The pure decisions are tested on their own; :func:`ask_later_start` is also
+asked of the settle's module scene (``_queued_work_settle_rig``), a real
+repository and ledger restarted through a fresh scheduler.
 """
 
 from __future__ import annotations
 
 import pytest
+from _queued_work_settle_rig import (
+    N,
+    Settling,
+    VirtualWait,
+    build_settle_scene,
+    restart_settle_scene,
+)
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import BaseEdge, EdgeKind
+from orchestrator.git_ops import _run
 from orchestrator.landed_question import LandedAnswer
+from orchestrator.lock_table import EdgeKind as LockEdgeKind
 from orchestrator.queued_work_later_start import (
     DependencyAnswer,
     LaterStartRequeue,
@@ -21,6 +35,7 @@ from orchestrator.queued_work_later_start import (
     Recut,
     Requeue,
     UnknownStreaks,
+    ask_later_start,
     dependency_answer,
     dependency_edges_to_ask,
     later_start_verdict,
@@ -165,3 +180,31 @@ class TestRequeueCauseOf:
 
         assert cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
         assert cause not in UNCOUNTED_REQUEUE_CAUSES
+
+
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestALaterStartAfterARestack:
+    """A later start of a task whose record names a base a settle re-stacked it onto, after a restart."""
+
+    @pytest.mark.defect('followup:12591:09a8f30c45fd2bce')
+    async def test_a_dependency_of_a_restacked_base_is_answered_not_unknown(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(
+            schedulers, tmp_path, monkeypatch, built_on=(('P', LockEdgeKind.DEPENDENCY),),
+        )
+        scene.reopen('P')
+        await scene.reseal('P', new_tip=True)
+        settling = Settling(scene, VirtualWait(scene.clock))
+        await settling.start()
+        await settling.waits(1)
+        assert (await scene.ledger.read('task/N')).base != scene.base, 'the settle re-stacked N'
+        await settling.stop()
+
+        after = await restart_settle_scene(scene, schedulers, tmp_path, monkeypatch)
+
+        verdict = await ask_later_start(
+            N, marked=True, git_ops=after.git_ops, run=_run, scheduler=after.rig.scheduler, rows=after.store,
+        )
+
+        assert verdict == Proceed(), "P's current attempt is sealed, so its work is covered"

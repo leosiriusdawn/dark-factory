@@ -8,15 +8,13 @@ injected runner.
 
 from __future__ import annotations
 
-import asyncio
 import functools
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
-from _poll_responsive import poll_responsive
+from _orch_helpers import wait_responsive
 from _queued_work_settle_rig import (
     N_BRANCH,
     N_FILE,
@@ -24,10 +22,12 @@ from _queued_work_settle_rig import (
     ScriptedMerger,
     ScriptedVerify,
     SettleScene,
+    Settling,
     VirtualWait,
     build_settle_scene,
     key_of,
     own_file,
+    restart_settle_scene,
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
@@ -55,7 +55,6 @@ from orchestrator.queued_work_settle import (
     Blocked,
     EdgeAnswer,
     EdgeState,
-    QueuedWorkSettle,
     Requeued,
     Returned,
     Settled,
@@ -345,79 +344,6 @@ class TestUnknown:
 
 
 _POLL = 300.0
-
-
-@dataclass
-class Settling:
-    """One settle of N on the scene, run as a task, with its ports."""
-
-    scene: SettleScene
-    wait: VirtualWait
-    verify: ScriptedVerify = field(default_factory=ScriptedVerify)
-    merger: ScriptedMerger = field(default_factory=ScriptedMerger)
-    windows_left: list[float] = field(default_factory=list)
-    run: Callable[..., Awaitable[tuple[int, str, str]]] = _run
-    #: The entry the settle starts on; today's merge-entry read of the scene when None.
-    entry: SettleEntry | None = None
-    #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
-    read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
-    #: The settle; built by the first start().
-    settle: QueuedWorkSettle | None = None
-    task: asyncio.Task | None = None
-
-    async def _leave_window(self) -> None:
-        self.windows_left.append(self.scene.clock.now)
-
-    async def start(self) -> None:
-        """Run the settle as a task; a later call runs the SAME settle again.
-
-        That is the workflow's way back:
-        orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_settle
-        keeps its settle across merge entries, so a merge entry after a VerifyRed calls run() again
-        on the instance that answered it.
-        """
-        if self.settle is None:
-            self.settle = await self._build()
-        self.task = asyncio.create_task(self.settle.run())
-
-    async def _build(self) -> QueuedWorkSettle:
-        entry = self.entry if self.entry is not None else await _entry(self.scene)
-        read_entry = self.read_entry or functools.partial(
-            read_settle_entry, self.scene.ledger, N_BRANCH, marked=True,
-        )
-        return QueuedWorkSettle(
-            N,
-            entry,
-            read_entry=read_entry,
-            worktree=self.scene.n_worktree,
-            git_ops=self.scene.git_ops,
-            run=self.run,
-            scheduler=self.scene.rig.scheduler,
-            events=self.scene.store,
-            escalations=self.scene.escalations,
-            config=self.scene.config,
-            verify=self.verify,
-            merger=self.merger,
-            wait=self.wait,
-            leave_pre_enqueue_window=self._leave_window,
-            monotonic=self.scene.clock,
-        )
-
-    async def waits(self, count: int) -> None:
-        """Until the settle has begun its *count*-th wait (it is waiting now); counted across runs."""
-        await _until(lambda: len(self.wait.timeouts) >= count and self.wait.waiting.is_set())
-        assert len(self.wait.timeouts) == count, self.wait.timeouts
-
-    async def stop(self) -> None:
-        assert self.task is not None
-        self.task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await self.task
-
-
-async def _until(condition: Callable[[], bool], *, within_secs: float = MERGE_RESULT_TIMEOUT) -> None:
-    """Real time, not loop turns: each round of the settle runs real git subprocesses."""
-    await poll_responsive(condition, timeout=within_secs, label='the settle reaches the expected point')
 
 
 async def _settling(scene: SettleScene) -> Settling:
@@ -834,6 +760,45 @@ class TestTheRestack:
         assert row['verify_rerun'] is True
         assert settling.verify.calls == 2, 'S1 landed changed, so the replay onto main is verified'
         assert await _own_paths_above_main(scene) == [N_FILE]
+
+
+class TestARestartAfterARestack:
+    """A settle that re-stacked N recorded a base no launch announced; a fresh settle still reads its start."""
+
+    @pytest.mark.defect('followup:12591:09a8f30c45fd2bce')
+    async def test_a_fresh_settle_answers_the_restacked_base_and_settles(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        settling = await _settling(scene)
+        await settling.waits(1)
+        scene.reopen('S')
+        await settling.waits(2)
+        await scene.reseal('S', new_tip=True)
+        await settling.waits(3)
+        restacked, _ = await _base_edges(scene)
+        assert restacked is not None and restacked != scene.base
+        dispatched = scene.store.fetch_events_by_type_all_runs(EventType.early_start_dispatched, task_id=N)
+        assert restacked not in [row['data']['base'] for row in dispatched], 'no launch announced the re-stacked base'
+        announced = len(_waiting_rows(scene))
+        await settling.stop()
+
+        after = await restart_settle_scene(scene, schedulers, tmp_path, monkeypatch)
+        fresh = Settling(after, VirtualWait(after.clock))
+        await fresh.start()
+        await fresh.waits(1)
+
+        assert _n_state(after) is AttemptState.SEALED, 'S answered live in order, not unknown'
+        [row] = _waiting_rows(after)[announced:]
+        assert [attempt['task_id'] for attempt in row['attempts']] == ['S']
+        assert _alarms(after, category=queued_work_settle.UNKNOWN_CATEGORY) == []
+
+        await after.land_as_built_on('S')
+        after.end('S')
+        assert fresh.task is not None
+        verdict = await wait_responsive(fresh.task, label='the fresh settle returns its verdict')
+
+        assert isinstance(verdict, Settled)
+        assert [(answer.edge.task, answer.state) for answer in verdict.edges] == [('S', EdgeState.LANDED_AS_BUILT_ON)]
+        assert await _own_paths_above_main(after) == [N_FILE]
 
 
 def _returned_rows(scene: SettleScene) -> list[dict]:
