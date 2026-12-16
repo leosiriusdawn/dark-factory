@@ -199,3 +199,30 @@ class TestWarmLaneAcquireAfterACommittedChange:
         assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/F'
         assert git(lane, 'merge-base', 'HEAD', wip) == wip
         _assert_reprovisioned_over(lane, 'v2\n')
+
+
+@pytest.mark.asyncio
+class TestSameTaskResumeOverAForeignHead:
+    async def test_resume_from_a_foreign_head_whose_flagged_file_differs(
+        self, warm_repo: WarmRepo,
+    ) -> None:
+        git_ops = warm_repo.git_ops
+        lane = await acquire_lane(git_ops, 'V', warm_repo.s0)
+        (lane / 'c1.txt').write_text('c1\n')
+        git(lane, 'add', '--', 'c1.txt')
+        git(lane, 'commit', '-m', 'c1')
+        s1 = commit_on_main(warm_repo.repo, {MCP_FILE: 'v2\n'}, 'mcp v2')
+        # An earlier occupant left the lane detached on main, patched and flagged.
+        git(lane, 'update-index', '--no-skip-worktree', '--', MCP_FILE)
+        git(lane, 'checkout', '--', MCP_FILE)
+        git(lane, 'checkout', '--detach', 'main')
+        flag_patched(lane, 'v2\nlane-port 1\n')
+
+        result = await git_ops.acquire_warm_lane('V', s1)
+
+        assert isinstance(result, WorktreeInfo), f'acquire failed: {result!r}'
+        assert result.path == lane
+        assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/V'
+        assert git(warm_repo.repo, 'show', 'task/V:c1.txt') == 'c1'
+        assert git(lane, 'merge-base', 'HEAD', s1) == s1
+        _assert_reprovisioned_over(lane, 'v2\n')
