@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
@@ -391,6 +392,58 @@ class TestShadowCellsTable:
 
 # Columns task 11773 added; a db built to an older shape lacks them.
 _ATTEMPT_COLUMNS = ('attempts', 'abandoned_cost_usd', 'abandoned_cost_credits')
+
+_PLAN = {
+    'task_id': '5382',
+    'steps': [{'id': 'step-1', 'type': 'test', 'status': 'pending', 'description': 'red'}],
+    'prerequisites': [],
+}
+
+
+class TestFrozenPlan:
+    """The plan a cell was handed, frozen at insert so a re-run runs the same copy (task 11773)."""
+
+    def test_an_inserted_plan_reads_back_equal_and_detached(self, store):
+        plan = copy.deepcopy(_PLAN)
+        store.insert_shadow_cell(_cell(), plan=plan)
+
+        plan['steps'][0]['status'] = 'done'
+        plan['prerequisites'].append({'id': 'pre-1'})
+
+        assert store.shadow_cell_plan(_cell().cell_id) == _PLAN
+
+    def test_a_cell_inserted_without_a_plan_reads_none(self, store):
+        store.insert_shadow_cell(_cell())
+        assert store.shadow_cell_plan(_cell().cell_id) is None
+
+    def test_an_unknown_cell_reads_no_plan(self, store):
+        assert store.shadow_cell_plan('01JNOSUCHCELL') is None
+
+    def test_a_duplicate_insert_writes_no_plan_and_keeps_the_first(self, store):
+        store.insert_shadow_cell(_cell(), plan=_PLAN)
+        with pytest.raises(sqlite3.IntegrityError):
+            store.insert_shadow_cell(_cell(candidate='another'), plan={'steps': ['other']})
+        assert store.shadow_cell_plan(_cell().cell_id) == _PLAN
+
+    def test_an_insert_refused_for_its_parent_writes_no_plan(self, store):
+        with pytest.raises(ValueError):
+            store.insert_shadow_cell(_child(), plan=_PLAN)
+        assert store.shadow_cell_plan(_CHILD_ID) is None
+
+    def test_a_db_predating_the_plans_table_gains_it(self, db_path):
+        columns = [f.name for f in dataclasses.fields(ShadowCell)]
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(f'CREATE TABLE shadow_cells ({", ".join(columns)})')
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = RunStore(db_path)
+        store.insert_shadow_cell(_cell(), plan=_PLAN)
+
+        assert store.shadow_cell_plan(_cell().cell_id) == _PLAN
+
 
 _RAW_COLUMNS = (
     'cell_id', 'parent_cell_id', 'project_id', 'task_id', 'shape', 'candidate', 'incumbent',
