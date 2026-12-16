@@ -250,7 +250,7 @@ async def ask_later_start(
     if isinstance(edges, Requeue) or not edges:
         return edges if isinstance(edges, Requeue) else Proceed()
     statuses = await _statuses(scheduler, [edge.task for edge in edges])
-    start = await _start(task_id, entry, git_ops=git_ops, run=run)
+    start = await _read_built_on_start(task_id, entry, git_ops=git_ops, run=run)
     answers = [
         (edge, await _answer(task_id, edge, start, git_ops=git_ops, scheduler=scheduler, rows=rows, statuses=statuses))
         for edge in edges
@@ -258,15 +258,18 @@ async def ask_later_start(
     return later_start_verdict(answers)
 
 
-async def _start(
+async def _read_built_on_start(
     task_id: str, entry: SettleEntry, *, git_ops: GitOps, run: GitRunner,
 ) -> BuiltOnStart | BaseOriginUnreadable:
-    """The start that built *task_id* on its recorded base, read from the base commit; never raises."""
+    """The start that built *task_id* on its recorded base, read from the base
+    commit; never raises.  *entry* is STACKED, so it names its base."""
+    base = entry.base
+    assert base is not None, f'a stacked entry names its base, got {entry!r}'
     try:
         return await built_on_start(run, git_ops.project_root, entry)
     except Exception as exc:
-        logger.warning('Task %s: reading the start of base %s at a later start raised', task_id, entry.base, exc_info=True)
-        return BaseOriginUnreadable(entry.base or '', repr(exc))
+        logger.warning('Task %s: reading the start of base %s at a later start raised', task_id, base, exc_info=True)
+        return BaseOriginUnreadable(base, repr(exc))
 
 
 async def _statuses(scheduler: LaterStartScheduler, ids: Sequence[str]) -> Mapping[str, str]:

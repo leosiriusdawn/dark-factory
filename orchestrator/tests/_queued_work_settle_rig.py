@@ -1,7 +1,7 @@
 """Scenes for the settle at merge entry (task 12590; plans/start-on-queued-work-prd.md section 5.6).
 
-Shared by test_queued_work_settle.py and test_workflow_settle_on_queued_work.py,
-because a test file never imports another test file.  Builders and recording
+Shared by the settle's test files and the later start's, because a test file
+never imports another test file.  Builders and recording
 fakes only: nothing here asserts a test's expectation.
 
 The module scene (:func:`build_settle_scene`), oldest first:
@@ -68,7 +68,13 @@ from orchestrator.queued_work_settle import QueuedWorkSettle, SettleEntry, read_
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
-from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
+from orchestrator.stack_base_builder import (
+    BaseOrigin,
+    BaseTip,
+    BuiltBase,
+    build_base,
+    read_base_origin,
+)
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
@@ -328,8 +334,8 @@ async def restart_settle_scene(
     The register is rebuilt from what the ledger names now: each task an edge
     of N's recorded base names is a recovered request, sealed and holding its
     key, and N is claimed built on each.  The returned scene's ``base``,
-    ``main_at_start`` and ``edges`` stay the dispatch-time ones, even when a
-    settle re-stacked N since; read the ledger for the base N is on now.
+    ``edges`` and ``main_at_start`` describe that recorded base, which is not
+    the dispatch-time one when a settle re-stacked N since.
     """
     record = await scene.ledger.read(N_BRANCH)
     assert record.base is not None, record
@@ -345,7 +351,12 @@ async def restart_settle_scene(
     _hold_scene_locks(
         rig, [(edge.task, EdgeKind(edge.kind.value)) for edge in recorded], origin=AttemptOrigin.RECOVERED_REQUEST,
     )
-    return dataclasses.replace(scene, rig=rig, escalations=queue)
+    origin = await read_base_origin(_run, scene.root, record.base, merges=len(recorded))
+    assert isinstance(origin, BaseOrigin), origin
+    return dataclasses.replace(
+        scene, rig=rig, escalations=queue,
+        base=record.base, main_at_start=origin.main, edges=tuple(recorded),
+    )
 
 
 async def settle_until(condition: Callable[[], bool], *, within_secs: float = MERGE_RESULT_TIMEOUT) -> None:

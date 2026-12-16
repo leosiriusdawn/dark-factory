@@ -256,7 +256,9 @@ async def read_base_origin(
     records = [tuple(fields[at:at + 3]) for at in range(0, len(fields), 3)]
     if len(records) != merges + 1 or any(len(record) != 3 for record in records):
         return BaseOriginUnreadable(
-            base, f'its first-parent chain has {len(records)} commits, not {merges} merges on main',
+            base,
+            f'its first-parent chain has {len(records)} commits; '
+            f'{merges} merges on main need {merges + 1}',
         )
     build_id = records[0][2]
     if not build_id:

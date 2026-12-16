@@ -509,12 +509,29 @@ class TestReadBaseOrigin:
         assert origin.main == built.main
 
     async def test_main_itself_is_not_a_built_base(self, queued: Queued) -> None:
+        # A second commit on main, so the chain is long enough for one merge
+        # and the read reaches the build-trailer check, not the length check.
+        await commit_files(queued.root, {'later.txt': 'later\n'}, 'main moves on')
         main = await rev_parse(queued.root, 'main')
 
         origin = await read_base_origin(_run, queued.root, main, merges=1)
 
         assert isinstance(origin, BaseOriginUnreadable)
         assert origin.base == main
+        assert 'Base-build trailer' in origin.detail
+
+    async def test_a_commit_of_another_build_below_the_base_is_unreadable(self, queued: Queued) -> None:
+        below = await _built(queued)
+        stacked = await build_base(
+            _run, queued.root, main=below.commit, tips=[queued.tip('10', EdgeKind.LOCK, 100.0)],
+        )
+        assert isinstance(stacked, BuiltBase), stacked
+
+        origin = await read_base_origin(_run, queued.root, stacked.commit, merges=2)
+
+        assert isinstance(origin, BaseOriginUnreadable)
+        assert origin.base == stacked.commit
+        assert below.commit in origin.detail
 
     @pytest.mark.parametrize('merges', [3, 5])
     async def test_a_merge_count_off_by_one_is_unreadable(self, queued: Queued, merges: int) -> None:

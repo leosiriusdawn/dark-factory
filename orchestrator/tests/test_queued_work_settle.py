@@ -9,8 +9,6 @@ injected runner.
 from __future__ import annotations
 
 import functools
-import math
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -340,21 +338,18 @@ class TestUnknown:
         assert entry.base is not None and entry.base in answers[0].detail
 
     async def test_the_base_commit_gives_main_and_its_build_time(self, schedulers, tmp_path, monkeypatch):
-        before = time.time()
+        monkeypatch.setenv('GIT_COMMITTER_DATE', '1700000000 +0000')
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
 
         start = await built_on_start(_run, scene.root, await _entry(scene))
 
-        assert isinstance(start, BuiltOnStart)
-        assert start.main_tip == scene.main_at_start
-        assert math.floor(before) <= start.at <= time.time()
+        assert start == BuiltOnStart(scene.main_at_start, 1700000000.0)
 
     @pytest.mark.parametrize('state', [SettleEntryState.UNREADABLE, SettleEntryState.NOT_STACKED])
-    async def test_built_on_start_refuses_an_entry_that_is_not_stacked(self, schedulers, tmp_path, monkeypatch, state):
-        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
-
+    async def test_built_on_start_refuses_an_entry_that_is_not_stacked(self, tmp_path, state):
+        # Refused before any git read, so no repository is needed.
         with pytest.raises(ValueError, match=state.value):
-            await built_on_start(_run, scene.root, SettleEntry(state, detail='injected'))
+            await built_on_start(_run, tmp_path, SettleEntry(state, detail='injected'))
 
 
 _POLL = 300.0
@@ -796,6 +791,7 @@ class TestARestartAfterARestack:
         await settling.stop()
 
         after = await restart_settle_scene(scene, schedulers, tmp_path, monkeypatch)
+        assert after.base == restacked
         fresh = Settling(after, VirtualWait(after.clock))
         await fresh.start()
         await fresh.waits(1)
