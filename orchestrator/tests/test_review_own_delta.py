@@ -1,7 +1,7 @@
 """The own-work review key of a stacked branch (plans/start-on-queued-work-prd.md section 14, open question 3).
 
 A passing review of a stacked branch's own work stands across a clean replay
-onto another base: the key is the stable patch-id of the diff from the
+onto another base: the key is the verbatim patch-id of the diff from the
 branch's recorded stack base to HEAD, so it is the same after the replay
 and changes with the own work.  A branch with no record has no key.
 """
@@ -105,6 +105,18 @@ class TestOwnDeltaReviewKey:
         before = await scene.key()
 
         await commit_files(scene.worktree, {'n2.txt': 'more\n'}, 'N: more own work')
+
+        after = await scene.key()
+        assert after is not None and after != before
+
+    async def test_a_re_indent_alone_changes_the_key(self, tmp_path: Path) -> None:
+        # Indentation is semantic in Python: a whitespace-blind key would let
+        # an earlier PASS stand for code the reviewer never saw.
+        scene = await _stacked(tmp_path)
+        await commit_files(scene.worktree, {'p.py': 'if x:\n    a()\nb()\n'}, 'N: p.py')
+        before = await scene.key()
+
+        await commit_files(scene.worktree, {'p.py': 'if x:\n    a()\n    b()\n'}, 'N: re-indent')
 
         after = await scene.key()
         assert after is not None and after != before

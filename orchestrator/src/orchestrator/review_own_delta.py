@@ -8,11 +8,14 @@ replay changes the HEAD tree (the base moved under it), so the task-2749
 tree-hash verdict cache misses, yet the work the reviewer judged is the same.
 Reviewing it again would spend a reviewer on nothing new.
 
-So the key here is the stable patch-id of ``git diff <recorded stack base>
+So the key here is the verbatim patch-id of ``git diff <recorded stack base>
 HEAD``: the branch's own delta, independent of the base it sits on.  A clean
-replay reproduces the same hunks and the same key.  A changed own delta (a
-new commit, a resolved conflict) gives another key and is reviewed again:
-that is "the task's result argues otherwise".
+replay reproduces the same hunks and the same key: patch-id ignores hunk line
+numbers.  A changed own delta (a new commit, a resolved conflict) gives
+another key and is reviewed again: that is "the task's result argues
+otherwise".  The patch-id is ``--verbatim``, not ``--stable``, because
+``--stable`` ignores whitespace and indentation is semantic in Python and
+YAML: a re-indent made after a passing review must be reviewed again.
 
 The key exists only while the branch has a stack-base record
 (:class:`orchestrator.branch_stack.StackBaseLedger`).  A branch with no
@@ -85,7 +88,7 @@ async def _key(
         return None
     if not diff.strip():
         return None
-    rc, out, err = await run(['git', 'patch-id', '--stable'], cwd=worktree, input_text=diff)
+    rc, out, err = await run(['git', 'patch-id', '--verbatim'], cwd=worktree, input_text=diff)
     if rc != 0:
         logger.warning(
             'git patch-id in %s failed (rc=%d): %s; no own-delta review key',
