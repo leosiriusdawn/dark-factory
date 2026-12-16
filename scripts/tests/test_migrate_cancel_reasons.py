@@ -232,7 +232,7 @@ def test_a_store_that_does_not_answer_fails_the_run_and_never_reads_as_none(
 
 @pytest.mark.medium
 def test_mains_default_transport_carries_the_whole_run_over_one_mcp_session(root: Path, store: FakeStore) -> None:
-    with StubMcpServer(stateful=False, tools=lambda name, arguments: store('', name, arguments, timeout=0)) as stub:
+    with StubMcpServer(stateful=False, tools=lambda name, arguments: store('', name, dict(arguments), timeout=0)) as stub:
         code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply', '--fused-memory-url', stub.url])
 
         initializes = [

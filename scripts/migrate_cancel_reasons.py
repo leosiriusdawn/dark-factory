@@ -15,7 +15,6 @@ follows too. Dry run by default; ``--apply`` writes.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -23,13 +22,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
-import deferral_store
+import mcp_servers
 import orchestrator_projects
 import project_report
-from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
-from deferral_store import StoreUnreachable
+from mcp_servers import StoreUnreachable
 from orchestrator_projects import ProjectTarget
 from project_report import UnreadableProject
 from shared.cancel_dispositions import (
@@ -40,7 +38,6 @@ from shared.cancel_dispositions import (
     preserved_text_fields,
     reason_record_to_json,
 )
-from shared.mcp_session import SyncMcpSession
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 
@@ -74,6 +71,8 @@ LEGACY_REASON_KEYS: Final = frozenset({
 MIGRATION_AGENT_ID: Final = 'migrate-cancel-reasons'
 _TOOL: Final = 'migrate_cancel_reasons'
 
+_Parsed = TypeVar('_Parsed')
+
 
 class MigrationExit(IntEnum):
     OK = 0
@@ -89,9 +88,9 @@ class CancelledRow:
 def _rows(reply: Mapping[str, Any]) -> tuple[CancelledRow, ...]:
     tasks = reply.get('tasks')
     if not isinstance(tasks, list) or not all(isinstance(task, Mapping) for task in tasks):
-        raise StoreUnreachable(f'get_tasks: malformed reply: tasks is {type(tasks).__name__}')
+        raise ValueError(f'tasks is {type(tasks).__name__}')
     if any(task.get('status') != TaskStatus.CANCELLED for task in tasks):
-        raise StoreUnreachable('get_tasks: a cancelled-only read answered rows that are not cancelled')
+        raise ValueError('a cancelled-only read answered rows that are not cancelled')
     return tuple(CancelledRow(str(task['id']), coerce_task_metadata(task.get('metadata'))) for task in tasks)
 
 
@@ -100,20 +99,11 @@ class CancelReasonStore:
     """The two calls the migration makes, over post(url, tool, arguments, *, timeout)."""
 
     url: str
-    post: Callable[..., Any]
+    post: mcp_servers.Post
     call_timeout_secs: float = 30.0
 
-    def _call(self, tool: str, arguments: dict[str, Any]) -> Mapping[str, Any]:
-        where = f'{tool} for {arguments["project_root"]}'
-        try:
-            reply = self.post(self.url, tool, arguments, timeout=self.call_timeout_secs)
-        except Exception as exc:
-            raise StoreUnreachable(f'{where}: the call raised {type(exc).__name__}: {exc}') from exc
-        if not isinstance(reply, Mapping):
-            raise StoreUnreachable(f'{where}: malformed reply: {type(reply).__name__}')
-        if 'error' in reply or reply.get('success') is False:
-            raise StoreUnreachable(f'{where}: {reply.get("error_type", "error")}: {reply.get("error")}')
-        return reply
+    def _call(self, tool: str, arguments: dict[str, Any], parse: Callable[[Mapping[str, Any]], _Parsed]) -> _Parsed:
+        return mcp_servers.store_answer(self.post, self.url, tool, arguments, parse, timeout=self.call_timeout_secs)
 
     def cancelled_rows(self, root: Path) -> tuple[CancelledRow, ...]:
         arguments = {
@@ -121,7 +111,7 @@ class CancelReasonStore:
             'statuses': [TaskStatus.CANCELLED.value],
             'fields': ['status', 'metadata'],
         }
-        return _rows(self._call('get_tasks', arguments))
+        return self._call('get_tasks', arguments, _rows)
 
     def stamp(self, root: Path, task_id: str, metadata: dict[str, Any]) -> None:
         self._call('update_task', {
@@ -130,7 +120,7 @@ class CancelReasonStore:
             'metadata': metadata,
             'metadata_mode': 'merge',
             'agent_id': MIGRATION_AGENT_ID,
-        })
+        }, lambda reply: None)
 
 
 @dataclass(frozen=True)
@@ -226,33 +216,36 @@ def exit_code(results: Sequence[ProjectReport | UnreadableProject]) -> Migration
     return MigrationExit.FAILED if failed else MigrationExit.OK
 
 
-def _call_tool(base_url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> dict:
-    with SyncMcpSession(base_url, client_name=_TOOL, timeout=timeout) as session:
-        return session.call_tool(tool, arguments)
-
-
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Stamp a legacy cancel_reason on every cancelled task that has none.',
         epilog='Exit 0: every project was read and every write landed. Exit 1: a project could not be read or a write failed.',
     )
     orchestrator_projects.add_arguments(parser)
-    deferral_store.add_store_argument(parser)
+    mcp_servers.add_fused_memory_url_argument(parser)
     parser.add_argument('--apply', action='store_true', help='write the records (default: a dry run that writes nothing)')
     return parser
 
 
-def main(argv: Sequence[str] | None = None, *, post: Callable[..., Any] = _call_tool) -> int:
+def _migrate(post: mcp_servers.Post, url: str, targets: Sequence[ProjectTarget], *, apply: bool) -> MigrationExit:
+    store = CancelReasonStore(url=url, post=post)
+    now = datetime.now(UTC)
+    results = tuple(migrate_project(store, target, apply=apply, now=now) for target in targets)
+    project_report.render(results, _report_lines, out=sys.stdout)
+    return exit_code(results)
+
+
+def main(argv: Sequence[str] | None = None, *, post: mcp_servers.Post | None = None) -> int:
+    """Run the migration; without an injected *post*, every call of the run shares one MCP session."""
     args = _parser().parse_args(argv)
     targets = project_report.targets_with_problems_reported(args, tool=_TOOL, verb='migrate')
     if not targets:
         return MigrationExit.FAILED
-    base = args.fused_memory_url or os.environ.get(deferral_store.FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
-    store = CancelReasonStore(url=base.rstrip('/'), post=post)
-    now = datetime.now(UTC)
-    results = tuple(migrate_project(store, target, apply=args.apply, now=now) for target in targets)
-    project_report.render(results, _report_lines, out=sys.stdout)
-    return exit_code(results)
+    url = mcp_servers.fused_memory_url(override=args.fused_memory_url).rstrip('/')
+    if post is not None:
+        return _migrate(post, url, targets, apply=args.apply)
+    with mcp_servers.session_post(client_name=_TOOL) as session:
+        return _migrate(session, url, targets, apply=args.apply)
 
 
 if __name__ == '__main__':
