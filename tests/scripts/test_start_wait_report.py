@@ -1,0 +1,198 @@
+"""scripts/start_wait_report.py: the wait from ready to first start (task 12593).
+
+Drives the script's public seam, ``main(argv)`` and what it prints, over a
+fixture runs.db written by ``shared.runs_read.fixture.write_runs_db_fixture``
+and a fixture tasks.db built from ``shared.task_store_schema.TASK_STORE_DDL``.
+The definitions under test are the script's module docstring.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import start_wait_report
+from shared.run_events import EventType
+from shared.runs_read.fixture import write_runs_db_fixture
+from shared.task_store_schema import TASK_STORE_DDL
+
+SINCE = datetime(2026, 12, 1, tzinfo=UTC)
+UNTIL = datetime(2026, 12, 15, tzinfo=UTC)
+START = datetime(2026, 12, 10, tzinfo=UTC)
+"""When the window's starts happen."""
+
+
+def _iso(value: datetime) -> str:
+    return value.isoformat()
+
+
+def _files(n: int) -> list[str]:
+    return [f'm{i}/f.py' for i in range(n)]
+
+
+def _dispatch(task_id: int, at: datetime, modules: int, priority: str) -> dict:
+    return {
+        'timestamp': _iso(at), 'task_id': str(task_id), 'event_type': EventType.lock_acquired,
+        'data': {'modules': _files(modules), 'priority': priority},
+    }
+
+
+# (id, priority, status, created_at, metadata, dependencies)
+TASKS = [
+    # A: high, 9 files, filed 48 h before its first start.
+    (1, 'high', 'in-progress', START - timedelta(hours=48), {'files': _files(9)}, []),
+    # B: medium, 2 files; its dependency C landed 5 h before B started.
+    (2, 'medium', 'in-progress', START - timedelta(days=5), {'files': _files(2)}, [3]),
+    (3, 'medium', 'done', START - timedelta(days=6), {}, []),
+    # D: dispatched before the window and again inside it.
+    (4, 'high', 'in-progress', SINCE - timedelta(days=3), {}, []),
+    # E: only a plan_refinement acquire, which is not a start.
+    (5, 'high', 'in-progress', START - timedelta(hours=10), {}, []),
+    # F: pending, 12 files, ready 30 h before the window's end, never started.
+    (6, 'high', 'pending', UNTIL - timedelta(hours=30), {'files': _files(12)}, []),
+    # G deterministic, H milestone, I no filing time: each excluded.
+    (7, 'low', 'in-progress', START - timedelta(hours=2), {'task_kind': 'deterministic'}, []),
+    (8, 'low', 'in-progress', START - timedelta(hours=2), {'milestone': {'due': '2026-12-31'}}, []),
+    (9, 'low', 'in-progress', None, {}, []),
+    # J: medium, 3 files, started before its dependency K landed.
+    (10, 'medium', 'in-progress', START - timedelta(hours=20), {'files': _files(3)}, [11]),
+    (11, 'medium', 'done', START - timedelta(days=2), {}, []),
+]
+
+LANDINGS = [
+    (3, START - timedelta(hours=5)),
+    (11, START + timedelta(hours=4)),
+]
+
+EVENTS = [
+    _dispatch(4, SINCE - timedelta(days=1), 1, 'high'),
+    _dispatch(1, START, 9, 'high'),
+    _dispatch(2, START, 2, 'medium'),
+    _dispatch(4, START, 1, 'high'),
+    {
+        'timestamp': _iso(START), 'task_id': '5', 'event_type': EventType.lock_acquired,
+        'data': {'modules': _files(1), 'priority': 'high', 'reason': 'plan_refinement'},
+    },
+    _dispatch(7, START, 1, 'low'),
+    _dispatch(8, START, 1, 'low'),
+    _dispatch(9, START, 1, 'low'),
+    _dispatch(10, START, 3, 'medium'),
+]
+
+
+def _write_tasks_db(path: Path) -> Path:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(TASK_STORE_DDL)
+        for task_id, priority, status, created, metadata, deps in TASKS:
+            conn.execute(
+                'INSERT INTO tasks (id, title, status, priority, metadata, updated_at, created_at)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (task_id, f'task {task_id}', status, priority, json.dumps(metadata), _iso(UNTIL),
+                 None if created is None else _iso(created)),
+            )
+            for dep in deps:
+                conn.execute('INSERT INTO dependencies (task_id, depends_on) VALUES (?, ?)', (task_id, dep))
+        for task_id, landed in LANDINGS:
+            conn.execute(
+                'INSERT INTO task_landings (task_id, commit_sha, landed_at) VALUES (?, ?, ?)',
+                (task_id, f'sha{task_id}', _iso(landed)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+@pytest.fixture
+def stores(tmp_path: Path) -> tuple[Path, Path]:
+    events = write_runs_db_fixture(tmp_path / 'runs.db', events=EVENTS)
+    return events, _write_tasks_db(tmp_path / 'tasks.db')
+
+
+def _run(stores: tuple[Path, Path], capsys: pytest.CaptureFixture[str], *extra: str) -> tuple[int, str]:
+    events, tasks = stores
+    code = start_wait_report.main([
+        '--events-db', str(events), '--tasks-db', str(tasks), '--until', _iso(UNTIL), *extra,
+    ])
+    return code, capsys.readouterr().out
+
+
+def _table(out: str, title: str) -> list[list[str]]:
+    """The data rows of the table headed *title*, each split on whitespace."""
+    lines = out.splitlines()
+    start = lines.index(title)
+    rows = []
+    for line in lines[start + 2:]:
+        if not line.strip():
+            break
+        rows.append(line.split())
+    return rows
+
+
+def test_the_printed_tables_and_counts(stores, capsys):
+    code, out = _run(stores, capsys, '--since', _iso(SINCE))
+
+    assert code == 0, out
+    assert _table(out, 'By priority') == [
+        ['high', '1', '48.0', '48.0', '48.0', '1', '30.0'],
+        ['medium', '2', '0.0', '5.0', '5.0', '0', '-'],
+    ]
+    assert _table(out, 'By declared files') == [
+        ['0-3', '2', '0.0', '5.0', '5.0', '0', '-'],
+        ['8-15', '1', '48.0', '48.0', '48.0', '1', '30.0'],
+    ]
+    assert 'Excluded: deterministic 1, milestone 1, ready unknown 1' in out
+    assert 'Started before its dependencies landed: 1' in out
+    assert 'Starts with no task-store row: 0' in out
+
+
+def test_json_carries_the_same_figures(stores, capsys):
+    code, out = _run(stores, capsys, '--since', _iso(SINCE), '--json')
+
+    assert code == 0, out
+    report = json.loads(out)
+    assert report['since'] == _iso(SINCE)
+    assert report['until'] == _iso(UNTIL)
+    assert report['by_priority'] == [
+        {'group': 'high', 'started': 1, 'median_hours': 48.0, 'p90_hours': 48.0, 'max_hours': 48.0,
+         'waiting': 1, 'waiting_median_hours': 30.0},
+        {'group': 'medium', 'started': 2, 'median_hours': 0.0, 'p90_hours': 5.0, 'max_hours': 5.0,
+         'waiting': 0, 'waiting_median_hours': None},
+    ]
+    assert [row['group'] for row in report['by_files']] == ['0-3', '8-15']
+    assert report['excluded'] == {'deterministic': 1, 'milestone': 1, 'ready_unknown': 1}
+    assert report['started_before_dependencies_landed'] == 1
+    assert report['starts_without_task_row'] == 0
+
+
+def test_priority_restricts_both_tables(stores, capsys):
+    code, out = _run(stores, capsys, '--since', _iso(SINCE), '--priority', 'high')
+
+    assert code == 0, out
+    assert _table(out, 'By priority') == [['high', '1', '48.0', '48.0', '48.0', '1', '30.0']]
+    assert _table(out, 'By declared files') == [['8-15', '1', '48.0', '48.0', '48.0', '1', '30.0']]
+
+
+def test_days_with_until_is_the_matching_since(stores, capsys):
+    _code, by_since = _run(stores, capsys, '--since', _iso(UNTIL - timedelta(days=14)), '--json')
+    _code, by_days = _run(stores, capsys, '--days', '14', '--json')
+
+    assert json.loads(by_days) == json.loads(by_since)
+
+
+def test_a_missing_events_db_exits_non_zero_naming_it_and_creates_nothing(stores, tmp_path, capsys):
+    _events, tasks = stores
+    missing = tmp_path / 'absent' / 'runs.db'
+
+    code = start_wait_report.main([
+        '--events-db', str(missing), '--tasks-db', str(tasks), '--until', _iso(UNTIL), '--days', '14',
+    ])
+
+    assert code != 0
+    assert str(missing) in capsys.readouterr().err
+    assert not missing.exists()
+    assert not missing.parent.exists()
