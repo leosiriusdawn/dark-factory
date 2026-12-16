@@ -37,6 +37,16 @@ from shared.run_events import EventType
 from shared.runs_read.events import EventRow, events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
+from shared.runs_read.markers import (
+    ConfigReloadRow,
+    ModelIdFirstUse,
+    RoutingDecisionRow,
+    RunCodeSha,
+    config_reloads,
+    model_id_first_uses,
+    routing_decisions,
+    run_code_shas,
+)
 from shared.runs_read.quality import (
     AttemptCost,
     DispatchResult,
@@ -64,7 +74,7 @@ from shared.runs_read.quality import (
     review_results,
     unrecognised_train_event_ids,
 )
-from shared.runs_read.query import Read, RunsQuery, read_runs_db
+from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, read_runs_db
 from shared.runs_read.task_results import TaskResultRow, task_results_in_window
 
 from orchestrator.event_store import EventStore
@@ -91,6 +101,10 @@ _DONE_SHA = "d" * 40
 _TRAIN_SHA = "e" * 40
 _ATTRIBUTED_SHA = "f" * 40
 _TRAIN_MEMBER = "4243"
+_CODE_SHA = "c" * 40
+_DISCARDED_MODEL_ID = "claude-opus-discarded"
+_RETURNED_MODEL_ID = "claude-opus-returned"
+_RELOAD_CHANGE = {"effort.reviewer": {"old": "high", "new": "xhigh"}}
 
 
 T = TypeVar("T")
@@ -201,6 +215,29 @@ def _check_flake_verdicts(rows: list[FlakeObservation]) -> None:
     assert row.observed_at.tzinfo is not None
 
 
+def _check_routing_decisions(rows: list[RoutingDecisionRow]) -> None:
+    (row,) = rows
+    assert (row.role, row.source_layer, row.model, row.rule_id) == (
+        "implementer", "config", "opus", None,
+    )
+    assert isinstance(row.timestamp, str)
+    assert parse_producer_timestamp(row.timestamp).tzinfo is not None
+
+
+def _check_config_reloads(rows: list[ConfigReloadRow]) -> None:
+    (row,) = rows
+    assert row.report is not None
+    assert row.report["applied"] == _RELOAD_CHANGE
+
+
+def _check_run_code_shas(rows: list[RunCodeSha]) -> None:
+    assert [(r.run_id, r.code_sha) for r in rows] == [(_RUN_ID, _CODE_SHA)]
+
+
+def _check_model_id_first_uses(rows: list[ModelIdFirstUse]) -> None:
+    assert [(r.alias, r.model_id) for r in rows] == [("opus", _RETURNED_MODEL_ID)]
+
+
 _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_types": _Row(
         build=lambda: events_of_types(_EMITTED),
@@ -268,6 +305,19 @@ _ROWS: dict[str, _Row[Any]] = {
     ),
     "shared.runs_read.quality.first_invocation_started_at": _Row(
         build=first_invocation_started_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.markers.routing_decisions": _Row(
+        build=lambda: routing_decisions(after=0, limit=None),
+        check_real=_check_routing_decisions,
+    ),
+    "shared.runs_read.markers.config_reloads": _Row(
+        build=config_reloads, check_real=_check_config_reloads,
+    ),
+    "shared.runs_read.markers.run_code_shas": _Row(
+        build=run_code_shas, check_real=_check_run_code_shas,
+    ),
+    "shared.runs_read.markers.model_id_first_uses": _Row(
+        build=model_id_first_uses, check_real=_check_model_id_first_uses,
     ),
     "shared.runs_read.flake.flake_verdicts": _Row(
         build=lambda: flake_verdicts([_TASK]),
@@ -337,9 +387,23 @@ def _write_through_the_real_producers(db: Path) -> Path:
     assert events.emit(
         EventType.invocation_end, task_id=_TASK, role="implementer", data={"turns": 7},
     ) is not None
+    assert events.emit(
+        EventType.routing_decision, task_id=_TASK, role="implementer",
+        data={
+            "model": "opus", "effort": "high", "budget_usd": 5.0, "max_turns": 40,
+            "source_layer": "config", "rule_id": None, "prompt_digest": "a" * 64,
+        },
+    ) is not None
+    assert events.emit(
+        EventType.config_reload,
+        data={
+            "reloaded": True, "applied": _RELOAD_CHANGE, "restart_required": {},
+            "unchanged": 0, "error": None,
+        },
+    ) is not None
 
     runs = RunStore(db)
-    runs.start_run(_RUN_ID, _PROJECT, now)
+    runs.start_run(_RUN_ID, _PROJECT, now, code_sha=_CODE_SHA)
     runs.save_task_result(
         _RUN_ID,
         TaskReport(_TASK, "contract task", WorkflowOutcome.DONE, completed_at=now),
@@ -350,13 +414,16 @@ def _write_through_the_real_producers(db: Path) -> Path:
         store = CostStore(db)
         await store.open()
         try:
-            for attempt, cost_usd in ((1, 0.25), (2, 0.5)):
+            for attempt, cost_usd, model_id in (
+                (1, 0.25, _DISCARDED_MODEL_ID), (2, 0.5, _RETURNED_MODEL_ID),
+            ):
                 await store.save_invocation(
                     run_id=_RUN_ID, task_id=_TASK, project_id=_PROJECT,
                     account_name="max-c", model="opus", role="implementer", cost_usd=cost_usd,
                     input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_create_tokens=4,
                     duration_ms=10, capped=False, started_at=now, completed_at=now,
                     invocation_id="inv-c", attempt=attempt, returned=attempt == 2,
+                    model_id=model_id,
                 )
             await store.save_account_event(
                 account_name="max-c", event_type="cap_hit", project_id=_PROJECT,
