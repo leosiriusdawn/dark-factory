@@ -20,6 +20,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import pytest
 import tool_surface_report as tsr
 from shared.project_layout import agent_transcripts_dir
 
@@ -711,3 +712,163 @@ def test_a_workflow_seat_nested_below_subagents_is_a_subagent_of_the_session(tmp
 
     assert ref.path == str(seat)
     assert (ref.is_subagent, ref.session_id, ref.parent_session_id) == (True, 'agent-3', SID)
+
+
+# ----------------------------------------------------------------------------- aggregation
+
+
+def _session(
+    scan: tsr.SessionScan, session_type: str = 'implementer', project: str = 'projA'
+) -> tsr.ClassifiedSession:
+    ref = tsr.TranscriptRef(
+        path=scan.path, corpus='dispatched', corpus_root='/archive', project=project,
+        is_subagent=False, session_id=scan.path, parent_session_id=None,
+    )
+    return tsr.ClassifiedSession(ref=ref, scan=scan, session_type=session_type, project=project)
+
+
+def _valid(path: str, **fields: object) -> tsr.SessionScan:
+    base: dict = {'n_requests': 1, 'n_shapes': 1, 'n_messages': 1, 'input_tokens': 1000}
+    return tsr.SessionScan(path=path, **{**base, **fields})
+
+
+# Session A: every figure below is computed by hand in the assertions.
+SCAN_A = _valid(
+    'a',
+    eager_initial={'Bash': 100, 'Read': 50, 'mcp__srv__t': 40},
+    deferred_offered=('Read', 'WebFetch', 'mcp__other__v', 'mcp__srv__u'),
+    request_weighted_tool_chars={'Bash': 300, 'Read': 150, 'mcp__srv__t': 120, 'mcp__srv__u': 60},
+    n_requests=3,
+    tool_calls={'Bash': 4, 'mcp__srv__u': 1, 'Hallucinated': 2},
+    loads_via_toolsearch=('mcp__srv__u',),
+    mcp_instructions={'srv': 400, 'other': 80},
+    input_tokens=10_000,
+    n_messages=2,
+    skill_listing_chars=200,
+    agent_listing_chars=100,
+    error_calls={'mcp__srv__u': 1},
+    toolsearch_misses={'Grep': 1},
+)
+# Session B: one eager tool, never called.
+SCAN_B = _valid('b', eager_initial={'Bash': 100}, request_weighted_tool_chars={'Bash': 100}, input_tokens=1000)
+
+# A: uncalled request-weighted schemas are Read (150) and mcp__srv__t (120).
+A_UNUSED_SCHEMA = (150 + 120) / tsr.TOOL_JSON_CHARS_PER_TOKEN
+# A: uncalled deferred-only names are WebFetch and mcp__other__v; server 'other' has no called tool.
+A_UNUSED_ALLIN = (
+    A_UNUSED_SCHEMA
+    + (len('WebFetch') + 1 + len('mcp__other__v') + 1) / tsr.NAME_LIST_CHARS_PER_TOKEN * 3
+    + 80 / tsr.PROSE_CHARS_PER_TOKEN * 3
+)
+B_UNUSED = 100 / tsr.TOOL_JSON_CHARS_PER_TOKEN
+
+
+def _only_cell(report: tsr.Report) -> tsr.Cell:
+    [cell] = report.cells
+    return cell
+
+
+def test_offered_and_called_tools_per_session_are_cell_means() -> None:
+    cell = _only_cell(tsr.aggregate([_session(SCAN_A), _session(SCAN_B)]))
+
+    # A offers Bash, Read, mcp__srv__t, WebFetch, mcp__other__v, mcp__srv__u (Read once) and calls
+    # Bash and mcp__srv__u of them; the call to the never-offered 'Hallucinated' does not count.
+    assert (cell.session_type, cell.project, cell.sessions) == ('implementer', 'projA', 2)
+    assert cell.offered_tools_per_session == pytest.approx((6 + 1) / 2)
+    assert cell.called_tools_per_session == pytest.approx((2 + 0) / 2)
+
+
+def test_unused_tokens_follow_the_studys_formulas() -> None:
+    cell = _only_cell(tsr.aggregate([_session(SCAN_A)]))
+
+    assert cell.unused_schema_tokens == pytest.approx(A_UNUSED_SCHEMA)
+    assert cell.unused_allin_tokens == pytest.approx(A_UNUSED_ALLIN)
+
+
+def test_instruction_server_names_are_normalised_to_tool_prefixes() -> None:
+    scan = _valid(
+        'g',
+        eager_initial={'Bash': 10},
+        deferred_offered=('mcp__claude_ai_Gmail__search',),
+        request_weighted_tool_chars={'Bash': 10},
+        n_requests=2,
+        tool_calls={'Bash': 1, 'mcp__claude_ai_Gmail__search': 1},
+        mcp_instructions={'claude.ai Gmail': 400},
+    )
+
+    cell = _only_cell(tsr.aggregate([_session(scan)]))
+
+    assert cell.unused_allin_tokens == 0
+
+
+def test_shares_are_pooled_over_the_cell_not_averaged() -> None:
+    cell = _only_cell(tsr.aggregate([_session(SCAN_A), _session(SCAN_B)]))
+
+    assert cell.input_tokens == 11_000
+    assert cell.unused_share_schemas == pytest.approx((A_UNUSED_SCHEMA + B_UNUSED) / 11_000)
+    assert cell.unused_share_allin == pytest.approx((A_UNUSED_ALLIN + B_UNUSED) / 11_000)
+    assert cell.unused_share_schemas != pytest.approx((A_UNUSED_SCHEMA / 10_000 + B_UNUSED / 1000) / 2)
+
+
+def test_listing_tokens_are_reported_apart_from_all_in() -> None:
+    cell = _only_cell(tsr.aggregate([_session(SCAN_A)]))
+
+    assert cell.listing_tokens == pytest.approx((200 + 100) / tsr.PROSE_CHARS_PER_TOKEN)
+    assert cell.unused_allin_tokens == pytest.approx(A_UNUSED_ALLIN)
+
+
+def test_per_tool_rows_count_sessions_and_events_per_cell_and_fleet() -> None:
+    scan_c = _valid('c', eager_initial={'Bash': 100}, request_weighted_tool_chars={'Bash': 100},
+                    tool_calls={'Bash': 1}, error_calls={'Bash': 1})
+    report = tsr.aggregate([_session(SCAN_A), _session(SCAN_B), _session(scan_c, 'reviewer-other')])
+
+    implementer = dict(next(c for c in report.cells if c.session_type == 'implementer').tools)
+    assert implementer['Bash'] == tsr.ToolStats(sessions_offered=2, sessions_eager=2, sessions_called=1, calls=4)
+    assert implementer['Read'] == tsr.ToolStats(sessions_offered=1, sessions_eager=1)
+    assert implementer['mcp__srv__u'] == tsr.ToolStats(
+        sessions_offered=1, loads=1, sessions_called=1, calls=1, error_calls=1,
+    )
+    # Never offered, still reported: a ToolSearch miss and a call to an unknown name.
+    assert implementer['Grep'] == tsr.ToolStats(toolsearch_misses=1)
+    assert implementer['Hallucinated'] == tsr.ToolStats(sessions_called=1, calls=2)
+
+    fleet = dict(report.tools)
+    assert fleet['Bash'] == tsr.ToolStats(sessions_offered=3, sessions_eager=3, sessions_called=2, calls=5, error_calls=1)
+    assert [name for name, _ in report.tools] == sorted(fleet)
+
+
+def test_invalid_sessions_are_excluded_by_reason_and_count_nowhere() -> None:
+    noisy = {'tool_calls': {'Bash': 9}, 'error_calls': {'Bash': 9}, 'eager_initial': {'Bash': 100}}
+    invalid = [
+        _valid('e1', error='OSError: unreadable', **noisy),
+        _valid('e2', n_messages=0, **noisy),
+        _valid('e3', n_shapes=0, **noisy),
+        _valid('e4', n_requests=0, **noisy),
+    ]
+
+    report = tsr.aggregate([_session(SCAN_B), *(_session(scan) for scan in invalid)])
+
+    assert report.sessions_scanned == 5
+    assert report.exclusions == {'scan_error': 1, 'no_messages': 1, 'no_shape': 1, 'no_request': 1}
+    assert _only_cell(report).sessions == 1
+    assert dict(report.tools)['Bash'] == tsr.ToolStats(sessions_offered=1, sessions_eager=1)
+    assert [tsr.is_valid(scan) for scan in invalid] == ['scan_error', 'no_messages', 'no_shape', 'no_request']
+    assert tsr.is_valid(SCAN_B) is None
+
+
+def test_every_cell_is_kept_in_a_deterministic_order() -> None:
+    sessions = [
+        _session(SCAN_B, 'reviewer-other', 'projB'),
+        _session(SCAN_B, 'implementer', 'projB'),
+        _session(SCAN_B, 'planner', 'projA'),
+        _session(SCAN_A, 'implementer', 'projB'),
+    ]
+
+    report = tsr.aggregate(sessions)
+
+    assert [(c.project, c.session_type, c.sessions) for c in report.cells] == [
+        ('projA', 'planner', 1),
+        ('projB', 'implementer', 2),
+        ('projB', 'reviewer-other', 1),
+    ]
+    assert tsr.aggregate(list(reversed(sessions))) == report
