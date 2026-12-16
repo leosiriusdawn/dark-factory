@@ -33,6 +33,7 @@ delete its row: a stale row fails as loudly as a missing one.
 """
 from __future__ import annotations
 
+import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -68,10 +69,11 @@ _PROFILE_RIDES_SPEC = (
     'Task 2822 fix a: the merge-gate profile rides MergeVerifySpec, and '
     "run_merge_verify_on_worktree applies it through apply_spec_to_host_config's field_overrides."
 )
-_GLOBAL_COMMANDS_FROM_HOST = (
-    'Carried as spec.global_verify_command only when the spec has no verify_commands and the '
-    'dispatcher has a global command. The force_workspace route with a non-empty module set ends '
-    "in run_verification(module_config=None), which runs the host's own globals."
+_GLOBAL_COMMANDS_RIDE_SPEC = (
+    "Task 7467: build_merge_verify_spec ships the dispatcher's three globals as "
+    'spec.global_verify_command on every spec, an all-empty set included. apply_spec_to_host_config '
+    "overwrites the host's with them, so the force_workspace call and the zero-module fallback and "
+    "tail run the dispatcher's commands."
 )
 _FAILS_CLOSED_TIMEOUT = (
     'A timeout only ends a run timed_out, which the merge path fails closed: the scoped verify does '
@@ -106,16 +108,10 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         "A per-module override the spec cannot carry collapses it to False, which only widens the "
         "remote's cargo scope.",
     ),
+    'test_command': Classified(Fidelity.SPEC_CARRIED, _GLOBAL_COMMANDS_RIDE_SPEC),
+    'lint_command': Classified(Fidelity.SPEC_CARRIED, _GLOBAL_COMMANDS_RIDE_SPEC),
+    'type_check_command': Classified(Fidelity.SPEC_CARRIED, _GLOBAL_COMMANDS_RIDE_SPEC),
     # HOST_DECIDING
-    'test_command': Classified(
-        Fidelity.HOST_DECIDING, _GLOBAL_COMMANDS_FROM_HOST, follow_ups=('agent-followup-5295-global-commands',)
-    ),
-    'lint_command': Classified(
-        Fidelity.HOST_DECIDING, _GLOBAL_COMMANDS_FROM_HOST, follow_ups=('agent-followup-5295-global-commands',)
-    ),
-    'type_check_command': Classified(
-        Fidelity.HOST_DECIDING, _GLOBAL_COMMANDS_FROM_HOST, follow_ups=('agent-followup-5295-global-commands',)
-    ),
     'verify_allow_no_tests_ran': Classified(
         Fidelity.HOST_DECIDING,
         'A host whose own config opts in passes a fallback verify whose test slot ran nothing, which '
@@ -308,7 +304,20 @@ def test_unread_candidates_stay_unread() -> None:
     )
 
 
+def _global_command_probe(field: str) -> CarriedProbe:
+    # merge_verify_workspace makes the one_module route route 1: force_workspace over a non-empty module set.
+    return CarriedProbe(
+        dispatcher={field: 'echo dispatcher', 'merge_verify_workspace': True},
+        host={field: 'echo host'},
+        observe=operator.attrgetter(field),
+        expected=on_every_route('echo dispatcher'),
+    )
+
+
 _CARRIED_PROBES: Mapping[str, CarriedProbe] = MappingProxyType({
+    'test_command': _global_command_probe('test_command'),
+    'lint_command': _global_command_probe('lint_command'),
+    'type_check_command': _global_command_probe('type_check_command'),
     'merge_verify_workspace': CarriedProbe(
         dispatcher={'merge_verify_workspace': True},
         host={'merge_verify_workspace': False},
@@ -360,6 +369,15 @@ _CARRIED_SUB_READ_PROBES: Mapping[str, CarriedProbe] = MappingProxyType({
         expected=on_every_route(['dark-factory-orchestrator.yaml']),
     ),
 })
+
+
+# Explicit '' on the dispatcher, so no env or yaml source can fill its globals.
+_GLOBAL_COMMANDS_CLEARED = CarriedProbe(
+    dispatcher={'test_command': '', 'lint_command': '', 'type_check_command': ''},
+    host={'test_command': 'echo host', 'lint_command': 'echo host', 'type_check_command': 'echo host'},
+    observe=lambda cfg: (cfg.test_command, cfg.lint_command, cfg.type_check_command),
+    expected=on_every_route(('', '', '')),
+)
 
 
 def test_every_spec_carried_row_has_a_probe() -> None:
@@ -421,6 +439,16 @@ async def test_carried_sub_read_takes_the_dispatchers_value(
 ) -> None:
     await _assert_the_remote_takes_the_dispatchers_value(
         tmp_path, monkeypatch, sub_read, _CARRIED_SUB_READ_PROBES[sub_read], route
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route', list(ROUTES))
+async def test_a_dispatcher_without_global_commands_clears_the_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    await _assert_the_remote_takes_the_dispatchers_value(
+        tmp_path, monkeypatch, 'global commands cleared', _GLOBAL_COMMANDS_CLEARED, route
     )
 
 
