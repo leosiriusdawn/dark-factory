@@ -59,3 +59,26 @@ Reply keys to read:
 - related_pending: pending records that may carry the same question; report-only, nothing was closed. [] means none; an absent key means unknown.
 - task_status_effect: 'none_no_orchestrator' on an abandon with no orchestrator attached, which cancelled nothing.
 """
+
+MERGE_REQUEST_DESCRIPTION = """\
+Submit a task branch to the orchestrator merge queue. Use it instead of merging into main yourself: the merge worker verifies the branch, detects conflicts and advances main.
+
+Args:
+- task_id, branch: the task and its branch.
+- worktree: the task's own git worktree (see its schema).
+- description: free text for the request (optional).
+- wait_secs: 0 (default) returns at once with the queued or attached shape. Above 0 the call blocks up to a server-side clamp, then returns the outcome, or the queued shape if the merge has not finished by then; the timeout never cancels the request.
+- verified_green: vouch only that you ran a passing verify of this branch against its own base. The tip is then treated as verified; the merge worker's own gate still runs.
+- retry_failed_only: a caller vouch for post-merge verify retries; currently a no-op.
+- lane: 'high' or 'normal'. Omitted, it inherits the task's metadata.merge_lane, which costs a task read; an explicit value skips that read and wins even when it is 'normal'. 'docs' is assigned only by the queue.
+
+Replies, by status:
+- done, conflict, blocked, already_merged, unknown_branch, failed: the outcome, with request_id, reason, conflict_details and push_status (failure_diagnostic on a failure; commit on already_merged). unknown_branch means the branch has no ref here: usually the request went to the wrong project's escalation server.
+- queued: the request is waiting, with request_id, position, queue_depth, eta_seconds and the lane it got (lane, lane_source, lane_assigned_by, lane_applied). position None means unknown, never the front of the queue. lane_source 'unavailable' means the task read failed and the lane fell back to 'normal'.
+- attached: the branch is already in flight, and request_id names that entry. lane_applied is False: your lane did not move it, so to get the high lane, merge_relane it while it waits, or merge_cancel it and resubmit. poll_by says which handle to poll: 'request_id' -> merge_status(request_id); 'task_id' -> merge_status(task_id=inflight_task_id), since request_id is then not a handle; 'branch' -> there is no handle, so poll get_merge_queue and do not read a first 'no_record' as a failure. pollable is poll_by != 'branch'.
+
+Refusals. Nothing is enqueued:
+- duplicate_in_verify: an earlier tip of this branch is already in verify (existing_mr, existing_sha). merge_cancel it, then resubmit.
+- invalid_lane, queue_assigned_lane: follow the hint.
+- an error with no code: no orchestrator is attached to this server, so there is no merge queue.
+"""

@@ -67,7 +67,10 @@ from escalation.abandon_children import (
     unverified,
 )
 from escalation.action_effects import effect_for
-from escalation.agent_tool_descriptions import RESOLVE_ISSUE_DESCRIPTION
+from escalation.agent_tool_descriptions import (
+    MERGE_REQUEST_DESCRIPTION,
+    RESOLVE_ISSUE_DESCRIPTION,
+)
 from escalation.authority import (
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
@@ -4409,7 +4412,7 @@ def create_server(
 
     # --- Merge queue tools ---
 
-    @mcp.tool()
+    @mcp.tool(description=MERGE_REQUEST_DESCRIPTION)
     async def merge_request(
         task_id: str,
         branch: str,
