@@ -6,6 +6,11 @@
 # scripts/fused-memory-overtaken-claims.service; the job is described in
 # OPERATIONS.md §"Nightly overtaken-claim adjudicator (02:45)".
 #
+# That environment includes fused-memory.service's DASHBOARD_KNOWN_PROJECT_ROOTS,
+# read from the installed unit on every run by
+# scripts/lib/known_project_roots.sh, so `roots`, the rebuilds and `sweep`
+# cover exactly the server's projects.
+#
 # Seams: REPO (the checkout), OVERTAKEN_CLAIMS_CMD (replaces the
 # `uv run --no-sync --project "$FM" python` prefix). --no-sync, not --frozen,
 # so a timer run never re-syncs the shared root .venv
@@ -21,6 +26,9 @@ case "${BASH_SOURCE[0]}" in */*) _self_dir="${BASH_SOURCE[0]%/*}" ;; *) _self_di
 _uv_lib="$_self_dir/lib/resolve_uv.sh"
 # shellcheck source=lib/resolve_uv.sh
 source "$_uv_lib" || { echo "${0##*/}: ERROR: cannot load the shared uv resolver $_uv_lib -- refusing to guess which uv to run." >&2; exit 127; }
+_roots_lib="$_self_dir/lib/known_project_roots.sh"
+# shellcheck source=lib/known_project_roots.sh
+source "$_roots_lib" || { echo "${0##*/}: ERROR: cannot load the shared project-roots reader $_roots_lib -- refusing to sweep without the fleet's roots." >&2; exit 127; }
 
 REPO="${REPO:-/home/leo/src/dark-factory}"
 FM="$REPO/fused-memory"
@@ -39,6 +47,8 @@ else
   UV_RESOLVED="$(require_uv_bin)" || exit $?
   RUN_CMD=("$UV_RESOLVED" run --no-sync --project "$FM" python)
 fi
+
+import_known_project_roots
 
 prelude_failed=0
 

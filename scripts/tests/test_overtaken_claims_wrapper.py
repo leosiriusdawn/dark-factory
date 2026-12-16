@@ -5,6 +5,11 @@ fake recorder, or a fake ``uv`` stands in for the default prefix; REPO points
 at a tmp dir. Real uv, fused_memory and live stores are never touched. The
 harness is a copy of scripts/tests/test_link_heal_sweep_wrapper.py's, with a
 recorder that answers ``roots`` and fails the commands a row asks it to.
+
+An autouse fixture puts a fake ``systemctl`` first on PATH, so no row reaches
+the host's real fused-memory.service when the wrapper reads its roots. Its
+Environment lines come from
+scripts/tests/fused_memory_unit_environment.py::unit_environment_line.
 """
 from __future__ import annotations
 
@@ -16,8 +21,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from fused_memory_unit_environment import unit_environment_line
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 WRAPPER = Path(__file__).parent.parent / 'fused-memory-overtaken-claims.sh'
 
@@ -56,6 +62,33 @@ if script == "rebuild_task_landed_files.py":
     sys.exit(1 if root in json.loads(os.environ.get("FAKE_FAILING_ROOTS", "[]")) else 0)
 sys.exit(int(os.environ.get("FAKE_SWEEP_EXIT", "0")))
 '''
+
+
+_ROOTS_VAR = 'DASHBOARD_KNOWN_PROJECT_ROOTS'
+_UNIT = 'fused-memory.service'
+_UNIT_ROOTS = '/srv/a,/srv/b'
+
+
+@pytest.fixture(autouse=True)
+def fake_unit(tmp_path, monkeypatch, fake_recorder):
+    """A fake `systemctl` first on PATH, its unit declaring no roots; returns its installer.
+
+    _base_env copies os.environ, so every row inherits the fake and none
+    reaches the host's real systemctl. A row calls the installer with another
+    Environment line; re-installing starts a fresh call log.
+    """
+    bin_dir = tmp_path / 'systemctl-bin'
+
+    def _install(environment_line: str = unit_environment_line()):
+        return fake_recorder(
+            'systemctl', bin_dir=bin_dir, exit_code=1,
+            replies={'show': {'stdout': environment_line, 'exit_code': 0}},
+        )
+
+    _install()
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}')
+    monkeypatch.delenv(_ROOTS_VAR, raising=False)
+    return _install
 
 
 def _executable(directory: Path, name: str) -> tuple[Path, Path]:
@@ -267,3 +300,50 @@ def test_a_uv_bin_pin_that_is_not_executable_never_falls_through(tmp_path):
     assert result.returncode == 127, _diag(result)
     assert str(bad_uv) in result.stderr, result.stderr
     assert _state(state_path)['calls'] == []
+
+
+def test_every_command_gets_the_roots_of_the_installed_fused_memory_unit(tmp_path, fake_unit):
+    """`roots`, every rebuild and `sweep` build their project map from these roots."""
+    systemctl = fake_unit(unit_environment_line(f'{_ROOTS_VAR}={_UNIT_ROOTS}'))
+
+    result, repo, state_path = _seamed_run(tmp_path, roots=('/srv/a', '/srv/b'))
+    assert result.returncode == 0, _diag(result)
+
+    state = _state(state_path)
+    assert state['calls'] == [
+        [_claims_script(repo), 'roots'],
+        _rebuild_call(repo, '/srv/a'),
+        _rebuild_call(repo, '/srv/b'),
+        [_claims_script(repo), 'sweep'],
+    ]
+    for env in state['envs']:
+        assert env.get(_ROOTS_VAR) == _UNIT_ROOTS, state['calls']
+    assert systemctl.calls() == [['--user', 'show', _UNIT, '-p', 'Environment']]
+
+
+def test_the_units_roots_replace_a_differing_inherited_value(tmp_path, fake_unit, monkeypatch):
+    """The inherited value stands in for a hand-made drop-in on the timer's unit."""
+    fake_unit(unit_environment_line(f'{_ROOTS_VAR}={_UNIT_ROOTS}'))
+    monkeypatch.setenv(_ROOTS_VAR, '/srv/stale')
+
+    result, _, state_path = _seamed_run(tmp_path, roots=('/srv/a',))
+    assert result.returncode == 0, _diag(result)
+
+    state = _state(state_path)
+    assert len(state['envs']) == 3, state['calls']
+    for env in state['envs']:
+        assert env.get(_ROOTS_VAR) == _UNIT_ROOTS, state['calls']
+    assert 'WARNING' in result.stderr and _ROOTS_VAR in result.stderr, _diag(result)
+
+
+def test_a_unit_without_roots_warns_and_still_runs_roots_then_the_sweep(tmp_path):
+    """An unreadable registry is persistent host state, so it does not fail the run."""
+    result, repo, state_path = _seamed_run(tmp_path)
+
+    assert result.returncode == 0, _diag(result)
+    assert _state(state_path)['calls'] == [
+        [_claims_script(repo), 'roots'],
+        [_claims_script(repo), 'sweep'],
+    ]
+    assert 'WARNING' in result.stderr, _diag(result)
+    assert _ROOTS_VAR in result.stderr and _UNIT in result.stderr, _diag(result)
