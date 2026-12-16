@@ -6,7 +6,7 @@ of shared/src/shared/cost_store.py::_SCHEMA, ``FLAKE_OCCURRENCE_DDL`` the
 ``RUNS_DDL`` the ``runs`` table of orchestrator/src/orchestrator/run_store.py::_SCHEMA, copied
 because shared/src/shared/quality_series/rows.py::rows_for and the quality marker derivation
 read them and the dashboard does not depend on the orchestrator. Event payloads follow
-shared/src/shared/quality_series/landings.py::_DONE_SQL and ::_COALESCED_TRAIN_SQL; the
+shared/src/shared/runs_read/quality.py::done_merge_landings and ::coalesced_train_landings; the
 ``routing_decision`` and ``config_reload`` payloads follow
 orchestrator/src/orchestrator/workflow.py::_record_routing_decision and the ``config_reload``
 entry of orchestrator/src/orchestrator/event_store.py::EventType.

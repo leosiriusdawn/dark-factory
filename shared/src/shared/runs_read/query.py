@@ -29,9 +29,10 @@ Stdlib-only at module level: aiosqlite is named only for type checking.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,6 +105,44 @@ def producer_timestamp(value: datetime) -> str:
     bounds here, so a change to the producers' spelling has one home.
     """
     return value.astimezone(UTC).isoformat()
+
+
+def parse_producer_timestamp(text: str) -> datetime:
+    """A runs.db timestamp *text* as an aware datetime: the dual of :func:`producer_timestamp`.
+
+    The producers always write the offset, so a naive *text* is refused rather
+    than guessed.
+    """
+    parsed = datetime.fromisoformat(text)
+    if parsed.utcoffset() is None:
+        raise ValueError(f"a runs.db timestamp must carry its offset (timestamp={text!r})")
+    return parsed
+
+
+def decode_first_timestamp(rows: Sequence[sqlite3.Row]) -> datetime | None:
+    """The ``first_at`` column of an epoch query's one row, parsed; None when it is NULL.
+
+    The epoch constructors select ``MIN(<timestamp>) AS first_at``.
+    """
+    first = rows[0]['first_at'] if rows else None
+    return None if first is None else parse_producer_timestamp(first)
+
+
+TASK_ID_IN_JSON_ARRAY = 'task_id IN (SELECT value FROM json_each(?))'
+"""The WHERE fragment that keeps the task ids :func:`task_ids_param` binds to its ``?``."""
+
+
+def task_ids_param(task_ids: Collection[str]) -> str:
+    """*task_ids* as the one JSON-array parameter of :data:`TASK_ID_IN_JSON_ARRAY`.
+
+    A bare str is refused: it is a collection of characters, not of ids.
+    """
+    if isinstance(task_ids, str):
+        raise TypeError(
+            f"task_ids must be a collection of task ids, got the str {task_ids!r}; "
+            f"pass [{task_ids!r}] for one task"
+        )
+    return json.dumps([str(task_id) for task_id in task_ids])
 
 
 def _no_requirements() -> Mapping[str, frozenset[str]]:

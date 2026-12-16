@@ -36,6 +36,34 @@ from shared.cost_store import CostStore
 from shared.run_events import EventType
 from shared.runs_read.events import EventRow, events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
+from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
+from shared.runs_read.quality import (
+    AttemptCost,
+    DispatchResult,
+    LandingEvent,
+    ReturnedInvocation,
+    ReviewResult,
+    TaskInstant,
+    TrainMemberLanding,
+    TurnsReport,
+    VerifyResult,
+    attributed_train_landings,
+    coalesced_train_landings,
+    dispatch_results,
+    done_merge_landings,
+    first_categorised_block_at,
+    first_invocation_started_at,
+    first_merge_verify_at,
+    first_review_completed_at,
+    first_turns_report_at,
+    invocation_attempt_costs,
+    invocation_turns,
+    merge_verify_results,
+    post_merge_rejections,
+    returned_invocations,
+    review_results,
+    unrecognised_train_event_ids,
+)
 from shared.runs_read.query import Read, RunsQuery, read_runs_db
 from shared.runs_read.task_results import TaskResultRow, task_results_in_window
 
@@ -59,6 +87,10 @@ _PROJECT = "project-c"
 _TASK = "4242"
 _LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 _EMITTED = (EventType.task_started, EventType.task_completed)
+_DONE_SHA = "d" * 40
+_TRAIN_SHA = "e" * 40
+_ATTRIBUTED_SHA = "f" * 40
+_TRAIN_MEMBER = "4243"
 
 
 T = TypeVar("T")
@@ -92,6 +124,83 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
     assert row.completed_at.tzinfo is not None
 
 
+def _check_done_merge_landings(rows: list[LandingEvent]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.merge_sha) == (_TASK, _DONE_SHA)
+    assert row.at.tzinfo is not None
+
+
+def _check_coalesced_train_landings(rows: list[TrainMemberLanding]) -> None:
+    assert [(r.task_id, r.position, r.train_size) for r in rows] == [
+        (_TASK, 0, 2), (_TRAIN_MEMBER, 1, 2),
+    ]
+    assert all(isinstance(r.task_id, str) for r in rows)
+    assert all(r.merge_sha == _TRAIN_SHA and r.at.tzinfo is not None for r in rows)
+    assert len({r.event_id for r in rows}) == 1
+
+
+def _check_attributed_train_landings(rows: list[LandingEvent]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.merge_sha) == (_TASK, _ATTRIBUTED_SHA)
+    assert row.at.tzinfo is not None
+
+
+def _check_unrecognised_train_event_ids(ids: list[int]) -> None:
+    assert ids == []
+
+
+def _check_post_merge_rejections(rows: list[TaskInstant]) -> None:
+    (row,) = rows
+    assert row.task_id == _TASK and row.at.tzinfo is not None
+
+
+def _check_merge_verify_results(rows: list[VerifyResult]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.passed) == (_TASK, True)
+    assert row.at.tzinfo is not None
+
+
+def _check_review_results(rows: list[ReviewResult]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.cycle, row.blocking) == (_TASK, 1, False)
+    assert row.at.tzinfo is not None
+
+
+def _check_invocation_turns(rows: list[TurnsReport]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.turns, row.capped_reason) == (_TASK, 7, None)
+    assert row.at.tzinfo is not None
+
+
+def _check_dispatch_results(rows: list[DispatchResult]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.outcome, row.charter_class) == (_TASK, "done", None)
+    assert isinstance(row.execute_iterations, int)
+    assert row.completed_at.tzinfo is not None
+
+
+def _check_invocation_attempt_costs(rows: list[AttemptCost]) -> None:
+    assert [(r.task_id, r.role) for r in rows] == [(_TASK, "implementer")] * 2
+    assert sum(r.cost_usd for r in rows) == pytest.approx(0.75)
+    assert all(r.started_at.tzinfo is not None for r in rows)
+
+
+def _check_returned_invocations(rows: list[ReturnedInvocation]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.role) == (_TASK, "implementer")
+    assert row.started_at.tzinfo is not None
+
+
+def _check_epoch(at: datetime | None) -> None:
+    assert at is not None and at.tzinfo is not None
+
+
+def _check_flake_verdicts(rows: list[FlakeObservation]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.verdict) == (_TASK, "passes_in_isolation")
+    assert row.observed_at.tzinfo is not None
+
+
 _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_types": _Row(
         build=lambda: events_of_types(_EMITTED),
@@ -100,6 +209,72 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.quality.done_merge_landings": _Row(
+        build=done_merge_landings,
+        check_real=_check_done_merge_landings,
+    ),
+    "shared.runs_read.quality.coalesced_train_landings": _Row(
+        build=coalesced_train_landings,
+        check_real=_check_coalesced_train_landings,
+    ),
+    "shared.runs_read.quality.attributed_train_landings": _Row(
+        build=attributed_train_landings,
+        check_real=_check_attributed_train_landings,
+    ),
+    "shared.runs_read.quality.unrecognised_train_event_ids": _Row(
+        build=unrecognised_train_event_ids,
+        check_real=_check_unrecognised_train_event_ids,
+    ),
+    "shared.runs_read.quality.post_merge_rejections": _Row(
+        build=lambda: post_merge_rejections([_TASK]),
+        check_real=_check_post_merge_rejections,
+    ),
+    "shared.runs_read.quality.merge_verify_results": _Row(
+        build=lambda: merge_verify_results([_TASK]),
+        check_real=_check_merge_verify_results,
+    ),
+    "shared.runs_read.quality.review_results": _Row(
+        build=lambda: review_results([_TASK]),
+        check_real=_check_review_results,
+    ),
+    "shared.runs_read.quality.invocation_turns": _Row(
+        build=lambda: invocation_turns([_TASK], roles=("implementer",)),
+        check_real=_check_invocation_turns,
+    ),
+    "shared.runs_read.quality.dispatch_results": _Row(
+        build=lambda: dispatch_results([_TASK]),
+        check_real=_check_dispatch_results,
+    ),
+    "shared.runs_read.quality.invocation_attempt_costs": _Row(
+        build=lambda: invocation_attempt_costs([_TASK]),
+        check_real=_check_invocation_attempt_costs,
+    ),
+    "shared.runs_read.quality.returned_invocations": _Row(
+        build=lambda: returned_invocations([_TASK]),
+        check_real=_check_returned_invocations,
+    ),
+    "shared.runs_read.quality.first_categorised_block_at": _Row(
+        build=first_categorised_block_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.quality.first_merge_verify_at": _Row(
+        build=first_merge_verify_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.quality.first_review_completed_at": _Row(
+        build=first_review_completed_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.quality.first_turns_report_at": _Row(
+        build=first_turns_report_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.quality.first_invocation_started_at": _Row(
+        build=first_invocation_started_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.flake.flake_verdicts": _Row(
+        build=lambda: flake_verdicts([_TASK]),
+        check_real=_check_flake_verdicts,
+    ),
+    "shared.runs_read.flake.first_flake_observed_at": _Row(
+        build=first_flake_observed_at, check_real=_check_epoch,
     ),
 }
 
@@ -138,6 +313,30 @@ def _write_through_the_real_producers(db: Path) -> Path:
     events = EventStore(db, _RUN_ID)
     assert events.emit(EventType.task_started, task_id=_TASK) is not None
     assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
+    assert events.emit(
+        EventType.merge_finalized, task_id=_TASK,
+        data={"state": "done", "merge_sha": _DONE_SHA},
+    ) is not None
+    assert events.emit(
+        EventType.train_merged, task_id=_TASK,
+        data={"member_task_ids": [_TASK, _TRAIN_MEMBER], "merge_commit_sha": _TRAIN_SHA},
+    ) is not None
+    assert events.emit(
+        EventType.train_merged, task_id=_TASK,
+        data={"verdict": "attributed", "merge_sha": _ATTRIBUTED_SHA},
+    ) is not None
+    assert events.emit(
+        EventType.merge_blocked, task_id=_TASK,
+        data={"reason": "red after merge", "category": "post_merge_verify"},
+    ) is not None
+    assert events.emit(EventType.merge_verify, task_id=_TASK, data={"passed": True}) is not None
+    assert events.emit(
+        EventType.review_completed, task_id=_TASK,
+        data={"cycle": 1, "has_blocking_issues": False},
+    ) is not None
+    assert events.emit(
+        EventType.invocation_end, task_id=_TASK, role="implementer", data={"turns": 7},
+    ) is not None
 
     runs = RunStore(db)
     runs.start_run(_RUN_ID, _PROJECT, now)
@@ -151,12 +350,14 @@ def _write_through_the_real_producers(db: Path) -> Path:
         store = CostStore(db)
         await store.open()
         try:
-            await store.save_invocation(
-                run_id=_RUN_ID, task_id=_TASK, project_id=_PROJECT,
-                account_name="max-c", model="opus", role="implementer", cost_usd=0.5,
-                input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_create_tokens=4,
-                duration_ms=10, capped=False, started_at=now, completed_at=now,
-            )
+            for attempt, cost_usd in ((1, 0.25), (2, 0.5)):
+                await store.save_invocation(
+                    run_id=_RUN_ID, task_id=_TASK, project_id=_PROJECT,
+                    account_name="max-c", model="opus", role="implementer", cost_usd=cost_usd,
+                    input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_create_tokens=4,
+                    duration_ms=10, capped=False, started_at=now, completed_at=now,
+                    invocation_id="inv-c", attempt=attempt, returned=attempt == 2,
+                )
             await store.save_account_event(
                 account_name="max-c", event_type="cap_hit", project_id=_PROJECT,
                 run_id=_RUN_ID, details="{}", created_at=now,

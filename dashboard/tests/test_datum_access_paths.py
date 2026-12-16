@@ -20,6 +20,7 @@ every served script for window exports, or calling the route.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import re
 import subprocess
@@ -32,6 +33,8 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 import pytest
+import shared.runs_read.flake
+import shared.runs_read.quality
 from _dashboard_helpers import node_path
 from _jsx_source_helpers import ScriptTagCollector
 
@@ -411,9 +414,24 @@ GUARDED_QUALITY_SOURCES = frozenset({
     'merge_finalized', 'train_merged', 'merge_blocked', 'review_completed', 'merge_verify',
     'workflow_verify', 'flake_occurrence', 'flake_debt', 'flake_debt_due',
 })
+_READ_MODEL_MODULES = (shared.runs_read.quality, shared.runs_read.flake)
+"""The runs_read leaves whose constructors read per-landing quality sources (S22 D3)."""
+
+
+def _read_model_constructors() -> frozenset[str]:
+    """Every public function each read-model leaf defines, so a new constructor is guarded."""
+    return frozenset(
+        name
+        for module in _READ_MODEL_MODULES
+        for name, obj in vars(module).items()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__
+        and not name.startswith('_')
+    )
+
+
 GUARDED_QUALITY_READS = frozenset({
     'landings', 'rows_for', 'recorded_landing_keys', 'recorded_landing_instants',
-})
+}) | _read_model_constructors()
 
 
 _QUALITY_SOURCE_WORD = re.compile(r'\b(' + '|'.join(sorted(GUARDED_QUALITY_SOURCES)) + r')\b')
@@ -424,17 +442,17 @@ _PRODUCER_DIR = Path(__file__).resolve().parents[2] / 'shared' / 'src' / 'shared
 
 
 def _producer_modules() -> frozenset[str]:
-    """The producer package and every module in it, as an import statement names them."""
+    """The producer package, every module in it, and the read-model leaves, as an import names them."""
     stems = {path.stem for path in _PRODUCER_DIR.glob('*.py')} - {'__init__'}
     assert {'landings', 'rows'} <= stems, f'the producer modules are not under {_PRODUCER_DIR}'
-    return frozenset({_PRODUCER_PACKAGE, *(f'{_PRODUCER_PACKAGE}.{stem}' for stem in stems)})
+    return frozenset({
+        _PRODUCER_PACKAGE,
+        *(f'{_PRODUCER_PACKAGE}.{stem}' for stem in stems),
+        *(module.__name__ for module in _READ_MODEL_MODULES),
+    })
 
 
 _PRODUCER_MODULES = _producer_modules()
-
-
-def _in_producer_package(module: str) -> bool:
-    return module == _PRODUCER_PACKAGE or module.startswith(f'{_PRODUCER_PACKAGE}.')
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -514,13 +532,13 @@ def find_quality_source_uses(source: str) -> list[AccessUse]:
     """Every quality source named in a string constant that is not a docstring (one use per
     source per constant, whole words only), and every Load of a read the shared producer
     exports: imported by name (reported under its imported name) or reached as an attribute of
-    a module of the producer package that an import binds."""
+    a producer module (the package, its modules, or a read-model leaf) that an import binds."""
     tree = ast.parse(source)
     aliases = {
         alias.asname or alias.name: alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom) and node.module is not None
-        and _in_producer_package(node.module)
+        and node.module in _PRODUCER_MODULES
         for alias in node.names
         if alias.name in GUARDED_QUALITY_READS
     }
@@ -662,6 +680,44 @@ def test_a_local_or_attribute_named_like_a_read_is_not_a_use():
         'def f(batch):\n'
         '    landings = batch.landings\n'
         '    return rows_for(landings)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_read_model_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.quality import done_merge_landings\n'
+        'def tick(conn):\n'
+        '    return done_merge_landings()\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'done_merge_landings')]
+
+
+def test_a_read_model_flake_constructor_reached_through_an_aliased_module_is_a_use():
+    source = (
+        'from shared.runs_read import flake as rf\n'
+        'def tick(ids):\n'
+        '    return rf.flake_verdicts(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'flake_verdicts')]
+
+
+def test_a_read_model_constructor_reached_through_its_dotted_module_path_is_one_use():
+    source = (
+        'import shared.runs_read.quality\n'
+        'def tick(ids):\n'
+        '    return shared.runs_read.quality.review_results(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'review_results')]
+
+
+def test_a_read_model_name_from_another_module_is_not_a_use():
+    source = (
+        'from shared.runs_read.events import done_merge_landings\n'
+        'from elsewhere import flake_verdicts\n'
+        'import shared.runs_read.events as ev\n'
+        'def f(ids):\n'
+        '    return done_merge_landings(), flake_verdicts(ids), ev.review_results(ids)\n'
     )
     assert find_quality_source_uses(source) == []
 
