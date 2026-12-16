@@ -69,6 +69,7 @@ from escalation.abandon_children import (
 from escalation.action_effects import effect_for
 from escalation.agent_tool_descriptions import (
     MERGE_REQUEST_DESCRIPTION,
+    PROMOTE_TO_L2_DESCRIPTION,
     RESOLVE_ISSUE_DESCRIPTION,
 )
 from escalation.authority import (
@@ -305,6 +306,11 @@ def _info_only_refusal(members: dict[str, Escalation | None]) -> dict[str, Any]:
         'members': list(usable),
         'unusable': unusable,
         'derived_severity': 'info',
+        'next_action': (
+            "close the listed info members at L1 (resolve_issue action='close_only'), "
+            'or, if your analysis finds the cluster collectively blocking, re-issue '
+            'promote_to_l2 with an explicit severity'
+        ),
     }
 
 
@@ -3866,7 +3872,7 @@ def create_server(
 
     # --- L2 promotion tool ---
 
-    @mcp.tool()
+    @mcp.tool(description=PROMOTE_TO_L2_DESCRIPTION)
     async def promote_to_l2(
         task_id: str,
         agent_role: str,
@@ -4102,7 +4108,9 @@ def create_server(
              'members': [<the info members the derivation used>],
              'unusable': [<ids that did not resolve, or carry an
                            out-of-vocabulary severity>],
-             'derived_severity': 'info'}
+             'derived_severity': 'info',
+             'next_action': <close the members at L1, or re-issue with an
+                             explicit severity>}
 
         Error::
 

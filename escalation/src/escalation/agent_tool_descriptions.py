@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from escalation.grant_delivery import GrantDelivery
 from escalation.models import (
+    KNOWN_SEVERITIES,
     NOTE_TO_FILE_CLASS,
     RESOLUTION_CLASS_REQUIRED_CODE,
     RESOLUTION_CLASSES,
@@ -81,4 +82,30 @@ Refusals. Nothing is enqueued:
 - duplicate_in_verify: an earlier tip of this branch is already in verify (existing_mr, existing_sha). merge_cancel it, then resubmit.
 - invalid_lane, queue_assigned_lane: follow the hint.
 - an error with no code: no orchestrator is attached to this server, so there is no merge queue.
+"""
+
+PROMOTE_TO_L2_DESCRIPTION = f"""\
+File a cluster of related L1 escalations as one human-facing L2 decision point. Resolving or dismissing the L2 cascades to its members, which stay pending at L1 until then. An L1 joins at most one pending L2.
+
+Args:
+- task_id: used to generate the L2's id; normally the first member's task id.
+- agent_role: your identity, e.g. 'escalation-watcher-auto'.
+- member_ids: the L1 ids to cluster (non-empty).
+- root_cause: the dedup key. A pending L2 whose root_cause has the same canonical form (ignoring case, whitespace and punctuation) is updated rather than duplicated. It needs at least one word character.
+- evidence: supporting context, stored as the L2's detail.
+- options: proposed resolution paths, e.g. ['A: roll back', 'B: fix forward'].
+- summary: the one-line cluster hypothesis.
+- category: a registered escalation category (default 'design_concern'). An unregistered one is refused, naming the closest registered values.
+- severity: omit it to inherit the members' highest severity, the right default. An explicit value (one of {', '.join(sorted(KNOWN_SEVERITIES))}) overrides that at mint, upward included: pass one when your analysis finds individually informational members collectively blocking. A fold never lowers an existing L2's severity.
+
+Reply:
+- status 'created' or 'updated', with id, members and the severity actually filed. An update also carries amendment_recorded (whether this call's framing was appended to the L2's amendments) and amendments (that list's length).
+- already_clustered: {{member: [pending L2 ids]}}, present only when members were skipped because another pending L2 already holds them.
+
+Refusals. Nothing is minted or folded:
+- members_already_clustered (every member is held by another pending L2) and info_only_cluster (severity omitted and the members derive 'info'): follow next_action.
+- eval_lane_contained: an eval-lane task or member; close those members with close_only.
+- sentinel_task_id_required: re-issue with a task_id from required_task_ids.
+- level_forbidden: this identity may not mint an L2.
+- an error with no code: a bad argument (empty member_ids, a root_cause with no word character, an unknown severity or category).
 """
