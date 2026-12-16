@@ -18,20 +18,36 @@ ASSISTANT = {'type': 'assistant', 'message': {'role': 'assistant', 'content': []
 
 
 def deferred_tools_delta(
-    added: Iterable[str] = (), readded: Iterable[str] = (), removed: Iterable[str] = (),
+    added: Iterable[str] = (),
+    readded: Iterable[str] = (),
+    removed: Iterable[str] = (),
+    *,
+    failed: Iterable[dict] | None = None,
+    timestamp: str | None = None,
 ) -> dict:
-    """The attachment record listing the tools the CLI deferred, MCP tools among them."""
-    return {
-        'type': 'attachment',
-        'attachment': {
-            'type': 'deferred_tools_delta',
-            'addedNames': list(added),
-            'removedNames': list(removed),
-            'readdedNames': list(readded),
-            'pendingMcpServers': [],
-            'needsAuthMcpServers': [],
-        },
+    """The attachment record listing the tools the CLI deferred, MCP tools among them.
+
+    *failed* fills ``failedMcpServers``; None omits the key, as an older CLI does.
+    """
+    attachment: dict = {
+        'type': 'deferred_tools_delta',
+        'addedNames': list(added),
+        'removedNames': list(removed),
+        'readdedNames': list(readded),
+        'pendingMcpServers': [],
+        'needsAuthMcpServers': [],
     }
+    if failed is not None:
+        attachment['failedMcpServers'] = list(failed)
+    record: dict = {'type': 'attachment', 'attachment': attachment}
+    if timestamp is not None:
+        record['timestamp'] = timestamp
+    return record
+
+
+def failed_entry(name: str, error_code: str) -> dict:
+    """One ``failedMcpServers`` entry of a deferred_tools_delta."""
+    return {'name': name, 'errorCode': error_code, 'error': f'{name}: connection failed'}
 
 
 def assistant_tool_use(name: str) -> dict:
