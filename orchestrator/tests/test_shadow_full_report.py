@@ -187,7 +187,7 @@ class TestComposition:
         with pytest.raises(RunsDbMissingError):
             await read_full_report(
                 missing, project_id=PROJECT_ID, shapes=PHASE_SHAPES, candidate=None,
-                control=None, n_min=_N_MIN,
+                control=None, n_min=_N_MIN, pricing=_PRICING,
             )
         assert not missing.parent.exists()
 

@@ -18,7 +18,15 @@ from typing import Any
 
 import jsonschema
 import pytest
-from _shadow_full_report_seed import CONTROL, FABLE, N_MIN, OPUS, PHASE_SHAPES, seed_golden_store
+from _shadow_full_report_seed import (
+    CONTROL,
+    FABLE,
+    GOLDEN_PRICING,
+    N_MIN,
+    OPUS,
+    PHASE_SHAPES,
+    seed_golden_store,
+)
 from _shadow_report_seed import PROJECT_ID, SeededProject, make_project
 
 import orchestrator.evals.shadow_report as shadow_report_module
@@ -41,7 +49,7 @@ async def _rendered(project: SeededProject) -> tuple[str, str, dict[str, Any], d
     await seed_golden_store(project)
     report = await read_full_report(
         project.db_path, project_id=PROJECT_ID, shapes=PHASE_SHAPES, candidate=None,
-        control=CONTROL, n_min=N_MIN,
+        control=CONTROL, n_min=N_MIN, pricing=GOLDEN_PRICING,
     )
     view = read_consequence_view(
         project.db_path, project_id=PROJECT_ID, arm=FABLE, against=OPUS, n_min=N_MIN,
