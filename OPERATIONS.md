@@ -7764,7 +7764,18 @@ files are `scripts/fused-memory-overtaken-claims.{sh,service,timer}` and
 Installing it is task π 12468's deployment. This section does not claim the
 timer is installed: `systemctl --user list-timers --all` is the check.
 
-- **What one run does.** The wrapper first runs `overtaken_claims.py roots`
+- **What one run does.** The wrapper first reads `DASHBOARD_KNOWN_PROJECT_ROOTS`
+  from the installed `fused-memory.service` (`systemctl --user show
+  fused-memory.service -p Environment`, through
+  `scripts/lib/known_project_roots.sh`) and exports it to `roots`, the
+  rebuilds and `sweep`, so the covered roots are exactly the server unit's.
+  Adding a project to `fused-memory.service` needs nothing on this timer. No
+  drop-in should set the variable for this timer: the unit's value replaces an
+  inherited one, and a WARNING names the difference. When the unit cannot be
+  read, a WARNING names it and the run knows only the roots in its own
+  environment, the home project's; `roots` then names each project it lacks
+  on stderr, and those projects' file claims are counted under
+  `file_markers_without_root`. The wrapper then runs `overtaken_claims.py roots`
   and rebuilds the landed-files index of each root it prints, one
   `fused-memory/scripts/rebuild_task_landed_files.py --project-root R --apply`
   at a time, then runs `overtaken_claims.py sweep`. A failing `roots` or
@@ -7893,7 +7904,9 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   names any project without one on stderr.
   `scripts/fused-memory-overtaken-claims.sh --dry-run` runs the whole nightly
   job, rebuilds included. A bare `python` is the system interpreter, which has
-  no `fused_memory`.
+  no `fused_memory`. A bare `overtaken_claims.py` run knows only the home root
+  unless `DASHBOARD_KNOWN_PROJECT_ROOTS` is exported: the wrapper exports it,
+  or copy it from `systemctl --user show fused-memory.service -p Environment`.
 - **Install the timer.** `scripts/install-overtaken-claims-timer.sh` copies
   both units into the user unit directory, enables the timer and checks
   `list-timers`; re-running it is harmless.
