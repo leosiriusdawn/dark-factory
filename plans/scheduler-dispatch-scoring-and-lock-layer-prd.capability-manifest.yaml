@@ -180,7 +180,7 @@ tasks:
       kind: grep
       pattern: starvation_detected
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: overrides-source-column
     binding: capability→producer (self) — overrides.py:38-49 schema confirmed to have

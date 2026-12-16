@@ -23,7 +23,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "startup_step_failed"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "ad-hoc-startup-try-except-removed"
         binding: "rejection-mechanism — 1c0a's ad-hoc 'Failed to recover pending merges' block is gone once the runner owns the policy"

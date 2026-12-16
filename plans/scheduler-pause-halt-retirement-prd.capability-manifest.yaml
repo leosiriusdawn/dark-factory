@@ -212,13 +212,13 @@ tasks:
       - shared/src/shared/cost_store.py
       expect: present
   - name: scheduler-resumed-event
-    binding: capability→producer (wired) — EventType.scheduler_resumed, event_store.py
+    binding: capability→producer (wired) — EventType.scheduler_resumed, shared/src/shared/run_events.py
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: scheduler_resumed
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: inv8-paused-path-rate-limited
     binding: the cost check already runs per dispatch tick; δ reuses that cadence

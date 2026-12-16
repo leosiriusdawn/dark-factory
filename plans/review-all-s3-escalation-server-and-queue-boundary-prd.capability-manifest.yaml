@@ -68,7 +68,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "merge_deduplicated = "
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
   - label: "β"
     task_id: 9157

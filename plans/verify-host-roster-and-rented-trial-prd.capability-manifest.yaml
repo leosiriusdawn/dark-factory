@@ -146,7 +146,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "verify_host_retired"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
   - label: "δ"
     task_id: 11736
@@ -187,7 +187,7 @@ tasks:
     title: "verify_host_trial_report.py: on-block against off-block landings and mechanism measures"
     capabilities:
       - name: "event-vocabulary"
-        binding: "`grep:orchestrator/src/orchestrator/event_store.py::EventType` merge_verify, merge_finalized, dispatch_deferred and task_started are members"
+        binding: "`grep:shared/src/shared/run_events.py::EventType` merge_verify, merge_finalized, dispatch_deferred and task_started are members"
         verdict: PASS
       - name: "sampler-vocabulary"
         binding: "`grep:sampler/src/sampler/metrics.py::METRIC_GROUPS`"

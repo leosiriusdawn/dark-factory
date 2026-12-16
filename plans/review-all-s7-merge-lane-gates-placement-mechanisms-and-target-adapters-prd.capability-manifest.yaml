@@ -146,7 +146,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "merge_gate_unmeasured"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "storm-substrate"
         binding: "substrate — passes today: shared/src/shared/storm_counter.py::StormCounter; escalation/queue.py::EscalationQueue.make_id(key), has_open_l1(task_id, *, category) and submit(escalation) (the three-method StormEscalationSink, OQ-CQ4 ruled by the lead); house pattern merge_lane/landing_evidence.py::file_landing_git_error_storm_escalation"

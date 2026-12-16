@@ -195,7 +195,7 @@ tasks:
           paths: ["orchestrator/src/orchestrator/workflow.py"]
           expect: present
       - name: "event-type-substrate"
-        binding: "`grep:orchestrator/src/orchestrator/event_store.py::EventType` substrate (escalation_created, read by evals/reviewer_trial/mining.py)"
+        binding: "`grep:shared/src/shared/run_events.py::EventType` substrate (escalation_created, read by evals/reviewer_trial/mining.py)"
         verdict: PASS
   - label: "ε1"
     task_id: 9716
