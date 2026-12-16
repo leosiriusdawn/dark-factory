@@ -26,12 +26,13 @@ class EventType(StrEnum):
     #     several per round-trip and cumulative across resumes.
     # Definition: shared/src/shared/agentic_turns.py::count_agentic_turns.
     invocation_end = 'invocation_end'
-    # Emitted by TaskWorkflow._invoke once per session whose transcript shows a
-    # required per-invocation MCP server (plan-tools / verdict-tools) never
-    # registered (task 4175). data = {role, servers (sorted list), session_id,
-    # attempt}. attempt counts sessions: 1 = the first, 2 = the re-dispatch.
-    # A lone attempt-1 event means the re-dispatch registered the servers, or
-    # the prompt builder declined it and the run failed naming them.
+    # Emitted by TaskWorkflow._invoke once per session that lost a required
+    # per-invocation MCP server (plan-tools / verdict-tools; tasks 4175, 14083).
+    # data = {role, servers (sorted list), session_id, attempt (1-based session
+    # count), path ('startup_poll': the watchdog's MCP watch ended the session |
+    # 'post_session': its transcript shows the server never registered),
+    # error_codes ({server: CLI errorCode or null}), resumed (whether the
+    # workflow resumed the session; False on the last event of a failed run)}.
     mcp_server_unregistered = 'mcp_server_unregistered'
     # Adaptive model routing (plans/adaptive-model-routing-prd.md, task γ) —
     # emitted once per LLM invocation by TaskWorkflow._invoke, immediately

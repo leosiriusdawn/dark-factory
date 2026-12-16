@@ -88,22 +88,6 @@ def required_session_servers(role: AgentRole) -> frozenset[str]:
     )
 
 
-async def unregistered_session_servers(
-    role: AgentRole, config_dir: Path | None, session_id: str,
-) -> frozenset[str]:
-    """Required servers the session's transcript shows never registered.
-
-    Claims a server missing only on positive evidence: an absent transcript,
-    or one that proves nothing about MCP listing, misses nothing.
-    """
-    required = required_session_servers(role)
-    if not required or config_dir is None or not session_id:
-        return frozenset()
-    records = await asyncio.to_thread(read_transcript_records, config_dir, session_id)
-    registered = registered_mcp_servers(records or [])
-    return required - registered if registered is not None else frozenset()
-
-
 class McpLossPath(StrEnum):
     """Where a lost required server was caught."""
 
