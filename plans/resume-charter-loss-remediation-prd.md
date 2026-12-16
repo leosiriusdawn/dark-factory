@@ -179,6 +179,36 @@ survives any revert/reland of 3983.
   out of scope (§8); the specific instances land via 3986's events and
   θ's deployment check.
 
+  > **CORRECTION 2026-12-16 (task 4944): the `input_tokens`
+  > discriminator above is REFUTED, and the detector that shipped is a
+  > stamp comparison.**
+  >
+  > **(i) No `input_tokens` threshold can exist.** Measured on n=397
+  > transcripts, the first assistant message's `input_tokens` is
+  > dominated by {2, 0, 1, 10}, with zero observations in either claimed
+  > band (~2066 stock, 245-446 custom). The system prompt is billed to
+  > `cache_creation_input_tokens` / `cache_read_input_tokens`, not to
+  > `input_tokens`. Do not re-attempt a token-count proxy without new
+  > evidence.
+  >
+  > **(ii) The detector compares stamps.** Each resumed `invocations`
+  > row's `sysprompt_sha` (task 3986) is compared with the stamp of its
+  > session's first recorded dispatch (the lowest `invocations.id`
+  > sharing its `session_id`):
+  > `shared/src/shared/sysprompt_swap.py::read_resume_checks`, run via
+  > `scripts/sysprompt_swap_report.py`. It observes only dispatches made
+  > after 3986's stamp shipped. A cold-start
+  > `cache_creation_input_tokens` probe (option A) is the revisit
+  > condition named in task 4944.
+  >
+  > **(iii) "3992's audit depends on it" no longer holds.** The 3992
+  > audit is transcript-based because the stamp is forward-only and
+  > cannot select its pre-Fix-A population:
+  > `docs/resume-charter-breach-audit-2026-12/scoping-proposal.md` §2.
+  >
+  > **(iv)** §3 thrust 3's "from the first assistant turn" is superseded
+  > by this block.
+
 ## 5. Pre-conditions for activating
 
 All satisfied at authoring time:
