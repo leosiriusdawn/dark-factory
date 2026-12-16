@@ -14,7 +14,10 @@ Both writers of a project (trickle and census) land under one label,
 legibility landing of its project may still land, and the run skips rather
 than stack a second request that would conflict with it. This mirrors
 ``scripts/memory-metadata-coverage-census.sh``'s generation worktree and its
-reclaim-before-measuring step.
+reclaim-before-measuring step. Every git call of a landing, this module's own
+and the queue helper's, runs under ``scripts/git_env.py::scrubbed_git_env``,
+the drift-pinned copy of the redirecting-name list, which covers the names
+that shell script unsets process-wide.
 
 A write that does not land is put back with :func:`roll_back`, which
 quarantines it from the generation worktree. When that roll-back cannot
@@ -44,20 +47,13 @@ from _merge_queue_landing import (
     land_files,
     reclaim_retained_deploys,
 )
+from git_env import scrubbed_git_env
 from legibility import unlanded
 from legibility.unlanded import CommitResult
 
 LANDING_TIMEOUT_SECS = 72000
 """How long one landing waits for the queue: the coverage census unit's
 CENSUS_LANDING_TIMEOUT_SECS, below the 24 h nightly cadence."""
-
-_AMBIENT_GIT_ENV = (
-    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
-    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE',
-    'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
-)
-"""An inherited git context that would redirect ``git -C <repo>`` into another
-repository: `-C` only changes directory, and GIT_DIR skips discovery."""
 
 _SCRATCH_PREFIX = 'legibility-generation-'
 
@@ -212,16 +208,13 @@ def _changed_files(
 def _base_blob(repo: str | os.PathLike[str], base_sha: str, relative: str) -> bytes | None:
     shown = subprocess.run(
         ['git', '-C', str(repo), 'cat-file', 'blob', f'{base_sha}:{relative}'],
-        capture_output=True, env=_git_env(),
+        capture_output=True, env=scrubbed_git_env(os.environ),
     )
     return shown.stdout if shown.returncode == 0 else None
 
 
 def _git(repo: str | os.PathLike[str], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ['git', '-C', str(repo), *args], capture_output=True, text=True, env=_git_env(),
+        ['git', '-C', str(repo), *args], capture_output=True, text=True,
+        env=scrubbed_git_env(os.environ),
     )
-
-
-def _git_env() -> dict[str, str]:
-    return {name: value for name, value in os.environ.items() if name not in _AMBIENT_GIT_ENV}
