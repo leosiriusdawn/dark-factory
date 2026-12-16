@@ -420,6 +420,30 @@ def _reviewed_after_debugger(scene: BoundaryScene, task_id: str) -> bool:
 
 
 @dataclass(frozen=True)
+class _NWaitsOnS:
+    """Row 28's opening: N, built on queued S, waits at merge entry, with a verify red at the settle and in its debug loop."""
+
+    s_request: asyncio.Future
+    at_debugger: _AtDebugger
+    n_slot: asyncio.Task[TaskReport | None]
+    stamped: set[str]
+
+
+async def _n_waits_on_s(scene: BoundaryScene) -> _NWaitsOnS:
+    """S is queued; N edits S's file, is green at its task verify, and waits at merge entry on S."""
+    await _seed(scene, 'f.py')
+    s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+    scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+    # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
+    scene.verify.script['N'] = [True, False, False]
+    at_debugger = _watch_debugger(scene)
+    n_slot = scene.start(pending('N', 'f.py'))
+    await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+    stamped = _first_enqueue_times(scene, 'N')
+    return _NWaitsOnS(s_request, at_debugger, n_slot, stamped)
+
+
+@dataclass(frozen=True)
 class _WayBackAfterTheReplay:
     """How N's way back after the replay went: what held at its debugger, its first-enqueue stamps, S's landing and N's report."""
 
@@ -431,19 +455,11 @@ class _WayBackAfterTheReplay:
 
 async def _go_back_after_the_replay(scene: BoundaryScene) -> _WayBackAfterTheReplay:
     """S lands changed while N waits; N's verify after the replay onto main is red, so N goes back to its debug loop, then lands."""
-    await _seed(scene, 'f.py')
-    s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
-    scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-    # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
-    scene.verify.script['N'] = [True, False, False]
-    at_debugger = _watch_debugger(scene)
-    n_slot = scene.start(pending('N', 'f.py'))
-    await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
-    stamped = _first_enqueue_times(scene, 'N')
+    waiting = await _n_waits_on_s(scene)
 
-    s_landed = await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
-    report = await wait_responsive(n_slot, label="N's slot ends")
-    return _WayBackAfterTheReplay(at_debugger, stamped, s_landed, report)
+    s_landed = await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, waiting.s_request)
+    report = await wait_responsive(waiting.n_slot, label="N's slot ends")
+    return _WayBackAfterTheReplay(waiting.at_debugger, waiting.stamped, s_landed, report)
 
 
 @dataclass(frozen=True)
@@ -461,17 +477,10 @@ class _WayBackAfterARestack:
 async def _go_back_after_a_restack(scene: BoundaryScene) -> _WayBackAfterARestack:
     """S resubmits on a new tip while N waits; N's verify after the re-stack onto it is red, so N goes back to its debug
     loop, waits again at merge entry, then lands once S does."""
-    await _seed(scene, 'f.py')
-    s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
-    scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-    # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
-    scene.verify.script['N'] = [True, False, False]
-    at_debugger = _watch_debugger(scene)
-    n_slot = scene.start(pending('N', 'f.py'))
-    await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
-    stamped = _first_enqueue_times(scene, 'N')
+    waiting = await _n_waits_on_s(scene)
+    at_debugger, n_slot = waiting.at_debugger, waiting.n_slot
 
-    s_request = await _resubmit(scene, 'S', s_request, {'s.txt': 's again\n'})
+    s_request = await _resubmit(scene, 'S', waiting.s_request, {'s.txt': 's again\n'})
     s_resubmitted = await scene.tip('S')
     await scene.until(lambda: bool(at_debugger.states), label='N goes back to its debugger', slot=n_slot)
     await scene.until(
@@ -481,7 +490,7 @@ async def _go_back_after_a_restack(scene: BoundaryScene) -> _WayBackAfterARestac
     n_requests_while_waiting_again = len(_requests_of(scene, 'N'))
     await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_request)
     report = await wait_responsive(n_slot, label="N's slot ends")
-    return _WayBackAfterARestack(at_debugger, stamped, s_resubmitted, n_requests_while_waiting_again, report)
+    return _WayBackAfterARestack(at_debugger, waiting.stamped, s_resubmitted, n_requests_while_waiting_again, report)
 
 
 def _debug_loop_green(scene: BoundaryScene) -> dict[str, Any]:

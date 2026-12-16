@@ -559,7 +559,7 @@ class TestTheReplay:
 
         verdict, settling = await _settle_to_the_end(scene, verify=[False])
 
-        assert isinstance(verdict, VerifyRed)
+        assert verdict == VerifyRed(restacked_onto=None)
         assert settling.verify.calls == 1
         assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
         assert await _own_paths_above_main(scene) == [N_FILE]
