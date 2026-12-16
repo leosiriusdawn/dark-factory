@@ -122,11 +122,11 @@ Refusals. Each comes back before anything is written, with its fix:
 
 Human gates. metadata.execution_class 'operational' (a one-time act no agent can carry out) or 'decision' (it needs a human ruling) turns the task into a gate that escalates to a human; the reply then carries routing_notice. A normal task whose declared files are all gitignored can be delivered by no commit: it is flagged (gitignored_deliverable_warning), and an agent's filing is converted into such a gate. Docs, comment and code edits are agent work: file them normally.
 
-Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project. If it does belong here, correct metadata.files. Only a task that must cite another project's paths and still be filed here (e.g. one about this guard) passes the TOP-LEVEL routing_override_reason=<why>; as a metadata key it has no effect. It skips every path-scope check, and every use files an audit escalation.
+Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project, or follow the reply's hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.
 """
 
 UPDATE_TASK_DESCRIPTION = """\
-Update an existing task's text, priority, dependencies or metadata. Prefer the structured fields: each one you pass (not None) overwrites its value. A call that passes none of prompt, metadata, title, description, details, priority or dependencies is refused with NoFieldsToUpdateError and writes nothing; append, metadata_mode and tag alone do not make a write. Status changes go through set_task_status: a status argument here is refused (status_via_update_task).
+Update an existing task's text, priority, dependencies or metadata. Prefer the structured fields: each one you pass overwrites its value. A call passing none of prompt, metadata, title, description, details, priority or dependencies is refused (NoFieldsToUpdateError) and writes nothing; append, metadata_mode and tag alone make no write. Status changes go through set_task_status: a status argument here is refused (status_via_update_task).
 
 Args:
 - id: the task id. project_root: absolute path of the project root.
@@ -140,7 +140,7 @@ Args:
 - client_op_id: an idempotency key. Repeat a timed-out call with the same key and it applies once.
 - expected_text_fp: the task_text_fp from the get_task read you composed against. If the text changed since, TaskTextBaseStale is returned: re-read, recompose against the fresh text and resend with the fresh token, never the same text. A reconciliation-stage write that replaces description or details must send it (ReconTaskTextBaseRequired), and its reply carries text_verified.
 
-Write-authority keys. Every metadata_mode must send done_provenance, declared_scope and deferral back exactly as read: adding, changing or dropping one is refused (done_provenance_via_update_task, declared_scope_write_authority, deferral_write_authority). Their writers are set_task_status (done_provenance, deferral) and submit_task (declared_scope). defects and defect_test_retirements are refused outright, echo included (defect_records_via_update_task): only declare_defect and record_defect_outcome write them.
+Write-authority keys: done_provenance and deferral (set_task_status writes them), declared_scope (submit_task), defects and defect_test_retirements (declare_defect, record_defect_outcome). Omit them under merge or additive: they are kept, and a sent done_provenance or defect key is refused even unchanged (deferral and declared_scope accept an unchanged echo). Under replace carry all five back exactly as read. Refusals: done_provenance_via_update_task, deferral_write_authority, declared_scope_write_authority, defect_records_via_update_task.
 
 metadata.files names files, never directories (LockCharterViolation). A delivered_checks entry the write introduces or changes is checked first, except on a done or cancelled task: DeliveredCheckPolarityViolation refuses it, while delivered_check_warnings entries are advisory.
 

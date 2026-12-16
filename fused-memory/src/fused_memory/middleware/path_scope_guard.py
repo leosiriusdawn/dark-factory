@@ -301,8 +301,9 @@ def find_paths(text: str, prefixes: tuple[str, ...]) -> list[str]:
 _ERROR_TYPE: str = 'DarkFactoryPathScopeViolation'
 
 #: The remedy a rejection carries besides re-routing, so the caller learns the
-#: override where it is bounced. submit_task's agent-facing description names
-#: the override only in passing; its docstring keeps the full rationale.
+#: override where it is bounced. This hint is the rule's one agent-facing home:
+#: submit_task's agent-facing description only points at it; its docstring
+#: keeps the full rationale.
 _REJECTION_HINT = (
     'If the task does belong to this project, correct metadata.files to the '
     "files it changes here: declared files that are this project's own pass "
