@@ -35,6 +35,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import (
     BASE_EDGES_REF_NAMESPACE,
@@ -472,6 +473,33 @@ class TestRow28TheWayBackToTheDebugLoop:
             [n_request] = _requests_of(scene, 'N')
             assert n_request.submitted_by_settle is True
             assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
+
+    async def test_a_red_verify_after_the_replay_leaves_the_base_commit_on_main_for_the_debug_loop(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The replay put the branch on main and dropped the stack-base record, so the base is main's, not the stacked base."""
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            scene.verify.script['N'] = [True, False, False]
+            base_at_debugger: list[str] = []
+
+            def on_call(call: AgentCall) -> None:
+                if call.task_id == 'N' and call.role == 'debugger':
+                    base = TaskArtifacts.for_task(call.cwd, 'N').read_base_commit()
+                    base_at_debugger.append(base or '')
+
+            scene.agents.on_call = on_call
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            [base] = base_at_debugger
+            assert is_ancestor(scene.git_ops.project_root, base, 'main'), base
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_verify_budget_spent_on_the_way_back_blocks_n_as_verification_attempts_exhausted(

@@ -5223,7 +5223,13 @@ class TaskWorkflow:
             case VerifyRed():
                 # After the replay the record is gone, so the next merge entry
                 # reads no settle; its first submission is still the settle's.
+                # The replay also put the branch on main, so the way-back debug loop's
+                # base is main, as in the Settled arm; a restack leaves it on the stack.
                 if not verdict.after_restack:
+                    main = await self.git_ops.get_main_sha()
+                    if self.artifacts is not None:
+                        self.artifacts.update_base_commit(main)
+                    self._base_commit = main
                     self._settle_submission_owed = True
                 await self._leave_pre_enqueue_window()
                 raise SettleVerifyRed(verdict)
