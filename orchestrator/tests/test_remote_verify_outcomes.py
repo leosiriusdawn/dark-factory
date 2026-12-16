@@ -297,7 +297,8 @@ class TestRemoteRunnerRecordsItsVerdictsOutcomes:
                 _MERGE_SHA, _merge_spec(), task_id='6667', archive_root=tmp_path / 'logs',
             )
 
-        assert result == verdict
+        # The verdict is unchanged apart from the archived files it names (task 8927).
+        assert dataclasses.replace(result, archive_log_paths=[]) == verdict
         assert result.run_key is not None
         assert run_identity(db, result.run_key) is None
         assert len([r for r in caplog.records if r.levelno == logging.WARNING and result.run_key in r.getMessage()]) == 1
