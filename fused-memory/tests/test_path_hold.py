@@ -36,7 +36,7 @@ _HOLD_FILE = 'docs/hold.toml'
 @pytest.mark.parametrize(('files', 'held'), [
     (['src/engine.py'], ['src/engine.py']),
     (['src/engine/core.py'], ['src/engine/']),
-    (['README.md', 'src/engine.py'], ['src/engine.py']),
+    (['src/unlisted.py', 'src/engine.py'], ['src/engine.py']),
 ], ids=['exact-file', 'under-directory', 'any-one-of-several'])
 def test_a_listed_path_holds(files: list[str], held: list[str]) -> None:
     assert matches_held_path(files, held)
