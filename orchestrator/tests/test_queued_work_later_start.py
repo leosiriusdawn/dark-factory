@@ -8,12 +8,15 @@ asked: the claim rebuilds them.
 
 The pure decisions are tested on their own; :func:`ask_later_start` is also
 asked of the settle's module scene (``_queued_work_settle_rig``), a real
-repository and ledger restarted through a fresh scheduler.
+repository and ledger restarted through a fresh scheduler.  The row of
+unknowns the scheduler holds is also checked against a real scheduler's tick
+(``_queued_work_rig``): it ends with its task.
 """
 
 from __future__ import annotations
 
 import pytest
+from _queued_work_rig import Rig, build_rig, offer, running, store_rows
 from _queued_work_settle_rig import (
     N,
     Settling,
@@ -196,6 +199,50 @@ class TestUnknownStreaks:
         streaks.forget('7')
 
         assert streaks.observe('7', _UNKNOWN, 1) is False
+
+    def test_the_tasks_in_a_row_are_those_with_an_unknown_not_yet_ended(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('8', _UNKNOWN, 1)
+        streaks.observe('9', _WAITS, 1)
+        streaks.observe('8', Proceed(), 1)
+
+        assert streaks.tasks == frozenset({'7'})
+
+
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestTheSchedulersRowEndsWithItsTask:
+    """The scheduler forgets the row of a task the store reports finished, as it does the storm escape: a reopened task starts from zero."""
+
+    def _in_a_row(self, schedulers, tmp_path, monkeypatch) -> tuple[Rig, int]:
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
+        alert = rig.scheduler.config.early_start.requeue_streak_alert
+        assert [rig.scheduler.observe_later_start('N', _UNKNOWN) for _ in range(alert)] == [False] * alert
+        return rig, alert
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    async def test_a_task_the_store_reports_finished_starts_its_row_again_from_zero(
+        self, schedulers, tmp_path, monkeypatch, status: str,
+    ) -> None:
+        rig, _alert = self._in_a_row(schedulers, tmp_path, monkeypatch)
+        store_rows(rig.scheduler, statuses={'N': status})
+        offer(rig.scheduler, running('S', 's.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        # Reopened by an operator: its next unknown is the first in a row.
+        assert rig.scheduler.observe_later_start('N', _UNKNOWN) is False
+
+    async def test_a_task_absent_but_not_finished_keeps_its_row(self, schedulers, tmp_path, monkeypatch) -> None:
+        rig, _alert = self._in_a_row(schedulers, tmp_path, monkeypatch)
+        store_rows(rig.scheduler, statuses={'N': 'blocked'})
+        offer(rig.scheduler, running('S', 's.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.observe_later_start('N', _UNKNOWN) is True
 
 
 class TestRequeueCauseOf:

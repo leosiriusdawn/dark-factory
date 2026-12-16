@@ -40,7 +40,10 @@ row then starts again from zero, so a task gets up to
 ``early_start.requeue_streak_alert`` more uncounted unknowns before one
 counts.  The row also starts from zero whenever the scheduler clears the
 task's requeue history (``scheduler.py::Scheduler.clear_requeue_count``, e.g.
-a human resolution of an exhausted cap).  Owner: task 12591 (T7).
+a human resolution of an exhausted cap), and once the task store reports the
+task done or cancelled
+(``scheduler.py::Scheduler._end_finished_tracked_state``), so a reopened task
+starts from zero.  Owner: task 12591 (T7).
 """
 
 from __future__ import annotations
@@ -152,7 +155,8 @@ class UnknownStreaks:
     *threshold* (``early_start.requeue_streak_alert``, passed per observe so
     a reload applies), the requeue counts against the requeue cap, whose
     exhaustion blocks the task with an escalation that holds.
-    :meth:`forget` ends the row from outside a later start.
+    :meth:`forget` ends the row from outside a later start; :attr:`tasks`
+    names the tasks with a row, so their holder can end those that finish.
     """
 
     def __init__(self) -> None:
@@ -172,6 +176,12 @@ class UnknownStreaks:
     def forget(self, task_id: str) -> None:
         """End *task_id*'s row: its next unknown is the first in a row."""
         self._counts.pop(task_id, None)
+
+    @property
+    def tasks(self) -> frozenset[str]:
+        """The tasks with a row: an unknown observed and not yet ended."""
+        return frozenset(self._counts)
+
 
 _FINISHED: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
 
