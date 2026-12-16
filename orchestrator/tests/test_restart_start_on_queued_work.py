@@ -28,6 +28,7 @@ from shared.early_start_mark import (
 
 from orchestrator.branch_stack import StackRecordState
 from orchestrator.event_store import EventType
+from orchestrator.queued_work_launch import first_enqueued_at
 from orchestrator.recut_ruling import RECUT_EXECUTED_KEY, RECUT_RULING_KEY
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueLane
@@ -199,6 +200,24 @@ class TestRow36ADependencyThatWillNeverLand:
         assert (await ledger_of(rig.git_ops).read('task/D')).state is StackRecordState.ABSENT
         assert await rig.git_ops.is_ancestor(await rig.main(), view.head)
         assert not await rig.git_ops.is_ancestor(p_tip, view.head)
+
+    async def test_the_fresh_dispatch_does_not_carry_the_cleared_first_enqueue_time(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Row 47 in memory too: the workflow reads ``assignment.task``, and its in-memory ledger wins over the store's."""
+        rig, _, _ = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        task = _interrupted(
+            'D', 'd.py', on=('P',),
+            retry_ledger={'merge_first_enqueued_at': _STORED_PLACE},
+            merge_first_enqueued_at=_STORED_PLACE,
+        )
+        rig.queued['P'] = _cancelled('P', 'p.py')
+
+        assignment = await rig.claim(task)
+        assert assignment is not None and assignment.task_id == 'D'
+        _seen((await rig.run_slot(assignment)).agent.view)
+
+        assert first_enqueued_at('D', assignment.task, now=5.0) == 5.0
 
     @pytest.mark.defect('review:12591:f5cd15a5f5c5')
     async def test_an_unknown_landing_requeues_uncounted_and_moves_nothing(

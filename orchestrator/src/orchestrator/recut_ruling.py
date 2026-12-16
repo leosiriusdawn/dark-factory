@@ -264,6 +264,20 @@ def first_enqueue_cleared(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     return patch
 
 
+def with_first_enqueue_cleared(task: dict[str, Any]) -> dict[str, Any]:
+    """A copy of *task* whose metadata stores no first-enqueue time, as the task store holds it once a re-cut has executed.
+
+    The dispatched workflow reads its task dict, and its in-memory
+    ``retry_ledger`` wins over the store's (``workflow.py::TaskWorkflow._handle_no_plan_failure``),
+    so a stale copy would bring the cleared time back.
+    """
+    metadata = coerce_task_metadata(task.get('metadata'))
+    patch = first_enqueue_cleared(metadata)
+    if not patch or metadata is None:
+        return task
+    return {**task, 'metadata': {**metadata, **patch}}
+
+
 async def issue_ruling(
     ruling: RecutRuling,
     *,
