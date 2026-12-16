@@ -314,10 +314,13 @@ _WAIT_START = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
 
 def _dispatch_rig(
     schedulers: Schedulers,
-    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
+    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (), switch: bool | None = None,
 ) -> tuple[Scheduler, AppliedWritesTaskStoreSession, EventStore]:
+    """*switch*, when given, pins ``early_start.enabled``; None leaves the code default."""
     config = OrchestratorConfig(project_root=tmp_path, max_per_module=1, lock_depth=2)
     config.psi_admission = PsiAdmissionConfig(enabled=False)
+    if switch is not None:
+        config.early_start.enabled = switch
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for tid in pinned:
         overrides.set_override(str(config.project_root), tid, pinned=True)
@@ -571,7 +574,9 @@ class TestAWaitingHoldRecordsWhenItBeganWaiting:
 @pytest.mark.defect(_WAITING_HOLD_DEFECT)
 class TestAClaimOverAWaitingHold:
     async def test_a_started_task_cannot_be_marked(self, schedulers: Schedulers, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, _session, _store = _dispatch_rig(
+            schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)], switch=False,
+        )
         _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
@@ -614,7 +619,9 @@ class TestAClaimOverAWaitingHold:
     async def test_a_mark_set_while_a_claim_is_unconfirmed_survives_its_refusal(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, session, _store = _dispatch_rig(
+            schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)], switch=False,
+        )
         restored = _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
 
         async def mark() -> None:
@@ -667,7 +674,9 @@ class TestAPutBackUndoesTheDispatch:
     async def test_a_put_back_over_a_recovered_request_hold_restores_it_as_it_was(
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, _session, _store = _dispatch_rig(
+            schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)], switch=False,
+        )
         restored = _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
