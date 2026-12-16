@@ -1,0 +1,350 @@
+"""``Harness.evict_workflow``: release-and-retry of a live workflow without a restart (task 5153).
+
+An eviction writes a non-terminal target status first, then clears the slot
+by a soft cancel, a hard cancel, or a force-release, in that order, each
+after its grace. The slots here run real ``_launch_slot``/``_run_slot`` code
+over a real Scheduler lock table and a real EscalationQueue; only the
+workflow ``run()`` is a stand-in, one per way a slot can answer a cancel.
+
+The eviction scenarios run on ``shared.testing_virtual_clock``'s virtual
+clock, because the soft and hard graces are the behaviour under test.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from _cancel_immune import ignore_cancels_until
+from _workflow_helpers import _build_harness
+from escalation.categories import EscalationCategory
+from escalation.queue import EscalationQueue
+from shared.testing_virtual_clock import virtual_clock_test
+
+from orchestrator.config import IdleWorkflowReaperConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
+from orchestrator.scheduler import (
+    Scheduler,
+    SchedulerCallbacks,
+    SetTaskStatusRejected,
+    TaskAssignment,
+)
+from orchestrator.slot_lease import SlotLease
+from orchestrator.workflow_eviction import (
+    EvictionCause,
+    EvictionRefusal,
+    EvictionStage,
+    EvictionTarget,
+)
+from orchestrator.workflow_types import CancellationScope, WorkflowCancelled
+
+TID = '42'
+GRACE = 0.2
+BARRIER = 5.0
+IDLE_SECS = 64800.0
+
+
+class _Workflow:
+    """A stand-in workflow: ``run()`` parks in *body*, and announces when it is parked.
+
+    Every exit is surfaced as the slot's CancelledError, as a hard-cancelled
+    run() would be, so ``_run_slot`` builds its synthetic CANCELLED report.
+    """
+
+    def __init__(self, body: Callable[[_Workflow], Any]) -> None:
+        self._body = body
+        self._steward = None
+        self.cancel_event: asyncio.Event | None = None
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled_seen: list[str] = []
+        self.suppressed_in_kill_window: bool | None = None
+
+    async def run(self) -> None:
+        self.entered.set()
+        await self._body(self)
+        raise asyncio.CancelledError()
+
+
+def _honours_soft_cancel(rig: _Rig) -> Callable[[_Workflow], Any]:
+    async def body(wf: _Workflow) -> None:
+        assert wf.cancel_event is not None
+        scope = CancellationScope(wf.cancel_event, [], cancel_grace_secs=GRACE)
+        with contextlib.suppress(WorkflowCancelled):
+            await scope.supervise(asyncio.Event().wait())
+        rig.order.append('cancelled')
+        wf.suppressed_in_kill_window = rig.scheduler.blocked_writes_suppressed(TID)
+
+    return body
+
+
+async def _ignores_soft_cancel(wf: _Workflow) -> None:
+    await asyncio.Event().wait()
+
+
+async def _ignores_every_cancel(wf: _Workflow) -> None:
+    await ignore_cancels_until(wf.release)
+
+
+class _Rig:
+    def __init__(self, harness: Harness, scheduler: Scheduler, queue: EscalationQueue, events: MagicMock) -> None:
+        self.harness = harness
+        self.scheduler = scheduler
+        self.queue = queue
+        self.events = events
+        self.reports: list[TaskReport] = []
+        self.workflows: list[_Workflow] = []
+        self.slots: list[asyncio.Task] = []
+        self.order: list[str] = []
+        self.status_writes: list[str] = []
+
+    async def launch(self, body: Callable[[_Workflow], Any]) -> tuple[asyncio.Task, asyncio.Semaphore, _Workflow]:
+        """Dispatch a slot for TID holding module 'lib', and return once its workflow is parked."""
+        workflow = _Workflow(body)
+        self.workflows.append(workflow)
+
+        def _build(**kwargs: Any) -> _Workflow:
+            workflow.cancel_event = kwargs['cancel_event']
+            return workflow
+
+        assert self.scheduler.lock_table.try_acquire(TID, ['lib'])
+        sem = asyncio.Semaphore(0)
+        assignment = TaskAssignment(task_id=TID, task={'id': TID, 'title': 'idle'}, modules=['lib'])
+        with patch('orchestrator.harness.build_workflow', side_effect=_build):
+            slot = self.harness._launch_slot(assignment, SlotLease(TID, self.scheduler, sem), self.reports)
+            self.slots.append(slot)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(workflow.entered.wait(), BARRIER)
+        assert workflow.entered.is_set(), 'the workflow never parked'
+        assert self.harness.is_workflow_active(TID)
+        return slot, sem, workflow
+
+    async def evict(self, target: EvictionTarget = EvictionTarget.RETRY, cause: EvictionCause = EvictionCause.IDLE):
+        return await self.harness.evict_workflow(TID, target=target, cause=cause, idle_secs=IDLE_SECS)
+
+    async def retire(self) -> None:
+        for workflow in self.workflows:
+            workflow.release.set()
+        live = [s for s in self.slots if not s.done()]
+        for slot in live:
+            slot.cancel()
+        if live:
+            await asyncio.wait(live, timeout=BARRIER)
+
+    def emitted(self, event_type: EventType) -> list:
+        return [c for c in self.events.emit.call_args_list if c.args and c.args[0] == event_type]
+
+    def wedged_l1s(self) -> list:
+        return [
+            e for e in self.queue.get_by_task(TID, status='pending')
+            if e.category == EscalationCategory.WORKFLOW_SLOT_WEDGED
+        ]
+
+
+def _make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
+    config = OrchestratorConfig(
+        project_root=tmp_path,
+        idle_workflow_reaper=IdleWorkflowReaperConfig(soft_cancel_grace_secs=GRACE, hard_cancel_grace_secs=GRACE),
+    )
+    harness = _build_harness(config)
+    scheduler = Scheduler(config, callbacks=SchedulerCallbacks(suppress_blocked_write=harness._is_action_teardown_task))
+    monkeypatch.setattr(scheduler, 'dispatch_tool', AsyncMock(return_value={}))
+    harness.scheduler = scheduler
+    events = MagicMock()
+    harness.event_store = events
+    queue = EscalationQueue(tmp_path / 'escalations')
+    monkeypatch.setattr(harness, '_escalation_queue', queue)
+    rig = _Rig(harness, scheduler, queue, events)
+
+    async def _set_task_status(task_id: str, status: str, **_kwargs: Any) -> None:
+        rig.order.append(f'status:{status}')
+        rig.status_writes.append(status)
+
+    monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value='in-progress'))
+    monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock(side_effect=_set_task_status))
+    monkeypatch.setattr(harness.git_ops, 'release_lane_for_terminal_task', AsyncMock(return_value=True))
+    return rig
+
+
+@pytest.fixture
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
+    return _make_rig(tmp_path, monkeypatch)
+
+
+@contextmanager
+def _no_terminal_write(rig: _Rig) -> Iterator[None]:
+    yield
+    assert not {'done', 'cancelled'} & set(rig.status_writes), rig.status_writes
+
+
+async def _value_is_exactly_one(sem: asyncio.Semaphore) -> bool:
+    if sem.locked():
+        return False
+    await sem.acquire()
+    try:
+        return sem.locked()
+    finally:
+        sem.release()
+
+
+@virtual_clock_test
+async def test_a_soft_cancel_clears_the_slot_after_the_retry_status_is_written(rig: _Rig):
+    try:
+        with _no_terminal_write(rig):
+            slot, sem, _ = await rig.launch(_honours_soft_cancel(rig))
+
+            result = await rig.evict()
+
+            assert result.evicted is True
+            assert result.target is EvictionTarget.RETRY
+            assert result.cleared_by is EvictionStage.SOFT
+            assert rig.order[:2] == ['status:pending', 'cancelled']
+            assert slot.done()
+            assert not rig.scheduler.lock_table.is_held(TID)
+            assert await _value_is_exactly_one(sem)
+            assert not rig.harness.is_workflow_active(TID)
+            [event] = rig.emitted(EventType.workflow_idle_evicted)
+            assert event.kwargs['task_id'] == TID
+            data = event.kwargs['data']
+            assert data['cause'] == 'idle_eviction'
+            assert data['target'] == 'pending'
+            assert data['cleared_by'] == 'soft'
+            assert data['modules'] == ['lib']
+            assert data['culprit']
+            assert data['idle_secs'] == IDLE_SECS
+            assert rig.queue.get_by_task(TID, status='pending') == []
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_a_slot_ignoring_the_soft_cancel_is_hard_cancelled_with_the_eviction_cause(rig: _Rig):
+    try:
+        with _no_terminal_write(rig):
+            slot, sem, _ = await rig.launch(_ignores_soft_cancel)
+
+            result = await rig.evict()
+
+            assert result.cleared_by is EvictionStage.HARD
+            assert slot.done()
+            assert await _value_is_exactly_one(sem)
+            assert [(r.task_id, r.block_reason) for r in rig.reports] == [(TID, 'idle_eviction')]
+            assert rig.wedged_l1s() == []
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_a_slot_ignoring_every_cancel_is_force_released_with_one_wedged_l1(rig: _Rig):
+    try:
+        with _no_terminal_write(rig):
+            slot, sem, workflow = await rig.launch(_ignores_every_cancel)
+
+            result = await rig.evict()
+
+            assert result.cleared_by is EvictionStage.FORCED
+            assert not slot.done(), 'the slot is still wedged: the eviction released it'
+            assert not rig.scheduler.lock_table.is_held(TID)
+            assert await _value_is_exactly_one(sem)
+            assert not rig.harness.is_workflow_active(TID)
+            rig.harness.git_ops.release_lane_for_terminal_task.assert_awaited_once_with(TID)
+            [l1] = rig.wedged_l1s()
+            assert l1.level == 1
+            assert l1.detail.startswith('Culprit: ')
+
+            workflow.release.set()
+            await asyncio.wait({slot}, timeout=BARRIER)
+            assert slot.done()
+            assert await _value_is_exactly_one(sem), 'the zombie released the slot a second time'
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_an_idle_hold_writes_infra_hold_and_files_one_deduped_l1(rig: _Rig):
+    try:
+        with _no_terminal_write(rig):
+            await rig.launch(_honours_soft_cancel(rig))
+            result = await rig.evict(EvictionTarget.HOLD)
+
+            assert result.cleared_by is EvictionStage.SOFT
+            assert rig.status_writes == ['infra-hold']
+            assert len(rig.wedged_l1s()) == 1
+
+            await rig.launch(_honours_soft_cancel(rig))
+            again = await rig.evict(EvictionTarget.HOLD)
+
+            assert again.evicted is True
+            assert len(rig.wedged_l1s()) == 1
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_no_live_workflow_is_refused(rig: _Rig):
+    result = await rig.evict()
+
+    assert result.evicted is False
+    assert result.refusal is EvictionRefusal.NO_LIVE_WORKFLOW
+    assert rig.status_writes == []
+    assert rig.emitted(EventType.workflow_idle_evicted) == []
+
+
+@virtual_clock_test
+async def test_a_row_not_in_progress_is_refused_untouched(rig: _Rig, monkeypatch: pytest.MonkeyPatch):
+    try:
+        _, _, workflow = await rig.launch(_honours_soft_cancel(rig))
+        monkeypatch.setattr(rig.scheduler, 'get_status', AsyncMock(return_value='merge-deferred'))
+
+        result = await rig.evict()
+
+        assert result.refusal is EvictionRefusal.STATUS_NOT_IN_PROGRESS
+        assert result.observed_status == 'merge-deferred'
+        assert rig.status_writes == []
+        assert workflow.cancel_event is not None and not workflow.cancel_event.is_set()
+        assert rig.harness.is_workflow_active(TID)
+        assert rig.emitted(EventType.workflow_idle_evicted) == []
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_a_rejected_status_write_cancels_nothing(rig: _Rig, monkeypatch: pytest.MonkeyPatch):
+    try:
+        _, _, workflow = await rig.launch(_honours_soft_cancel(rig))
+        monkeypatch.setattr(
+            rig.scheduler, 'set_task_status',
+            AsyncMock(side_effect=SetTaskStatusRejected(TID, 'terminal_exit', 'raw')),
+        )
+
+        result = await rig.evict()
+
+        assert result.refusal is EvictionRefusal.STATUS_WRITE_REJECTED
+        assert workflow.cancel_event is not None and not workflow.cancel_event.is_set()
+        assert rig.harness.is_workflow_active(TID)
+        assert rig.emitted(EventType.workflow_idle_evicted) == []
+        assert not rig.scheduler.blocked_writes_suppressed(TID)
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_blocked_writes_are_suppressed_only_while_the_kill_window_is_open(rig: _Rig):
+    try:
+        _, _, workflow = await rig.launch(_honours_soft_cancel(rig))
+        assert not rig.scheduler.blocked_writes_suppressed(TID)
+
+        await rig.evict()
+
+        assert workflow.suppressed_in_kill_window is True
+        assert not rig.scheduler.blocked_writes_suppressed(TID)
+    finally:
+        await rig.retire()
