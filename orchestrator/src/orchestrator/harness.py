@@ -12977,13 +12977,17 @@ class Harness:
             self.scheduler, self.git_ops, self.config,
         )
         # Marks a parked carrier done when its unawaited request lands (task
-        # 13019). Its delivered checks are armed as the landed-outbox reconcile's are.
+        # 13019). It holds the live delivered_checks sub-model and reads it at
+        # settle time, so a config reload reaches it as it reaches the
+        # landed-outbox reconciles, which read their guards per call.
         carrier_closer = CarrierLandingCloser(
             tasks=self.scheduler,
             git_ops=self.git_ops,
             escalations=self._escalation_queue,
+            provenance_conflict_sink=self._provenance_conflict_sink,
             schedule=self._schedule_coro_threadsafe,
-            **self._landed_reconcile_guards(),
+            project_root=str(self.config.project_root),
+            delivered_checks=self.config.delivered_checks,
         )
 
         self._merge_worker = SpeculativeMergeWorker(

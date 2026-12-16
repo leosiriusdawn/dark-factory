@@ -40,6 +40,7 @@ from orchestrator.scheduler import StaleEvidenceRejection
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
+    from orchestrator.config import DeliveredChecksConfig
     from orchestrator.git_ops import GitOps
 
 logger = logging.getLogger(__name__)
@@ -95,9 +96,11 @@ class CarrierLandingCloser:
       ``provenance_unattributed`` escalation, and the task stays parked.
 
     After a done-write the task's landed-outbox row is consumed. The
-    delivered-checks gate is armed only when *project_root* and
-    *check_timeout_secs* are given and *delivered_checks_enabled* is True,
-    the same rule ``merge_lane/worker.py::reconcile_landed_row`` uses.
+    delivered-checks gate is armed while *delivered_checks* is given,
+    *project_root* is given and ``delivered_checks.enabled`` is true, the
+    rule ``merge_lane/worker.py::reconcile_landed_row`` uses. Both
+    ``enabled`` and ``check_timeout_secs`` are read at settle time from the
+    live config sub-model, so a hot reload of either reaches a running closer.
     """
 
     tasks: CarrierTasks
@@ -107,8 +110,7 @@ class CarrierLandingCloser:
     schedule: ScheduleCoro
     consume_landed_row: Callable[[str], None] = MergeProvenance.consume
     project_root: str | Path | None = None
-    check_timeout_secs: float | None = None
-    delivered_checks_enabled: bool = True
+    delivered_checks: DeliveredChecksConfig | None = None
 
     def note_unawaited_landing(self, landing: UnawaitedLanding) -> None:
         """Schedule :meth:`settle` for *landing*. Called from a done-callback, so it never raises."""
@@ -197,18 +199,16 @@ class CarrierLandingCloser:
         checks are unknown, and a hollow done is the failure the gate exists
         to stop.
         """
-        if (
-            not self.delivered_checks_enabled
-            or self.project_root is None
-            or self.check_timeout_secs is None
-        ):
+        checks = self.delivered_checks
+        if checks is None or self.project_root is None or not checks.enabled:
             return False
         if task is None:
             return True
         block = await gate_mark_done_on_delivered_checks(
             tid, metadata,
             project_root=self.project_root,
-            check_timeout_secs=self.check_timeout_secs,
+            check_timeout_secs=checks.check_timeout_secs,
+            enabled=checks.enabled,
             site=GATE_SOURCE,
             git_ops=self.git_ops,
             log=logger,
