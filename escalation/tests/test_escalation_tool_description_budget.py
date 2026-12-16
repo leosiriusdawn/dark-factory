@@ -49,7 +49,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'halt_scheduler': 1000,
         'merge_cancel': 5250,
         'merge_relane': 2750,
-        'merge_request': 12250,
+        'merge_request': 4500,
         'merge_status': 1500,
         'promote_to_l2': 12500,
         'release_warm_worktree': 2000,
