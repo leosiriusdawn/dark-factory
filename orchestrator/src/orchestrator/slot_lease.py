@@ -7,10 +7,13 @@ both go through the same exactly-once path. :class:`SlotLease` makes the
 two idempotent together, so the three ways a slot ends cannot end it twice: the
 run loop's put-back of a slot it never started
 (``orchestrator/src/orchestrator/harness.py::Harness._put_back_if_reserve_holds``),
-``Harness._run_slot``'s ``finally`` (the normal path), and the terminal-status
-watcher's force-release of a slot whose task row is already terminal but whose
-coroutine never ended after its hard-cancel
-(``orchestrator/src/orchestrator/harness.py::Harness._force_release_wedged_slot``).
+``Harness._run_slot``'s ``finally`` (the normal path), and the force-release
+of a slot whose coroutine will not end
+(``orchestrator/src/orchestrator/harness.py::Harness._force_release_slot``).
+Two callers force-release: the terminal-status watcher, for a task row already
+terminal whose workflow ignored its hard-cancel
+(``Harness._force_release_wedged_slot``), and the last stage of
+``Harness.evict_workflow`` (task 5153).
 A second ``sem.release()`` would silently widen ``max_concurrent_tasks`` for the
 rest of the run; a second ``scheduler.release`` after a re-dispatch would drop
 the new dispatch's locks. :meth:`SlotLease.wait_released` is the slot-ended

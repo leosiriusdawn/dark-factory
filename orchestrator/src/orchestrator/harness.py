@@ -15707,24 +15707,19 @@ class Harness:
         never ended after its hard-cancel.
 
         The watcher calls this only for rows in ``TERMINAL_STATUSES``, so no
-        live work is ever unlocked.  The coroutine is left running, holding
-        nothing: once its slot is unregistered its ``finally`` no longer acts
-        on the task, and its lease releases at most once.  Same order as that
-        ``finally``: unregister, release, then reconcile the claimant lease,
-        whose lock orders that reconcile before a re-dispatch's stamp.  Loud by INV-11:
+        live work is ever unlocked.  The release itself is
+        :meth:`_force_release_slot`.  Loud by INV-11:
         an ERROR, a ``workflow_slot_force_released`` event and one deduped
         ``workflow_slot_wedged`` L1 naming the await that holds the slot.
         """
-        lease = self._slot_lease_registry().get(task_id)
         slot_task = self._workflow_slot_tasks.get(task_id)
-        if lease is None or slot_task is None or slot_task.done():
+        if slot_task is None or slot_task.done():
             return
-        modules = sorted(self._modules_locked_by(task_id))
         stuck = suspended_slot_tasks(slot_task)
-        self._force_released_slot_tasks().add(slot_task)
-        self._unregister_slot(task_id)
-        lease.release(requeued=False)
-        await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
+        released = await self._force_release_slot(task_id, requeued=False)
+        if released is None:
+            return
+        modules = list(released)
         blamed = culprit(stuck)
         logger.error(
             'Terminal-status watcher: workflow for %s task %s never ended %d polls '
@@ -15739,6 +15734,31 @@ class Harness:
                 data={'status': status, 'polls': polls, 'modules': modules},
             )
         self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
+
+    async def _force_release_slot(self, task_id: str, *, requeued: bool) -> tuple[str, ...] | None:
+        """Release a live slot's locks, permit and warm lane without its coroutine ending; its sorted modules, or None.
+
+        None when no lease or slot task is registered, or the slot task is
+        done. The coroutine is left running, holding nothing: once its slot is
+        unregistered its ``finally`` no longer acts on the task, and its lease
+        releases at most once. Same order as that ``finally``: unregister,
+        release, then reconcile the claimant lease, whose lock orders that
+        reconcile before a re-dispatch's stamp. Last, the lane the task id
+        holds is released by the in-memory map, since the ``run()`` that would
+        release it may never finish. Callers: ``_force_release_wedged_slot``
+        and ``evict_workflow``'s last stage.
+        """
+        lease = self._slot_lease_registry().get(task_id)
+        slot_task = self._workflow_slot_tasks.get(task_id)
+        if lease is None or slot_task is None or slot_task.done():
+            return None
+        modules = tuple(sorted(self._modules_locked_by(task_id)))
+        self._force_released_slot_tasks().add(slot_task)
+        self._unregister_slot(task_id)
+        lease.release(requeued=requeued)
+        await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
+        await self.git_ops.release_lane_for_terminal_task(task_id)
+        return modules
 
     # How long the force-release backstop, the startup step and the stranded
     # sweep wait for a claimant lease reconcile before moving on. The lease bounds each row call
