@@ -16,6 +16,14 @@
 Nothing here reads the lock table, the register or the task store: the
 scheduler passes in what each call needs, and the escalation queue is reached
 only through the callables a :class:`StormEscapes` is built with.
+
+INV-15 (c), dropped (plans/start-on-queued-work-prd.md 5.8): the stores here,
+:class:`RememberedRefusals`, :class:`RequeueStreaks`, :class:`StormEscapes`
+and :class:`RefusalStreakPause`, and the scheduler's per-task last-refusal
+map (``scheduler.py::Scheduler._queued_work_refusals``), are dropped at a
+restart: the set is tried once more and a streak starts again.  Owners: task
+12588 (T4) and task 12589 (T5).  An open storm-escape or pause escalation is
+closed at start-up by ``resolve_orphaned`` (task 12881).
 """
 
 from __future__ import annotations

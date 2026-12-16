@@ -21,6 +21,7 @@ from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.queue import EscalationQueue
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.module_charter import derive_modules
@@ -35,6 +36,13 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.real_dispatch_row_refresh, pytest
 
 _T0 = datetime(2026, 12, 14, 6, 0, tzinfo=UTC)
 _LOCK_DEPTH = 2
+
+
+#: The attempt a test's restored hold of each kind is (recovered_merge_holds.py's owners name it).
+_ORIGIN_OF_KIND: dict[RestoredHoldKind, AttemptOrigin] = {
+    RestoredHoldKind.RECOVERED_REQUEST: AttemptOrigin.RECOVERED_REQUEST,
+    RestoredHoldKind.WAITING_FOR_START: AttemptOrigin.REJOIN_STAMP,
+}
 
 
 def _row(
@@ -86,6 +94,7 @@ class _Rig(NamedTuple):
     ) -> frozenset[str]:
         acquisition = self.scheduler.restore_hold(
             tid, sorted(self.keys(tid)), reason='rejoin_stamp', kind=kind,
+            attempt_origin=_ORIGIN_OF_KIND[kind],
             waiting_since=_T0 if kind.waits_for_start else None,
         )
         assert acquisition.contested == ()

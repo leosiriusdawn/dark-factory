@@ -5,6 +5,13 @@ edges that record what each start is built on
 (plans/start-on-queued-work-prd.md section 5.1).  The table holds no event
 store. The Scheduler owns the only instance and emits every lock and park
 event from these methods' return values.
+
+INV-15 (a), restored (plans/start-on-queued-work-prd.md 5.8): the edges of
+live attempts are restored from the stack-base ledger, not kept here across a
+restart.  A pending task's edges are read from its branch's recorded base, at
+its next start (``queued_work_later_start.py``) and at merge entry
+(``queued_work_settle.py``); the claim records them afresh.  Test: row 34,
+``orchestrator/tests/test_restart_start_on_queued_work.py::TestRow34RestartWhileWorking``.
 """
 
 from __future__ import annotations

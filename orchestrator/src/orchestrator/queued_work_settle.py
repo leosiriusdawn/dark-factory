@@ -96,6 +96,7 @@ __all__ = [
     'classify_settle_entry',
     'close_settle_alarms',
     'read_settle_entry',
+    'recorded_landings',
     'wait_for_change_or_timeout',
 ]
 
@@ -277,7 +278,7 @@ def built_on_start(rows: DispatchedRows, task_id: str, base: str | None) -> Buil
     return None
 
 
-def _landings(rows: LandingRows, task_id: str) -> tuple[RecordedLanding, ...]:
+def recorded_landings(rows: LandingRows, task_id: str) -> tuple[RecordedLanding, ...]:
     """The edge task's latest landing across runs; raises when the read fails, so a failure is never "not landed"."""
     row = rows.latest_merge_finalized(task_id=task_id, cross_run=True, fire_safe=False)
     if row is None or row.get('state') not in _LANDING_STATES:
@@ -300,7 +301,7 @@ async def _answer_one(
     built_at: int,
 ) -> EdgeAnswer:
     try:
-        recorded = _landings(landings, edge.task)
+        recorded = recorded_landings(landings, edge.task)
     except Exception as exc:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=f'the landings of task {edge.task} are unreadable: {exc}')
     verdict = await answer_landed_question(git_ops, tip=edge.tip, start=start, landings=recorded)

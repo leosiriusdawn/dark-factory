@@ -29,6 +29,7 @@ from _scheduler_owner import Schedulers
 from _stacked_repo import commit_files, git, make_repo, rev_parse
 from escalation.queue import EscalationQueue
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import (
     EarlyStartConfig,
     GitConfig,
@@ -158,7 +159,8 @@ class LaunchRig:
         """*task_id* holds *files*, has committed *commits* on its branch, and has a live merge request.
 
         With *workflow* it is dispatched through the claim; without, its hold
-        is a recovered request's, restored as recovery restores it.
+        is a recovered request's, restored as recovery restores it.  Empty
+        *commits* commit nothing: after a restart the branch is already there.
         """
         row = running(task_id, *files, dependencies=dependencies)
         if workflow:
@@ -168,9 +170,11 @@ class LaunchRig:
         else:
             taken = self.scheduler.restore_hold(
                 task_id, list(files), reason='test', kind=RestoredHoldKind.RECOVERED_REQUEST,
+                attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
             )
             assert taken.acquired, taken
-        await self.commit(task_id, commits)
+        if commits:
+            await self.commit(task_id, commits)
         self.queued[task_id] = row
         return self.open_request(task_id)
 
@@ -222,9 +226,16 @@ async def build_launch_rig(
     *,
     settle_poll_secs: float = 300.0,
     refusal_streak_pause: int = 5,
+    git_ops: GitOps | None = None,
 ) -> LaunchRig:
-    """A harness whose scheduler, git, events and escalations are real, on a fresh repository."""
-    git_ops = await make_repo(tmp_path / 'repo')
+    """A harness whose scheduler, git, events and escalations are real, on a fresh repository.
+
+    With *git_ops*, the harness runs over that repository instead: a second
+    rig on the same *tmp_path* and *git_ops* is a restart, with a fresh
+    Scheduler over the same repository, event store and escalation queue.
+    """
+    if git_ops is None:
+        git_ops = await make_repo(tmp_path / 'repo')
     config = rig_config(
         git_ops.project_root,
         early_start=EarlyStartConfig(

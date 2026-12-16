@@ -8582,7 +8582,9 @@ class Scheduler:
         """
         leftover = self._attempts.current(task_id)
         if leftover is not None:
-            logger.warning(
+            # A waiting restored hold's working attempt is the expected rejoin start.
+            logger.log(
+                logging.INFO if self._waits_for_start(task_id) else logging.WARNING,
                 'Task %s claimed while its attempt %r is still live; ending it: a dispatch '
                 'ends a restored hold for good',
                 task_id, leftover,
@@ -8671,6 +8673,8 @@ class Scheduler:
         if restored_hold is not None:
             self._restored_holds[task_id] = restored_hold.unclaimed()
         self._end_live_attempt(task_id)
+        if self._waits_for_start(task_id):
+            self._renew_stamp_attempt(task_id)
         return withdrawn
 
     def put_back(self, task_id: str, restored_hold: RestoredHold | None) -> None:
@@ -9419,7 +9423,7 @@ class Scheduler:
 
     def restore_hold(
         self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
-        waiting_since: datetime | None = None,
+        attempt_origin: AttemptOrigin, waiting_since: datetime | None = None,
     ) -> UncontestedAcquisition:
         """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
 
@@ -9433,13 +9437,26 @@ class Scheduler:
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
         A *kind* that waits for a start needs *waiting_since*, any other kind
         refuses one; an invalid pair raises before any key is taken.
+
+        The hold is an attempt of origin *attempt_origin*, created BEFORE its keys are counted, so the count reads the requester
+        in the column its attempt state picks: a sealed requester does not
+        count a sealed holder (plans/start-on-queued-work-prd.md 5.1, 5.8).
+        That attempt is ended again when nothing was taken.
         """
         restored_hold = RestoredHold(kind, waiting_since=waiting_since)
-        result = self.lock_table.acquire_uncontested(task_id, modules)
+        created: AttemptId | None = None
+        if self._attempts.current(task_id) is None:
+            created = self._attempts.create(task_id, attempt_origin)
+        try:
+            result = self.lock_table.acquire_uncontested(task_id, modules)
+        except BaseException:
+            if created is not None:
+                self._attempts.end(created)
+            raise
+        if not result.acquired and created is not None:
+            self._attempts.end(created)
         if result.acquired:
             self._restored_holds[task_id] = restored_hold
-            if kind is RestoredHoldKind.RECOVERED_REQUEST and self._attempts.current(task_id) is None:
-                self._attempts.create(task_id, AttemptOrigin.RECOVERED_REQUEST)
             self._emit_lock_event(
                 EventType.lock_acquired,
                 task_id=task_id,
@@ -9457,7 +9474,14 @@ class Scheduler:
         note_request_opened(self._attempts, task_id, self._request_holder(task_id))
 
     def merge_request_closed(self, task_id: str) -> None:
-        """*task_id*'s merge request was answered: a workflow works again, any other holder's attempt ends."""
+        """*task_id*'s merge request was answered: a workflow works again, any other holder's attempt ends.
+
+        A restored hold that waits for a start keeps its attempt: that attempt
+        is the rejoin stamp's, not the closed request's, whichever of the close
+        and :meth:`mark_restored_hold_waiting` came first.
+        """
+        if self._waits_for_start(task_id):
+            return
         note_request_closed(self._attempts, task_id, has_workflow=self.is_dispatched(task_id))
 
     def _request_holder(self, task_id: str) -> RequestHolder:
@@ -9484,7 +9508,19 @@ class Scheduler:
         if restored_hold is None:
             return False
         self._restored_holds[task_id] = restored_hold.waiting(since)
+        if restored_hold.under_claim is None:
+            self._renew_stamp_attempt(task_id)
         return True
+
+    def _renew_stamp_attempt(self, task_id: str) -> None:
+        """Make *task_id*'s live attempt a working REJOIN_STAMP one: its waiting hold is owed a start, not a merge (PRD 5.8).
+
+        Ends any other live attempt first. Callers: :meth:`mark_restored_hold_waiting`,
+        and :meth:`_unclaim` for a refused claim over a waiting hold. A hold under
+        an unconfirmed claim keeps the claim's attempt; the refusal renews it.
+        """
+        self._end_live_attempt(task_id)
+        self._attempts.create(task_id, AttemptOrigin.REJOIN_STAMP)
 
     def release_restored_hold(self, task_id: str) -> bool:
         """End *task_id*'s restored hold through :meth:`release`; False, releasing nothing, once superseded or under a claim."""
@@ -9702,7 +9738,8 @@ class Scheduler:
         (:meth:`record_requeue`) breaks the row; the starts between these
         requeues do not.
         Callers: this file's widening refused only by sealed attempts
-        (:meth:`handle_blast_radius_expansion`), T5's abandon and T6's return.
+        (:meth:`handle_blast_radius_expansion`), T5's abandon, T6's return
+        and T7's later start (``harness.py::Harness._ask_later_start``).
         """
         self._storm_escapes.note(task_id, self.config.early_start.requeue_streak_alert)
 
