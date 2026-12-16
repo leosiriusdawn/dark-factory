@@ -19,6 +19,12 @@
         "count": 7
       },
       {
+        "mutation_class": "bash_git_mutation",
+        "phase": "post_resume",
+        "outcome": "ok",
+        "count": 4
+      },
+      {
         "mutation_class": "escalation_annotate",
         "phase": "post_resume",
         "outcome": "ok",
@@ -4444,6 +4450,22 @@
         "action": "close_only",
         "resolution": "Verified via get_task(3387) and get_task(3223): the requested fix is already applied. Task 3387's `dependencies` field is `[3223]` (set as of updatedAt 2026-08-01T02:18:21.890Z, before this escalation's 02:26:11Z timestamp) \u2014 the architect evidently used the available mcp__fused-memory__add_dependency tool directly as a fallback since plan-tools (report_blocking_dependency) never connected, then filed this escalation as an audit trail rather than a pending request. Task 3223 is still status=pending (not yet merged to main), so 3387 correctly stays gated behind it. No further action needed; closing as already-resolved.",
         "resolved_by": "escalation-watcher-auto"
+      }
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_012ir1fiyMC3ybXJc3SLFsz6",
+      "session_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1",
+      "path": "/home/leo/.claude/projects/-home-leo-src-dark-factory/7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1.jsonl",
+      "cwd": "/home/leo/src/dark-factory",
+      "timestamp": "2026-07-29T10:01:52.862Z",
+      "phase": "post_resume",
+      "tool": "Bash",
+      "mutation_class": "bash_git_mutation",
+      "chartered": false,
+      "outcome": "ok",
+      "input": {
+        "command": "git worktree remove --force .worktrees/_merge-38e36e4b 2>&1; echo \"exit=$?\"; git worktree list | grep 38e36e4b || echo \"removed, no longer listed\"",
+        "description": "Remove the leaked, superseded merge worktree"
       }
     },
     {
@@ -10628,6 +10650,22 @@
         "action": "close_only",
         "resolution": "Fixed directly, not just triaged. Root cause confirmed via independent git evidence (task/5392 has no active workflow, so nothing to resume): task 5392's metadata.files predated the branch's own harness-layout test-consolidation commits. git ls-tree task/5392 confirms the 3 flat test paths in metadata.files no longer exist on the branch tip (superseded by tests/harness_fn/ and tests/harness_syntax/ nesting) and every plan.files path does exist; git log --oneline task/5392 -- crates/reify-eval/Cargo.toml shows zero commits from this task's own history touching that file, confirming its presence in metadata.files was spurious. Corrected metadata.files to the verified-real (plan.files) set via update_task, readback-confirmed. This mirrors the task-5196 precedent and falls within the already-tracked dark-factory \"plan.files/metadata.files divergence class\" program (DF 2505/2868/2874 done; 3580/3260/3263 still open for other writer paths) \u2014 no new DF task filed since this specific instance is now resolved and existing open tasks already cover the class of writer-path bugs. Task 5392 itself is unaffected otherwise: status/claimant/dependencies untouched, will redispatch normally.",
         "resolved_by": "orchestrator-escalation-watcher-auto"
+      }
+    },
+    {
+      "entry_id": "0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01LRWrqxb6KcrVTC4H4fra7j",
+      "session_id": "0686c1e7-7547-47b2-9c1d-e611cbc83517",
+      "path": "/home/leo/.claude/projects/-home-leo-src-reify/0686c1e7-7547-47b2-9c1d-e611cbc83517.jsonl",
+      "cwd": "/home/leo/src/reify",
+      "timestamp": "2026-07-30T17:23:22.497Z",
+      "phase": "post_resume",
+      "tool": "Bash",
+      "mutation_class": "bash_git_mutation",
+      "chartered": false,
+      "outcome": "ok",
+      "input": {
+        "command": "ls /home/leo/src/ | grep -i scratch; echo \"---\"; git worktree add /home/leo/src/reify-scratch-5632 task/5632 2>&1",
+        "description": "Create a temporary sibling worktree for task/5632 to submit a merge request"
       }
     },
     {
@@ -18643,6 +18681,36 @@
         "worktree": "/home/leo/src/warm-lanes/worktrees/_lane-4",
         "description": "Sweep last 3 'error' in X guards onto describeRpcFailure (gui smoke drivers) \u2014 genuine complete work, stranded 3x (esc-5902-1/5916-1/5929-1), submitting for automated rebase+verify+merge",
         "wait_secs": 30
+      }
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01716zMqMYwAgDNn5aN6AjmL",
+      "session_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c",
+      "path": "/home/leo/.claude/projects/-home-leo-src-reify/8e1094e4-2c1f-4898-91e5-3f90725e388c.jsonl",
+      "cwd": "/home/leo/src/reify",
+      "timestamp": "2026-08-02T03:19:26.789Z",
+      "phase": "post_resume",
+      "tool": "Bash",
+      "mutation_class": "bash_git_mutation",
+      "chartered": false,
+      "outcome": "ok",
+      "input": {
+        "command": "git worktree add /home/leo/src/warm-lanes/personal/unblock-5933 task/5933 2>&1"
+      }
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_0175c3n8HkEjfgA3FGNw28MD",
+      "session_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c",
+      "path": "/home/leo/.claude/projects/-home-leo-src-reify/8e1094e4-2c1f-4898-91e5-3f90725e388c.jsonl",
+      "cwd": "/home/leo/src/reify",
+      "timestamp": "2026-08-02T03:19:30.919Z",
+      "phase": "post_resume",
+      "tool": "Bash",
+      "mutation_class": "bash_git_mutation",
+      "chartered": false,
+      "outcome": "ok",
+      "input": {
+        "command": "for t in 5727 5858 5583 5357 5885; do\n  echo \"=== $t ===\"\n  git worktree add /home/leo/src/warm-lanes/personal/unblock-$t task/$t 2>&1\ndone"
       }
     },
     {

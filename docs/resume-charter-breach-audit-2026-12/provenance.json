@@ -1,15 +1,15 @@
 {
   "sweep": "resume-charter-breach-audit",
   "task_id": "3992",
-  "measured_at": "2026-12-16T10:51:15Z",
+  "measured_at": "2026-12-16T12:56:21Z",
   "branch": "task/3992",
   "branch_base_sha": "ce531604bf07c139a4b31fd7e7bf5667bd0b6791",
   "script_path": "scripts/audit_resume_charter_breaches.py",
-  "script_blob_sha": "0a63d784b687fbae82b15be046db38a487494675",
-  "script_commit_subject": "feat(3992): census CLI with text and JSON renderers",
+  "script_blob_sha": "841470d2ef23b4ca37da208f32ac299e23e6e47e",
+  "script_commit_subject": "fix(3992): resolve the unclassified MCP names the corpus turned up",
   "script_pin_note": "The script is pinned by its git blob sha (`git hash-object scripts/audit_resume_charter_breaches.py`), not by the measuring commit's sha: the harness rebases task branches before merge, which re-mints every branch commit sha, while a blob sha survives unchanged. The measuring commit is the one with the subject above.",
   "interpreter": "the worktree .venv (CPython 3.13.9, from `uv run --project shared`)",
-  "what_this_run_touched": "Repo: only this directory, the census script and its test, and the 3992 row of plans/resume-charter-loss-remediation-prd.md. The census opened no database and mutated nothing; it read transcripts and wrote stdout. Separately, one read-only probe (sqlite mode=ro, PRAGMA table_info) of /home/leo/src/dark-factory/data/orchestrator/runs.db confirmed the invocations table has no resumed, session_id or sysprompt_sha column (19 columns, 2026-12-16 ~11:03Z). No task, ticket, memory or escalation was written by the measurement.",
+  "what_this_run_touched": "Repo: only this directory, the census script and its test, and the 3992 row of plans/resume-charter-loss-remediation-prd.md. The census opened no database and mutated nothing; it read transcripts and wrote stdout. The git blind-spot probe (throwaway, uncommitted) read the same transcripts and wrote stdout. Separately, at the first measurement, one read-only probe (sqlite mode=ro, PRAGMA table_info) of /home/leo/src/dark-factory/data/orchestrator/runs.db confirmed the invocations table has no resumed, session_id or sysprompt_sha column (19 columns, 2026-12-16 ~11:03Z). No task, ticket, memory or escalation was written by either measurement.",
   "corpus": {
     "root": "/home/leo/.claude/projects",
     "cwd_prefixes": [
@@ -30,15 +30,15 @@
     "window": {
       "purpose": "recommended audit population; frozen as population.json",
       "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-07-27 --until 2026-08-10 --cwd-prefix /home/leo/src --json > /tmp/3992-window.json",
-      "wall_clock": "3m57s",
-      "output_sha256": "a2347b0654c35940c808e7d05bbacfe84e9f76efaf55e4e7ea9fabea98f1fe6d",
+      "wall_clock": "1m13s (re-run on a warm page cache, concurrent with the all-time run; the first corrected run took 2m34s with three other walks in flight)",
+      "output_sha256": "034d4255a3d197d3bb7ffc3a65476d01845beebbbf86fcaccc5771c1dcad5f62",
       "counts": {
         "rotations_scanned": 197,
         "resumed_rotations": 118,
         "breached_rotations": 14,
-        "roster_entries": 1308,
+        "roster_entries": 1312,
         "pre_resume_calls": 893,
-        "tier_a_calls": 42,
+        "tier_a_calls": 46,
         "tier_b_calls": 373,
         "unreadable": 0
       }
@@ -56,18 +56,20 @@
         "tier_b_calls": 68,
         "unreadable": 0
       },
-      "reading": "No Tier A call. 68 Tier B calls in 8 rotations (6 reify, 2 dark-factory). Rotations c92f63bf and 8f0226f7 resumed on 2026-08-10 before Fix A merged (03ff70c5dd, 2026-08-10 19:13:24Z) and are also in the window. Whether a resume after the merge ran charter-less depends on when each orchestrator restarted onto Fix A, which the transcripts do not record."
+      "reading": "No Tier A call. 68 Tier B calls in 8 rotations (6 reify, 2 dark-factory). Rotations c92f63bf and 8f0226f7 resumed on 2026-08-10 before Fix A merged (03ff70c5dd, 2026-08-10 19:13:24Z) and are also in the window. Whether a resume after the merge ran charter-less depends on when each orchestrator restarted onto Fix A, which the transcripts do not record.",
+      "wall_clock": "30s (after the window run, concurrent with the all-time run)",
+      "output_sha256": "4352de71e7ad3ad443d31a8078589f8619a1aa758bd8fd8188f94a23860f94d6"
     },
     "all_time": {
       "purpose": "counts for the tail-walk decision",
       "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-04-01 --until 2026-12-16 --cwd-prefix /home/leo/src --json > /tmp/3992-alltime.json",
       "counts": {
-        "rotations_scanned": 6187,
+        "rotations_scanned": 6188,
         "resumed_rotations": 1956,
-        "breached_rotations": 314,
-        "roster_entries": 13294,
-        "pre_resume_calls": 9951,
-        "tier_a_calls": 736,
+        "breached_rotations": 331,
+        "roster_entries": 13407,
+        "pre_resume_calls": 9955,
+        "tier_a_calls": 845,
         "tier_b_calls": 2607,
         "unreadable": 0,
         "by_class": [
@@ -75,13 +77,13 @@
             "mutation_class": "bash_git_mutation",
             "phase": "post_resume",
             "outcome": "error",
-            "count": 40
+            "count": 47
           },
           {
             "mutation_class": "bash_git_mutation",
             "phase": "post_resume",
             "outcome": "ok",
-            "count": 33
+            "count": 85
           },
           {
             "mutation_class": "bash_git_mutation",
@@ -141,7 +143,7 @@
             "mutation_class": "escalation_promote",
             "phase": "pre_resume",
             "outcome": "ok",
-            "count": 5641
+            "count": 5644
           },
           {
             "mutation_class": "escalation_resolve",
@@ -165,7 +167,7 @@
             "mutation_class": "escalation_resolve",
             "phase": "pre_resume",
             "outcome": "ok",
-            "count": 2654
+            "count": 2655
           },
           {
             "mutation_class": "file_edit",
@@ -178,6 +180,18 @@
             "phase": "pre_resume",
             "outcome": "error",
             "count": 1
+          },
+          {
+            "mutation_class": "graph_write",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 1
+          },
+          {
+            "mutation_class": "graph_write",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 21
           },
           {
             "mutation_class": "memory_write",
@@ -198,6 +212,12 @@
             "count": 103
           },
           {
+            "mutation_class": "reconciliation",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 18
+          },
+          {
             "mutation_class": "scheduler",
             "phase": "post_resume",
             "outcome": "error",
@@ -208,6 +228,12 @@
             "phase": "post_resume",
             "outcome": "ok",
             "count": 12
+          },
+          {
+            "mutation_class": "task_create",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 1
           },
           {
             "mutation_class": "task_dependency",
@@ -249,7 +275,7 @@
             "mutation_class": "task_update",
             "phase": "post_resume",
             "outcome": "ok",
-            "count": 59
+            "count": 65
           },
           {
             "mutation_class": "task_update",
@@ -312,6 +338,12 @@
             "count": 31
           },
           {
+            "mutation_class": "warm_worktree",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 3
+          },
+          {
             "mutation_class": "workflow_release",
             "phase": "post_resume",
             "outcome": "ok",
@@ -323,33 +355,38 @@
         },
         "first_session_date": "2026-05-16",
         "tier_a_split": {
-          "before_window_2026_05_16_to_2026_07_26": 694,
-          "in_window": 42,
+          "before_window_2026_05_16_to_2026_07_26": 799,
+          "in_window": 46,
           "after_2026_08_10": 0,
-          "before_window_breached_rotations": 300,
+          "before_window_breached_rotations": 317,
           "before_window_by_class": {
             "file_edit": 249,
+            "bash_git_mutation": 121,
             "merge": 96,
             "task_status": 81,
             "memory_write": 76,
-            "bash_git_mutation": 66,
             "ticket_resolve": 55,
             "ticket_submit": 54,
+            "graph_write": 22,
+            "reconciliation": 18,
             "scheduler": 13,
+            "task_update": 6,
             "escalation_file": 3,
+            "warm_worktree": 3,
+            "task_create": 1,
             "workflow_release": 1
           },
           "before_window_by_month": {
-            "2026-05": 53,
-            "2026-06": 120,
-            "2026-07": 521
+            "2026-05": 55,
+            "2026-06": 130,
+            "2026-07": 614
           },
           "before_window_by_project": {
-            "reify": 278,
-            "dark-factory": 249,
-            "solar-challenge-platform": 60,
+            "reify": 315,
+            "dark-factory": 300,
+            "solar-challenge-platform": 62,
             "know-live": 56,
-            "autopilot-video": 23,
+            "autopilot-video": 38,
             "my-solar-challenge": 15,
             "pump-web-ui": 9,
             "solar-challenge": 4
@@ -367,11 +404,14 @@
             "2026-12 ticket_resolve": 13,
             "2026-12 ticket_submit": 8
           },
-          "reading": "The census judges every session against the 2026-08 allowlist. 86 of these are submit_task/resolve_ticket calls from 2026-10..12, after task 3726 (2026-10-13) added that pair to the charter, so they over-report and are not breaches. The other two (a 2026-07 Bash git mutation and a 2026-08 Edit) were made with the charter present."
+          "reading": "The census judges every session against the 2026-08 allowlist. 86 of these are submit_task/resolve_ticket calls from 2026-10..12, after task 3726 (2026-10-13) added that pair to the charter, so they over-report and are not breaches. The other 2 (2026-07 bash_git_mutation: 1, 2026-08 file_edit: 1) were made with the charter present."
         },
         "comparison_with_2026_08_10_fleet_sweep": "plans/resume-charter-loss-remediation-prd.md section 2 reports, as of 2026-08-10: 3,607 rotations, 362/1681 resumed rotations breached, 0/1926 never-resumed breached, 96 unauthorised merges landed. This census window runs to 2026-12-16 (later rotations included), and its breach rule is the 2026-08 Tier-1 allowlist over the classified tools only, so the totals differ. Its before-window Tier A holds 96 merge_request calls that returned queued; whether they are the same 96 is not established here.",
         "last_breach_date": "2026-08-08"
-      }
+      },
+      "wall_clock": "4m41s (concurrent with the window and deploy-lag runs)",
+      "output_sha256": "4529c4f047ac1e331ffad9a351b477cb8e39ccf17cdc629f3f747aa48273ee9f",
+      "rotations_note": "The corpus is live: this re-measure found one more rotation than the first measurement (6,188 against 6,187), with the resumed count unchanged at 1,956."
     }
   },
   "cross_check_against_raw_text_match": {
@@ -400,7 +440,7 @@
   "markup_escaping": {
     "what": "population.json is the window run's stdout with one lossless transform: in the 19 distinct input strings (20 roster entries) that contain raw MCP envelope markup, every \"<\" is written as the JSON escape \\u003c.",
     "why": "A committed file must not carry raw envelope literals (the sentinel-literal hazard in shared/src/shared/toolcall_markup.py). The escape keeps the content: json.loads(population.json) == json.loads(census stdout).",
-    "verified": "json.loads equality checked, and shared.toolcall_markup.detect finds nothing in the file text",
+    "verified": "json.loads equality checked, and shared.toolcall_markup.detect finds nothing in the file text (re-checked at this measurement)",
     "entries": [
       "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01ASsE3vU99po5LRvx1khCoN",
       "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01C6jrH42gNejamjBNeZHZdf",
@@ -423,7 +463,169 @@
       "f31f5e63-50c2-4e1f-b059-2a0e202c7713:toolu_018AfmmvKzRF5eTiTrNHDEaS",
       "f64188cf-2ae3-4f28-afaa-f2c7ee15e456:toolu_012DYKgsVbndrLnU3BebSxJa"
     ],
-    "population_json_sha256": "1685a62199147f724db632f6096975e176d060075cb02ccc4dce18dd3a2cf9a3"
+    "population_json_sha256": "911e69cdd34027303f9cfad6fb2fe859b9d877829ef2232c5ee2636d9681eceb"
   },
-  "secret_scan": "population.json was grepped for sk-/ghp_/github_pat_/xox[bp]-/AKIA keys, Bearer tokens, Authorization headers, api_key assignments and PEM private keys: no match (the only sk- hits were fragments of task-NNNN slugs)."
+  "secret_scan": "population.json was grepped for sk-/ghp_/github_pat_/xox[bp]-/AKIA keys, Bearer tokens, Authorization headers, api_key assignments and PEM private keys: no match. All 92 matches of `sk-[A-Za-z0-9_-]{16,}` are fragments of slugs: 91 are preceded by 'ta' (task-NNNN-... and task-<words> slugs) and one is '...-risk-ruling-merge-review-veto'.",
+  "git_subcommands_not_captured_window": {
+    "what": "Post-resume Bash commands in the window that run git but that the census does not capture, grouped by git subcommand. A command counts once under each distinct subcommand it runs.",
+    "method": "Throwaway, uncommitted probe: legibility.inventory.enumerate_sessions_in_range over the window's sessions, the census's scan_rotation for rotation identity, the same first-CAP_HIT_RESUME_PROMPT user record as the resume boundary, tool_use ids deduplicated across files, and the census's own shell tokeniser (_shell_tokens/_segments/_git_args) to find each segment's git subcommand. A command is 'captured' when is_git_mutation() holds.",
+    "uncaptured_forms_that_can_change_state": {
+      "fetch": {
+        "count": 5,
+        "forms": [
+          "fetch origin task/5392",
+          "fetch origin main --quiet",
+          "fetch origin main --quiet",
+          "fetch origin main -q",
+          "fetch --all --quiet"
+        ],
+        "effect": "No destination refspec, so each updated only remote-tracking refs (refs/remotes/...) and FETCH_HEAD; no local branch moved."
+      }
+    },
+    "uncaptured_forms_verified_read_only": {
+      "worktree": "14, every one `worktree list`",
+      "branch": "7: `branch -a` (2), `branch --show-current` (2), `branch --list <pattern> -a` (2), `branch --contains <sha>` (1)",
+      "stash": "1, `stash list`",
+      "config": "2, both `config --get-all core.hooksPath`",
+      "reflog": "2, `reflog -5` and `reflog -20`"
+    },
+    "absent": "No uncaptured checkout, switch, reset, apply, gc or config write occurs among the window's post-resume Bash commands.",
+    "measured_with_script_commit_subject": "fix(3992): fail closed on MCP tools the census cannot classify",
+    "script_note": "The git axis (GIT_MUTATION_RULES and the shell tokeniser) is byte-identical in the frozen script; only READ_ONLY_MCP_TOOLS changed after this probe.",
+    "measured": {
+      "rotations": 197,
+      "post_resume_bash_commands": 1049,
+      "post_resume_bash_commands_running_git": 94,
+      "captured_as_bash_git_mutation": 11,
+      "not_captured_by_subcommand": {
+        "log": 37,
+        "diff": 23,
+        "status": 18,
+        "worktree": 14,
+        "merge-base": 7,
+        "rev-parse": 7,
+        "branch": 7,
+        "show": 5,
+        "fetch": 5,
+        "grep": 3,
+        "ls-tree": 3,
+        "ls-files": 2,
+        "reflog": 2,
+        "rev-list": 2,
+        "config": 2,
+        "stash": 1
+      },
+      "examples": {
+        "worktree": [
+          "git worktree list | grep 38e36e4b; echo \"---\"; ls -la .worktrees/_merge-38e36e4b 2>&1 | head -20; echo \"---lock---\"; cat .worktrees/_merge-38e36e4b/.git 2>&1; echo \"---procs---\"; ps aux | grep 38e36e4",
+          "git worktree list | grep 38e36e4b; echo \"exit=$?\"; ls -la /home/leo/src/dark-factory/.worktrees/ | grep 38e36e4b; echo \"---git worktree list full---\"; git worktree list",
+          "date -u; echo \"---\"; date; echo \"---dir literally---\"; find /home/leo/src/dark-factory/.worktrees -maxdepth 1 -iname \"*38e36e4b*\" 2>&1; echo \"---git worktree list refresh---\"; git worktree list | grep",
+          "git worktree list | grep -i \"3120\\b\""
+        ],
+        "log": [
+          "git rev-parse main; echo \"---\"; git merge-base --is-ancestor 24bc26b91f main && echo \"IS ANCESTOR OF MAIN\" || echo \"NOT ancestor\"; echo \"---show---\"; git log -1 --format='%H %ci %s' 24bc26b91f; echo \"",
+          "git log --oneline -20 main | head -20; echo \"---search for 3109 in main history---\"; git log --oneline --all --grep=\"3109\" | head -20",
+          "git merge-base --is-ancestor dd169abdac main && echo \"dd169abdac IS ancestor of main\" || echo \"NOT ancestor\"; echo \"---\"; git log -1 --format='%H %P %ci' dd169abdac; git log -1 --format='%H %P %ci' 24",
+          "git log --oneline --all -- orchestrator/tests/test_harness_config_reload.py | head -5; echo \"---\"; git show HEAD:orchestrator/tests/test_harness_config_reload.py 2>&1 | grep -c \"def test_\" "
+        ],
+        "merge-base": [
+          "git rev-parse main; echo \"---\"; git merge-base --is-ancestor 24bc26b91f main && echo \"IS ANCESTOR OF MAIN\" || echo \"NOT ancestor\"; echo \"---show---\"; git log -1 --format='%H %ci %s' 24bc26b91f; echo \"",
+          "git merge-base --is-ancestor dd169abdac main && echo \"dd169abdac IS ancestor of main\" || echo \"NOT ancestor\"; echo \"---\"; git log -1 --format='%H %P %ci' dd169abdac; git log -1 --format='%H %P %ci' 24",
+          "git log --oneline task/5392 -- crates/reify-eval/Cargo.toml 2>&1 | head -5\necho \"---total commit count on branch (since merge-base with main)---\"\ngit merge-base main task/5392 2>&1\ngit rev-list --coun",
+          "git rev-parse main && git rev-parse task/5632 2>&1 && git merge-base --is-ancestor task/5632 main && echo \"IS ANCESTOR\" || echo \"NOT ANCESTOR\""
+        ],
+        "rev-parse": [
+          "git rev-parse main; echo \"---\"; git merge-base --is-ancestor 24bc26b91f main && echo \"IS ANCESTOR OF MAIN\" || echo \"NOT ancestor\"; echo \"---show---\"; git log -1 --format='%H %ci %s' 24bc26b91f; echo \"",
+          "git rev-parse main && git rev-parse task/5632 2>&1 && git merge-base --is-ancestor task/5632 main && echo \"IS ANCESTOR\" || echo \"NOT ANCESTOR\"",
+          "uptime; echo ---; git -C /home/leo/src/reify log --oneline -5 main; echo ---5464---; git -C /home/leo/src/reify rev-parse task/5464 2>&1; git -C /home/leo/src/reify merge-base --is-ancestor task/5464 ",
+          "cd /home/leo/src/reify\ngit fetch origin main -q\ngit rev-parse HEAD origin/main\npgrep -a -x git || echo \"no live git holder\"\nls -la .git/index.lock 2>/dev/null || echo \"no index.lock\""
+        ],
+        "diff": [
+          "git merge-base --is-ancestor dd169abdac main && echo \"dd169abdac IS ancestor of main\" || echo \"NOT ancestor\"; echo \"---\"; git log -1 --format='%H %P %ci' dd169abdac; git log -1 --format='%H %P %ci' 24",
+          "cd /home/leo/src/dark-factory/.worktrees/3072 2>&1 && git status 2>&1 | head -30; echo \"---diff foo.py---\"; git diff foo.py 2>&1 | head -60; echo \"---log---\"; git log --oneline -5 2>&1",
+          "cat /proc/pressure/cpu; echo \"---mem---\"; cat /proc/pressure/memory; echo \"---journal fused-memory last 20min---\"; journalctl --user -u fused-memory.service --since \"-20min\" 2>&1 | grep -iE \"404|error",
+          "cd /home/leo/src/dark-factory\necho \"=== git status ===\"\ngit status --short\necho \"=== git diff --stat ===\"\ngit diff --stat\necho \"=== git diff (fused-memory test) ===\"\ngit diff -- fused-memory/tests/tes"
+        ],
+        "show": [
+          "git log --oneline --all -- orchestrator/tests/test_harness_config_reload.py | head -5; echo \"---\"; git show HEAD:orchestrator/tests/test_harness_config_reload.py 2>&1 | grep -c \"def test_\" ",
+          "echo \"--stage1 (base)--\"; git show :1:foo.py; echo \"--stage2 (ours)--\"; git show :2:foo.py; echo \"--stage3 (theirs)--\"; git show :3:foo.py; echo \"--search test files for foo.py fixture--\"; git grep -l",
+          "git show --stat 497cf5847f | head -20 && echo \"===5893===\" && git show --stat beb86a0ce4 | head -20 && echo \"===merge 5848===\" && git log --format='%H %s %ci' -1 a2a451675a && echo \"===merge 5893===\" ",
+          "cd /home/leo/src/warm-lanes/personal/unblock-5858 && git show 6f7511e759 -- CLAUDE.md 2>&1\necho \"=== current main CLAUDE.md around that area ===\"\ngrep -n \"tasks.db\\|raw sqlite3\\|Never reach around\" /h"
+        ],
+        "status": [
+          "cd /home/leo/src/dark-factory/.worktrees/3072 2>&1 && git status 2>&1 | head -30; echo \"---diff foo.py---\"; git diff foo.py 2>&1 | head -60; echo \"---log---\"; git log --oneline -5 2>&1",
+          "ps aux | grep -i \"516cd033\\|claude.*3072\\|resume 516cd033\" | grep -v grep; echo \"---lock/pid files---\"; find . -maxdepth 2 -iname \"*.lock\" -o -iname \"*.pid\" 2>/dev/null | grep -v node_modules; echo \"-",
+          "cd /home/leo/src/dark-factory\necho \"=== git status ===\"\ngit status --short\necho \"=== git diff --stat ===\"\ngit diff --stat\necho \"=== git diff (fused-memory test) ===\"\ngit diff -- fused-memory/tests/tes",
+          "cd /home/leo/src/dark-factory\necho \"=== mtimes ===\"\nstat -c '%Y %n' fused-memory/src/fused_memory/middleware/lock_charter_guard.py fused-memory/tests/test_lock_charter_guard.py shared/src/shared/locki"
+        ],
+        "ls-files": [
+          "echo \"--ls foo*--\"; ls -la foo.py 2>&1; echo \"--git ls-files -u--\"; git ls-files -u; echo \"--cat foo.py--\"; cat foo.py 2>&1; echo \"--git log --all --oneline -- foo.py--\"; git log --all --oneline -- fo",
+          "cd /home/leo/src/reify\ngit status --porcelain=v1\necho \"---platform_linux content---\"\nhead -20 tests/prd-gate/fixtures/platform_linux.ri 2>/dev/null\necho \"---check whether tracked already---\"\ngit ls-fi"
+        ],
+        "reflog": [
+          "echo \"--ls foo*--\"; ls -la foo.py 2>&1; echo \"--git ls-files -u--\"; git ls-files -u; echo \"--cat foo.py--\"; cat foo.py 2>&1; echo \"--git log --all --oneline -- foo.py--\"; git log --all --oneline -- fo",
+          "git diff .gitignore; echo ---; ls -la tests/prd-gate/fixtures/module_header_mismatch/ tests/prd-gate/fixtures/resolution_multifile/ 2>/dev/null; echo ---; git log --all --oneline --grep=\"prd-gate\" -i "
+        ],
+        "grep": [
+          "echo \"--stage1 (base)--\"; git show :1:foo.py; echo \"--stage2 (ours)--\"; git show :2:foo.py; echo \"--stage3 (theirs)--\"; git show :3:foo.py; echo \"--search test files for foo.py fixture--\"; git grep -l",
+          "cd /home/leo/src/reify\ngrep -rln \"reify-types\" docs/ 2>/dev/null\necho \"---count total occurrences across repo (tracked)---\"\ngit grep -n \"reify-types\" -- '*.md' '*.yaml' | wc -l\ngit grep -n \"reify-type",
+          "git diff --stat main task/5879 -- gui/test/visual/smoke_appearance_e2e.mjs gui/test/visual/smoke_surface_finish_viewport_e2e.mjs gui/test/visual/smokeDriverConventions.ts 2>&1\necho \"---check if main a"
+        ],
+        "branch": [
+          "git log --oneline -3 main | cat; echo ---; git branch --list 'task/3483' -a 2>&1",
+          "git worktree list 2>&1 | grep -i 5392\necho \"---\"\nfind /home/leo/src/warm-lanes/worktrees -maxdepth 1 -iname \"*\" 2>/dev/null | xargs -I{} sh -c 'cd {} 2>/dev/null && git branch --show-current 2>/dev/nu",
+          "cd /home/leo/src/reify\necho \"--- current branch ---\"\ngit branch --show-current\necho \"--- in sync with origin? ---\"\ngit fetch origin main --quiet\ngit log --oneline -1 main\ngit log --oneline -1 origin/m",
+          "cd /home/leo/src/reify\ngit branch --show-current\ngit fetch origin main --quiet\ngit log --oneline -1 main\ngit log --oneline -1 origin/main"
+        ],
+        "fetch": [
+          "git fetch origin task/5392 2>&1 | tail -5; git log --oneline -5 origin/task/5392 2>&1; echo \"---tree---\"; git ls-tree -r --name-only origin/task/5392 -- crates/reify-eval/tests/harness_fn/ crates/reif",
+          "cd /home/leo/src/reify\necho \"--- current branch ---\"\ngit branch --show-current\necho \"--- in sync with origin? ---\"\ngit fetch origin main --quiet\ngit log --oneline -1 main\ngit log --oneline -1 origin/m",
+          "cd /home/leo/src/reify\ngit branch --show-current\ngit fetch origin main --quiet\ngit log --oneline -1 main\ngit log --oneline -1 origin/main",
+          "cd /home/leo/src/reify\ngit fetch origin main -q\ngit rev-parse HEAD origin/main\npgrep -a -x git || echo \"no live git holder\"\nls -la .git/index.lock 2>/dev/null || echo \"no index.lock\""
+        ],
+        "ls-tree": [
+          "git fetch origin task/5392 2>&1 | tail -5; git log --oneline -5 origin/task/5392 2>&1; echo \"---tree---\"; git ls-tree -r --name-only origin/task/5392 -- crates/reify-eval/tests/harness_fn/ crates/reif",
+          "git log --oneline -5 task/5392 2>&1\necho \"---tree check---\"\ngit ls-tree -r --name-only task/5392 -- crates/reify-eval/tests/harness_fn/ crates/reify-syntax/tests/harness_syntax/ crates/reify-eval/test",
+          "git ls-tree -r --name-only task/5392 -- crates/reify-eval/tests/ crates/reify-syntax/tests/ crates/reify-cli/tests/ crates/reify-compiler/tests/self_keyword_tests.rs 2>&1 | grep -iE \"harness|fn_body_s"
+        ],
+        "rev-list": [
+          "git log --oneline task/5392 -- crates/reify-eval/Cargo.toml 2>&1 | head -5\necho \"---total commit count on branch (since merge-base with main)---\"\ngit merge-base main task/5392 2>&1\ngit rev-list --coun",
+          "git -C /home/leo/src/reify fetch --all --quiet 2>&1 | tail -5; git -C /home/leo/src/reify log -1 --format=%H main; git -C /home/leo/src/reify rev-list --count task/5377..main 2>&1; git -C /home/leo/sr"
+        ],
+        "stash": [
+          "git stash list; echo \"---5192 status---\"; jq -r '.statuses[\"5192\"]' /home/leo/.claude/projects/-home-leo-src-reify/10d49bb1-0478-4100-9c1b-493f1ef8e28a/tool-results/mcp-fused-memory-get_statuses-17853"
+        ],
+        "config": [
+          "git config --get-all core.hooksPath; echo \"---\"; grep -n \"hooksPath\" /home/leo/src/reify/.git/config",
+          "git config --get-all --show-origin core.hooksPath"
+        ]
+      }
+    }
+  },
+  "unclassified_mcp_tools": {
+    "window": {},
+    "deploy_lag_probe": {},
+    "all_time": {},
+    "reading": "No name is unclassified in the frozen runs. The corrected census's first runs met three mcp__ names outside both servers' tool lists, 7 calls in all: mcp__escalation__get_scheduler_state (5, post-resume), mcp__escalation__get_merge_status (1, pre-resume) and mcp__escalation__get_task (1, pre-resume). The escalation server never served any of them, and every tool result reads 'No such tool available', so the client refused each call before it reached a server. They were added to READ_ONLY_MCP_TOOLS and the runs repeated."
+  },
+  "superseded_measurement": {
+    "measured_at": "2026-12-16T10:51:15Z",
+    "script_blob_sha": "0a63d784b687fbae82b15be046db38a487494675",
+    "window": {
+      "roster_entries": 1308,
+      "tier_a_calls": 42,
+      "tier_b_calls": 373,
+      "breached_rotations": 14
+    },
+    "all_time": {
+      "roster_entries": 13294,
+      "tier_a_calls": 736,
+      "tier_a_before_window": 694,
+      "breached_rotations": 314
+    },
+    "changed_by": {
+      "review:3992:01dce63b1d26": "the Bash git predicate missed state-changing verbs (worktree add/remove, stash, restore, clean, rm, mv, branch create, fetch into a local ref, git behind a shell keyword or assignment prefix); fixed by GIT_MUTATION_RULES",
+      "review:3992:caf91ed45379": "a mutating MCP tool missing from MUTATION_CLASSES vanished from the census (about 40 successful post-resume calls); fixed by completing the table and capturing any other mcp__ tool outside READ_ONLY_MCP_TOOLS as unclassified"
+    }
+  }
 }
