@@ -6689,6 +6689,127 @@ class TestRunVerificationMergeArchival:
 
 
 @pytest.mark.asyncio
+class TestMergeArchivalIntoASubdirectory:
+    """A merge-path verify given an *archive_subdir* archives under ``<task_id>/<subdir>/`` (task 8927).
+
+    The drift check's legs archive there, so their files sit with the task
+    they sampled yet stay apart from that task's own post-merge verify, which
+    writes the same ``attempt-1`` stems.  Same fixtures as
+    ``TestRunVerificationMergeArchival``: a worktree with no ``.task/``.
+    """
+
+    _TASK_ID = '9827'
+
+    def _make_config(self, tmp_path: Path, **overrides) -> OrchestratorConfig:
+        return OrchestratorConfig(
+            project_root=tmp_path,
+            test_command='cargo test --workspace',
+            lint_command='echo ok',
+            type_check_command='echo ok',
+            **overrides,
+        )
+
+    @staticmethod
+    async def _failing_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+        if 'cargo test' in cmd:
+            return 1, 'test FAILED: x', False
+        return 0, 'ok', False
+
+    async def _run_verification(self, tmp_path: Path, archive_root: Path, **subdir):
+        with patch('orchestrator.verify._run_cmd', side_effect=self._failing_cmd):
+            return await run_verification(
+                tmp_path, self._make_config(tmp_path),
+                max_retries=0,
+                role='merge',
+                archive_root=archive_root,
+                task_id=self._TASK_ID,
+                **subdir,
+            )
+
+    async def _run_scoped(self, tmp_path: Path, archive_root: Path, **subdir):
+        (tmp_path / 'pkg' / 'tests').mkdir(parents=True)
+        (tmp_path / 'pkg' / 'tests' / 'test_changed.py').write_text('def test_x(): pass\n')
+
+        async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            if '--junitxml' in cmd:
+                parts = cmd.split()
+                report = Path(parts[parts.index('--junitxml') + 1])
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text('<testsuites><testsuite name="pytest"/></testsuites>')
+            return 0, '', False
+
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+            return await run_scoped_verification(
+                tmp_path, self._make_config(tmp_path, merge_verify_breadth='full'),
+                [ModuleConfig(prefix='pkg', test_command='pytest tests/')],
+                task_files=['pkg/tests/test_changed.py'],
+                role='merge', is_merge_verify=True, max_retries=0,
+                task_id=self._TASK_ID, archive_root=archive_root,
+                **subdir,
+            )
+
+    async def test_a_failing_merge_verify_archives_its_logs_and_summary_in_the_subdirectory(
+        self, tmp_path: Path,
+    ):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+
+        result = await self._run_verification(tmp_path, archive_root, archive_subdir='drift')
+
+        task_dir = archive_root / self._TASK_ID
+        drift_dir = task_dir / 'drift'
+        assert list(drift_dir.glob('attempt-1.test-*.log')), f'no test log under {drift_dir}'
+        assert list(drift_dir.glob('attempt-1.summary-*.json')), f'no summary under {drift_dir}'
+        assert [entry for entry in task_dir.iterdir() if entry.is_file()] == [], (
+            f'nothing may be written directly in {task_dir}'
+        )
+        assert result.archive_log_paths, 'the archived paths must be reported'
+        for path in map(Path, result.archive_log_paths):
+            assert path.parent == drift_dir, f'{path} is not in {drift_dir}'
+            assert path.is_file(), f'{path} was reported but does not exist'
+
+    async def test_a_scoped_merge_verify_archives_its_plan_and_junit_in_the_subdirectory(
+        self, tmp_path: Path,
+    ):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+
+        await self._run_scoped(tmp_path, archive_root, archive_subdir='drift')
+
+        task_dir = archive_root / self._TASK_ID
+        drift_dir = task_dir / 'drift'
+        assert len(list(drift_dir.glob('attempt-1.plan-*.json'))) == 1, (
+            f'no archived plan under {drift_dir}: {sorted(drift_dir.rglob("*"))}'
+        )
+        assert len(list(drift_dir.glob('attempt-1*.junit-*.xml.gz'))) == 1, (
+            f'no archived junit under {drift_dir}: {sorted(drift_dir.rglob("*"))}'
+        )
+        assert [entry for entry in task_dir.iterdir() if entry.is_file()] == []
+
+    async def test_without_a_subdirectory_the_task_directory_is_used_as_before(self, tmp_path: Path):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+        merge_root = tmp_path / 'merge'
+        merge_root.mkdir()
+
+        result = await self._run_verification(merge_root, archive_root)
+        await self._run_scoped(merge_root, archive_root)
+
+        task_dir = archive_root / self._TASK_ID
+        assert list(task_dir.glob('attempt-1.test-*.log'))
+        assert list(task_dir.glob('attempt-1.summary-*.json'))
+        assert list(task_dir.glob('attempt-1.plan-*.json'))
+        assert list(task_dir.glob('attempt-1*.junit-*.xml.gz'))
+        assert [entry for entry in task_dir.iterdir() if entry.is_dir()] == [], (
+            'no subdirectory may be created without archive_subdir'
+        )
+        assert all(Path(path).parent == task_dir for path in result.archive_log_paths)
+
+    async def test_task_archive_dir_composes_the_archive_layout(self, tmp_path: Path):
+        from orchestrator.verify import task_archive_dir
+
+        assert task_archive_dir(tmp_path, '9827') == tmp_path / '9827'
+        assert task_archive_dir(tmp_path, '9827', 'drift') == tmp_path / '9827' / 'drift'
+
+
+@pytest.mark.asyncio
 class TestTaskPathSummaryArchival:
     """Every task-path attempt leaves its summary JSON in the durable archive.
 
