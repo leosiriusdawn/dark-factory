@@ -19,7 +19,8 @@ from _quality_snapshots import default_params, placed_point, snapshot_doc, write
 from _runs_db_fixture import EventRow, write_runs_db
 from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
-from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from shared.runs_read.query import open_runs_db
+from shared.tasks_db_readonly import TaskDbUnreadable
 
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
@@ -138,14 +139,24 @@ async def _derived(conn: aiosqlite.Connection, project_id: str) -> DerivedState:
     return stored.derived
 
 
-def _full_fold(root: Root) -> RoutingFold:
-    with closing(connect_ro(root.runs_db)) as runs:
-        return fold_routing_decisions(runs, RoutingFold.empty(root.project_id), batch=None)
+async def _full_fold(root: Root) -> RoutingFold:
+    """The full fold of *root*'s runs.db, read on a worker thread: run_query refuses the loop's (INV-8)."""
+
+    def fold() -> RoutingFold:
+        with closing(open_runs_db(root.runs_db)) as runs:
+            return fold_routing_decisions(runs, RoutingFold.empty(root.project_id), batch=None)
+
+    return await asyncio.to_thread(fold)
 
 
-def _full_markers(root: Root) -> tuple[Marker, ...]:
-    with closing(connect_ro(root.runs_db)) as runs:
-        return tuple(derived_markers(runs, root.project_id, ()))
+async def _full_markers(root: Root) -> tuple[Marker, ...]:
+    """The full derivation of *root*'s runs.db, read on a worker thread like :func:`_full_fold`."""
+
+    def markers() -> tuple[Marker, ...]:
+        with closing(open_runs_db(root.runs_db)) as runs:
+            return tuple(derived_markers(runs, root.project_id, ()))
+
+    return await asyncio.to_thread(markers)
 
 
 def test_the_factory_repo_is_this_checkout_and_carries_roles_py() -> None:
@@ -166,9 +177,9 @@ async def test_the_first_tick_stores_the_fold_and_the_row_7_effort_marker(
     await _tick(conn, [project.root], factory, no_curated)
 
     derived = await _derived(conn, project.project_id)
-    assert derived.fold == _full_fold(project)
+    assert derived.fold == await _full_fold(project)
     assert derived.fold.complete
-    assert derived.markers == _full_markers(project)
+    assert derived.markers == await _full_markers(project)
     [effort] = derived.markers
     assert (effort.kind, effort.at, effort.scope) == (MarkerKind.EFFORT, _at(5), project.project_id)
     assert derived.refreshed_at == NOW
@@ -211,8 +222,8 @@ async def test_a_batched_fold_is_stored_incomplete_then_completes_to_the_full_ti
                     now=NOW + timedelta(minutes=minutes))
     final = await _derived(conn, project.project_id)
 
-    assert final.fold == _full_fold(project)
-    assert final.markers == _full_markers(project)
+    assert final.fold == await _full_fold(project)
+    assert final.markers == await _full_markers(project)
 
 
 async def test_a_root_that_is_not_a_git_checkout_gets_no_state(
@@ -234,7 +245,7 @@ async def test_an_absent_runs_db_records_the_refusal_and_keeps_the_previous_stat
     previous = await _derived(conn, project.project_id)
     project.runs_db.unlink()
     with pytest.raises(TaskDbUnreadable) as refusal:
-        connect_ro(project.runs_db)
+        open_runs_db(project.runs_db)
     later = NOW + timedelta(minutes=10)
 
     await _tick(conn, [project.root], factory, no_curated, now=later)
@@ -279,7 +290,7 @@ async def test_one_failing_root_does_not_stop_another(
     stored = await read_marker_state(conn, failing.project_id)
     assert stored is not None and stored.derived is None
     assert (stored.failure or '').startswith('TaskDbUnreadable: ')
-    assert (await _derived(conn, measured.project_id)).markers == _full_markers(measured)
+    assert (await _derived(conn, measured.project_id)).markers == await _full_markers(measured)
 
 
 async def test_a_write_quality_db_refuses_is_recorded_and_keeps_the_previous_state(
@@ -329,7 +340,7 @@ async def test_a_stored_state_that_no_longer_decodes_heals_and_stops_no_other_ro
     await _tick(conn, roots, factory, no_curated, now=later)
 
     healed = await _derived(conn, poisoned.project_id)
-    assert (healed.fold, healed.markers) == (_full_fold(poisoned), _full_markers(poisoned))
+    assert (healed.fold, healed.markers) == (await _full_fold(poisoned), await _full_markers(poisoned))
     assert healed.refreshed_at == later
     assert (await _derived(conn, other.project_id)).refreshed_at == later
 
