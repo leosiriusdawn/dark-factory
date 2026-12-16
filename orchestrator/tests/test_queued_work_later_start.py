@@ -150,24 +150,52 @@ class TestTheEdgesALaterStartAsks:
         assert 'ledger down' in verdict.detail
 
 
+_UNKNOWN = Requeue(LaterStartRequeue.UNKNOWN)
+_WAITS = Requeue(LaterStartRequeue.DEPENDENCY_UNSEALED)
+
+
 class TestUnknownStreaks:
     def test_only_an_unknown_past_the_threshold_in_a_row_counts(self) -> None:
         streaks = UnknownStreaks()
 
-        assert [streaks.note('7', 2) for _ in range(4)] == [False, False, True, True]
+        assert [streaks.observe('7', _UNKNOWN, 2) for _ in range(4)] == [False, False, True, True]
 
-    def test_getting_past_the_question_ends_the_row(self) -> None:
+    @pytest.mark.parametrize('verdict', [Proceed(), Recut(_edge('1'))], ids=['proceed', 'recut'])
+    def test_getting_past_the_question_ends_the_row(self, verdict: Proceed | Recut) -> None:
         streaks = UnknownStreaks()
-        streaks.note('7', 1)
-        streaks.passed('7')
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('7', _UNKNOWN, 1)
 
-        assert streaks.note('7', 1) is False
+        assert streaks.observe('7', verdict, 1) is False
+        assert streaks.observe('7', _UNKNOWN, 1) is False
+
+    def test_a_wait_does_not_lengthen_the_row(self) -> None:
+        streaks = UnknownStreaks()
+
+        assert [streaks.observe('7', _WAITS, 1) for _ in range(5)] == [False] * 5
+        assert streaks.observe('7', _UNKNOWN, 1) is False
+
+    def test_a_wait_does_not_end_the_row(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('7', _WAITS, 1)
+
+        assert streaks.observe('7', _UNKNOWN, 1) is True
 
     def test_rows_are_per_task(self) -> None:
         streaks = UnknownStreaks()
-        streaks.note('7', 1)
+        streaks.observe('7', _UNKNOWN, 1)
 
-        assert streaks.note('8', 1) is False
+        assert streaks.observe('8', _UNKNOWN, 1) is False
+
+    def test_forgetting_a_task_ends_its_row(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('7', _UNKNOWN, 1)
+
+        streaks.forget('7')
+
+        assert streaks.observe('7', _UNKNOWN, 1) is False
 
 
 class TestRequeueCauseOf:
