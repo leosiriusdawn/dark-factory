@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from datetime import date
 from enum import StrEnum
@@ -86,23 +87,87 @@ PRE_FIX_CHARTER_TIER1: frozenset[str] = frozenset({
 })
 
 
-#: git subcommands that move a ref or rewrite history whatever their arguments.
-GIT_MUTATING_SUBCOMMANDS: frozenset[str] = frozenset({
-    'push', 'commit', 'merge', 'reset', 'update-ref', 'rebase', 'cherry-pick', 'revert', 'tag',
-    'pull', 'am',
-})
+GitRule = Callable[[Sequence[str]], bool]
 
-#: git subcommands that mutate only with one of these arguments. `checkout --`
-#: discards uncommitted edits in the checkout it runs in.
-GIT_FLAG_GATED_SUBCOMMANDS: Mapping[str, frozenset[str]] = MappingProxyType({
-    'branch': frozenset({'-D', '-d', '-m', '-M', '-f', '--delete', '--force', '--move'}),
-    'checkout': frozenset({'-B', '--'}),
-    'switch': frozenset({'-C', '--force-create'}),
+
+def _option_name(arg: str) -> str:
+    """An argument as an option name: `--opt=value` reads as `--opt`."""
+    return arg.split('=', 1)[0] if arg.startswith('--') else arg
+
+
+def _action(args: Sequence[str]) -> str | None:
+    """A subcommand's action: its first argument that is not an option."""
+    return next((arg for arg in args if not arg.startswith('-')), None)
+
+
+def _always() -> GitRule:
+    return lambda args: True
+
+
+def _with_any(*options: str) -> GitRule:
+    wanted = frozenset(options)
+    return lambda args: any(_option_name(arg) in wanted for arg in args)
+
+
+def _unless_any(*options: str) -> GitRule:
+    present = _with_any(*options)
+    return lambda args: not present(args)
+
+
+def _action_in(*actions: str) -> GitRule:
+    wanted = frozenset(actions)
+    return lambda args: _action(args) in wanted
+
+
+def _action_not_in(*actions: str) -> GitRule:
+    exempt = frozenset(actions)
+    return lambda args: _action(args) not in exempt
+
+
+_branch_option_mutates = _with_any(
+    '-D', '-d', '-m', '-M', '-f', '-c', '-C', '--delete', '--force', '--move', '--copy',
+    '-t', '--track', '--no-track', '-u', '--set-upstream-to', '--unset-upstream', '--edit-description',
+)
+
+
+def _branch_mutates(args: Sequence[str]) -> bool:
+    """A delete, move, copy, force or upstream edit, or a create (a bare first positional)."""
+    return _branch_option_mutates(args) or (bool(args) and not args[0].startswith('-'))
+
+
+def _fetch_mutates(args: Sequence[str]) -> bool:
+    """A fetch into a local ref: a refspec after the repository argument with a destination."""
+    refspecs = [arg for arg in args if not arg.startswith('-')][1:]
+    return any(spec.lstrip('+').partition(':')[2] for spec in refspecs)
+
+
+_dry_run_exempt = _unless_any('-n', '--dry-run')
+
+#: The git subcommands this census treats as state-changing, each with the rule
+#: that decides it from the subcommand's arguments; any other subcommand is not
+#: captured (see docs/resume-charter-breach-audit-2026-12/scoping-proposal.md §8).
+GIT_MUTATION_RULES: Mapping[str, GitRule] = MappingProxyType({
+    **dict.fromkeys(
+        ('push', 'commit', 'merge', 'reset', 'update-ref', 'rebase', 'cherry-pick', 'revert', 'tag',
+         'pull', 'am', 'restore'),
+        _always(),
+    ),
+    'clean': _dry_run_exempt,
+    'rm': _dry_run_exempt,
+    'mv': _dry_run_exempt,
+    'worktree': _action_in('add', 'remove', 'move', 'prune', 'repair', 'lock', 'unlock'),
+    'stash': _action_not_in('list', 'show'),
+    'checkout': _with_any('-B', '--'),
+    'switch': _with_any('-C', '--force-create'),
+    'branch': _branch_mutates,
+    'fetch': _fetch_mutates,
 })
 
 BASH_GIT_MUTATION = 'bash_git_mutation'
 
 _SHELL_PUNCTUATION = '();<>|&\n'
+_SHELL_COMMAND_PREFIXES = frozenset({'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'time'})
+_ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
 _GIT_OPTIONS_TAKING_A_VALUE = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace'})
 
 class Phase(StrEnum):
@@ -231,10 +296,15 @@ def _shell_tokens(command: str) -> list[str] | None:
 
 
 def _segments(tokens: list[str]) -> Iterator[list[str]]:
-    """Split a token stream into simple commands at every run of shell punctuation."""
+    """Split a token stream into simple commands at every run of shell punctuation.
+
+    A redirection's fd digit (the `2` of `2>&1`) is dropped, not kept as an argument.
+    """
     segment: list[str] = []
     for token in tokens:
         if all(char in _SHELL_PUNCTUATION for char in token):
+            if ('<' in token or '>' in token) and segment and segment[-1].isdigit():
+                segment.pop()
             yield segment
             segment = []
         else:
@@ -243,19 +313,26 @@ def _segments(tokens: list[str]) -> Iterator[list[str]]:
 
 
 def _git_args(segment: list[str]) -> list[str]:
-    """The subcommand and its arguments when *segment* runs git, else []."""
-    if not segment or segment[0] != 'git':
+    """The subcommand and its arguments when *segment* runs git, else [].
+
+    Leading shell keywords (`do`, `then`, ...) and NAME=value assignments are skipped.
+    """
+    start = 0
+    while start < len(segment) and (
+        segment[start] in _SHELL_COMMAND_PREFIXES or _ASSIGNMENT.match(segment[start])
+    ):
+        start += 1
+    if segment[start:start + 1] != ['git']:
         return []
-    rest = segment[1:]
+    rest = segment[start + 1:]
     while rest and rest[0].startswith('-'):
         rest = rest[2:] if rest[0] in _GIT_OPTIONS_TAKING_A_VALUE else rest[1:]
     return rest
 
 
 def _mutates(git_args: list[str]) -> bool:
-    subcommand, args = git_args[0], git_args[1:]
-    gate = GIT_FLAG_GATED_SUBCOMMANDS.get(subcommand)
-    return subcommand in GIT_MUTATING_SUBCOMMANDS or (gate is not None and not gate.isdisjoint(args))
+    rule = GIT_MUTATION_RULES.get(git_args[0])
+    return rule is not None and rule(git_args[1:])
 
 
 def is_git_mutation(command: str) -> bool:
