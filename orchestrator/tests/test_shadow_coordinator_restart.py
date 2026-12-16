@@ -1,13 +1,14 @@
 """Expiry and restart reconciliation (plans/live-shadow-eval-prd.md C1/C2, row 6, INV-6/7/8).
 
 No cell is left open: an awaiting cell past its deadline expires through a
-bounded sweep that names what it deferred, and a restart fails every held cell
-whose run is gone.
+bounded sweep that names what it deferred, and on start every held cell whose
+run is gone re-runs from scratch or ends lost to restarts (task 11773).
 """
 
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -19,13 +20,20 @@ from _shadow_coordinator_doubles import (
     CoordinatorRig,
     build_coordinator,
     make_task,
+    shadow_config,
 )
 from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import EXPIRE_BATCH_LIMIT, ExpireSweep
-from orchestrator.shadow_types import CostBasis, PlanSource, ShadowCellState, ShadowShape
+from orchestrator.shadow_eval import EXPIRE_BATCH_LIMIT, ExpireSweep, RestartSweep
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+)
 from orchestrator.workflow_types import WorkflowState
 
 _S = ShadowCellState
@@ -168,7 +176,10 @@ async def test_a_restart_fails_every_held_cell_of_a_gone_run(rig, restart_rows):
 
 @pytest.mark.asyncio
 async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_rows):
+    rig.store.insert_shadow_cell(_orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun'), plan=_PLAN_A)
+
     await rig.coordinator.reconcile_on_start()
+    await rig.coordinator.join()
 
     assert _row(rig, restart_rows['dead-awaiting'].cell_id) == restart_rows['dead-awaiting']
     assert _row(rig, restart_rows['own-running'].cell_id) == restart_rows['own-running']
@@ -176,11 +187,16 @@ async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_r
 
 @pytest.mark.asyncio
 async def test_after_reconcile_only_this_run_holds_cells(rig, restart_rows):
-    await rig.coordinator.reconcile_on_start()
+    rerunnable = _orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun')
+    rig.store.insert_shadow_cell(rerunnable, plan=_PLAN_A)
 
+    sweep = await rig.coordinator.reconcile_on_start()
+
+    assert sweep.reopened == (rerunnable.cell_id,)
     held = rig.store.find_shadow_cells(ShadowCellQuery(project_id=PROJECT_ID, states=_HELD))
-
-    assert [cell.run_id for cell in held] == [RUN_ID]
+    assert {cell.run_id for cell in held} == {RUN_ID}
+    assert restart_rows['own-running'].cell_id in {cell.cell_id for cell in held}
+    await rig.coordinator.join()
 
 
 @pytest.mark.asyncio
@@ -189,3 +205,124 @@ async def test_reconcile_is_idempotent(rig, restart_rows):
 
     assert await rig.coordinator.reconcile_on_start() == []
     assert len(rig.events_of(EventType.shadow_cell_ended)) == len(_ORPHANS)
+
+
+# --------------------------------------------------------------------------- #
+# Re-running an interrupted cell from scratch (task 11773)                     #
+# --------------------------------------------------------------------------- #
+
+_PLAN_A = {
+    'task_id': '5387',
+    'steps': [{'id': 'step-1', 'type': 'impl', 'status': 'pending', 'description': 'frozen'}],
+    'prerequisites': [],
+}
+_PLAN_LIVE = {
+    'task_id': '5387',
+    'steps': [{'id': 'step-1', 'type': 'impl', 'status': 'done', 'description': 'moved on'}],
+    'prerequisites': [],
+}
+_SEEDED_BASE = 'b' * 40
+_DEAD_WORKTREE = Path('/tmp/eval-worktrees/shadow_5387_dead/attempt-1')
+
+
+def _orphan(
+    rig: CoordinatorRig,
+    *,
+    cell_id: str = '01JORPHANAAAAAAAAAAAAAAAAA',
+    task_id: str = '5387',
+    shape: ShadowShape = ShadowShape.IMPLEMENTER,
+    candidate: str = 'claude-sonnet-max',
+    **overrides,
+) -> ShadowCell:
+    """A cell a hard-killed run held RUNNING, opened an hour before this start."""
+    opened_at = rig.clock.now() - timedelta(hours=1)
+    fields = {
+        'cell_id': cell_id,
+        'project_id': PROJECT_ID,
+        'task_id': task_id,
+        'shape': shape,
+        'candidate': candidate,
+        'incumbent': INCUMBENTS[shape],
+        'stratum': ('df', 'feature', 'full'),
+        'base_sha': _SEEDED_BASE,
+        'state': _S.RUNNING,
+        'cost_basis': CostBasis.METERED,
+        'configured_model': 'sonnet',
+        'plan_source': PlanSource.PRODUCTION if shape is ShadowShape.IMPLEMENTER else None,
+        'run_id': 'run-dead',
+        'worktree_path': _DEAD_WORKTREE,
+        'opened_at': opened_at,
+        'running_at': opened_at + timedelta(minutes=2),
+        'settle_deadline': opened_at + timedelta(hours=168),
+    }
+    fields.update(overrides)
+    return ShadowCell(**fields)
+
+
+@pytest.mark.asyncio
+async def test_a_hard_killed_cell_re_runs_from_scratch_on_its_frozen_plan(rig):
+    orphan = _orphan(rig)
+    rig.store.insert_shadow_cell(orphan, plan=_PLAN_A)
+    rig.reader.tasks['5387'] = make_task('5387')
+    rig.plans.plans['5387'] = _PLAN_LIVE
+
+    sweep = await rig.coordinator.reconcile_on_start()
+    await rig.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(orphan.cell_id,), lost=())
+    [request] = rig.runner.prepared
+    assert request.cell.cell_id == orphan.cell_id
+    assert request.cell.base_sha == _SEEDED_BASE
+    assert request.plan == _PLAN_A
+    ops = rig.runner.ops
+    released_old = ops.index(('release', orphan.cell_id, _DEAD_WORKTREE))
+    prepared_new = ops.index(('prepare', orphan.cell_id, None))
+    assert released_old < prepared_new
+    row = _row(rig, orphan.cell_id)
+    assert row.state is _S.AWAITING_REFERENCE
+    assert row.attempts == 2
+    assert row.run_id == RUN_ID
+    assert row.abandoned_cost_usd is None
+    assert row.cost_usd == rig.runner.default.cost_usd
+    assert row.opened_at == orphan.opened_at
+    [opened] = rig.events_of(EventType.shadow_cell_opened)
+    assert opened['data']['cell_id'] == orphan.cell_id
+    assert opened['data']['attempt'] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_re_run_settles_at_once_against_a_landing_made_while_it_was_interrupted(
+    tmp_path, costs,
+):
+    config = shadow_config(shapes=[ShadowShape.ARCHITECT], candidates=['architect-opus-max'])
+    rig = build_coordinator(tmp_path, costs, config=config)
+    orphan = _orphan(rig, shape=ShadowShape.ARCHITECT, candidate='architect-opus-max')
+    rig.store.insert_shadow_cell(orphan)
+    rig.reader.tasks['5387'] = make_task('5387')
+    rig.events.emit(EventType.merge_finalized, task_id='5387', data={
+        'request_id': 'req-5387', 'branch': 'task/5387', 'state': 'done', 'merge_sha': 'f' * 40,
+    })
+
+    sweep = await rig.coordinator.reconcile_on_start()
+    await rig.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(orphan.cell_id,), lost=())
+    [request] = rig.runner.prepared
+    assert request.plan is None
+    row = _row(rig, orphan.cell_id)
+    assert row.state is _S.SETTLED
+    assert (row.reference_kind, row.reference_sha) == (ReferenceKind.LANDED, 'f' * 40)
+    assert row.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_a_second_reconcile_re_runs_nothing(rig):
+    orphan = _orphan(rig)
+    rig.store.insert_shadow_cell(orphan, plan=_PLAN_A)
+    rig.reader.tasks['5387'] = make_task('5387')
+    await rig.coordinator.reconcile_on_start()
+    await rig.coordinator.join()
+
+    assert await rig.coordinator.reconcile_on_start() == RestartSweep(reopened=(), lost=())
+    await rig.coordinator.join()
+    assert len(rig.runner.prepared) == 1

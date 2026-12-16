@@ -138,6 +138,8 @@ class FakeRunner:
         self.prepared: list[CellRequest] = []
         self.ran: list[CellRequest] = []
         self.released: list[tuple[CellRequest, Path]] = []
+        # Every prepare, run and release in call order: (op, cell_id, worktree).
+        self.ops: list[tuple[str, str, Path | None]] = []
         self.run_started = asyncio.Event()
 
     def script(self, shape: ShadowShape, candidate: str, **kwargs: Any) -> Script:
@@ -149,10 +151,13 @@ class FakeRunner:
         return self.scripts.get((request.cell.shape, request.cell.candidate), Script())
 
     def worktree_for(self, request: CellRequest) -> Path:
-        return self.worktree_root / f'shadow_{request.cell.task_id}_{request.cell.cell_id}'
+        """One worktree per attempt, so a re-run's is told apart from the one it replaced."""
+        cell = request.cell
+        return self.worktree_root / f'shadow_{cell.task_id}_{cell.cell_id}' / f'attempt-{cell.attempts}'
 
     async def prepare(self, request: CellRequest) -> Path:
         self.prepared.append(request)
+        self.ops.append(('prepare', request.cell.cell_id, None))
         script = self._script_for(request)
         if script.prepare_raises is not None:
             raise script.prepare_raises
@@ -162,6 +167,7 @@ class FakeRunner:
 
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
         self.ran.append(request)
+        self.ops.append(('run', request.cell.cell_id, worktree))
         self.run_started.set()
         script = self._script_for(request)
         if script.block is not None:
@@ -174,6 +180,7 @@ class FakeRunner:
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         self.released.append((request, worktree))
+        self.ops.append(('release', request.cell.cell_id, worktree))
         script = self._script_for(request)
         if script.release_raises is not None:
             raise script.release_raises
@@ -365,4 +372,31 @@ def build_coordinator(
         plans=plan_reader,
         host=host,
         isolation=isolation,
+    )
+
+
+def restarted(
+    rig: CoordinatorRig,
+    tmp_path: Path,
+    costs: CostStore,
+    *,
+    run_id: str,
+    runner: ShadowRunner | None = None,
+    config: ShadowEvalConfig | None = None,
+) -> CoordinatorRig:
+    """A fresh coordinator over *rig*'s stores, clock, task and plan reads, as after a restart.
+
+    It gets a fresh runner, so a test sees what the new process prepares.
+    """
+    return build_coordinator(
+        tmp_path,
+        costs,
+        config=config or rig.config,
+        candidates=rig.candidates,
+        runner=runner,
+        clock=rig.clock,
+        store=rig.store,
+        run_id=run_id,
+        reader=rig.reader,
+        plan_reader=rig.plans,
     )
