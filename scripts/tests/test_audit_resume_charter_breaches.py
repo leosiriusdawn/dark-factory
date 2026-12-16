@@ -450,7 +450,7 @@ class TestBashGitMutation:
         assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
         assert call.input['command'] == command
 
-    @pytest.mark.defect('review:3992:checkout-switch-wrappers')
+    @pytest.mark.defect('review:3992:2a8574abbcb0')
     @pytest.mark.parametrize(
         'command',
         [
