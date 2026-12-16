@@ -33,6 +33,7 @@ from shared.cli_invoke import (
 )
 from shared.process_cost import ProcessCostBasis
 from shared.secret_env import agent_subprocess_env
+from shared.sysprompt_digest import sysprompt_sha
 
 from orchestrator.agents.agent_run_home import require_operator_home
 from orchestrator.agents.mimo_backend import (
@@ -455,11 +456,13 @@ async def _invoke_claude_with_sandbox(
                         server_error_startup_grace_secs=server_error_startup_grace_secs,
                     ),
                 )
-                return parse_claude_output(
+                agent_result = parse_claude_output(
                     result,
                     resumed=bool(resume_session_id),
                     prior_total_cost_usd=resume_prior_total_cost_usd,
                 )
+                agent_result.sysprompt_sha = sysprompt_sha(system_prompt)
+                return agent_result
             finally:
                 for path in temp_files:
                     Path(path).unlink(missing_ok=True)
