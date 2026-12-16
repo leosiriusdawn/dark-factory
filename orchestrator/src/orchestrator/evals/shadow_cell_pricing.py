@@ -120,10 +120,14 @@ def purchase_of(model: str, rules: PurchaseRules) -> Purchase | None:
 
 @dataclass(frozen=True)
 class Priced:
-    """What the cell cost in dollars; *includes_verify* is False when no sheet priced its verify hours."""
+    """What the cell cost in dollars.
+
+    Without a sheet the list basis has no verify price, so it is model spend
+    alone; whether a figure includes verify is the sheet's fact, read once by
+    the caller (``shadow_all_in.BasisFigure.partial``), not repeated here.
+    """
 
     usd: float
-    includes_verify: bool
 
 
 @dataclass(frozen=True)
@@ -210,9 +214,7 @@ def _price_list(inputs: _Inputs) -> CellPrice:
         if isinstance(dollars, Unpriced):
             return dollars
         total += dollars
-    if inputs.verify_usd is None:
-        return Priced(total, includes_verify=False)
-    return Priced(total + inputs.verify_usd, includes_verify=True)
+    return Priced(total + (inputs.verify_usd or 0.0))
 
 
 def _price_plan(
@@ -239,7 +241,7 @@ def _price_plan(
     if isinstance(credits, Unpriced):
         return credits
     assert inputs.verify_usd is not None
-    return Priced(total + credits + inputs.verify_usd, includes_verify=True)
+    return Priced(total + credits + inputs.verify_usd)
 
 
 def _role_purchase(role: str, models: tuple[str, ...], rules: PurchaseRules) -> Purchase | Unpriced:

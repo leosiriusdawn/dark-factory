@@ -15,7 +15,9 @@ from _shadow_report_seed import build_cell, write_result
 from shared.config_models import UsageCapConfig
 
 from orchestrator.evals import configs
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.evals.credits import CreditPlan
+from orchestrator.evals.metrics import resolve_cost_usd, summarize_cost_sources
 from orchestrator.evals.price_sheet import (
     ChatGptLogin,
     ClaudeSeat,
@@ -123,10 +125,9 @@ def opus_cell(tmp_path: Path, **overrides: Any) -> ScoredCell:
     return scored(tmp_path, **fields)
 
 
-def assert_priced(price: object, usd: float, *, includes_verify: bool) -> None:
+def assert_priced(price: object, usd: float) -> None:
     assert isinstance(price, Priced), price
     assert price.usd == pytest.approx(usd)
-    assert price.includes_verify is includes_verify
 
 
 class TestPurchase:
@@ -156,11 +157,11 @@ class TestPurchase:
 class TestListBasis:
     def test_the_roles_list_dollars_without_the_judge_plus_verify(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.LIST, sheet=SHEET, rules=RULES)
-        assert_priced(priced, 3.0 + 1.0 + 2.0 + 0.5 * 2.0, includes_verify=True)
+        assert_priced(priced, 3.0 + 1.0 + 2.0 + 0.5 * 2.0)
 
-    def test_without_a_sheet_the_verify_term_is_absent_and_said_so(self, tmp_path: Path) -> None:
+    def test_without_a_sheet_the_verify_term_is_absent(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.LIST, sheet=MISSING, rules=RULES)
-        assert_priced(priced, 6.0, includes_verify=False)
+        assert_priced(priced, 6.0)
 
     def test_an_unpriced_proxy_role_has_no_list_price(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -173,10 +174,51 @@ class TestListBasis:
         assert 'implementer' in priced.reason and 'mystery-model' in priced.reason
 
 
+    # The two labels below are metrics.py's vocabulary. Each case takes its label
+    # from the producer that writes it rather than a literal, so a renamed label
+    # turns these red instead of letting a FALLBACK_PRICE figure pass as a list price.
+
+    def test_the_label_resolve_cost_usd_gives_an_unlisted_proxied_model_has_no_list_price(
+        self, tmp_path: Path,
+    ) -> None:
+        _, source = resolve_cost_usd(
+            TokenUsage(input_tokens=1), model='mystery-model', prices=None,
+            cli_cost_usd=0.0, cli_cost_untrusted=True,
+        )
+        reading = opus_cell(
+            tmp_path,
+            role_usage={'implementer': usage(3.0, source), 'reviewer': usage(2.0)},
+            dispatched={'implementer': ['mystery-model'], 'reviewer': ['opus']},
+        )
+        assert isinstance(price_cell(reading, basis=PriceBasis.LIST, sheet=SHEET, rules=RULES), Unpriced)
+
+    def test_a_blend_summarize_cost_sources_labels_across_two_models_has_no_list_price(
+        self, tmp_path: Path,
+    ) -> None:
+        source = summarize_cost_sources(['cli', 'unpriced_proxy'])
+        reading = opus_cell(
+            tmp_path,
+            role_usage={'implementer': usage(3.0, source), 'reviewer': usage(2.0)},
+            dispatched={'implementer': ['opus', 'mystery-model'], 'reviewer': ['opus']},
+        )
+        priced = price_cell(reading, basis=PriceBasis.LIST, sheet=SHEET, rules=RULES)
+        assert isinstance(priced, Unpriced)
+        assert 'implementer' in priced.reason
+
+    def test_a_blend_on_one_model_keeps_its_list_price(self, tmp_path: Path) -> None:
+        source = summarize_cost_sources(['price_table', 'price_table_no_cache_rate'])
+        reading = opus_cell(
+            tmp_path,
+            role_usage={'implementer': usage(3.0, source), 'reviewer': usage(2.0)},
+            dispatched={'implementer': ['opus'], 'reviewer': ['opus']},
+        )
+        assert_priced(price_cell(reading, basis=PriceBasis.LIST, sheet=SHEET, rules=RULES), 5.0 + 1.0)
+
+
 class TestPlanBasis:
     def test_claude_roles_are_their_list_dollars_at_the_seat_rate(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert_priced(priced, 6.0 * 0.12 + 1.0, includes_verify=True)
+        assert_priced(priced, 6.0 * 0.12 + 1.0)
 
     def test_a_scoped_model_role_is_priced_at_the_scoped_rate(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -185,7 +227,7 @@ class TestPlanBasis:
             dispatched={'implementer': [FABLE], 'reviewer': ['opus']},
         )
         priced = price_cell(reading, basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert_priced(priced, 3.0 * 1.2 + 2.0 * 0.12 + 1.0, includes_verify=True)
+        assert_priced(priced, 3.0 * 1.2 + 2.0 * 0.12 + 1.0)
 
     def test_a_credit_plan_cell_is_its_credits_at_the_plan_rate_counted_once(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -200,7 +242,7 @@ class TestPlanBasis:
             cost_basis=CostBasis.SUBSCRIPTION, cost_credits=500.0, cost_usd=4.0,
         )
         priced = price_cell(reading, basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert_priced(priced, 500.0 * 0.01 + 2.0 * 0.12 + 1.0, includes_verify=True)
+        assert_priced(priced, 500.0 * 0.01 + 2.0 * 0.12 + 1.0)
 
     def test_a_pay_as_you_go_role_is_its_metered_dollars(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -209,7 +251,7 @@ class TestPlanBasis:
             dispatched={'implementer': [configs.DEEPSEEK_MODEL], 'reviewer': ['opus']},
         )
         priced = price_cell(reading, basis=PriceBasis.PLAN, sheet=SHEET, rules=RULES)
-        assert_priced(priced, 3.0 + 2.0 * 0.12 + 1.0, includes_verify=True)
+        assert_priced(priced, 3.0 + 2.0 * 0.12 + 1.0)
 
     def test_a_chatgpt_login_with_unmeasured_capacity_is_unpriced(self, tmp_path: Path) -> None:
         reading = opus_cell(
@@ -273,4 +315,4 @@ class TestUnmeasured:
     def test_no_verify_time_without_a_sheet_still_prices_the_list_basis(self, tmp_path: Path) -> None:
         reading = opus_cell(tmp_path, verify_wall_secs=None)
         priced = price_cell(reading, basis=PriceBasis.LIST, sheet=MISSING, rules=RULES)
-        assert_priced(priced, 6.0, includes_verify=False)
+        assert_priced(priced, 6.0)
