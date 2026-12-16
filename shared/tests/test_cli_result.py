@@ -7,6 +7,7 @@ two public cause helpers.  Pure in-memory: nothing is spawned.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -20,6 +21,7 @@ from shared.cli_result import (
     parse_claude_output,
     resume_rejection_cause,
 )
+from shared.mcp_connect_status import FailedMcpServer
 from shared.testing_cli_runner import canned_claude_result
 from shared.testing_resume_rejection import measured_resume_rejection
 
@@ -225,3 +227,54 @@ class TestCauseHelpers:
         """The scan lower-cases stderr, so an upper-case marker could never match."""
         for marker in (*CLI_INPUT_REQUIRED_MARKERS, *RESUME_REJECTED_MARKERS):
             assert marker == marker.lower()
+
+
+_PLAN_TOOLS_TIMEOUT = (FailedMcpServer('plan-tools', 'CONNECT_TIMEOUT'),)
+
+
+def _mcp_killed(subprocess_result: SubprocessResult, failed=_PLAN_TOOLS_TIMEOUT) -> SubprocessResult:
+    return dataclasses.replace(subprocess_result, failed_mcp_servers=failed)
+
+
+class TestMcpConnectFailurePropagates:
+    """A run the watchdog ended on a required MCP connect failure (task 14083) is never a success."""
+
+    @pytest.mark.parametrize(
+        'subprocess_result',
+        [
+            pytest.param(_subprocess(stdout='', returncode=0), id='empty-stdout'),
+            pytest.param(_subprocess(stdout='plain text, not json', returncode=0), id='non-json'),
+            pytest.param(canned_claude_result(), id='json-success'),
+            pytest.param(
+                canned_claude_result(
+                    is_error=True, subtype='error_max_turns', structured_output={'verdict': 'ok'}
+                ),
+                id='json-schema-salvage',
+            ),
+        ],
+    )
+    def test_every_return_path_carries_the_servers_and_fails(self, subprocess_result):
+        result = parse_claude_output(_mcp_killed(subprocess_result))
+
+        assert result.failed_mcp_servers == _PLAN_TOOLS_TIMEOUT
+        assert result.success is False
+
+    @pytest.mark.parametrize(
+        'subprocess_result, success',
+        [
+            pytest.param(_subprocess(stdout='plain text, not json', returncode=0), True, id='non-json'),
+            pytest.param(canned_claude_result(), True, id='json-success'),
+            pytest.param(
+                canned_claude_result(
+                    is_error=True, subtype='error_max_turns', structured_output={'verdict': 'ok'}
+                ),
+                True,
+                id='json-schema-salvage',
+            ),
+        ],
+    )
+    def test_a_result_without_the_field_keeps_todays_verdict(self, subprocess_result, success):
+        result = parse_claude_output(subprocess_result)
+
+        assert result.failed_mcp_servers == ()
+        assert result.success is success
