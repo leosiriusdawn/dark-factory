@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Protocol
 
 from shared.psi import PsiSample
 from shared.task_statuses import TaskStatus
@@ -35,11 +36,13 @@ __all__ = [
     'BlockInputs',
     'HostVerdict',
     'OpenDecision',
+    'ReopenInputs',
     'budget_exhausted',
     'candidate_has_credentials',
     'cost_basis_of',
     'decide_arm',
     'decide_block',
+    'decide_reopen',
     'enabled_shapes_opened',
     'host_verdict',
     'phase_edges',
@@ -216,6 +219,46 @@ class BlockInputs:
 
 
 @dataclass(frozen=True)
+class ReopenInputs:
+    """The facts a re-open after a restart reads: a block's, less its per-task ones.
+
+    A re-opened cell was already sampled and has its base, so it skips the
+    per-task gates. It still respects the operator's switch, the pause,
+    isolation, the daily budget and the host.
+    """
+
+    shape: ShadowShape
+    enabled: bool
+    enabled_shapes: frozenset[ShadowShape]
+    paused: bool
+    isolation_available: bool
+    spent_usd: float
+    daily_budget_usd: float
+    host: HostVerdict
+
+
+class _SharedFacts(Protocol):
+    """The facts both a block and a re-open decision read; each gate over them has one home."""
+
+    @property
+    def shape(self) -> ShadowShape: ...
+    @property
+    def enabled(self) -> bool: ...
+    @property
+    def enabled_shapes(self) -> frozenset[ShadowShape]: ...
+    @property
+    def paused(self) -> bool: ...
+    @property
+    def isolation_available(self) -> bool: ...
+    @property
+    def spent_usd(self) -> float: ...
+    @property
+    def daily_budget_usd(self) -> float: ...
+    @property
+    def host(self) -> HostVerdict: ...
+
+
+@dataclass(frozen=True)
 class ArmInputs:
     """The candidate facts that can drop one arm of an open block."""
 
@@ -250,10 +293,34 @@ def shape_refused(
     return not enabled or not shape_enabled(shape, enabled_shapes)
 
 
-def _shape_disabled(inputs: BlockInputs) -> bool:
+def _shape_disabled(inputs: _SharedFacts) -> bool:
     return shape_refused(
         inputs.shape, enabled=inputs.enabled, enabled_shapes=inputs.enabled_shapes,
     )
+
+
+def _paused(inputs: _SharedFacts) -> bool:
+    return inputs.paused
+
+
+def _isolation_unavailable(inputs: _SharedFacts) -> bool:
+    return not inputs.isolation_available
+
+
+def _over_budget(inputs: _SharedFacts) -> bool:
+    return budget_exhausted(inputs.spent_usd, inputs.daily_budget_usd)
+
+
+def _host_saturated(inputs: _SharedFacts) -> bool:
+    return inputs.host is HostVerdict.SATURATED
+
+
+def _already_open(inputs: BlockInputs) -> bool:
+    return inputs.already_open
+
+
+def _no_base_sha(inputs: BlockInputs) -> bool:
+    return not (inputs.base_sha or '').strip()
 
 
 def _sampled_out(inputs: BlockInputs) -> bool:
@@ -263,18 +330,43 @@ def _sampled_out(inputs: BlockInputs) -> bool:
     return not sampled_in(sample_point(inputs.task_id, inputs.seed), inputs.sample_rate)
 
 
+# The gates over facts a re-open also has, and those only a sampled task's block has.
+_SHARED_GATES: Mapping[ShadowSkipReason, Callable[[_SharedFacts], bool]] = MappingProxyType({
+    ShadowSkipReason.SHAPE_DISABLED: _shape_disabled,
+    ShadowSkipReason.PAUSED: _paused,
+    ShadowSkipReason.ISOLATION_UNAVAILABLE: _isolation_unavailable,
+    ShadowSkipReason.BUDGET_EXHAUSTED: _over_budget,
+    ShadowSkipReason.HOST_SATURATED: _host_saturated,
+})
+_PER_TASK_GATES: Mapping[ShadowSkipReason, Callable[[BlockInputs], bool]] = MappingProxyType({
+    ShadowSkipReason.ALREADY_OPEN: _already_open,
+    ShadowSkipReason.SAMPLED_OUT: _sampled_out,
+    ShadowSkipReason.NO_BASE_SHA: _no_base_sha,
+})
+_PER_TASK_REASONS = frozenset(_PER_TASK_GATES)
+
 # Walked in order: the first refusing gate is the block's reason, for every
 # arm. Sampling precedes every resource gate, so a sampled-out task never
 # reports a load reason.
-_BLOCK_GATES: tuple[tuple[ShadowSkipReason, Callable[[BlockInputs], bool]], ...] = (
-    (ShadowSkipReason.SHAPE_DISABLED, _shape_disabled),
-    (ShadowSkipReason.PAUSED, lambda i: i.paused),
-    (ShadowSkipReason.ALREADY_OPEN, lambda i: i.already_open),
-    (ShadowSkipReason.SAMPLED_OUT, _sampled_out),
-    (ShadowSkipReason.NO_BASE_SHA, lambda i: not (i.base_sha or '').strip()),
-    (ShadowSkipReason.ISOLATION_UNAVAILABLE, lambda i: not i.isolation_available),
-    (ShadowSkipReason.BUDGET_EXHAUSTED, lambda i: budget_exhausted(i.spent_usd, i.daily_budget_usd)),
-    (ShadowSkipReason.HOST_SATURATED, lambda i: i.host is HostVerdict.SATURATED),
+_BLOCK_GATE_ORDER = (
+    ShadowSkipReason.SHAPE_DISABLED,
+    ShadowSkipReason.PAUSED,
+    ShadowSkipReason.ALREADY_OPEN,
+    ShadowSkipReason.SAMPLED_OUT,
+    ShadowSkipReason.NO_BASE_SHA,
+    ShadowSkipReason.ISOLATION_UNAVAILABLE,
+    ShadowSkipReason.BUDGET_EXHAUSTED,
+    ShadowSkipReason.HOST_SATURATED,
+)
+_BLOCK_GATES: tuple[tuple[ShadowSkipReason, Callable[[BlockInputs], bool]], ...] = tuple(
+    (reason, _PER_TASK_GATES[reason] if reason in _PER_TASK_REASONS else _SHARED_GATES[reason])
+    for reason in _BLOCK_GATE_ORDER
+)
+# The block walk minus its per-task gates, in the same order.
+_REOPEN_GATES: tuple[tuple[ShadowSkipReason, Callable[[_SharedFacts], bool]], ...] = tuple(
+    (reason, _SHARED_GATES[reason])
+    for reason in _BLOCK_GATE_ORDER
+    if reason not in _PER_TASK_REASONS
 )
 
 # Walked in order for each arm of an open block: a refusal drops that arm alone.
@@ -287,6 +379,12 @@ _ARM_GATES: tuple[tuple[ShadowSkipReason, Callable[[ArmInputs], bool]], ...] = (
 def decide_block(inputs: BlockInputs) -> OpenDecision:
     """Whether a block opens; a refusal's reason applies to every arm of the block."""
     reason = next((reason for reason, refuses in _BLOCK_GATES if refuses(inputs)), None)
+    return OpenDecision(open=reason is None, reason=reason, host=inputs.host)
+
+
+def decide_reopen(inputs: ReopenInputs) -> OpenDecision:
+    """Whether a cell a restart interrupted may re-run: the block walk minus its per-task gates."""
+    reason = next((reason for reason, refuses in _REOPEN_GATES if refuses(inputs)), None)
     return OpenDecision(open=reason is None, reason=reason, host=inputs.host)
 
 
