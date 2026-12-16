@@ -2440,6 +2440,7 @@
     "orchestrator/tests/_merge_worker_drive.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_offline_lane_drive.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/_offline_lane_red_path_fixtures.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/_parked_task_store.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_provisioning_marker.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_queued_work_launch_rig.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/_queued_work_settle_rig.py": {"patch_targets": [], "private_reads": 4},

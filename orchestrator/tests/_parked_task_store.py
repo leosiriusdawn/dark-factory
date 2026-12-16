@@ -1,0 +1,100 @@
+"""A task store with merge-deferred members parked in it, and a single carrier
+merge request submitted the way the ``merge_request`` MCP tool submits one.
+
+Shared by the abandoned merge-deferred sweep tests (task 4737) and the carrier
+landing tests (task 13019).  Imported by bare module name
+(``from _parked_task_store import ...``), matching the flat-test-helper
+convention of ``_orch_helpers.py`` (orchestrator/tests/ has no
+``__init__.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterable
+
+from _workflow_helpers import FakeScheduler
+from escalation.queue import EscalationQueue
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
+from orchestrator.merge_lane import InFlightMergeRegistry, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+
+
+class ParkedScheduler(FakeScheduler):
+    """FakeScheduler plus the two reads the abandoned-member sweep makes.
+
+    ``held`` is the set of ids ``is_actively_held`` answers True for, and
+    ``unreadable_status`` the set of ids whose ``get_status`` answers None, as
+    the real scheduler does when the task store cannot be read.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held: set[str] = set()
+        self.unreadable_status: set[str] = set()
+
+    async def get_status(self, task_id: str) -> str | None:
+        if task_id in self.unreadable_status:
+            return None
+        return await super().get_status(task_id)
+
+    async def get_tasks(
+        self, *, statuses: Iterable[str] | None = None, distinguish_failure: bool = False,
+    ) -> list[dict]:
+        wanted = None if statuses is None else set(statuses)
+        return [
+            {
+                'id': tid,
+                'status': history[-1],
+                'metadata': dict((self.task_data.get(tid) or {}).get('metadata') or {}),
+            }
+            for tid, history in self.statuses.items()
+            if history and (wanted is None or history[-1] in wanted)
+        ]
+
+    def is_actively_held(self, tid: str) -> bool:
+        return tid in self.held
+
+    async def park(self, *tids: str, train_id: str | None = None) -> None:
+        for order, tid in enumerate(tids):
+            if train_id is not None:
+                self.task_data[tid] = {
+                    'id': tid, 'metadata': {'train': {'id': train_id, 'order': order}},
+                }
+            await self.set_task_status(tid, 'merge-deferred')
+
+
+def single_request(config: OrchestratorConfig, tid: str) -> MergeRequest:
+    """A single (not a train) merge request for *tid*'s branch."""
+    prefix = config.git.branch_prefix
+    return MergeRequest(
+        task_id=tid,
+        branch=QueuedBranch.parse(f'{prefix}{tid}', prefix),
+        worktree=config.project_root / '.worktrees' / tid,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+    )
+
+
+async def submit_single(
+    registry: InFlightMergeRegistry, req: MergeRequest, intake: asyncio.Queue | None = None,
+) -> None:
+    """Submit *req* the way the ``merge_request`` MCP tool does; nothing drains a
+    fresh *intake*, so the request stays queued."""
+    dispatch = await coalesce_or_enqueue_merge_request(
+        asyncio.Queue() if intake is None else intake, req, None, registry,
+    )
+    assert dispatch.dispatched
+
+
+def abandoned_records(queue: EscalationQueue, tid: str) -> list[tuple[int, str]]:
+    """``(level, severity)`` of each pending merge_deferred_abandoned record on *tid*."""
+    return [
+        (esc.level, esc.severity) for esc in queue.get_by_task(tid, status='pending')
+        if esc.category == MERGE_DEFERRED_ABANDONED_CATEGORY
+    ]

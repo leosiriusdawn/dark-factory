@@ -2,7 +2,7 @@
 stranded-reconcile pass (task 4737).
 
 The harness is built like ``test_reconcile_stranded.py``'s ``harness`` fixture.
-The parked-member scheduler fake from ``test_merge_deferred_recovery.py`` is
+The parked-member scheduler fake from ``_parked_task_store.py`` is
 handed in as the constructed scheduler, and the merge lane is a ``spec_set``
 double of ``SpeculativeMergeWorker`` exposing only the lane's real interface.
 """
@@ -15,9 +15,9 @@ from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
-from test_merge_deferred_recovery import (
+from _parked_task_store import (
     ParkedScheduler,
-    _abandoned_records,
+    abandoned_records,
     single_request,
     submit_single,
 )
@@ -91,7 +91,7 @@ class TestRecoverAbandonedMergeDeferred:
         assert lane.redrive_abandoned_members.await_args_list == [
             call(ANY, ['x'], strip_unlanded_base=True),
         ]
-        assert _abandoned_records(queue, 'x') == [(0, 'info')]
+        assert abandoned_records(queue, 'x') == [(0, 'info')]
 
     async def test_no_merge_worker_is_a_noop(
         self, harness: Harness, sched: ParkedScheduler, tmp_path: Path,
@@ -143,7 +143,7 @@ class TestStrandedReconcilePassWiring:
         assert lane.redrive_abandoned_members.await_args_list == [
             call(ANY, ['x'], strip_unlanded_base=True),
         ]
-        assert _abandoned_records(queue, 'x') == [(0, 'info')]
+        assert abandoned_records(queue, 'x') == [(0, 'info')]
         assert sched.statuses == {'x': ['merge-deferred']}
 
     async def test_a_live_single_in_the_shared_registry_holds_the_member(

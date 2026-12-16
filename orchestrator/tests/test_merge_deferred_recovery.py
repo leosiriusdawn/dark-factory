@@ -23,7 +23,12 @@ import pytest
 import pytest_asyncio
 from _live_merge_worker import running_merge_worker
 from _merge_lane_fakes import lane_scene_config
-from _workflow_helpers import FakeScheduler
+from _parked_task_store import (
+    ParkedScheduler,
+    abandoned_records,
+    single_request,
+    submit_single,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from test_git_ops_unstack import _commit_files, _init_repo, _make_git_ops, _rev_parse
@@ -49,10 +54,7 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MemberRedriveOutcome,
     MergeOutcome,
-    MergeRequest,
-    QueuedBranch,
 )
-from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.scheduler import train_order_key
 
@@ -80,32 +82,6 @@ def _member(tid: str, train_id: str | None = None, order: int = 0) -> ParkedMemb
 
 def _peer(tid: str, train_id: str, order: int, status: str = 'merge-deferred') -> TrainPeer:
     return TrainPeer(task_id=tid, status=status, train=DeclaredTrainRef(train_id, (0, order)))
-
-
-def single_request(config: OrchestratorConfig, tid: str) -> MergeRequest:
-    """A single (not a train) merge request for *tid*'s branch."""
-    prefix = config.git.branch_prefix
-    return MergeRequest(
-        task_id=tid,
-        branch=QueuedBranch.parse(f'{prefix}{tid}', prefix),
-        worktree=config.project_root / '.worktrees' / tid,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-    )
-
-
-async def submit_single(
-    registry: InFlightMergeRegistry, req: MergeRequest, intake: asyncio.Queue | None = None,
-) -> None:
-    """Submit *req* the way the ``merge_request`` MCP tool does; nothing drains a
-    fresh *intake*, so the request stays queued."""
-    dispatch = await coalesce_or_enqueue_merge_request(
-        asyncio.Queue() if intake is None else intake, req, None, registry,
-    )
-    assert dispatch.dispatched
 
 
 def _view(
@@ -711,39 +687,6 @@ class TestLiveSingleRequest:
 # ---------------------------------------------------------------------------
 
 
-class ParkedScheduler(FakeScheduler):
-    """FakeScheduler plus the two reads the abandoned-member sweep makes."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.held: set[str] = set()
-
-    async def get_tasks(
-        self, *, statuses: Iterable[str] | None = None, distinguish_failure: bool = False,
-    ) -> list[dict]:
-        wanted = None if statuses is None else set(statuses)
-        return [
-            {
-                'id': tid,
-                'status': history[-1],
-                'metadata': dict((self.task_data.get(tid) or {}).get('metadata') or {}),
-            }
-            for tid, history in self.statuses.items()
-            if history and (wanted is None or history[-1] in wanted)
-        ]
-
-    def is_actively_held(self, tid: str) -> bool:
-        return tid in self.held
-
-    async def park(self, *tids: str, train_id: str | None = None) -> None:
-        for order, tid in enumerate(tids):
-            if train_id is not None:
-                self.task_data[tid] = {
-                    'id': tid, 'metadata': {'train': {'id': train_id, 'order': order}},
-                }
-            await self.set_task_status(tid, 'merge-deferred')
-
-
 @pytest_asyncio.fixture
 async def git_ops(tmp_path: Path) -> GitOps:
     root = tmp_path / 'repo'
@@ -751,13 +694,6 @@ async def git_ops(tmp_path: Path) -> GitOps:
     await _init_repo(root)
     await _commit_files(root, {'shared.txt': 'v0\n'}, 'initial')
     return _make_git_ops(root)
-
-
-def _abandoned_records(queue: EscalationQueue, tid: str) -> list[tuple[int, str]]:
-    return [
-        (esc.level, esc.severity) for esc in queue.get_by_task(tid, status='pending')
-        if esc.category == MERGE_DEFERRED_ABANDONED_CATEGORY
-    ]
 
 
 @pytest.mark.asyncio
@@ -818,7 +754,7 @@ class TestRecoveryAfterARestart:
             for tid in ('live1', 'live2', 'd0', 'carrier'):
                 assert sched.statuses[tid] == parked[tid]
             for tid in ('landed', 'unlanded', 'stacked', 'd1'):
-                assert _abandoned_records(queue, tid) == [(0, 'info')]
+                assert abandoned_records(queue, tid) == [(0, 'info')]
             for tid in ('d0', 'live1', 'live2', 'carrier'):
                 assert queue.get_by_task(tid, status='pending') == []
 
