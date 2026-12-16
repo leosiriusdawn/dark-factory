@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from _fm_git_repos import git_stdout
+from _fm_git_repos import init_empty_repo
 from _merged_branch_repo import merge_branch_writing
 from _overtaken_claims_harness import (
     JUDGE_SENTENCE,
@@ -818,8 +818,7 @@ class TestIncompleteRuns:
     @pytest.mark.asyncio
     async def test_a_root_with_no_main_leaves_its_file_claims_unread(self, harness, sweeper, tmp_path):
         trunk_only = tmp_path / 'trunk-only'
-        trunk_only.mkdir()
-        git_stdout(trunk_only, 'init', '-q', '-b', 'trunk')
+        init_empty_repo(trunk_only, branch='trunk')
         commit_file(trunk_only, PATH, 'v2 header\n', T0 + timedelta(days=3))
         harness.seed_note(FILE_TEXT, [{'kind': 'file', 'path': PATH}], created_at=T0)
         asker = ScriptedAsker()
