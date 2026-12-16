@@ -331,6 +331,12 @@ DISALLOW_ESCALATION_MERGE_LANE_CONTROL = [
     'mcp__escalation__merge_relane',
 ]
 
+# Operator workflow eviction (disallowed in every stage — task 5153): reconciliation
+# must never mutate a live in-progress task, the rule task_transitions.TRANSITIONS[RECONCILIATION] mirrors.
+DISALLOW_ESCALATION_WORKFLOW_CONTROL = [
+    'mcp__escalation__evict_workflow',
+]
+
 # Per-stage disallowed lists
 STAGE1_DISALLOWED = (
     DISALLOW_TASK_WRITES
@@ -341,12 +347,13 @@ STAGE1_DISALLOWED = (
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
 # the proposal tool; built-ins, the escalation reads, the orchestrator runtime
-# snapshot read, operator merge-lane control, the fused-memory control-plane
+# snapshot read, operator merge-lane control, operator workflow eviction, the fused-memory control-plane
 # mutators and the defect-record writers are blocked too.
 STAGE2_DISALLOWED = (
     DISALLOW_CONSOLIDATION_OP
@@ -356,6 +363,7 @@ STAGE2_DISALLOWED = (
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_BUILTIN
 )
 STAGE3_DISALLOWED = (
@@ -369,6 +377,7 @@ STAGE3_DISALLOWED = (
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
 )
