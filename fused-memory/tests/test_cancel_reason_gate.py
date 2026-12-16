@@ -560,9 +560,10 @@ async def test_commit_planning_without_a_reason_is_refused_per_id(stack: Stack) 
     )
 
     assert result['success'] is False, result
-    refusals = json.dumps(result)
-    assert refusals.count('cancel_reason_required') >= len(planned), result
+    per_id = _per_id(result)
+    assert sorted(per_id) == sorted(planned), result
     for task_id in planned:
+        _assert_required(per_id[task_id], task_id)
         assert (await stack.read(task_id))['status'] == 'deferred'
 
 
