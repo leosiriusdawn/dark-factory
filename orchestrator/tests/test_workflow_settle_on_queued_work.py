@@ -760,19 +760,14 @@ def _restore_refs_at_next_put(
 class TestRow32TheBackstop:
     """Row 32, PRD 5.8 first paragraph: a branch that reaches the lane still built on unlanded work settles in its slot."""
 
+    @pytest.mark.defect('followup:12590:cb58effb0bf2e54c')
     async def test_the_lanes_refusal_files_no_escalation_and_n_settles_resubmits_and_lands(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """On N's only merge attempt: the backstop settle is not counted against max_merge_retries."""
         async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
-            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
-            scene.agents.work['N'] = {'f.py': 's\nn\n'}
-            late = _write_record_late(scene, monkeypatch, 'N')
-            n_slot = scene.start(pending('N', 'f.py'))
-
-            await scene.until(
-                lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')),
-                label='N settles after the lane refuses its branch', slot=n_slot,
-            )
+            monkeypatch.setattr(scene.launch.harness.config, 'max_merge_retries', 1)
+            s_request, late, n_slot = await _queue_s_and_start_n_with_a_late_record(scene, monkeypatch)
             [refused] = _requests_of(scene, 'N')
             answer = refused.result.result()
             assert answer.status == 'blocked' and answer.reason.startswith(STACKED_ON_UNLANDED_BASE_REASON_PREFIX), answer
@@ -790,27 +785,6 @@ class TestRow32TheBackstop:
             assert settled.submitted_by_settle is True
             assert (await ledger_of(scene.git_ops).read('task/N')).state is StackRecordState.ABSENT
 
-    @pytest.mark.defect('followup:12590:cb58effb0bf2e54c')
-    async def test_on_the_only_merge_attempt_n_settles_resubmits_and_lands_without_an_escalation(
-        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
-            monkeypatch.setattr(scene.launch.harness.config, 'max_merge_retries', 1)
-            s_request, _late, n_slot = await _queue_s_and_start_n_with_a_late_record(scene, monkeypatch)
-
-            await scene.land_changed('S', {'f.py': 's\n'}, s_request)
-            report = await wait_responsive(n_slot, label="N's slot ends")
-
-            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
-            assert scene.escalations.get_by_task('N') == []
-            assert await _on_main(scene, 'f.py') == 's\nn\n'
-            [refused, settled] = _requests_of(scene, 'N')
-            answer = refused.result.result()
-            assert answer.status == 'blocked' and answer.reason.startswith(STACKED_ON_UNLANDED_BASE_REASON_PREFIX), answer
-            assert refused.submitted_by_settle is False
-            assert settled.submitted_by_settle is True
-
-    @pytest.mark.mocks_dry_run_unblock
     async def test_a_second_refusal_as_stacked_in_one_merge_phase_blocks_n_naming_it_without_a_third_submission(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -836,10 +810,12 @@ class TestRow32TheBackstop:
             [_, resubmitted] = _requests_of(scene, 'N')
             assert resubmitted.submitted_by_settle is True
             assert len(_row_ids(scene, EventType.early_start_settled, 'N')) == 1
-            filed = [f'{esc.summary} {esc.detail}' for esc in scene.escalations.get_by_task('N')]
-            assert any(
-                STACKED_ON_UNLANDED_BASE_REASON_PREFIX in text and 'Merge retries exhausted' not in text for text in filed
-            ), filed
+            filed = scene.escalations.get_by_task('N')
+            assert not any('Merge retries exhausted' in f'{esc.summary} {esc.detail}' for esc in filed), filed
+            assert any(STACKED_ON_UNLANDED_BASE_REASON_PREFIX in esc.summary for esc in filed), filed
+            # The record still standing is what shows the second-refusal block
+            # ran: the ordinary blocked path settles again and drops it.
+            assert (await ledger_of(scene.git_ops).read('task/N')).state is not StackRecordState.ABSENT
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_record_naming_no_edge_keeps_todays_blocked_handling(
