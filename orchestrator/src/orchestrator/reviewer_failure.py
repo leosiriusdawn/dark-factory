@@ -18,15 +18,11 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
-from shared.cli_result import AgentResult
+from shared.cli_result import AgentResult, CliSubtype
 
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.zero_work_failure import is_zero_work_failure
-
-# CLI wire value for a run stopped by --max-budget-usd. Task 5521 owns
-# consolidating the per-package copies of this spelling into shared.
-BUDGET_CAP_SUBTYPE = 'error_max_budget_usd'
 
 
 class ReviewerFailureKind(enum.StrEnum):
@@ -161,7 +157,7 @@ def classify_reviewer_result(result: AgentResult) -> ReviewerFailure:
     Cap evidence outranks an incidental 5xx: a run that exhausted its turns or
     budget did real work, so it must never ride the transient requeue lane.
     """
-    if result.subtype == BUDGET_CAP_SUBTYPE:
+    if result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD:
         return ReviewerFailure(
             ReviewerFailureKind.BUDGET_CAP,
             f'subtype={result.subtype}, cost=${result.cost_usd:.2f}, turns={result.turns}',

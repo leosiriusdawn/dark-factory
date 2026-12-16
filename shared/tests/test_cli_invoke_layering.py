@@ -30,6 +30,7 @@ from typing import NamedTuple
 import pytest
 
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = [
     pytest.mark.whole_tree_guard,
@@ -56,6 +57,10 @@ OMICRON3 = Owner('ο3', 9898)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 OLD_MODULE = 'shared.cli_invoke'
+
+#: Importing shared.agent_failure in a fresh interpreter took 0.14 s of CPU
+#: (0.47 s wall) at host loadavg ~208; bounded by the child's own time.
+_PROBE_OWN_TIME_BUDGET_SECS = 60.0
 
 #: The modules below cli_invoke: importing one must leave it unloaded.
 LOWER_MODULES = ('shared.invocation_outcome', 'shared.cli_result', 'shared.agent_failure')
@@ -130,9 +135,7 @@ def _source_path(module: str) -> Path:
 @pytest.mark.parametrize('module', LOWER_MODULES)
 def test_importing_a_lower_module_does_not_load_cli_invoke(module: str) -> None:
     probe = f'import sys, {module}; print("shared.cli_invoke" in sys.modules)'
-    completed = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120,
-    )
+    completed = run_on_own_time([sys.executable, '-c', probe], budget=_PROBE_OWN_TIME_BUDGET_SECS)
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == 'False', (
         f'importing {module} loads shared.cli_invoke: it must sit below it'
