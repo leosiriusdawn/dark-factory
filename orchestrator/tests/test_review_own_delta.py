@@ -11,18 +11,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _stacked_repo import (
-    add_worktree,
-    commit_files,
-    fail_git_calls_starting,
-    ledger_of,
-    make_repo,
-    rev_parse,
-)
+from _stacked_holder_scene import base_on_holder, stacked_on_holder
+from _stacked_repo import commit_files, fail_git_calls_starting, ledger_of, rev_parse
 
 from orchestrator.branch_stack import (
-    BaseEdge,
-    EdgeKind,
     StackBaseLedger,
     StackBaseRead,
     StackRecordState,
@@ -30,18 +22,8 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.review_own_delta import StackBaseReader, own_delta_review_key
-from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
-
-
-async def _base_on_holder(git_ops: GitOps, holder_tip: str) -> str:
-    built = await build_base(
-        _run, git_ops.project_root, main='main',
-        tips=[BaseTip(BaseEdge('H', holder_tip, EdgeKind.LOCK), 1.0)],
-    )
-    assert isinstance(built, BuiltBase), built
-    return built.commit
 
 
 class _Scene:
@@ -61,14 +43,8 @@ class _Scene:
 
 async def _stacked(tmp_path: Path) -> _Scene:
     """task/N, recorded on a base B1 of main plus holder H's tip, with one own commit."""
-    git_ops = await make_repo(tmp_path / 'repo')
-    holder = await add_worktree(git_ops, 'H', 'main')
-    holder_tip = await commit_files(holder, {'h.txt': 'h\n'}, 'H: work')
-    base = await _base_on_holder(git_ops, holder_tip)
-    worktree = await add_worktree(git_ops, 'N', base)
-    await ledger_of(git_ops).record('task/N', base)
-    await commit_files(worktree, {'n.txt': 'n\n'}, 'N: own work')
-    return _Scene(git_ops, worktree, base, holder_tip)
+    scene = await stacked_on_holder(tmp_path / 'repo', 'N')
+    return _Scene(scene.git_ops, scene.worktree, scene.base, scene.holder_tip)
 
 
 class _UnreadableLedger:
@@ -88,7 +64,7 @@ class TestOwnDeltaReviewKey:
         scene = await _stacked(tmp_path)
         before = await scene.key()
         await commit_files(scene.git_ops.project_root, {'m.txt': 'm\n'}, 'main moves')
-        new_base = await _base_on_holder(scene.git_ops, scene.holder_tip)
+        new_base = await base_on_holder(scene.git_ops, scene.holder_tip)
         assert new_base != scene.base
 
         restacked = await restack_own_delta(
@@ -109,6 +85,7 @@ class TestOwnDeltaReviewKey:
         after = await scene.key()
         assert after is not None and after != before
 
+    @pytest.mark.defect('review:12591:9c739a115f8b')
     async def test_a_re_indent_alone_changes_the_key(self, tmp_path: Path) -> None:
         # Indentation is semantic in Python: a whitespace-blind key would let
         # an earlier PASS stand for code the reviewer never saw.

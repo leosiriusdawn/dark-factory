@@ -21,12 +21,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _review_loop_harness import review_loop_workflow
+from _stacked_holder_scene import base_on_holder, stacked_on_holder
 from _stacked_repo import add_worktree, commit_files, git, ledger_of, make_repo, rev_parse
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.branch_stack import BaseEdge, EdgeKind, restack_own_delta
+from orchestrator.branch_stack import restack_own_delta
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -50,7 +50,7 @@ class _Repo:
         """The later start's clean replay: own commits onto main plus H's tip, recorded."""
         assert self.holder_tip is not None
         await self.move_main()
-        new_base = await _base_on(self.git_ops, self.holder_tip)
+        new_base = await base_on_holder(self.git_ops, self.holder_tip)
         ledger = ledger_of(self.git_ops)
         await restack_own_delta(
             _run, self.worktree, ledger=ledger, branch=f'task/{TASK}', onto=new_base,
@@ -69,24 +69,9 @@ class _Repo:
         await commit_files(self.worktree, {'n2.txt': 'more own work\n'}, 'N: more own work')
 
 
-async def _base_on(git_ops: GitOps, holder_tip: str) -> str:
-    built = await build_base(
-        _run, git_ops.project_root, main='main',
-        tips=[BaseTip(BaseEdge('H', holder_tip, EdgeKind.LOCK), 1.0)],
-    )
-    assert isinstance(built, BuiltBase), built
-    return built.commit
-
-
 async def _stacked(tmp_path: Path) -> _Repo:
-    git_ops = await make_repo(tmp_path / 'repo')
-    holder = await add_worktree(git_ops, 'H', 'main')
-    holder_tip = await commit_files(holder, {'h.txt': 'h\n'}, 'H: work')
-    base = await _base_on(git_ops, holder_tip)
-    worktree = await add_worktree(git_ops, TASK, base)
-    await ledger_of(git_ops).record(f'task/{TASK}', base)
-    await commit_files(worktree, {'n.txt': 'n\n'}, 'N: own work')
-    return _Repo(git_ops, worktree, base, holder_tip)
+    scene = await stacked_on_holder(tmp_path / 'repo', TASK)
+    return _Repo(scene.git_ops, scene.worktree, scene.base, scene.holder_tip)
 
 
 async def _unstacked(tmp_path: Path) -> _Repo:
