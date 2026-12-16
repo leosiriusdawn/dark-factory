@@ -47,6 +47,7 @@ from _merge_lane_fakes import (
     pinned_batch_size,
     running_lane,
     times_out,
+    worktree_tree,
 )
 from _scan_scene import (
     T,
@@ -764,13 +765,109 @@ class TestRow47:
 _FILES_OF_S_AND_L = frozenset({'S.txt', 'L.txt'})
 
 
-class TestRow31:
-    """Row 31: a link whose reservation expired, picked before the verdict and named culprit, is decided by its own verify."""
+def _l_alone(files: frozenset[str]) -> bool:
+    return files & _FILES_OF_S_AND_L == {'L.txt'}
 
-    async def test_the_scan_does_not_resolve_a_link_its_own_verify_holds(self, tmp_path: Path) -> None:
-        scene = deep_scene(tmp_path, chain_cap=2)
-        deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': 60.0})
-        scene = dataclasses.replace(scene, config=scene.config.model_copy(update={'merge_deep': deep}))
+
+class SecondVerifyHeld(TreeKeyedVerifier):
+    """Holds every verify of a tree *hold* selects after the first: a link the head-failure cascade re-dispatched, still verifying."""
+
+    def __init__(self, verdict: TreeVerdict, *, hold: Callable[[frozenset[str]], bool]) -> None:
+        super().__init__(verdict)
+        self.hold = hold
+        self.held_verifies = 0
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def run_scoped(
+        self, worktree: Path, config: Any, module_configs: list[Any],
+        task_files: list[str] | None = None, **options: Any,
+    ) -> VerifyResult:
+        if self.hold(worktree_tree(worktree)):
+            self.held_verifies += 1
+            if self.held_verifies > 1:
+                self.entered.set()
+                await self.release.wait()
+        return await super().run_scoped(worktree, config, module_configs, task_files, **options)
+
+
+def _expiring_scene(tmp_path: Path) -> RestartScene:
+    """deep_scene with chain_cap 2 and a link reservation that expires on the lane's clock."""
+    scene = deep_scene(tmp_path, chain_cap=2)
+    deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': 60.0})
+    return dataclasses.replace(scene, config=scene.config.model_copy(update={'merge_deep': deep}))
+
+
+def _lease_finished(run: Running, request_id: str) -> bool:
+    return any(
+        row['request_id'] == request_id and row['activity'] in ('finished', 'verified_pending_landing')
+        for row in run.lane.snapshot()['occupancy']['leases']
+    )
+
+
+def _picked(run: Running, request_id: str) -> bool:
+    return any(
+        entry['request_id'] == request_id and entry['state'] != 'queued'
+        for entry in run.lane.snapshot()['entries']
+    )
+
+
+class TestRow31:
+    """Row 31: a link picked after its reservation expired and named culprit.
+
+    Amended by the ruling on esc-11057-3: the scan does not resolve a link
+    whose own verify is still running when the conviction applies, and its own
+    verify decides; a link the head-failure cascade already returned to the
+    buffer at the scanned tip is convicted like any waiting culprit.
+    """
+
+    async def test_a_link_still_verifying_when_the_conviction_applies_is_decided_by_its_own_verify(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _expiring_scene(tmp_path)
+        reqs = await _requests(scene, 'S', 'L')
+        ids = _ids(reqs)
+        batch_entered, release_batch = asyncio.Event(), asyncio.Event()
+        laptop = TreeKeyedRemote(
+            'laptop', scene.config.project_root, verdict=_on_verify(1, red_result(T)),
+            hold=holding_all('S', 'L'), release=release_batch, entered=batch_entered,
+        )
+        own = SecondVerifyHeld(_green, hold=_l_alone)
+        runner = TreeScanRunner(
+            answers_by_tree({'tip': _says({_T: FAIL}), 'L': _says({_T: FAIL})}, ids), repo=scene.config.project_root,
+        )
+        async with scanning(
+            scene, own, runner, speculation_depth=2, remote_runners=[laptop], merge_evidence=scan_on(2),
+        ) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(batch_entered, label="the batch's verify held", unresolved=reqs.values())
+            await run.run.until(
+                lambda: run.lane.snapshot()['chain_reservations'] == [], label='the reservation expired',
+                unresolved=reqs.values(),
+            )
+            await run.run.until(
+                lambda: _lease_finished(run, ids['L']), label="L's own verify finished", unresolved=reqs.values(),
+            )
+            # L's re-verify may run on either host once the batch's is done: hold it on both.
+            laptop.hold, laptop.entered, laptop.release = _l_alone, own.entered, own.release
+            release_batch.set()
+            await run.run.reaches(own.entered, label='L re-verifying after the cascade', unresolved=reqs.values())
+            await run.run.until(lambda: len(scan_rows(scene)) == 1, label='the scan ended', unresolved=[reqs['L']])
+            await run.run.until(
+                lambda: _picked(run, ids['S']), label='the merger picked after the scan', unresolved=[reqs['L']],
+            )
+            left_while_verifying = (reqs['L'].result.done(), ids['L'] in run.lane.batch_state.pending_convictions())
+            own.release.set()
+            outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
+
+        (scan,) = scan_rows(scene)
+        assert scan['verdict']['members'][ids['L']] == 'culprit'
+        assert left_while_verifying == (False, True)
+        assert {name: out.status for name, out in outcomes.items()} == {'S': 'done', 'L': 'done'}
+        for change in ('blocked', 'convicted'):
+            assert ids['L'] not in {row['request_id'] for row in batch_rows(scene, change)}, change
+
+    async def test_a_link_the_cascade_returned_to_the_buffer_is_convicted(self, tmp_path: Path) -> None:
+        scene = _expiring_scene(tmp_path)
         reqs = await _requests(scene, 'S', 'L')
         ids = _ids(reqs)
         batch_entered, release_batch = asyncio.Event(), asyncio.Event()
@@ -778,7 +875,7 @@ class TestRow31:
             'laptop', scene.config.project_root, verdict=red_of(T, where=holding_all('S', 'L')),
             hold=holding_all('S', 'L'), release=release_batch, entered=batch_entered,
         )
-        own = HoldingTreeVerifier(_green, hold=lambda files: files & _FILES_OF_S_AND_L == {'L.txt'})
+        own = HoldingTreeVerifier(_green, hold=_l_alone)
         runner = TreeScanRunner(
             answers_by_tree({'tip': _says({_T: FAIL}), 'L': _says({_T: FAIL})}, ids), repo=scene.config.project_root,
         )
@@ -793,18 +890,16 @@ class TestRow31:
             )
             await run.run.reaches(own.entered, label="L's own verify held", unresolved=reqs.values())
             release_batch.set()
-            await run.run.until(lambda: len(scan_rows(scene)) == 1, label='the scan applied', unresolved=[reqs['L']])
-            own.release.set()
             outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
             pending_after = dict(run.lane.batch_state.pending_convictions())
 
         (scan,) = scan_rows(scene)
         assert scan['verdict']['members'][ids['L']] == 'culprit'
-        assert {name: out.status for name, out in outcomes.items()} == {'S': 'done', 'L': 'done'}
-        for change in ('blocked', 'convicted'):
-            assert ids['L'] not in {row['request_id'] for row in batch_rows(scene, change)}, change
+        assert {name: out.status for name, out in outcomes.items()} == {'S': 'done', 'L': 'blocked'}
+        assert outcomes['L'].block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        assert f'{ids["L"]} failed {T}' in outcomes['L'].reason
+        assert chain_items(scene, 'L') == []
         assert ids['L'] not in pending_after
-        assert _landed_kinds(scene, reqs)['L'] == 'new'
 
 
 _GREEN_FIVE = ('S', 'B1', 'B2', 'B3', 'B4')
