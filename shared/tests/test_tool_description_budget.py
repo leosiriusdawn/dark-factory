@@ -12,6 +12,8 @@ from fastmcp import FastMCP
 
 from shared.mcp_server_instructions import CLIENT_INSTRUCTIONS_CAP
 from shared.tool_description_budget import (
+    Breach,
+    BreachKind,
     DescriptionBudget,
     ServedSurface,
     budget_breaches,
@@ -63,10 +65,12 @@ async def test_an_over_budget_tool_is_one_breach_naming_its_size_and_budget():
 
     [breach] = budget_breaches(surface, _budget({'alpha': 119, 'beta': 250}))
 
-    assert 'alpha' in breach
-    assert '120' in breach
-    assert '119' in breach
-    assert _TABLE_HOME in breach
+    assert breach == Breach(BreachKind.OVER_BUDGET, 'alpha', 120, 119, _TABLE_HOME)
+    message = str(breach)
+    assert 'alpha' in message
+    assert '120' in message
+    assert '119' in message
+    assert _TABLE_HOME in message
 
 
 async def test_a_served_tool_with_no_entry_is_one_breach_with_its_suggested_entry():
@@ -74,9 +78,10 @@ async def test_a_served_tool_with_no_entry_is_one_breach_with_its_suggested_entr
 
     [breach] = budget_breaches(surface, _budget({'alpha': 250}))
 
-    assert 'beta' in breach
-    assert str(suggested_budget(len(_BETA))) in breach
-    assert _TABLE_HOME in breach
+    assert breach == Breach(BreachKind.UNBUDGETED, 'beta', len(_BETA), None, _TABLE_HOME)
+    message = str(breach)
+    assert f"'beta': {suggested_budget(len(_BETA))}" in message
+    assert _TABLE_HOME in message
 
 
 async def test_an_entry_for_a_tool_not_served_is_one_stale_breach():
@@ -84,9 +89,12 @@ async def test_an_entry_for_a_tool_not_served_is_one_stale_breach():
 
     [breach] = budget_breaches(surface, _budget({'alpha': 250, 'beta': 250, 'gamma': 500}))
 
-    assert 'gamma' in breach
-    assert 'alpha' not in breach and 'beta' not in breach
-    assert _TABLE_HOME in breach
+    assert breach == Breach(BreachKind.STALE_ENTRY, 'gamma', None, 500, _TABLE_HOME)
+    message = str(breach)
+    assert 'gamma' in message
+    assert 'not served' in message
+    assert 'alpha' not in message and 'beta' not in message
+    assert _TABLE_HOME in message
 
 
 async def test_instructions_over_their_budget_are_one_breach():
@@ -94,10 +102,12 @@ async def test_instructions_over_their_budget_are_one_breach():
 
     [breach] = budget_breaches(surface, _budget({'alpha': 250, 'beta': 250}, instructions=299))
 
-    assert 'instructions' in breach
-    assert '300' in breach
-    assert '299' in breach
-    assert _TABLE_HOME in breach
+    assert breach == Breach(BreachKind.INSTRUCTIONS_OVER_BUDGET, None, 300, 299, _TABLE_HOME)
+    message = str(breach)
+    assert 'instructions' in message
+    assert '300' in message
+    assert '299' in message
+    assert _TABLE_HOME in message
 
 
 def test_breaches_are_ordered_by_tool_name():
@@ -107,8 +117,21 @@ def test_breaches_are_ordered_by_tool_name():
 
     breaches = budget_breaches(surface, _budget({'zeta': 1, 'alpha': 1}))
 
-    assert len(breaches) == 2
-    assert 'alpha' in breaches[0] and 'zeta' in breaches[1]
+    assert [breach.name for breach in breaches] == ['alpha', 'zeta']
+
+
+def test_the_instructions_breach_comes_before_every_tool_breach():
+    surface = ServedSurface(
+        instructions='i' * 10, descriptions=MappingProxyType({'alpha': 'a' * 10})
+    )
+
+    breaches = budget_breaches(surface, _budget({'alpha': 1, 'beta': 1}, instructions=1))
+
+    assert [breach.kind for breach in breaches] == [
+        BreachKind.INSTRUCTIONS_OVER_BUDGET,
+        BreachKind.OVER_BUDGET,
+        BreachKind.STALE_ENTRY,
+    ]
 
 
 @pytest.mark.parametrize(('size', 'expected'), [(0, 250), (1, 250), (249, 250), (250, 500), (1001, 1250)])

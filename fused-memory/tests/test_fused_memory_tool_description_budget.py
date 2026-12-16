@@ -2,6 +2,12 @@
 
 FUSED_MEMORY_BUDGET is the checked-in per-tool limit on what a client is
 served; raising an entry is a reviewed diff, not silent growth.
+
+The sizes are measured on CPython 3.13+, which strips docstring indentation at
+compile time. Most tools serve their docstring as-is, so under 3.11 or 3.12
+(still allowed by requires-python) each would carry its closure indentation and
+overrun its entry; only the agent_tool_descriptions constants, written at
+column 0, are immune.
 """
 
 from __future__ import annotations
@@ -104,4 +110,4 @@ async def test_the_served_surface_fits_its_budget():
     surface = await served_surface(create_mcp_server(service))
 
     breaches = budget_breaches(surface, FUSED_MEMORY_BUDGET)
-    assert breaches == [], '\n'.join(breaches)
+    assert breaches == [], '\n'.join(map(str, breaches))
