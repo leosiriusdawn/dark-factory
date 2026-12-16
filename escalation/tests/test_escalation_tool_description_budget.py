@@ -56,7 +56,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'release_workflow': 2250,
         'reload_config': 1250,
         'resolve_escalation_shas': 1500,
-        'resolve_issue': 20000,
+        'resolve_issue': 5250,
         'resume_scheduler': 750,
         'stamp_triage': 1250,
         'unhalt_merge_queue': 750,
