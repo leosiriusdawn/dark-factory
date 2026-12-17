@@ -27,6 +27,7 @@ from typing import Literal, NamedTuple
 
 import pytest
 import pytest_asyncio
+from _serial_recovery_helpers import pyproject_with_addopts
 from _shared_baseline import SharedOutcome
 from _verify_config_corpus import DF_CONFIG_PATH, load_config_scalar
 
@@ -1893,9 +1894,11 @@ class TestEachSegmentRecordsItsOwnXdist:
         """Pin ``PYTEST_XDIST_AUTO_NUM_WORKERS`` absent at both of its sources.
 
         The same pinning, for the same reasons, as
-        test_verify_load_stamp.py::TestTheStampIsTakenOnTheRealPath.
+        test_verify_load_stamp.py::TestTheStampIsTakenOnTheRealPath, which
+        also pins ``PYTEST_ADDOPTS`` absent: the resolved mode reads it.
         """
         monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
+        monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
 
     @staticmethod
     def _capped(tmp_path):
@@ -1950,6 +1953,60 @@ class TestEachSegmentRecordsItsOwnXdist:
         assert not_run, 'precondition: the budget clock left segments unrun'
         assert all(seg['xdist'] is None for seg in not_run)
         assert all(seg['xdist'] is not None for seg in segments if seg not in not_run)
+
+    @staticmethod
+    def _serial_tree(root: pathlib.Path) -> pathlib.Path:
+        """*root* with a serial pyproject at the root and in ``shared/``, as on the live tree."""
+        serial = pyproject_with_addopts(('-m', 'not large'))
+        for rel in ('pyproject.toml', 'shared/pyproject.toml'):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(serial)
+        return root
+
+    async def _capped_and_uncapped(self, tmp_path, test_command):
+        """The test entries of one configured command run capped, then uncapped.
+
+        Task 3578: two attempts of the same command recorded the same ``cmd``,
+        one ran under xdist and one did not. The cap is the only difference
+        here, so ``cmd`` must agree and the resolved mode must not.
+        """
+        capped_root = self._serial_tree(tmp_path / 'capped')
+        uncapped_root = self._serial_tree(tmp_path / 'uncapped')
+        _result, capped = await TestSegmentsReachThePersistedSummaryJson._run_persisting(
+            capped_root, test_command=test_command, config_overrides=self._capped(capped_root),
+        )
+        _result, uncapped = await TestSegmentsReachThePersistedSummaryJson._run_persisting(
+            uncapped_root, test_command=test_command,
+        )
+        capped_entry, uncapped_entry = self._test_entry(capped), self._test_entry(uncapped)
+        assert _without_cost_report(capped_entry['cmd']) == _without_cost_report(
+            uncapped_entry['cmd'],
+        ), 'the persisted cmd is the configured command, whatever ran'
+        return capped_entry, uncapped_entry
+
+    @pytest.mark.real_verify_admission
+    @pytest.mark.asyncio
+    async def test_the_same_chain_records_its_mode_capped_and_uncapped(self, tmp_path):
+        capped, uncapped = await self._capped_and_uncapped(tmp_path, self._CHAIN)
+
+        assert [seg['xdist']['mode'] for seg in capped['segments']] == [
+            'distributed', 'distributed',
+        ]
+        assert [seg['xdist']['mode'] for seg in uncapped['segments']] == ['serial', 'serial']
+
+    @pytest.mark.real_verify_admission
+    @pytest.mark.asyncio
+    async def test_the_same_single_invocation_records_its_mode_capped_and_uncapped(
+        self, tmp_path,
+    ):
+        capped, uncapped = await self._capped_and_uncapped(
+            tmp_path, 'uv run --directory shared pytest tests/ -q',
+        )
+
+        assert capped['segments'] is None, 'precondition: one invocation runs unsegmented'
+        assert capped['load']['xdist']['mode'] == 'distributed'
+        assert uncapped['load']['xdist']['mode'] == 'serial'
 
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio

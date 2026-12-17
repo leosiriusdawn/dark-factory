@@ -28,7 +28,7 @@ import shlex
 from typing import Any
 
 import pytest
-from _serial_recovery_helpers import xdist_offenders
+from _serial_recovery_helpers import pyproject_with_addopts, xdist_offenders
 from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -330,6 +330,7 @@ class TestXdistWorkers:
         ambient value set it themselves.
         """
         monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
+        monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
 
     def test_the_exact_key_set(self):
         from orchestrator.verify import _xdist_workers
@@ -337,7 +338,49 @@ class TestXdistWorkers:
         assert set(_xdist_workers(LIVE_TEST_COMMAND, {})) == {
             'n_flag',
             'auto_num_workers',
+            'mode',
+            'n_applied',
         }
+
+    @staticmethod
+    def _member(root, addopts=('-m', 'not large')):
+        """*root* holding a pyproject whose addopts are *addopts*."""
+        (root / 'pyproject.toml').write_text(pyproject_with_addopts(addopts))
+        return root
+
+    def _mode(self, cmd, env, invocation_dir):
+        from orchestrator.verify import _xdist_workers
+
+        record = _xdist_workers(cmd, env, invocation_dir=invocation_dir)
+        return record['mode'], record['n_applied']
+
+    def test_a_serial_member_records_serial(self, tmp_path):
+        assert self._mode('uv run pytest tests/', {}, self._member(tmp_path)) == ('serial', None)
+
+    def test_a_capped_serial_member_records_distributed(self, tmp_path):
+        assert self._mode('uv run pytest tests/ -n 8', {}, self._member(tmp_path)) == (
+            'distributed', '8',
+        )
+
+    def test_an_ini_literal_is_a_mode_the_flag_does_not_show(self, tmp_path):
+        """``n_flag`` reads argv only; ``mode`` and ``n_applied`` read what pytest merges."""
+        from orchestrator.verify import _xdist_workers
+
+        record = _xdist_workers(
+            'uv run pytest tests/', {},
+            invocation_dir=self._member(tmp_path, ('-n', '8', '--dist', 'loadgroup')),
+        )
+
+        assert record['n_flag'] is None
+        assert (record['mode'], record['n_applied']) == ('distributed', '8')
+
+    def test_pytest_addopts_in_the_passed_env_is_honoured(self, tmp_path):
+        mode = self._mode('uv run pytest tests/', {'PYTEST_ADDOPTS': '-n 4'}, self._member(tmp_path))
+
+        assert mode == ('distributed', '4')
+
+    def test_no_config_records_an_unknown_mode_never_serial(self, tmp_path):
+        assert self._mode('uv run pytest tests/', {}, tmp_path) == (None, None)
 
     def test_an_explicit_worker_count_is_read_off_the_flag(self):
         from orchestrator.verify import _xdist_workers
@@ -574,10 +617,14 @@ class TestXdistWorkers:
         assert _xdist_workers(LIVE_TEST_COMMAND, env) == {
             'n_flag': None,
             'auto_num_workers': '6',
+            'mode': None,
+            'n_applied': None,
         }
         assert _xdist_workers('uv run pytest tests/ -n 8', {}) == {
             'n_flag': '8',
             'auto_num_workers': None,
+            'mode': None,
+            'n_applied': None,
         }
 
     @pytest.mark.parametrize(
@@ -585,7 +632,7 @@ class TestXdistWorkers:
         ['', '   ', 'uv run pytest tests/ -n', "pytest 'unclosed", '&&', '-n 8'],
         ids=['empty', 'blank', 'dangling-n', 'unbalanced-quote', 'bare-op', 'bare-flag'],
     )
-    def test_a_malformed_command_never_raises(self, cmd):
+    def test_a_malformed_command_never_raises(self, cmd, tmp_path):
         """Same never-raise contract as ``_load_sample``: nulls, not an exception.
 
         ``-n`` with no following token is the interesting one — the structured
@@ -594,10 +641,11 @@ class TestXdistWorkers:
         """
         from orchestrator.verify import _xdist_workers
 
-        record = _xdist_workers(cmd, {})
+        record = _xdist_workers(cmd, {}, invocation_dir=self._member(tmp_path))
 
-        assert set(record) == {'n_flag', 'auto_num_workers'}
+        assert set(record) == {'n_flag', 'auto_num_workers', 'mode', 'n_applied'}
         assert record['n_flag'] is None
+        assert record['n_applied'] is None
 
     def test_the_record_is_json_native(self):
         from orchestrator.verify import _xdist_workers
@@ -929,6 +977,9 @@ class TestTheStampIsTakenOnTheRealPath:
         same resolution it is checking.
         """
         monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
+        # The resolved mode reads PYTEST_ADDOPTS off the same child env; a
+        # verify run and an operator shell may both export one.
+        monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
 
     @staticmethod
     def _stamped(summary):
@@ -1007,7 +1058,7 @@ class TestTheStampIsTakenOnTheRealPath:
         assert {e['label'] for e in entries} == set(n_flag_by_label)
         for entry in entries:
             xdist = entry['load']['xdist']
-            assert set(xdist) == {'n_flag', 'auto_num_workers'}
+            assert set(xdist) == {'n_flag', 'auto_num_workers', 'mode', 'n_applied'}
             assert xdist['n_flag'] == n_flag_by_label[entry['label']], (
                 f"{entry['label']}: the flag on disk is not the one the "
                 f"rendered command carried"
@@ -1016,6 +1067,34 @@ class TestTheStampIsTakenOnTheRealPath:
                 f"{entry['label']}: nothing set PYTEST_XDIST_AUTO_NUM_WORKERS "
                 f"for this spawn, so the stamp must say so"
             )
+
+    @pytest.mark.asyncio
+    async def test_the_resolved_mode_reaches_disk(self, tmp_path, segmented):
+        """The resolved xdist mode is read where the command runs, and persisted.
+
+        Both directories the test command runs from hold a serial pyproject:
+        the chain's first segment runs in ``shared/``, its second from the
+        root with ``--project shared``. Unsegmented, ``-n 8`` on argv
+        distributes; segmented, neither segment carries ``-n`` and admission
+        is off, so each runs serial.
+        """
+        serial = pyproject_with_addopts(('-m', 'not large'))
+        (tmp_path / 'pyproject.toml').write_text(serial)
+        (tmp_path / 'shared').mkdir()
+        (tmp_path / 'shared' / 'pyproject.toml').write_text(serial)
+
+        _result, summary = await _run_and_read_summary(
+            tmp_path, segmented=segmented, reader=_rising_reader(),
+        )
+
+        test_entry = next(e for e in self._stamped(summary) if e['label'] == 'test')
+        if segmented:
+            assert [seg['xdist']['mode'] for seg in test_entry['segments']] == [
+                'serial', 'serial',
+            ]
+        else:
+            xdist = test_entry['load']['xdist']
+            assert (xdist['mode'], xdist['n_applied']) == ('distributed', '8')
 
     @pytest.mark.asyncio
     async def test_a_skipped_leg_contributes_no_entry(self, tmp_path, segmented):
