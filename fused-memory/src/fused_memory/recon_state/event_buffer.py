@@ -20,6 +20,7 @@ from shared.sqlite_column_migration import add_column_if_missing
 from shared.write_queue_statuses import AWAITING_OPERATOR, CLAIMABLE, WriteQueueStatus
 
 from fused_memory.models.reconciliation import (
+    LEDGER_EVENT_TYPES,
     EventSource,
     EventType,
     ReconciliationEvent,
@@ -87,8 +88,9 @@ CREATE TABLE IF NOT EXISTS deferred_writes (
 );
 
 -- Task 3049: durable hourly inflow record.  event_buffer rows are DELETEd by
--- cleanup_drained once they are drained and older than max_age_seconds
--- (default 3600s), so arrival history otherwise survives ~1 hour, not a week.
+-- cleanup_drained once they are drained (or recorded ledger rows, task 11406)
+-- and older than max_age_seconds (default 3600s), so arrival history otherwise
+-- survives ~1 hour, not a week.
 -- cleanup_drained rolls the rows it is about to delete into this aggregate in
 -- the SAME transaction as the DELETE, which is what makes the count exact:
 -- an event is either still live in event_buffer or already counted here,
@@ -135,6 +137,7 @@ class _PushOutcome(StrEnum):
     """What one push did to the buffer."""
 
     buffered = 'buffered'  # a new row
+    recorded = 'recorded'  # a new ledger row, outside the backlog
     coalesced = 'coalesced'  # folded into an older buffered row
     redelivered = 'redelivered'  # already stored, so nothing changed
 
@@ -154,8 +157,27 @@ class DrainedRun(NamedTuple):
 
 _UNFOLDED_PUSH_LOG_LINE = {
     _PushOutcome.buffered: 'reconciliation.event_buffered',
+    _PushOutcome.recorded: 'reconciliation.event_recorded',
     _PushOutcome.redelivered: 'reconciliation.event_redelivered',
 }
+
+
+def _row_status(event: ReconciliationEvent) -> _PushOutcome:
+    """``recorded`` for a ``LEDGER_EVENT_TYPES`` event, ``buffered`` for any other."""
+    return _PushOutcome.recorded if event.type in LEDGER_EVENT_TYPES else _PushOutcome.buffered
+
+
+def _row_to_event(row: aiosqlite.Row) -> ReconciliationEvent:
+    """One ``event_buffer`` row as the event that was pushed."""
+    return ReconciliationEvent(
+        id=row['id'],
+        project_id=row['project_id'],
+        type=EventType(row['event_type']),
+        source=EventSource(row['event_source']),
+        agent_id=row['agent_id'],
+        timestamp=datetime.fromisoformat(row['timestamp']),
+        payload=json.loads(row['payload']),
+    )
 
 
 def _log_push(event: ReconciliationEvent, key: str | None, result: _PushResult) -> None:
@@ -332,14 +354,23 @@ class EventBuffer:
         reader uses task_id or the live task.  That also makes a fold landing
         between ``peek_buffered`` and ``drain_by_ids`` benign: the stage gets
         the pre-fold payload, and no done event can have folded into it.
+
+        A ``models.reconciliation.LEDGER_EVENT_TYPES`` event is stored with
+        status ``recorded`` (task 11406): it restates a task's own
+        followup_hold record, so reconciliation has no work for it.  Every
+        backlog reader selects ``status = 'buffered'``, so a recorded row is
+        never counted, triggered on, drained or folded (no ledger type has a
+        coalesce key).  ``peek_recorded`` reads it back, and
+        ``cleanup_drained`` sweeps it with the drained rows.
         """
         key = coalesce_key(event)
+        status = _row_status(event)
         async with self._require_access().write() as db:
             cursor = await db.execute(
                 """INSERT INTO event_buffer
                    (id, project_id, event_type, event_source, agent_id, timestamp, payload,
                     status, coalesce_key)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'buffered', ?)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO NOTHING""",
                 (
                     event.id,
@@ -349,6 +380,7 @@ class EventBuffer:
                     event.agent_id,
                     event.timestamp.isoformat(),
                     json.dumps(event.payload),
+                    status.value,
                     key,
                 ),
             )
@@ -357,7 +389,7 @@ class EventBuffer:
             elif self.coalesce_task_events and key is not None:
                 result = await self._fold_into_oldest(db, event, key)
             else:
-                result = _PushResult(_PushOutcome.buffered)
+                result = _PushResult(status)
 
         if event.agent_id is not None:
             await self._update_burst_state(event.agent_id, event.timestamp)
@@ -635,18 +667,7 @@ class EventBuffer:
                 [run_id, self.instance_id, *ids],
             )
 
-        events = []
-        for row in rows:
-            events.append(ReconciliationEvent(
-                id=row['id'],
-                project_id=row['project_id'],
-                type=EventType(row['event_type']),
-                source=EventSource(row['event_source']),
-                agent_id=row['agent_id'],
-                timestamp=datetime.fromisoformat(row['timestamp']),
-                payload=json.loads(row['payload']),
-            ))
-        return events
+        return [_row_to_event(row) for row in rows]
 
     async def drain_oldest_chunk(
         self, project_id: str, limit: int, run_id: str,
@@ -690,18 +711,7 @@ class EventBuffer:
                 [run_id, self.instance_id, *ids],
             )
 
-        events = []
-        for row in rows:
-            events.append(ReconciliationEvent(
-                id=row['id'],
-                project_id=row['project_id'],
-                type=EventType(row['event_type']),
-                source=EventSource(row['event_source']),
-                agent_id=row['agent_id'],
-                timestamp=datetime.fromisoformat(row['timestamp']),
-                payload=json.loads(row['payload']),
-            ))
-        return events
+        return [_row_to_event(row) for row in rows]
 
     async def peek_buffered(
         self, project_id: str, limit: int,
@@ -727,19 +737,24 @@ class EventBuffer:
                        LIMIT ?"""
             params = (project_id, limit)
         rows = await self._require_access().read_all(query, params)
+        return [_row_to_event(row) for row in rows]
 
-        return [
-            ReconciliationEvent(
-                id=row['id'],
-                project_id=row['project_id'],
-                type=EventType(row['event_type']),
-                source=EventSource(row['event_source']),
-                agent_id=row['agent_id'],
-                timestamp=datetime.fromisoformat(row['timestamp']),
-                payload=json.loads(row['payload']),
-            )
-            for row in rows
-        ]
+    async def peek_recorded(
+        self, project_id: str, limit: int,
+    ) -> list[ReconciliationEvent]:
+        """Read a project's recorded ledger rows, oldest first.
+
+        The ``models.reconciliation.LEDGER_EVENT_TYPES`` events ``push``
+        stored outside the backlog, mapped exactly like ``peek_buffered``.
+        """
+        rows = await self._require_access().read_all(
+            """SELECT * FROM event_buffer
+               WHERE project_id = ? AND status = 'recorded'
+               ORDER BY timestamp ASC
+               LIMIT ?""",
+            (project_id, limit),
+        )
+        return [_row_to_event(row) for row in rows]
 
     async def get_drained_events(
         self, project_id: str, run_id: str,
@@ -760,19 +775,7 @@ class EventBuffer:
                ORDER BY timestamp""",
             (project_id, run_id),
         )
-
-        return [
-            ReconciliationEvent(
-                id=row['id'],
-                project_id=row['project_id'],
-                type=EventType(row['event_type']),
-                source=EventSource(row['event_source']),
-                agent_id=row['agent_id'],
-                timestamp=datetime.fromisoformat(row['timestamp']),
-                payload=json.loads(row['payload']),
-            )
-            for row in rows
-        ]
+        return [_row_to_event(row) for row in rows]
 
     async def drain_by_ids(
         self, project_id: str, ids: list[str], run_id: str,
@@ -1228,7 +1231,7 @@ class EventBuffer:
     # ── Maintenance ────────────────────────────────────────────────────
 
     async def cleanup_drained(self, max_age_seconds: float = 3600.0) -> int:
-        """Delete drained events older than cutoff, skipping locked projects.
+        """Delete drained events and recorded ledger rows older than cutoff, skipping locked projects.
 
         Task 3049: before deleting, roll the very same rows up into
         ``event_arrival_hourly`` so the project's arrival history survives the
@@ -1334,7 +1337,7 @@ class EventBuffer:
         async with self._require_access().write() as db:
             async with db.execute(
                 """DELETE FROM event_buffer
-                   WHERE status = 'drained'
+                   WHERE status IN ('drained', 'recorded')
                      AND timestamp < ?
                      AND project_id NOT IN (
                          SELECT project_id FROM reconciliation_locks

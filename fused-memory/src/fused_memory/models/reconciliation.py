@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -26,6 +27,18 @@ class EventType(StrEnum):
     holder_protected = 'holder_protected'
     followup_promoted = 'followup_promoted'
     followup_promotion_deferred = 'followup_promotion_deferred'
+
+
+LEDGER_EVENT_TYPES: Final = frozenset({
+    EventType.followup_held,
+    EventType.followup_hold_backfilled,
+    EventType.followup_holder_protected,
+    EventType.followup_promoted,
+    EventType.followup_promotion_deferred,
+})
+"""Events that restate a task's own followup_hold record (or the holder marker), so
+reconciliation has no work for them; ``fused_memory/recon_state/event_buffer.py::EventBuffer.push``
+stores each as a recorded row outside the backlog."""
 
 
 class EventSource(StrEnum):
