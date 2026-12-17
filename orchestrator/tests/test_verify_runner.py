@@ -3802,6 +3802,33 @@ class TestRunMergeVerifyOnWorktree:
         assert result.passed is False
         assert result.build_cache == SHARED_OK
 
+    async def test_gate_broken_keeps_the_scoped_runs_command_resources(self):
+        """The scoped commands did run, so the unscoped gate's red still carries their C4 records (task 10459)."""
+        from orchestrator.verify_command_resources import Capture, CommandResources
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+        records = tuple(
+            CommandResources(capture=Capture.UNAVAILABLE, capture_reason='no cgroup scope', leg=leg)
+            for leg in ('test', 'lint')
+        )
+        run_scoped = AsyncMock(return_value=_make_pass_result(command_resources=records))
+        run_unscoped = AsyncMock(
+            return_value=MagicMock(
+                broken=True,
+                timed_out=False,
+                timed_out_subprojects=[],
+                failing_subprojects=['src/a'],
+                detail='type err',
+            )
+        )
+
+        result = await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), self._make_two_command_spec(),
+            run_scoped=run_scoped, run_unscoped=run_unscoped,
+        )
+
+        assert result.passed is False
+        assert result.command_resources == records
+
     async def test_type_check_command_survives_into_unscoped_module_configs(self):
         """type_check_command on verify_commands survives into module_configs passed to run_unscoped.
 
