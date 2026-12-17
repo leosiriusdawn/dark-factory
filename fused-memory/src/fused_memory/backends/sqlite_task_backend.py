@@ -111,6 +111,7 @@ from fused_memory.backends.task_backend_types import (
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.backends.task_projection import (
     SCHEMA_OPTIONAL_ROW_KEYS,
     TaskProjection,
@@ -2338,19 +2339,21 @@ class SqliteTaskBackend:
         statuses: list[str] | None,
         projection: TaskProjection | None,
         window: TaskWindow | None,
+        ids: list[int] | None = None,
+        order: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
         """The projected wire tasks ``task_rows_query`` selects, and how many tasks the filter matched.
 
-        ``statuses=[]`` matches nothing and runs no query. Dependencies are
-        read only when the projection keeps them, and only for the returned
-        tasks unless those are the whole tag.
+        ``statuses=[]`` or ``ids=[]`` matches nothing and runs no query.
+        Dependencies are read only when the projection keeps them, and only
+        for the returned tasks unless those are the whole tag.
         """
-        if statuses is not None and not statuses:
+        if (statuses is not None and not statuses) or (ids is not None and not ids):
             return {'tasks': [], 'total': 0}
         access = await self._get_read_access(project_root)
         query = task_rows_query(
             tag=tag, statuses=statuses, projection=projection, window=window,
-            columns=self._task_row_columns_cache[project_root],
+            columns=self._task_row_columns_cache[project_root], order=order, ids=ids,
         )
         rows = await access.read_all(query.sql, query.params)
         if window is None:
@@ -2361,7 +2364,7 @@ class SqliteTaskBackend:
         if projection is not None and 'dependencies' not in projection.row_keys:
             deps: dict[int, list[int]] = {}
         else:
-            whole_tag = window is None and statuses is None
+            whole_tag = window is None and statuses is None and ids is None
             deps = await _fetch_dependencies(
                 access.read_all, tag, None if whole_tag else [row['id'] for row in rows],
             )
@@ -2379,12 +2382,16 @@ class SqliteTaskBackend:
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
         fields: Sequence[str] | None = None,
+        *,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> GetTasksResult:
         projection = parse_task_projection(fields)
         await self.ensure_connected()
         page = await self._read_task_rows(
             project_root, tag or DEFAULT_TAG,
             statuses=statuses, projection=projection, window=None,
+            ids=None if ids is None else _int_task_ids(ids), order=order_by,
         )
         return {'tasks': page['tasks']}
 
@@ -2395,8 +2402,10 @@ class SqliteTaskBackend:
         *,
         limit: int,
         offset: int,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
-        """The ``[offset:offset + limit]`` window of what ``get_tasks`` would return, and its full length.
+        """The ``[offset:offset + limit]`` window of what ``get_tasks`` would return for the same filters and order, and its full length.
 
         The window, the projection and the total come from one statement, so
         they describe one snapshot, and only the windowed rows and their
@@ -2412,6 +2421,7 @@ class SqliteTaskBackend:
         return await self._read_task_rows(
             project_root, tag or DEFAULT_TAG,
             statuses=statuses, projection=projection, window=window,
+            ids=None if ids is None else _int_task_ids(ids), order=order_by,
         )
 
     async def get_task(
