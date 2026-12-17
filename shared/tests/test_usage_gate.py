@@ -21,6 +21,7 @@ from shared.cli_invoke import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
+from shared.testing import drive_to
 from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
@@ -105,7 +106,7 @@ class TestBeforeInvokeRaceCondition:
         gate = make_gate(['acct-A', 'acct-B'], cost_store=make_mock_cost_store())
 
         # Simulate acct-A already used, now capped
-        gate._accounts[0].capped = True
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
         gate._last_account_name = 'acct-A'
 
         captured_name_at_call: list[str | None] = []
@@ -139,7 +140,7 @@ class TestBeforeInvokeRaceCondition:
         # cost_store must be set so the `if self._cost_store:` guard allows the event.
         gate = make_gate(['acct-A', 'acct-B'], cost_store=make_mock_cost_store())
 
-        gate._accounts[0].capped = True
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
         gate._last_account_name = 'acct-A'
 
         with (
@@ -392,7 +393,7 @@ class TestAccountResumeProbLoopJsonDumpsGuard:
         """
         gate = make_gate(['acct-A'], cost_store=None)
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         # resets_at in the past → sleep_for=0, probe runs immediately
         acct.resets_at = datetime.now(UTC) - timedelta(minutes=5)
 
@@ -496,7 +497,7 @@ class TestBeforeInvokeGuardConsistency:
         gate = make_gate(['acct-A', 'acct-B'], cost_store=None)
 
         # Simulate acct-A already used, now capped — triggers failover to acct-B.
-        gate._accounts[0].capped = True
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
         gate._last_account_name = 'acct-A'
 
         with (
@@ -519,7 +520,7 @@ class TestBeforeInvokeGuardConsistency:
         gate = make_gate(['acct-A', 'acct-B'], cost_store=make_mock_cost_store())
 
         # Simulate acct-A already used, now capped — triggers failover to acct-B.
-        gate._accounts[0].capped = True
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
         gate._last_account_name = 'acct-A'
 
         with patch.object(gate, '_fire_cost_event') as mock_fire:
@@ -546,9 +547,7 @@ def probing_gate() -> tuple[UsageGate, AccountState]:
     acct = gate._accounts[0]
     config_dir = MagicMock()
     config_dir.path = Path('/tmp/probe-test')
-    # _config_dir_for(acct) resolves via _probe_config_dirs[acct.name] first
-    # (task 2139), so both seams point at the same mock.
-    gate._probe_config_dir = config_dir
+    # _config_dir_for(acct) resolves via _probe_config_dirs[acct.name] (task 2139).
     gate._probe_config_dirs = {acct.name: config_dir}
     return gate, acct
 
@@ -978,11 +977,7 @@ class TestProbeConfigDirIsolation:
 
     @pytest.mark.asyncio
     async def test_run_probe_uses_per_account_config_dir(self):
-        """_run_probe must resolve CLAUDE_CONFIG_DIR via _config_dir_for(acct).
-
-        RED on current code: _run_probe reads the single self._probe_config_dir,
-        so both accounts' probes get an identical CLAUDE_CONFIG_DIR.
-        """
+        """_run_probe must resolve CLAUDE_CONFIG_DIR via _config_dir_for(acct)."""
         gate = make_gate(['work', 'personal'])
         del gate._run_probe  # remove instance-level mock; fall back to class method
         work, personal = gate._accounts
@@ -1019,11 +1014,7 @@ class TestProbeConfigDirIsolation:
 
     @pytest.mark.asyncio
     async def test_shutdown_cleans_up_every_per_account_config_dir(self):
-        """shutdown() must clean up EVERY per-account dir, not just the alias.
-
-        RED on current code: shutdown() calls only self._probe_config_dir
-        .cleanup() (a single dir), so the 'personal' dir is never cleaned.
-        """
+        """shutdown() must clean up EVERY per-account dir."""
         gate = make_gate(['work', 'personal'])
         # Keep mocks in a MagicMock-typed local dict — pyright can't narrow
         # gate._probe_config_dirs[name] past its declared TaskConfigDir
@@ -1033,8 +1024,6 @@ class TestProbeConfigDirIsolation:
         mocks = {name: MagicMock() for name in ('work', 'personal')}
         for name, mock in mocks.items():
             gate._probe_config_dirs[name] = mock
-        # Keep the back-compat alias consistent with the (mocked) dict.
-        gate._probe_config_dir = gate._probe_config_dirs['work']
 
         await gate.shutdown()
 
@@ -1318,14 +1307,14 @@ class TestWaitForOpen:
         """Cap → other coroutine clears cap and sets _open → wait_for_open
         returns True."""
         gate = make_gate(['A'])
-        acct = gate._accounts[0]
-        acct.capped = True
+        reset = (datetime.now(UTC) + timedelta(hours=1)).replace(second=0, microsecond=0)
+        drive_to(gate, 'A', AccountPhase.CAPPED, resets_at=reset)
         gate._open.clear()
         assert gate.is_paused is True
 
         async def uncap_after_delay():
             await asyncio.sleep(0.05)
-            acct.capped = False
+            drive_to(gate, 'A', AccountPhase.AVAILABLE)
             gate._open.set()
 
         task = asyncio.create_task(uncap_after_delay())
@@ -1339,7 +1328,7 @@ class TestWaitForOpen:
         """All-capped + no reset → wait_for_open returns False after timeout."""
         gate = make_gate(['A'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         # Push reset far into the future so _refresh_capped_accounts won't
         # flip it during the wait.
         acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
@@ -1353,7 +1342,7 @@ class TestWaitForOpen:
         ``_refresh_capped_accounts`` flips it to probing and we open up."""
         gate = make_gate(['A'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
         gate._open.clear()
 
@@ -1389,9 +1378,9 @@ class TestSoonestResetsAt:
         earlier = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
         later = datetime(2025, 1, 1, 14, 0, 0, tzinfo=UTC)
 
-        gate._accounts[0].capped = True
+        drive_to(gate, 'A', AccountPhase.CAPPED)
         gate._accounts[0].resets_at = later
-        gate._accounts[1].capped = True
+        drive_to(gate, 'B', AccountPhase.CAPPED)
         gate._accounts[1].resets_at = earlier
 
         assert gate.soonest_resets_at == earlier
@@ -1403,13 +1392,12 @@ class TestSoonestResetsAt:
         known = datetime(2025, 6, 15, 8, 0, 0, tzinfo=UTC)
 
         # A: capped, resets_at known
-        gate._accounts[0].capped = True
+        drive_to(gate, 'A', AccountPhase.CAPPED)
         gate._accounts[0].resets_at = known
         # B: capped, resets_at unknown (None)
-        gate._accounts[1].capped = True
+        drive_to(gate, 'B', AccountPhase.CAPPED)
         gate._accounts[1].resets_at = None
         # C: not capped, has a resets_at (should be ignored)
-        gate._accounts[2].capped = False
         gate._accounts[2].resets_at = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
 
         assert gate.soonest_resets_at == known
@@ -1417,9 +1405,9 @@ class TestSoonestResetsAt:
     def test_returns_none_when_all_capped_accounts_have_unknown_resets_at(self):
         """If every capped account has resets_at=None the property returns None."""
         gate = make_gate(['A', 'B'])
-        gate._accounts[0].capped = True
+        drive_to(gate, 'A', AccountPhase.CAPPED)
         gate._accounts[0].resets_at = None
-        gate._accounts[1].capped = True
+        drive_to(gate, 'B', AccountPhase.CAPPED)
         gate._accounts[1].resets_at = None
 
         assert gate.soonest_resets_at is None
@@ -1427,9 +1415,10 @@ class TestSoonestResetsAt:
 
 # ---------------------------------------------------------------------------
 # step-01/02: AccountPhase scaffolding — explicit `phase` field on
-# AccountState + a legacy-compat property shim for the old boolean flags
-# (capped/probing/probe_in_flight/auth_failed), plus the UsageGate
-# `_shutting_down` guard field.  AccountPhase / IllegalTransitionError are
+# AccountState, read through the capped/probing/probe_in_flight/auth_failed
+# views, plus the UsageGate `_shutting_down` guard field.  The views'
+# read-only contract is pinned in test_usage_gate_test_seam.py (task 9857).
+# AccountPhase / IllegalTransitionError are
 # imported *inside* each test (not at module scope) since they do not exist
 # yet on the base branch — this keeps the rest of the file collectible while
 # these specific tests fail red.
@@ -1437,7 +1426,7 @@ class TestSoonestResetsAt:
 
 
 class TestAccountPhaseScaffolding:
-    """step-01: AccountPhase(StrEnum) + IllegalTransitionError + compat shim."""
+    """step-01: AccountPhase(StrEnum) + IllegalTransitionError; a fresh account is AVAILABLE."""
 
     def test_account_phase_importable_with_exact_members(self):
         from shared.usage_gate import AccountPhase
@@ -1461,93 +1450,6 @@ class TestAccountPhaseScaffolding:
         assert acct.probe_in_flight is False
         assert acct.auth_failed is False
         assert acct.near_cap is False
-
-    def test_capped_setter_maps_to_phase(self):
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.capped = True
-        assert acct.phase == AccountPhase.CAPPED
-        assert acct.capped is True
-        assert acct.probing is False
-        assert acct.probe_in_flight is False
-        assert acct.auth_failed is False
-
-    def test_probing_setter_maps_to_phase(self):
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.probing = True
-        assert acct.phase == AccountPhase.PROBING
-        assert acct.probing is True
-        assert acct.capped is False
-        assert acct.probe_in_flight is False
-        assert acct.auth_failed is False
-
-    def test_probe_in_flight_setter_maps_to_phase(self):
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.probe_in_flight = True
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-        assert acct.probe_in_flight is True
-        assert acct.capped is False
-        assert acct.probing is False
-        assert acct.auth_failed is False
-
-    def test_auth_failed_setter_maps_to_phase(self):
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.auth_failed = True
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        assert acct.auth_failed is True
-        assert acct.capped is False
-        assert acct.probing is False
-        assert acct.probe_in_flight is False
-
-    def test_mutual_exclusion_by_construction(self):
-        """Setting capped=True then auth_failed=True leaves only auth_failed True.
-
-        Guards against the pre-refactor bug class where independent boolean
-        fields could both be True simultaneously.
-        """
-        acct = AccountState(name='acct-A', token='tok')
-        acct.capped = True
-        acct.auth_failed = True
-        assert acct.auth_failed is True
-        assert acct.capped is False
-
-    def test_setter_clear_of_non_current_flag_is_noop(self):
-        """Clearing a flag that does NOT match the current phase is a no-op."""
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.probe_in_flight = True
-        acct.probing = False  # probing is not the current phase -> no-op
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-        assert acct.probe_in_flight is True
-
-    def test_setter_clear_of_current_flag_resets_to_available(self):
-        """Clearing the flag matching the CURRENT phase resets to AVAILABLE."""
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.capped = True
-        acct.capped = False
-        assert acct.phase == AccountPhase.AVAILABLE
-
-    def test_near_cap_is_independent_of_phase_and_bool_setters(self):
-        from shared.usage_gate import AccountPhase
-
-        acct = AccountState(name='acct-A', token='tok')
-        acct.near_cap = True
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.near_cap is True
-
-        # The legacy bool setters must not touch near_cap.
-        acct.capped = True
-        assert acct.near_cap is True
 
     def test_usage_gate_has_shutting_down_flag_defaulting_false(self):
         gate = make_gate(['acct-A'])
@@ -1640,7 +1542,7 @@ class TestTransitionLegality:
         """AUTH_FAILED -> PROBE_IN_FLIGHT is not in the legal-transitions table."""
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         open_before = gate._open.is_set()
 
         with pytest.raises(IllegalTransitionError):
@@ -2126,7 +2028,7 @@ class TestHandleCapDetectedViaTransition:
     async def test_demotes_auth_failed_account_to_capped_with_auth_cleared(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         assert acct.phase == AccountPhase.AUTH_FAILED
 
         result = gate._handle_cap_detected('usage limit', None, acct.token)
@@ -2496,8 +2398,7 @@ class TestAuthRecoveryViaTransition:
         demoted to CAPPED (the single legal AUTH_FAILED->CAPPED edge)."""
         gate = make_gate(['a'], wait_for_reset=True, cost_store=make_mock_cost_store())
         del gate._run_probe  # fall back to the real method under test
-        gate._probe_config_dir = MagicMock()
-        gate._probe_config_dir.path = Path('/tmp/probe-test')
+        gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
 
         acct = gate._accounts[0]
         acct.phase = AccountPhase.AUTH_FAILED
@@ -2541,8 +2442,7 @@ class TestAuthRecoveryViaTransition:
     async def test_run_probe_demotion_fires_cap_hit_event(self):
         gate = make_gate(['a'], wait_for_reset=True, cost_store=make_mock_cost_store())
         del gate._run_probe
-        gate._probe_config_dir = MagicMock()
-        gate._probe_config_dir.path = Path('/tmp/probe-test')
+        gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
 
         acct = gate._accounts[0]
         acct.phase = AccountPhase.AUTH_FAILED
@@ -2570,8 +2470,7 @@ class TestAuthRecoveryViaTransition:
         coverage, pinned here too since it shares this method."""
         gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
         del gate._run_probe
-        gate._probe_config_dir = MagicMock()
-        gate._probe_config_dir.path = Path('/tmp/probe-test')
+        gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
 
         acct = gate._accounts[0]
         assert acct.phase == AccountPhase.AVAILABLE
@@ -3018,11 +2917,11 @@ class TestParksAreLimitWaits:
         ledger = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
 
         parked = await _park_then(ledger, clock, gate)
-        acct.capped = False
+        drive_to(gate, 'a', AccountPhase.AVAILABLE)
         gate._open.set()
         lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
         clock.advance(4)
@@ -3067,7 +2966,7 @@ class TestParksAreLimitWaits:
         elsewhere = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
 
         parked = asyncio.create_task(gate.before_invoke())
@@ -3076,7 +2975,7 @@ class TestParksAreLimitWaits:
         assert not parked.done(), 'with every account capped, before_invoke must park'
         with bound_ledger(elsewhere):
             clock.advance(30)
-            acct.capped = False
+            drive_to(gate, 'a', AccountPhase.AVAILABLE)
             gate._open.set()
             lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
 
