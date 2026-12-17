@@ -82,6 +82,13 @@ def _real_config(
     )
 
 
+def _reconstruct(record: PersistedMergeRequest, config: OrchestratorConfig) -> MergeRequest:
+    """reconstruct_merge_request with the record's task branch paired by parse()."""
+    return reconstruct_merge_request(
+        record, config, branch=QueuedBranch.parse(record.branch, config.git.branch_prefix),
+    )
+
+
 def _make_req(
     task_id: str,
     branch: str,
@@ -390,7 +397,7 @@ class TestReconstructMergeRequest:
         store.record(original)
         [persisted] = store.load()
 
-        reconstructed = reconstruct_merge_request(persisted, config)
+        reconstructed = _reconstruct(persisted, config)
 
         # Must be a MergeRequest (not a GroupMergeRequest).
         assert type(reconstructed) is MergeRequest
@@ -1735,7 +1742,7 @@ class TestReconstructMergeRequestTypedBranch:
             enqueued_at=0.0,
         )
 
-        req = reconstruct_merge_request(persisted, config)
+        req = _reconstruct(persisted, config)
 
         # Narrow FIRST (pyright-clean pre-flip; RED at runtime today).
         assert isinstance(req.branch, QueuedBranch), (
@@ -2073,7 +2080,7 @@ class TestLegacyJournalRecordRederivesModules:
         )
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator', 'tests/scripts'], (
             f'a legacy record must re-derive its modules from the preserved '
@@ -2098,7 +2105,7 @@ class TestLegacyJournalRecordRederivesModules:
         )
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert req.module_configs == [], (
             f'a docs-only legacy record must NOT be widened; got '
@@ -2124,7 +2131,7 @@ class TestLegacyJournalRecordRederivesModules:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert req.module_configs == []
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -2149,7 +2156,7 @@ class TestLegacyJournalRecordRederivesModules:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator'], (
             f'an unresolvable persisted prefix must fall back to the '
@@ -2197,7 +2204,7 @@ class TestPersistedPrefixesAreDedupedByResolvedConfig:
         store = _write_journal(tmp_path / 'merge_queue.json', entry)
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator'], (
             f'three prefixes resolving to one registered config must dedupe to '
@@ -2216,7 +2223,7 @@ class TestPersistedPrefixesAreDedupedByResolvedConfig:
         store = _write_journal(tmp_path / 'merge_queue.json', entry)
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['shared', 'orchestrator']
 
@@ -2247,7 +2254,7 @@ class TestMalformedModulePrefixesValueIsTreatedAsUnknown:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator'], (
             f'a malformed value must fall through to the task_files '
@@ -2277,7 +2284,7 @@ class TestMalformedModulePrefixesValueIsTreatedAsUnknown:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator']
 
@@ -2300,7 +2307,7 @@ class TestMalformedModulePrefixesValueIsTreatedAsUnknown:
         store = _write_journal(tmp_path / 'merge_queue.json', entry)
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator']
 
@@ -2329,7 +2336,7 @@ class TestUnrecoverableModuleSetStaysLoudAcrossRestarts:
         ``buffer_owned_request`` does."""
         store = MergeQueueStore(store_path)
         [record] = store.load()
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
         store.record(req)
         return req, store
 
@@ -2403,7 +2410,7 @@ class TestUnrecoverableModuleSetStaysLoudAcrossRestarts:
 
         [record] = store.load()
         assert record.module_prefixes == []
-        store.record(reconstruct_merge_request(record, config))
+        store.record(_reconstruct(record, config))
 
         [reloaded] = MergeQueueStore(store_path).load()
         assert reloaded.module_prefixes == [], (
@@ -2422,7 +2429,7 @@ class TestUnrecoverableModuleSetStaysLoudAcrossRestarts:
             store_path, _legacy_journal_entry('mr-regained', task_files=None),
         )
         [record] = store.load()
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
         req.module_configs = [config.for_module('orchestrator')]  # type: ignore[list-item]
 
         store.record(req)
