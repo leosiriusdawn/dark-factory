@@ -218,6 +218,20 @@ async def test_a_reasonless_subtask_cancel_gets_the_dotted_id_refusal(stack: Sta
 
 
 @pytest.mark.asyncio
+async def test_a_reasonless_cancel_of_an_ungated_id_the_store_accepts_is_refused(
+    stack: Stack,
+) -> None:
+    """'+T' is not decimal, so the cancel-children gate never sees it, yet the store parses it
+    as T: plan_stamp at the transition is the backstop that still demands a reason."""
+    task_id = await stack.seed('pending', 'T')
+
+    result = await _cancel(stack, f'+{task_id}')
+
+    _assert_required(result, f'+{task_id}')
+    await _assert_untouched(stack, task_id)
+
+
+@pytest.mark.asyncio
 async def test_a_refusal_is_journalled_as_a_failed_status_write(stack: Stack) -> None:
     task_id = await stack.seed('pending', 'T')
 
