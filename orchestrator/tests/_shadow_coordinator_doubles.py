@@ -13,7 +13,7 @@ events production would.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,7 +33,8 @@ from orchestrator.evals.configs import (
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.run_store import RunStore
+from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_budget import BudgetPricer, BudgetSpend
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
 from orchestrator.shadow_storm_policy import StormTrip
@@ -120,6 +121,8 @@ class Script:
     """What the fake runner does for one (shape, candidate)."""
 
     outcome: CellRunOutcome | None = None
+    outcome_for: Callable[[CellRequest], CellRunOutcome] | None = None
+    """Builds each run's outcome from its request, e.g. to write a result under the cell that ran."""
     prepare_raises: BaseException | None = None
     after_prepare: Callable[[CellRequest], None] | None = None
     run_raises: BaseException | None = None
@@ -176,6 +179,8 @@ class FakeRunner:
             script.before_return(request)
         if script.run_raises is not None:
             raise script.run_raises
+        if script.outcome_for is not None:
+            return script.outcome_for(request)
         return script.outcome or self.default
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
@@ -309,6 +314,11 @@ def default_candidates() -> dict[str, EvalConfig]:
     }
 
 
+def _rig_at_list(cells: Sequence[ShadowCell]) -> BudgetSpend:
+    """The rig's default budget pricer: every counted cell at list dollars, as with no price sheet."""
+    return BudgetSpend.all_at_list(cells, 'coordinator rig: no price sheet')
+
+
 def build_coordinator(
     tmp_path: Path,
     costs: CostStore,
@@ -327,6 +337,7 @@ def build_coordinator(
     reader: FakeTaskReader | None = None,
     plan_reader: FakePlanReader | None = None,
     steward: StewardShapeDeps | None = None,
+    budget_spend: BudgetPricer | None = None,
 ) -> CoordinatorRig:
     db_path = tmp_path / 'runs.db'
     config = config or shadow_config()
@@ -353,6 +364,7 @@ def build_coordinator(
         resolve_candidate=resolve_candidate or candidates.get,
         read_task=reader,
         read_production_plan=plan_reader,
+        budget_spend=budget_spend or _rig_at_list,
         steward=steward,
     )
     coordinator = ShadowCoordinator(

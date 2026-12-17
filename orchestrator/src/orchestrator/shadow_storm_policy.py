@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 
 from orchestrator.run_store import ShadowStormRecord
+from orchestrator.shadow_budget import BudgetSpend
 from orchestrator.shadow_open_policy import budget_exhausted
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowStormCause
 
@@ -128,7 +129,7 @@ class RunEndedCell:
 class StormFacts:
     """What the storm guards read, gathered over the current storm window."""
 
-    spent_usd: float
+    spend: BudgetSpend
     daily_budget_usd: float
     run_ends_newest_first: tuple[RunEndedCell, ...]
     failure_streak_pause: int
@@ -165,11 +166,12 @@ class StormState:
 
 
 def _budget_trip(facts: StormFacts) -> str | None:
-    if not budget_exhausted(facts.spent_usd, facts.daily_budget_usd):
+    spend = facts.spend
+    if not budget_exhausted(spend.usd, facts.daily_budget_usd):
         return None
     return (
-        f'metered shadow spend {facts.spent_usd:.2f} USD reached the daily cap '
-        f'{facts.daily_budget_usd:.2f} USD'
+        f'shadow model spend {spend.usd:.2f} USD reached the daily cap '
+        f'{facts.daily_budget_usd:.2f} USD: {spend.describe()}'
     )
 
 

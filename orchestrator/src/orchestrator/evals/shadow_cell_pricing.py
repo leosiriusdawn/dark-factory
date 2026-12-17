@@ -1,4 +1,4 @@
-"""What one scored shadow cell cost on one basis, and how each role's model is bought.
+"""What one shadow cell cost on one basis, and how each role's model is bought.
 
 Two bases (plans/live-shadow-eval-prd.md C5, "All-in cost per finished task"):
 
@@ -8,10 +8,14 @@ Two bases (plans/live-shadow-eval-prd.md C5, "All-in cost per finished task"):
   is bought is decided by ordered rules over tracked tables, never by a
   candidate's name (:func:`purchase_of`).
 
-The eval-only judge's spend is an instrument cost, not the arm's, so it is
-left out on both bases. A cell whose inputs were not recorded is
-:class:`Unmeasured`, never priced as zero; a cell no rule can price is
-:class:`Unpriced` with the reason, never a partial figure.
+Two scopes share that one rule. The report prices an arm (:func:`price_cell`):
+the eval-only judge's spend is an instrument cost, not the arm's, so it is
+left out on both bases, and verify hours are in. The daily budget prices
+model spend (:func:`price_spend`, plan basis only; decision 10): the judge's
+spend is spend, so it is in, and verify hours are machine time, so they are
+out. A cell whose inputs were not recorded is :class:`Unmeasured`, never
+priced as zero; a cell no rule can price is :class:`Unpriced` with the
+reason, never a partial figure.
 """
 
 from __future__ import annotations
@@ -26,9 +30,15 @@ from shared.usage_gate import scope_for
 
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, codex_pi_candidates
 from orchestrator.evals.credits import CREDIT_TARIFFS, CreditPlan
-from orchestrator.evals.metrics import CANDIDATE_WORKFLOW_ROLES, RoleUnderTest, RoleUsage
+from orchestrator.evals.metrics import (
+    CANDIDATE_WORKFLOW_ROLES,
+    EvalMetrics,
+    RoleUnderTest,
+    RoleUsage,
+)
 from orchestrator.evals.price_sheet import MissingPriceSheet, PriceSheet
 from orchestrator.evals.shadow_cell_readings import ScoredCell
+from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import CostBasis
 
 if TYPE_CHECKING:
@@ -45,6 +55,7 @@ __all__ = [
     'Unmeasured',
     'Unpriced',
     'price_cell',
+    'price_spend',
     'purchase_of',
 ]
 
@@ -153,6 +164,20 @@ class _Inputs:
     verify_usd: float | None
 
 
+@dataclass(frozen=True)
+class _Scope:
+    """Which roles a price counts, and whether it adds the cell's merge-verify hours when a sheet prices them."""
+
+    excluded_roles: frozenset[str]
+    adds_verify: bool
+
+
+_ARM = _Scope(excluded_roles=EXCLUDED_ROLES, adds_verify=True)
+"""The report's scope: an arm's cost, without the instrument's judge, with its verify hours."""
+_SPEND = _Scope(excluded_roles=frozenset(), adds_verify=False)
+"""The daily budget's scope: every role's model spend, the judge's included, and no machine time."""
+
+
 def price_cell(
     reading: ScoredCell,
     *,
@@ -161,23 +186,38 @@ def price_cell(
     rules: PurchaseRules,
 ) -> CellPrice:
     """What *reading*'s cell cost on *basis*, without the eval judge's spend."""
-    inputs = _inputs(reading, sheet)
+    cell = reading.cell
+    inputs = _inputs(cell, reading.metrics, sheet, _ARM)
     if isinstance(inputs, Unmeasured):
         return inputs
     if basis is PriceBasis.LIST:
         return _price_list(inputs)
     if isinstance(sheet, MissingPriceSheet):
         return Unpriced(sheet.reason)
-    return _price_plan(reading, inputs, sheet, rules)
+    return _price_plan(cell, inputs, sheet, rules, _ARM)
 
 
-def _inputs(reading: ScoredCell, sheet: PriceSheet | MissingPriceSheet) -> _Inputs | Unmeasured:
-    metrics, cell_id = reading.metrics, reading.cell.cell_id
+def price_spend(
+    cell: ShadowCell, metrics: EvalMetrics, *, sheet: PriceSheet, rules: PurchaseRules,
+) -> CellPrice:
+    """What *cell*'s model spend cost on the plan basis: every role, the eval judge in, no verify hours."""
+    inputs = _inputs(cell, metrics, sheet, _SPEND)
+    if isinstance(inputs, Unmeasured):
+        return inputs
+    return _price_plan(cell, inputs, sheet, rules, _SPEND)
+
+
+def _inputs(
+    cell: ShadowCell, metrics: EvalMetrics, sheet: PriceSheet | MissingPriceSheet, scope: _Scope,
+) -> _Inputs | Unmeasured:
+    cell_id = cell.cell_id
     if metrics.role_usage is None:
         return Unmeasured('role_usage', cell_id)
     if metrics.dispatched_models is None:
         return Unmeasured('dispatched_models', cell_id)
-    roles = {role: used for role, used in metrics.role_usage.items() if role not in EXCLUDED_ROLES}
+    roles = {
+        role: used for role, used in metrics.role_usage.items() if role not in scope.excluded_roles
+    }
     models: dict[str, tuple[str, ...]] = {}
     for role in roles:
         records = metrics.dispatched_models.get(role)
@@ -185,7 +225,7 @@ def _inputs(reading: ScoredCell, sheet: PriceSheet | MissingPriceSheet) -> _Inpu
             return Unmeasured(f'dispatched_models[{role}]', cell_id)
         models[role] = tuple(dict.fromkeys(record['model'] for record in records))
     verify_usd = None
-    if isinstance(sheet, PriceSheet):
+    if scope.adds_verify and isinstance(sheet, PriceSheet):
         if metrics.verify_wall_secs is None:
             return Unmeasured('verify_wall_secs', cell_id)
         verify_usd = metrics.verify_wall_secs / _SECONDS_PER_HOUR * sheet.verify_usd_per_hour
@@ -218,8 +258,13 @@ def _price_list(inputs: _Inputs) -> CellPrice:
 
 
 def _price_plan(
-    reading: ScoredCell, inputs: _Inputs, sheet: PriceSheet, rules: PurchaseRules,
+    cell: ShadowCell, inputs: _Inputs, sheet: PriceSheet, rules: PurchaseRules, scope: _Scope,
 ) -> CellPrice:
+    # A sheet is always present here, so the verify hours are priced exactly when the scope adds them.
+    assert (inputs.verify_usd is not None) == scope.adds_verify, (
+        f'cell {cell.cell_id}: verify_usd={inputs.verify_usd!r} on a scope with '
+        f'adds_verify={scope.adds_verify}'
+    )
     total = 0.0
     credit_plans: set[CreditPlan] = set()
     for role, used in inputs.roles.items():
@@ -237,11 +282,10 @@ def _price_plan(
         if isinstance(rate, Unpriced):
             return rate
         total += dollars * rate
-    credits = _credit_dollars(reading, credit_plans, sheet)
+    credits = _credit_dollars(cell, credit_plans, sheet)
     if isinstance(credits, Unpriced):
         return credits
-    assert inputs.verify_usd is not None
-    return Priced(total + credits + inputs.verify_usd)
+    return Priced(total + credits + (inputs.verify_usd or 0.0))
 
 
 def _role_purchase(role: str, models: tuple[str, ...], rules: PurchaseRules) -> Purchase | Unpriced:
@@ -273,12 +317,11 @@ def _rate_per_list_usd(kind: PurchaseKind, sheet: PriceSheet) -> float | Unprice
 
 
 def _credit_dollars(
-    reading: ScoredCell, plans: set[CreditPlan], sheet: PriceSheet,
+    cell: ShadowCell, plans: set[CreditPlan], sheet: PriceSheet,
 ) -> float | Unpriced:
     """The row's credits at the plan's rate, once per cell: the row records one credit total."""
     if not plans:
         return 0.0
-    cell = reading.cell
     if len(plans) > 1:
         return Unpriced(
             f'cell {cell.cell_id} ran on several credit plans ({", ".join(sorted(plans))}), '

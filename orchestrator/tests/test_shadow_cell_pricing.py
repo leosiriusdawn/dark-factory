@@ -28,6 +28,7 @@ from orchestrator.evals.shadow_cell_pricing import (
     Unmeasured,
     Unpriced,
     price_cell,
+    price_spend,
     purchase_of,
 )
 from orchestrator.evals.shadow_cell_readings import ScoredCell, read_settled_cell, shape_rule
@@ -276,3 +277,80 @@ class TestUnmeasured:
         reading = opus_cell(tmp_path, verify_wall_secs=None)
         priced = price_cell(reading, basis=PriceBasis.LIST, sheet=MISSING, rules=RULES)
         assert_priced(priced, 6.0)
+
+
+class TestModelSpend:
+    """The budget's scope: every role's spend, the eval judge in, and no verify hours."""
+
+    @staticmethod
+    def spend(reading: ScoredCell) -> object:
+        return price_spend(reading.cell, reading.metrics, sheet=SHEET, rules=RULES)
+
+    def test_every_role_with_the_judge_at_the_seat_rate_and_no_verify(self, tmp_path: Path) -> None:
+        reading = opus_cell(tmp_path, verify_wall_secs=3600.0)
+        assert_priced(self.spend(reading), (3.0 + 1.0 + 2.0 + 50.0) * 0.12)
+
+    def test_no_verify_time_still_prices(self, tmp_path: Path) -> None:
+        assert_priced(self.spend(opus_cell(tmp_path, verify_wall_secs=None)), 56.0 * 0.12)
+
+    def test_a_credit_plan_cell_is_its_credits_plus_its_seat_roles_never_zero(self, tmp_path: Path) -> None:
+        reading = opus_cell(
+            tmp_path,
+            role_usage={
+                'implementer': usage(3.0, 'price_table'), 'debugger': usage(1.0, 'price_table'),
+                'reviewer': usage(2.0), 'judge': usage(50.0),
+            },
+            dispatched={
+                'implementer': [configs.GLM_MODEL], 'debugger': [configs.GLM_MODEL],
+                'reviewer': ['opus'], 'judge': ['sonnet'],
+            },
+            cost_basis=CostBasis.SUBSCRIPTION, cost_credits=500.0, cost_usd=4.0,
+        )
+        priced = self.spend(reading)
+        assert_priced(priced, 500.0 * 0.01 + (2.0 + 50.0) * 0.12)
+        assert isinstance(priced, Priced) and priced.usd > 0
+
+    def test_a_pay_as_you_go_role_counts_its_list_dollars(self, tmp_path: Path) -> None:
+        reading = opus_cell(
+            tmp_path,
+            role_usage={
+                'implementer': usage(3.0, 'price_table'), 'reviewer': usage(2.0), 'judge': usage(50.0),
+            },
+            dispatched={'implementer': [configs.DEEPSEEK_MODEL], 'reviewer': ['opus'], 'judge': ['sonnet']},
+        )
+        assert_priced(self.spend(reading), 3.0 + (2.0 + 50.0) * 0.12)
+
+    def test_a_codex_role_on_a_chatgpt_login_without_capacity_is_unpriced(self, tmp_path: Path) -> None:
+        reading = opus_cell(
+            tmp_path,
+            role_usage={'implementer': usage(3.0, 'price_table'), 'judge': usage(50.0)},
+            dispatched={'implementer': [configs.CODEX_SOL_MODEL], 'judge': ['sonnet']},
+        )
+        priced = self.spend(reading)
+        assert isinstance(priced, Unpriced)
+        assert 'ChatGPT login' in priced.reason
+
+    def test_a_credit_plan_with_no_price_in_the_sheet_is_unpriced(self, tmp_path: Path) -> None:
+        reading = opus_cell(
+            tmp_path,
+            role_usage={'implementer': usage(3.0, 'price_table'), 'judge': usage(50.0)},
+            dispatched={'implementer': [configs.MIMO_FLASH_MODEL], 'judge': ['sonnet']},
+            cost_basis=CostBasis.SUBSCRIPTION, cost_credits=200.0, cost_usd=3.0,
+        )
+        priced = self.spend(reading)
+        assert isinstance(priced, Unpriced)
+        assert CreditPlan.MIMO_TOKEN_PLAN.value in priced.reason
+
+    def test_a_model_no_purchase_rule_knows_is_unpriced(self, tmp_path: Path) -> None:
+        reading = opus_cell(
+            tmp_path,
+            role_usage={'implementer': usage(3.0), 'judge': usage(50.0)},
+            dispatched={'implementer': ['no-such-model'], 'judge': ['sonnet']},
+        )
+        priced = self.spend(reading)
+        assert isinstance(priced, Unpriced)
+        assert 'no-such-model' in priced.reason
+
+    def test_no_role_usage_is_unmeasured(self, tmp_path: Path) -> None:
+        reading = opus_cell(tmp_path, role_usage=None)
+        assert self.spend(reading) == Unmeasured('role_usage', reading.cell.cell_id)

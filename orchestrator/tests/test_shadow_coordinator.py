@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import sqlite3
 import threading
@@ -17,6 +18,8 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
+from _shadow_all_in_seed import RULES, SHEET
+from _shadow_budget_seed import write_roles_result
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -45,6 +48,7 @@ from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.metrics import RoleUnderTest
+from orchestrator.evals.shadow_budget_pricing import price_window
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import (
     CellChange,
@@ -53,6 +57,7 @@ from orchestrator.run_store import (
     ShadowCellInputs,
     ShadowCellQuery,
 )
+from orchestrator.shadow_budget import BudgetSpend
 from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
@@ -542,8 +547,23 @@ def _seed_cell(
     reason: str | None = None,
 ) -> None:
     """Store a metered implementer cell already in *state*, opened and ended now."""
+    rig.store.insert_shadow_cell(_cell_row(
+        rig, task_id=task_id, candidate=candidate, state=state, cost_usd=cost_usd, reason=reason,
+    ))
+
+
+def _cell_row(
+    rig: CoordinatorRig,
+    *,
+    task_id: str,
+    candidate: str,
+    state: ShadowCellState,
+    cost_usd: float = 0.0,
+    reason: str | None = None,
+) -> ShadowCell:
+    """A metered implementer cell already in *state*, opened and ended now, not yet stored."""
     now = rig.clock.now()
-    rig.store.insert_shadow_cell(ShadowCell(
+    return ShadowCell(
         cell_id=f'seed-{task_id}-{candidate}',
         project_id=PROJECT_ID,
         task_id=task_id,
@@ -563,7 +583,7 @@ def _seed_cell(
         running_at=now,
         run_ended_at=now,
         settle_deadline=now + timedelta(hours=168),
-    ))
+    )
 
 
 def _over_the_psi_threshold() -> tuple[PsiAdmissionConfig, PsiSample]:
@@ -628,7 +648,7 @@ async def test_a_saturated_host_opens_no_arm_of_the_block(tmp_path, costs):
 
 
 @pytest.mark.asyncio
-async def test_metered_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, costs):
+async def test_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, costs):
     rig = _block_rig(tmp_path, costs)
     _seed_cell(
         rig, task_id='another-task', candidate='claude-sonnet-max',
@@ -641,6 +661,28 @@ async def test_metered_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, 
     assert opened == []
     assert [cell.task_id for cell in _cells(rig)] == ['another-task']
     assert _skips(rig) == sorted((name, 'budget_exhausted') for name in _SLATE)
+
+
+@pytest.mark.asyncio
+async def test_the_open_gate_counts_the_plan_basis_figure(tmp_path, costs):
+    rig = _block_rig(
+        tmp_path, costs, budget_spend=functools.partial(price_window, sheet=SHEET, rules=RULES),
+    )
+    cap = rig.config.daily_budget_usd
+    row = _cell_row(
+        rig, task_id='another-task', candidate='claude-sonnet-max',
+        state=_S.AWAITING_REFERENCE, cost_usd=cap + 0.5,
+    )
+    result = write_roles_result(tmp_path / 'results', row, {
+        'implementer': ('sonnet', cap, 'cli'), 'judge': ('sonnet', 0.5, 'cli'),
+    })
+    rig.store.insert_shadow_cell(dataclasses.replace(row, result_path=result))
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert len(opened) == len(_SLATE)
+    assert _skips(rig) == []
 
 
 @pytest.mark.asyncio
@@ -903,6 +945,7 @@ def _deps_only(tmp_path: Path) -> ShadowCoordinatorDeps:
         psi_config=PsiAdmissionConfig(),
         read_task=FakeTaskReader(),
         read_production_plan=FakePlanReader(),
+        budget_spend=lambda cells: BudgetSpend.all_at_list(cells, 'deps-only rig: no price sheet'),
     )
 
 

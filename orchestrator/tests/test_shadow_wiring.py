@@ -13,7 +13,7 @@ import json
 import logging
 import subprocess
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,8 @@ from unittest.mock import MagicMock
 import pytest
 import pytest_asyncio
 from _named_project_root import named_project_root
+from _shadow_all_in_seed import write_sheet_file
+from _shadow_budget_seed import write_roles_result
 from _shadow_coordinator_doubles import FakeRunner
 from _steward_shadow_doubles import steward_cell, steward_l0
 from escalation.queue import Escalation, EscalationQueue
@@ -41,6 +43,7 @@ from orchestrator.config import (
     ShadowEvalConfig,
 )
 from orchestrator.evals.configs import EvalConfig, RoleUnderTest
+from orchestrator.evals.price_sheet import PRICE_SHEET_ENV
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
 from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_runner import (
@@ -274,6 +277,27 @@ class TestBuild:
 
         assert _skip_reasons(event_store) == [ShadowSkipReason.SAMPLED_OUT.value]
 
+    @pytest.mark.parametrize('with_sheet', [True, False], ids=['sheet', 'conftest-absent-sheet'])
+    async def test_the_budget_window_is_priced_from_the_sheet_the_env_names(
+        self, tmp_path, project_root, run_store, event_store, costs, monkeypatch, with_sheet,
+    ):
+        if with_sheet:
+            monkeypatch.setenv(PRICE_SHEET_ENV, str(write_sheet_file(tmp_path)))
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(
+            enabled=True, shapes=[ShadowShape.IMPLEMENTER], daily_budget_usd=1.0,
+        ))
+        built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
+        assert built is not None
+        run_store.insert_shadow_cell(_awaiting_seat_cell(tmp_path, list_usd=1.5))
+
+        await built.expire(datetime.now(UTC))
+
+        state = built.storm_state()
+        if with_sheet:
+            assert state.paused is False
+        else:
+            assert (state.paused, state.cause) == (True, ShadowStormCause.DAILY_BUDGET)
+
 
 def _git_worktree(tmp_path: Path) -> Path:
     """A real checkout with one commit, standing in for production's task worktree."""
@@ -302,6 +326,22 @@ async def _production_steward_route(config: OrchestratorConfig, task: dict) -> R
         task_id=str(task['id']),
         task_metadata=task.get('metadata'),
     )
+
+
+def _awaiting_seat_cell(tmp_path: Path, *, list_usd: float) -> ShadowCell:
+    """An awaiting cell opened now whose result records *list_usd* of sonnet spend, the judge's included."""
+    now = datetime.now(UTC)
+    cell = ShadowCell(
+        cell_id='cell-budget', project_id=_PROJECT, task_id=_TASK, shape=ShadowShape.IMPLEMENTER,
+        candidate='claude-sonnet-max', incumbent='opus', stratum=('df', 'small', 'feature'),
+        base_sha='a' * 40, state=ShadowCellState.AWAITING_REFERENCE, cost_basis=CostBasis.METERED,
+        configured_model='sonnet', opened_at=now, running_at=now, run_ended_at=now,
+        settle_deadline=now + timedelta(hours=168), cost_usd=list_usd,
+    )
+    result = write_roles_result(tmp_path / 'results', cell, {
+        'implementer': ('sonnet', list_usd - 0.5, 'cli'), 'judge': ('sonnet', 0.5, 'cli'),
+    })
+    return replace(cell, result_path=result)
 
 
 class TestStewardShapeDeps:
