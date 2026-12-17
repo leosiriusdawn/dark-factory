@@ -42,7 +42,7 @@ from _fake_t3_server import (
 )
 from _process_identity_variants import own_identity
 from _process_tree_fakes import claude_process_tree
-from _t3_catalogue import NEON_LEVELS, NON_CLAUDE_EFFORT_PROVIDERS
+from _t3_catalogue import CODEX_PROVIDER, NEON_LEVELS, NON_CLAUDE_EFFORT_PROVIDERS
 from _t3_host_isolation import path_without_t3, write_server_runtime
 from shared.process_identity import ProcessIdentity
 
@@ -991,6 +991,31 @@ class TestNonClaudeEffort:
         assert all(
             name in fields['detail'] for name in ('thought_level', ', '.join(NEON_LEVELS), 'gemini-4-neon', 'antigravity')
         )
+        assert t3.tool_calls('t3_thread_launch') == []
+
+    @pytest.mark.parametrize(
+        ('model', 'codex_models'),
+        [
+            ('gpt-6.3-astra', []),
+            ('astra', [{**CODEX_PROVIDER['models'][0], 'id': f'gpt-6.{minor}-astra'} for minor in (2, 3)]),
+        ],
+        ids=['model-unlisted', 'alias-ambiguous'],
+    )
+    def test_a_non_claude_model_with_no_listed_effort_is_launch_failed_not_sent_under_claudes_id(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        model: str, codex_models: list[dict[str, Any]],
+    ) -> None:
+        t3.tool_replies['orchestrator_capabilities'] = ToolSuccess(
+            {**CAPABILITIES_JSON, 'providers': [{**CODEX_PROVIDER, 'models': codex_models}]}
+        )
+
+        line = launch_line(
+            capsys, tmp_path, env.project, '--provider', 'codex', '--model', model, '--effort', 'xhigh'
+        )
+
+        word, fields = verdict_tokens(line)
+        assert word == 'launch-failed'
+        assert all(name in fields['detail'] for name in (model, 'instance codex', 'codex driver'))
         assert t3.tool_calls('t3_thread_launch') == []
 
     def test_the_held_level_is_read_back_under_the_providers_option_id(

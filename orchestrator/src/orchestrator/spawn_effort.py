@@ -40,10 +40,25 @@ EFFORT_OPTION_IDS: tuple[str, ...] = (CLAUDE_EFFORT_OPTION_ID, 'reasoningEffort'
 
 @dataclass(frozen=True)
 class EffortChoice:
-    """A level to send to T3 and read back, both under one option id."""
+    """A level to send to T3 and read back, both under one option id.
+
+    The id has no default: a checked choice takes the id the catalogue lists
+    (:meth:`ListedEffort.choose`), and the unchecked guess says so
+    (:meth:`unverified`).
+    """
 
     level: EffortLevel
-    option_id: str = CLAUDE_EFFORT_OPTION_ID
+    option_id: str
+
+    @classmethod
+    def unverified(cls, level: EffortLevel) -> EffortChoice:
+        """*level* under Claude's ``effort`` id, unchecked: for a Claude instance the catalogue gave no effort option for.
+
+        Only a Claude instance honours that id. Another provider ignores it
+        yet echoes it back, so the read-back would hold the level while the
+        thread runs at the provider's default effort.
+        """
+        return cls(level, CLAUDE_EFFORT_OPTION_ID)
 
     def __post_init__(self) -> None:
         if self.option_id not in EFFORT_OPTION_IDS:
@@ -97,6 +112,17 @@ def listed_effort(capabilities: object, instance_id: str, model: str) -> ListedE
     return ListedEffort(entries[0]['id'], levels) if levels else None
 
 
+def listed_driver(capabilities: object, instance_id: str) -> str | None:
+    """The ``driverKind`` ``orchestrator_capabilities`` lists *instance_id* under, or None when it lists none.
+
+    T3 lists every provider instance whatever the search matched, so an
+    instance listing no model still has its driver.
+    """
+    provider = _listed_provider(capabilities, instance_id)
+    driver = provider.get('driverKind') if provider is not None else None
+    return driver if isinstance(driver, str) and driver else None
+
+
 def _option_entry(options: object, option_id: str) -> Mapping[str, Any] | None:
     entries = options if isinstance(options, list) else []
     return next((entry for entry in entries if isinstance(entry, Mapping) and entry.get('id') == option_id), None)
@@ -109,9 +135,15 @@ def _matched_model(capabilities: object, instance_id: str, model: str) -> Mappin
 
 
 def _listed_models(capabilities: object, instance_id: str) -> list[Mapping[str, Any]]:
+    provider = _listed_provider(capabilities, instance_id)
+    models = provider.get('models') if provider is not None else None
+    return [listed for listed in models if isinstance(listed, Mapping)] if isinstance(models, list) else []
+
+
+def _listed_provider(capabilities: object, instance_id: str) -> Mapping[str, Any] | None:
     providers = capabilities.get('providers') if isinstance(capabilities, Mapping) else None
-    for provider in providers if isinstance(providers, list) else []:
-        if isinstance(provider, Mapping) and provider.get('providerInstanceId') == instance_id:
-            models = provider.get('models')
-            return [listed for listed in models if isinstance(listed, Mapping)] if isinstance(models, list) else []
-    return []
+    entries = providers if isinstance(providers, list) else []
+    return next(
+        (entry for entry in entries if isinstance(entry, Mapping) and entry.get('providerInstanceId') == instance_id),
+        None,
+    )

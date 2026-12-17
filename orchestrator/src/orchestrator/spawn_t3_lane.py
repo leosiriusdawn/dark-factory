@@ -463,8 +463,8 @@ class LaunchedThread:
     thread_id: str
     project_id: str | None
     run_id: str | None
-    model_selection: object
-    """The ``modelSelection`` T3 answered it stored for the thread, as T3 sent it."""
+    held_effort: str | None
+    """The effort level the thread's stored ``modelSelection`` holds under the asked choice's option id."""
 
 
 _LOST_REPLY = frozenset({t3_mcp_client.TransportFault.UNREACHABLE, t3_mcp_client.TransportFault.PROTOCOL})
@@ -480,7 +480,9 @@ def _send_launch(client: t3_mcp_client.T3McpClient, arguments: Mapping[str, Any]
     return reply
 
 
-def _launch_outcome(reply: t3_mcp_client.CallResult, strategy: WorkspaceStrategy) -> LaunchedThread | NotLaunched:
+def _launch_outcome(
+    reply: t3_mcp_client.CallResult, strategy: WorkspaceStrategy, effort: spawn_effort.EffortChoice | None
+) -> LaunchedThread | NotLaunched:
     """The launched thread, else why none is; T3, not the lane, judges whether a worktree is the project's."""
     if isinstance(reply, t3_mcp_client.ToolFailed):
         if reply.code == 'invalid_request' and strategy.binds_worktree:
@@ -495,7 +497,7 @@ def _launch_outcome(reply: t3_mcp_client.CallResult, strategy: WorkspaceStrategy
         thread_id,
         reply.value.get('projectId'),
         reply.value.get('runId'),
-        reply.value.get('modelSelection'),
+        effort.held_by(reply.value.get('modelSelection')) if effort else None,
     )
 
 
@@ -567,16 +569,17 @@ def _effort_choice(
 
     ``t3_thread_launch`` validates no option, and at run time T3 swaps a
     level the model does not offer for the model's default. When the
-    catalogue gives no answer the level goes unchecked under Claude's id.
+    catalogue gives no answer the level goes unchecked under Claude's id,
+    unless the catalogue lists the instance under another driver, which
+    would ignore that id.
     """
     reply = client.call('orchestrator_capabilities', {'search': model}, read_timeout=CALL_TIMEOUT_SECS)
     if not isinstance(reply, t3_mcp_client.ToolOk):
         logger.warning(f'effort {effort} is unverified before launch: {_incomplete("orchestrator_capabilities", reply).detail}')
-        return spawn_effort.EffortChoice(effort)
+        return spawn_effort.EffortChoice.unverified(effort)
     listed = spawn_effort.listed_effort(reply.value, instance_id, model)
     if listed is None:
-        logger.warning(f'effort {effort} is unverified before launch: T3 lists no effort for {model} on {instance_id}')
-        return spawn_effort.EffortChoice(effort)
+        return _unlisted_effort(reply.value, instance_id, model, effort)
     chosen = listed.choose(effort)
     if chosen is not None:
         return chosen
@@ -585,6 +588,25 @@ def _effort_choice(
         f'T3 offers {listed.option_id} {levels} for model {model} on instance {instance_id}, not {effort}'
         ' (orchestrator_capabilities)'
     )
+
+
+def _unlisted_effort(
+    capabilities: object, instance_id: str, model: str, effort: spawn_effort.EffortLevel
+) -> spawn_effort.EffortChoice | LaunchFailed:
+    """*effort* unchecked under Claude's id, or launch-failed when the catalogue lists *instance_id* under another driver.
+
+    An instance the catalogue does not list has no driver to go by, so it
+    keeps the unchecked launch, as does an unreadable catalogue.
+    """
+    driver = spawn_effort.listed_driver(capabilities, instance_id)
+    if driver is not None and driver != spawn_t3_provider.CLAUDE_DRIVER:
+        return LaunchFailed(
+            f'T3 lists no effort option for model {model} on instance {instance_id} ({driver} driver), and only a'
+            f' Claude instance launches at effort {effort} unchecked: name the model by the id T3 lists'
+            ' (orchestrator_capabilities)'
+        )
+    logger.warning(f'effort {effort} is unverified before launch: T3 lists no effort for {model} on {instance_id}')
+    return spawn_effort.EffortChoice.unverified(effort)
 
 
 def launch(
@@ -629,14 +651,15 @@ def launch(
         strategy=strategy,
         request_id=str(uuid.uuid4()),
     )
-    launched = _launch_outcome(_send_launch(client, arguments), strategy)
+    launched = _launch_outcome(_send_launch(client, arguments), strategy, effort_choice)
     if not isinstance(launched, LaunchedThread):
         return launched.verdict()
     if record_dir:
         _stamp_launched_record(record_dir, title, launched, client.environment_id, _usable_parent(parent))
-    held = effort_choice.held_by(launched.model_selection) if effort_choice else None
-    if effort_choice and held != effort_choice.level.value:
-        return _verdict('effort-unconfirmed', thread_id=launched.thread_id, asked=effort_choice.level.value, got=held)
+    if effort_choice and launched.held_effort != effort_choice.level.value:
+        return _verdict(
+            'effort-unconfirmed', thread_id=launched.thread_id, asked=effort_choice.level.value, got=launched.held_effort
+        )
     return _verdict(
         'started',
         thread_id=launched.thread_id,

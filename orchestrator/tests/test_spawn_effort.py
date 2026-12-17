@@ -19,6 +19,7 @@ from orchestrator.spawn_effort import (
     EffortLevel,
     ListedEffort,
     in_level_order,
+    listed_driver,
     listed_effort,
 )
 
@@ -142,6 +143,34 @@ class TestListedEffort:
         assert listed_effort(listed, instance_id, model) is None
 
 
+class TestListedDriver:
+    @pytest.mark.parametrize(
+        ('instance_id', 'driver'),
+        [('codex', 'codex'), ('antigravity', 'antigravity'), ('claude-proxy', 'claudeAgent')],
+    )
+    def test_an_instance_answers_the_driver_kind_the_catalogue_lists_it_under(self, instance_id: str, driver: str) -> None:
+        listed = {'providers': [*NON_CLAUDE_EFFORT_PROVIDERS, *capabilities(('claude-proxy', []))['providers']]}
+
+        assert listed_driver(listed, instance_id) == driver
+
+    def test_an_instance_listing_no_model_still_answers_its_driver_kind(self) -> None:
+        assert listed_driver({'providers': [{'providerInstanceId': 'codex', 'driverKind': 'codex', 'models': []}]}, 'codex') == 'codex'
+
+    @pytest.mark.parametrize(
+        ('listed', 'instance_id'),
+        [
+            ({'providers': NON_CLAUDE_EFFORT_PROVIDERS}, 'claude-proxy'),
+            ({'providers': [{'providerInstanceId': 'codex', 'models': []}]}, 'codex'),
+            ({'providers': [{'providerInstanceId': 'codex', 'driverKind': 7}]}, 'codex'),
+            ({'providers': {'codex': {'driverKind': 'codex'}}}, 'codex'),
+            (None, 'codex'),
+        ],
+        ids=['instance-unlisted', 'no-driver-kind', 'driver-kind-not-text', 'providers-not-a-list', 'no-reply'],
+    )
+    def test_a_catalogue_naming_no_driver_for_the_instance_answers_none(self, listed: object, instance_id: str) -> None:
+        assert listed_driver(listed, instance_id) is None
+
+
 class TestListedEffortChoose:
     def test_a_listed_level_is_chosen_under_the_listed_option_id(self) -> None:
         listed = ListedEffort('thought_level', frozenset(NEON_LEVELS))
@@ -154,8 +183,9 @@ class TestListedEffortChoose:
 
 class TestEffortChoice:
     @pytest.mark.parametrize('level', list(EffortLevel))
-    def test_by_default_a_level_is_sent_under_claudes_effort_id(self, level: EffortLevel) -> None:
-        assert EffortChoice(level).option() == {'id': 'effort', 'value': level.value}
+    def test_an_unverified_level_is_sent_under_claudes_effort_id(self, level: EffortLevel) -> None:
+        assert EffortChoice.unverified(level) == EffortChoice(level, 'effort')
+        assert EffortChoice.unverified(level).option() == {'id': 'effort', 'value': level.value}
 
     def test_a_level_is_sent_under_the_option_id_it_was_chosen_with(self) -> None:
         assert EffortChoice(EffortLevel.XHIGH, 'reasoningEffort').option() == {'id': 'reasoningEffort', 'value': 'xhigh'}
@@ -168,7 +198,7 @@ class TestEffortChoice:
         }
 
         assert EffortChoice(EffortLevel.XHIGH, 'reasoningEffort').held_by(selection) == 'xhigh'
-        assert EffortChoice(EffortLevel.XHIGH).held_by(selection) is None
+        assert EffortChoice(EffortLevel.XHIGH, 'effort').held_by(selection) is None
 
     @pytest.mark.parametrize(
         'selection',
@@ -183,7 +213,7 @@ class TestEffortChoice:
         ids=['no-selection', 'not-a-mapping', 'no-options', 'options-not-a-list', 'no-effort-entry', 'value-not-text'],
     )
     def test_a_selection_naming_no_effort_holds_none(self, selection: object) -> None:
-        assert EffortChoice(EffortLevel.XHIGH).held_by(selection) is None
+        assert EffortChoice(EffortLevel.XHIGH, 'effort').held_by(selection) is None
 
     def test_an_option_id_no_provider_gives_its_effort_is_refused_by_name(self) -> None:
         with pytest.raises(ValueError, match='fastMode') as refused:
