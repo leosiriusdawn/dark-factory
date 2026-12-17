@@ -83,7 +83,11 @@ def _row(tmp_path, item_id: int) -> dict:
     'slower than the base budget must overrun it',
 )
 class _SlowerThanTheBase:
-    """An executor whose every attempt needs 1.5x the base budget."""
+    """An executor whose every attempt needs 1.5x the base budget.
+
+    Its wake is a timer due after the base budget's, so under the base budget
+    every attempt overruns, stall or not: why _kill_without_escalation keeps it.
+    """
 
     def __init__(self) -> None:
         self.calls = 0
@@ -91,6 +95,29 @@ class _SlowerThanTheBase:
     async def __call__(self, value: QueuedWrite) -> dict:
         self.calls += 1
         await asyncio.sleep(1.5 * _BUDGET_S)
+        return {'ok': True}
+
+
+@pytest.mark.timing(
+    reason='the queue attempt budget is the behaviour under test: an attempt '
+    'slower than the base budget must overrun it',
+)
+class _SlowerThanTheBaseWithoutATimer:
+    """Needs 1.5x the base budget, spent yielding rather than waiting on a timer.
+
+    After a host stall a timer wake queues behind the budget's equally overdue
+    expiry and loses; an already-queued step runs first, so it lands under any budget it fits.
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self, value: QueuedWrite) -> dict:
+        self.calls += 1
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while loop.time() - started < 1.5 * _BUDGET_S:
+            await asyncio.sleep(0)
         return {'ok': True}
 
 
@@ -183,7 +210,7 @@ class TestEscalatingAttemptBudget:
     async def test_a_replayed_write_lands_first_try_under_its_learned_budget(self, tmp_path):
         item_id, _ = await _kill_without_escalation(tmp_path)
 
-        execute = _SlowerThanTheBase()
+        execute = _SlowerThanTheBaseWithoutATimer()
         q = _queue(tmp_path, execute, write_timeout_max_seconds=8 * _BUDGET_S)
         await q.initialize()
         try:
