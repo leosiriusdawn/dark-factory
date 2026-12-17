@@ -27,6 +27,7 @@ from _preserved_specimen_fixtures import (
     corroboration_reads,
     reset_gate_description,
     reset_gate_metadata,
+    reset_gate_prompt,
     reset_gate_title,
     specimen_memory,
 )
@@ -64,6 +65,7 @@ async def _guard(
     agent_id: str | None = _RECON_AGENT,
     title: str | None = _RESET_TITLE,
     description: str | None = _RESET_DESCRIPTION,
+    prompt: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
     from fused_memory.middleware.preserved_specimen_gate_guard import (
@@ -76,6 +78,7 @@ async def _guard(
         _DARK_FACTORY_ROOT,
         title=title,
         description=description,
+        prompt=prompt,
         memory_service=memory,
         **kwargs,
     )
@@ -389,6 +392,81 @@ class TestPreservedSpecimenRefused:
         assert err['preservation_citation'] == SPECIMEN_EDGE_UUID
         assert memory.get_memories_by_metadata.await_count == 1
         assert memory.get_entity.await_count == 1
+
+
+class TestPromptStandsInForAnAbsentTitle:
+    """The prompt supplies a title-less gate's title and, with no description, its description.
+
+    That is how ``sqlite_task_backend.py::SqliteTaskBackend.add_task``
+    persists them; a titled submission's prompt is never persisted, so it is
+    not read.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('title', 'description', 'prompt'),
+        [
+            pytest.param(None, None, reset_gate_prompt(), id='prompt-only'),
+            pytest.param(
+                None,
+                _RESET_DESCRIPTION,
+                'Human action needed: reset task 3105',
+                id='prompt-as-title-beside-a-description-across-fields',
+            ),
+        ],
+    )
+    async def test_reset_request_worded_in_the_prompt_is_refused(
+        self, title, description, prompt
+    ):
+        memory = specimen_memory()
+
+        err = await _guard(
+            _reset_gate_metadata(),
+            memory,
+            title=title,
+            description=description,
+            prompt=prompt,
+        )
+
+        assert err is not None
+        assert err['error_type'] == 'PreservedSpecimenResetViolation'
+        assert err['gate_subject'] == '3105'
+        assert err['preservation_citation'] == SPECIMEN_MEMORY_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('title', 'description', 'prompt'),
+        [
+            pytest.param(
+                None,
+                None,
+                'Human action needed: reopen the escalation pinning task 3105 so it '
+                'is not reset out of in-progress',
+                id='prompt-only-protective-wording',
+            ),
+            pytest.param(
+                'GATE: stranded task 3105 needs a human ruling',
+                _RESET_DESCRIPTION,
+                'Human action needed: reset task 3105 out of in-progress',
+                id='titled-submission-prompt-is-not-read',
+            ),
+        ],
+    )
+    async def test_prompt_that_is_not_a_persisted_reset_request_is_not_enforced(
+        self, title, description, prompt
+    ):
+        memory = specimen_memory()
+
+        result = await _guard(
+            _reset_gate_metadata(),
+            memory,
+            title=title,
+            description=description,
+            prompt=prompt,
+        )
+
+        assert result is None
+        assert corroboration_reads(memory) == 0
 
 
 class TestCompositeSubject:
