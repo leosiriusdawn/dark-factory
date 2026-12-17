@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import logging
 import uuid
@@ -26,6 +25,7 @@ from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentFailureKind,
     AgentResult,
+    RetryClock,
     SubprocessResult,
     build_failure_message,
     classify_agent_failure,
@@ -38,6 +38,8 @@ from shared.cli_invoke import (
 from shared.cost_store import CapReason
 from shared.invocation_outcome import classify_invocation
 from shared.testing import make_gate_mock
+from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
+from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.transcript import (
     count_transcript_turns,
@@ -45,6 +47,7 @@ from shared.transcript import (
     read_transcript_records,
     transcript_model_id_for_session,
 )
+from shared.usage_gate import AccountVerdict
 
 pytestmark = pytest.mark.medium
 
@@ -106,12 +109,8 @@ class TestAccountNameThreading:
 
         result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=result,
-        ):
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(return_value=result)
+        got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi', invoke_fn=invoke_fn)
 
         assert got.account_name == 'acct-a'
 
@@ -125,12 +124,8 @@ class TestAccountNameThreading:
 
         result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=result,
-        ):
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(return_value=result)
+        got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi', invoke_fn=invoke_fn)
 
         assert got.account_name == ''
 
@@ -141,7 +136,7 @@ class TestAccountNameThreading:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         # active_account_name is read on each loop iteration (slot
         # __aenter__ captures it, and the cap-hit path logs it).
@@ -151,16 +146,12 @@ class TestAccountNameThreading:
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[_make_cap_result(), result],
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result(), result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
+        )
 
         assert got.account_name == 'acct-b'
 
@@ -172,12 +163,8 @@ class TestAccountNameNoGate:
         """When usage_gate=None, result.account_name is ''."""
         result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=result,
-        ):
-            got = await invoke_with_cap_retry(None, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(return_value=result)
+        got = await invoke_with_cap_retry(None, 'test-label', prompt='hi', invoke_fn=invoke_fn)
 
         assert got.account_name == ''
 
@@ -190,26 +177,22 @@ class TestCapHitBackoff:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[_make_cap_result(), result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        mock_invoke = AsyncMock(side_effect=[_make_cap_result(), result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label', prompt='hi', invoke_fn=mock_invoke, clock=clock,
+        )
 
-            mock_asyncio.sleep.assert_called_once_with(_CAP_HIT_COOLDOWN_SECS)
-            assert mock_invoke.call_count == 2
-            assert got.success is True
+        assert fake.sleeps == (_CAP_HIT_COOLDOWN_SECS,)
+        assert mock_invoke.call_count == 2
+        assert got.success is True
 
     async def test_no_sleep_when_no_cap_hit(self):
         """No sleep when invocation succeeds on first try."""
@@ -220,19 +203,15 @@ class TestCapHitBackoff:
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=result,
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(return_value=result)
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
+        )
 
-            mock_asyncio.sleep.assert_not_called()
-            assert got.success is True
+        assert fake.sleeps == ()
+        assert got.success is True
 
     async def test_multiple_cap_hits_within_first_cycle_use_base_cooldown(self):
         """Cap hits within the first cycle through accounts use base cooldown."""
@@ -241,26 +220,22 @@ class TestCapHitBackoff:
             before_invoke=AsyncMock(
                 side_effect=['token-a', 'token-b', 'token-c'],
             ),
-            detect_cap_hit=MagicMock(side_effect=[True, True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='next-acct',
         )
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[_make_cap_result()] * 2 + [result],
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * 2 + [result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
+        )
 
-            assert mock_asyncio.sleep.call_count == 2
-            for call in mock_asyncio.sleep.call_args_list:
-                assert call.args == (_CAP_HIT_COOLDOWN_SECS,)
+        assert len(fake.sleeps) == 2
+        for slept in fake.sleeps:
+            assert slept == _CAP_HIT_COOLDOWN_SECS
 
     async def test_backoff_escalates_after_full_account_cycle(self):
         """Cooldown doubles after cycling through all accounts once."""
@@ -270,27 +245,23 @@ class TestCapHitBackoff:
                 side_effect=['token-a', 'token-b', 'token-a', 'token-b'],
             ),
             # 3 cap hits then success: hits 1-2 are cycle 0 (5s), hit 3 is cycle 1 (10s)
-            detect_cap_hit=MagicMock(side_effect=[True, True, True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.CAPPED, AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='next-acct',
         )
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[_make_cap_result()] * 3 + [result],
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * 3 + [result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
+        )
 
-            assert mock_asyncio.sleep.call_count == 3
-            sleeps = [call.args[0] for call in mock_asyncio.sleep.call_args_list]
-            # Hits 1,2 → cycle 0 → 5s; hit 3 → cycle 1 → 10s
-            assert sleeps == [5.0, 5.0, 10.0]
+        assert len(fake.sleeps) == 3
+        sleeps = list(fake.sleeps)
+        # Hits 1,2 → cycle 0 → 5s; hit 3 → cycle 1 → 10s
+        assert sleeps == [5.0, 5.0, 10.0]
 
     async def test_backoff_caps_at_max(self):
         """Cooldown never exceeds _MAX_CAP_COOLDOWN_SECS."""
@@ -301,29 +272,23 @@ class TestCapHitBackoff:
             before_invoke=AsyncMock(
                 side_effect=['token-a'] * (num_hits + 1),
             ),
-            detect_cap_hit=MagicMock(
-                side_effect=[True] * num_hits + [False],
-            ),
+            verdicts=[AccountVerdict.CAPPED] * num_hits + [AccountVerdict.SERVED],
             active_account_name='acct-a',
         )
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[_make_cap_result()] * num_hits + [result],
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * num_hits + [result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
+        )
 
-            sleeps = [call.args[0] for call in mock_asyncio.sleep.call_args_list]
-            assert all(s <= _MAX_CAP_COOLDOWN_SECS for s in sleeps)
-            # Last few should be capped at 300
-            assert sleeps[-1] == _MAX_CAP_COOLDOWN_SECS
+        sleeps = list(fake.sleeps)
+        assert all(s <= _MAX_CAP_COOLDOWN_SECS for s in sleeps)
+        # Last few should be capped at 300
+        assert sleeps[-1] == _MAX_CAP_COOLDOWN_SECS
 
 
 @pytest.mark.asyncio
@@ -346,17 +311,13 @@ class TestInvokeWithCapRetryCostStore:
             cache_read_tokens=50, cache_create_tokens=10,
         )
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=result,
-        ):
-            await invoke_with_cap_retry(
-                gate, 'test-label',
-                cost_store=cost_store, run_id='run-1', task_id='t-1',
-                project_id='proj-1', role='implementer',
-                prompt='hi', model='sonnet',
-            )
+        invoke_fn = AsyncMock(return_value=result)
+        await invoke_with_cap_retry(
+            gate, 'test-label',
+            cost_store=cost_store, run_id='run-1', task_id='t-1',
+            project_id='proj-1', role='implementer',
+            prompt='hi', model='sonnet', invoke_fn=invoke_fn,
+        )
 
         cost_store.save_invocation.assert_awaited_once()
         call_kwargs = cost_store.save_invocation.call_args.kwargs
@@ -386,12 +347,8 @@ class TestInvokeWithCapRetryCostStore:
 
         result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=result,
-        ):
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
+        invoke_fn = AsyncMock(return_value=result)
+        got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi', invoke_fn=invoke_fn)
 
         assert got.success is True
 
@@ -408,14 +365,11 @@ class TestInvokeWithCapRetryCostStore:
 
         result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=result,
-        ), caplog.at_level(logging.WARNING):
+        invoke_fn = AsyncMock(return_value=result)
+        with caplog.at_level(logging.WARNING):
             got = await invoke_with_cap_retry(
                 gate, 'test-label',
-                cost_store=cost_store, prompt='hi',
+                cost_store=cost_store, prompt='hi', invoke_fn=invoke_fn,
             )
 
         assert got.success is True
@@ -426,7 +380,7 @@ class TestInvokeWithCapRetryCostStore:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
 
@@ -436,19 +390,13 @@ class TestInvokeWithCapRetryCostStore:
 
         result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=result,
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(
-                gate, 'test-label',
-                cost_store=cost_store, prompt='hi',
-            )
+        invoke_fn = AsyncMock(return_value=result)
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label',
+            cost_store=cost_store, prompt='hi', invoke_fn=invoke_fn, clock=clock,
+        )
 
         assert cost_store.save_invocation.call_args.kwargs['capped'] is False
 
@@ -461,62 +409,54 @@ class TestCapHitResume:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
 
         capped_result = _make_cap_result(session_id='sess-123')
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[capped_result, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='do stuff')
+        mock_invoke = AsyncMock(side_effect=[capped_result, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke, clock=clock,
+        )
 
-            assert mock_invoke.call_count == 2
-            second_call = mock_invoke.call_args_list[1]
-            assert second_call.kwargs.get('resume_session_id') == 'sess-123'
-            assert second_call.kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
+        assert mock_invoke.call_count == 2
+        second_call = mock_invoke.call_args_list[1]
+        assert second_call.kwargs.get('resume_session_id') == 'sess-123'
+        assert second_call.kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
 
     async def test_fresh_start_when_no_session_id(self):
         """Cap hit with empty session_id → second invoke uses original prompt."""
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
 
         capped_result = _make_cap_result(session_id='')
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[capped_result, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='do stuff')
+        mock_invoke = AsyncMock(side_effect=[capped_result, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke, clock=clock,
+        )
 
-            second_call = mock_invoke.call_args_list[1]
-            assert 'resume_session_id' not in second_call.kwargs
-            assert second_call.kwargs.get('prompt') == 'do stuff'
+        second_call = mock_invoke.call_args_list[1]
+        assert 'resume_session_id' not in second_call.kwargs
+        assert second_call.kwargs.get('prompt') == 'do stuff'
 
     async def test_resume_failure_falls_back_to_fresh(self):
         """The CLI rejects the re-armed resume → retry with original prompt."""
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b', 'token-a']),
-            detect_cap_hit=MagicMock(side_effect=[True, False, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
 
@@ -524,25 +464,21 @@ class TestCapHitResume:
         failed_resume = measured_resume_rejection('sess-123')
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[capped_result, failed_resume, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='do stuff')
+        mock_invoke = AsyncMock(side_effect=[capped_result, failed_resume, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke, clock=clock,
+        )
 
-            assert mock_invoke.call_count == 3
-            # Second call: resume attempt
-            assert mock_invoke.call_args_list[1].kwargs.get('resume_session_id') == 'sess-123'
-            # Third call: fresh fallback
-            third_call = mock_invoke.call_args_list[2]
-            assert 'resume_session_id' not in third_call.kwargs
-            assert third_call.kwargs.get('prompt') == 'do stuff'
-            assert got.success is True
+        assert mock_invoke.call_count == 3
+        # Second call: resume attempt
+        assert mock_invoke.call_args_list[1].kwargs.get('resume_session_id') == 'sess-123'
+        # Third call: fresh fallback
+        third_call = mock_invoke.call_args_list[2]
+        assert 'resume_session_id' not in third_call.kwargs
+        assert third_call.kwargs.get('prompt') == 'do stuff'
+        assert got.success is True
 
     async def test_original_prompt_preserved_across_multiple_retries(self):
         """Multiple cap hits → fallback always uses original prompt, never mutated."""
@@ -550,7 +486,7 @@ class TestCapHitResume:
             account_count=3,
             before_invoke=AsyncMock(side_effect=['t-a', 't-b', 't-c']),
             # Two cap hits (with session), then success
-            detect_cap_hit=MagicMock(side_effect=[True, True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='next',
         )
 
@@ -558,27 +494,21 @@ class TestCapHitResume:
         r2 = _make_cap_result(session_id='sess-2')
         r3 = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[r1, r2, r3],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(
-                gate, 'test-label', prompt='original prompt here',
-            )
+        mock_invoke = AsyncMock(side_effect=[r1, r2, r3])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label', prompt='original prompt here', invoke_fn=mock_invoke, clock=clock,
+        )
 
-            # First call: original prompt
-            assert mock_invoke.call_args_list[0].kwargs.get('prompt') == 'original prompt here'
-            # Second call: resume sess-1
-            assert mock_invoke.call_args_list[1].kwargs.get('resume_session_id') == 'sess-1'
-            assert mock_invoke.call_args_list[1].kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
-            # Third call: resume sess-2
-            assert mock_invoke.call_args_list[2].kwargs.get('resume_session_id') == 'sess-2'
-            assert mock_invoke.call_args_list[2].kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
+        # First call: original prompt
+        assert mock_invoke.call_args_list[0].kwargs.get('prompt') == 'original prompt here'
+        # Second call: resume sess-1
+        assert mock_invoke.call_args_list[1].kwargs.get('resume_session_id') == 'sess-1'
+        assert mock_invoke.call_args_list[1].kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
+        # Third call: resume sess-2
+        assert mock_invoke.call_args_list[2].kwargs.get('resume_session_id') == 'sess-2'
+        assert mock_invoke.call_args_list[2].kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
 
     async def test_fresh_fallback_regenerates_session_id(self):
         """Rejected resume → fresh fallback hands the CLI a NEW pre-allocated UUID.
@@ -592,28 +522,22 @@ class TestCapHitResume:
         gate = make_gate_mock(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-a']),
-            detect_cap_hit=MagicMock(return_value=False),
+            verdicts=[AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct',
         )
 
         failed_resume = measured_resume_rejection('sess-orig')
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[failed_resume, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='do stuff',
-                session_id='sess-orig',
-                resume_session_id='sess-orig',
-            )
+        mock_invoke = AsyncMock(side_effect=[failed_resume, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        await invoke_with_cap_retry(
+            gate, 'test-label',
+            prompt='do stuff',
+            session_id='sess-orig',
+            resume_session_id='sess-orig', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert mock_invoke.call_count == 2
         # First call: resume attempt with the caller's session id.
@@ -662,25 +586,20 @@ class TestResumeFallbackCounter:
         gate = make_gate_mock(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-a']),
-            detect_cap_hit=MagicMock(return_value=False),
+            verdicts=[AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct',
         )
         failed_resume = measured_resume_rejection('sess-lost')
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[failed_resume, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='do stuff',
-                resume_session_id='sess-lost',
-            )
+        mock_invoke = AsyncMock(side_effect=[failed_resume, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label',
+            prompt='do stuff',
+            resume_session_id='sess-lost', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert mock_invoke.call_count == 2
         assert got is ok_result, (
@@ -706,7 +625,7 @@ class TestResumeFallbackCounter:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['t-a', 't-b', 't-a', 't-b']),
-            detect_cap_hit=MagicMock(side_effect=[False, True, False, False]),
+            verdicts=[AccountVerdict.NOT_ACCOUNT, AccountVerdict.CAPPED, AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         failed_resume_1 = measured_resume_rejection('sess-lost')
@@ -714,19 +633,14 @@ class TestResumeFallbackCounter:
         failed_resume_2 = measured_resume_rejection('sess-capped')
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[failed_resume_1, capped, failed_resume_2, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='do stuff',
-                resume_session_id='sess-lost',
-            )
+        mock_invoke = AsyncMock(side_effect=[failed_resume_1, capped, failed_resume_2, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label',
+            prompt='do stuff',
+            resume_session_id='sess-lost', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert mock_invoke.call_count == 4
         # Call 1 armed the caller's resume; call 3 armed the cap-hit re-resume.
@@ -751,15 +665,13 @@ class TestResumeFallbackCounter:
         can actually break: exactly ONE call, carrying no ``resume_session_id``
         — i.e. the loop never armed (and so never lost) a resume of its own.
         """
-        gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=False))
+        gate = make_gate_mock(verdicts=[AccountVerdict.SERVED])
         ok_result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=ok_result,
-        ) as mock_invoke:
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='do stuff')
+        mock_invoke = AsyncMock(return_value=ok_result)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke,
+        )
 
         assert got is ok_result
         assert mock_invoke.call_count == 1, 'no fresh retry should have happened'
@@ -779,17 +691,13 @@ class TestResumeFallbackCounter:
         (``call_count == 1``), so a spurious increment or a lost stamp is
         detectable rather than masked by the field's default.
         """
-        gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=False))
+        gate = make_gate_mock(verdicts=[AccountVerdict.SERVED])
         ok_result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=ok_result,
-        ) as mock_invoke:
-            got = await invoke_with_cap_retry(
-                gate, 'test-label', prompt='do stuff', resume_session_id='sess-ok',
-            )
+        mock_invoke = AsyncMock(return_value=ok_result)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label', prompt='do stuff', resume_session_id='sess-ok', invoke_fn=mock_invoke,
+        )
 
         assert got is ok_result
         assert mock_invoke.call_count == 1, (
@@ -821,7 +729,7 @@ class TestResumeDiscardProgressTimeout:
         gate = make_gate_mock(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-a']),
-            detect_cap_hit=MagicMock(return_value=False),
+            verdicts=[AccountVerdict.NOT_ACCOUNT],
             active_account_name='acct',
         )
 
@@ -831,20 +739,14 @@ class TestResumeDiscardProgressTimeout:
         )
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[progress_timeout, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='do stuff',
-                resume_session_id='sess-orig',
-            )
+        mock_invoke = AsyncMock(side_effect=[progress_timeout, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label',
+            prompt='do stuff',
+            resume_session_id='sess-orig', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert mock_invoke.call_count == 1
         assert got.success is False
@@ -860,7 +762,7 @@ class TestResumeDiscardProgressTimeout:
         gate = make_gate_mock(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-a']),
-            detect_cap_hit=MagicMock(return_value=False),
+            verdicts=[AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct',
         )
 
@@ -870,20 +772,14 @@ class TestResumeDiscardProgressTimeout:
         )
         ok_result = _make_result()
 
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[zero_output_timeout, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='real prompt',
-                resume_session_id='sess-orig',
-            )
+        mock_invoke = AsyncMock(side_effect=[zero_output_timeout, ok_result])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'test-label',
+            prompt='real prompt',
+            resume_session_id='sess-orig', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert mock_invoke.call_count == 2
         second_call = mock_invoke.call_args_list[1]
@@ -912,23 +808,19 @@ class TestCallerInitiatedResume:
         gate = make_gate_mock(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['tok-1', 'tok-2']),
-            detect_cap_hit=MagicMock(return_value=False),
+            verdicts=[AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct',
         )
 
         failed_resume = measured_resume_rejection('sess-xyz')
         ok_result = _make_result()
 
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            side_effect=[failed_resume, ok_result],
-        ) as mock_invoke:
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='real task prompt',
-                resume_session_id='sess-xyz',
-            )
+        mock_invoke = AsyncMock(side_effect=[failed_resume, ok_result])
+        got = await invoke_with_cap_retry(
+            gate, 'test-label',
+            prompt='real task prompt',
+            resume_session_id='sess-xyz', invoke_fn=mock_invoke,
+        )
 
         assert got.success is True
         assert mock_invoke.call_count == 2
@@ -1258,22 +1150,22 @@ class TestInvokeWithCapRetryOutcomeRouting:
         treated as a cap hit: single invocation, no _handle_cap_detected
         call, no sleep, failed result returned verbatim.
         """
-        gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=False))
+        gate = make_gate_mock(verdicts=[AccountVerdict.NOT_ACCOUNT])
         gate._handle_cap_detected = MagicMock(return_value=True)
         result = _make_result(
             success=False, cost_usd=0, turns=0, duration_ms=300,
             stderr='Error: is already in use foo bar',
         )
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  return_value=result) as mock_invoke,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
-            got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
+        mock_invoke = AsyncMock(return_value=result)
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', prompt='hi', invoke_fn=mock_invoke, clock=clock,
+        )
 
         mock_invoke.assert_awaited_once()
         gate._handle_cap_detected.assert_not_called()
-        mock_sleep.assert_not_awaited()
+        assert fake.sleeps == ()
         assert got is result
         assert got.success is False
 
@@ -1293,7 +1185,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
         placement were first measured against Claude Code CLI 2.1.236 on
         2026-08-19.
         """
-        gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=False))
+        gate = make_gate_mock(verdicts=[AccountVerdict.NOT_ACCOUNT])
         gate._handle_cap_detected = MagicMock(return_value=True)
         result = _make_result(
             success=False, cost_usd=0, turns=1, duration_ms=400,
@@ -1302,16 +1194,16 @@ class TestInvokeWithCapRetryOutcomeRouting:
                 '4aed993b-20c0-4b91-a8dd-60180e7db2e0'
             ),
         )
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  return_value=result) as mock_invoke,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
-            got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
+        mock_invoke = AsyncMock(return_value=result)
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', prompt='hi', invoke_fn=mock_invoke, clock=clock,
+        )
 
         mock_invoke.assert_awaited_once()
         gate._handle_cap_detected.assert_not_called()
-        mock_sleep.assert_not_awaited()
+        assert fake.sleeps == ()
         assert got is result
 
     async def test_auth_failure_401_403_routes_via_outcome(self):
@@ -1328,38 +1220,36 @@ class TestInvokeWithCapRetryOutcomeRouting:
             cost_usd=0.0,
         )
         ok = _make_result(success=True, cost_usd=0.5)
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[auth_failed, ok]) as mock_invoke,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
-            got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
+        mock_invoke = AsyncMock(side_effect=[auth_failed, ok])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', prompt='hi', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert got.success is True
         assert mock_invoke.await_count == 2
         gate._handle_auth_failure.assert_called_once()
-        mock_sleep.assert_not_awaited()
+        assert fake.sleeps == ()
 
     async def test_zero_output_wedge_on_resume_clears_session(self):
         """A zero-output timed-out result on a caller-initiated resume clears
         the wedged resume_session_id and retries fresh with the original
         prompt.
         """
-        gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=False))
+        gate = make_gate_mock(verdicts=[AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED])
         wedge = AgentResult(
             success=False, output='', cost_usd=0.0,
             duration_ms=300_000, turns=0, session_id='wedged-Y',
             timed_out=True, transcript_turns=0,
         )
         ok = _make_result(success=True, cost_usd=0.5)
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[wedge, ok]) as mock_invoke,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', prompt='real-prompt', resume_session_id='wedged-Y',
-            )
+        mock_invoke = AsyncMock(side_effect=[wedge, ok])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', prompt='real-prompt', resume_session_id='wedged-Y', invoke_fn=mock_invoke, clock=clock,
+        )
 
         assert got.success is True
         assert mock_invoke.await_count == 2
@@ -1703,8 +1593,6 @@ class TestBuildFailureMessage:
 # Periodic cap_wait log
 # ---------------------------------------------------------------------------
 
-_PERIODIC_SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
-_PERIODIC_INVOKE_PATCH = 'shared.cli_invoke.invoke_claude_agent'
 
 
 @pytest.mark.asyncio
@@ -1717,9 +1605,9 @@ class TestCapWaitPeriodicLog:
     """
 
     def _exact_hit_gate(self, hits: int, *, soonest_resets_at=None) -> MagicMock:
-        """Gate mock: detect_cap_hit=True for *hits* calls, then False (success)."""
+        """Gate mock: a CAPPED verdict for *hits* attempts, then SERVED."""
         gate = make_gate_mock(
-            detect_cap_hit=MagicMock(side_effect=[True] * hits + [False]),
+            verdicts=[AccountVerdict.CAPPED] * hits + [AccountVerdict.SERVED],
         )
         gate.soonest_resets_at = soonest_resets_at
         return gate
@@ -1728,13 +1616,13 @@ class TestCapWaitPeriodicLog:
         """First exact-detect cap hit emits a cap_wait JSON line at WARNING level."""
         gate = self._exact_hit_gate(hits=1)
 
-        with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
-            patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', return_value=0.0),
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            await invoke_with_cap_retry(gate, 'my-task', prompt='hi', cap_wait_sanity_secs=None)
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            await invoke_with_cap_retry(
+                gate, 'my-task', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
+            )
 
         cap_wait_lines = [msg for msg in caplog.messages if '"event"' in msg and 'cap_wait' in msg]
         assert cap_wait_lines, f'Expected cap_wait log line; got messages: {caplog.messages}'
@@ -1750,13 +1638,13 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1)
         label = 'task-99-architect'
 
-        with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
-            patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', return_value=0.0),
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            await invoke_with_cap_retry(gate, label, prompt='hi', cap_wait_sanity_secs=None)
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            await invoke_with_cap_retry(
+                gate, label, prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
+            )
 
         lines = [msg for msg in caplog.messages if '"event"' in msg and 'cap_wait' in msg]
         assert lines
@@ -1767,13 +1655,13 @@ class TestCapWaitPeriodicLog:
         reset_dt = datetime(2025, 6, 1, 8, 0, 0, tzinfo=UTC)
         gate = self._exact_hit_gate(hits=1, soonest_resets_at=reset_dt)
 
-        with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
-            patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', return_value=0.0),
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            await invoke_with_cap_retry(gate, 'task-x', prompt='hi', cap_wait_sanity_secs=None)
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            await invoke_with_cap_retry(
+                gate, 'task-x', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
+            )
 
         lines = [msg for msg in caplog.messages if '"event"' in msg and 'cap_wait' in msg]
         assert lines
@@ -1783,13 +1671,13 @@ class TestCapWaitPeriodicLog:
         """soonest_open_at is null in the JSON when gate.soonest_resets_at is None."""
         gate = self._exact_hit_gate(hits=1, soonest_resets_at=None)
 
-        with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
-            patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', return_value=0.0),
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            await invoke_with_cap_retry(gate, 'task-x', prompt='hi', cap_wait_sanity_secs=None)
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            await invoke_with_cap_retry(
+                gate, 'task-x', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
+            )
 
         lines = [msg for msg in caplog.messages if '"event"' in msg and 'cap_wait' in msg]
         assert lines
@@ -1799,14 +1687,13 @@ class TestCapWaitPeriodicLog:
         """Three consecutive cap hits within a <600 s window emit exactly ONE log line."""
         gate = self._exact_hit_gate(hits=3)
 
-        with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] * 3 + [_make_result()]),
-            patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
-            # All monotonic calls return 0.0 — time never advances, throttle stays active
-            patch('shared.cli_invoke.time.monotonic', return_value=0.0),
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            await invoke_with_cap_retry(gate, 'task', prompt='hi', cap_wait_sanity_secs=None)
+        invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * 3 + [_make_result()])
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            await invoke_with_cap_retry(
+                gate, 'task', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
+            )
 
         lines = [msg for msg in caplog.messages if '"event"' in msg and 'cap_wait' in msg]
         assert len(lines) == 1, (
@@ -1817,23 +1704,24 @@ class TestCapWaitPeriodicLog:
         """A second cap_wait log is emitted after >=600 s have elapsed since the first."""
         gate = self._exact_hit_gate(hits=3)
 
-        # Monotonic sequence: one time.monotonic() call per cap-hit iteration
-        #   call 1: retry_start = 0.0
-        #   call 2: hit-1 now = 0.0   → log emitted (last=0.0)
-        #   call 3: hit-2 now = 300.0 → 300−0=300 < 600 → throttled
-        #   call 4: hit-3 now = 700.0 → 700−0=700 >= 600 → log emitted
-        monotonic_vals = itertools.chain(
-            [0.0, 0.0, 300.0, 700.0],
-            itertools.repeat(700.0),
-        )
+        # Each attempt advances the fake clock before it returns; the loop's
+        # cooldowns (5 s, 10 s) advance it too:
+        #   hit-1 at t=0          → log emitted (last=0)
+        #   hit-2 at t=5+295=300  → 300−0 < 600 → throttled
+        #   hit-3 at t=310+395=705 → 705−0 >= 600 → log emitted
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        results = iter([_make_cap_result()] * 3 + [_make_result()])
+        advances = iter([0.0, 295.0, 395.0, 0.0])
 
-        with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] * 3 + [_make_result()]),
-            patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', side_effect=monotonic_vals),
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            await invoke_with_cap_retry(gate, 'task', prompt='hi', cap_wait_sanity_secs=None)
+        async def invoke_fn(**_kwargs):
+            fake.advance(next(advances))
+            return next(results)
+
+        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            await invoke_with_cap_retry(
+                gate, 'task', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
+            )
 
         lines = [msg for msg in caplog.messages if '"event"' in msg and 'cap_wait' in msg]
         assert len(lines) == 2, (
@@ -2331,7 +2219,7 @@ class TestBackendForwarding:
         """A custom invoke_fn receives backend='codex' on the gated cap-retry path.
 
         Representative of the orchestrator, which always supplies a gate.
-        make_gate_mock's detect_cap_hit defaults to False, so the spy runs
+        make_gate_mock's default double serves a success, so the spy runs
         exactly once with no retry/backoff.
         """
         captured: dict = {}
@@ -2388,81 +2276,66 @@ class TestBackendForwarding:
             f'default backend not forwarded to invoke_fn; captured kwargs: {captured}'
         )
 
-    async def test_claude_default_shape_unchanged_and_no_backend_kwarg(self):
-        """Default invoke_claude_agent path: call shape unchanged, no `backend` kwarg.
+    async def test_claude_default_shape_unchanged_and_no_backend_kwarg(self, tmp_path, monkeypatch):
+        """Default invoke_claude_agent path: it runs, and receives no `backend` kwarg.
 
         Locks out the naive unconditional-forward fix: invoke_claude_agent
         has no `backend` parameter, so passing it would raise TypeError in
         production — breaking the fused-memory reconciliation/curator caller,
         which always dispatches through this default (no invoke_fn) path.
+        The REAL invoke_claude_agent runs here over a RecordingRunner (the
+        CliRunner seam), so a forwarded backend= fails the call before any
+        spawn, and the spawn carries the caller's prompt shape.
         """
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=_make_result(),
-        ) as mock_invoke:
-            await invoke_with_cap_retry(
-                None,  # no gate → fast path
-                'lbl',
-                prompt='hi',
-                system_prompt='sp',
-                cwd=Path('.'),
-                model='opus',
-            )
-
-        mock_invoke.assert_awaited_once()
-        call_kwargs = mock_invoke.call_args.kwargs
-        assert 'backend' not in call_kwargs, (
-            f'invoke_claude_agent must never receive a backend kwarg; got: {call_kwargs}'
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+        got = await invoke_with_cap_retry(
+            None,  # no gate → fast path
+            'lbl',
+            prompt='hi',
+            system_prompt='sp',
+            cwd=tmp_path,
+            model='opus',
+            runner=runner,
         )
-        assert call_kwargs == {
-            'prompt': 'hi',
-            'system_prompt': 'sp',
-            'cwd': Path('.'),
-            'model': 'opus',
-            'config_dir': None,
-        }, f'invoke_claude_agent call shape changed unexpectedly: {call_kwargs}'
 
-    async def test_claude_default_shape_unchanged_and_no_backend_kwarg_with_gate(self):
+        assert got.success is True
+        [spawn] = runner.calls
+        assert spawn.cwd == tmp_path
+        assert spawn.cmd[spawn.cmd.index('--model') + 1] == 'opus'
+        assert spawn.kw['stdin_data'] == b'hi'
+
+    async def test_claude_default_shape_unchanged_and_no_backend_kwarg_with_gate(
+        self, tmp_path, monkeypatch,
+    ):
         """Gated-path variant: invoke_claude_agent still gets no `backend` kwarg.
 
         The forwarding guard (``if invoke_fn is not None:`` followed by
         ``invoke_kwargs.setdefault('backend', backend)``) sits once, before
         the no-gate/gate branch, so it should cover both dispatch sites. This
         confirms the gated cap-retry call site — not just the no-gate fast
-        path — actually honors it, and pins the gated call shape (adds
-        `oauth_token` from the leased slot) so a future change can't silently
-        smuggle `backend` in alongside it.
+        path — actually honors it, and pins the gated call shape (the leased
+        slot's token reaches the child as its credential) so a future change
+        can't silently smuggle `backend` in alongside it.
         """
+        pin_claude_binary(monkeypatch, tmp_path)
         gate = make_gate_mock(account_count=1)
-
-        with patch(
-            'shared.cli_invoke.invoke_claude_agent',
-            new_callable=AsyncMock,
-            return_value=_make_result(),
-        ) as mock_invoke:
-            await invoke_with_cap_retry(
-                gate,
-                'lbl',
-                prompt='hi',
-                system_prompt='sp',
-                cwd=Path('.'),
-                model='opus',
-            )
-
-        mock_invoke.assert_awaited_once()
-        call_kwargs = mock_invoke.call_args.kwargs
-        assert 'backend' not in call_kwargs, (
-            f'invoke_claude_agent must never receive a backend kwarg (gated path); got: {call_kwargs}'
+        runner = RecordingRunner(canned_claude_result())
+        got = await invoke_with_cap_retry(
+            gate,
+            'lbl',
+            prompt='hi',
+            system_prompt='sp',
+            cwd=tmp_path,
+            model='opus',
+            runner=runner,
         )
-        assert call_kwargs == {
-            'prompt': 'hi',
-            'system_prompt': 'sp',
-            'cwd': Path('.'),
-            'model': 'opus',
-            'oauth_token': 'tok',
-            'config_dir': None,
-        }, f'invoke_claude_agent call shape changed unexpectedly (gated path): {call_kwargs}'
+
+        assert got.success is True
+        [spawn] = runner.calls
+        assert spawn.cwd == tmp_path
+        assert spawn.cmd[spawn.cmd.index('--model') + 1] == 'opus'
+        assert spawn.env['CLAUDE_CODE_OAUTH_TOKEN'] == 'tok'
 
 
 # ── Exact model id from the transcript (task 4826) ──────────────────────────
