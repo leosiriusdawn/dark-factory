@@ -2749,7 +2749,7 @@ async def test_a_ticket_queued_twice_is_judged_once(make_interceptor, ticket_sto
     )
     ticket_id = submitted['ticket']
     try:
-        await asyncio.wait_for(entered.wait(), timeout=10.0)
+        await poll_until(entered.is_set, message='the worker never reached prepare_candidate')
         attempts = await ticket_store.mark_awaiting_curation(
             ticket_id,
             reason=DeferReason.LLM_FAILED,

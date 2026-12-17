@@ -885,7 +885,7 @@ class TaskInterceptor:
         # Set by close(); prevents _get_curator() from re-creating a curator.
         self._closed: bool = False
         # Set on first start() call; makes a second start() a true no-op so
-        # flush_pending_on_startup cannot flip in-flight tickets to failed.
+        # recover_pending_on_startup cannot re-park this run's in-flight tickets.
         self._started: bool = False
         # Two-phase ticket store: persists submitted tickets across restarts.
         self._ticket_store = ticket_store
@@ -1547,9 +1547,13 @@ class TaskInterceptor:
         self._started = True
         if self._ticket_store is None:
             return
-        flushed = await self._ticket_store.flush_pending_on_startup()
-        if flushed:
-            logger.warning('start(): flushed %d orphaned pending ticket(s) from prior run', flushed)
+        recovery = await self._ticket_store.recover_pending_on_startup()
+        if recovery.reparked_ids or recovery.failed_ids:
+            logger.warning(
+                'start(): re-parked %d orphaned pending ticket(s) from prior run for replay, '
+                'failed %d as replays exhausted',
+                len(recovery.reparked_ids), len(recovery.failed_ids),
+            )
 
     # ── Status transitions (with targeted reconciliation) ──────────────
 

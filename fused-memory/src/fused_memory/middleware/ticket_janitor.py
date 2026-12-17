@@ -665,9 +665,7 @@ class TicketJanitor:
                     self._probe_failures.pop(pid, None)
                 if not alive:
                     try:
-                        recovery = await self._store.recover_pending_for_dead_worker(
-                            pid, reason='worker_dead',
-                        )
+                        recovery = await self._store.recover_pending_for_dead_worker(pid)
                     except Exception:
                         logger.exception(
                             'ticket_janitor: recover_pending_for_dead_worker '
@@ -677,13 +675,14 @@ class TicketJanitor:
                     reaped_ids = recovery.failed_ids + recovery.reparked_ids
                     if reaped_ids:
                         logger.warning(
-                            'ticket_janitor: reaped %d pending ticket(s) for '
-                            'dead worker on project %s', len(reaped_ids), pid,
+                            'ticket_janitor: dead worker on project %s: re-parked %d '
+                            'pending ticket(s) for replay, failed %d as replays exhausted',
+                            pid, len(recovery.reparked_ids), len(recovery.failed_ids),
                         )
                         # Signal blocked resolve_ticket waiters so they wake
-                        # promptly with failed/worker_dead (or
-                        # awaiting_curation, if re-parked) instead of waiting
-                        # for their own timeout.  Strictly after the
+                        # promptly with awaiting_curation (re-parked for
+                        # replay) or failed/worker_dead_retries_exhausted
+                        # instead of waiting for their own timeout.  Strictly after the
                         # recovering UPDATE so the woken caller re-reads a
                         # row that is no longer pending.  Best-effort:
                         # a buggy callback must not crash the janitor loop.

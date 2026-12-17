@@ -273,7 +273,7 @@ async def test_get_returns_row_or_none(store):
         'task_id', 'reason', 'result_json', 'created_at', 'resolved_at',
         'expires_at', 'escalated_at', 'attempts', 'next_attempt_at', 'defer_reason',
         'last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at',
-        'first_deferred_at', 'model_verdict', 'fail_open_mode',
+        'first_deferred_at', 'model_verdict', 'fail_open_mode', 'orphan_replays',
     }
     assert expected_keys == set(row.keys())
     assert row['ticket_id'] == ticket_id
