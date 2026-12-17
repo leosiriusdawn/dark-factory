@@ -469,14 +469,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
         TaskRef(7572),
         _PATH_RESOLVE_GUARD_WHY,
     ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        'create_mcp_server.find_tasks_by_metadata',
-        '81d0d2709341',
-        'filed',
-        TaskRef(9822),
-        _MAIN_CHECKOUT_COLD_MISS_WHY,
-    ),
 ]
 
 #: Derived, never hand-maintained beside the rows -- a second list would drift.
