@@ -433,3 +433,60 @@ def test_a_recency_window_past_the_end_yields_one_total_row_with_null_id(root):
 
     assert row['id'] is None
     assert row['total'] == 6
+
+
+# ── (j) the ids filter ────────────────────────────────────────────────
+
+
+def test_ids_narrow_to_known_ids_in_order_not_argument_order(root):
+    for task_id in range(1, 7):
+        _put(root, task_id)
+    _put(root, 3, tag='other')
+
+    rows = _run(root, ids=[5, 2, 99])
+
+    assert [row['id'] for row in rows] == [2, 5]
+    assert {row['tag'] for row in _run(root, ids=[3])} == {'master'}
+
+
+def test_ids_and_statuses_both_narrow(root):
+    for task_id, status in [(1, 'done'), (2, 'pending'), (3, 'done'), (4, 'done')]:
+        _put(root, task_id, status=status)
+
+    rows = _run(root, ids=[1, 2, 3], statuses=['done'])
+
+    assert [row['id'] for row in rows] == [1, 3]
+
+
+def test_ids_compose_with_recency_order_and_the_window(root):
+    _seed_recency(root)
+    chosen = [1, 2, 4, 5, 6]
+    population = [
+        row['id'] for row in _run(root, ids=chosen, order=TaskOrder.UPDATED_AT_DESC)
+    ]
+
+    rows = _run(
+        root, ids=chosen, order=TaskOrder.UPDATED_AT_DESC,
+        window=TaskWindow(limit=2, offset=1),
+    )
+
+    assert population == [4, 5, 2, 6, 1]
+    assert [row['id'] for row in rows] == population[1:3]
+    assert {row['total'] for row in rows} == {len(chosen)}
+
+
+def test_an_empty_ids_list_matches_nothing(root):
+    for task_id in range(1, 4):
+        _put(root, task_id)
+
+    assert _run(root, ids=[]) == []
+    row = _only(_run(root, ids=[], window=TaskWindow(limit=5, offset=0)))
+    assert (row['id'], row['total']) == (None, 0)
+
+
+def test_ids_are_bound_parameters_not_sql_text():
+    query = task_rows_query(
+        tag='master', statuses=None, projection=None, window=None, ids=[987654321],
+    )
+
+    assert '987654321' not in query.sql
