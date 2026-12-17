@@ -2084,6 +2084,13 @@ class MemoryService:
     async def refuse_if_children(self, memory_id: str, *, project_id: str) -> None:
         await self._memory_mutations.refuse_if_children(memory_id, project_id=project_id)
 
+    async def refuse_if_curator_retained(
+        self, memory_ids: Sequence[str], *, project_id: str, cascade: bool = False
+    ) -> None:
+        await self._memory_mutations.refuse_if_curator_retained(
+            memory_ids, project_id=project_id, cascade=cascade,
+        )
+
     async def memory_exists(
         self, memory_id: str, *, store: SourceStore, project_id: str
     ) -> bool:

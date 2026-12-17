@@ -6,7 +6,7 @@ import functools
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -21,6 +21,11 @@ from fused_memory.content_amend_contract import (
     parent_content_amend_refused,
     redaction_adds_text,
     removed_char_count,
+)
+from fused_memory.curator_retain import (
+    CURATOR_RETAIN_KEY,
+    CuratorRetainedError,
+    is_curator_retained,
 )
 from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
@@ -388,6 +393,41 @@ class MemoryMutations:
             truncated=len(child_ids) < child_count,
         )
 
+    async def refuse_if_curator_retained(
+        self, memory_ids: Sequence[str], *, project_id: str, cascade: bool = False
+    ) -> None:
+        """Raise one ``CuratorRetainedError`` naming every retained record among *memory_ids*.
+
+        With *cascade*, each target's descendants are read too. A target that
+        does not exist is skipped, descendants included: the delete reports
+        ``MemoryNotFound`` itself. A raised read propagates, so an unknown
+        refuses the delete.
+
+        PUBLIC and side-effect-free for the reason :meth:`refuse_if_children`
+        is: the MCP tool layer asks "would this be refused?" before a citation
+        gate mutates task metadata. A descendant hidden by a truncated
+        :meth:`list_descendant_ids` walk is still caught, because each record
+        a cascade re-enters :meth:`_delete_memory` for checks itself.
+        """
+        retained: dict[str, object] = {}
+
+        async def check(memory_id: str) -> bool:
+            record = await get_memory_by_id(self._mem0, project_id, memory_id)
+            if record is None:
+                return False
+            if is_curator_retained(record['metadata']):
+                retained[memory_id] = record['metadata'][CURATOR_RETAIN_KEY]
+            return True
+
+        for memory_id in memory_ids:
+            if not await check(memory_id) or not cascade:
+                continue
+            scan = await self.list_descendant_ids(memory_id, project_id=project_id)
+            for descendant_id in scan.ids:
+                await check(descendant_id)
+        if retained:
+            raise CuratorRetainedError(retained=retained)
+
     async def _cascade_delete_children(
         self,
         memory_id: str,
@@ -548,6 +588,14 @@ class MemoryMutations:
         deletion happened.  The caller's explicit way out is
         ``cascade=True``.
 
+        REFUSES a curator-retained record the same way: a Mem0 record
+        carrying ``curator_retain`` (see ``fused_memory/curator_retain.py``)
+        raises ``CuratorRetainedError`` before any backend call, journal row
+        or event, a cascade's whole visible set included. That gate is
+        unconditional too, with no config flag and no per-call override: the
+        marker itself is the brake, and only a curator sitting removing the
+        key releases it.
+
         The gate is UNCONDITIONAL — deliberately not behind
         ``memory_metadata.enforce``, unlike the V1 shape checks.  It is a
         lifecycle safety gate, not a vocabulary check: behind a default-off
@@ -605,6 +653,8 @@ class MemoryMutations:
         gives agents, rather than the inverse for internal callers.
 
         Raises:
+            CuratorRetainedError: the target, or under ``cascade`` one of
+                its descendants, carries ``curator_retain``.
             ParentHasChildrenError: the target still has children and
                 ``cascade`` was not requested — or a child SURVIVED a
                 requested cascade, in which case the parent is left in
@@ -657,12 +707,16 @@ class MemoryMutations:
         if not await self.memory_exists(memory_id, store=source, project_id=project_id):
             return memory_not_found(store, memory_id, project_id, nothing_was='deleted')
 
-        # Child gate — BEFORE the backend call, the journal row and the
-        # event, so a refused delete leaves no trace claiming a deletion.
-        # `parent_id` is a Mem0 payload key, which is why only the mem0
-        # store is gated.
+        # Curator-retain and child gates — BEFORE the backend call, the
+        # journal row and the event, so a refused delete leaves no trace
+        # claiming a deletion. Both read Mem0 payload keys, which is why only
+        # the mem0 store is gated. A top-level cascade pre-flights its whole
+        # visible set; a re-entered child (`visited` set) checks only itself.
         cascaded_child_ids: list[str] = []
         if source == SourceStore.mem0:
+            await self.refuse_if_curator_retained(
+                [memory_id], project_id=project_id, cascade=cascade and visited is None,
+            )
             if cascade:
                 cascaded_child_ids = await self._cascade_delete_children(
                     memory_id,
