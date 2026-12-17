@@ -1,4 +1,4 @@
-"""The memo of an older observed pass's flagged seconds, one file per pass, as the stage-1 report keeps it."""
+"""The memo of observed passes' flagged seconds, one file per pass, as the stage-1 report keeps it."""
 
 from __future__ import annotations
 

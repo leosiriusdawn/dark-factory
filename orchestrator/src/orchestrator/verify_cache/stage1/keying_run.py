@@ -70,6 +70,7 @@ from orchestrator.verify_cache.stage1.key_inputs import (
     test_file_of,
 )
 from orchestrator.verify_cache.stage1.load_records import LoadRecordsBuilder, blocked_at_load
+from orchestrator.verify_cache.stage1.pass_files import prune_pass_files
 from orchestrator.verify_cache.stage1.passes import ModuleObservations, read_run
 from orchestrator.verify_cache.tree_objects import SyncTreeReader, TreeReadError
 
@@ -217,13 +218,7 @@ def _key_units(run: _Run, units: Sequence[_Unit]) -> int:
 
 
 def _delete_records_of_passes_gone(main_checkout: Path, store_passes: Sequence[StoredPass]) -> None:
-    held = {stored.directory.name for stored in store_passes}
-    directory = keyed_directory(main_checkout)
-    if not directory.is_dir():
-        return
-    for path in directory.glob('*.json'):
-        if path.stem not in held:
-            path.unlink(missing_ok=True)
+    prune_pass_files(keyed_directory(main_checkout), {stored.directory.name for stored in store_passes})
 
 
 def _records(

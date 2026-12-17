@@ -13,6 +13,7 @@ from types import MappingProxyType
 from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.observation_store import TestRef
+from orchestrator.verify_cache.stage1.pass_files import pass_file, prune_pass_files
 
 FLAGGED_SECONDS_DIRNAME = 'flagged-seconds'
 MEMO_FORMAT = 1
@@ -47,14 +48,10 @@ class FlaggedSecondsMemo:
 
     def prune(self, pass_names: Collection[str]) -> None:
         """Delete the file of every pass not in *pass_names*."""
-        if not self.directory.is_dir():
-            return
-        for path in self.directory.glob('*.json'):
-            if path.stem not in pass_names:
-                path.unlink(missing_ok=True)
+        prune_pass_files(self.directory, pass_names)
 
     def _path(self, pass_name: str) -> Path:
-        return self.directory / f'{pass_name}.json'
+        return pass_file(self.directory, pass_name)
 
     def _modules(self, pass_name: str) -> _Modules:
         try:
