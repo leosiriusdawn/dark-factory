@@ -5392,19 +5392,17 @@ class SpeculativeMergeWorker:
         # observe-but-never-reclaim gap: reap_orphaned_merge_worktrees was
         # previously wired only at worker construction/recovery time, so a
         # leak crossing grace mid-run sat unreaped until the next restart).
-        # Deliberately DIVERGES from the _last_heartbeat_at=0.0 idiom (task
-        # 3018 amendment — reviewer_comprehensive correctness finding):
-        # Harness._start_merge_worker spawns this worker's loops via
-        # lifecycle.start_all() BEFORE the startup recovery sequence runs
-        # (_recover_pending_merges, then the startup
-        # Harness._reap_orphaned_merge_worktrees(recovered_branches) call —
-        # see harness.py ~1844-1893). An init-0.0 first poll (~30s later)
-        # could fire the periodic sweep — which passes no recovered_branches
-        # — before that startup sweep re-adopts a worktree backing a
-        # recovered in-flight merge, reaping it out from under recovery.
-        # Seeding to real construction time instead defers the first
-        # periodic sweep by a full _reap_interval_s, giving startup recovery
-        # time to settle first.
+        # The seed is construction time, not 0.0: this deliberately DIVERGES
+        # from the _last_heartbeat_at idiom (task 3018 amendment).  Since task
+        # 8268, Harness._launch_merge_worker_loop starts this worker's loops
+        # only after scheduler.finish_startup().  By then startup recovery
+        # (Harness._recover_pending_merges, then
+        # Harness._reap_orphaned_merge_worktrees) has re-adopted any worktree
+        # backing a recovered in-flight merge, so statement order alone
+        # prevents the periodic sweep reaping it.  The seed stays as defence
+        # in depth: were the loop ever started before recovery settles, the
+        # first periodic sweep, which passes no recovered merges, still waits
+        # a full _reap_interval_s.
         self._last_reap_at: float = self._clock.now()
         # Default interval ~5 min; override in tests for deterministic rate-limit checks.
         # Mirrors the _heartbeat_interval_s / _shutdown_timeout override precedent.
@@ -8523,13 +8521,14 @@ class SpeculativeMergeWorker:
         amendment): :attr:`_last_reap_at` is seeded to real construction
         time rather than 0.0, so the FIRST periodic sweep fires one full
         :attr:`_reap_interval_s` after worker construction rather than on
-        the first heartbeat poll — giving the harness startup recovery
-        sequence (which runs after this worker's loops are already spawned;
-        see ``Harness._reap_orphaned_merge_worktrees``) time to re-adopt any
-        worktree backing a recovered in-flight merge before this sweep could
-        otherwise reap it out from under recovery. Each subsequent call is a
-        no-op until at least ``_reap_interval_s`` seconds have elapsed since
-        the last sweep. This bounds a leak's on-disk lifetime to roughly
+        the first heartbeat poll.  That seed is a backstop:
+        ``Harness._launch_merge_worker_loop`` starts this loop only after the
+        startup recovery sweep (``Harness._reap_orphaned_merge_worktrees``)
+        has re-adopted any worktree backing a recovered in-flight merge, and
+        the seed keeps the first sweep a full interval clear of construction
+        even so.  Each subsequent call is a no-op until at least
+        ``_reap_interval_s`` seconds have elapsed since the last sweep. This
+        bounds a leak's on-disk lifetime to roughly
         ``periodic_reap_min_age_secs + _reap_interval_s`` after startup
         settles, instead of up to the next restart.
         """

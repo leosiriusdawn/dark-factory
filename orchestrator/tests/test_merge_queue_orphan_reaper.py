@@ -633,16 +633,13 @@ class TestPeriodicReapHelper:
     ) -> None:
         """The reap clock must be seeded to CONSTRUCTION time, not to 0.0.
 
-        Harness._start_merge_worker spawns this worker's loops (including
-        _heartbeat_loop) via lifecycle.start_all() BEFORE the startup
-        recovery sequence runs (_recover_pending_merges, then the startup
-        Harness._reap_orphaned_merge_worktrees(recovered_branches) call —
-        see harness.py ~1844-1893). An init-0.0 first poll (~_HEARTBEAT_POLL_S
-        later) could fire the periodic sweep — which passes no
-        recovered_branches — before that startup sweep re-adopts a worktree
-        backing a recovered in-flight merge, reaping it out from under
-        recovery. Seeding to construction time instead defers the first
-        periodic sweep by a full _reap_interval_s (task 3018 amendment).
+        Since task 8268, Harness._launch_merge_worker_loop starts this
+        worker's loops (including _heartbeat_loop) only after startup
+        recovery (Harness._recover_pending_merges, then
+        Harness._reap_orphaned_merge_worktrees).  The construction-time seed
+        is kept as defence in depth: a periodic sweep fired before recovery
+        settles, which passes no recovered merges, could otherwise reap a
+        worktree backing a recovered in-flight merge (task 3018 amendment).
 
         Stated as the deferral itself rather than as the seeded value: with
         the clock at _NOW at construction, a poll one heartbeat later must
