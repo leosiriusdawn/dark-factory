@@ -98,10 +98,6 @@ class _SlowerThanTheBase:
         return {'ok': True}
 
 
-@pytest.mark.timing(
-    reason='the queue attempt budget is the behaviour under test: an attempt '
-    'slower than the base budget must overrun it',
-)
 class _SlowerThanTheBaseWithoutATimer:
     """Needs 1.5x the base budget, spent yielding rather than waiting on a timer.
 
