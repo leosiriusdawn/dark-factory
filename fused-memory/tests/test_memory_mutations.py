@@ -936,6 +936,9 @@ class _Family:
     async def update_rows(self) -> tuple[list[dict], list[dict]]:
         return await comparable_journal_rows(self.journal, 'update_memory')
 
+    async def delete_rows(self) -> tuple[list[dict], list[dict]]:
+        return await comparable_journal_rows(self.journal, 'delete_memory')
+
 
 @pytest_asyncio.fixture
 async def family_store(mock_config, open_journal):
@@ -1167,102 +1170,119 @@ def _retained_grandchild() -> dict[str, dict]:
     return family
 
 
-@dataclass
-class _Gated:
-    """A direct MemoryMutations over a stateful point store and a real journal."""
+def _wide_family_with_a_hidden_retained_child() -> tuple[dict[str, dict], list[str]]:
+    """A parent with ``CHILD_SCAN_LIMIT + 1`` children, the LAST of which carries curator_retain.
 
-    points: FakeMem0Points
-    journal: WriteJournal
-    mutations: MemoryMutations
-
-    async def delete_rows(self) -> tuple[list[dict], list[dict]]:
-        return await comparable_journal_rows(self.journal, 'delete_memory')
-
-
-@pytest_asyncio.fixture
-async def gated_store(mock_config, open_journal):
-    """Factory: a _Gated over *payloads*."""
-
-    async def _build(payloads: dict[str, dict]) -> _Gated:
-        points = FakeMem0Points(payloads)
-        journal = await open_journal('gated')
-        mutations = build_memory_mutations(mock_config, points, write_journal=journal)
-        return _Gated(points=points, journal=journal, mutations=mutations)
-
-    return _build
+    The descendant listing stops at ``CHILD_SCAN_LIMIT``, so the top-level
+    pre-flight cannot see the retained child; only the cascade reaches it.
+    """
+    children = [_dm_uuid(f'e{n:03x}') for n in range(CHILD_SCAN_LIMIT + 1)]
+    family: dict[str, dict] = {_DM_PARENT: dict(DEFAULT_POINT_PAYLOAD)}
+    for child_id in children:
+        family[child_id] = {**DEFAULT_POINT_PAYLOAD, 'parent_id': _DM_PARENT}
+    family[children[-1]]['curator_retain'] = True
+    return family, children
 
 
 class TestCuratorRetainGate:
     @pytest.mark.asyncio
     async def test_a_retained_record_is_refused_before_any_backend_call_or_journal_row(
-        self, gated_store,
+        self, family_store,
     ):
-        store = await gated_store({_CR_RETAINED: dict(_RETAINED_PAYLOAD)})
+        family = await family_store({_CR_RETAINED: dict(_RETAINED_PAYLOAD)})
 
         with pytest.raises(CuratorRetainedError) as refused:
-            await store.mutations.delete_memory(_CR_RETAINED, 'mem0', project_id='proj')
+            await family.mutations.delete_memory(_CR_RETAINED, 'mem0', project_id='proj')
 
         assert refused.value.retained == {_CR_RETAINED: True}
-        assert _CR_RETAINED in store.points.points
-        assert await store.delete_rows() == ([], [])
+        assert _CR_RETAINED in family.points.points
+        assert await family.delete_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_plain_record_still_deletes(self, gated_store):
-        store = await gated_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
+    async def test_a_plain_record_still_deletes(self, family_store):
+        family = await family_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
 
-        result = await store.mutations.delete_memory(_CR_PLAIN, 'mem0', project_id='proj')
+        result = await family.mutations.delete_memory(_CR_PLAIN, 'mem0', project_id='proj')
 
         assert result['status'] == 'deleted'
-        assert _CR_PLAIN not in store.points.points
+        assert _CR_PLAIN not in family.points.points
 
     @pytest.mark.asyncio
-    async def test_a_cascade_reaching_a_retained_descendant_destroys_nothing(self, gated_store):
-        store = await gated_store(_retained_grandchild())
+    async def test_a_cascade_reaching_a_retained_descendant_destroys_nothing(self, family_store):
+        family = await family_store(_retained_grandchild())
 
         with pytest.raises(CuratorRetainedError) as refused:
-            await store.mutations.delete_memory(
+            await family.mutations.delete_memory(
                 _DM_PARENT, 'mem0', project_id='proj', cascade=True,
             )
 
         assert refused.value.retained == {_DM_GRANDCHILD: True}
-        assert set(store.points.points) == {_DM_PARENT, _DM_CHILD_A, _DM_GRANDCHILD}
-        assert await store.delete_rows() == ([], [])
+        assert set(family.points.points) == {_DM_PARENT, _DM_CHILD_A, _DM_GRANDCHILD}
+        assert await family.delete_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
+        assert 'nothing was deleted' in str(refused.value)
 
     @pytest.mark.asyncio
-    async def test_a_missing_target_is_not_found_even_over_a_retained_orphan(self, gated_store):
-        store = await gated_store({
+    async def test_a_missing_target_is_not_found_even_over_a_retained_orphan(self, family_store):
+        family = await family_store({
             _CR_RETAINED: {**_RETAINED_PAYLOAD, 'parent_id': _DM_ABSENT},
         })
 
-        result = await store.mutations.delete_memory(
+        result = await family.mutations.delete_memory(
             _DM_ABSENT, 'mem0', project_id='proj', cascade=True,
         )
 
         assert result['error_type'] == 'MemoryNotFound'
-        assert _CR_RETAINED in store.points.points
-        assert await store.delete_rows() == ([], [])
+        assert _CR_RETAINED in family.points.points
+        assert await family.delete_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_the_preflight_names_every_retained_id_in_one_refusal(self, gated_store):
-        store = await gated_store({
+    async def test_the_preflight_names_every_retained_id_in_one_refusal(self, family_store):
+        family = await family_store({
             _CR_RETAINED: dict(_RETAINED_PAYLOAD),
             _CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD),
             _CR_OTHER_RETAINED: {**DEFAULT_POINT_PAYLOAD, 'curator_retain': 'true'},
         })
 
         with pytest.raises(CuratorRetainedError) as refused:
-            await store.mutations.refuse_if_curator_retained(
+            await family.mutations.refuse_if_curator_retained(
                 [_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED], project_id='proj',
             )
 
         assert refused.value.retained == {_CR_RETAINED: True, _CR_OTHER_RETAINED: 'true'}
-        assert set(store.points.points) == {_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED}
+        assert set(family.points.points) == {_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED}
+        family.buffer.push.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_the_preflight_passes_when_nothing_is_retained(self, gated_store):
-        store = await gated_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
+    async def test_the_preflight_passes_when_nothing_is_retained(self, family_store):
+        family = await family_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
 
-        assert await store.mutations.refuse_if_curator_retained(
+        assert await family.mutations.refuse_if_curator_retained(
             [_CR_PLAIN, _DM_ABSENT], project_id='proj',
         ) is None
-        assert await store.mutations.refuse_if_curator_retained([], project_id='proj') is None
+        assert await family.mutations.refuse_if_curator_retained([], project_id='proj') is None
+
+    @pytest.mark.asyncio
+    async def test_a_retained_child_hidden_from_the_preflight_stops_the_cascade_and_names_its_deletes(
+        self, family_store,
+    ):
+        payloads, children = _wide_family_with_a_hidden_retained_child()
+        family = await family_store(payloads)
+        *taken, hidden = children
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await family.mutations.delete_memory(
+                _DM_PARENT, 'mem0', project_id='proj', cascade=True,
+            )
+
+        assert refused.value.retained == {hidden: True}
+        assert refused.value.cascade_deleted == taken
+        assert set(family.points.points) == {_DM_PARENT, hidden}
+        message = str(refused.value)
+        assert 'nothing was deleted' not in message
+        assert all(child_id in message for child_id in taken)
+        write_rows, _ = await family.delete_rows()
+        assert [row['params']['memory_id'] for row in write_rows] == taken
+        assert family.buffer.push.await_count == len(taken)

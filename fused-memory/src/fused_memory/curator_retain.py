@@ -6,7 +6,7 @@ The procedure that stamps and releases the marker is
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 CURATOR_RETAIN_KEY: str = 'curator_retain'
 
@@ -34,18 +34,38 @@ class CuratorRetainedError(Exception):
 
     :param retained: ``{memory_id: stored marker value}`` for every refused
                      record. Copied, never aliased.
+    :param cascade_deleted: ids a cascade had ALREADY deleted when it reached
+                            a retained record its pre-flight could not see
+                            (a truncated descendant listing, or a stamp
+                            landing mid-cascade). Empty means nothing was
+                            deleted. Copied, never aliased.
     """
 
-    def __init__(self, *, retained: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        *,
+        retained: Mapping[str, object],
+        cascade_deleted: Sequence[str] = (),
+    ) -> None:
         self.retained = dict(retained)
+        self.cascade_deleted = list(cascade_deleted)
         listed = ', '.join(
             f'{memory_id} ({CURATOR_RETAIN_KEY}={value!r})'
             for memory_id, value in self.retained.items()
         )
+        if self.cascade_deleted:
+            outcome = (
+                'so they were not deleted, but the cascade that reached them '
+                f'had already deleted {len(self.cascade_deleted)} other '
+                f'record(s), which stay deleted: '
+                f'{", ".join(self.cascade_deleted)}.'
+            )
+        else:
+            outcome = 'so nothing was deleted.'
         super().__init__(
             f'refusing to delete {len(self.retained)} curator-retained memory '
             f'record(s): {listed}. A human curator ruling chose to keep them, '
-            f'so nothing was deleted. Only a curator sitting that '
+            f'{outcome} Only a curator sitting that '
             f're-adjudicates the ruling removes the {CURATOR_RETAIN_KEY} '
             f'marker (see skills/curate-fused-memories/SKILL.md); if you '
             f'believe the ruling is stale, report it rather than delete.'

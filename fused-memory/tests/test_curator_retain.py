@@ -6,22 +6,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from fused_memory.curator_retain import (
-    CURATOR_RETAIN_KEY,
-    CuratorRetainedError,
-    is_curator_retained,
-)
+from fused_memory.curator_retain import CuratorRetainedError, is_curator_retained
 
 _RETAINED_A = '4521aaaa-0000-4000-8000-00000000000a'
 _RETAINED_B = '4521bbbb-0000-4000-8000-00000000000b'
+_TAKEN_A = '4521cccc-0000-4000-8000-00000000000c'
+_TAKEN_B = '4521dddd-0000-4000-8000-00000000000d'
 
 
 class TestMarkerProtects:
     def test_the_live_stamp_shape(self):
         assert is_curator_retained({'curator_retain': True}) is True
-
-    def test_the_key_spelling(self):
-        assert CURATOR_RETAIN_KEY == 'curator_retain'
 
     @pytest.mark.parametrize(
         'value',
@@ -92,7 +87,17 @@ class TestCuratorRetainedError:
         assert _RETAINED_B in message
         assert 'curator_retain' in message
 
-    def test_is_an_exception_named_for_the_wire(self):
+    def test_with_nothing_deleted_it_says_so(self):
         err = CuratorRetainedError(retained={_RETAINED_A: True})
-        assert isinstance(err, Exception)
-        assert type(err).__name__ == 'CuratorRetainedError'
+        assert err.cascade_deleted == []
+        assert 'nothing was deleted' in str(err)
+
+    def test_a_late_cascade_refusal_names_what_was_already_deleted(self):
+        taken = [_TAKEN_A, _TAKEN_B]
+        err = CuratorRetainedError(retained={_RETAINED_A: True}, cascade_deleted=taken)
+        taken.append(_RETAINED_B)
+        message = str(err)
+        assert err.cascade_deleted == [_TAKEN_A, _TAKEN_B]
+        assert _TAKEN_A in message
+        assert _TAKEN_B in message
+        assert 'nothing was deleted' not in message
