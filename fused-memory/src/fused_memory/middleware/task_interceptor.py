@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
@@ -55,7 +55,6 @@ from fused_memory.backends.defect_records import (
 from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import (
-    SqliteTaskBackend,
     status_owned_creation_refusal,
     task_timestamp_now,
 )
@@ -2999,15 +2998,14 @@ class TaskInterceptor:
         leave a live row holding a legacy record. No backlog gate and no event:
         the row's status does not change. A refusal returns its error dict.
         """
-        # The seam is privileged and deliberately off TaskBackendProtocol.
-        tm = cast(SqliteTaskBackend, await self._ensure_taskmaster())
+        tm = await self._ensure_taskmaster()
         async with self._write_lock(resolve_project_id(project_root)):
             try:
                 result = await self._journal_around(
                     'stamp_legacy_cancel_reason',
                     project_root,
                     {'task_id': task_id},
-                    tm.stamp_legacy_cancel_reason(
+                    tm.stamp_legacy_cancel_reason(  # type: ignore[attr-defined]  # debt: task 9251
                         task_id, project_root,
                         stamped_by=agent_id, stamped_at=datetime.now(UTC), tag=tag,
                     ),
