@@ -64,6 +64,7 @@ from fused_memory.config.schema import (
     ServerConfig,
     WriteJournalConfig,
 )
+from fused_memory.curator_retain import CuratorRetainedError
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
 from fused_memory.embedder.width_sweep import WidthSweep
@@ -2039,6 +2040,8 @@ def create_mcp_server(
         'retry naming its finding_id in motivating_finding_ids. Only '
         'otherwise move the id from supersedes to retain and retry, since '
         'the canonical repoints tasks and never a finding. A '
+        'CuratorRetainedError id is under a human curator ruling to keep it: '
+        'move it from supersedes to retain and retry. A '
         'CitationScanFailed entry '
         'means the task DB was unreadable and an unknown citation state '
         'must not be read as "no citations" before an irreversible delete: '
@@ -2802,6 +2805,15 @@ def create_mcp_server(
             'scan_error': str(scan_error),
             'scan_error_type': type(scan_error).__name__,
             'hint': _CITATION_SCAN_FAILED_HINT,
+        }
+
+    def _curator_retained_blocker(memory_id: str, marker: object) -> dict[str, Any]:
+        """A supersede carrying the curator-retain marker, as one consolidation ``blocked[]`` entry."""
+        return {
+            'error': str(CuratorRetainedError(retained={memory_id: marker})),
+            'error_type': 'CuratorRetainedError',
+            'memory_id': memory_id,
+            'curator_retain': marker,
         }
 
     async def _cascade_enumerate(
@@ -6084,7 +6096,8 @@ def create_mcp_server(
         yourself first. That refusal is checked BEFORE the citation gate
         repoints anything, so a delete refused for having children has not
         rewritten any task's metadata either — nothing happened, in both
-        senses.
+        senses. A record carrying ``metadata.curator_retain`` is refused
+        first, the same way (``CuratorRetainedError``).
 
         A confirmed ``store='mem0'`` delete leaves a deletion tombstone for
         every record it destroyed, cascaded children included, readable from
@@ -6179,6 +6192,14 @@ def create_mcp_server(
         err, motivating_names = validate_motivating_finding_ids(motivating_finding_ids)
         if err:
             return err
+        # Curator-retain pre-flight: FIRST, and on every mem0 delete rather
+        # than only where a later gate can mutate (`refuse_if_children`
+        # below). This refusal has no escape, so it must precede a citation
+        # refusal whose hint offers escapes that only retry into it.
+        if store == 'mem0':
+            await memory_service.refuse_if_curator_retained(
+                [resolved_id], project_id=project_id, cascade=cascade,
+            )
         causation_id, source, _ = _extract_causation(metadata, agent_id)
         # Same write-time override idiom as add_memory's allow_near_duplicate
         # (see below in this module): read off the RAW envelope, and only a
@@ -6662,7 +6683,9 @@ def create_mcp_server(
         by construction, being the one record this op creates. So the "you
         named no survivor" refusal is unreachable here and no
         dangling-citation escape is offered; the reachable refusal is a scan
-        that could not be completed, which fails closed.
+        that could not be completed, which fails closed. A supersede carrying
+        ``metadata.curator_retain`` is a pre-flight blocker too
+        (``CuratorRetainedError``).
 
         Both passes first ask the read-only memory-level guard (task 5151):
         a supersede id a live reconciliation finding still cites refuses the
@@ -6924,11 +6947,26 @@ def create_mcp_server(
         # CitationRepointRequired: writing the canonical cannot clear a
         # finding citation.
         replacement_cache: dict[tuple[str, str], Any] = {}
+        # A curator-retained supersede is one more blocker below, so a
+        # cluster with retained AND cited members is refused in one round
+        # trip, each retained id as data. The retain arm is not gated:
+        # tagging deletes nothing.
+        try:
+            await memory_service.refuse_if_curator_retained(
+                supersedes_ids, project_id=project_id,
+            )
+            retain_marks: dict[str, object] = {}
+        except CuratorRetainedError as refused:
+            retain_marks = refused.retained
         finding_outcomes = await finding_gate.check_many(
             supersedes_ids, 'mem0', motivating_finding_ids=motivating_names,
         )
         blocked: list[dict[str, Any]] = []
         for supersede_id in supersedes_ids:
+            if supersede_id in retain_marks:
+                blocked.append(
+                    _curator_retained_blocker(supersede_id, retain_marks[supersede_id])
+                )
             if finding_rejection := finding_outcomes[supersede_id].rejection:
                 blocked.append(finding_rejection)
             rejection, _ = await _citation_repoint_gate(
@@ -6955,9 +6993,9 @@ def create_mcp_server(
             return {
                 'error': (
                     f'{blocked_records} of the {len(supersedes_ids)} record(s) '
-                    'this consolidation would delete could not be cleared for '
-                    'live task or finding citations. Nothing was written and '
-                    'nothing was deleted.'
+                    'this consolidation would delete could not be cleared '
+                    '(live task or finding citations, or a curator_retain '
+                    'marker). Nothing was written and nothing was deleted.'
                 ),
                 'error_type': 'ConsolidationCitationGateRejected',
                 'topic': topic,
