@@ -17,6 +17,7 @@ from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation import archive
 from escalation.queue import EscalationQueue
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
@@ -1083,6 +1084,41 @@ class TestStewardLifetimeBudget:
         submitted = steward.escalation_queue.submit.call_args[0][0]
         assert submitted.level == 1
         assert 'budget exhausted' in submitted.summary.lower()
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_sub_floor_remaining_budget_counts_as_exhausted(self, steward, mock_config):
+        """A positive remainder below the floor cannot fund one invocation: give up."""
+        mock_config.steward_lifetime_budget = 12.0
+        mock_config.budgets.steward = 5.0
+        steward.metrics.total_cost_usd = 12.0 - INVOCATION_COST_FLOOR_USD * 0.4
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            await steward._handle_escalation(_make_escalation(id='esc-42-1'))
+
+        submitted = _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
+        assert 'budget exhausted' in submitted.summary.lower()
+        assert 'floor' in submitted.summary
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_remaining_budget_at_floor_still_invokes(self, steward, mock_config):
+        """The boundary: a remainder exactly at the floor still funds one invocation."""
+        mock_config.steward_lifetime_budget = 12.0
+        mock_config.budgets.steward = 5.0
+        steward.metrics.total_cost_usd = 12.0 - INVOCATION_COST_FLOOR_USD
+
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = _make_escalation(
+            status='resolved', resolution='fixed',
+        )
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = _make_result(cost=0.1)
+            await steward._handle_escalation(esc)
+
+        mock_invoke.assert_called_once()
+        assert mock_invoke.call_args.kwargs['max_budget_usd'] == pytest.approx(
+            INVOCATION_COST_FLOOR_USD,
+        )
 
     async def test_per_invocation_budget_capped_by_remaining(self, steward, mock_config):
         mock_config.steward_lifetime_budget = 12.0
@@ -3095,6 +3131,26 @@ class TestStewardOutcomeChannelGiveUpGuards:
     ):
         mock_config.steward_lifetime_budget = 5.0
         steward.metrics.total_cost_usd = 6.0
+        channel = asyncio.Queue()
+        steward.set_outcome_channel(channel)
+        esc = _make_escalation(id='esc-42-1')
+        steward._retry_counts['esc-42-1'] = 1
+        steward._timeout_counts['esc-42-1'] = 1
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            await steward._handle_escalation(esc)
+
+        _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardBudgetExhausted(),
+        )
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_sub_floor_budget_guard_publishes_budget_exhausted(
+        self, steward, mock_config,
+    ):
+        mock_config.steward_lifetime_budget = 5.0
+        steward.metrics.total_cost_usd = 5.0 - INVOCATION_COST_FLOOR_USD * 0.4
         channel = asyncio.Queue()
         steward.set_outcome_channel(channel)
         esc = _make_escalation(id='esc-42-1')
