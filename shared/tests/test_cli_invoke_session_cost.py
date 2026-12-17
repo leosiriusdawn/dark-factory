@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_runner import invoke_claude_agent
 from shared.cli_invoke import AgentResult, RetryClock, invoke_with_cap_retry
 from shared.process_cost import ProcessCostBasis
@@ -163,7 +164,7 @@ _PRIOR_KWARG = 'resume_prior_total_cost_usd'
 def _capped(*, session_id: str = 'S', reported: float | None = None) -> AgentResult:
     return AgentResult(
         success=False,
-        output="You've hit your limit",
+        output=REAL_CLI_CAP_HIT_MESSAGES[0],
         session_id=session_id,
         reported_total_cost_usd=reported,
     )

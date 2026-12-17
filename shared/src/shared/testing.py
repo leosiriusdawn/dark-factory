@@ -72,6 +72,30 @@ from shared.usage_gate import (
 __all__ = ['claim_probe', 'drive_to', 'make_gate_mock']
 
 
+def _reachable_verdicts(outcome: object) -> frozenset[AccountVerdict]:
+    """The verdicts production ``InvokeSlot.observe`` can give *outcome*
+    on a leased slot (``shared/src/shared/usage_gate.py::InvokeSlot._apply``)."""
+    if isinstance(outcome, OK):
+        return frozenset({AccountVerdict.SERVED})
+    if isinstance(outcome, CapHit):
+        return frozenset({AccountVerdict.CAPPED, AccountVerdict.UNATTRIBUTED_CAP})
+    if isinstance(outcome, AuthFailed):
+        return frozenset({AccountVerdict.AUTH_FAILED})
+    return frozenset({AccountVerdict.NOT_ACCOUNT})
+
+
+def _require_reachable(outcome: object, verdict: AccountVerdict, attempt: int) -> None:
+    """Refuse a configured verdict production could not reach from *outcome*."""
+    reachable = _reachable_verdicts(outcome)
+    if verdict not in reachable:
+        allowed = ', '.join(sorted(v.name for v in reachable))
+        raise AssertionError(
+            f'make_gate_mock: attempt {attempt} classified as '
+            f'{type(outcome).__name__}, which production observe answers with '
+            f'{allowed}, but the configured verdict is {verdict.name}'
+        )
+
+
 def make_gate_mock(**overrides) -> MagicMock:
     """Return a ``MagicMock(spec=UsageGate)`` wired for ``invoke_slot()``.
 
@@ -121,12 +145,19 @@ def make_gate_mock(**overrides) -> MagicMock:
     ``verdicts=[...]`` (an iterable of ``AccountVerdict``) configures observe
     directly instead: each observe on an account-leasing slot takes the next
     verdict, returns ``Decision(classify_invocation(result), verdict,
-    slot.account_name, slot.scope)``, adds ``result.cost_usd`` through
-    ``on_agent_complete`` for every verdict (production's cost rule) and
-    settles the slot, never consulting ``detect_cap_hit`` or ``report``. An
-    account-less slot still answers ``NOT_ACCOUNT`` without consuming one. An
-    observe past the last verdict fails with an ``AssertionError`` naming the
-    attempt, and passing ``detect_cap_hit=`` too raises ``ValueError``.
+    slot.account_name, slot.scope)`` and settles the slot, never consulting
+    ``detect_cap_hit`` or ``report``. It makes production
+    ``InvokeSlot.observe``'s gate calls: ``confirm_account_ok(token)`` on
+    ``SERVED``, ``result.cost_usd`` through ``on_agent_complete`` for every
+    verdict, and ``release_probe_slot(token)`` on every leased observe. A
+    verdict production could not reach from the classified outcome (OK is
+    only ``SERVED``, a CapHit only ``CAPPED`` or ``UNATTRIBUTED_CAP``, an
+    AuthFailed only ``AUTH_FAILED``, anything else only ``NOT_ACCOUNT``)
+    fails with an ``AssertionError`` naming both. An account-less slot still
+    answers ``NOT_ACCOUNT`` without consuming one. An observe past the last
+    verdict fails with an ``AssertionError`` naming the attempt, and passing
+    ``detect_cap_hit=`` too raises ``ValueError``. Which observe a gate's
+    slots get is fixed when the gate is built.
     ``invoke_slot(leases_account=False)`` or a backend outside
     ``ACCOUNT_POOL_BACKENDS`` gives an account-less double, as production
     does: it calls ``check_session_budget()`` instead of awaiting
@@ -223,8 +254,8 @@ def make_gate_mock(**overrides) -> MagicMock:
                 slot._settled = True
 
             def _slot_observe_configured(result):
-                """``verdicts=`` mode: the next configured verdict, with
-                production's every-verdict cost rule."""
+                """``verdicts=`` mode: the next configured verdict, applied
+                with production ``InvokeSlot.observe``'s gate calls."""
                 assert configured is not None and verdict_queue is not None
                 if slot._settled:
                     raise SlotAlreadySettled(slot.account_name, slot.verdict)
@@ -240,16 +271,19 @@ def make_gate_mock(**overrides) -> MagicMock:
                             f'make_gate_mock: observe for attempt {observed["attempts"]} '
                             f'but only {len(configured)} verdicts were configured'
                         ) from None
+                    _require_reachable(outcome, verdict, observed['attempts'])
+                    if verdict is AccountVerdict.SERVED:
+                        gate.confirm_account_ok(slot.token)
                 gate.on_agent_complete(result.cost_usd)
+                if not _account_less:
+                    gate.release_probe_slot(slot.token)
                 slot.verdict = verdict
                 slot._settled = True
                 return Decision(outcome, verdict, slot.account_name, slot.scope)
 
-            def _slot_observe(result):
+            def _slot_observe_bridge(result):
                 """The η bridge: production's one-verdict ``observe`` over the
                 double's pre-η per-arm calls (see the module docstring)."""
-                if configured is not None:
-                    return _slot_observe_configured(result)
                 if slot._settled:
                     raise SlotAlreadySettled(slot.account_name, slot.verdict)
                 outcome = classify_invocation(result, strict_confirm=True, backend=_backend)
@@ -316,7 +350,10 @@ def make_gate_mock(**overrides) -> MagicMock:
             slot.confirm = MagicMock(side_effect=_slot_confirm)
             slot.settle = MagicMock(side_effect=_slot_settle)
             slot.report = MagicMock(side_effect=_slot_report)
-            slot.observe = MagicMock(side_effect=_slot_observe)
+            slot.observe = MagicMock(
+                side_effect=_slot_observe_bridge if configured is None
+                else _slot_observe_configured,
+            )
             holder['slot'] = slot
             return slot
 

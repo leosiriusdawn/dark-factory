@@ -1221,24 +1221,29 @@ class TestCapRetryWedgeGuard:
           _reset_for_fresh_retry clears resume. continue (cap-hit never runs).
         - Iter 3: no resume. ok result. confirm. break.
 
-        Note: every attempt is observed once, so iter 2's wedge consumes the
-        second CAPPED verdict, yet the guard's fresh retry wins over re-arming
-        resume; iter 3 consumes SERVED.  The key invariant is resume_ids[2] is None — the wedge-guard-cleared
-        iteration must not pass the wedged session forward.
+        Note: every attempt is observed once, with the verdict production
+        reaches from its outcome.  Iter 1's wedge printed the cap banner, so
+        it classifies as a CapHit (CAPPED); iter 2's bare wedge classifies as
+        a ZeroOutputWedge (NOT_ACCOUNT), so the guard's fresh retry fires;
+        iter 3 consumes SERVED.  The key invariant is resume_ids[2] is None —
+        the wedge-guard-cleared iteration must not pass the wedged session
+        forward.
         """
         gate = _mock_gate(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['tok'] * 5),
-            verdicts=[AccountVerdict.CAPPED, AccountVerdict.CAPPED, AccountVerdict.SERVED],
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
             active_account_name='acct',
         )
-        wedge = AgentResult(
-            success=False, output='', cost_usd=0.0,
-            duration_ms=300_000, turns=0, session_id='wedged-X',
-            timed_out=True,
-        )
+        wedge_fields = {
+            'success': False, 'cost_usd': 0.0, 'duration_ms': 300_000, 'turns': 0,
+            'session_id': 'wedged-X', 'timed_out': True,
+        }
+        # The CLI printed its cap banner, then hung.
+        capped_wedge = AgentResult(output=REAL_CLI_CAP_HIT_MESSAGES[0], **wedge_fields)
+        wedge = AgentResult(output='', **wedge_fields)
         ok = make_result()
-        mock_inv = AsyncMock(side_effect=[wedge, wedge, ok, ok])
+        mock_inv = AsyncMock(side_effect=[capped_wedge, wedge, ok, ok])
         fake = FakeClock()
         clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
         await invoke_with_cap_retry(

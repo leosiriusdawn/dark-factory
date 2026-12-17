@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
@@ -48,7 +49,9 @@ def _ok() -> AgentResult:
 
 
 def _cap_banner(session_id: str = '') -> AgentResult:
-    return AgentResult(success=False, output='usage limit', cost_usd=0.5, session_id=session_id)
+    return AgentResult(
+        success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5, session_id=session_id,
+    )
 
 
 def _cli_rejected() -> AgentResult:
