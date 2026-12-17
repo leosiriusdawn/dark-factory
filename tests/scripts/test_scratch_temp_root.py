@@ -33,6 +33,7 @@ from df_pytest_scratch_temp import (
     choose,
     new_root_path,
     read_host,
+    reap_dead_roots,
     release,
 )
 
@@ -219,18 +220,48 @@ class TestRootLifecycle:
             release(second)
             release(first)
 
-    def test_the_next_allocation_reaps_a_killed_sessions_root(self, mount: Path) -> None:
+    def test_reaping_removes_a_killed_sessions_root_and_its_lock(self, mount: Path) -> None:
         killed = allocate_root(mount)
         (killed.root / 'b' / 'test_x0').mkdir(parents=True)
         (killed.root / 'b' / 'test_x0' / 'file').write_text('x', encoding='utf-8')
         os.close(killed.lock_fd)
 
-        survivor = allocate_root(mount)
+        reap_dead_roots(mount)
+
+        assert not killed.root.exists()
+        assert not killed.lock.exists()
+
+    def test_reaping_leaves_a_held_root_and_its_lock_alone(self, mount: Path) -> None:
+        held = allocate_root(mount)
         try:
-            assert not killed.root.exists()
-            assert not killed.lock.exists()
+            (held.root / 'kept').write_text('x', encoding='utf-8')
+
+            reap_dead_roots(mount)
+
+            assert (held.root / 'kept').read_text(encoding='utf-8') == 'x'
+            assert _lock_is_held(held.lock)
         finally:
-            release(survivor)
+            release(held)
+
+    def test_reaping_with_no_private_parent_creates_nothing(self, mount: Path) -> None:
+        assert reap_dead_roots(mount) is None
+        assert not os.path.lexists(mount / f'df{os.getuid()}')
+
+    def test_reaping_a_missing_mount_does_not_raise(self, tmp_path: Path) -> None:
+        reap_dead_roots(tmp_path / 'absent')
+
+    def test_reaping_leaves_a_parent_open_to_other_users_alone_without_raising(self, mount: Path) -> None:
+        dead = allocate_root(mount)
+        os.close(dead.lock_fd)
+        parent = dead.root.parent
+        parent.chmod(0o777)
+        try:
+            reap_dead_roots(mount)
+
+            assert dead.root.exists()
+            assert dead.lock.exists()
+        finally:
+            parent.chmod(0o700)
 
     def test_release_removes_the_root_and_the_lock_and_closes_the_fd(self, mount: Path) -> None:
         held = allocate_root(mount)
@@ -444,6 +475,40 @@ class TestArming:
         result.assert_outcomes(passed=1)
         assert not _private_parent_of(host).exists()
         result.stdout.fnmatch_lines([f'*df-scratch-temp: disk ({Fallback.MOUNT_NOT_TMPFS.value}: *)*'])
+
+    @pytest.mark.defect('review:13893:539ebfe3bf42')
+    def test_a_session_below_a_floor_still_reaps_a_dead_sessions_root(
+        self, inner: pytest.Pytester, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        dead = allocate_root(host.mount)
+        (dead.root / 'b').mkdir()
+        (dead.root / 'b' / 'file').write_text('x', encoding='utf-8')
+        os.close(dead.lock_fd)
+        host.meminfo_file.write_text(f'MemAvailable:   {MEM_AVAILABLE_FLOOR_BYTES // 1024 - 1} kB\n', encoding='utf-8')
+        inner.makeconftest(_arming_conftest(host))
+        inner.makepyfile(test_inner='def test_trivial():\n    pass\n')
+
+        result = inner.runpytest_inprocess()
+
+        result.assert_outcomes(passed=1)
+        assert not dead.root.exists()
+        assert not dead.lock.exists()
+        result.stdout.fnmatch_lines([f'*df-scratch-temp: disk ({Fallback.MEM_AVAILABLE_BELOW_FLOOR.value}: *)*'])
+
+    def test_a_given_basetemp_leaves_even_a_dead_root_alone(self, inner: pytest.Pytester, tmp_path: Path) -> None:
+        host = _clearing_host(tmp_path)
+        dead = allocate_root(host.mount)
+        (dead.root / 'b').mkdir()
+        (dead.root / 'b' / 'file').write_text('x', encoding='utf-8')
+        os.close(dead.lock_fd)
+        inner.makeconftest(_arming_conftest(host, keep_basetemp=True))
+        inner.makepyfile(test_inner='def test_trivial():\n    pass\n')
+
+        inner.runpytest_inprocess(f'--basetemp={tmp_path / "given-basetemp"}').assert_outcomes(passed=1)
+
+        assert dead.root.exists()
+        assert dead.lock.exists()
 
     def test_cost_class_enforcement_armed_after_it_treats_tmp_path_as_temp(
         self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
