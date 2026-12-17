@@ -29,10 +29,10 @@ from orchestrator.agents.write_set import (
     ensure_sandbox_dirs,
     sandbox_tool_env,
 )
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp.plan_tools import deliver_markup_outbox
-from orchestrator.workflow import _inject_plan_tools_mcp, _meta_root_for_worktree
+from orchestrator.workflow import _inject_plan_tools_mcp
 
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import EvalConfig
@@ -104,7 +104,7 @@ def architect_eval_mcp_scope(worktree: Path, *, markup_outbox: bool = False) -> 
     *markup_outbox* launches plan-tools with its outbox, which a sandboxed
     architect needs (task 7927).
     """
-    meta_root = _meta_root_for_worktree(worktree)
+    meta_root = meta_root_for_worktree(worktree)
     return {
         'mcp_config': _inject_plan_tools_mcp(
             None, worktree, ARCHITECT, task_root=meta_root, markup_outbox=markup_outbox,
@@ -130,7 +130,7 @@ def architect_eval_isolation(orch_config: OrchestratorConfig, worktree: Path) ->
 
 def open_eval_artifacts(worktree: Path) -> TaskArtifacts:
     """The artifacts at the relocated meta root the plan-tools server writes to."""
-    return TaskArtifacts(worktree, meta_root=_meta_root_for_worktree(worktree))
+    return TaskArtifacts(worktree, meta_root=meta_root_for_worktree(worktree))
 
 
 async def build_eval_architect_prompt(
@@ -400,7 +400,7 @@ def eval_write_set(worktree: Path, *, task_id: str) -> WriteSet:
 
     The architect's and the shadow steward's confined dispatches share it.
     """
-    return compute_write_set(worktree, task_id=task_id, task_root=_meta_root_for_worktree(worktree))
+    return compute_write_set(worktree, task_id=task_id, task_root=meta_root_for_worktree(worktree))
 
 
 class ArchitectDispatch(NamedTuple):

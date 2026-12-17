@@ -2617,6 +2617,11 @@ class TaskArtifacts:
             )
 
 
+def meta_root_for_worktree(worktree: Path) -> Path:
+    """The lane `.task-meta` root that both the orchestrator-side roots and the agent-side MCP injections use."""
+    return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+
+
 class TaskRootArtifacts(TaskArtifacts):
     """The TASK-rooted artifacts of a task whose dispatch lane is unknown.
 

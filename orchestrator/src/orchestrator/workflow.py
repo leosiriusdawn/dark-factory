@@ -129,6 +129,7 @@ from orchestrator.artifacts import (
     TaskRootArtifacts,
     ZeroOutputEvidencePhase,
     iteration_entry_written_by_orchestrator,
+    meta_root_for_worktree,
     plan_base_commit,
     plan_task_text_fp,
     recorded_reviewer_fingerprint,
@@ -499,20 +500,6 @@ _ORCH_PROJECT_DIR = Path(__file__).resolve().parents[2]
 # AgentRole's import-time assertion raises, so the two can no longer drift.
 
 
-def _meta_root_for_worktree(worktree: Path) -> Path:
-    """Derive the lane `.task-meta` root for *worktree* — the single DRY seam
-    used by both the orchestrator-side roots (``TaskWorkflow._artifact_roots``)
-    and the agent-side MCP injections (``_inject_plan_tools_mcp`` /
-    ``_inject_verdict_tools_mcp``), so both sides compute the IDENTICAL lane
-    root for a given worktree (worktree-lane-lifecycle PRD task ε1).
-
-    Thin wrapper around ``TaskArtifacts.meta_root_for`` — the single owner of
-    the `.task-meta` path shape — so callers here never hand-join ``.task``
-    or ``.task-meta`` themselves.
-    """
-    return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
-
-
 def _inject_plan_tools_mcp(
     mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
     markup_outbox: bool,
@@ -546,7 +533,7 @@ def _inject_plan_tools_mcp(
     - Task 1776 (this): ``python_executable=sys.executable`` eliminates ``uv``
       from the hot path entirely, collapsing the proc tree to ``claude → python3``.
     - Task 2258 (W11-ε1) and task 3155: the lane root
-      (``_meta_root_for_worktree(cwd)``) and *task_root* pass through as
+      (``artifacts.meta_root_for_worktree(cwd)``) and *task_root* pass through as
       ``--meta-root`` / ``--task-root``, so the agent-side plan-tools server
       writes each artifact to the root the orchestrator's own
       ``TaskArtifacts`` reads it from. *task_root* is required so a call site
@@ -559,7 +546,7 @@ def _inject_plan_tools_mcp(
         mcp_config = {'mcpServers': {}}
     mcp_config.setdefault('mcpServers', {})[PLAN_TOOLS_MCP_SERVER] = plan_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
-        meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
         granted_tools=role.plan_tools_grants, caller_role=role.name,
         markup_outbox=markup_outbox,
     )
@@ -610,7 +597,7 @@ def _inject_verdict_tools_mcp(
         mcp_config = {'mcpServers': {}}
     mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
-        meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
         markup_outbox=markup_outbox,
     )
     return mcp_config
@@ -3173,7 +3160,7 @@ class TaskWorkflow:
         also opens.
         """
         if self._worktree_external:
-            lane_root = _meta_root_for_worktree(worktree)
+            lane_root = meta_root_for_worktree(worktree)
             return lane_root, lane_root
         dual = TaskArtifacts.for_task(worktree, self.task_id)
         return dual.lane_root, dual.task_root
