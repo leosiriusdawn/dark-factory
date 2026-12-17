@@ -484,8 +484,8 @@ class LateResolution(TypedDict):
     nothing and the original derivation stays auditable.  None when no
     correction was made.
 
-    `resolution` is stored ELIDED to the queue's per-entry cap with an in-band
-    marker naming what was dropped (`queue._build_late_resolution`); a field
+    `resolution` is stored ELIDED to the per-entry cap with an in-band marker
+    naming what was dropped (`amendments.py::build_late_resolution`); a field
     ending in that marker is the HEAD of what was submitted, not all of it, and
     the record-level `late_resolutions_chars_elided` holds the running total.
 
@@ -688,6 +688,12 @@ RESOLUTION_CLASSES: frozenset[str] = frozenset({
 })
 
 
+def is_sentinel_subject(task_id: str) -> bool:
+    """True when *task_id* is a harness sentinel's dunder id, naming no store task; the shared predicate task 5501 adopts."""
+    # Eventual replacement: plans/review-all-s1-one-escalation-filing-entry-point-prd.md::Sentinel
+    return task_id.startswith('__')
+
+
 @dataclass
 class Escalation:
     id: str  # "esc-{task_id}-{seq}"
@@ -858,7 +864,7 @@ class Escalation:
     # arrived after an automated sweep closed the record is kept alongside it.
     # See the `LateResolution` TypedDict above for the race this closes.
     # `queue.resolve()`'s already-terminal branch is the SOLE writer and also
-    # the sole trimmer (it sheds the OLDEST past `queue._MAX_LATE_RESOLUTIONS`,
+    # the sole trimmer (it sheds the OLDEST past `amendments.py::MAX_LATE_RESOLUTIONS`,
     # counting each drop in late_resolutions_truncated).  Zero migration, same
     # pattern as members / evidence / train_state / the triage quad /
     # granted_files / filing_claimant_run_id / amendments above: legacy JSON
@@ -1025,6 +1031,12 @@ class Escalation:
     # skips it. Zero migration via the from_dict filter.
     halt_released_at: str | None = None
     halt_release_note: str = ''
+    # The store task a restart or abandon ruled on this sentinel-subject record
+    # acts on (task 14098). Written at filing by a sentinel filer whose alarm
+    # concerns one task. None on task-subject and legacy records. Reader:
+    # escalation/src/escalation/ruling_target.py::ruling_target. Zero migration
+    # via the from_dict filter.
+    target_task_id: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1094,6 +1106,20 @@ def resolution_class_missing(escalation: Escalation, stamped_class: str | None) 
         f'escalation {escalation.id}: a level {escalation.level} close must state its '
         'resolution_class; the record is unchanged'
     )
+
+
+class ResolutionClassRequired(ValueError):
+    """A close of a record whose level requires a resolution_class stated none.
+
+    Raised before anything is written; :attr:`code` is the wire code
+    ``escalation/src/escalation/server.py::resolve_issue`` answers with, and the
+    message names the record, its level and the resolver.
+    """
+
+    code = RESOLUTION_CLASS_REQUIRED_CODE
+
+    def __init__(self, reason: str, *, resolved_by: str | None) -> None:
+        super().__init__(f'{reason} (resolved_by={resolved_by!r})')
 
 
 def note_to_file_class_conflict(escalation: Escalation, resolution_class: str | None) -> str | None:

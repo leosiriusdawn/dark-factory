@@ -50,8 +50,9 @@ if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
 from shared.billing_mode import BillingMode
+from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.landings import landings, parse_utc
 from shared.task_statuses import TaskStatus
 
@@ -887,16 +888,20 @@ def query_model_role_rollup(
     tasks. Cost per landing is the quality dashboard's series
     (plans/quality-dashboard-prd.md), not this one.
 
+    Counts, caps and outcomes are each invocation's returned attempt's; cost
+    covers every attempt (``shared/src/shared/invocation_attempts.py``).
+
     sqlite3.Error propagates, and *conn* is neither opened nor closed here;
     model_role_rollup is the fail-open form.
     """
+    returned = returned_attempt_sql_sync(conn, alias='i')
     raw_rows = conn.execute(
         'SELECT i.model, i.role, '
-        '       COUNT(*) AS invocation_count, '
-        '       SUM(i.capped) AS capped_count, '
+        f'       COUNT(CASE WHEN {returned} THEN 1 END) AS invocation_count, '
+        f'       SUM(CASE WHEN {returned} THEN i.capped ELSE 0 END) AS capped_count, '
         '       SUM(i.cost_usd) AS total_cost_usd, '
-        '       SUM(CASE WHEN tr.outcome = ? THEN 1 ELSE 0 END) AS done_count, '
-        '       SUM(CASE WHEN tr.outcome = ? THEN 1 ELSE 0 END) AS blocked_count, '
+        f'       SUM(CASE WHEN {returned} AND tr.outcome = ? THEN 1 ELSE 0 END) AS done_count, '
+        f'       SUM(CASE WHEN {returned} AND tr.outcome = ? THEN 1 ELSE 0 END) AS blocked_count, '
         '       COUNT(DISTINCT CASE WHEN tr.outcome = ? THEN i.task_id END) '
         '           AS distinct_done_tasks '
         'FROM invocations i '

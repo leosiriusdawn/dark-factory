@@ -133,9 +133,8 @@ verify-cache key covers only that member, its closure and root-level blobs
 such a guard inside a member suite could pass on a stale cached result. The
 module config declares `verify_cache: never` instead, so every merge gate runs
 it in full; `tests/scripts/test_repo_guards_module_placement.py` pins this
-placement from outside the module. At task role a leg runs only its own
-family, so a diff confined to one member does not run these gates
-(`docs/task-role-pytest-floor.md`).
+placement from outside the module. A task verify of a production diff in a
+registered module also runs this module in full (`docs/task-role-pytest-floor.md`).
 
 Every gate there that walks the Python tree takes the session-scoped
 `first_party_tree` fixture (`tests/repo_guards/conftest.py`), which parses
@@ -255,6 +254,8 @@ Reversing this decision means updating this section, `CLAUDE.md` and
   repo-root `pytest` instead collects everything into one process against
   only the root `pyproject.toml`, which is slower and less isolated. Mirror
   the fan-out when running the full suite yourself.
+  What a test's working directory, home directory and git configuration are,
+  and will be, is in `docs/test-environment.md`.
 <!-- pytest-timeout-mirror:begin
      Mirrors [tool.pytest.ini_options].timeout, which every pyproject.toml in
      the repo declares at the same value. Pinned by
@@ -286,7 +287,7 @@ Reversing this decision means updating this section, `CLAUDE.md` and
      dark-factory-orchestrator.yaml. Pinned by
      tests/scripts/test_contributing_lint_command_drift.py — widen the yaml
      head and this line goes red until it is updated to match. -->
-- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py skills`
+- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py skills`
 <!-- lint-command-mirror:end -->
   That bullet mirrors the `ruff check` leg only; `lint_command` chains one
   more leg the merge gate also runs —
@@ -451,6 +452,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`declare_not_reproducible`) or is not a defect to prove (`declare_withdrawn`).
+A change that removes a proven defect's test records `retire_defect_test`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `declare_defect`. The reviewer rules on every
+closure and retirement.
 ```
 <!-- defect-test-rule-mirror:end -->
 
@@ -542,11 +552,12 @@ above and still be correctly rejected against it.
   consumes the stash stack as part of its own bookkeeping — a stash you
   push can be popped out from under you by an unrelated concurrent
   process. Park WIP as commits on a branch instead.
-- If you must commit directly to `main` under contention (rare — prefer
-  §1(b)'s worktree + merge-queue flow), use
-  `git commit --only <path> [<path> ...]`, never a bare `git commit`, so
-  you don't sweep up unrelated staged/dirty state some concurrent process
-  left behind.
+- A direct commit to `main` is for a red-main fix only; everything else,
+  docs included, lands through §1(b)'s worktree + merge-queue flow (the
+  rule's home is CLAUDE.md §"Working in the main checkout"). A red-main fix
+  commits with `git commit --only <path> [<path> ...]`, hooks running, never
+  a bare `git commit`, so it does not sweep up unrelated staged/dirty state
+  some concurrent process left behind.
 - **Merge via `/merge-queue`**, not raw `git merge --no-ff`, whenever the
   orchestrator might be running. `hooks/pre-merge-commit` actively blocks a
   direct merge commit on `main` outside the merge worker's own

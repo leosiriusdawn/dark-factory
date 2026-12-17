@@ -7,6 +7,9 @@ stamps a held task no workflow owns and clears a task nothing holds any more.
 The clear therefore lands AFTER ``SlotLease.release``, and a task whose merge
 request is still in flight keeps a lease claim instead. Every reconcile is
 best-effort: a raising ``set_task_claimant`` must not block slot release.
+The harness hands its lease each built workflow's identity, so a lease stamp
+that lands late on top of the running workflow's own stamp is followed by a
+re-assertion of the workflow's identity (task 13491).
 """
 
 from __future__ import annotations
@@ -19,7 +22,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _cancel_immune import ignore_cancels_until
 from _orch_helpers import HermeticMcpSession, _init_harness_state_for_test
+from shared.testing_virtual_clock import virtual_clock_test
 
 import orchestrator.harness as harness_module
 from orchestrator.claimant_lease import lease_claimant_run_id
@@ -83,14 +88,18 @@ _OUTCOME_TO_PHASE = {
 
 
 def _make_stub_workflow_class(
-    outcome: WorkflowOutcome, on_run: Callable[[], Awaitable[None]] | None = None,
+    outcome: WorkflowOutcome,
+    on_run: Callable[[], Awaitable[None]] | None = None,
+    claimant_run_id: str | None = None,
 ) -> type:
     """Build a stub TaskWorkflow replacement whose run() awaits *on_run*, then returns ``outcome``.
 
     Stands in for the real TaskWorkflow (patched onto orchestrator.harness)
     so this file exercises only the harness-level lease writes, independent of
     the workflow-level dispatch stamp covered by test_workflow_claimant.py.
+    *claimant_run_id* is the identity the stub reports as its own.
     """
+    workflow_identity = claimant_run_id
 
     class _StubWorkflow:
         def __init__(self, **kwargs):
@@ -107,6 +116,7 @@ def _make_stub_workflow_class(
 
         _steward = None
         artifacts = None
+        claimant_run_id = workflow_identity
         metrics = MagicMock(
             total_cost_usd=0.0,
             total_duration_ms=0,
@@ -336,3 +346,56 @@ class TestClaimantClearIsBestEffort:
             f'claimant lease reconcile at workflow registration of task {task_id} failed (non-fatal)',
             f'claimant lease reconcile at slot release of task {task_id} failed (non-fatal)',
         ]
+
+
+class TestALateLeaseStampOnTheRunningWorkflow:
+    """A slot-start lease stamp that lands on top of the running workflow's own stamp is followed by its re-assertion."""
+
+    @pytest.mark.defect('followup:10941:767341d8e8fdc629')
+    @virtual_clock_test
+    async def test_the_running_workflows_identity_is_reasserted_over_a_late_lease_stamp(
+        self, config: OrchestratorConfig, monkeypatch,
+    ):
+        scheduler = _make_scheduler(config)
+        harness = _make_harness(config, scheduler)
+        task_id = 'claimant-late-stamp'
+        workflow_identity = 'run-test/wf-session/pid=1'
+        row: dict[str, Any] = {}
+        release = asyncio.Event()
+        claimant_calls: list[dict[str, Any]] = []
+
+        async def _set_task_claimant(written: str, **columns: Any) -> bool:
+            claimant_calls.append(columns)
+            if len(claimant_calls) == 1:
+                await ignore_cancels_until(release)
+            row.update(columns)
+            return True
+
+        monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value='pending'))
+        monkeypatch.setattr(scheduler, 'set_task_claimant', _set_task_claimant)
+        claimant_seen_by_the_workflow: list[str | None] = []
+
+        async def _stamp_then_let_the_lease_stamp_land_late() -> None:
+            row['claimant_run_id'] = workflow_identity
+            release.set()
+            for _ in range(200):
+                if row['claimant_run_id'] == _LEASE_IDENTITY:
+                    break
+                await asyncio.sleep(0)
+            assert row['claimant_run_id'] == _LEASE_IDENTITY, 'premise: the stranded lease stamp landed late'
+            await harness._claimant_lease().reconcile()
+            claimant_seen_by_the_workflow.append(row['claimant_run_id'])
+
+        monkeypatch.setattr(
+            harness_module, 'build_workflow',
+            _make_stub_workflow_class(
+                WorkflowOutcome.DONE, _stamp_then_let_the_lease_stamp_land_late, claimant_run_id=workflow_identity,
+            ),
+        )
+
+        await harness._run_slot(
+            _dispatched(scheduler, task_id), SlotLease(task_id, harness.scheduler, asyncio.Semaphore(1)),
+        )
+
+        assert claimant_seen_by_the_workflow == [workflow_identity]
+        assert row['claimant_run_id'] is None

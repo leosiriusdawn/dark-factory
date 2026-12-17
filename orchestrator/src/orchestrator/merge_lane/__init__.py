@@ -33,10 +33,6 @@ if TYPE_CHECKING:
         coalesce_or_enqueue_merge_request,
         enqueue_merge_request,
     )
-    from orchestrator.merge_lane.intake_buffers import (
-        MERGE_WORKER_SHUTDOWN_REASON,
-        is_merge_worker_shutdown,
-    )
     from orchestrator.merge_lane.landing_evidence import (
         patch_content_contained,
     )
@@ -56,10 +52,17 @@ if TYPE_CHECKING:
         ProductionClock,
         ProductionEscalations,
         ProductionVerifier,
+        UnawaitedLanding,
+        UnawaitedLandingKind,
+        UnawaitedLandingSink,
         VerifyPort,
     )
     from orchestrator.merge_lane.post_merge_verify import (
         TRIVIAL_PASS_MAIN_RED_REASON_PREFIX,
+    )
+    from orchestrator.merge_lane.queue_store import (
+        MERGE_WORKER_SHUTDOWN_REASON,
+        is_merge_worker_shutdown,
     )
     from orchestrator.merge_lane.types import (
         DiskGuardOutcome,
@@ -95,13 +98,13 @@ _WORKER = 'orchestrator.merge_lane.worker'
 _GATES = 'orchestrator.merge_lane.gates'
 _INTAKE = 'orchestrator.merge_lane.intake'
 _INFLIGHT_VERIFY = 'orchestrator.merge_lane.inflight_verify'
-_INTAKE_BUFFERS = 'orchestrator.merge_lane.intake_buffers'
 _LANDING_EVIDENCE = 'orchestrator.merge_lane.landing_evidence'
 _MAIN_HEALTH_PROBE = 'orchestrator.merge_lane.main_health_probe'
 _MEMBER_REDRIVE = 'orchestrator.merge_lane.member_redrive'
 _OUTCOME_FACTS = 'orchestrator.merge_lane.outcome_facts'
 _PORTS = 'orchestrator.merge_lane.ports'
 _POST_MERGE_VERIFY = 'orchestrator.merge_lane.post_merge_verify'
+_QUEUE_STORE = 'orchestrator.merge_lane.queue_store'
 _TYPES = 'orchestrator.merge_lane.types'
 _VERIFY_FAILURE_OUTCOME = 'orchestrator.merge_lane.verify_failure_outcome'
 
@@ -141,8 +144,8 @@ _EXPORTS = _ExportTable({
     'CROSS_REPO_DELIVERABLE_REASON_PREFIX': (_GATES, 'CROSS_REPO_DELIVERABLE_REASON_PREFIX'),
     'DROPPED_PLAN_TARGETS_REASON_PREFIX': (_GATES, 'DROPPED_PLAN_TARGETS_REASON_PREFIX'),
     'MAIN_HEALTH_RED_REASON_PREFIX': (_MAIN_HEALTH_PROBE, 'MAIN_HEALTH_RED_REASON_PREFIX'),
-    'MERGE_WORKER_SHUTDOWN_REASON': (_INTAKE_BUFFERS, 'MERGE_WORKER_SHUTDOWN_REASON'),
-    'is_merge_worker_shutdown': (_INTAKE_BUFFERS, 'is_merge_worker_shutdown'),
+    'MERGE_WORKER_SHUTDOWN_REASON': (_QUEUE_STORE, 'MERGE_WORKER_SHUTDOWN_REASON'),
+    'is_merge_worker_shutdown': (_QUEUE_STORE, 'is_merge_worker_shutdown'),
     'NEEDS_REBASE_REASON_PREFIX': (_WORKER, 'NEEDS_REBASE_REASON_PREFIX'),
     'PLAN_FILES_NOT_TOUCHED_REASON_PREFIX': (_GATES, 'PLAN_FILES_NOT_TOUCHED_REASON_PREFIX'),
     'POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX': (
@@ -167,6 +170,9 @@ _EXPORTS = _ExportTable({
     'ProductionClock': (_PORTS, 'ProductionClock'),
     'ProductionEscalations': (_PORTS, 'ProductionEscalations'),
     'DiscardingEscalations': (_PORTS, 'DiscardingEscalations'),
+    'UnawaitedLanding': (_PORTS, 'UnawaitedLanding'),
+    'UnawaitedLandingKind': (_PORTS, 'UnawaitedLandingKind'),
+    'UnawaitedLandingSink': (_PORTS, 'UnawaitedLandingSink'),
     'DiskGuardOutcome': (_TYPES, 'DiskGuardOutcome'),
     'EscalationRecord': (_TYPES, 'EscalationRecord'),
 })
@@ -207,6 +213,9 @@ __all__ = [
     'TRAIN_VERIFY_FAILED_REASON_PREFIX',
     'TRANSIENT_INFRA_REASON_PREFIX',
     'TRIVIAL_PASS_MAIN_RED_REASON_PREFIX',
+    'UnawaitedLanding',
+    'UnawaitedLandingKind',
+    'UnawaitedLandingSink',
     'VerifyPort',
     'WORKTREE_MISSING_REASON_PREFIX',
     'WaiterRecord',

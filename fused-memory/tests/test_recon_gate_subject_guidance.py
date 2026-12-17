@@ -52,7 +52,7 @@ from fused_memory.middleware.recurring_gate_guard import (
     GATE_SUBJECT_ALIASES,
     GATE_SUBJECT_KEY,
 )
-from fused_memory.reconciliation import recon_self_model as m
+from fused_memory.recon_state import recon_self_model as m
 
 
 class TestSourceCompletionDeclaresGateSubject:

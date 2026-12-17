@@ -15,7 +15,7 @@ immediately.
 
 For a recon-stage caller, ``metadata.execution_class`` must be one of the
 three canonical values from
-:data:`fused_memory.reconciliation.recon_self_model.EXECUTION_CLASSES`
+:data:`fused_memory.recon_state.recon_self_model.EXECUTION_CLASSES`
 (currently ``'code_tdd'``, ``'operational'``, ``'decision'``) — imported,
 not redefined, so the guard's accepted set can never drift from
 ``render_execution_class_section()``'s rendered-prompt text that instructs
@@ -41,7 +41,7 @@ from __future__ import annotations
 from typing import Any
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
-from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
+from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
 __all__ = [
     'execution_class_error',

@@ -664,9 +664,9 @@ list only points at it.
   Authority: Leo. Record each as a `standing` with a `manual` release predicate (see "Investigate
   before you `record`"), so it renders in the **Standing / no action** footer. Recorded 2026-09-25.
 
-When Leo corrects a non-anomaly you raised, add a dated entry here. That is a docs-only commit, which
-the self-execute tier below allows direct to main; CLAUDE.md "Working in the main checkout" says when
-such a commit may land.
+When Leo corrects a non-anomaly you raised, add a dated entry here. That is a docs-only change,
+which the self-execute tier below allows: make it on a branch in your own worktree and land it
+through `/merge-queue` (CLAUDE.md "Working in the main checkout").
 
 ### Self-execute tier
 
@@ -735,7 +735,7 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     main, and the check fails only because later landed work reshaped the code it greps (a moved
     file, a renamed idiom, a refactor). Edit only the owner's sites: its `delivered_checks`, re-sent
     whole, and its sidecar on main when `on_main` is `declares` (plus the `.md` twin if that quotes
-    the old form), as a docs-only commit. Verify yourself before the resume: the new check passes at
+    the old form), as a docs-only change landed through `/merge-queue`. Verify yourself before the resume: the new check passes at
     `main`, the owner's other checks still pass, and the new form still states what the check meant.
     A capability missing from main is case 2 and still goes to Leo (Leo, 2026-10-30,
     solar_challenge esc-224-3 and its six twins: "Always fix this sort of check breakage").
@@ -759,9 +759,54 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     same act. Leave the alarm standing against its owner (Leo, 2026-12-08: "pin, and adopt the
     standing rule"; widened the same day to dependencies; precedents 1073=A, 12697, 12763 with
     9492).
+16. Dropping a declared plan file that a branch legitimately left untouched, then `resume`, on a
+    `task_failure` L2 whose block reason starts `Plan files not touched by branch`. Verify yourself
+    first:
+    - the range measured the task's own work (the auto-watcher's range checks, not a
+      `plan_delivery_unmeasured` record);
+    - the plan names the file only as something to run, read or measure, never as something to
+      edit (read every step that mentions it). A file the plan asks to edit ONLY CONDITIONALLY
+      (for example "adjust a pin only if step N moves the text it greps") also qualifies when you
+      show at the branch tip that the condition did not arise (precedent esc-13886-3, task 13886,
+      `dashboard/tests/test_tab_escalations.py`, 20 passed at the tip; Leo, 2026-12-14):
+      - the tests that read or exercise the file (for a test file, the file itself) pass
+        unchanged at the branch tip; this is the evidence that the condition did not arise;
+      - the branch still has not touched the file (`git diff --quiet main...task/<id> -- <file>`),
+        which only re-confirms the block reason and proves nothing on its own;
+    - the evidence that no edit was needed is checkable now, for example the lint or suite it
+      measures passes at the branch tip.
 
-Lines 11, 12, 14 and 15 are exceptions to the always-ask list below: 11, 12 and 14 to the
-scope-change class, 15 to pin-queue placement. Cancelling a task WITH
+    Back up `plan.json`, then drop the file with
+    `orchestrator/src/orchestrator/mcp/plan_tools.py::_drop_plan_file` (it takes the plan mutex),
+    recording that evidence as the reason. Set the task's `metadata.files` to exactly the branch's
+    diff set (`git diff --name-only $(git merge-base main task/<id>) task/<id>`). Never take the old
+    metadata list and remove the dropped path: a file the branch touches but the old list lacks then
+    trips the plan/metadata divergence check at MERGE entry, and the task re-blocks (7316,
+    2026-12-10). Then `resume`. A file the plan asks to edit unconditionally, or any doubt, still goes to Leo (Leo,
+    2026-12-10, esc-7316-9 and esc-6269-4; precedent 12803). Gate task 13557 reviews how often this
+    happens on 2027-01-10.
+17. Amending a task's OWN not-yet-delivered `delivered_checks` entry when the descriptor predates a
+    refactor that landed after it was written, so the right design cannot satisfy it (line 13 covers
+    a dependency's check; this line covers the blocked task's own). Repath or re-pattern the check
+    when all three hold, each verified by you:
+    - the architect or implementer shows that the old form could only be met by a duplicate
+      definition or a matching-only edit (a comment, a dead constant);
+    - the new form is absent on `main` (`git grep` at `main`, so the check cannot pass vacuously)
+      and sits at the site the design actually uses;
+    - the check still asserts what it meant.
+
+    You may also DROP a check whose capability is already on `main`, delivered by another task.
+    Name that task and commit in the amendment, and verify the capability yourself; any rewording
+    of it would pass vacuously. Re-send the task's whole `delivered_checks` list with only the
+    change, add a dated `delivered_checks_amendment` note, and edit the capability-manifest sidecar
+    to match (a dropped check becomes `kind: manual` with its reason), as a docs-only change landed
+    through `/merge-queue`. Then
+    `resume`. A check whose capability is missing from `main`, or any doubt about meaning, still
+    goes to Leo (Leo, 2026-12-13, solar_challenge_platform esc-460-3, esc-1237-3, esc-1280-3 and
+    esc-2678-3).
+
+Lines 11, 12, 14, 15, 16 and 17 are exceptions to the always-ask list below: 11, 12, 14, 16 and 17
+to the scope-change class, 15 to pin-queue placement. Cancelling a task WITH
 dependents still goes to Leo.
 
 #### Always ask — keyed on record content
@@ -823,8 +868,7 @@ it, and the gate slug where one corresponds:
   children is not this class: it self-executes when the supersession carve-out below holds and its
   disposition map is complete.
 - Bypasses: no-verify, skipping the merge queue, force lease release, widening an allowlist past a
-  guard. **Except** direct-to-main docs-only commits, which are allowed; CLAUDE.md "Working in the
-  main checkout" says when one may land.
+  guard. A docs-only change landed through `/merge-queue` skips nothing, so it is not this class.
 - Behavioural config: concurrency, timeouts, thresholds, alarm retunes, merge breadth, scheduler.
 - A record whose `pin_declared_by` field is set, that is under a Leo HOLD, or that names Leo's
   other session or his personal backlog. The runner's `task-<id>-human-curator-gate` pin
@@ -850,7 +894,8 @@ it, and the gate slug where one corresponds:
   1. Stamp an `x_ruling` naming the decision with its file:line, using `metadata_mode='merge'`.
   2. Invoke `/cancel-with-children <id>` through the Skill tool, naming the superseding task(s). It
      runs `get_cancel_children`, decides each child by its table, and issues ONE
-     `set_task_status(<id>, 'cancelled', children=…, superseded_by=[<superseding id>])`, or, when an
+     `set_task_status(<id>, 'cancelled', children=…, superseded_by=[<superseding id>],
+     cancel_reason={'kind': 'superseded_by'})` (docs/task-authoring.md §9), or, when an
      L2 holds the task, `resolve_issue(action='abandon', children=…, superseded_by=…)`. The cancel
      writes `superseded_by` itself, so stamp no `x_superseded_by`. A child the table cannot decide
      (its last row), or one whose disposition is the content loss of the irreversible-deletion
@@ -1312,9 +1357,10 @@ switches on and off. Three behavioural shifts:
    - **One exception: a pre-authorised gate.** A milestone gate that passes the check in
      "Pre-authorised gate spawn" is spawned in AFK posture exactly as when attended. Leo ruled the
      session before he left, so the "needs a human in the session" premise does not hold for it.
-     Nothing else in this shift is relaxed: a gate that fails the check, or whose spawned session
-     has ended with the gate still pending, stays pending + digest + DecisionRecord like any other
-     item left pending (see "After the spawn" in "Pre-authorised gate spawn").
+     Nothing else in this shift is relaxed: a gate that fails the check, whose spawn failed over
+     its launch spec, or whose spawned session has ended with the gate still pending, stays
+     pending + digest + DecisionRecord like any other item left pending (see "After the spawn" in
+     "Pre-authorised gate spawn").
 
 3. **Batch into a digest, don't ping per-item.** Reminding "every 3-5 cycles" is noise when nobody is
    reading. Maintain a single rolling manifest at `<project_root>/data/escalations/afk-digest.md`
@@ -2276,8 +2322,12 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
 A `milestone_gate` (filed by the deterministic runner) whose task Leo pre-authorised to run in its
 own session. The key is task metadata, read with `mcp__fused-memory__get_task`, never the
 escalation's summary or detail: `x_preauthorised_spawn = {ruled_by: 'human', ruled_on: '<date>',
-ruling_ref: '<repo path>::<section>', prompt_from: 'description'}`. A sentence in the gate's prose
-authorises nothing; only the key does (INV-11).
+ruling_ref: '<repo path>::<section>', prompt_from: 'description'}`. It may also carry two optional
+fields, the spawned session's launch spec: `model`, any value `skills/spawn/SKILL.md` accepts for
+`CLAUDE_SPAWN_MODEL` (an alias or a full model id), and `effort`, one of the levels it lists for
+`CLAUDE_SPAWN_EFFORT` (today `low`, `medium`, `high`, `xhigh` and `max`; check line 5 reads the
+list there, not this copy). A sentence in the gate's prose authorises nothing, a typed launch spec
+such as `/spawn (fable, x-high) ...` written there included; only the key does (INV-11).
 
 **Spawned already?** Read the record with `mcp__escalation__get_escalation`. If its `triage_note`
 has a line starting `x_preauthorised_spawn_launched:`, a session was already spawned for this
@@ -2301,6 +2351,20 @@ the digest names the failing line:
    ruling, meaning it records Leo's authorisation of this task's spawn. Read the section; an
    absent file, absent heading or a section that does not mention the ruling fails.
 4. The task's description is non-empty.
+5. If the key carries `model` or `effort`, all three of these hold. A key with neither field
+   passes this line.
+   - `effort`, when present, comes with `model` (on the T3 lane the spawn script refuses an effort
+     without a model), and is one of the levels `skills/spawn/SKILL.md` §Arguments lists for
+     `effort`. Read that list, which `skills/spawn/spawn-claude.sh::require_a_known_effort`
+     enforces, not the copy above.
+   - `model` is one token of letters, digits, `.`, `_` and `-` (`[A-Za-z0-9._-]+`). The spawn
+     script splices it unquoted into the launch command, so a space or a shell metacharacter
+     would change that command.
+   - The `ruling_ref` section names that launch spec: the key's model, and its effort when the
+     key carries one. Read it loosely, as one spec spelled two ways: Leo's `(fable, x-high)`
+     matches `model: fable, effort: xhigh`, and an alias matches its full model id. A section
+     that names no spec, or another one, fails: the key's spec must be the one Leo ruled, not one
+     added to the key afterwards.
 
 You judge nothing past the check. Whether the work is right, safe or worth doing is the spawned
 session's call. Nor does any other "Always ask" class bite on what the description asks for
@@ -2338,11 +2402,16 @@ that still asks.
    `CLAUDE_SPAWN_ESCALATION_ID=<escalation_id>` and `CLAUDE_SPAWN_TASK_ID=<task_id>`, which stamp
    the registry record's `escalation_id` and `task_id` fields that "Spawned already?" and "After
    the spawn" find it by; and `CLAUDE_SPAWN_SELF_EXIT=1`, so the session ends itself once its work
-   is done (on the T3 lane that is `CLAUDE_SPAWN_T3_END=archive`).
+   is done (on the T3 lane that is `CLAUDE_SPAWN_T3_END=archive`). When the key carries `model`,
+   also set `CLAUDE_SPAWN_MODEL=<model>`, and when it carries `effort`, `CLAUDE_SPAWN_EFFORT=<effort>`,
+   verbatim from the key. When it carries neither, set neither: the session runs at the spawn
+   skill's defaults, as before.
 3. Append `<esc-id>` to the exclude-file, so the next scan does not re-fire on the pending gate.
 4. Record the spawn in the digest: `afk-digest.md` when AFK, the brief's Standing footer when
-   attended. Name the escalation id, task id and `ruling_ref`. While the session runs, write no
-   "ask Leo" line and no DecisionRecord for it. In the sitting it is a `standing` of kind `owned`
+   attended. Name the escalation id, task id and `ruling_ref`, and the model and effort the session
+   was launched with when the key gave them. While the session runs, write no "ask Leo" line and
+   no DecisionRecord for it, except for a thread launched at another effort (see "A spawn that
+   fails over the launch spec" below). In the sitting it is a `standing` of kind `owned`
    (`scripts/sitting/preparation.py::STANDING_KINDS`), owner the spawn's registry slug, release
    predicate `escalation_closed` on this escalation's id.
 5. At a stop, name it in the handover's In flight section, as its own paragraph: escalation id,
@@ -2370,6 +2439,31 @@ attended; the digest plus a DecisionRecord via `write-decision` when AFK. Carry 
 stated escape reason (`action_needed`). An absent `result.md` says the session left no reason.
 Never spawn it again: a re-run is Leo's call.
 
+**A spawn that fails over the launch spec.** The host may not offer the key's `model` or `effort`.
+Not every such failure exits: on the tmux and terminal-emulator lanes a model the CLI rejects only
+at request time can leave the session open, and the rules above cover that like any session. When
+the `/spawn` does exit non-zero over the spec, write its error down before anything else, since a
+compaction or a handover drops it from context and the path above would then report only that the
+session left no reason. Append one line to the triage note with `stamp_triage`, built as in step 1
+(the existing note verbatim, then the line), as one line of sorted JSON:
+`x_preauthorised_spawn_failed: {"at": "<date -u +%FT%TZ>", "error": "<the error's first line>", "exit": <code>}`.
+Name the same first line in the step 4 digest entry. A successor that finds that line handles the
+gate here, by the case its error names, not by the path above. Then:
+- **Nothing was launched**: exit `2` (an unknown effort), `145` (a T3 refusal), or `127` naming no
+  running thread (T3 does not offer the model or the effort). The marker is stamped and there is
+  no session, the same state as a crash between the stamp and the spawn. Clear the standing first,
+  as above, then take the gate to Leo under "Always ask" with the error carried verbatim.
+- **A thread was launched at another effort**: a T3 exit `127` naming a thread that is still
+  running. T3 listed no capability answer, so the launch went ahead unchecked and the read-back
+  differed (`skills/spawn/SKILL.md` "T3 lane" → Effort). A session exists, running outside the
+  spec the key authorised, and it can still resume the gate itself. The completed background task
+  is not its end: track the thread as in flight like any other spawn, by its record. Ask Leo now,
+  without waiting for it to end, naming the thread and carrying the error verbatim. Never archive
+  the thread: stopping or keeping it is Leo's call.
+
+Either way the watcher never spawns again, at this spec or any other, and never drops the launch
+spec to make a spawn succeed: the key authorised that spec, and no other.
+
 **Never resolve the gate.** The spawned session resumes it on success, or leaves it pending for
 Leo at its own escape row. A second spawn is ruled out under "Spawned already?".
 
@@ -2377,7 +2471,8 @@ Leo at its own escape row. A second spawn is ruled out under "Spawned already?".
 
 Filed on a chain's completion gate when its predicate re-armed to its cap (the PRD's C1). Three
 resolutions: `resume` keeps waiting (streak restarted); `abandon` on this record fires the human
-gate now; or end the chain: cancel the human gate first (`set_task_status("cancelled")`: it is
+gate now; or end the chain: cancel the human gate first (`set_task_status("cancelled",
+cancel_reason={'kind': 'moot', 'note': ...})`, docs/task-authoring.md §9: it is
 pending and has no escalation), then `abandon` this record. The order is load-bearing: a cancelled
 completion gate satisfies the human gate's dependency and fires it. Which one is Leo's to pick: it
 is a milestone gate, so it is asked.
@@ -2520,7 +2615,6 @@ Technical debt or cleanup discovered during development.
   # Phase 2: block until the curator decides
   resolve = mcp__fused-memory__resolve_ticket(
       ticket=ticket, project_root="<project_root>",
-      timeout_seconds=<see skills/_shared/ticket-failure-handling.md>
   )
 
   if resolve["status"] in ("created", "combined"):
@@ -2780,7 +2874,7 @@ mcp__escalation__resolve_issue(
 
 - **Every resolve or dismiss of a level-2 record passes `resolution_class`.** Without it the server
   refuses the call with code `resolution_class_required` and changes nothing
-  (`escalation/src/escalation/queue.py::ResolutionClassRequired`).
+  (`escalation/src/escalation/models.py::ResolutionClassRequired`).
 - **The class vocabulary** is `skills/escalation-watcher-auto/SKILL.md` "Classify the resolution
   (`resolution_class`)" and `escalation/src/escalation/models.py::RESOLUTION_CLASSES`. Pick from
   there.
@@ -2815,6 +2909,7 @@ its values may be passed to `resolve_issue`.
 - Terminal task statuses (`done`, `cancelled`) are never overwritten by any action.
 - The removed `terminate` parameter now raises a hard error naming the five actions above.
 - **L2 cluster cascade**: the action applies uniformly to the L2 and every member task. `queue.resolve()` cascades members via `resolved_by='l2-cascade:<L2-id>'`; the harness member callback reads the parent action from the queue read API. For `action='park'`: `queue.park()` keeps the L2 and all member L1s open (status=`pending`); each member task ends `blocked`, covered by its still-open member L1 escalation — the stranded-blocked sweep skips each because Fix #1b finds the open L1. That cover holds only where the member L1 pins. An `info` member never pins by itself, so treat its task as unheld (see the `park` row).
+- **Records under a sentinel** (`task_id` starting `__`, such as `__progress_stall__<id>`, task 14098): `restart` and `abandon` act on the record's `target_task_id`. Two refusals change nothing (`escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal`). `park_on_sentinel_subject` refuses any `park`, because a sentinel record never holds its task: defer the task its `records` name instead. `ruling_names_no_task` refuses a `restart` or `abandon` when a record it acts on has no `target_task_id`: close it with `close_only`, then rule on the task's own record or use `release_workflow`. Judged over the L2's pending members when it has any, else over the record itself.
 - Legacy in-process callers with `resolution_action=None`: `dismiss=True` maps to `close_only`; `dismiss=False` maps to `resume`.
 - **`recut=True` (restart only, task 5516)**: the next dispatch parks the branch as `task/<id>-<stamp>`, quarantines the worktree and `.task-meta` (nothing is deleted), cuts fresh from current main and plans with the architect. The archived record carries `recut: true`, and the task's `metadata.recut_executed` names where everything went. With any other action, `resolve_issue` refuses `recut=True` with code `recut_requires_restart`. A `RESTART_RECUT_UNRECORDED` `infra_issue` L1 means the ruling did not persist. Its detail says which case applies: either the task is held `blocked`, or the ruling was dropped after the re-pend and the next dispatch may reuse the stale plan. In both cases, once the task store is healthy, resolve that L1 with `action='restart', recut=True`. Mechanics: `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
 

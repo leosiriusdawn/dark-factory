@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
-from collections.abc import Iterable
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from _cancel_immune import ignore_cancels_until
@@ -30,6 +31,8 @@ _IDENTITY = 'run-1/claimant-lease/pid=4242'
 _STAMP = {'claimant_run_id': _IDENTITY, 'heartbeat_at': _BEAT}
 _CLEAR = {'claimant_run_id': None, 'heartbeat_at': None}
 _HEARTBEAT = {'heartbeat_at': _BEAT}
+_WORKFLOW = 'run-1/t-session/pid=4242'
+_WORKFLOW_STAMP = {'claimant_run_id': _WORKFLOW, 'heartbeat_at': _BEAT}
 
 
 class _Owned:
@@ -37,6 +40,7 @@ class _Owned:
 
     def __init__(self) -> None:
         self.current = Ownership(held=frozenset(), by_workflow=frozenset())
+        self.workflows: dict[str, str] = {}
 
     def set(self, held: Iterable[str] = (), by_workflow: Iterable[str] = ()) -> None:
         self.current = Ownership(held=frozenset(held), by_workflow=frozenset(by_workflow))
@@ -47,6 +51,17 @@ class _Identity:
         self.value = value
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = _NOW
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        self.now += delta
+
+
 def _lease(
     rows: FakeClaimantRows,
     owned: _Owned,
@@ -54,15 +69,17 @@ def _lease(
     identity: _Identity | None = None,
     call_timeout_secs: float = 20.0,
     interval_secs: float = 60.0,
+    now: Callable[[], datetime] = lambda: _NOW,
 ) -> ClaimantLease:
     who = identity if identity is not None else _Identity()
     return ClaimantLease(
         rows=rows,
         ownership=lambda: owned.current,
         identity=lambda: who.value,
+        workflow_identity=owned.workflows.get,
         interval_secs=interval_secs,
         call_timeout_secs=call_timeout_secs,
-        now=lambda: _NOW,
+        now=now,
     )
 
 
@@ -173,6 +190,7 @@ class TestReconcile:
         rows, owned = FakeClaimantRows(), _Owned()
         lease = _lease(rows, owned)
         owned.set(by_workflow={'t'})
+        owned.workflows['t'] = _WORKFLOW
 
         await lease.reconcile()
 
@@ -361,6 +379,7 @@ class TestAStampThatDidNotLand:
             rows=Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=session),
             ownership=lambda: owned.current,
             identity=lambda: _IDENTITY,
+            workflow_identity=owned.workflows.get,
             interval_secs=60.0,
             now=lambda: _NOW,
         )
@@ -377,6 +396,273 @@ class TestAStampThatDidNotLand:
 
         await lease.reconcile()
         assert len(session.claimant_writes) == 2
+
+
+def _raise_on_the_first_write(task_id: str):
+    """A write hook that raises on *task_id*'s first claimant write only."""
+    raised: list[str] = []
+
+    async def fail(written: str) -> None:
+        if written == task_id and not raised:
+            raised.append(written)
+            raise RuntimeError('fused-memory unreachable')
+
+    return fail
+
+
+class TestAClearThatDidNotLand:
+    """Task 5366: a release clear that did not land is retried, never silently forgotten (INV-6)."""
+
+    @staticmethod
+    async def _held_and_stamped(
+        now: Callable[[], datetime] = lambda: _NOW,
+    ) -> tuple[FakeClaimantRows, _Owned, ClaimantLease]:
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, now=now)
+        owned.set(held={'t'})
+        await lease.reconcile()
+        assert rows.rows['t'] == _STAMP
+        rows.writes.clear()
+        return rows, owned, lease
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failure', ['rejected', 'raised'])
+    async def test_a_clear_that_did_not_land_is_retried_by_the_next_reconcile(self, failure):
+        rows, owned, lease = await self._held_and_stamped()
+        if failure == 'rejected':
+            rows.fail_writes = {'t': 1}
+        else:
+            rows.write_hook = _raise_on_the_first_write('t')
+
+        owned.set()
+        await lease.reconcile()
+        assert rows.rows['t'] == _STAMP
+
+        await lease.reconcile()
+        assert rows.rows['t'] == _CLEAR
+
+        sent = len(rows.writes_for('t'))
+        await lease.reconcile()
+        assert len(rows.writes_for('t')) == sent
+
+    @pytest.mark.asyncio
+    async def test_a_pending_clear_is_dropped_once_the_task_is_held_again(self):
+        rows, owned, lease = await self._held_and_stamped()
+        rows.fail_writes = {'t': 1}
+        owned.set()
+        await lease.reconcile()
+        assert rows.writes == [('t', _CLEAR)]
+
+        owned.set(held={'t'})
+        await lease.reconcile()
+        await lease.reconcile()
+
+        assert rows.writes[1:]
+        assert all(fields == _STAMP for fields in rows.writes_for('t')[1:])
+        assert rows.rows['t'] == _STAMP
+
+    @pytest.mark.asyncio
+    async def test_a_burst_of_reconciles_does_not_exhaust_a_clear_inside_the_liveness_ttl(self, caplog):
+        clock = _Clock()
+        rows, owned, lease = await self._held_and_stamped(now=clock)
+        rows.fail_writes = {'t': 1000}
+        owned.set()
+
+        with caplog.at_level(logging.ERROR, logger='orchestrator.claimant_lease'):
+            for _ in range(20):
+                await lease.reconcile()
+            clock.advance(CLAIMANT_LIVENESS.dispatch_ttl - timedelta(seconds=1))
+            await lease.reconcile()
+
+        assert rows.writes_for('t') == [_CLEAR] * 21
+        assert not [record for record in caplog.records if record.levelno == logging.ERROR]
+
+    @pytest.mark.asyncio
+    async def test_a_clear_that_never_lands_is_given_up_loudly_once_the_claim_has_aged_past_the_liveness_ttl(
+        self, caplog,
+    ):
+        clock = _Clock()
+        rows, owned, lease = await self._held_and_stamped(now=clock)
+        rows.fail_writes = {'t': 1000}
+        owned.set()
+
+        with caplog.at_level(logging.ERROR, logger='orchestrator.claimant_lease'):
+            await lease.reconcile()
+            clock.advance(CLAIMANT_LIVENESS.dispatch_ttl)
+            for _ in range(3):
+                await lease.reconcile()
+
+        assert rows.writes_for('t') == [_CLEAR] * 2
+        errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert 't' in errors[0].getMessage()
+        assert 'status-matches-liveness' in errors[0].getMessage()
+
+    @virtual_clock_test
+    async def test_a_clear_interrupted_by_a_cancelled_reconcile_is_sent_by_the_next(self):
+        rows, owned, lease = await self._held_and_stamped()
+        entered = asyncio.Event()
+
+        async def hang_the_first_clear(task_id: str) -> None:
+            if task_id == 't' and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+
+        rows.write_hook = hang_the_first_clear
+        owned.set()
+        interrupted = asyncio.create_task(lease.reconcile())
+        await entered.wait()
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+
+        await lease.reconcile()
+
+        assert rows.rows['t'] == _CLEAR
+
+
+class TestALateStampOnAWorkflowOwnedTask:
+    """A lease stamp that lands after the task's workflow stamped is followed by a re-assertion of the workflow's identity."""
+
+    @staticmethod
+    async def _land_a_late_stamp(
+        rows: FakeClaimantRows,
+        owned: _Owned,
+        lease: ClaimantLease,
+        *,
+        workflow_built: bool = True,
+        also_held: Iterable[str] = (),
+    ) -> None:
+        others = frozenset(also_held)
+        release = asyncio.Event()
+        rows.write_hook = _strand_the_first_write('t', release)
+        try:
+            owned.set(held={'t', *others})
+            await lease.reconcile()
+            owned.set(held=others, by_workflow={'t'})
+            await lease.reconcile()
+            if workflow_built:
+                owned.workflows['t'] = _WORKFLOW
+                rows.rows['t'] = dict(_WORKFLOW_STAMP)
+        finally:
+            release.set()
+        await _yield_until(lambda: rows.rows.get('t', {}).get('claimant_run_id') == _IDENTITY)
+        assert rows.rows['t']['claimant_run_id'] == _IDENTITY
+        assert sorted(rows.writes) == sorted([('t', _STAMP), *((other, _STAMP) for other in others)])
+
+    @pytest.mark.defect('followup:10941:767341d8e8fdc629')
+    @virtual_clock_test
+    async def test_the_workflow_identity_is_reasserted_over_a_late_lease_stamp(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease)
+
+        await lease.reconcile()
+
+        assert rows.rows['t'] == _WORKFLOW_STAMP
+        assert rows.writes == [('t', _STAMP), ('t', _WORKFLOW_STAMP)]
+
+        await lease.reconcile()
+        await lease.refresh()
+
+        assert rows.writes == [('t', _STAMP), ('t', _WORKFLOW_STAMP), ('t', _HEARTBEAT)]
+
+    @virtual_clock_test
+    async def test_a_stamp_that_lands_before_the_workflow_is_built_is_not_followed_by_a_reassertion(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease, workflow_built=False)
+        await lease.reconcile()
+
+        owned.workflows['t'] = _WORKFLOW
+        rows.rows['t'] = dict(_WORKFLOW_STAMP)
+        await lease.reconcile()
+
+        assert not any(fields.get('claimant_run_id') == _WORKFLOW for fields in rows.writes_for('t'))
+        assert rows.rows['t'] == _WORKFLOW_STAMP
+
+    @virtual_clock_test
+    async def test_a_reassertion_that_did_not_land_is_retried(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease)
+        rows.fail_writes = {'t': 1}
+
+        await lease.reconcile()
+        await lease.reconcile()
+
+        assert rows.writes[1:] == [('t', _WORKFLOW_STAMP), ('t', _WORKFLOW_STAMP)]
+        assert rows.rows['t'] == _WORKFLOW_STAMP
+
+        await lease.reconcile()
+        assert len(rows.writes) == 3
+
+    @virtual_clock_test
+    async def test_a_held_task_whose_workflow_left_before_its_reassertion_landed_gets_the_lease_identity(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease)
+        rows.fail_writes = {'t': 1}
+        await lease.reconcile()
+
+        owned.set(held={'t'})
+        del owned.workflows['t']
+        await lease.reconcile()
+
+        assert rows.writes[-1] == ('t', _STAMP)
+        assert rows.rows['t'] == _STAMP
+
+    @virtual_clock_test
+    async def test_a_late_reassertion_of_a_previous_workflow_is_followed_by_the_redispatched_workflow_identity(self):
+        redispatched_stamp = {'claimant_run_id': 'run-1/t-session-2/pid=4242', 'heartbeat_at': _BEAT}
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease)
+        release = asyncio.Event()
+        rows.write_hook = _strand_the_first_write('t', release)
+        try:
+            await lease.reconcile()
+            owned.workflows['t'] = redispatched_stamp['claimant_run_id']
+            rows.rows['t'] = dict(redispatched_stamp)
+        finally:
+            release.set()
+        await _yield_until(lambda: rows.rows['t'] == _WORKFLOW_STAMP)
+        assert rows.writes == [('t', _STAMP), ('t', _WORKFLOW_STAMP)]
+
+        await lease.reconcile()
+
+        assert rows.writes[2:] == [('t', redispatched_stamp)]
+        assert rows.rows['t'] == redispatched_stamp
+
+    @pytest.mark.defect('followup:10941:767341d8e8fdc629')
+    @pytest.mark.defect('review:13491:b58f50b71bc3')
+    @virtual_clock_test
+    async def test_a_late_stamp_seen_by_a_reconcile_cancelled_mid_clear_is_still_overridden(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease, also_held={'u'})
+
+        clear_stranded, release_u = asyncio.Event(), asyncio.Event()
+
+        async def strand_the_clear(task_id: str) -> None:
+            if task_id == 'u':
+                clear_stranded.set()
+                await ignore_cancels_until(release_u)
+
+        rows.write_hook = strand_the_clear
+        owned.set(by_workflow={'t'})
+        cancelled_reconcile = asyncio.create_task(lease.reconcile())
+        try:
+            await clear_stranded.wait()
+            cancelled_reconcile.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled_reconcile
+        finally:
+            release_u.set()
+
+        await lease.reconcile()
+
+        assert rows.rows['t'] == _WORKFLOW_STAMP
 
 
 class TestRefresh:

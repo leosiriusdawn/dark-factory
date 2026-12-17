@@ -21,6 +21,7 @@ from legibility import config as config_mod
 from legibility import sampling as mod
 from legibility.detectors import AgentClass, SignalClass
 from legibility_carrier_fixtures import (
+    GUARD_TRIP_TEXT,
     PROSE_QUOTING_THE_SCHEMA,
     briefing_text,
     census_synthesis_prompt,
@@ -101,7 +102,7 @@ def _df_guard_record() -> dict:
                     'type': 'tool_result',
                     'tool_use_id': 'tu1',
                     'is_error': False,
-                    'content': 'BLOCKED: merge gate refused',
+                    'content': GUARD_TRIP_TEXT,
                 },
             ]
         },
@@ -603,7 +604,7 @@ def _trickle_coder_prompt_turn() -> dict:
 def _stamped_tool_result_record() -> dict:
     return _origin_stamped(
         _user_blocks(_tool_result_block(
-            'BLOCKED: merge gate refused the branch\ncat: x: No such file or directory'
+            f'{GUARD_TRIP_TEXT}\ncat: x: No such file or directory'
         )),
         'task-notification',
     )

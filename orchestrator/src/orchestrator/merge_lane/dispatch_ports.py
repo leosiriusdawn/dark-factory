@@ -14,7 +14,7 @@ later extraction replaces one port with its module object.
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -23,6 +23,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,
@@ -32,7 +33,6 @@ from orchestrator.merge_lane.types import (
     InflightEntrySlot,
     InflightVerifyResult,
     ItemLifecycleState,
-    MergeOutcome,
     MergeRequest,
     RealMergeItem,
     RemergeBase,
@@ -42,7 +42,6 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import Vouch
-from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 
@@ -108,8 +107,11 @@ class ChainPlanning:
     it returns, and an external cancel propagates after releasing it."""
     decide_successor_base: Callable[[InflightEntrySlot], None]
     """Decide what the merger held on the slot's entry stacks on."""
-    note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
-    mark_next_dispatch_unchained: Callable[[Iterable[str]], None]
+    note_verdict: Callable[[EntryVerdict], bool]
+    """Settle a verdict over the dispatch's own members in the batch state,
+    before their reservation ends; True when it began a culprit scan."""
+    send_alone: Callable[[str], None]
+    """A raised batch verify's owner verifies alone until it leaves the lane."""
     end_chain_reservation: Callable[[str], None]
     """End the owner's chain reservation as not all landed."""
 
@@ -146,7 +148,7 @@ class DispatchRemerge:
     remerge: Callable[[RealMergeItem, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(item, claim)``: re-merge *item*'s request onto the claim's anchor, keeping the CAS retries it spent."""
     dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
-    """(item, main_sha): the base policy for *item* and whether its tree lacks the live tip (merge_lane/remerge_base.py::dispatch_anchor)"""
+    """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 
 @dataclass(frozen=True)

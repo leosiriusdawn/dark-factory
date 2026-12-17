@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -1328,6 +1328,42 @@ class TestSubmitToMergeQueueRegistersInRegistry:
         assert outcome == WorkflowOutcome.DONE
 
 
+def _merge_phase_ready_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, recover_before_merge: AsyncMock | None = None,
+) -> TaskWorkflow:
+    """A workflow whose merge internals are stubbed, so _run_merge_phase reaches
+    Phase 2 and its stubbed _submit_to_merge_queue returns DONE (the loop breaks
+    and falls through to SUCCESS, returning None)."""
+    wf = _make_workflow(tmp_path=tmp_path, task_id='2656')
+
+    async def fake_run(cmd, **kwargs):
+        return 0, 'branch_head_sha\n', ''
+
+    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr(
+        'orchestrator.workflow.run_scoped_verification',
+        AsyncMock(return_value=_PASSING_VERIFY_RESULT),
+    )
+
+    wf.event_store = None
+    wf.config.max_merge_retries = 1
+    wf.config.max_pre_merge_retries = 1
+    wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    wf._enter_phase = MagicMock()  # type: ignore[method-assign]
+    wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_recover_before_merge', recover_before_merge or AsyncMock(return_value=None))
+    wf.git_ops.get_main_sha = AsyncMock(return_value='main_sha')
+    wf.git_ops.is_ancestor = AsyncMock(return_value=False)
+    wf.git_ops.is_ancestor_checked = AsyncMock(return_value=False)
+    wf.git_ops.resolve_branch_sha = AsyncMock(return_value=None)
+    wf.git_ops.has_uncommitted_work = AsyncMock(return_value=False)
+    wf.git_ops.rebase_onto_main = AsyncMock(return_value=True)
+    wf._submit_to_merge_queue = AsyncMock(  # type: ignore[method-assign]
+        return_value=WorkflowOutcome.DONE,
+    )
+    return wf
+
+
 @pytest.mark.asyncio
 class TestMergePhaseGraceStampLifecycle:
     """task 2753: TaskWorkflow drives the Scheduler merge-phase grace stamp —
@@ -1400,42 +1436,36 @@ class TestMergePhaseGraceStampLifecycle:
         """_run_merge_phase calls scheduler.note_merge_phase_entered(task_id) at
         merge-phase entry, before submitting to the queue (the pre-enqueue
         window the self-redeploy must not cancel)."""
-        wf = _make_workflow(tmp_path=tmp_path, task_id='2656')
-
-        async def fake_run(cmd, **kwargs):
-            return 0, 'branch_head_sha\n', ''
-
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=_PASSING_VERIFY_RESULT),
-        )
-
-        wf.event_store = None
-        wf.config.max_merge_retries = 1
-        wf.config.max_pre_merge_retries = 1
-        # Stub the merge internals so _run_merge_phase reaches Phase 2 and the
-        # stubbed _submit_to_merge_queue returns DONE (loop breaks, falls
-        # through to SUCCESS → returns None).
-        wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf._enter_phase = MagicMock()  # type: ignore[method-assign]
-        wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
-        wf._recover_before_merge = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf.git_ops.get_main_sha = AsyncMock(return_value='main_sha')
-        wf.git_ops.is_ancestor = AsyncMock(return_value=False)
-        wf.git_ops.is_ancestor_checked = AsyncMock(return_value=False)
-        wf.git_ops.resolve_branch_sha = AsyncMock(return_value=None)
-        wf.git_ops.has_uncommitted_work = AsyncMock(return_value=False)
-        wf.git_ops.rebase_onto_main = AsyncMock(return_value=True)
-        wf._submit_to_merge_queue = AsyncMock(  # type: ignore[method-assign]
-            return_value=WorkflowOutcome.DONE,
-        )
+        wf = _merge_phase_ready_workflow(tmp_path, monkeypatch)
 
         result = await wf._run_merge_phase('task/2656')
 
         assert result is None  # fell through to SUCCESS
-        cast(MagicMock, wf.scheduler.note_merge_phase_entered).assert_called_once_with('2656')
+        # One stamp at merge entry, one at the top of the single merge attempt.
+        assert cast(MagicMock, wf.scheduler.note_merge_phase_entered).call_args_list == [
+            call('2656'), call('2656'),
+        ]
         cast(AsyncMock, wf._submit_to_merge_queue).assert_awaited_once()
+
+    async def test_run_merge_phase_stamps_before_the_pre_loop_probes(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """The pre-enqueue stamp is written at merge ENTRY (task 4589), so a
+        workflow suspended in a pre-loop probe such as _recover_before_merge is
+        already visible to the merge-phase strand sweep."""
+        stamps_seen_in_probe: list[list] = []
+
+        async def recover_before_merge(*args, **kwargs):
+            stamps_seen_in_probe.append(list(note.call_args_list))
+
+        wf = _merge_phase_ready_workflow(
+            tmp_path, monkeypatch, recover_before_merge=AsyncMock(side_effect=recover_before_merge),
+        )
+        note = cast(MagicMock, wf.scheduler.note_merge_phase_entered)
+
+        await wf._run_merge_phase('task/2656')
+
+        assert stamps_seen_in_probe == [[call('2656')]]
 
 
 @pytest.mark.asyncio

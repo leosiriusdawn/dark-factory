@@ -187,8 +187,8 @@ async def read_cap_intervals(
     - a ``resumed`` closes the open cap at its own timestamp, and is ignored
       when nothing is open;
     - an unresumed cap whose known ``resets_at`` is at or before *now* closes
-      at that reset, because the gate uncaps there without writing
-      ``resumed`` (``shared/src/shared/usage_gate.py::UsageGate._refresh_capped_accounts``);
+      at that reset, because rows written before task 9804 uncapped there
+      without ``resumed`` (``shared/src/shared/usage_gate.py::UsageGate._refresh_capped_accounts``);
       with an unknown reset it stays open (``end=None``);
     - a scoped (per-model) ``cap_hit`` is ignored: it never caps the account
       and is never resumed at account level

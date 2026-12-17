@@ -160,6 +160,27 @@ class TestPollUntil:
         with pytest.raises(AssertionError, match='0.05'):
             await poll_until(lambda: False, timeout=0.05, interval=0.01)
 
+    @virtual_clock_test
+    async def test_timeout_none_keeps_polling_past_any_deadline(self):
+        """timeout=None sets no deadline: polling runs 29 virtual seconds, past the 10 s default.
+
+        The per-test pytest-timeout is then the caller's hang floor (task 14311).
+        """
+        from _fm_polling import poll_until
+
+        calls = 0
+        n = 30
+
+        def predicate():
+            nonlocal calls
+            calls += 1
+            return calls >= n
+
+        result = await poll_until(predicate, timeout=None, interval=1.0)
+
+        assert result is True
+        assert calls == n, f'expected exactly {n} calls, got {calls}'
+
 
 class TestPollUntilSync:
     """poll_until's contract for a synchronous caller, pinned with call counts and raises only."""
@@ -491,9 +512,10 @@ class TestPollUntilStable:
 # nothing left to observe. The only lever that acts on an absent window is to
 # RE-OPEN it and look again.
 #
-# The motivating call site is
-# tests/test_drop_vector_indices_integration.py::TestDropRebuildWindow, whose
-# post-DROP rebuild window measured only 28/30 first-attempt observations under
+# The motivating call site was the post-DROP rebuild-window pin task 6803
+# removed with GraphitiBackend.drop_vector_indices (today's caller is
+# tests/test_bm25_serving_integration.py::TestCanaryDistinguishesPresentFromServing).
+# Its post-DROP rebuild window measured only 28/30 first-attempt observations under
 # the offline lane's own `nice -n 19 ionice -c3` scheduling: on a miss FalkorDB
 # had finished the rebuild INSIDE the DROP round-trip, so the very first
 # post-DROP read (6.8 ms after DROP returned) already showed one settled

@@ -22,6 +22,7 @@ from shared.project_layout import (
     MARKUP_GUARD_JOURNAL_RELPATH,
     USAGE_ACCOUNTS_FILE_ENV,
     USAGE_ACCOUNTS_RELPATH,
+    VERIFY_LOGS_RELPATH,
     CheckoutRootError,
     agent_transcripts_dir,
     default_project_root,
@@ -34,6 +35,7 @@ from shared.project_layout import (
     park_eviction_requests_db,
     reconciliation_ledger_db,
     reconciliation_tickets_db,
+    resume_record_db,
     runs_db,
     scheduler_eligibility_db,
     scheduler_overrides_db,
@@ -54,6 +56,7 @@ _ORCHESTRATOR_STORES = (
     (scheduler_overrides_db, 'scheduler_overrides.db'),
     (park_eviction_requests_db, 'park_eviction_requests.db'),
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
+    (resume_record_db, 'resume_record.db'),
     (verify_outcomes_db, 'verify_outcomes.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
@@ -81,6 +84,15 @@ class TestStoreLocators:
 
     def test_verify_logs_dir(self, root: str | Path) -> None:
         assert verify_logs_dir(root) == Path(root) / 'data' / 'verify-logs'
+        assert verify_logs_dir(root) == Path(root) / VERIFY_LOGS_RELPATH
+        assert VERIFY_LOGS_RELPATH == 'data/verify-logs'
+        assert 'VERIFY_LOGS_RELPATH' in shared.project_layout.__all__
+
+    def test_verify_logs_dir_reads_its_relpath_at_call_time(
+        self, root: str | Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(shared.project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+        assert verify_logs_dir(root) == Path(root) / 'data' / 'relocated-verify-logs'
 
     @pytest.mark.parametrize(('locator', 'name'), _ORCHESTRATOR_STORES)
     def test_orchestrator_store(self, root: str | Path, locator, name: str) -> None:
@@ -88,6 +100,9 @@ class TestStoreLocators:
 
     def test_scheduler_eligibility_db_is_exported(self) -> None:
         assert 'scheduler_eligibility_db' in shared.project_layout.__all__
+
+    def test_resume_record_db_is_exported(self) -> None:
+        assert 'resume_record_db' in shared.project_layout.__all__
 
     def test_verify_outcomes_db_is_exported(self) -> None:
         assert 'verify_outcomes_db' in shared.project_layout.__all__

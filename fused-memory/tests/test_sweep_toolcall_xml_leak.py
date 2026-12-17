@@ -430,16 +430,16 @@ def _ok_response(**overrides) -> SimpleNamespace:
     """A REALISTIC successful ``MemoryService.add_memory`` response.
 
     ``stores_written`` is load-bearing, not decoration: ``add_memory`` returns
-    NORMALLY when the Mem0 write fails (memory_service.py:2316-2317 catches
-    ``Exception``, logs, and folds the failure into ``message`` as
-    ``[mem0_error: ...]``), so the only evidence a mem0 copy actually landed is
-    a non-empty ``memory_ids`` PLUS ``mem0`` in ``stores_written`` PLUS a
-    message with no ``mem0_error``.
+    NORMALLY when the Mem0 write fails (it catches the exception and reports it
+    in ``store_errors``), so the only evidence a mem0 copy actually landed is a
+    non-empty ``memory_ids`` PLUS ``mem0`` in ``stores_written`` PLUS no
+    ``mem0`` entry in ``store_errors``.
     """
     fields = {
         'memory_ids': ['new-id'],
         'stores_written': [SourceStore.mem0],
         'stores_queued': [],
+        'store_errors': {},
         'category': None,
         'message': render_add_memory_message(stores_written=[SourceStore.mem0]),
     }
@@ -949,12 +949,18 @@ class TestReaddPersistedPredicate:
         assert ok is False
         assert 'mem0' in reason
 
-    def test_mem0_error_in_the_message_fails(self):
+    def test_a_mem0_store_error_fails(self):
         ok, reason = _mod.readd_persisted(
-            _ok_response(message='Memory added [mem0_error: boom]')
+            _ok_response(store_errors={SourceStore.mem0: 'boom'})
         )
         assert ok is False
-        assert 'mem0_error' in reason
+        assert 'mem0' in reason
+        assert 'boom' in reason
+
+    def test_a_plain_string_store_error_key_is_tolerated(self):
+        ok, reason = _mod.readd_persisted(_ok_response(store_errors={'mem0': 'boom'}))
+        assert ok is False
+        assert 'boom' in reason
 
     def test_a_plain_string_store_is_tolerated(self):
         """The predicate is compared via ``getattr(s, 'value', s)`` so a mock or
@@ -1343,8 +1349,8 @@ class TestRunApplyVerifiesPersistence:
     """The failure that ACTUALLY happens: a non-raising add that did not persist.
 
     ``MemoryService.add_memory`` provably never raises on a Mem0 write failure —
-    it catches ``Exception``, sets ``_mem0_error``, and returns a normal
-    ``AddMemoryResponse`` whose ``message`` carries ``[mem0_error: ...]``. So the
+    it catches ``Exception``, reports it in ``store_errors``, and returns a normal
+    ``AddMemoryResponse`` whose ``message`` renders ``[mem0_error: ...]``. So the
     exception branch alone can never fire for the real-world outage, and treating
     "did not raise" as "persisted" reports permanent content loss as a clean,
     complete sweep.

@@ -61,7 +61,8 @@ pure vocabulary rather than a running subsystem.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -86,6 +87,7 @@ from fused_memory.models.enums import CATEGORY_SOURCE_METADATA_KEY
 from fused_memory.topic_slug import (
     TOPIC_SLUG_MAX_LEN,
     TOPIC_SLUG_RE,
+    fold_topic_text,
     is_valid_topic_slug,
 )
 
@@ -93,7 +95,17 @@ from fused_memory.topic_slug import (
 # It moved to ``utils/validation.py`` so the delete_memory guards, recon_report's
 # citation gate and citation_verifier's forwarding-pointer guard all answer
 # "is this a canonical full UUID" from ONE definition (INV-5).
+from fused_memory.utils.canonical_labels import parse_node_name
+from fused_memory.utils.referent_resolution import (
+    Declaration,
+    DeclaredLink,
+    Relation,
+    is_repo_relative_path,
+    qualified_referent,
+)
 from fused_memory.utils.validation import is_full_uuid
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     'BLESSED_METADATA_KEYS',
@@ -101,6 +113,8 @@ __all__ = [
     'KIND_REGISTRY',
     'MEM0_MANAGED_METADATA_KEYS',
     'CanonicalUniquenessViolation',
+    'DECLARED_LINK_KEYS',
+    'FILE_LINKS_KEY',
     'EXPERIMENTAL_KEY_PREFIX',
     'MemoryMetadataValidationError',
     'MetadataViolation',
@@ -113,12 +127,16 @@ __all__ = [
     'RESERVED_VOCABULARY_KEYS',
     'SERVER_STAMPED_KEYS',
     'SUPERSEDED_BY_METADATA_KEY',
+    'TASK_LINKS_KEY',
+    'TASK_LINK_RELATIONS_KEY',
     'TARGETED_RECONCILIATION_SOURCE',
+    'TOPIC_SLUG_FOLDED_CODE',
     'TOPIC_SLUG_MAX_LEN',
     'TOPIC_SLUG_RE',
     'TRIAGE_CONTESTED_METADATA_KEY',
     'check_canonical_routing',
     'classify_unknown_keys',
+    'declaration',
     'is_canonical',
     'is_completion_record',
     'is_orchestrator_completion_record',
@@ -128,6 +146,8 @@ __all__ = [
     'normalize_supersedes',
     'parent_liveness_violation',
     'render_metadata_vocabulary_guidance',
+    'stamp_declaration',
+    'topic_slug_folded_violation',
     'validate_memory_metadata',
 ]
 
@@ -616,6 +636,15 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 # the one with an external owner, so it wins the tie.
 # ---------------------------------------------------------------------------
 
+#: The declared links a note keeps (PRD fused-recall-relations-and-routes C2):
+#: flat lists, so ``get_memories_by_metadata`` finds a note by one member.
+TASK_LINKS_KEY = 'task_links'
+TASK_LINK_RELATIONS_KEY = 'task_link_relations'
+FILE_LINKS_KEY = 'file_links'
+DECLARED_LINK_KEYS: frozenset[str] = frozenset({
+    TASK_LINKS_KEY, TASK_LINK_RELATIONS_KEY, FILE_LINKS_KEY,
+})
+
 #: Keys this server stamps onto metadata itself.  They are NOT all stamped at
 #: the same layer, and a reviewer must not read these as four write-seam
 #: stamps:
@@ -647,6 +676,13 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #:                     ``::MemoryService.add_system_record`` and
 #:                     ``::MemoryService._execute_mem0_classify_and_add``),
 #:                     overwriting any caller value, like ``unverified_claim``.
+#: * :data:`DECLARED_LINK_KEYS` -- written only by :func:`stamp_declaration`,
+#:                     from the write's ``entities`` declaration, at
+#:                     ``services/memory_service.py::MemoryService.add_memory``
+#:                     (every notes write) and stripped at
+#:                     ``::MemoryService.add_system_record``.  A caller value
+#:                     is always discarded, and ``update_memory`` can neither
+#:                     set nor remove them.
 #:
 #: DELIBERATELY ABSENT: ``run_id``.  It *is* server-stamped, by the same
 #: ``services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging`` helper
@@ -662,7 +698,7 @@ SERVER_STAMPED_KEYS: frozenset[str] = frozenset({
     'planned',
     'unverified_claim',
     CATEGORY_SOURCE_METADATA_KEY,
-})
+}) | DECLARED_LINK_KEYS
 
 #: The five keys this PRD reserves and gives shape rules to (V1).  Every one
 #: is OPTIONAL: absence is never a violation.
@@ -760,6 +796,82 @@ _KNOWN_METADATA_KEYS: frozenset[str] = (
     | RESERVED_VOCABULARY_KEYS
     | BLESSED_METADATA_KEYS
 )
+
+
+def stamp_declaration(
+    meta: dict[str, Any], declaration: Declaration | None, *, project_id: str,
+) -> None:
+    """Replace *meta*'s declared-link keys with *declaration*'s; the one writer.
+
+    A task reference is spelled ``project:id`` with the project always
+    explicit (an own-project link takes *project_id*), so a record moved to
+    another project still points where its writer meant.  An empty part
+    leaves no key.
+    """
+    for key in DECLARED_LINK_KEYS:
+        meta.pop(key, None)
+    if declaration is None:
+        return
+    refs = [
+        (qualified_referent(link.referent, project_id=project_id).node_name, link.relation)
+        for link in declaration.task_links
+    ]
+    if refs:
+        meta[TASK_LINKS_KEY] = [ref for ref, _ in refs]
+    if relations := {ref: relation.value for ref, relation in refs if relation is not None}:
+        meta[TASK_LINK_RELATIONS_KEY] = relations
+    if declaration.file_paths:
+        meta[FILE_LINKS_KEY] = list(declaration.file_paths)
+
+
+def _warn_malformed_declaration(problem: str) -> None:
+    logger.warning('stored declaration is malformed; dropping the part: %s', problem)
+
+
+def declaration(
+    metadata: Mapping[str, Any], *, on_malformed: Callable[[str], None] | None = None,
+) -> Declaration:
+    """Read a note's stored declaration; the one reader, which never raises.
+
+    A broken part is dropped and reported once through *on_malformed*
+    (default: a WARNING log), so a caller can count anomalies in its own
+    telemetry.  A relation for a reference not in ``task_links`` is broken:
+    the links read without it.
+    """
+    report = on_malformed or _warn_malformed_declaration
+    links = _stored_list(metadata, TASK_LINKS_KEY, report)
+    relations = metadata.get(TASK_LINK_RELATIONS_KEY, {})
+    if not isinstance(relations, Mapping):
+        report(f'{TASK_LINK_RELATIONS_KEY} is not a map: {relations!r}')
+        relations = {}
+    task_links: list[DeclaredLink] = []
+    for ref in links:
+        referent = parse_node_name(ref) if isinstance(ref, str) else None
+        if referent is None:
+            report(f'{TASK_LINKS_KEY} member is not a task reference: {ref!r}')
+            continue
+        word = relations.get(ref)
+        if word is not None and not (isinstance(word, str) and word in Relation):
+            report(f'{TASK_LINK_RELATIONS_KEY}[{ref!r}] is not a relation word: {word!r}')
+            word = None
+        task_links.append(DeclaredLink(referent, None if word is None else Relation(word)))
+    if stray := [ref for ref in relations if ref not in links]:
+        report(f'{TASK_LINK_RELATIONS_KEY} names references not in {TASK_LINKS_KEY}: {stray!r}')
+    file_paths = []
+    for path in _stored_list(metadata, FILE_LINKS_KEY, report):
+        if is_repo_relative_path(path):
+            file_paths.append(path)
+        else:
+            report(f'{FILE_LINKS_KEY} member is not a repo-relative path: {path!r}')
+    return Declaration(task_links=tuple(task_links), file_paths=tuple(file_paths))
+
+
+def _stored_list(metadata: Mapping[str, Any], key: str, report: Callable[[str], None]) -> list:
+    value = metadata.get(key, [])
+    if isinstance(value, list):
+        return value
+    report(f'{key} is not a list: {value!r}')
+    return []
 
 
 def classify_unknown_keys(meta: dict[str, Any]) -> list[str]:
@@ -1026,6 +1138,36 @@ def parent_liveness_violation(parent_id: Any, *, code: str) -> MetadataViolation
     )
 
 
+#: Census code for a ``topic`` a write seam folded to its slug rather than
+#: refused (3626 ruling E).  Non-fatal: the write proceeds with the slug.
+#: The fold itself runs at
+#: ``services/memory_metadata_policy.py::fold_fixable_topic``.
+TOPIC_SLUG_FOLDED_CODE = 'topic_slug_folded'
+
+
+def topic_slug_folded_violation(raw: str, folded: str) -> MetadataViolation:
+    """Build the non-fatal census violation for a topic folded *raw* -> *folded*."""
+    return _violation(
+        'topic',
+        TOPIC_SLUG_FOLDED_CODE,
+        f'topic {raw!r} is not a slug; folded to {folded!r} before '
+        f'validation',
+        fatal=False,
+    )
+
+
+def _topic_fold_outcome(topic: str) -> str:
+    folded = fold_topic_text(topic)
+    if is_valid_topic_slug(folded):
+        return f'it folds to {folded!r}, which the write seams apply'
+    if not folded:
+        return 'there is nothing to fold: it has no letters or digits'
+    return (
+        f'it is too long: {len(folded)} chars even folded, over the '
+        f'{TOPIC_SLUG_MAX_LEN}-char cap'
+    )
+
+
 def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
     """Shape-check the reserved Mem0 metadata vocabulary (PRD V1, leaf β).
 
@@ -1135,9 +1277,10 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
             violations.append(_violation(
                 'topic',
                 'invalid_topic_slug',
-                f'topic {topic!r} must match TOPIC_SLUG_RE '
-                f'{TOPIC_SLUG_RE.pattern!r} and be at most '
-                f'{TOPIC_SLUG_MAX_LEN} chars',
+                f'topic {topic!r} must be lowercase letters and digits in '
+                f'hyphen-joined runs, with no underscores, dots, spaces or '
+                f'capitals, at most {TOPIC_SLUG_MAX_LEN} chars (TOPIC_SLUG_RE '
+                f'{TOPIC_SLUG_RE.pattern!r}); {_topic_fold_outcome(topic)}',
                 fatal=True,
             ))
 
@@ -1386,9 +1529,10 @@ def render_metadata_vocabulary_guidance() -> str:
         'Five keys are RESERVED:\n'
         f'- `topic` — a kebab-case slug matching `{TOPIC_SLUG_RE.pattern}`, at most '
         f'{TOPIC_SLUG_MAX_LEN} characters: `memory-write-path` is valid, '
-        '`memory_write_path` and `Memory Write Path` are not. A legacy snake_case '
-        'topic seen in the corpus is not a spelling to copy; `consolidate_memories` '
-        'refuses it.\n'
+        '`memory_write_path` and `Memory Write Path` are not. A non-slug spelling '
+        'is folded to its slug and censused; a value that cannot be folded (too '
+        'long, or nothing alphanumeric) is refused by `consolidate_memories`, and '
+        'by every write once `memory_metadata.enforce` is on.\n'
         '- `canonical` — a bool marking the one authoritative entry for a topic; '
         'requires `topic`, at most one entry per project and topic may claim it, and '
         'it is only meaningful on a write that reaches Mem0.\n'

@@ -1,0 +1,18 @@
+{
+  "task_id": "9766",
+  "reason": "S22 alpha moves OutcomeKind into shared/src/shared/merge_outcomes.py (contract C4). merge_lane/types.py keeps it importable as the explicit redundant-alias re-export 'from shared.merge_outcomes import OutcomeKind as OutcomeKind' so its 4 src importers (gates.py, main_health_probe.py, worker.py, workflow.py) and 9 orchestrator test importers resolve unchanged: D2, ruled by Leo at OQ-1, forbids codemodding them while the wave-2 merge_lane/types.py chain holds those files. The alternatives are worse: a noqa F401 mints an INV-12 suppression key, and a contrived use inside types.py would make a name lie. Retiring the re-export (retargeting the 13 importers to shared.merge_outcomes once the wave-2 types.py chain drains) belongs to the lead's OQ-1 amend set. The same commit lowers types.py's lines (2945 to 2861) and prose_lines (1308 to 1279) by removing the class; cognitive holds at 126.",
+  "measures": [
+    {
+      "measure": "reexport_names",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:reexport_names",
+      "key": "<cluster>",
+      "baseline": 3,
+      "current": 4
+    }
+  ]
+}

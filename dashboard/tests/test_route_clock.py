@@ -28,6 +28,7 @@ API_ROUTES = [
     ('/api/v2/dashboard/escalation-analytics', {}),
     ('/api/v2/dashboard/invariants', {}),
     ('/api/v2/dashboard/prds', {}),
+    ('/api/v2/dashboard/referent-sources', {}),
 ]
 
 APP_ROUTES = [

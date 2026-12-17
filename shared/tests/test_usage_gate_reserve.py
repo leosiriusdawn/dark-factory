@@ -39,8 +39,10 @@ from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
 from shared.invocation_outcome import OK, AuthFailed, CapHit
 from shared.testing import make_gate_mock
+from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.usage_gate import AccountLease, AccountState, InvokeSlot, PoolFrozen, UsageGate
+from shared.wait_ledger import TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
 
@@ -737,6 +739,20 @@ class TestReserveWait:
         assert started['unclassified'] is True
         await cancel(waiter)
 
+    async def test_the_wait_is_a_limit_wait_on_the_bound_ledger(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+        monotonic = FakeMonotonic()
+        ledger = TimeLedger(monotonic)
+
+        with bound_ledger(ledger):
+            waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        await let_run()
+        monotonic.advance(30)
+
+        assert gate.reserve_waiters == 1
+        assert (ledger.waited(), ledger.active()) == (30, 0)
+        await cancel(waiter)
+
 
 class TestReserveWaitDeadline:
     """B9: the deadline names the reserve; no cap is counted."""
@@ -1203,15 +1219,22 @@ def double_slot() -> MagicMock:
 
 @contextlib.asynccontextmanager
 async def todays_invoke_slot(
-    scope: str | None = None, *, park: bool = True, max_wait_secs: float | None = None
+    *,
+    model: str | None = None,
+    backend: str = 'claude',
+    leases_account: bool = True,
+    park: bool = True,
+    max_wait_secs: float | None = None,
 ) -> AsyncIterator[MagicMock]:
     yield double_slot()
 
 
 @contextlib.asynccontextmanager
 async def reserve_aware_invoke_slot(
-    scope: str | None = None,
     *,
+    model: str | None = None,
+    backend: str = 'claude',
+    leases_account: bool = True,
     park: bool = True,
     max_wait_secs: float | None = None,
     work_class: WorkClassSource | None = None,
@@ -1247,7 +1270,9 @@ class TestTheKeywordIsForwardedOnlyWhenGiven:
         assert result.success
         double.invoke_slot.assert_called_once()
         assert double.invoke_slot.call_args.args == ()
-        assert set(double.invoke_slot.call_args.kwargs) == {'scope', 'park', 'max_wait_secs'}
+        assert set(double.invoke_slot.call_args.kwargs) == {
+            'model', 'backend', 'leases_account', 'park', 'max_wait_secs',
+        }
 
     async def test_a_given_class_reaches_invoke_slot_as_the_same_object(self) -> None:
         double = gate_double(reserve_aware_invoke_slot)

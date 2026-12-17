@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
@@ -18,6 +18,7 @@ from shared.cancel_dispositions import (
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
     CancelDispositionEntryVariant,
+    CancelReason,
     DispositionSource,
     sibling_lookup_values,
 )
@@ -51,6 +52,7 @@ from fused_memory.backends.defect_records import (
     DefectWriteRefused,
     require_creation_floor,
 )
+from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import task_timestamp_now
 from fused_memory.backends.task_backend_errors import (
@@ -72,9 +74,11 @@ from fused_memory.backends.task_backend_types import (
     TaskFactsRow,
     TaskPageResult,
 )
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.config.schema import CuratorConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import (
+    cancel_reason_gate,
     deferral_gate,
     gate_stamp_lifecycle,
     recon_write_policy,
@@ -91,7 +95,6 @@ from fused_memory.middleware.cancel_children_gate import (
     CancelPlan,
     CancelRequest,
     Transition,
-    enforce_reader,
     find_all,
     known_roots_reader,
     parse_cancel_request,
@@ -134,12 +137,12 @@ from fused_memory.middleware.done_provenance import (
     validate_done_provenance,
 )
 from fused_memory.middleware.followup_hold import (
-    HOLDER_GATE_KEYS,
+    FOLLOWUP_MARKERS,
     HOLDER_MINT_SOURCE,
     FollowupHolders,
     HoldEmit,
     HolderEdgeStripRefusedError,
-    HolderProtection,
+    HolderVerdict,
     PromotionDeferredError,
     PromotionStage,
     backfill,
@@ -148,14 +151,16 @@ from fused_memory.middleware.followup_hold import (
     external_dependencies_to_promote,
     hold_birth,
     hold_scope,
+    holder_gate_keys,
+    holder_status_verdict,
+    holder_update_verdict,
     is_holder,
     judge_update,
     promote,
     promote_after_update,
     promote_dependencies_of,
-    protected_status,
-    protected_update,
     protection_refusal,
+    registered_markers,
     release_held,
     releases_holder,
     remove_holder_edge,
@@ -173,6 +178,7 @@ from fused_memory.middleware.host_half_successor import (
     file_host_half_successor,
     unexecuted_host_half,
 )
+from fused_memory.middleware.landed_files_writer import index_merged_completion
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -191,6 +197,7 @@ from fused_memory.middleware.operational_routing_guard import (
     inject_operational_routing,
     pure_gate_routing_notice,
 )
+from fused_memory.middleware.path_hold import path_hold_kwargs
 from fused_memory.middleware.path_scope_guard import (
     PathGuardVerdict,
     all_files_foreign_owner,
@@ -271,12 +278,13 @@ if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
     from fused_memory.config.schema import FusedMemoryConfig
+    from fused_memory.embedder.width_guard import EmbedderWidthGuard
     from fused_memory.middleware.curator_escalator import CuratorEscalator
     from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
     from fused_memory.middleware.ticket_store import TicketStore
+    from fused_memory.recon_state.backlog_policy import BacklogPolicy
+    from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
     from fused_memory.recon_state.event_queue import EventQueue
-    from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-    from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
     from fused_memory.reconciliation.targeted import TargetedReconciler
     from fused_memory.services.write_journal import WriteJournal
 
@@ -305,6 +313,14 @@ _GATE_MARKER_KEYS = ('execution_class', 'operational_mode', 'task_kind', 'always
 # The retired ``metadata.modules`` is deliberately absent
 # (plans/metadata-modules-retirement-prd.md decision 6).
 _DELIVERABLE_SIGNAL_KEYS = ('files', 'files_to_modify')
+
+
+class JournalledRefusal(Protocol):
+    """A gate refusal the interceptor journals as a failed status write and returns as its wire dict."""
+
+    def journal_text(self) -> str: ...
+
+    def to_error_dict(self) -> dict[str, Any]: ...
 
 
 class _CombineRewrite(TypedDict):
@@ -783,6 +799,7 @@ class TaskInterceptor:
         scope_violation_escalator: ScopeViolationEscalator | None = None,
         path_scope_adjudicator: 'PathScopeAdjudicator | None' = None,
         curator: TaskCurator | None = None,
+        width_guard: 'EmbedderWidthGuard | None' = None,
         proc_root: Path = process_identity.PROC_ROOT,
         git_runner: GitProbeRunner = run_git,
         provenance_stamp_clock: Callable[[], str] = provenance_stamp_now,
@@ -821,6 +838,8 @@ class TaskInterceptor:
         # *curator* injects a pre-built one. Either way close() closes it.
         self._config = config
         self._curator: TaskCurator | None = curator
+        # Handed to a lazily built curator, so the server's one guard gates its corpus too.
+        self._width_guard = width_guard
         # exception_summary() of the last failed TaskCurator construction.
         self._curator_construction_error: str | None = None
         self._escalator = escalator
@@ -866,7 +885,7 @@ class TaskInterceptor:
         # Set by close(); prevents _get_curator() from re-creating a curator.
         self._closed: bool = False
         # Set on first start() call; makes a second start() a true no-op so
-        # flush_pending_on_startup cannot flip in-flight tickets to failed.
+        # recover_pending_on_startup cannot re-park this run's in-flight tickets.
         self._started: bool = False
         # Two-phase ticket store: persists submitted tickets across restarts.
         self._ticket_store = ticket_store
@@ -914,9 +933,9 @@ class TaskInterceptor:
         self._write_journal: WriteJournal | None = None
         self._cancel_gate = CancelChildrenGate(
             known_roots=known_roots_reader(self._backlog_policy),
-            enforce=enforce_reader(self._config),
             journal=self._log_write_op_row,
         )
+        self._cancel_reason_enforce = cancel_reason_gate.enforce_reader(self._config)
 
         # Task 2624: code-enforced before/after live-task-write self-check.
         # When wired by the bootstrap (post ReconReportState construction —
@@ -1462,9 +1481,10 @@ class TaskInterceptor:
 
         1. Sets the ``_closed`` flag so ``submit_task`` rejects new work.
         2. Cancels and awaits the curator worker task (if running).  Note:
-           queued tickets that have not yet been dequeued remain ``pending``
-           in the store; the next ``start()`` re-parks those that were ever
-           deferred and marks the rest ``failed/server_restart``.  Parked
+           queued and in-flight tickets remain ``pending`` in the store; the
+           next ``start()`` re-parks them ``awaiting_curation`` for the ticket
+           janitor's drain to replay, failing only a ticket past the replay
+           bound (``server_restart_retries_exhausted``).  Parked
            (``awaiting_curation``) rows are untouched.  In-flight callers
            waiting in ``resolve_ticket`` are woken immediately (step 3) so
            they do not hang indefinitely.
@@ -1512,14 +1532,15 @@ class TaskInterceptor:
         Call exactly once after constructing the interceptor and before
         accepting submit_task traffic.  Guarded by an ``_started`` flag so a
         second invocation is a true no-op — without the guard,
-        ``flush_pending_on_startup`` would flip any in-flight tickets (rows
-        submitted by the current run but not yet resolved by the worker) to
-        ``failed/server_restart`` and corrupt their waiters.
+        ``recover_pending_on_startup`` would re-park any in-flight tickets
+        (rows submitted by the current run but not yet resolved by the
+        worker) out from under the worker curating them.
 
-        Performs ``flush_pending_on_startup``: a ``pending`` ticket left from a
-        previous server run is re-parked ``awaiting_curation`` if it was ever
-        deferred and marked ``failed/server_restart`` otherwise, and every
-        parked ticket is made due now for the ticket janitor's next drain.
+        Performs :meth:`TicketStore.recover_pending_on_startup`: a ``pending``
+        ticket left from a previous server run is re-parked
+        ``awaiting_curation`` for replay (or, past the replay bound, failed
+        ``server_restart_retries_exhausted``), and every parked ticket is made
+        due now for the ticket janitor's next drain.
 
         If no ``ticket_store`` is wired in, this is a no-op.
         """
@@ -1528,9 +1549,13 @@ class TaskInterceptor:
         self._started = True
         if self._ticket_store is None:
             return
-        flushed = await self._ticket_store.flush_pending_on_startup()
-        if flushed:
-            logger.warning('start(): flushed %d orphaned pending ticket(s) from prior run', flushed)
+        recovery = await self._ticket_store.recover_pending_on_startup()
+        if recovery.reparked_ids or recovery.failed_ids:
+            logger.warning(
+                'start(): re-parked %d orphaned pending ticket(s) from prior run for replay, '
+                'failed %d as replays exhausted',
+                len(recovery.reparked_ids), len(recovery.failed_ids),
+            )
 
     # ── Status transitions (with targeted reconciliation) ──────────────
 
@@ -1555,6 +1580,7 @@ class TaskInterceptor:
         children: dict | None = None,
         superseded_by: list[int] | None = None,
         co_cancelled: list[int] | None = None,
+        cancel_reason: dict | None = None,
         _cancel_cause: CancelDispositionEntryVariant | None = None,
         _disposition_source: DispositionSource = DispositionSource.CANCELLER,
     ) -> dict:
@@ -1590,9 +1616,12 @@ class TaskInterceptor:
         passed only by ``commit_planning``. ``deferral_gate`` decides them:
         its row-independent checks run once here, before the write lock.
 
-        ``release_holder`` lets a follow-up holder leave ``pending`` for a settled status
-        (:func:`fused_memory.middleware.followup_hold.protected_status`); it is ignored on any
-        other task.
+        ``release_holder`` lets a registered holder leave ``pending`` for a settled status
+        (:func:`fused_memory.middleware.followup_hold.holder_status_verdict`); it is ignored on any
+        other task. It applies to every registered holder: without it the follow-up holder is
+        refused ``followup_holder_protected`` and any other holder ``holder_protected``. Only the
+        follow-up holder's release promotes held follow-ups; another holder's dependents are
+        released by the satisfied edge alone, so only its ``done`` or ``cancelled`` releases them.
 
         Every cancel of a top-level id runs the cancel-children gate
         (middleware/cancel_children_gate.py) under its per-parent lock;
@@ -1601,6 +1630,9 @@ class TaskInterceptor:
         on the child it cancels; ``_disposition_source`` is the source those entries record,
         BACKSTOP from the reconciler's backstop. A comma-separated call carries none of them:
         each id is gated with the batch's other members as its co_cancelled.
+
+        ``cancel_reason`` is the cancel's own reason, applied to every id of a batch;
+        middleware/cancel_reason_gate.py checks it and decides the record the write stamps.
         """
         task_id = task_id.strip()
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
@@ -1620,11 +1652,24 @@ class TaskInterceptor:
             now=datetime.now(UTC),
         )
         if isinstance(deferral_call, deferral_gate.DeferralInvalidRefusal):
-            return await self._journal_deferral_refusal(
+            return await self._journal_gate_refusal(
                 deferral_call,
                 project_root,
                 {'task_id': task_id, 'status': status, 'tag': tag},
                 agent_id,
+            )
+        enforce_reason = self._cancel_reason_enforce()
+        reason = await cancel_reason_gate.corroborate(
+            cancel_reason,
+            task_id=task_id,
+            status=status,
+            superseded_by=superseded_by,
+            read_task=lambda target_id: tm.get_task(target_id, project_root, tag),
+            cause=_cancel_cause,
+        )
+        if isinstance(reason, cancel_reason_gate.ReasonRefusal):
+            return await self._journal_gate_refusal(
+                reason, project_root, {'task_id': task_id, 'status': status, 'tag': tag}, agent_id,
             )
 
         def transition_for(tid: str, pending_since_now: str | None) -> Transition:
@@ -1644,6 +1689,8 @@ class TaskInterceptor:
                     release_holder=release_holder,
                     cancel_plan=plan,
                     cancel_cause=None if plan is None else plan.cause,
+                    cancel_reason=reason,
+                    enforce_reason=enforce_reason,
                 )
 
             return transition
@@ -1681,6 +1728,7 @@ class TaskInterceptor:
                     agent_id=agent_id,
                     transition=transition_for(tid, batch_pending_since),
                     batch_ids=batch_ids,
+                    reason_required=reason is None and enforce_reason,
                 )
                 results.append({'task_id': tid, 'result': per_result})
             all_ok = all(
@@ -1706,6 +1754,7 @@ class TaskInterceptor:
             cause=_cancel_cause,
             source=_disposition_source,
             client_op_id=client_op_id,
+            reason_required=reason is None and enforce_reason,
         )
 
     async def _route_status_change(
@@ -1726,17 +1775,24 @@ class TaskInterceptor:
         source: DispositionSource = DispositionSource.CANCELLER,
         batch_ids: frozenset[int] = frozenset(),
         client_op_id: str | None = None,
+        reason_required: bool = False,
     ) -> dict:
         """One id's status change, single or batch member: a top-level cancel (or any call
         carrying dispositions) runs the cancel-children gate, anything else goes straight on.
-        The outcome is recorded under client_op_id, which a batch member never carries."""
+        The outcome is recorded under client_op_id, which a batch member never carries.
+        reason_required says the call names no reason while the call's one reading of
+        cancel_reason.enforce is on. The gate reads it for a top-level cancel. Any other id goes
+        straight to the transition: the store refuses an id it cannot parse (a dotted one), and
+        plan_stamp refuses a reasonless cancel of one it accepts."""
         carried = (children, superseded_by, co_cancelled)
-        gated = status == TaskStatus.CANCELLED and task_id.isdecimal()
+        cancelling = status == TaskStatus.CANCELLED
+        gated = cancelling and task_id.isdecimal()
         if not gated and all(arg is None for arg in carried):
             result = await transition(None)
             await self._idempotency_record(client_op_id, 'set_task_status', result)
             return result
         request = parse_cancel_request(
+            needs_reason=cancelling and reason_required,
             task_id=task_id,
             status=status,
             project_root=project_root,
@@ -1775,14 +1831,14 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', result)
             return result
 
-    async def _journal_deferral_refusal(
+    async def _journal_gate_refusal(
         self,
-        refusal: deferral_gate.GateRefusal,
+        refusal: JournalledRefusal,
         project_root: str,
         params: dict[str, Any],
         agent_id: str | None,
     ) -> dict:
-        """Journal a deferral refusal as a ``success=False`` row and return its wire dict."""
+        """Journal a gate refusal as a ``success=False`` row and return its wire dict."""
         await self._log_write_op_row(
             'set_task_status',
             project_root,
@@ -1810,6 +1866,8 @@ class TaskInterceptor:
         release_holder: bool = False,
         cancel_plan: CancelPlan | None = None,
         cancel_cause: CancelDispositionEntryVariant | None = None,
+        cancel_reason: CancelReason | None = None,
+        enforce_reason: bool = False,
     ) -> dict:
         """Single-id status transition with all gates + event emission.
 
@@ -1827,6 +1885,8 @@ class TaskInterceptor:
         parent: its verifier runs under the write lock and its superseded_by
         lands with the status. ``cancel_cause`` is the entry a fold/moot stamps
         on this child, merged into its cancel_dispositions in the same write.
+        ``cancel_reason`` is the corroborated reason a transition into cancelled stamps;
+        ``enforce_reason`` is the calling set_task_status's one reading of cancel_reason.enforce.
         """
         tm = await self._ensure_taskmaster()
         project_id = resolve_project_id(project_root)
@@ -2009,7 +2069,7 @@ class TaskInterceptor:
                     case deferral_gate.NoWrite():
                         pass
                     case refusal:
-                        return await self._journal_deferral_refusal(
+                        return await self._journal_gate_refusal(
                             refusal, project_root, _journal_params, agent_id,
                         )
                 if unchanged is None and status == 'done' and done_provenance:
@@ -2048,9 +2108,11 @@ class TaskInterceptor:
                     result=unchanged if unchanged is not None else {'success': True, 'no_op': True, 'task_id': task_id},
                 )
 
-            if (protection := protected_status(before, status, release_holder=release_holder)) is not None:
+            if (verdict := holder_status_verdict(
+                before, status, release_holder=release_holder, markers=self._holder_markers(),
+            )) is not None:
                 return await self._refuse_holder_write(
-                    tm, project_root, holder_id=task_id, protection=protection, attempted_status=status,
+                    tm, project_root, holder_id=task_id, verdict=verdict, attempted_status=status,
                 )
 
             # 2a-pre. Bulk-reset circuit-breaker (task 918, refined task 1016):
@@ -2307,6 +2369,23 @@ class TaskInterceptor:
                 if isinstance(stamps, CancelChildrenInvalid):
                     return stamps.to_error_dict(task_id=task_id)
                 audit_fields['cancel_dispositions'] = stamps
+            reason_record: dict[str, Any] | None = None
+            if status == TaskStatus.CANCELLED:
+                stamp = cancel_reason_gate.plan_stamp(
+                    cancel_reason,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    now=datetime.now(UTC),
+                    enforce=enforce_reason,
+                    stored_metadata=stored_metadata,
+                )
+                if isinstance(stamp, cancel_reason_gate.ReasonRefusal):
+                    return await self._journal_gate_refusal(
+                        stamp, project_root, _journal_params, agent_id,
+                    )
+                if stamp is not None:
+                    reason_record = dict(stamp.record)
+                    audit_fields.update(stamp.audit_fields())
 
             # 2f. The deferral gate runs last, so a refusal's self-correction
             # hint never sends the caller into a gate above that refuses the
@@ -2320,7 +2399,7 @@ class TaskInterceptor:
                 agent_id=agent_id,
             )
             if isinstance(deferral_write, deferral_gate.GateRefusal):
-                return await self._journal_deferral_refusal(
+                return await self._journal_gate_refusal(
                     deferral_write, project_root, _journal_params, agent_id,
                 )
             audit_fields.update(deferral_write.audit_fields)
@@ -2354,6 +2433,11 @@ class TaskInterceptor:
                         audit_fields=audit_fields,
                         clear_keys=deferral_write.clear_keys
                         | gate_stamp_lifecycle.terminal_crossing_clear_keys(
+                            old_status=old_status,
+                            new_status=status,
+                            stored_metadata=stored_metadata,
+                        )
+                        | cancel_reason_gate.exit_clear_keys(
                             old_status=old_status,
                             new_status=status,
                             stored_metadata=stored_metadata,
@@ -2438,6 +2522,8 @@ class TaskInterceptor:
             payload['reopen_from'] = old_status
         payload.update(deferral_write.event_fields)
         result.update(deferral_write.echo)
+        if reason_record is not None and interceptor_write_succeeded(result):
+            result[cancel_reason_gate.REASON_KEY] = reason_record
         event = self._make_event(
             EventType.task_status_changed,
             project_root,
@@ -2471,6 +2557,19 @@ class TaskInterceptor:
                     host_paths=host_paths,
                 ),
                 name=f'host-half-successor-{task_id}',
+            )
+
+        # 5d. Index the files a merged completion landed (PRD
+        # plans/fused-recall-relations-and-routes-prd.md C5), after the status
+        # write and outside _write_lock; a failure is only logged and is left
+        # for scripts/rebuild_task_landed_files.py.
+        if status == 'done' and resolved_provenance is not None and interceptor_write_succeeded(result):
+            await self._run_shielded_post_write(
+                index_merged_completion(
+                    tm, project_root, int(task_id), resolved_provenance,
+                    tag=tag, git_runner=self._git_runner,
+                ),
+                name=f'landed-files-{task_id}',
             )
 
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
@@ -2723,6 +2822,33 @@ class TaskInterceptor:
                         tm, root, held_id, by=PromotionCause.DEPENDENT, ref=dependent, emit=self.hold_emit(root),
                     )
 
+    def _holder_markers(self) -> frozenset[str]:
+        """The holder markers in force, read per call: the follow-up marker and config ``holders.markers``."""
+        if self._config is None:
+            return FOLLOWUP_MARKERS
+        return registered_markers(self._config.holders.markers)
+
+    async def _apply_path_hold(
+        self,
+        tm: TaskBackendProtocol,
+        project_root: str,
+        project_id: str,
+        kwargs: Mapping[str, Any],
+        metadata: object,
+    ) -> dict[str, Any]:
+        """A birth's ``add_task`` arguments under its project's path hold, if one is configured.
+
+        Called under the write lock, after the parent edge and before the follow-up hold, so a
+        :class:`~fused_memory.middleware.path_hold.PathHoldUnavailableError` fails the filing
+        before the follow-up holder can be minted (docs/task-authoring.md §3.4).
+        """
+        rule = None if self._config is None else self._config.holders.path_holds.get(project_id)
+        if rule is None:
+            return dict(kwargs)
+        return await path_hold_kwargs(
+            tm, project_root, project_id, rule, kwargs, metadata, markers=self._holder_markers(),
+        )
+
     def hold_emit(self, project_root: str) -> HoldEmit:
         """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
 
@@ -2894,6 +3020,7 @@ class TaskInterceptor:
                 escalator=self._escalator,
                 usage_gate=self._usage_gate,
                 cost_store=self._cost_store,
+                width_guard=self._width_guard,
             )
             self._curator_construction_error = None
             # Trigger the one-shot backfill check as a background task so the
@@ -4494,11 +4621,11 @@ class TaskInterceptor:
         reads ``pending``.
 
         A cancellation between ``tm.add_task`` and the persist is
-        deliberately not shielded.  The restart sweep marks the ticket
-        ``failed/server_restart``, and a re-submit collides on the
+        deliberately not shielded.  The restart sweep re-parks the ticket
+        for replay, and the replay's create collides on the
         ``candidate_key`` partial UNIQUE index, which
-        :meth:`_dispatch_ticket_decision` resolves ``combined``.  The
-        rationale is decision 9 of
+        :meth:`_dispatch_ticket_decision` resolves ``combined``, as does a
+        re-submit.  The rationale is decision 9 of
         ``plans/review-all-s11-curator-pipeline-prd.md``.
         """
         lock = self._curator_locks.get(project_id)
@@ -4684,10 +4811,10 @@ class TaskInterceptor:
         If ``close()`` cancels the worker while ``tm.add_task`` is already
         mid-flight, the task may be written to ``tasks.json`` but the ticket
         row stays ``pending`` (the worker was interrupted before
-        ``mark_resolved``).  On the next ``start()``, that ticket is marked
-        ``failed/server_restart``.  A re-submit with the same title and files
-        then collides on the ``candidate_key`` index and resolves
-        ``combined`` (decision 9 of
+        ``mark_resolved``).  On the next ``start()``, that ticket is re-parked
+        and the ticket janitor replays it; the replay's create, like a
+        re-submit with the same title and files, collides on the
+        ``candidate_key`` index and resolves ``combined`` (decision 9 of
         ``plans/review-all-s11-curator-pipeline-prd.md``).  A retry that
         changes either is not caught there: supply ``escalation_id`` +
         ``suggestion_hash`` metadata so the R4 gate short-circuits it.
@@ -4894,8 +5021,11 @@ class TaskInterceptor:
         async with self._write_lock(project_id):
             try:
                 parent_kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, normalized_metadata)
+                path_kwargs = await self._apply_path_hold(
+                    tm, project_root, project_id, parent_kwargs, normalized_metadata,
+                )
                 held_kwargs, held_metadata, birth_holder = await hold_birth(
-                    tm, project_root, self._followup_holders, parent_kwargs, normalized_metadata,
+                    tm, project_root, self._followup_holders, path_kwargs, normalized_metadata,
                 )
                 add_result = await tm.add_task(
                     project_root=project_root,
@@ -5180,8 +5310,8 @@ class TaskInterceptor:
         ``submit_task``) so a worker created in the window between
         ``submit_task``'s closed check and ``close()`` completing is never
         left running untracked.  When closed, we simply don't start a new
-        worker; the already-queued ticket will be marked
-        ``failed/server_restart`` by the next ``start()`` call.
+        worker; the next ``start()`` re-parks the already-queued ticket for
+        the ticket janitor to replay.
         """
         if self._ticket_store is None:
             return
@@ -5223,6 +5353,10 @@ class TaskInterceptor:
         candidate would push the batch over the threshold, it is parked as
         ``lookahead_ticket_id`` and processed first in the next cycle (where
         it is re-prepared so its corpus snapshot stays fresh).
+
+        A ticket id is curated at most once per batch: a dead worker's queue
+        can still hold the ids its recovery re-parks and the janitor requeues,
+        so the same id may be queued twice while its row is ``pending``.
 
         Failure handling: an exception escaping the batch is logged, every
         ticket in it is marked ``failed/curator_failed`` (best-effort) and its
@@ -5290,6 +5424,12 @@ class TaskInterceptor:
                             tid = queue.get_nowait()
                         except asyncio.QueueEmpty:
                             break
+                        if tid in batch_ticket_ids:
+                            # A second copy of an id this batch already
+                            # holds: judge it once.  Balance its get() here,
+                            # as for a skipped ticket below.
+                            queue.task_done()
+                            continue
                         prep = await self._prepare_ticket(tid)
                         if prep is None:
                             # Skipped (missing/terminal/bad-json) — queue
@@ -5589,6 +5729,7 @@ class TaskInterceptor:
 
         async with self._write_lock(project_id):
             kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, metadata)
+            kwargs = await self._apply_path_hold(tm, project_root, project_id, kwargs, metadata)
             kwargs, metadata, birth_holder = await hold_birth(
                 tm, project_root, self._followup_holders, kwargs, metadata,
             )
@@ -6650,7 +6791,10 @@ class TaskInterceptor:
                 agent_id=agent_id,
             ):
                 return rejection.to_error_dict()
-            guarded = await _guarded_metadata_write(tm, task_id, project_root, kwargs, before)
+            guarded = await _guarded_metadata_write(
+                tm, task_id, project_root, kwargs, before,
+                guarded_keys=_guarded_metadata_keys(self._holder_markers()),
+            )
             if guarded is not None:
                 if err := _declared_scope_refusal(task_id, guarded):
                     return err
@@ -6662,7 +6806,7 @@ class TaskInterceptor:
                 promotion = await judge_update(
                     tm, project_root, task_id, before,
                     metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
-                    agent_id=agent_id, emit=self.hold_emit(project_root),
+                    agent_id=agent_id, emit=self.hold_emit(project_root), markers=self._holder_markers(),
                 )
             except (HolderEdgeStripRefusedError, PromotionDeferredError) as e:
                 return e.to_error_dict()
@@ -6807,12 +6951,14 @@ class TaskInterceptor:
         project_root: str,
         guarded: '_GuardedMetadataWrite',
     ) -> dict[str, Any] | None:
-        """The refusal for an update that would ungate the follow-up holder; called under the write lock."""
-        protection = protected_update(guarded.stored, guarded.payload, replace=guarded.replace)
-        if protection is None:
+        """The refusal for an update that would ungate a registered holder; called under the write lock."""
+        verdict = holder_update_verdict(
+            guarded.stored, guarded.payload, replace=guarded.replace, markers=self._holder_markers(),
+        )
+        if verdict is None:
             return None
         return await self._refuse_holder_write(
-            tm, project_root, holder_id=task_id, protection=protection, attempted_status=None,
+            tm, project_root, holder_id=task_id, verdict=verdict, attempted_status=None,
         )
 
     async def _refuse_holder_write(
@@ -6821,14 +6967,12 @@ class TaskInterceptor:
         project_root: str,
         *,
         holder_id: str,
-        protection: HolderProtection,
+        verdict: HolderVerdict,
         attempted_status: str | None,
     ) -> dict[str, Any]:
-        """Journal a refused write on the follow-up holder and return its wire dict."""
-        error = await protection_refusal(tm, project_root, holder_id, protection, attempted_status)
-        await self._journal(self._make_event(
-            EventType.followup_holder_protected, project_root, error.event_payload(),
-        ))
+        """Journal a refused write on a registered holder, as *verdict*'s kind, and return its wire dict."""
+        error = await protection_refusal(tm, project_root, holder_id, verdict, attempted_status)
+        await self._journal(self._make_event(error.EVENT, project_root, error.event_payload()))
         return error.to_error_dict()
 
     async def _with_bounded_audit_trail(
@@ -7107,9 +7251,14 @@ class TaskInterceptor:
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
         fields: Sequence[str] | None = None,
+        *,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> dict:
         tm = await self._ensure_taskmaster()
-        return dict(await tm.get_tasks(project_root, tag, statuses=statuses, fields=fields))
+        return dict(await tm.get_tasks(
+            project_root, tag, statuses=statuses, fields=fields, ids=ids, order_by=order_by,
+        ))
 
     async def get_task_page(
         self, project_root: str, tag: str | None = None,
@@ -7118,10 +7267,13 @@ class TaskInterceptor:
         *,
         limit: int,
         offset: int,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
         tm = await self._ensure_taskmaster()
         return await tm.get_task_page(
             project_root, tag, statuses=statuses, fields=fields, limit=limit, offset=offset,
+            ids=ids, order_by=order_by,
         )
 
     async def get_statuses(
@@ -7164,6 +7316,13 @@ class TaskInterceptor:
         """Pure read of the backend's task facts; no events, no journal entry."""
         tm = await self._ensure_taskmaster()
         return await tm.get_task_facts(ids, project_root)
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """Pure read of the backend's landed-files index (PRD C5); no events, no journal entry."""
+        tm = await self._ensure_taskmaster()
+        return await tm.find_tasks_by_landed_files(project_root, query)
 
     async def get_statuses_fresh(
         self,
@@ -7663,7 +7822,9 @@ async def _repair_done_provenance_same_status(
     }
 
 
-_GUARDED_METADATA_KEYS = frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *HOLDER_GATE_KEYS})
+def _guarded_metadata_keys(markers: frozenset[str]) -> frozenset[str]:
+    """The metadata keys some ``update_task`` guard judges, under the holder *markers* in force."""
+    return frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *holder_gate_keys(markers)})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7681,18 +7842,20 @@ async def _guarded_metadata_write(
     project_root: str,
     kwargs: Mapping[str, Any],
     before: dict[str, Any] | None,
+    *,
+    guarded_keys: frozenset[str],
 ) -> _GuardedMetadataWrite | None:
     """The write every metadata guard of ``update_task`` judges; None when none of them could refuse it.
 
-    Called under the write lock. The stored row is read once, only when the payload names a
-    guarded key or replaces the whole blob, and a row read earlier in the call is reused.
+    Called under the write lock. The stored row is read once, only when the payload names one of
+    *guarded_keys* or replaces the whole blob, and a row read earlier in the call is reused.
     """
     raw = kwargs.get('metadata')
     payload = None if raw is None else coerce_task_metadata(raw)
     if payload is None:
         return None
     replace = kwargs.get('metadata_mode') == 'replace'
-    if not replace and _GUARDED_METADATA_KEYS.isdisjoint(payload):
+    if not replace and guarded_keys.isdisjoint(payload):
         return None
     row = before if before is not None else await tm.get_task(task_id, project_root, kwargs.get('tag'))
     return _GuardedMetadataWrite(payload=payload, replace=replace, stored=row.get('metadata'))

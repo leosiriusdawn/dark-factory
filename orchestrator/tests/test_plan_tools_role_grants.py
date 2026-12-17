@@ -15,11 +15,19 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from orchestrator import mcp_lifecycle
-from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, ROLES, SIMPLE_TASK
+from orchestrator.agents.roles import (
+    ARCHITECT,
+    DEBUGGER,
+    IMPLEMENTER,
+    LEAF_OWNER,
+    ROLES,
+    SIMPLE_TASK,
+)
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
 from orchestrator.workflow import compose_invocation_mcp_config
 
+_DECLARATION_TOOLS = frozenset({'declare_not_reproducible', 'declare_withdrawn', 'retire_defect_test'})
 _DEVIATION_ARGS = {
     'step_id': 'step-1', 'kind': 'wrong_inference', 'observed': 'o', 'expected': 'e',
     'action_taken': 'a',
@@ -170,7 +178,7 @@ def test_the_launcher_always_appends_the_marker_then_sorted_grant_pairs_after_th
     assert granted['args'] == [*plain['args'], '--grant', 'a', '--grant', 'b']
 
 
-_PLAN_TOOLS_ROLES = [ARCHITECT, IMPLEMENTER, DEBUGGER, SIMPLE_TASK]
+_PLAN_TOOLS_ROLES = [ARCHITECT, IMPLEMENTER, DEBUGGER, SIMPLE_TASK, LEAF_OWNER]
 _DEVIATION_RECORDERS = frozenset({IMPLEMENTER.name, DEBUGGER.name})
 
 
@@ -187,27 +195,40 @@ def test_the_plan_tools_family_is_exactly_the_roles_tested_here():
             ARCHITECT,
             {
                 'create_plan', 'add_plan_step', 'confirm_plan', 'supersede_design_decision',
-                'record_premise_correction',
+                'record_premise_correction', *_DECLARATION_TOOLS,
             },
             {'mark_step_done', 'record_step_deviation', 'close_grant_step_unchanged'}, id='architect',
         ),
         pytest.param(
             IMPLEMENTER,
             {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file', 'close_grant_step_unchanged'},
-            {'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction'},
+            {
+                'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction',
+                *_DECLARATION_TOOLS,
+            },
             id='implementer',
         ),
         pytest.param(
             DEBUGGER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
             {
                 'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction',
-                'close_grant_step_unchanged',
+                'close_grant_step_unchanged', *_DECLARATION_TOOLS,
             },
             id='debugger',
         ),
         pytest.param(
-            SIMPLE_TASK, {'create_plan', 'confirm_plan', 'mark_step_done', 'supersede_design_decision'},
+            SIMPLE_TASK,
+            {'create_plan', 'confirm_plan', 'mark_step_done', 'supersede_design_decision', *_DECLARATION_TOOLS},
             {'record_step_deviation', 'record_premise_correction'}, id='simple_task',
+        ),
+        pytest.param(
+            LEAF_OWNER,
+            {
+                'create_plan', 'confirm_plan', 'update_plan_metadata', 'mark_step_done',
+                'mark_step_committed', 'supersede_design_decision', *_DECLARATION_TOOLS,
+            },
+            {'record_step_deviation', 'record_premise_correction', 'report_missing_plan_file'},
+            id='leaf_owner',
         ),
     ],
 )

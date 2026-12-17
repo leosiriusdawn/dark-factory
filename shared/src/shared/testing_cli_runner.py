@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 
 if TYPE_CHECKING:
     import pytest

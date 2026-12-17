@@ -437,36 +437,17 @@ async def _drive_caphit_record_to_capped(record: dict) -> None:
 
     Uses a 2-account gate so the retry loop can complete: the first
     (scripted) invocation delivers the corpus record's cap output on
-    account[0]. ``UsageGate.detect_cap_hit`` -- the real, non-heuristic
-    recognizer this drive means to exercise -- is hardcoded to
-    ``strict_confirm=True`` regardless of the record's own strict_confirm
-    field (usage_gate.py:795). When the record is ALSO recognized under
-    that hardcoded regime, ``cap_result.cost_usd`` is forced non-zero so
-    the zero-cost/near-instant heuristic net (cli_invoke.py:1030) cannot
-    fire -- without this, every corpus record's untouched
-    turns=0/cost_usd=0.0/duration_ms=0 defaults would trip that fallback
-    net regardless of whether detect_cap_hit's string matcher actually
-    recognized the record, silently masking a real classifier regression
-    behind the same CAPPED end state. The sole exception is
-    claude_toggle_strict_false_cap, whose cap text is recognized ONLY
-    under strict_confirm=False and therefore legitimately depends on the
-    heuristic net; it is left at the corpus's zero-cost defaults so it
-    keeps exercising that fallback path on purpose. Either way, the loop
-    then fails over to account[1], whose scripted OK result ends the
-    retry.
+    account[0], the slot's one classification (``strict_confirm=True``, the
+    only regime for a dispatched attempt, S20 C1) caps it, and the loop fails
+    over to account[1], whose scripted OK result ends the retry.  There is no
+    heuristic net to mask a classifier regression (S20 η, D3): a record the
+    strict classifier does not recognise is returned instead, which
+    TestB3StrictFalseOnlyCapIsReturned pins.
     """
     gate = make_boundary_gate(['acct-0', 'acct-1'])
     capped_acct = gate._accounts[0]
     backend = record.get('backend', 'claude')
     cap_result = agent_result_from_record(record)
-
-    recognized_by_detect_cap_hit = isinstance(
-        classify_invocation(cap_result, strict_confirm=True, backend=backend),
-        CapHit,
-    )
-    if recognized_by_detect_cap_hit:
-        cap_result.cost_usd = 0.01  # blocks the heuristic net -- see docstring
-
     ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
 
     with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
@@ -484,7 +465,20 @@ async def _drive_caphit_record_to_capped(record: dict) -> None:
     )
 
 
+def _is_strict_cap(record: dict) -> bool:
+    return isinstance(
+        classify_invocation(
+            agent_result_from_record(record),
+            strict_confirm=True,
+            backend=record.get('backend', 'claude'),
+        ),
+        CapHit,
+    )
+
+
 _CLAUDE_CAP_HIT_RECORDS = [r for r in _CAP_HIT_RECORDS if r.get('backend', 'claude') == 'claude']
+_STRICT_CLAUDE_CAP_HIT_RECORDS = [r for r in _CLAUDE_CAP_HIT_RECORDS if _is_strict_cap(r)]
+_STRICT_FALSE_ONLY_CAP_HIT_RECORDS = [r for r in _CLAUDE_CAP_HIT_RECORDS if not _is_strict_cap(r)]
 _BACKEND_WINDOW_CAP_HIT_RECORDS = [
     r for r in _CAP_HIT_RECORDS if r.get('backend') in ('codex', 'gemini')
 ]
@@ -498,16 +492,60 @@ def test_b3_cap_hit_partition_covers_every_record():
     )
 
 
+def test_b3_strict_false_only_records_are_the_known_toggle():
+    """Only the strict_confirm=False toggle row escapes the strict classifier."""
+    assert [r['id'] for r in _STRICT_FALSE_ONLY_CAP_HIT_RECORDS] == [
+        'claude_toggle_strict_false_cap',
+    ]
+
+
 @pytest.mark.asyncio
 class TestB3CapHitDrivesAccountCapped:
-    """Consumer side (two-way): every claude CapHit corpus record, replayed
-    through the fake-CLI harness, transitions the selected account to CAPPED."""
+    """Consumer side (two-way): every claude CapHit corpus record the strict
+    classifier recognises, replayed through the fake-CLI harness, transitions
+    the selected account to CAPPED."""
 
     @pytest.mark.parametrize(
-        'record', _CLAUDE_CAP_HIT_RECORDS, ids=[r['id'] for r in _CLAUDE_CAP_HIT_RECORDS],
+        'record',
+        _STRICT_CLAUDE_CAP_HIT_RECORDS,
+        ids=[r['id'] for r in _STRICT_CLAUDE_CAP_HIT_RECORDS],
     )
     async def test_cap_hit_record_drives_account_to_capped(self, record):
         await _drive_caphit_record_to_capped(record)
+
+
+@pytest.mark.asyncio
+class TestB3StrictFalseOnlyCapIsReturned:
+    """A cap text recognised ONLY under strict_confirm=False is not a cap for a
+    dispatched attempt (S20 C1: strict_confirm=True is its only regime).
+
+    Before S20 η the zero-cost heuristic net turned this record into a
+    synthetic cap; with the net deleted (D3) the failure is returned after one
+    dispatch and the account stays in service.
+    """
+
+    @pytest.mark.parametrize(
+        'record',
+        _STRICT_FALSE_ONLY_CAP_HIT_RECORDS,
+        ids=[r['id'] for r in _STRICT_FALSE_ONLY_CAP_HIT_RECORDS],
+    )
+    async def test_the_failure_is_returned_and_the_account_stays_available(self, record):
+        gate = make_boundary_gate(['acct-0', 'acct-1'])
+        cli = scripted_cli(
+            agent_result_from_record(record),
+            AgentResult(success=True, output='done', cost_usd=0.01),
+        )
+
+        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
+            result = await invoke_with_cap_retry(
+                gate, f'B3[{record["id"]}]', invoke_fn=cli, prompt='hi',
+            )
+
+        assert result.success is False
+        assert len(cli.calls) == 1
+        mock_sleep.assert_not_awaited()
+        assert gate._accounts[0].phase == AccountPhase.AVAILABLE
+        assert gate.capped_account_names == ()
 
 
 @pytest.mark.asyncio

@@ -334,9 +334,13 @@ and `effect`: `tests_counted`, `episodes_started`,
 `episodes_extended`, `episodes_ended`, `threshold_reached`, `stale_heads`,
 `no_decision`, `tasks_filed`, `escalations_raised`, `debts_offered` (the tests
 this pass put on the flake ledger's due list, each with its trigger, `cleared`
-or `recovered`, and the head of its evidence) and `debts_undecided` (the cleared
+or `recovered`, and the head of its evidence), `debts_undecided` (the cleared
 tests it did not offer because their covering fix task's status could not be
-read; the orchestrator log names each at ERROR). `effect` is `null` while
+read; the orchestrator log names each at ERROR) and `debts_starved` (the cleared
+or recovered tests it did not offer because every run they failed in was a
+test-harness timeout in a window the lane was starved of CPU; each run block's
+`pressure` holds that window's reading, and the log names each test at INFO;
+`plans/offline-lane-red-path-prd.md` D6, amended by task 12679). `effect` is `null` while
 a pass is still running, and stays `null` if the pass was cut short (it is
 written after the engine observes).
 
@@ -405,7 +409,7 @@ after 14 days without a write.
 
 #### Outages and the flake ledger
 
-**Outages.** A command may declare `outage_probe`; dark-factory's `qdrant-integration` runs `python scripts/lane_dependency_probe.py` in `fused-memory/`. After a red detection run the lane runs the probe once, at normal priority, bounded by `outage_probe_timeout_secs` (180). If it exits 0 the red goes on to the confirm as usual. If it exits 75 with a first stdout line `<dependency>: <reason>`, the pass is an outage: no confirm, no fix task and no ledger row, and each held episode gets `had_outage_pass: true`. The lane then opens one `infra_issue` level-1 escalation on the command's sentinel, naming the dependency and the pass directory, and amends it only when the probe's answer changes. While the command's `last_probe_result` reads `outage`, the lane re-runs the probe alone every `recheck_secs` on its idle poll, and held reds are not rechecked. When the probe exits 0, the lane resolves its own record and any level-2 whose only member it is (a level-2 with other members is amended instead), then runs the command again. The lane also closes the outage record when the probe turns broken, or when the probe or the command is removed or disabled. You do not need to close it. If you resolve it while the dependency is still down, the lane opens nothing until the next red pass whose probe fails. Any other probe result is a broken probe: another exit code, 75 with no line, a crash, or the timeout. The red is then handled as if no probe were declared, and a second `infra_issue` record says the probe is broken until a probe next exits 0, or 75 with a name. To run the probe by hand: `cd fused-memory && python scripts/lane_dependency_probe.py; echo $?`. Name dependencies (`qdrant falkordb embedder chat-model`) to check only those. Exit 75 means "this dependency is not usable", and the printed line names it. Any other non-zero exit is a defect in the probe. The command's record in `offline_lane_episodes.json` carries `last_probe_result` (the probe object), `last_probe_at`, `outage_escalation_id` and `probe_broken_escalation_id`.
+**Outages.** A command may declare `outage_probe`; dark-factory's `qdrant-integration` runs `python scripts/lane_dependency_probe.py` in `fused-memory/`. After a red detection run the lane runs the probe once, at normal priority, bounded by `outage_probe_timeout_secs` (180). If it exits 0 the red goes on to the confirm as usual. If it exits 75 with a first stdout line `<dependency>: <reason>`, the pass is an outage: no confirm, no fix task and no ledger row, and each held episode gets `had_outage_pass: true`. The lane then opens one `infra_issue` level-1 escalation on the command's sentinel, naming the dependency and the pass directory, and amends it only when the probe's answer changes. While the command's `last_probe_result` reads `outage`, the lane re-runs the probe alone every `recheck_secs` on its idle poll, and held reds are not rechecked. When the probe exits 0, the lane resolves its own record and any level-2 whose only member it is (a level-2 with other members is amended instead), then runs the command again. The lane also closes the outage record when the probe turns broken, or when the probe or the command is removed or disabled. You do not need to close it. If you resolve it while the dependency is still down, the lane opens nothing until the next red pass whose probe fails. Any other probe result is a broken probe: another exit code, 75 with no line, a crash, or the timeout. The red is then handled as if no probe were declared, and a second `infra_issue` record says the probe is broken until a probe next exits 0, or 75 with a name. To run the probe by hand: `cd fused-memory && python scripts/lane_dependency_probe.py; echo $?`. Name dependencies (`qdrant falkordb embedder chat-model claude-proxy write-triage-judge`) to check only those; a lasting outage of the write-triage judge's route (the ChatGPT-plan proxy) is reported as `write-triage-judge`. Exit 75 means "this dependency is not usable", and the printed line names it. Any other non-zero exit is a defect in the probe. The command's record in `offline_lane_episodes.json` carries `last_probe_result` (the probe object), `last_probe_at`, `outage_escalation_id` and `probe_broken_escalation_id`.
 
 **The flake ledger.** The lane's rows are read by call site with `orchestrator flake-ledger` (see *Reading the flake ledger*), listed under `offline_lane`, apart from the merge gate's; the de-flake task a lane debt opened is found by its metadata (`flake_debt_call_site: offline_lane`, `flake_debt_trigger: cleared` or `recovered`, `flake_debt_command: <command>`), for example with `find_tasks_by_metadata`. Every non-outage red pass writes one row per test it examined, at the pass's head and start. A cleared test, or a held red that failed and passed at one head with no fix task filed, owes flake debt, and the ledger's drain files its de-flake task; a cleared test that an open or deferred fix task covers owes none. When a fix task is filed for a test that owes debt, its details name the live de-flake owner under `Live de-flake owners:`.
 
@@ -466,20 +470,41 @@ under heavy concurrent verify load the store can miss legs. That covers:
   `task_verify_dispatch`'s local path), stage `task`;
 - local merge verifies through `verify_runner.py::LocalRunner` under
   `merge_verify_breadth: full`, the remote cross-check's local trust anchor
-  included, stage `merge`.
+  included, stage `merge`;
+- remote verifies, under the remote runner's own configured name (task
+  12335). The runner host ships each junit leg's per-test outcomes back in
+  the verdict (`VerifyResult.leg_outcomes`), and the dispatcher's
+  `verify_runner.py::RemoteRunner` records every verdict it parses, a
+  no-verdict included, whenever the dispatch has an archive target: task
+  verifies from `task_verify_dispatch`, merge verifies from the merge pool,
+  and host preflights (stage `merge`, `task_id` `preflight`). The drift
+  probes and the verdict-parity harness pass no archive and record nothing.
+  A verify whose legs wrote no junit report (lint or type only, a test
+  command that is not a structured pytest, such as reify's `verify.sh`, or
+  a leg killed before it wrote its report) records nothing, quietly, as a
+  local one does. A host that predates task 12335, or whose junit reports
+  were written and none parsed, ships no outcomes: its verdict stands, its
+  run key has no `verify_run` row, and the dispatcher logs one WARNING.
 
-Nothing else writes rows yet: remote and laptop runners (and so host
-preflights, which dispatch only to remote runners), on-main probes, the
-history leg (`merge_lane/history_leg.py`), the merge-lane gates that call
+Nothing else writes rows yet: on-main probes, the history leg
+(`merge_lane/history_leg.py`), the merge-lane gates that call
 `run_verification` directly, and the CLI `verify-merge` path. Their absence
-from the store is not evidence a verify did not run. Every row's `runner` is
-`local` today.
+from the store is not evidence a verify did not run.
+
+**The wire cost.** A passing or skipped case crosses as a `[node id,
+seconds]` pair, a failure or error as a full row with its exception type and
+first-line message. That is about 140 bytes a case, mostly the node id,
+measured on archived reports on 2026-12-13: 6.9 MB for the largest
+orchestrator merge leg (49,153 cases, whose gzipped junit is 1.0 MB), 0.48 MB
+for a 3,477-case task-role orchestrator leg, and 0.23 MB for the median
+task-role leg (1,280 cases). The dispatcher parses the verdict and writes its
+rows off the event loop, then drops the outcomes from the result it returns.
 
 **Tables and keys.**
 
 | Table | One row per | Key |
 |---|---|---|
-| `verify_run` | recorded verify run: `stage`, `runner`, `task_id`, `attempt` (1 for a merge verify), `sha` (the worktree HEAD), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `recorded_at` (its first leg) | `run_key` (unique), `id` |
+| `verify_run` | recorded verify run: `stage`, `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
 | `test_file` | test file, repo-relative path | `id`; `path` unique |
 | `test_node` | test, repo-relative pytest node id, its `file` and `function` (the node id without its `[param]` suffix) | `id`; `node_id` unique |
 | `test_day` | test × UTC day × stage × runner × leg, with summed counters | `(test, day, stage, runner, leg)` |
@@ -489,6 +514,27 @@ from the store is not evidence a verify did not run. Every row's `runner` is
 `leg` is the leg's module prefix (`orchestrator`, `tests/scripts`, …), or
 `__global__` for a leg with none. `segment` is the segment label of a
 segmented leg, NULL otherwise. Every timestamp is UTC ISO-8601.
+
+**Why a run ran where it ran.** `verify_run.dispatch_reason` is in its
+dispatcher's own vocabulary (task 12335):
+
+- Task stage: `task_verify_dispatch.py::DispatchReason`. `remote` is the
+  remote run; a local run carries why it ran locally (`not_eligible`,
+  `no_host`, `local_granted_first`, `dirty_tree`, `runner_unavailable`, …),
+  and a parity re-run of a remote verdict is `cross_check` or `red_confirm`.
+  NULL under `verify_task_host_policy: local`.
+- Merge stage: `merge_verify_facts.py::RunnerReason`. A remote run carries
+  its dispatch's reason (`prefer_remote_free`, `retry_held_host`, …), and the
+  land-time local trust anchor that re-verifies a remote green is
+  `cross_check`. NULL on a primary local merge run, whose `merge_verify` row
+  carries `runner_reason` under the same `run_key`, and on a host preflight.
+
+So a cross-checked verdict is two runs at one `sha`: the remote one and a
+`local` one with reason `cross_check`. To count each verdict once, leave the
+re-runs out of joins on `verify_run`, `test_file_run` and `test_non_passing`
+with `(r.dispatch_reason IS NULL OR r.dispatch_reason NOT IN ('cross_check',
+'red_confirm'))`. `test_day` has no run column, so its per-day aggregate
+cannot be split by reason: its `local` rows include the re-runs.
 
 **Counters.** `executions` counts every testcase, skips included; `failures`,
 `errors` and `skips` count those outcomes; `seconds` sums junit time (setup,
@@ -512,14 +558,18 @@ as `run_key`, and in `workflow_verify` and `merge_verify` event data as
 `run_key`. The key is None exactly when the run was not eligible to record
 (no `archive_root` or no `task_id`). A key with no `verify_run` row means no
 leg reached the store: no report was written (no attempt id, `scoped` merge
-breadth, a killed leg), it did not parse, or the write failed. The key is off
-the remote wire, so a remote verdict's events carry None. A task-role red
-emits no `workflow_verify` row, so for it the archived plan's `run_key` is the
-join to the store.
+breadth, a killed leg, a host that ships no outcomes), it did not parse, or
+the write failed. The dispatcher mints a remote run's key, so the key never
+crosses the wire and the remote verdict's events carry it; a remote
+no-verdict's archived `no-verdict` record carries it too. A task-role red
+is recorded as a `task_verify_red` event carrying its `run_key`, which is its
+join to the store (see "Red task verifies and the green that follows"). A
+remote run archives no plan: join it by `task_id`, `attempt` and `sha`.
 
 **The queries.** Read them through the API
 (`verify_outcome_store.node_totals`, `file_last_runs`, `file_run_totals`,
-`non_passing`, and `run_identity` for one run key), or read-only from a shell
+`non_passing`, and, for one run key, `run_identity` and `failing_node_ids`),
+or read-only from a shell
 at the main checkout:
 
 ```bash
@@ -562,9 +612,66 @@ WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
 `test_day` at most about 190-250k rows a day, `test_file_run` about 50k,
 `test_non_passing` about 30, `verify_run` about 7.5k a month. That is about
 0.4-0.5 GB a month for local runs alone, and up to about 1.2-1.5 GB a month
-once remote runners record. Nothing prunes the store yet: the verify-logs cap
-and `verify.py::_prune_archive` do not touch it, and its retention policy is
-task 13392.
+with remote runners recording. Nothing prunes the store yet: the verify-logs
+cap and `verify.py::_prune_archive` do not touch it, and its retention policy
+is task 13392.
+
+### Red task verifies and the green that follows
+
+`workflow_verify` stays green-only at the implement site. An implement-phase
+red is recorded as its own `task_verify_red` event instead, and the next green
+is linked back to it by a `task_verify_green_after_red` event. Both are keyed by
+`task_id`, carry `phase='verify'`, and are emitted by `TaskWorkflow`. Their data
+is built in `orchestrator/src/orchestrator/task_verify_reds.py`. Every reader of
+`workflow_verify` selects that literal type, so the two siblings change no
+existing reader. The pre-merge re-verify still writes its own red
+`workflow_verify` row, with `site='pre_merge'`.
+
+`task_verify_red` (`TaskVerifyRed.event_data`) carries `attempt`, `sha` (the
+HEAD verified), `base_sha` (that HEAD's fork point from main), `runner`,
+`duration_ms`, `category`, `run_key` and the failing fields. `attempt` is the
+attempt id the verify ran under, the one its archive and `verify_run.attempt`
+carry. It repeats across reds retried inside the infra window and across a
+stale-base re-verify, and restarts at 1 on every pass through VERIFY, so
+`(task_id, attempt, sha)` can match several reds: join on the event id, or on
+`run_key` for the store. Every returned red is recorded, including an
+infrastructure red retried inside the in-process infra window. A raised
+`VerifyInfraError` produced no verdict and is not recorded.
+
+The failing ids are read from the per-test outcome store by `run_key`
+(`verify_outcome_store.failing_node_ids`), once the verdict has returned. That
+read relies on the leg's outcome write finishing before the verdict is handed
+back, as it does today: `verify.py::run_verification` awaits each local leg's
+write, and `verify_runner.py::RemoteRunner._recorded` awaits a remote
+verdict's. A change that moves that write off the verdict's wait (task 13393)
+must keep this read after it, or move the read. `failing_test_count` is the
+exact number of distinct failing or erroring node ids the store recorded for
+the run. A leg whose write was lost (see "What writes it" above) is missing
+from it.
+`failing_test_ids` holds those ids sorted and cut to 100 (`FAILING_TEST_IDS_CAP`).
+`failing_test_files` holds the distinct files of all the ids, not only of the
+kept ones, under the same cap. All three are null when no leg of the verdict
+reached the store: an infrastructure red, a non-pytest leg, or a verdict with
+no `run_key`.
+
+`task_verify_green_after_red` (`GreenAfterRed.event_data`) carries
+`green_event_id` (the green `workflow_verify` row), `red_event_id`, `red_sha`,
+`green_sha` and `changed_files`. It names the task's newest `task_verify_red`
+older than the green, across dispatches. When another implement-site green
+`workflow_verify` row lies between that red and this green, the green followed
+a green and no link is written. No link is written either when the task's
+`workflow_verify` rows cannot be read, so no green can be ruled out in between.
+A green with no link row therefore followed no red, unless its link could not
+be written, which logs a WARNING.
+`changed_files` is the red-to-green diff, restricted to files that either tip
+changed against its own merge base with main. Files a rebase brought in from
+main are left out. It is split into `failing_test_files` (the red's failing
+test files), `other_test_files` (other test-tree paths:
+`task_verify_reds.py::is_test_path`) and `non_test_files`, each sorted. It is
+null when a sha or merge base is unknown, or when a diff fails.
+
+Recording never fails a verify: an emit or read that raises logs a WARNING,
+and the verdict stands unrecorded.
 
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 
@@ -1502,8 +1609,9 @@ check instead of a browser tab. The budgets live in one table,
   entry: the verify lane compares the table against the merge base and
   refuses that. The table's `_README` states the headroom convention.
 - **Exemptions are for templated routes only**, each with a reason. Today
-  that is one route, the per-task prose route. Every literal GET route
-  under `/api/v2/dashboard/` must carry an entry.
+  that is two routes, the per-task prose route and the per-escalation record
+  route. Every literal GET route under `/api/v2/dashboard/` must carry an
+  entry.
 
 There are two enforcement points:
 
@@ -1719,12 +1827,25 @@ would leave the task stranded until a human resolved the alarm. The role is in
 L2 over the record stays under the sentinel too. The first line of `detail` is
 the slot's `Culprit:` line, the same shape as a `workflow_slot_wedged` L1. The
 detector only escalates: it never cancels, re-pends or pins the task, which may
-hold uncommitted work. It resolves its own record when the task writes an event
+hold uncommitted work. A separate service acts on the same measurement once the
+silence runs on past a further grace: see §"Reclaiming an idle workflow"
+below. It resolves its own record when the task writes an event
 or leaves its slot, then discharges any L2 that wraps only settled progress-age
 records, so a shared fleet-cluster L2 closes when its last member task recovers
 (the rule is in `orchestrator/src/orchestrator/sentinel_alarm_wrappers.py`).
 If the condition still holds after a human resolves the
 record, the next pass files a fresh one.
+
+**Ruling on the record.** The record carries `target_task_id`, the real task
+(task 14098). A `restart` or `abandon` ruled on it, or on an L2 over it, acts
+on that task: it re-pends or cancels the task, then soft-cancels its live
+workflow. A `park` is refused with `park_on_sentinel_subject`, because a record
+under a sentinel cannot hold its task; defer the task instead. A record filed
+before task 14098 has no `target_task_id`, and `resolve_issue` refuses
+`restart` or `abandon` on it with `ruling_names_no_task`. Close it with
+`close_only`; while the task stays silent, the detector files a fresh record
+that carries the target. The rule is
+`escalation/src/escalation/ruling_target.py::ruling_target`.
 
 **Unreadable store.** The service reads runs.db through
 `orchestrator/src/orchestrator/strict_event_reads.py::latest_task_event`, which
@@ -1742,6 +1863,76 @@ Together with the three thresholds it is green-tier: reload it with
 (default 900) is read once, when the service is registered, so changing it
 needs a restart.
 
+### Reclaiming an idle workflow (`idle-workflow-reaper`, `evict_workflow`, task 5153)
+
+A workflow that stays registered and `in-progress` while it records nothing
+holds its slot and module locks until a restart: no older reaper sees it. The
+`idle-workflow-reaper` background service (every 15 minutes, registered right
+after `progress-age`) reclaims it. It reads the same progress age as the
+detector above, and evicts a slot once that age passes the slot's phase
+threshold plus `idle_workflow_reaper.evict_grace_secs` (default 6h). With the
+default thresholds that is 12h in `escalated`, 18h in agent phases and 78h in
+`verify`/`merge`/`merge-deferred`. So the `workflow_progress_stalled` alarm has
+been open for the whole grace before anything is evicted. Why it exists, and
+why it reuses that measurement: the module docstring of
+`orchestrator/src/orchestrator/idle_workflow_reaper.py`.
+
+**What an eviction does.** `orchestrator/src/orchestrator/harness.py::Harness.evict_workflow`
+acts only on a live workflow whose row reads exactly `in-progress`. It writes
+the target status first (`pending` to re-dispatch, or `infra-hold` to park),
+then soft-cancels the workflow. If the slot has not ended after
+`soft_cancel_grace_secs` it hard-cancels, and if it still has not ended after
+`hard_cancel_grace_secs` it force-releases the slot, module locks and warm
+lane. It never writes a terminal status, and emits one
+`workflow_evicted` event per eviction, whose `cause` field separates reaper
+evictions (`idle_eviction`) from operator ones (`operator_eviction`).
+
+**Exemptions.** The reaper leaves a slot alone, however silent, when:
+
+- the task's current attempt is sealed (a live merge request, or a merge-entry
+  wait with every edge in order);
+- the task is in phase `merge` and waits on a live attempt it is built on, a
+  wait that time alone never ends;
+- a pending escalation of the task can only be disposed of by a human
+  (`escalation/src/escalation/pins.py::needs_human`). A steward wait alone does
+  not exempt it.
+
+It also evicts nothing while the fleet's usage pause holds, and ages restart
+from the first pass after the pause ends. Nor does it evict when runs.db is
+unreadable or the escalation queue cannot be read.
+
+**Retry once, then hold.** The first idle eviction of a task re-pends it. The
+next (after `retries_before_hold` of them, default 1) parks it on `infra-hold`
+and files one `workflow_slot_wedged` L1 on the real task id, deduped on an open
+L1 of that category. That L1 is filed as soon as the row is written, before the
+slot is cleared, so a stop mid-eviction cannot leave the row held with nothing
+to release it. An eviction that had to force-release the slot files that
+L1 too. To release a held task, resolve that L1: resolution re-pends an
+infra-held task. The count is kept in memory, so a restart starts it again.
+
+**Knobs.** `idle_workflow_reaper.enabled` (the kill switch),
+`evict_grace_secs`, `soft_cancel_grace_secs`, `hard_cancel_grace_secs` and
+`retries_before_hold` are all green-tier and read on every pass, so
+`mcp__escalation__reload_config` applies them with no restart. They have code
+defaults only.
+
+**Operator eviction.** `mcp__escalation__evict_workflow(task_id, reason,
+target='pending')` runs the same eviction now, without a fleet restart. It is
+the restart-free way to unwedge a saturated fleet, one held slot at a time.
+Pass `target='infra-hold'` to park the task instead of re-dispatching it.
+`reason` is required and lands on the event. The answer names the stage that
+cleared the slot (`cleared_by`), the released modules, and the culprit await.
+When nothing was done it names a `refusal` instead: `no_live_workflow`,
+`status_not_in_progress`, `status_write_rejected` or `invalid_target`. Unlike
+`release_workflow`, which soft-cancels and parks the task `blocked` for a
+human takeover, this re-pends or holds it. No reconciliation stage may call it.
+
+The operator path applies none of the reaper's exemptions above. It will evict
+a task whose attempt is sealed, for example one with a live merge request, and
+that merge can still land after the row reads `pending`. Before evicting a task
+in the merge phase, check `mcp__escalation__get_merge_queue` and
+`mcp__escalation__get_task_runtime_state`.
+
 ### Useful MCP reads
 
 These are read-only and safe to call at any time from an interactive
@@ -1754,7 +1945,7 @@ session:
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included; its `count: 0` is attributable to the query, and it answers for this server's queue only |
 | `mcp__escalation__get_merge_queue` | Live merge-queue snapshot: in-flight/queued items, conflict graph, frozen verify prefix |
 | `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
-| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted, and by which escalation |
+| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`) |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
 | `mcp__fused-memory__get_statuses` | Compact `{id: status}` map — cheap when you only need status, not full records |
@@ -2012,7 +2203,7 @@ Each project has its own queue, so for the fleet:
 
 ### A task waiting on a peer's park (`park_refused`, task 6328)
 
-Only the scored scan's top candidate earns skips and fairness parks. A task
+Only the scored scan's top candidate earns skips. A task
 below it that is refused its locks by a same-tier (or lower-tier) park earns
 nothing and waits as long as that park's owner does, which can be days when
 the owner itself waits on a holder. The scheduler reports that wait as
@@ -2059,10 +2250,9 @@ The automatic backstop is the starvation watchdog's `lock_refused` gate (knobs
 task, but only while an auto-pin slot (`starvation_watchdog.auto_pin_max_concurrent`)
 is free.
 
-While the `fairness.skip_threshold` TRIAL block in
-`dark-factory-orchestrator.yaml` is in force (review: gate task 10128),
-skip-earned fairness parks are effectively off, but `reserve_now` still
-installs tier-ranked parks, and those can produce this event.
+No skip earns a park (task 12326, Leo's ruling on gate task 10128): tier-ranked
+parks now come only from `reserve_now`, including a main-health fix's
+`reserve_now` pin, and those can produce this event.
 
 ### Merging: the submit → poll protocol
 
@@ -2182,10 +2372,10 @@ settles and cancels it at its ceiling (see "Deploying a knob flip" below).
 Ordinarily one merge verify covers one item. When the queue holds **two or
 more** mergeable items and `merge_deep.chain_cap > 0`, the second verify
 slot instead builds a **chain**: it claims one pooled `_spec-N` lane, merges
-the queued items onto the head in submission order inside that single lane
+the members the batch rule chose onto the head in pool order inside that single lane
 (truncating at the first textual conflict), verifies only the resulting
-**tip**, and on a pass CAS-lands the whole verified prefix in submission
-order. One passing verify can therefore land k items — and it is not a
+**tip**, and on a pass CAS-lands the whole verified prefix in that same
+(pool) order. One passing verify can therefore land k items — and it is not a
 statistical bet, because the suite that passed ran on the exact cumulative
 tree being landed.
 
@@ -2194,20 +2384,42 @@ more: `0` is off, and any positive value is on. It no longer bounds how deep
 a chain goes. The stock default is `0`. At `0` the gate can never open, so
 no chain code executes on any dispatch path and merging is byte-identical to
 pre-feature behaviour.
-Every `merge_deep` leaf, `depth_table` included, is green-tier
-hot-reloadable (see [§6](#6-config-reload-vs-restart)), so enabling,
-retuning and killing the feature are each one `reload_config` away — no
-restart, no drained queue.
+Every `merge_deep` leaf is green-tier hot-reloadable (see
+[§6](#6-config-reload-vs-restart)), so enabling and killing the feature are
+each one `reload_config` away — no restart, no drained queue.
 
-**Depth comes from the pass estimate, not a cap.** Cap staging is retired:
-task 3191 (promote the cap to 32) is cancelled, and task 3190 was superseded
-on 2026-11-17. Each round's depth is read off `merge_deep.depth_table`
-(shipped: one row per depth from 12, at an estimate of 0.992, down to 3, at 0.75; below the
-last row, one item; the rows and their derivation are in `plans/merge-lane-policy-prd.md` D7)
-against the rolling per-item pass estimate over the last 30 tip verdicts of
-the rounds the policy sized, and is never more than the queue holds. The
-window lives in memory and is seeded at worker start from the newest
-`merge_verify` rows.
+**Which hosts run a tip.** `merge_deep.chain_tip_hosts` is `any` (the
+default: a chain goes to whichever host lease the dispatch holds) or
+`remote_only`. Under `remote_only` a dispatch holding the LOCAL lease builds
+no chain and takes the ordinary adjacent verify, logged at INFO; it pays no
+queue scan, lane or seed. With every remote host quarantined or parked,
+`remote_only` means no chains at all, by design. The lease is taken before
+this check, under `verify_host_policy`. Under the code default
+`prefer_local` the local slot is taken whenever it is free, so `remote_only`
+chains only when verifies overflow to a remote, even with the laptop idle.
+Pair it with `verify_host_policy: prefer_remote` if chains should normally
+run remotely. It is green-tier: a
+`reload_config` takes effect at the next dispatch. The motive: a project whose
+local tips run far longer than its remote ones (reify) keeps long tips off the
+warm lanes. The field is
+`orchestrator/src/orchestrator/config.py::MergeDeepConfig.chain_tip_hosts` (task 7825).
+
+**Batch size comes from the cost rule.** The depth table and its
+pass-estimate window are removed (task 11055). The batch rule of
+`plans/merge-pool-batches-prd.md` 6.5
+(`orchestrator/src/orchestrator/merge_lane/batch_rule.py::plan_members`)
+sizes and fills each batch from the defect rates the lane fits to its own
+outcome rows (`merge_evidence.fit_rates`; `false` keeps the `start_*`
+rates), within `merge_evidence.max_fresh` new members and
+`merge_evidence.max_total` in all (12 and 24). Requests cleared by a culprit
+scan ride beside new ones, and the members keep pool order without being
+adjacent in it; a train, a request in scan or one that verifies alone is
+never a member. With scanning off (every project but dark_factory) the rule
+gives 7, 5, 4 and 3 new members at defect rates 0.05, 0.08, 0.14 and 0.20
+(D15). To pin a size, as a test or a canary may, set both start defect rates
+to 0, `fit_rates: false` and `max_fresh` = `max_total` = the size (B2): the
+batch is then that size, or what the queue holds, before and after a red
+batch.
 To learn whether chains are live on a unit, read that project's
 `dark-factory-orchestrator.yaml`.
 
@@ -2218,20 +2430,22 @@ chained nor offered as a link: its next verify covers its own tree alone. A
 passer lands and the bad item is blocked with its findings. The mark lasts
 until the task's request leaves the lane (landed, blocked or dropped), so a
 verify the cascade cancels or voids does not clear it. Requests that are not
-marked keep chaining at the table's depth. A chain verify that RAISES is not
+marked keep riding batches the rule sizes. A chain verify that RAISES is not
 a verdict: it marks its owner the same way (task 3185). Each `merge_verify`
-row's `chain_depth_reason` records the basis, the estimate, the table row
-and the queue depth; it is null when the policy did not size the round (a
-marked task, a dispatch that may not chain, the kill switch), and such a
-round does not feed the pass estimate.
+row's `chain_depth_reason` records basis `cost_rule`, `pass_estimate`
+(1 − the defect rate the rule sized at), `row` (always null, kept for the
+retired table's readers) and the queue depth; it is null when the rule did
+not size the round (a marked task, a dispatch that may not chain, the kill
+switch, a local lease under `chain_tip_hosts: remote_only`, a rule that
+raised).
 
 **What you do with it.** To stop chains on a live unit, set `chain_cap: 0`
 and `reload_config`; that is the whole intervention, and it takes effect on
-the next dispatch round. To judge whether to deepen or shallow the table,
+the next dispatch round. To judge how the batches the rule sizes perform,
 read the `--chains` report (see
 [§"Reading the merge-lane throughput baseline"](#reading-the-merge-lane-throughput-baseline)).
-The authoritative contracts are `plans/merge-lane-policy-prd.md` D6/D7 for
-depth and the failure policy, and `plans/deep-merge-ahead-prd.md` for the dispatch and
+The authoritative contracts are `plans/merge-pool-batches-prd.md` 6.5 for
+batch size and members, `plans/merge-lane-policy-prd.md` D6 for the failure policy, and `plans/deep-merge-ahead-prd.md` for the dispatch and
 landing invariants, truncate-at-conflict semantics and the stale-CAS abort;
 this section is the operator's summary of them, not a second copy.
 
@@ -2402,9 +2616,9 @@ Contrast the two categories above, and `stash_failed` (which *does* halt:
 `project_root` carries dirty tracked files that could not be parked — a
 shared hygiene fault that recurs identically for every subsequent task).
 `park_lock_contended` is the opposite and **never halts the queue**: a
-foreign git process held `project_root`'s `.git/index.lock` — dominantly a
-`git commit --only` holding it across its pre-commit hook (see CLAUDE.md
-§"Working in the main checkout"). `advance_main` stands off for up to
+foreign git process held `project_root`'s `.git/index.lock` — typically a
+red-main fix's `git commit --only`, or any other foreign git commit, holding it
+across its pre-commit hook (see CLAUDE.md §"Working in the main checkout"). `advance_main` stands off for up to
 `git.merge_park_lock_grace_seconds` (default 300s) and, if the lock is
 still held, gives up having modified **nothing** — no ref move, no tree
 write, no park, and the foreign lock left strictly alone.
@@ -2430,8 +2644,8 @@ whether real WIP is implicated:
 That clause is absent on the ordinary gate path, where the dirty snapshot
 has not been taken yet and no WIP is known to be at risk.
 
-A normal `git commit --only` whose pre-commit hook outlives the 300s
-grace produces exactly that: a blocked merge, **no** destructive advice,
+A foreign `git commit --only` (a red-main fix, say) whose pre-commit hook
+outlives the 300s grace produces exactly that: a blocked merge, **no** destructive advice,
 and **nothing for you to do** — it is retried on re-dispatch.
 
 The reason's last sentence comes from a holder check on the lock
@@ -2547,6 +2761,8 @@ these owners:
 - a live claimant holds it (`claimant_run_id` with a heartbeat inside
   `claimant_liveness_ttl_secs`);
 - an open escalation pins it;
+- it carries a carrier hold, `metadata.merge_carrier_hold: true` (task
+  13019). Only the literal `true` holds;
 - a peer of its declared train (`metadata.train`) is still active in any
   other non-terminal status (`pending`, `in-progress`, `blocked`,
   `infra-hold`, …), or is itself held.
@@ -2591,10 +2807,77 @@ failure:
   you resolve it. Inspect the branch against main, settle the member's status
   by hand, then close the escalation.
 
+**A carrier is marked done when its request lands (task 13019).** No
+workflow awaits a request submitted with `merge_request`. The merge lane
+therefore reports each such single request that settles on main, and the
+harness writes the done itself as the request settles
+(`orchestrator/src/orchestrator/carrier_landing.py::CarrierLandingCloser`).
+It acts only on a task that is still `merge-deferred` and that no workflow
+holds:
+
+- **The lane landed it** → `done`, provenance kind `merged`, at the commit
+  the lane advanced main to. This holds for a rebased landing too.
+- **The lane found it already landed** → `done`, provenance kind
+  `found_on_main`, at the commit on main that patch-id evidence attributes
+  the work to. When the work is on main but nothing attributes it
+  (`no_attribution`), the closer files a blocking `provenance_unattributed`
+  L1 from `harness-carrier-landing` instead, and the task stays parked: that
+  open record pins it, so nothing dispatches it. One example is a branch
+  fast-forwarded onto main whose commits cite no task.
+
+Neither write files a `merge_deferred_abandoned` record. A done task is not
+`merge-deferred`, so the sweep never lists it.
+
+**A landed carrier the closer did not close.** Every other outcome leaves the
+task as it was and files one `info` L1 `merge_deferred_abandoned` record from
+`harness-carrier-landing` (`stamp_carrier_done_by_hand`), whose detail names
+the outcome: the status could not be read, git could not answer the landing
+evidence (`git_error`), the evidence found none of the branch's work on main,
+a `metadata.delivered_checks` check withheld the done-write, or the
+done-write raised. A stale done-evidence refusal goes to
+`provenance_conflict` instead. The info record never pins, so an unheld
+carrier is still re-driven by the sweep. A carrier with
+`metadata.merge_carrier_hold: true` is closed by nothing else, so re-read a
+held carrier after its request lands. If it is still `merge-deferred`, stamp
+it done by hand with the commit that carries its work, and set
+`merge_carrier_hold` to `false` in the same sitting.
+
+One gap: if a carrier's branch is already on main when you submit it, as an
+ancestor of main or by patch-id, `merge_request` answers `already_merged` at
+the door and never enqueues it. The closer never sees that carrier, so stamp
+it done by hand.
+
+A hand-stamped done goes through `set_task_status`, not
+`Scheduler.mark_done`, so it does not reset the hold. Set
+`metadata.merge_carrier_hold` to `false` yourself whenever you stamp a carrier
+done by hand or cancel it. A hold left `true` holds the task again if it is
+ever reopened and parked `merge-deferred`, and the sweep then never re-drives
+it.
+
+**Parking a carrier before you submit it.** A `/prd` decompose lands its PRD
+family through one carrier task, parked `merge-deferred` under
+`merge_carrier_hold` before any root task depends on it; this is the walk's one
+home. While the carrier is still `deferred` in the planning batch, give it a
+guard dependency on a task that stays `deferred` through the walk (a
+not-yet-committed task of the same batch works), so the scheduler cannot
+dispatch it in the moment it is `pending`. Then `commit_planning` the carrier
+alone to `pending`, and `set_task_status` it `pending` → `in-progress` →
+`merge-deferred` (all three edges are in
+`shared/src/shared/task_transitions.py::_UNION`, which `ActorClass.HUMAN`
+uses; `deferred` → `in-progress` is not). Set `metadata.merge_carrier_hold`
+to `true` with `update_task`, and remove the guard dependency. When the
+carrier's branch lands, the closer above marks it done, kind `merged`, at the
+landed commit, and `Scheduler.mark_done` resets the hold.
+
 **Holding a member during a hand-carry.** `merge-deferred` is no longer a
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
 To keep the sweep off a member you are carrying by hand, do one of these:
 
+- set `metadata.merge_carrier_hold: true` with `update_task`, and set it to
+  `false` to release the member. `Scheduler.mark_done` resets it to `false`
+  when the task goes done through the closer or a workflow. A done stamped
+  by hand with `set_task_status`, and a cancel, do not reset it, so set it to
+  `false` yourself then;
 - set a live claimant with `set_task_claimant` and keep its heartbeat fresh;
 - keep a non-`info` escalation at L1 or above open on it. An `info` record
   never pins, and neither does an L0 whose filing incarnation is dead.
@@ -2602,7 +2885,364 @@ To keep the sweep off a member you are carrying by hand, do one of these:
 A carrier walked to `merge-deferred` and submitted with `merge_request` is
 held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
-a train that derailed). Re-read the task after any non-landed outcome.
+a train that derailed). A carrier hold covers that gap as well. Re-read the
+task after any non-landed outcome.
+
+### Restart rejoin: a recovered merge request that failed fixably (task 10216)
+
+A merge request recovered from the journal at startup has no workflow
+awaiting it. When it fails in a way the task's own workflow can fix, the
+task is sent back to that workflow at the merge phase instead of being
+blocked. The outcomes that rejoin are the keys of
+`orchestrator/src/orchestrator/recovered_merge_owner.py::REJOIN_ON`; read the
+table there. In short: a content conflict with main, and a red merge verify.
+Every other outcome keeps the task-7277 behaviour: the task is blocked and
+one L1 is filed.
+
+**The record.** A rejoin writes the task's `merge_rejoin` metadata record
+(`shared/src/shared/merge_rejoin_record.py::MergeRejoinRecord`): a `stamp`
+naming the request, its outcome kind, reason, branch tip, files and
+`stamped_at`, and a `count` of rejoins since the task last landed. The stamp
+is written before the task is moved to `pending`. The count is bounded at 2;
+a third fixable failure before a landing blocks the task and files the L1
+instead. A stamp that does not reach the store also blocks the task and files
+the L1. A pend that fails after the stamp landed does not: the task has
+rejoined, its hold passes to the stamp, and the stranded sweep pends the
+stamped `in-progress` row. The record is reset when the task goes `done`.
+
+**The workflow side.** On its next start the workflow consumes the stamp
+(the count is kept) before it takes any path. A consume the task store does
+not land (the write is refused or raises) requeues the task with cause
+`rejoin_stamp_unconsumed`, the stamp kept, and takes no path. That requeue
+counts against the requeue cap, so a store that keeps refusing ends at the
+cap's block.
+
+After a landed consume, the task skips planning, execution and review when
+its work and its plan are both there. The work is there when the worktree's
+HEAD carries the stamped tip's changes, compared by patch content
+(`git cherry`), not by commit id. So the rebase onto main at the start does
+not hide the work when main has moved. An edit on main inside the context
+lines of one of the task's hunks changes the patch and reads as
+`work_missing`. That errs safe: the full pipeline runs review again. When git
+cannot answer (an unknown tip commit, a missing worktree, a lock or I/O error)
+the cause is `work_unreadable`, and the full pipeline runs too. The plan is
+there when `plan.json` lists files. Without either, the full pipeline runs.
+
+With both, the stamp's kind picks the path:
+
+- A content conflict, or a branch that needed a rebase (stored as
+  `content_conflict`), goes straight to the merge phase.
+- A red merge verify is repaired first. The merge phase's first attempt hands
+  the recorded failure to the handling a live red verify gets: the
+  `post_merge_verify` L0 to the steward, `reviews/merge.json` and the
+  `merge_blocked` event. An integration-skew failure goes to the same human
+  L1 it would get live. Nothing is submitted until the steward resolves the
+  L0, and then the task submits one fresh merge request.
+
+**The event.** Each step emits `task_rejoined_merge` with `step`:
+`stamped` (the owner wrote the stamp), `entered_merge_phase`,
+`repair_then_merge`, or `fell_through` with a `cause` of `no_plan`,
+`plan_has_no_files`, `tip_unrecorded` (the stamp carries no tip),
+`work_missing` or `work_unreadable`.
+
+To follow a `repair_then_merge`, look for the task's `post_merge_verify` L0
+and the steward's resolution of it, then for the one fresh merge request the
+task submitted after that.
+
+**The held files.** The task keeps the files its recovered request held
+from startup until it is dispatched again, so no other task takes them in
+between. The stamp owns that hold, and a restart restores it from the stamp
+(`lock_acquired` with reason `rejoin_stamp`). At dispatch the task's own
+files are added to the held ones; nothing is released. A dispatch the
+allowance reserve puts back before its run slot is kept gives back only the
+files it added (`lock_released` with reason `put_back`); the stamp's hold
+stays and waits for the next start (task 13826). One status rule
+decides the hold, in a running process and across a restart alike: it is
+kept while the task is anything but `done` or `cancelled`.
+
+A hold a stamp owns waits for a start, and everywhere counts as nobody being
+on the task: `Scheduler.held_task_ids` and `Scheduler.is_actively_held` leave
+it out (ruling esc-10216-5). So the claimant lease does not stamp the row, the
+dispatch gate does not refuse it, and the stranded sweep may set a stamped
+`in-progress` row `pending` once no live claimant remains. Its locks stay in
+the lock table. A hold restored for a request still in the queue counts as
+held, as before. A request that finishes while a dispatch of its task is
+still being confirmed cannot release its hold under that claim. If the
+confirmation then refuses the task, the next `rejoin-wait` pass releases the
+hold (`lock_released`); until that pass, up to
+`stranded_reconcile_interval_secs` later, the task, even one its request left
+`blocked`, still holds its files and carries this process's claimant. If the
+dispatch is confirmed, its workflow keeps the files (task 13870).
+
+**The wait bound.** `merge_rejoin.max_wait_secs` (default 21600, six hours;
+green tier, read at each pass) bounds how long a stamped task may wait for
+its dispatch. The `rejoin-wait` service runs on
+`stranded_reconcile_interval_secs` and files one `merge_request_stuck` L1
+from `harness-rejoin-wait` per overdue stamp. The L1 states the row's live
+status and its claimant (run id and heartbeat, or none), read just before
+filing. The hold is kept. The key is
+deliberately absent from project yaml until every orchestrator has restarted
+on this code.
+
+**What you do with that L1.** Find out why the task is not dispatching: its
+dependencies, run-slot pressure, the host-load hold, the allowance reserve
+hold, or a status that is no longer `pending`. A pin does not hold it back:
+it starts ahead of every pin but the main-health-fix pin (§"Start-first step"). If the work should not land,
+cancel the task; that releases the hold. If it should, clear what blocks the
+dispatch. The task's start closes the L1: once the start consumes the stamp,
+`harness-rejoin-wait` resolves it, naming the stamp's request.
+
+### Start-first step: a waiting rejoin task starts ahead of everything but the main-health-fix pin (tasks 13821, 13854)
+
+Leo's ruling of 2026-12-13, shared with
+`plans/resume-interrupted-tasks-prd.md` §5.3 and §6 choice 2: a task that
+waits to be started again is started before any other task, pins and
+critical tasks included.
+
+Leo's second ruling, 2026-12-13, at the restart-resume decompose gate
+(esc-10301-1; `plans/resume-interrupted-tasks-prd.md` §4 and §7 invariant
+10): the main-health-fix pin stays ahead of the step. With the 10 to 20
+resumed tasks a restart adds, the red-main repair would otherwise wait about
+10 to 30 minutes for a free run slot. When every other slot is taken, the fix
+still has its reserved slot: a MAIN_HEALTH_FIX-scoped pass skips both phases.
+
+**Where it sits.** Phase `select_start_first` in
+`orchestrator/src/orchestrator/scheduler.py::Scheduler._TICK_PHASE_ORDER`,
+after the host-load hold is computed (`psi_gate`), immediately after
+`select_main_health_fix`, and before every operator and watchdog pin, and so
+before critical tasks.
+
+**The main-health-fix pin goes first.** Phase `select_main_health_fix` starts
+a pass candidate that is a main-health fix
+(`orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix`)
+and that `OverrideStore.pin_main_health_fix` pinned. An operator's pin of the
+same task is an operator pin and not a member. Several such pins are tried in
+pin order, through the same dispatch loop and gates (the host-load hold with
+the fix's existing exemption, lock admission, the store re-read). A refusal
+records nothing, and the pin phase later in the pass handles the fix as
+before, its reservation and `pin_blocked` report included.
+
+**Members.** The pass's candidates whose restored hold waits for a start;
+today that is a hold a rejoin stamp owns. Order: oldest wait first (the
+stamp's `stamped_at`), then task id. One function decides both:
+`orchestrator/src/orchestrator/restored_hold.py::start_first_order`.
+
+**What it obeys.** Pause; the host-load hold, with no exemption of its own (a
+main-health fix is exempt by its own predicate); the allowance reserve hold;
+dependency and delivered-check verdicts; lock admission; the store re-read
+at claim confirmation; the run-slot limit; and the dispatch scope (a pass
+scoped to the main-health-fix reserve skips it). A member that cannot start
+is passed over, and the step itself records nothing against it: no run slot,
+park, reservation or skip count. It keeps its files, and the next member is
+tried. When no member starts, pins and the rest of the pass run as before,
+and the scored phase later in that pass treats a member as an ordinary
+candidate, so a member can show a skip count or a park from that phase.
+
+**How to read it.**
+
+- A `scheduler_tick` event with `terminal_phase: select_start_first` names a
+  start this step made.
+- A `scheduler_tick` event with `terminal_phase: select_main_health_fix`
+  names a start of the main-health-fix pin.
+- `get_scheduler_state` field `start_first_queue` lists the waiting members
+  in start order, each with `task_id`, `kind` and `waiting_since`. A member
+  the next pass's gates would refuse is still listed.
+- A host-load deferral of a member shows as `dispatch_deferred` naming it.
+
+### Starts on queued work (`early_start`, plans/start-on-queued-work-prd.md)
+
+A start on queued work starts a pending task although some of its files are
+held, because every holder that would refuse it has finished and is waiting to
+merge. Its branch starts from main merged with those holders' branch tips. The
+design, its terms and its rulings live in `plans/start-on-queued-work-prd.md`;
+this section is only how to read and steer it.
+
+**Writer and sealed** (PRD §1, §5.2). An attempt is one run of a task from a
+start until its slot ends. An attempt is **sealed** while it has a live merge
+request, or while it waits at merge entry with every edge in order; any other
+holder is a **writer**. A sealed holder is not changing its branch, so a task
+can start on top of it: the task is then **built on** that attempt, through a
+`lock` edge (they share a file) or a `dependency` edge (it is an unfinished
+dependency). A writer still refuses the key as before. The register of
+attempts is `orchestrator/src/orchestrator/attempt_register.py`; the edges are
+in the lock table and, durably, in the stack-base ledger keyed by the base
+commit.
+
+**The events** (`shared/src/shared/run_events.py`, which documents each
+payload):
+
+- `lock_acquired` carries `built_on` (`[{task_id, kind}]`) when the start was
+  built on other work; an ordinary start has no such key.
+- `early_start_dispatched`: the branch was started on a base built from main
+  and the tips (`base`, `main`, `edges`).
+- `early_start_base_refused`: the start was abandoned before its first agent
+  ran, back to `pending` without a count. `reason` is a value of
+  `orchestrator/src/orchestrator/queued_work_launch.py::LaunchRefusal`, which
+  lists them all.
+- `early_start_waiting`: the task reached merge entry and is sealed, waiting
+  for the attempts it names to land.
+- `early_start_settled`: its own commits were replayed onto main and its
+  ledger record dropped; it now submits like any task.
+- `early_start_returned`: a dependency it was built on dropped out, so it went
+  back to `pending` with its branch and record.
+- `early_start_paused`: the self-pause below.
+
+**Reading the live state.**
+
+- `get_scheduler_state` field `holder_roles` maps each held key to its
+  `writers` and `sealed` holders; field `built_on` maps each task to the edges
+  of its live attempt (`task_id`, `kind`); `held_by_task` names every holder.
+- `get_task_runtime_state` gives each in-flight task an optional `queued_work`
+  facet (`shared/src/shared/task_runtime_state.py::QueuedWorkEntry`), absent
+  when there is nothing to show: `built_on` lists each edge with the built-on
+  task, its attempt serial, the kind and that attempt's state (`working`,
+  `sealed`, `ended`); `sealed_holders` maps each of the task's files to the
+  other tasks that hold it sealed; `merge_entry_wait` lists the live attempts
+  the task waits on at merge entry, empty when it is not waiting. The rule for
+  that wait has one home,
+  `orchestrator/src/orchestrator/queued_work_view.py::merge_entry_waits`,
+  shared with the idle-workflow reaper.
+- The dashboard's Task Detail shows the same facet as a **Built on** section:
+  one chip per edge, the sealed holders per file, and the attempts it waits
+  on.
+
+**Escalations.** A wait at merge entry holds the task's slot and files, and
+its owners are the live attempts it waits on. After
+`early_start.merge_entry_alert_secs` (its default: `uv run --project
+orchestrator orchestrator describe-config-key
+early_start.merge_entry_alert_secs`) one L1 escalation, category
+`merge_request_stuck`, agent role `harness-queued-work-settle`, names them; it
+stays open while the wait lasts and is resolved when the wait ends. After
+`early_start.unknown_streak_alert` unknown answers in a row to "where is that
+work?" (git failed), one escalation of category `landing_detector_git_error`.
+Neither gates the task; it keeps asking every `early_start.settle_poll_secs`.
+To unstick a long wait, unstick the attempt it names: the waiting task moves
+when that one lands, is submitted again or drops out.
+
+**The switch.** `early_start.enabled` gates new starts on queued work only; a
+task that already has edges finishes its settle whatever it says. Check its
+tier with `uv run --project orchestrator orchestrator describe-config-key
+early_start.enabled` (green: an edit hot-reloads), then edit
+`dark-factory-orchestrator.yaml` and call `reload_config`, reading `applied`.
+With it off, everything this section describes is a read: no scheduling
+decision changes.
+
+**The self-pause.** When `early_start.refusal_streak_pause` starts on queued
+work in a row, across tasks, are abandoned for a fault (a refusal whose
+`orchestrator/src/orchestrator/queued_work_launch.py::RefusalPolicy` has
+`fault` set; the other refusals are expected and do not count), the feature
+pauses itself: it emits `early_start_paused` with the reasons and files one
+`infra_issue` escalation (sentinel `__queued_work_paused__`). Ordinary starts
+go on. To resume, fix the fault, then switch `early_start.enabled` off and
+reload, leave it off for at least one scheduler pass, then switch it on and
+reload: a switch turned off and on again before a pass reads it off does not
+end the pause. The pause escalation is resolved when the switch is seen off. A restart also ends
+the pause, since it is kept in memory only, and closes an orphaned pause
+escalation.
+
+**The storm escape.** A task that goes back to `pending` without a count (an
+abandoned start, a widening, a return) `early_start.requeue_streak_alert`
+times in a row is offered only ordinary starts until it next starts, and one
+`risk_identified` escalation says so (sentinel prefix
+`__queued_work_requeue_storm__:`). It is resolved when the escape ends: at
+the task's next start, when its requeue history is cleared, when it is done or
+cancelled, and at a restart. Logic:
+`orchestrator/src/orchestrator/queued_work_claim.py::StormEscapes`.
+
+**The wait report.** `scripts/start_wait_report.py` prints the wait from ready
+to first start, by priority and by declared-file class, plus the tasks still
+waiting at the window's end; its docstring defines every term. It opens
+`runs.db` and `tasks.db` read-only. Run it with the checkout's own
+interpreter:
+
+```bash
+.venv/bin/python scripts/start_wait_report.py --days 14 --project-root /home/leo/src/dark-factory
+.venv/bin/python scripts/start_wait_report.py --days 14 --priority high,critical
+```
+
+PRD §2 item 5 (Gate 2) compares a fortnight before the switch is turned on
+with one after; `--since`/`--until` pin a window and `--json` dumps the rows.
+
+### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
+
+A workflow in the merge phase can stall before it ever enqueues a merge
+request. Its task stays `in-progress`, its heartbeat stays fresh (the claimant
+lease beats from one per-process loop), and the merge lane holds nothing for
+it, so every liveness sweep calls it healthy. The specimen, task 4471, sat
+three hours in that window with no event.
+
+**The signal.** The scheduler keeps an in-memory stamp per task for the
+pre-enqueue window. The workflow writes it at merge entry and again at the top
+of each merge attempt. It is cleared when the merge request is durably
+enqueued, and when the workflow slot exits. The self-redeploy coordinator reads
+the same stamp for its merge-phase grace.
+
+**What holds a task.** A stamp past the threshold is recovered only if
+**none** of these holds the task:
+
+- no live workflow slot holds it (the stamp outlived its slot);
+- its task status is anything but `in-progress`, or cannot be read, so a
+  task you deferred or blocked by hand stays as you left it;
+- a merge request or a train in the merge lane holds it;
+- an open escalation pins it, such as an in-slot steward wait's L0.
+
+**When the age starts.** The age starts no earlier than the last resume from a
+fleet-wide usage pause. It also starts no earlier than the task's latest
+escalation resolution, so a steward wait that has just ended, whose workflow
+has not yet re-stamped, is not read as a strand. While `UsageGate.is_paused`
+holds, the sweep does nothing. It learns of a pause only from the passes that
+see one, so a pause that starts and ends between two passes is not floored and
+counts toward the age. Such a pause is shorter than one interval, and the
+threshold leaves room for one on top of the worst measured window
+(364s + 900s < 1800s).
+
+**When it runs.** As the last step of every stranded-reconcile pass
+(`stranded_reconcile_interval_secs`, default 900s), so a strand is recovered
+within about threshold plus one interval. It runs only while
+`stranded_reconcile_enabled` is true: `false` turns it off with the rest of
+the pass. No pass acts while `pre_merge_reverify` is on, because that rollback
+switch puts a full task-role verify inside the stamped window, which the
+threshold's basis below excludes.
+
+**What recovery does.** Each task is judged at its own turn. Its open
+escalations are read first, from the queue root alone. Only when none pins it
+is its full history read, archive included, for its latest resolution and its
+strand count. The record is filed before anything is done, and a failed read
+or filing means no action.
+
+- **First strand** → an `info` L0 (`close_only`) receipt from
+  `harness-merge-phase-strand`, then the task is re-pended and its workflow
+  cancelled (soft, then hard), as an escalation `restart` would.
+- **Repeat strand** (any earlier record from `harness-merge-phase-strand`) →
+  a `blocking` L1 (`investigate_merge_phase_strand`), then the task is parked
+  `blocked`. The L1 pins it, so it waits for you. Find where the merge phase
+  hung (the task's runs.db events and the orchestrator log around the stamp
+  age the record gives), fix the cause, settle the task's status by hand,
+  then close the escalation.
+
+**Knobs.** Both are green-tier, so a reload applies them from the next pass:
+
+| knob | default | meaning |
+|---|---|---|
+| `merge_phase_strand.enabled` | `true` | kill switch |
+| `merge_phase_strand.threshold_secs` | 1800 | seconds a live workflow may hold the stamp |
+
+To hold one task by hand, keep a non-info escalation at L1 or above open on
+it. A `blocking` L0 also pins it, but it is routed to a steward, which may
+resolve it and so release the hold. `stranded_reconcile_enabled: false` and
+`pre_merge_reverify: true` also stand the sweep down (see "When it runs").
+
+**The threshold's basis.** Measured 2026-12-10 from `phase_enter merge` to
+the first `merge_queued` or `merge_coalesced` of the same run and task: DF
+runs.db since 2026-11-20, n=872, p99 212s, max 349s; reify runs.db since
+2026-11-20, n=479, p99 198s, max 364s. No window exceeded 600s. 1800s is
+about 5x the worst of the 1351 samples.
+
+**Relation to progress-age.** The progress-age detector (§"A workflow that
+makes no progress") sees the same quadrant, but for the merge phase it waits
+`progress_age.queue_wait_threshold_secs` (72h), shared with post-enqueue queue
+waits, and only escalates. This sweep is the pre-enqueue-specific edge, and the
+only one that recovers.
 
 ### Bringing up or checking a verify host (roster file, task 11733)
 
@@ -2654,13 +3294,18 @@ never waived. Re-read the reason when its `observed` value changes.
 
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
-A remote verify host leaves the pool in one of three classes, shown per host
+A remote verify host leaves the pool in one of four classes, shown per host
 as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 `sticky` and `identity`):
 
 - **`ru`**: unreachable (`kind` `transport`): the ssh client itself failed
   (rc 255), or a push could not connect to the host or lost it mid-push (a
   laptop going to sleep). Re-probed by `ssh <host> true`; a pass re-admits it.
+  Its L1 is category `verify_host_unreachable`, sentinel
+  `__verify_host_unreachable__<host>`, filed once the host has benched 3
+  consecutive times or stayed out for 600 s
+  (`verify_host_unreachable_escalate_after_n` / `_secs`), and resolved on
+  re-admission.
 - **`skew`**: reached, but it could not run this dispatcher's gate, or a
   verify there produced no usable verdict (`kind` is `gate`, `unparseable`,
   `no_verdict` or `wire_shape`); a push the host refused, a push still
@@ -2672,14 +3317,38 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   identities (`code_sha` and wire fingerprint, local and remote) in
   `identity`. Its L1 is category `verify_host_skew`, sentinel
   `__verify_host_skew__<host>` (the deployed commit is in its detail), and is
-  resolved on re-admission. When a restarted orchestrator's merge worker
-  starts, it resolves the skew L1s its predecessor left open for every host
-  in its `verify_runners` config. A host no longer in this project's runner
-  list is not covered, whether the host was dropped from the roster or only
-  this project's entry under it was removed.
+  resolved on re-admission.
+- **`power`** (task 9050): reached, but its battery (BAT* only, never AC
+  online) reads Discharging below `verify_host_battery.floor_percent`
+  (default 40), checked on every reprobe sweep. It takes no new task or merge
+  verify, and work falls back to local; a verify already running there is
+  not cancelled. It is readmitted at `readmit_percent` (default 60), or once
+  Charging/Full at the floor or above. Every automatic readmission, `ru` and
+  `skew` included, passes the same check, so a host back on ssh but still low
+  stays out as `power` with its current reading in `reason`. It files no L1,
+  even when the host then goes dark: a draining laptop that stops answering
+  is the expected end of the 9051 guard's poweroff. Its `reason` then reads
+  `unreachable since <UTC time> (...); last reading: ...`, so a dead or
+  removed laptop shows as gone, not as still draining. An operator clear of
+  a host still Discharging below the floor is benched again by the next
+  sweep. It shows in `get_merge_queue()`'s hosts block, the merge heartbeat and
+  `--report`'s `VERIFY-HOST-BENCHES` line. A host with no battery, or one
+  whose battery cannot be read, is unaffected. `0`/`0` turns the gate off;
+  both knobs are restart-only. The hard floor is the laptop's own low-battery
+  guard (task 9051, below).
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). It has no stored
   reason today and is cleared only by an operator.
+
+A restart clears every bench. So when a restarted orchestrator's merge worker
+starts, it resolves the unreachability and skew L1s, and any L2 promoted from
+them, that its predecessor left open for every host in its `verify_runners`
+config (task 7275). The resolution names the restart, and no
+`verify_host_recovered` event is emitted, since nothing observed the host
+recover. If the host is still unreachable or skewed, this process benches it
+again and files a fresh L1 on the usual ladder. A host no longer in this
+project's runner list is not covered, whether the host was dropped from the
+roster or only this project's entry under it was removed.
 
 A skew bench is **sticky** once a host benches a second time on the same
 deployed commit after a passing probe: it is then never re-probed or
@@ -2707,13 +3376,77 @@ remote verdict is accepted as that host's leg; otherwise that leg runs too.
 Each leg that runs takes its host's next free slot, ahead of queued merges. It
 honours the operator halt and the restart drain, and while it holds the slot
 it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
-A leg held by a halt, by a remote quarantined when the leg claims it, or by a
-warm lane that cannot be seeded runs nothing, logs why at INFO, and stays owed
-until a later landing re-arms it.
+A remote leg whose host is quarantined or no longer a verify host moves to an
+eligible remote (logged at INFO) and stays there across a restart (task 7316).
+A leg held by a halt, by a remote it cannot claim when no other remote is
+eligible, by a warm lane that cannot be seeded, or by a busy persistent
+merge-verify lane runs nothing, logs why at INFO, and stays owed until a later
+landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check
 owed, and hold no slot. `drift_check_deferred` is no longer emitted.
+
+Two WARNINGs on the `orchestrator.merge_lane` logger report a starved check
+(task 7316); neither is an event or an escalation. `Drift check starved` comes
+each time an owed check has stayed owed for another
+`verify_drift_check_every_n_lands` counted landings, so with every_n 20 the
+first comes 20 counted landings after the check fell owed, and the count
+survives a restart. It says either that the check is unsampled (no landing has
+rested on a remote host's verdict on main since it fell owed: every remote
+quarantined, or the lane verifying locally), or which commit and legs it waits
+on, the remote leg's host, and whether a leg is verifying now (naming the
+hosts whose slot it holds) or no leg holds a slot. Either way it ends with
+every host's slot state and quarantine. A leg
+whose slot claim outlasts one merge verify's per-command budget logs one
+WARNING naming the commit, the leg, its host and that host's slot state. The
+budget is the longest command timeout a merge verify can be granted, the same
+figure the restart drain uses for in-flight deadlines
+(`orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs`),
+so a wait that long means the slot's holder is past its own timeout or the
+host is parked or quarantined.
+
+**The local leg promotes the warm base** (task 13703). On a project with a
+warm-lane pool and `git.persistent_merge_worktree`, the drift check's local
+leg verifies in the persistent `_merge-verify` lane: it is reset to the
+sampled commit and held under the merge-verify lease. Every other local run in
+that check (the same-commit re-run, the descendant-tip run) uses the same
+lane. A local run that passes first records its result. Then, still holding
+the local slot and the lease, it offers the commit it built to the warm base
+under the unchanged promote-by-need rule. Under `verify_host_policy`
+`prefer_remote` this is the warm base's promote source, because no landing
+verifies in `_merge-verify`; a landing verified there still promotes as
+before. A replayed, failing or held leg offers nothing. A busy lane
+(`MergeVerifyLeaseContended` or `MergeVerifyLeaseHeld` from the reset or the
+lease) holds the leg at INFO, and it stays owed. A `_merge-verify` with no
+`target/` is built there cold by the leg, and its pass promotes it.
+
+Its accepted costs, measured on reify on 2026-12-13 by the task-13703 `/team`
+session:
+
+- Warm-lane GC reclaim (`_run_warm_lane_gc_reclaim`) defers for each whole
+  leg, 46 to 149 min per passing leg. That is the wait task 4189 removed for
+  ephemeral lanes, and a local merge verify on this lane has always imposed
+  it. Reclaim is the only relief `_warm_lane_disk_admission_blocked` has, so
+  under hard disk pressure during a leg, warm-lane admission blocks until the
+  leg releases `_merge-verify` (reclaim returns 127). Under `prefer_remote`
+  that exposure is new, about once per drift check, where before only a rare
+  local verify raised it.
+- The local host slot is held about 8 to 10 min longer per promote, for the
+  copy and prune (task 6696 ruling 2).
+- Promote cadence now follows the drift cadence and drift passes. A replay of
+  2026-12-04 to 2026-12-13 gives 6 promotes and a maximum lag of 82 landings;
+  two failed checks in a row are what let the lag reach 82.
+- The promote runs in the drift legs' own task, never on the landing path.
+- The warm base can step back to older build inputs. A drift leg offers its
+  sample, which can be older than the base's stamp when a landing verified in
+  `_merge-verify` promoted the base while the leg waited for its slot. The
+  promote-by-need rule compares stamp and built commit by difference, not by
+  order, and `refresh-warm-base.sh` checks only that the commit is on main. So
+  if `Cargo.lock`, the toolchain file or cargo config changed between the two,
+  the base holds the sample's older build until the next promote. It needs a
+  local landing in that window and a build-input change, so it is rare under
+  `prefer_remote`.
 
 **Drift-check outcomes** (task 11000). The drift check runs one landed
 commit's full gate on the dispatching host and on a remote. It benches no host
@@ -2762,7 +3495,10 @@ in-pool remote, at most hourly
 (`orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._reap_idle_gates`);
 a benched host is skipped. No systemd timer or cron runs it on the host, and
 none should be installed: the dispatcher sends the script text inline, and the
-host keeps no copy of it.
+host keeps no copy of it. The same launch also starts
+`orchestrator reap-verify-worktrees` detached through the gate binary, with the
+runner's config ("Verify-host disk hygiene" below, task 9949); the stamp and the
+L1 watch described here cover only `reap-gates.sh`.
 
 The rule: a sha dir idle more than 7 days by mtime, measured to the minute, is
 reaped; every ensure refreshes that mtime. A reaped sha's `.build-<sha>.lock`
@@ -2989,9 +3725,10 @@ cleanup. What bounds each class:
 
 | Class | Generated by | Bounded by |
 |---|---|---|
-| `_merge-<8hex>` worktrees and `.merge_verify_pgids` records on a remote host | a `verify-merge`/`verify-task` killed before its `finally` | task 4196 (pending); until it lands, `scripts/verify_host_hygiene.py`. `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.reap_orphaned_merge_worktrees` runs only where a merge worker runs |
+| `_merge-<8hex>` worktrees on a remote host | a `verify-merge`/`verify-task` killed before its `finally` | hourly, by `orchestrator reap-verify-worktrees` (`orchestrator/src/orchestrator/cli.py::reap_verify_worktrees`, task 9949). `orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.launch_remote_reapers` starts it on each admitted remote with that runner's config, and it runs this tool's `merge-worktree` class with `--apply` against that config's `project_root` and `git.worktree_dir`, under the tool's liveness rules and 24h floor. A git-locked dir is kept by design. `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.reap_orphaned_merge_worktrees` runs only where a merge worker runs |
+| `.merge_verify_pgids` records on a remote host | the same killed verifies | task 4196 (pending); this tool and the hourly sweep only count them |
 | `df-verify-*.scope` on a remote host | a verify controller that died while its scope ran | nothing automatic: this tool, or a reboot. 2829's `orchestrator/src/orchestrator/verify.py::reap_leftover_verify_scopes` sweeps only the orchestrator's own host (follow-up ticket `tkt_0RX7YZB882KPFAWE04DKAKQ81X`) |
-| gate checkouts under `dark-factory-gate/` | one per gate sha | 6565's `orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.reap_idle_gates`, 7 days idle. A reaped sha's `.build-<sha>.lock` is unlinked with it, under that lock, and a failed ensure unlinks its own (task 8519). Only an ensure killed before its clone creates the sha dir leaves an orphan lock; the protocol is in the header of `orchestrator/src/orchestrator/remote_gate/reap-gates.sh`. |
+| gate checkouts under `dark-factory-gate/` | one per gate sha | 6565's `orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.launch_remote_reapers`, 7 days idle. A reaped sha's `.build-<sha>.lock` is unlinked with it, under that lock, and a failed ensure unlinks its own (task 8519). Only an ensure killed before its clone creates the sha dir leaves an orphan lock; the protocol is in the header of `orchestrator/src/orchestrator/remote_gate/reap-gates.sh`. |
 | reify `_merge-verify/target` | reify merge verifies | the 7042 trim timer (reify-owned) |
 | `_mainsweep-*` / `_mainprobe-*` | main-tip sweeps and probes | 5584 / 6794, on the workstation warm-lanes pool, not the laptop |
 | numeric task worktrees from 2026-03..04 | one-time residue; no orchestrator runs on the laptop | this tool; no live generator. The tool refuses any repo holding a task store, so it cannot reach a live orchestrator's task worktrees; `--class verify-scope` alone still runs on an orchestrator host |
@@ -3006,8 +3743,10 @@ records alone and only counts them (`total=`, `dead=`), because they are task
     scripts/verify_host_hygiene.py --host leo-laptop --repo /home/leo/src/dark-factory --repo /home/leo/src/reify [--apply]
 
 It is report-only unless `--apply` is given. `--class merge-worktree`,
-`task-worktree` or `verify-scope` (repeatable) narrows it, and
-`--min-age-hours` moves the age floor (default 24). Each verdict is one
+`task-worktree` or `verify-scope` (repeatable) narrows it,
+`--min-age-hours` moves the age floor (default 24), and `--worktree-dir` names
+the worktree dir under each `--repo` (default `.worktrees`, a project's
+`git.worktree_dir`). Each verdict is one
 tab-separated line, `kind action reason bytes target`. `action` is `reclaim` or
 `keep` in a report, and `reclaimed`, `failed` or `keep` under `--apply`.
 `bytes` is counted only for reclaims. Each repo then gets a `pgid-records` line
@@ -3195,7 +3934,10 @@ from, so dropping it rebuilds the base under the host's current host.toml:
 
 The next merge verify builds it cold, through `canon_run.py exec` (C12). On
 landing, reify's `scripts/refresh-warm-base.sh` refreshes
-`$REIFY_WARM_LANE_MOUNT/base/target` from it. To rebuild before the next
+`$REIFY_WARM_LANE_MOUNT/base/target` from it. Under `verify_host_policy`
+`prefer_remote` that next verify in `_merge-verify` is usually the drift
+check's local leg: it rebuilds `target/` cold and its pass refreshes the base
+(task 13703). To rebuild before the next
 merge, run reify's `scripts/seed-warm-base-initial.sh` between steps 2 and 3.
 
 ### Reading observations
@@ -3477,6 +4219,12 @@ write it.
   `pytest` default, task role, no test touched): the verify then fails as
   `no_tests_ran` unless this is true. Green-tier because it is read fresh per
   verify. Rationale: `docs/fallback-test-floor.md`.
+- `verify_task_tests_only_selection` (default off; off|log|on). Task role
+  only, on projects with no module configs: a diff whose declared files all
+  sit under the test roots runs the touched tests plus the repo-wide readers
+  instead of the configured suite (on), or records that selection while still
+  running the suite (log). Green-tier because it is read fresh per verify.
+  Rationale: `docs/tests-only-task-selection.md`.
 - `verify_cgroup_cpu_weight_merge` / `_task` / `_background` (the per-role
   cgroup `CPUWeight` a verify scope is spawned with when
   `verify_use_cgroup_scope` is on; read at each scope spawn, so a reload
@@ -3548,7 +4296,7 @@ write it.
   the throwaway-repo registry now lives at
   `tests/scripts/git_history_census.py::READS_ONLY_THROWAWAY_REPOS`. Green-tier
   for the same reason as `merge_gate_history_pure`.
-- `merge_deep.*`, including `chain_cap` and `depth_table` (deep merge-ahead
+- `merge_deep.*`, including `chain_cap` (deep merge-ahead
   chains — see
   [§"Deep merge-ahead chains"](#deep-merge-ahead-chains-merge_deepchain_cap);
   `chain_cap` is the feature's kill switch, `0` off). Green-tier on
@@ -3582,7 +4330,10 @@ write it.
   The workflow merge phase rebases the task branch onto main and submits it
   with no task-role verify: the merge gate verifies every landing (task 1724),
   so that verdict had no reader. `true` restores the advisory post-rebase
-  re-verify — a rollback switch only, read at each merge attempt.
+  re-verify — a rollback switch only, read at each merge attempt. While it
+  is `true` the merge-phase strand sweep stands down, because the re-verify
+  runs inside the pre-enqueue window it times (§"A merge phase stranded
+  before enqueue (`merge_phase_stranded`, task 4589)").
 - `implementer_brief_variant` (default `whole-plan`; task 5385). `one-step`
   makes each EXECUTE iteration's implementer complete exactly one plan step:
   the iteration cap becomes the plan's item count + 3, and the implementer's
@@ -3592,6 +4343,14 @@ write it.
   apart from them. An eval axis
   (`<candidate>@one-step`, `plans/live-shadow-eval-prd.md` decision 14); no
   production config sets it. Read at each brief, cap check and route.
+- `claude_md_in_system_prompt` (default `[]`; task 10454). Each role named
+  (by `role.name`: TaskWorkflow roles, `steward`, `deep_reviewer`) gets its
+  session directory's `CLAUDE.md` and `~/.claude/CLAUDE.md` appended to its
+  `--system-prompt-file`, with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` so the CLI
+  does not load them a second time. Read per dispatch, and composed afresh on
+  every attempt, so a resumed session gets the current composition. A role
+  name no dispatch uses logs a WARNING. Human gate task 10455 runs a
+  behavioural check before any production yaml sets it.
 
 **Red tier (restart-only — the edit is accepted into the file but has no
 effect until a full restart):**
@@ -3605,6 +4364,14 @@ effect until a full restart):**
 - The merge-lane `git.*` structural fields
 - `usage_cap.*` (the whole multi-account failover config, including
   `scoped_cap_models` — see [§7](#7-model-routing))
+- `merge_verify_progress.*` — the merge worker derives its lane timing
+  budgets (no-progress budget, worktree grace, periodic reap floor) once at
+  start from the merge-verify budget; an edit that breaks an INV-16
+  `lane-budgets-exceed-verify-timeouts` ordering is refused at load and at
+  reload, naming both values
+- `env_overrides` and `role_env_overrides`, including each role's
+  `MCP_TIMEOUT`, which must stay 30 s inside `timeouts.startup_grace_secs` —
+  see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)
 
 **Always read the returned `applied` / `restart_required` dispositions**
 from the reload call — not just its top-level `reloaded` flag. A reload
@@ -3682,7 +4449,8 @@ a bind change is restart-only in both processes (the orchestrator's
   `StormCounter` takes both values per `record()` call rather than
   capturing them at construction.
 - `entity_mint.enabled` — **the kill switch for `ensure_entity_node`**, the
-  MCP tool that mints a Graphiti Entity node (task 4932). Green-tier for the
+  MCP tool that mints a Graphiti Entity node (task 4932), and for
+  `split_entity`, which mints through the same gate (task 3010). Green-tier for the
   reason the `mem0_update.enabled` bullet above gives. Flipping it to
   `false` denies EVERY caller on the very next call, allowlisted prefix or
   not, with no restart: this is the knob for a runaway-mint incident.
@@ -3699,13 +4467,29 @@ a bind change is restart-only in both processes (the orchestrator's
   escalation is open. Resolves and refusals do not count toward it.
   Reload-safe for the same per-`record()` reason as the `mem0_update` storm
   leaves above.
-- `identity_lock.acquire_timeout_seconds` — the bound (default 5.0 s) on the
-  wait for the per-`group_id` write-identity lock, taken by `merge_entities`,
-  `rename_entity`, `delete_entity`, `reassign_edge`, `ensure_entity_node` and
-  the cross-graph moves. On expiry an MCP tool returns an `IdentityLockBusy`
-  refusal naming the group and changes nothing. The cross-graph moves, which
-  scripts call in-process, raise `IdentityLockBusy` before touching any graph.
-  Read per call, so a reload applies from the next call.
+- `identity_lock.acquire_timeout_seconds` — the INTERACTIVE bound (default
+  5.0 s) on the wait for the per-`group_id` write-identity lock, taken
+  in-process and host-wide by `merge_entities`, `rename_entity`,
+  `delete_entity`, `reassign_edge`, `ensure_entity_node` and `split_entity`. On expiry an MCP
+  tool returns an `IdentityLockBusy` refusal naming the group and the holder's
+  pid, and changes nothing. Until γ of
+  `plans/fm-cross-process-identity-exclusion-prd.md` bounds the durable-queue
+  worker's host-wide wait, a refusal naming the server's own pid
+  `(this process)` while a maintenance script runs usually means the worker
+  holds the group in-process while it queues behind the script's host-wide
+  hold. The script is the real blocker:
+  `fused_memory.backends.identity_holds.held_names()` lists every host-wide
+  hold with its holder.
+- `identity_lock.maintenance_acquire_timeout_seconds` — the MAINTENANCE bound
+  (default 300 s) on the same wait, for the cross-graph moves. Scripts call
+  them in-process, and on expiry they raise `IdentityLockBusy`, naming the
+  holder's pid, before touching any graph.
+- `identity_lock.maintenance_max_hold_seconds` — the budget (default 60 s)
+  for one MAINTENANCE hold. A hold that lasts longer logs one
+  `identity_hold_overrun: <json>` WARNING on release, naming the groups, the
+  hold time and the pid. It is reported, not enforced.
+
+  All three are read per call, so a reload applies from the next call.
 - `reconciliation.live_workflow_max_worktree_age_hours` — the age (default
   168 h, 7 days) past which a registered task worktree whose branch has no
   recent own commit counts as stale (task 4341). Staleness downgrades
@@ -3760,6 +4544,53 @@ the cold start pays a warm-lane reseed and up to a few minutes waiting on
 fused-memory to answer. For a pure tuning-knob
 change, reload buys you all of that for free — reserve a restart for
 red-tier changes.
+
+### The MCP connect limit (`MCP_TIMEOUT`)
+
+`MCP_TIMEOUT` is the Claude CLI's connect limit, in milliseconds, for the
+per-session stdio servers (`plan-tools`, `verdict-tools`). The CLI drops a
+server that misses it and never retries it in that process. Since task 14083
+the run's watchdog stops such a session and `TaskWorkflow._invoke` resumes it;
+the recovery is described in the [§10](#10-troubleshooting) row for absent
+`plan-tools` / `verdict-tools` tools.
+
+A start is pure CPU: about 2 s at loadavg ~100, and 4-26 s of CPU at loadavg
+217-264. Healthy connects run p50 2.2-3.2 s and p90 4-10 s (measured
+2026-12-15). The code default is 60000 ms
+(`orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS`).
+
+Two config routes set it, and both are restart tier:
+
+- `role_env_overrides.<role>.MCP_TIMEOUT` reaches any TaskWorkflow role,
+  keyed by its dispatch role name.
+- `env_overrides.MCP_TIMEOUT` reaches only the implementer and debugger
+  (`orchestrator/src/orchestrator/config.py::ENV_OVERRIDE_ROLES`), and NOT the
+  architect.
+
+A `role_env_overrides` entry wins over `env_overrides`. The steward and the
+deep reviewer read neither map and always run at the code default.
+
+The invariant (`mcp-connect-limit-below-startup-grace`): the code default,
+and every configured route (each `role_env_overrides` entry other than a
+retired role's, and `env_overrides` while the implementer or debugger still
+reads it), plus a 30 s margin must not exceed `timeouts.startup_grace_secs`.
+A config that breaks it is refused at load, naming each violating route
+(`code default`, `role_env_overrides['architect']`, ...) and both values. A
+`code default` violation is fixed only by raising the grace. `startup_grace_secs` is green tier, so a
+reload that lowers it under a live limit is refused as a hybrid-invariant
+error and rolled back.
+
+Why: in headless mode the CLI holds turn 1 until its pending servers connect
+or the limit passes, and the transcript then has zero assistant turns.
+`shared/src/shared/cli_invoke.py::run_cli_subprocess` kills such a run at the
+startup grace (`KillRegime.STARTUP_GRACE`). The CLI's timer has fired up to
+7.8 s late, and the first turn follows the wait by 3-15 s; the margin covers
+both.
+
+A long limit meets a second ceiling. The watchdog's startup MCP watch disarms
+after `shared/src/shared/cli_invoke.py::_MCP_CONNECT_WATCH_SECS` with no
+settling record, so a limit near or past that window is caught only after the
+session ends (event `path` `post_session`), not by the startup poll.
 
 ---
 
@@ -3941,8 +4772,7 @@ keys under `verify_env:` with no census entries and no noise.
 model fields — `cpu_governance.enabled` is an `OrchestratorConfig` field,
 while its siblings `cpu_governance.weights` / `agent_admit` /
 `DF_AGENT_CPU_GOVERN` / `fleet_load_detector` are read verbatim by
-`scripts/cpu-governed-exec.sh` and friends. Same for
-`fairness.skip_threshold` (model) vs `fairness.scheduler_v2` (reify).
+`scripts/cpu-governed-exec.sh` and friends.
 
 Its top-level `warm_lane_pool:` is the cautionary case: the census hints at
 `git.warm_lane_pool`, but that field is a **`bool`** and reify already sets
@@ -4004,7 +4834,11 @@ routing:
   of the ladder; a model absent from `ladder` can't be bumped from.
 - **`per_model_daily_ceiling_usd`** — optional per-model trailing-24h USD
   spend ceiling. Empty by default (no ceiling check, no extra cost-store
-  read).
+  read). When a ceiling'd model's trailing-24h spend cannot be read (the
+  cost store is unreadable or not wired), that model is refused as
+  `model-ceiling-unevaluated` rather than treated as $0 spent. Eval and
+  shadow cells carry no ceilings: they read and record no spend, and
+  production's trailing-24h spend does not gate them.
 - **`rules`** — the ordered policy-rule table, first match wins. Empty in
   the base schema; any shipped default rule lives in the orchestrator's
   own defaults file so it can be retuned without a code change.
@@ -4061,9 +4895,12 @@ Whenever a higher layer would set `model`, the candidate is checked
 against `routing.allowed_models` and `per_model_daily_ceiling_usd`. On
 failure, that layer's model assignment is skipped — the next-lower layer's
 already-validated model is kept — and a reason string
-(`model-not-in-allowlist`, `model-ceiling-exhausted`, or
-`model-capacity-exhausted` — see below) is recorded on the routing
-decision. **A dispatch is never blocked by a routing misconfiguration.**
+(`model-not-in-allowlist`, `model-ceiling-exhausted`,
+`model-ceiling-unevaluated`, or `model-capacity-exhausted` — see below) is
+recorded on the routing decision. When a ceiling'd model's trailing-24h
+spend cannot be read (cost store unreadable or not wired), that candidate
+is refused as `model-ceiling-unevaluated` and the next-lower layer's model
+is kept. **A dispatch is never blocked by a routing misconfiguration.**
 This validation applies only to claude-backend roles.
 
 ### Model-scoped account caps (`usage_cap.scoped_cap_models`)
@@ -4120,8 +4957,8 @@ automatically on main:
   the `retry-tier-up` rule, kept last in the rule list, moves the retry of an
   implementer, debugger or architect up the ladder.
 - **Simple-saturated stamp.** A `complexity=simple` task whose SIMPLE_TASK dispatch
-  exhausts its turn cap is stamped `simple_saturated` automatically
-  (`orchestrator/src/orchestrator/workflow.py::_stamp_simple_saturated`); its
+  exhausts its turn or budget cap is stamped `simple_saturated` automatically
+  (`orchestrator/src/orchestrator/workflow.py::_stamp_single_session_saturated`); its
   later dispatches take the full architect path, and the
   `simple-saturated-full-path` rule routes that architect to `opus`.
 - **Models beyond `haiku`/`sonnet`/`opus`.** dark-factory's `allowed_models`
@@ -4163,10 +5000,13 @@ pointer; if it and the PRD disagree, the PRD wins.
 **Config.** The `shadow_eval:` block of `dark-factory-orchestrator.yaml`,
 schema `orchestrator/src/orchestrator/config.py::ShadowEvalConfig`; the leaves
 are green-tier hot-reloadable (see [§6](#6-config-reload-vs-restart)). Keys:
-`enabled` (master switch), `sample_rate`, `candidate_sample_rates`, `shapes`,
-`candidates`, `end_to_end_candidates`, `max_concurrent`, `daily_budget_usd`,
-`settle_deadline_hours`, `failure_streak_pause`, `cost_ratio_ceiling`,
-`n_min`, `seed`. Defaults and per-key meaning are in the model's field
+`enabled` (master switch), `sample_rate`, `shapes`, `candidates`,
+`end_to_end_candidates`, `control`, `consequence_implementer`,
+`daily_budget_usd`, `settle_deadline_hours`, `failure_streak_pause`,
+`cost_ratio_ceiling`, `n_min`, `seed`, `stuck_active_hours`. The retired
+`max_concurrent` and `candidate_sample_rates` are rejected at load: a sampled
+task runs every candidate at once, on one draw per task (PRD decisions 7 and
+8). Defaults and per-key meaning are in the model's field
 descriptions; confirm one with
 `uv run --project orchestrator orchestrator describe-config-key shadow_eval.<key>`.
 After an edit, read the `applied` / `restart_required` dispositions
@@ -4180,9 +5020,72 @@ paired line per candidate. It exits 1 when any settled cell is tagged
 measurement. It also exits 1, with an error message, when the project has no
 `runs.db` or the shape is unsupported.
 
+**Landed tests.** `orchestrator eval-shadow landed-tests [--limit-tasks N]
+[--control NAME] [--force] [--report-only] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_landed_tests_cmd`;
+takes the usual `--config`). For each landed implementer cell, it runs the
+test files production's landed change added or modified in that cell's kept
+tree. A blinded Claude adapter may repair how a test reaches the code, and
+gpt-6.2-sol on codex, under the ChatGPT login, audits a sample of those
+adaptations. It then prints each arm against the control, which is
+`shadow_eval.consequence_implementer` unless `--control` names another. The
+procedure is pre-registered in `plans/live-shadow-eval-prd.md`
+§"Production's landed tests (task 11772)"; `--limit-tasks 10` is its pilot.
+The check spends usage through one campaign usage gate. Each arm's record
+sits beside its cell's result as `<result stem>.landed-tests.json`. A re-run
+skips an arm whose record is complete unless `--force` is given. A record that
+is unmeasured, holds a test the adapter left unmeasured, or cannot be read is
+checked again by the next run without `--force`. `--report-only` reads the
+records without running anything. Because it reads stored records
+only, `--report-only` cannot show the gaps a run met: skipped cells, tasks
+without landed tests, and tasks whose base commit failed to provision.
+Blinded trees are made under
+`<project_root>-eval-worktrees/landed-tests/` and removed after each arm. The
+command exits 1 when an arm's record is unmeasured or unreadable, or a task's
+base commit failed to provision, and, like `report`, when the project has no
+`runs.db`. Each `report` line also shows its paired cells' landed-test shares
+in the `landed unmod/adapt/np/fail` column. When one of those records cannot
+be read (malformed, or written under an older schema) the column shows `?`,
+the line is tagged `landed_tests_unreadable`, and a trailer line names the
+record and why.
+
+**Side-by-side judging.** `orchestrator eval-shadow judge [--limit-tasks N]
+[--control NAME] [--force] [--report-only] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_judge_cmd`; takes
+the usual `--config`). A workflow cell keeps its final tip under
+`refs/dark-factory/shadow-cell-tips/<cell_id>`, and beside its result both its
+diff (`<result stem>.diff`, task 11768) and, since task 11771, its fixture
+(`<result stem>.fixture.json`: the task text and production's plan). For each
+finished implementer candidate cell, the command shows two judges the
+control's change and the candidate's on the same task. It works from these
+kept artifacts only and never re-runs a cell. The judges see only the task
+text, the plan and the two diffs, in a hash-fixed order, with every model and
+candidate name removed. One judge is opus at effort xhigh. The other is
+gpt-6.2-sol at effort xhigh on codex under the ChatGPT login, never an API
+key. The command then reports, per candidate, each judge's wins, losses, ties
+and unmeasured verdicts, each judge's win rate with a bootstrap interval, the
+opus-minus-sol gap and the judges' agreement. A swap re-judge in the opposite
+order tags a judge whose verdicts flip too often. Every parameter is
+pre-registered in `plans/live-shadow-eval-prd.md` §"Blind side-by-side judging
+(task 11771)". The report applies no decision rule.
+
+The control is `shadow_eval.control` unless `--control` names another. With
+neither set, the command refuses to run and names both. Judging spends usage
+through one campaign usage gate. Each pair's record sits beside the
+candidate's result as `<result stem>.judgements.json`. A re-run keeps measured
+verdicts and asks again only for an unmeasured verdict or a missing swap
+check; `--force` re-judges everything. `--report-only` reads the records
+without judging. The command exits 1 when any verdict is unmeasured, a record
+cannot be read, or a judgeable pair has no record, listed as `unjudged`, so
+`--report-only` over a half-judged campaign exits 1. Like `report`, it also
+exits 1 when the project has no
+`runs.db`. `eval-shadow report` for the implementer shape shows the stored
+judgements as a trailing section. That section leaves the C5 table and its
+exit rule unchanged.
+
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable
-production cost trips (`orchestrator/src/orchestrator/shadow_eval.py::evaluate_storm`;
+production cost trips (`orchestrator/src/orchestrator/shadow_storm_policy.py::evaluate_storm`;
 PRD decision 10). The pause is durable: it is the `shadow_storm` row in
 `runs.db`, so a restart does not lift it, and while it stands every trigger is
 skipped with `reason=paused`. **No operator command lifts a storm pause
@@ -4499,6 +5402,13 @@ its own wait.
   `verifies_in_flight` (task, host, kind, start and deadline per verify).
 - `get_merge_queue` shows the halt under `restart_drain`
   (`admission_halted`, `admission_halt_reason`, `verifies_in_flight`).
+- `get_merge_halt_status` reports a drain as `halted: true` with
+  `lane_halted: false` and `admission_halt` set to `{holder, since_ts,
+  reason}` (task 6451). `holder` names the sweep's pid, the unit and the
+  invocation it targets; `since_ts` (epoch seconds) is when admission stopped,
+  kept while the heartbeat re-asserts the halt. `unhalt_merge_queue` names the
+  admission halt in its answer and never lifts it: the next heartbeat pass
+  would re-assert it. It lifts only as described below.
 - One `fleet_drain` event is emitted per honoured request, with outcome
   `drained` (nothing was in flight at restart), `verifies_killed` (SIGTERM
   arrived with verifies still in flight) or `abandoned` (the request went away
@@ -4510,8 +5420,10 @@ the request file is alive and the request is younger than
 `orchestrator_restart_lease_max_age_secs` (4 h). Once the sweep dies, the next
 pass lifts the halt within about 15 s — unless the dead sweep's pid has been
 reused by another process, which reads as alive and keeps the halt until the
-age bound. If `restart_drain.admission_halted` stays true while no sweep is
-running (`--report`'s `FLEET-LEASE:` line shows none, and no
+age bound. If `restart_drain.admission_halted` stays true (equally,
+`get_merge_halt_status` keeps reporting a non-null `admission_halt`, whose
+`holder` names the sweep pid and whose `since_ts` says how long it has held)
+while no sweep is running (`--report`'s `FLEET-LEASE:` line shows none, and no
 `restart-all-orchestrators.sh` process exists), remove
 `data/fleet/<unit>.drain.json`: the next pass resumes admission. The
 `--report` MERGE-IDLE columns are unchanged: the watchdog classifies without a
@@ -5498,6 +6410,16 @@ other compose `up` beside the FalkorDB AOF gate. The `[drift]` report prints
 each flagged line and the tokens it read as services. An option's separate value
 is read as a service too, so write options as one token (`--pull=never`).
 
+The checker also compares the whole unit file with a fresh preserving render of
+`scripts/fused-memory.service.template`: the template with `--repo-root` and
+`--uv-path` substituted (setup-host.sh passes its own `REPO_ROOT` and `UV_PATH`),
+plus this host's host-local values kept from the installed unit. A directive
+only the render declares is a `[render-missing]` entry and one only the unit
+file declares a `[render-extra]` entry. `--fix` never applies a render
+difference: re-render with `scripts/setup-host.sh`, or move a host-only setting
+into a drop-in. Run from a task worktree, pass `--repo-root` for the checkout the
+installed unit was rendered from.
+
 **The cutover hold.** `scripts/fused-memory-cutover-hold.conf` is a drop-in whose
 one `ConditionPathExists=!` directive names the cutover lock file. That file is
 the lock path's only definition: read the path there, never from a copy. `%h` in
@@ -5514,8 +6436,9 @@ Once α2 installs the drop-in, it stays installed; only the lock comes and goes.
 So from then on, every run of `scripts/check_fused_memory_unit_parity.py`
 reports an `[override]` naming it and exits 1, and exit 1 alone no longer
 separates real drift from this drop-in. Read the report. If its only finding is
-the `[override]` for the cutover hold, with no `[drift]` line and no other
-drop-in, the unit is at parity. A follow-up filed from task 6797 (ticket
+the `[override]` for the cutover hold, with no `[drift]` line, no
+`[render-missing]`, `[render-extra]` or `[render-unverified]` block, and no
+other drop-in, the unit is at parity. A follow-up filed from task 6797 (ticket
 `tkt_0RWV3564630WNF15APKKRXVZMJ`) is to teach the checker to recognise this
 drop-in.
 
@@ -5583,7 +6506,7 @@ scripts/orchestrator-watchdog.py --report
 
 Strictly read-only — zero mutating `systemctl` calls, no clock write, and it
 never creates or removes the in-flight lease either. Above the table it prints
-one fleet-wide line, and in addition to the unit / start-time /
+the fleet-wide lines below, and in addition to the unit / start-time /
 newest-watched-commit / verdict columns, per unit:
 
 - **`FLEET-LEASE:`** — whether a fleet sweep is in flight right now, in one of
@@ -5597,6 +6520,11 @@ newest-watched-commit / verdict columns, per unit:
   last two are deliberately distinct: both mean "not live", but only the
   second says a sweep is still running. `unreadable` means the file exists and
   could not be parsed.
+- **`VERIFY-HOST-BENCHES`** — a fleet line printed just below `FLEET-LEASE:`
+  (task 9050): one line per unit whose heartbeat reports benched verify
+  hosts, each as `host=class (reason)`, or `VERIFY-HOST-BENCHES: none`. A
+  `power` bench is a remote laptop draining its battery; see "Reading a
+  verify-host bench". A unit too old to report the field shows no benches.
 - **DEPLOY-AGE** — time since the last *verified* fleet deploy (the shared
   clock), fleet-wide, in hours; `unknown` if the clock has never been
   stamped.
@@ -5691,9 +6619,13 @@ The dark-factory repo's own `project_root` checkout is **machine-operated**
 — the merge worker, the startup reconciler, and git hooks all act on it
 directly, not just interactive sessions. Treat it accordingly:
 
-- For a direct-to-main commit under contention, use
-  `git commit --only <path>` (not a bare `git commit`) so you don't sweep
-  up unrelated staged or dirty state from a concurrent process.
+- Docs reach main through the merge queue from a branch in a worktree, never
+  by a commit in this checkout; a direct commit to main is for a red-main fix
+  only. The rule's one home is CLAUDE.md §"Working in the main checkout"; the
+  rest of this section is what such a red-main fix needs.
+- A red-main fix commits with `git commit --only <path>` (not a bare
+  `git commit`), hooks running, so it does not sweep up unrelated staged or
+  dirty state from a concurrent process.
 - On main, `pre-commit` runs the merge gate's own checks for what the
   commit stages, plus the hook's own `root:type` unit for repo-root Python
   that no module owns (task 8531; `scripts/hook_module_checks.py` derives
@@ -5728,8 +6660,8 @@ directly, not just interactive sessions. Treat it accordingly:
     `plans/merge-pre-verify-screen-prd.md` §3, decision 4.
   - **Nothing above** — the hook prints `pre-commit: merge-gate checks
     skipped (no staged file maps to a module, a reader or the screen) in Ns`. A
-    commit like that needs no bumped timeout: reach for a plain gated
-    `git commit --only <paths>` first.
+    red-main fix like that needs no bumped timeout: a plain gated
+    `git commit --only <paths>` is enough.
 
   The hook prints each unit it runs and the elapsed time. A module type
   check can take minutes: the measurements are recorded at
@@ -5743,19 +6675,13 @@ directly, not just interactive sessions. Treat it accordingly:
   consumed by the merge worker's own advance path, so a stash you push can
   be popped out from under you by an unrelated process. Park work-in-progress
   as commits on a branch instead.
-- A pure docs-only commit landing under contention (index lock held by a
-  concurrent process) may use `--no-verify` — docs changes don't need the
-  code-quality hooks, and retrying past a lock contest is safe for a
-  no-code change. Reach for `--only` first regardless. A docs-only commit
-  pays for the screen (about 10 s warm) when it stages anything under
-  `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md` outside a
-  workspace package, root-level docs such as this file included. A
-  yaml or data file the reader map names also runs its `reader:` unit, up
-  to about a minute for `dark-factory-orchestrator.yaml`, so pass a
-  `300000` ms timeout for that commit. Other docs-only commits skip the
-  merge-gate checks. Either way, `--no-verify`
-  is a last resort for genuine index-lock contention, not a way to dodge
-  a slow hook.
+- There is no docs-only `--no-verify` licence: a docs change no longer
+  commits on main at all, it lands through the merge queue. A red-main fix
+  that stages docs pays the screen (about 10 s warm) when it stages anything
+  under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
+  outside a workspace package, and a yaml or data file the reader map names
+  also runs its `reader:` unit, up to about a minute for
+  `dark-factory-orchestrator.yaml`, so pass a `300000` ms timeout for it.
 
 ---
 
@@ -5884,6 +6810,7 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | Reconciliation escalation queue looks permanently poisoned for a project | The project's `project_id` was never registered on fused-memory's `DASHBOARD_KNOWN_PROJECT_ROOTS` before its first task was queued | This must be prevented, not fixed after the fact — always complete project registration (factory-init Stage 6) before queuing any task. If it's already happened, this needs an operator-level fused-memory intervention, not a task-level fix |
 | A task blocks at VERIFY with failures unrelated to its own changes | Verification currently runs test/lint/typecheck **repo-wide** by default, not scoped to the task's own modules | Check whether the failures are pre-existing on main outside the task's scope; if so, fix main's cleanliness first (module-scoped verification is planned but not yet implemented) |
 | An agent reports `AttributeError` / assertion mismatches **in its own shell** for code it just wrote in a worktree | An interactive session inherits its launching shell's environment, often the MAIN checkout's `VIRTUAL_ENV`, so a first-party `import` resolves main's editable source rather than the worktree's edits. Dispatched agents are scrubbed of Python-env selection (`shared/src/shared/python_env.py::without_python_env_selection`, which Claude spawns reach via `shared/src/shared/secret_env.py::agent_subprocess_env`; task 7399), so they hit this only by naming main's `.venv/bin/python` in a worktree without its own `.venv`; a bare `python` there is the system interpreter, which fails the import instead. A worktree gets its own `.venv` only once it has been cold-verified (`verify_cold_preprovision_command`, `uv sync --all-packages && npm ci …`, runs inside it). **Verify itself is insulated and this cannot cause a VERIFY-stage failure**: every verify command is spawned through `orchestrator/src/orchestrator/verify.py::_target_subprocess_env`, which strips `VIRTUAL_ENV` and drops the venv's `bin` from `PATH` so the target resolves its OWN `.venv` (the 2026-05-29 ghost-venv fix) | Trust verify's result over a hand-run import — verify is the one reading the worktree. In a dispatched agent, name the worktree's own `.venv/bin/python`. Use the one-line provenance check in `### Locating installed code` in `CLAUDE.md` to see which tree a shell import actually came from. A genuine verify-stage interpreter fault looks nothing like this (hundreds of `could not be resolved` imports, `pytest` among them); it is detected by `orchestrator/src/orchestrator/verify_classify.py::is_interpreter_missing_workspace_packages` and held as an infra issue rather than blamed on the branch |
+| A verify fails with category `type_error`, but the type leg's log under `data/verify-logs/<task_id>/` ends `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory`, pyright printed no diagnostics, and the reported cause is a node native frame such as `22: 0x…` | pyright's Node process hit V8's old-space ceiling; this is not a type error in the branch. The pinned pyright (`package.json`) empties its type cache only near 0.9 of the heap limit, so the orchestrator leg runs right at whatever limit node gives it, and node v22's default (~4144 MB) is not enough (esc-11756-1) | Confirm the live orchestrator's top-level `verify_env` carries `NODE_OPTIONS` (`--max-old-space-size`). It is green-tier, so a yaml edit applies only after `reload_config` or a redeploy. If a leg still OOMs, raise it the same way, weighing the raise against host RAM: peak RSS grows toward the limit. Then re-verify the task. To prove it is infra, compare the leg's `/usr/bin/time -v` peak RSS on base versus branch. The floor is pinned by `orchestrator/tests/test_verify_env_node_heap.py` |
 | A fused-memory offline-lane pass is recorded as an outage on a line starting `falkordb: ` (with the container stopped, measured: `falkordb: connect: ConnectionError`), or a fused-memory test session under the lane exits 4 at start with `the scratch FalkorDB at redis://localhost:6380 is not reachable` | The scratch FalkorDB (compose service `falkordb-scratch`, `127.0.0.1:6380`) is not running. Docker restarts it on its own unless someone stopped it, and nothing else starts it; see [§8 The scratch FalkorDB](#the-scratch-falkordb) | `docker compose -f /home/leo/src/dark-factory/fused-memory/docker/docker-compose.yml up -d --no-deps falkordb-scratch`, then `docker exec docker-falkordb-scratch-1 redis-cli ping`. If `GRAPH.LIST` there lacks `evalmem_lme_ref_incumbent_a`, seed it with `scripts/seed_scratch_reference_graph.py`. The next lane pass runs normally |
 | All work across the fleet stalls; every account shows capped | The multi-account usage gate is **all-or-nothing per scope**: capacity in a scope only frees up once at least one account is uncapped for it | Check account-level cap/reset times; this self-heals once any single account resets — it is not a per-request failure to retry individually |
 | A burst of zero-output invocations across many tasks at once | Usually a transient upstream 5xx (529 overloaded), not a real failure. Since task 3316 an execute-phase zero-output result carrying a 5xx requeues through the scheduler's transient lane instead of blocking | Read the task's evidence under its TASK root, `<worktree base>/.task-meta/task-<id>/` (for this repo `.worktrees/.task-meta/task-<id>/`; path owner `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path`): execute writes `zero_output_evidence-iter<N>.json` and planning writes `zero_output_evidence-plan<N>.json`, and both carry `proc_tree` (its WCHAN column shows where a local wedge is blocked). A `ZERO_OUTPUT_HANG_REASON` block's detail names the exact glob. `api_error_status` in 500-599, with the provider's error in `output_tail`, is a provider outage: wait it out, and do not switch accounts or treat it as a code regression. `api_error_status: null` with `transcript_turns: 0` is a local wedge: read `proc_tree` and `stderr_tail`. Check host health via PSI (`full` pressure), not load average |
@@ -5898,8 +6825,9 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | A `recon_cycle_stalled` escalation appears on the reconciliation queue (port 8103, `task_id` `recon-<run8>`) | A reconciliation full cycle stopped advancing (no stage transition and no stage-CLI transcript write for longer than `reconciliation.cycle_progress_stall_threshold_seconds`) while `/alive` and `/health` stay green: a half-wedge. The detail names `project_id`, `run_id`, `stage`, `stage_run_id` and `last_progress_at` | First record whether the run is still in flight: from the checkout root, `curl -s --max-time 5 http://127.0.0.1:8002/health | python3 scripts/recon_busy_check.py` prints `busy` with one `recon_busy_cycle` line per run, or `idle`. Then read the journal (`journalctl --user -u fused-memory`) around `last_progress_at` for that `run_id`. A `cycle_progress_alarm: a check is still running` WARNING there means the alarm's own worker thread is blocked on transcript or queue I/O. No tool on this host shows the stuck coroutine's await chain: `py-spy dump --pid <pid>` shows thread stacks only, which helps when a worker thread is blocked, not when a coroutine awaits forever. Do not send SIGUSR1 for a stack dump: in fused-memory it starts a harness drain (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`), which changes the state you are diagnosing. Do not restart without a diagnosis: a restart destroys the in-flight cycle and the evidence. The alarm never resolves its own record; `/recon-escalation-watcher` closes it once the run has advanced or ended. See `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm` |
 | A `durable_write_dead_letter` escalation appears (`esc-durable-write-dead-letter-N`, agent_role `fused-memory/dead-letter-guard`) | A durably-queued memory write exhausted its attempts and was **permanently abandoned** — `add_episode`, `add_memory`'s Graphiti leg, or a derived `mem0_classify_and_add` fact. The caller was already told it succeeded: the record's `reported_to_caller=` line says exactly what it was told (`add_episode` returned `status='queued'`; `add_memory` returned `stores_queued` containing graphiti), or says plainly that no synchronous claim was made — an `add_memory_graphiti` death carrying that neutral line came from `replay_from_store`, the operation's second producer, which has no caller and mints no `write_op_id`, so there is nobody to warn. One record folds every death sharing `(project_id, operation, error class)` — deliberately keyed on the error CLASS, not its message, because the esc-3561-3 errors carried a different uuid per write — so `dedupe_count` is the VOLUME, not the record count: 28 lost writes page once | Read **`post_execute` first**; it decides the remedy and the two are opposites. `True` means the backend write LANDED and only the post-write callback kept failing (`durable_queue.py::POST_EXECUTE_DEAD_PREFIX`), so a blind replay **duplicates** it — check `backend_ops` joined on `write_op_id`, never on `backend_ops.operation`, which is the literal `'add_episode'` for both the add_episode and add_memory_graphiti paths, before acting. `False` means the write never landed: `replay_dead_letters` is the safe default once the cause is fixed, `delete_dead_letters` only when the item is known unrecoverable. The escalation is self-sufficient for triage by design — corroborating PULL surfaces exist but are not substitutes: `dead_by_operation` on `get_queue_stats` / `memory_service.py::MemoryService.get_status`, and `reconciliation/queue_health.py::summarize_graphiti_queue_health`'s aggregate `dead_count`, both read the LIVE `write_queue` table and go to zero once `delete_dead_letters` sweeps the rows (that sweep had already erased 26 of the 28 rows in esc-3561-3). `dead_by_operation` is also GROUP-scoped, so a `project_id`-scoped call covers that project's Graphiti group only: a dead `mem0_classify_and_add` for the same project appears under group `mem0_<project_id>` or in the unscoped call, and `{}` from the scoped probe does not contradict the alarm. Anyone holding a `write_op_id` can read the durable per-write record via `write_journal.py::WriteJournal.get_write_op` (`terminal_status`/`terminal_error`, task 3582) |
 | A reviewer verdict carried `note_dispositions` that were not applied: the info note is still pending after the review, or was later closed by the router or promoted instead of carrying the reviewer's class | One of four mechanisms. (i) The workflow rejected the entry: `orchestrator/src/orchestrator/escalation_router.py::reviewer_note_refusal` admits only a pending, router-owned info L0 of the reviewed task that is agent-filed, not mechanical, and not already held on a curator ticket, so an unknown id, another task's record, a non-info or eval-lane record, a harness or mechanical notice, or a router-disabled config is refused; a refusal logs the WARNING `info-l0-router: rejected the reviewer disposition` with the reason and emits `info_l0_dispositioned` with class `rejected_disposition`. (ii) `work` never closes a note, by design: it stamps the reviewer mark (triaged_by `reviewer-comprehensive/workflow`) and the exit router converts the note. (iii) The verdict was lost or errored, so nothing was applied: `TaskWorkflow._salvageable_verdict_payload` drops a malformed payload whole, and an ERROR verdict carries no dispositions (`orchestrator/src/orchestrator/review_payload.py::normalize_review`). (iv) Applying raised, which logs an exception and emits class `router-error` | Read the task's `info_l0_dispositioned` events (`class`, `reason`) and the journal WARNING to see which case applied. Nothing needs repairing, and a pending note must not be hand-closed: the exit finalizer, or the orphan reaper or startup amnesty, routes it, which is the designed backstop (`plans/info-l0-disposition-router-prd.md` boundary row 17). A `convert_to_task` L1 under `harness-info-l0-router` with reason `router_error` means the router already dismissed the note (`orchestrator/src/orchestrator/escalation_router.py::_promote` dismisses before it files the L1), so act on that L1, not the note. If the journal shows the ERROR `could not file its fallback L1`, the note is dismissed and its text survives only in that log line. A recurring (i) for the reviewer's own notes points at a briefing/eligibility mismatch; file it against `reviewer_notes` / `reviewer_note_refusal` |
-| A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
+| A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate (direct route), or the merge queue (queue route), refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
 | An orchestrator unit restarts every ~100 s | A startup step, or a crash site between steps, raises a process-killing fault on every start (a `BaseException` such as `SystemExit`, or a fatal step's refusal), so systemd's `Restart=` loops the unit. A non-fatal step that raises an ordinary `Exception` is reported on `orchestrator-startup-<step>` and skipped instead, and does not loop | `journalctl --user -u orchestrator-<name>.service` for the traceback. Then `sqlite3 <project_root>/data/orchestrator/runs.db "SELECT run_id, started_at, startup_completed_at, exit_reason FROM runs ORDER BY rowid DESC LIMIT 10"`: `startup_crash:<site>` names the step, or `before-first-step` / `after-<step>` for a crash between steps; `cancelled` is a SIGTERM; `startup_completed_at` is written the moment startup finishes (`orchestrator/src/orchestrator/run_store.py::RunStore.mark_startup_completed`), so a NULL `exit_reason` with it set is a start that came up: still live, returned cleanly, or killed later (SIGKILL included). Both NULL is a start still in startup, or one killed before it came up, unless the journal shows the WARNING `Failed to record startup completion for run <run_id>`: that start came up but its stamp failed (`orchestrator/src/orchestrator/harness.py::Harness._stamp_startup_completed`). `cat <project_root>/data/orchestrator/startup_failures.json` shows the current streak. After 3 consecutive crashes at one non-fatal step, the next start skips that step and files the born-at-L2 `orchestrator-startup-crash-loop` (`orchestrator/src/orchestrator/startup_steps.py::page_crash_loop`); a fatal step, or a crash outside any step, still runs and pages the same way. The `finish_startup` of a start that comes up clears the journal, so fix the cause before the next restart. A crash the process cannot record itself (SIGKILL, an import error) is the [§8](#8-fleet-redeploy--watchdog) watchdog's `orchestrator-crash-loop-<unit>` page instead |
+| An agent reports its `plan-tools` or `verdict-tools` tools absent, or a task blocks with "required MCP server(s) [...] never registered" | The Claude CLI dropped a per-invocation stdio server that missed `MCP_TIMEOUT` (60000 ms code default; see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)) or exited at startup, and it reports no MCP status of its own. The run's watchdog stops a session as soon as its own transcript lists a required server in a `deferred_tools_delta`'s `failedMcpServers` (kill regime `mcp_connect_failed`; an optional server such as `reify-debug` never triggers it); a session that ends without the server is caught afterwards from its transcript. Either way `TaskWorkflow._invoke` resumes the SAME session with a reconnect prompt, up to `orchestrator/src/orchestrator/session_mcp_registration.py::MCP_RECOVERY_MAX_ATTEMPTS` sessions, and once a resume registers the server it dismisses the agent's own pending `infra_issue` escalation that names it. A `.claude.json` showing `mcpServers: null` is expected and is NOT evidence: `--mcp-config` is a temp file | Read the task's `mcp_server_unregistered` events, one per session that lost a server. `attempt` counts sessions; `path` is `startup_poll` (the watchdog stopped it) or `post_session` (caught afterwards); `error_codes` gives the CLI's `errorCode` per server (`CONNECT_TIMEOUT` is a slow start, `CONNECTION_CLOSED` a server that crashed at startup, null when the transcript gave none); `resumed` says whether the workflow resumed that session. A run that failed with "required MCP server(s) [...] never registered" ends with a `resumed: false` event: the attempts ran out, the prompt builder declined the resume, or the backend cannot resume. Then read the CLI's own connect log at `~/.cache/claude-cli-nodejs/<cwd with / and . as ->/mcp-logs-<server>/<timestamp>.jsonl`, matching the session by each line's `sessionId` field: "connection timed out" is a slow start, `CONNECTION_CLOSED` is a server that crashed at startup. Go straight to the worktree's own subdirectory; never glob the whole cache dir, which holds ~19k entries |
 
 ---
 
@@ -5920,7 +6848,11 @@ check `applied`/`restart_required` on your reload call, per
 **Multi-account failover (`usage_cap.*`)** is on in every shipped config. A
 pool whose roster resolves no token is EMPTY, and every invocation then raises
 in `UsageGate.before_invoke`: the gate never adopts the operator's `~/.claude`
-login unless told to (ruling 2026-11-01, task 8161). A single-user setup has two
+login unless told to (ruling 2026-11-01, task 8161). A
+`usage_cap.accounts_file` that names no file is not a silent empty pool: it is
+refused at config load (`shared/src/shared/config_models.py::UsageCapConfig`,
+task 6628). On a unit that means a startup crash loop whose journal names the
+path, and a hot reload that would load it is refused. A single-user setup has two
 supported routes: `usage_cap.enabled: false`, or
 `usage_cap.fallback_to_default_credential: true` (interactive or single-user
 only: the whole fleet then rides that login). The pool
@@ -5930,15 +6862,17 @@ one account gets capped, plus the per-(account, model) scoped-cap
 dimension described in [§7](#7-model-routing). This whole block is
 restart-tier, not hot-reloadable.
 
-**Park-and-stop breaker.** If ≥15 distinct tasks transition to `blocked`
-within a rolling 1-hour window, the scheduler pauses itself entirely — no
-new dispatch, and the merge queue drains what's in flight but accepts
-nothing new. This is a circuit breaker against a systemic problem causing
-a blocking cascade, not a per-task limit. Recovery is **not** automatic:
-an operator must call `mcp__escalation__resume_scheduler` once the
-underlying cause is understood and addressed. Check `get_pending_escalations`
-first — a park-and-stop trip is usually accompanied by a cluster of related
-escalations worth triaging before you resume, not just resuming blind.
+**Scheduler holds.** Dispatch is held while any hold is active, with at
+most one hold per pause class (`operator`, `cost_ceiling`, `no_landings`,
+`watcher_guard`; park-stop and the EWA escalate and never hold, since tasks
+4688 and 4687). `mcp__escalation__resume_scheduler` clears ONE class: the
+default is `operator`, the class `halt_scheduler` sets; pass `pause_class`
+to clear `cost_ceiling`, `no_landings` or `watcher_guard`. Its reply lists
+the surviving `active_holds`, and dispatch resumes only when that list is
+empty. Resolving the `__scheduler__` L1 releases the automatic holds but
+never an operator hold. `get_scheduler_state`'s `active_holds` shows the
+whole set. Check `get_pending_escalations` before clearing an automatic
+hold, so you triage its cause rather than resuming blind.
 
 ### The allowance reserve (`reserve:` in `config/usage-accounts.yaml`)
 
@@ -6204,9 +7138,9 @@ host. Arrives with task 9123 (γ2); until then no green crosses hosts: a runner
 reaches no registry, so its cacheable units report `unavailable` and nothing it
 runs is recorded.
 
-### Audit and recording lanes
+### Audit, observation, report, recording and census lanes
 
-Both are `LaneCommand` entries on `git.offline_lane_commands`, run by the
+Each is a `LaneCommand` entry on `git.offline_lane_commands`, run by the
 offline lane at idle nice against the latest landed head. The lane coalesces:
 heads that land while a pass runs collapse into one re-run at the then-current
 head, so an intermediate head gets no pass of its own
@@ -6215,8 +7149,11 @@ table names the task that landed each command.
 
 | Lane command | Task | What it does |
 |---|---|---|
-| `verify-cache-audit` | 5655 (ε) | Runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure. Each run's per-module logs, and for a detect its pass record (the head, and each module test leg's CPU user and system time with how it ended), go to a new directory under the main checkout's `data/orchestrator/verify-cache-observations/`, never inside the lane tree, so the `log=` paths the report prints outlive the tree. Directories older than 30 days are pruned at the start of each run, and a store that cannot be used leaves the run's exit status and report unchanged, with the reason in `store.log` of the run's fallback directory, a `df-verify-cache-audit-*` directory under the system temp dir that is pruned after the same 30 days (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
+| `verify-cache-audit` | 5655 (ε) | Switched off 2026-12-10 (task 13559, Leo's ruling): the cache replays nothing yet, so the audit protects no replay; stage 1's observed pass is the separate `verify-cache-observe` command. When enabled, runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure. Each run's per-module logs, and for a detect its pass record (the head, and each module test leg's CPU user and system time with how it ended), go to a new directory under the main checkout's `data/orchestrator/verify-cache-observations/`, never inside the lane tree, so the `log=` paths the report prints outlive the tree. Directories older than 30 days are pruned at the start of each run, and a store that cannot be used leaves the run's exit status and report unchanged, with the reason in `store.log` of the run's fallback directory, a `df-verify-cache-audit-*` directory under the system temp dir that is pruned after the same 30 days (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
+| `verify-cache-observe` | 13323, 13326 | Stage 1's observed pass: `orchestrator verify-cache observe-run --every-hours 24`. It starts a pass only when no usable pass of its own has started in the last 24 hours, and otherwise exits at once, so it costs the lane nothing on the other passes. It reports to the observation store and never names a failing test to the lane. What a pass runs, the plain pass, its records and its switch are under "Stage 1" below |
+| `verify-cache-report` | 13335 | Stage 1's report, run after the observed pass: it reads the observation store, runs no test, prints four tables and some figures, and files defect tasks itself. Its cadence, its exit status, its records and its switch are under "Stage 1" below |
 | `verify-cache-record` | 5656 (ζ1) | Switched off 2026-12-07 (task 13119; see "Per-test recordings" below). When enabled, runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
+| `verify-cache-env-census` | 13319 | The test-environment census: runs every module's suite, and each `cost-class-off-gate-*` entry, with `DF_TEST_TEMP_WORKDIR` and `DF_TEST_EMPTY_HOME` both on, and names the tests that fail only then (`scripts/verify_cache_env_census.py`, once a day by `--every-hours 24`). It exits 0 unless it could not run, and files a failing test itself only after two censuses running. Its record is under "Stage 1" below. It must stay after every `cost-class-off-gate-*` entry. Its switch is removing the entry, then a config reload, once both test-environment changes are on |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -6228,7 +7165,147 @@ is under "Kill switch and re-enabling".
 
 ### Per-test recordings
 
-As of 2026-12-07 (task 13119, Leo's ruling) the `verify-cache-record` lane command is switched off (`enabled: false`) until the per-test recorder is rebuilt, so no new recordings are made: it recorded one small module and refused every other whole, while each run took 1.5 to 4.7 hours and slowed every offline-lane pass; existing `sampler` recordings stay in the registry and age out.
+Per-test work has two parts, and only the first is running. **Stage 1** observes
+what each test reads and runs, to find the tests whose result a cache could not
+key; it replays nothing and changes no verdict. **The recorder as built** is
+switched off. Why, and what stage 2 decides, is in
+[`plans/verify-result-cache-prd-a7-per-test.md`](plans/verify-result-cache-prd-a7-per-test.md)
+(A7.2, A7.4, A7.7, A7.9, A7.21, A7.22); this section says what the code does.
+
+#### Stage 1: what runs
+
+- **One observed pass a day**, the lane command `verify-cache-observe`. The pass
+  runs every module's test leg with the observer on, and runs again unobserved
+  the tests that failed observed, to tell a defect of observing from a red or
+  flaky test. Every seventh due pass runs plain, with no observer
+  (`--plain-every`, default 7; task 13736): it takes that day's place, so it
+  costs no extra CPU, and is the baseline for the report's cost of observing and
+  for the rotating merge-test schedule's replay timing. The cache audit is off
+  and does not observe.
+- **The report after the pass**, the lane command `verify-cache-report`. It
+  reads the store, runs no test, and runs on every lane pass; it files at most
+  once per 24 hours (`--file-every-hours`).
+- **The census, daily, until both test-environment changes are on**, the lane
+  command `verify-cache-env-census`: it runs the suites with
+  `DF_TEST_TEMP_WORKDIR` and `DF_TEST_EMPTY_HOME` on and names the tests that fail
+  only then. What a test may rely on is
+  [`docs/test-environment.md`](docs/test-environment.md).
+
+A pass is **usable** when more than half of all the audit's modules (run or not)
+completed their session and, for an observed pass, left observations
+(`orchestrator/src/orchestrator/verify_cache/observation_store.py::usability`).
+The due rule counts only usable passes, so a pass in which most modules timed
+out neither ends the day's attempt nor counts toward the capstone, the milestone
+that designs stage 2, due 14 days and 10 usable observed passes after its anchor
+(`orchestrator verify-cache report --capstone-check`; plan A7.10). A pass
+that was cut short is tried again, with at most two passes starting within 24
+hours.
+
+#### Stage 1: where the records are
+
+All paths are under the main checkout.
+
+| What | Where |
+|---|---|
+| The observation store: one directory per pass of `verify-cache-observe` (named `observed-…`, observed or plain), and per run of the audit when it is on, holding its logs, its observations, and its record `pass.json` (head, observed or plain, which command wrote it, each module's CPU, wall seconds and how it ended, the modules not run and why). Directories older than 30 days are pruned at the start of each pass | `data/orchestrator/verify-cache-observations/` (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
+| The report's run record: what its newest run read, each section's state and counts, the filing outcome and the keying | `data/verify_cache/report/last-run.json` (`orchestrator/src/orchestrator/verify_cache/stage1_report.py::report_record_path`) |
+| The report's filing record: what it filed and when | `data/verify_cache/defect_filing/verify-cache-report.json` (`orchestrator/src/orchestrator/verify_cache/defect_filing.py::run_record_path`) |
+| The census's records: one JSON file per census, with the dispatcher's result and each remote verify host's newest result or why it could not be reached | `data/verify_cache/env_census/` (`scripts/verify_cache_env_census.py`); its filing record is `data/verify_cache/defect_filing/verify-cache-env-census.json` |
+
+#### Stage 1: reading the report
+
+Every line it prints is a `# ` comment, so the lane reads no test id from it.
+The four tables:
+
+1. **Depends on what it should not.** Test defects: one row per site, with the
+   tests it affects and their summed test time. A *site* is the innermost
+   repository frame that made the access and is not a test guard's own wrapper;
+   for load-time work, the module; for a file a child reads, the program and the
+   path. **Filed:** one task per site, largest first by test time, at most ten new
+   tasks per `--file-every-hours`, never the same site twice. A row over the cap
+   reads `not yet filed`; a row whose path is under the user's home is `held`
+   until the empty-home change has landed.
+2. **Where the observer could not see.** A child whose trace was not final or
+   could not be made, a route the tracer cannot wrap, an access the observer
+   could not place or classify, an observer failure. **Printed, not filed.**
+3. **Fails only under observation.** Tests that failed observed and passed
+   unobserved (tool defects, or flakes). **Filed** once a test has been flagged in
+   three observed passes running; from then on later observed passes deselect it
+   from their observed legs (`--deselect`) and count it in the pass's
+   `no longer observed: N`
+   (`orchestrator/src/orchestrator/verify_cache/observed_pass.py::no_longer_observed`).
+4. **On the widest key.** One row per fall-back place with the test time it
+   reaches; a place that reaches 10% or more of a module's test time is marked.
+   **Printed, not filed:** which places to fix is stage 2's decision.
+
+After the tables come the key figures and the cost of observing, which compares
+observed passes with plain ones only. A figure that was not measured prints its
+state and reason rather than a number; with no plain pass yet the cost reads "no
+producer has written here". The figures never change the report's exit status
+and never feed filing. The report exits non-zero only when it could not read
+what the passes wrote, and then files nothing.
+
+#### Stage 1: switching each off
+
+Each is a change to `dark-factory-orchestrator.yaml` followed by
+`mcp__escalation__reload_config`; read the returned `applied` and
+`restart_required` rather than the top-level flag.
+
+| To stop | Edit |
+|---|---|
+| The observed pass (and, with it, the plain one) | set `enabled: false` on the `verify-cache-observe` entry |
+| Only the plain pass | add `--plain-every 0` to that entry's command line |
+| The report | remove the `verify-cache-report` entry |
+| The census | remove the `verify-cache-env-census` entry |
+
+#### Stage 1: a failure of the machinery never changes a verdict
+
+The observed pass reports to the store and exits 0 when a usable pass ran to
+its end, whatever its tests did; a failure seen under observation never reaches
+the lane as a failing test. It does not fall back to an unobserved pass: if the
+store is missing or cannot be read or written, the retry bound is reached, the
+tree cannot be provisioned, the observer does not start, or the pass ends
+unusable, it exits 1 naming no test, and the lane files it as a broken command.
+A pass says so in its own output: `unusable: …`, `the observer did not start in
+<module> (see <log>); the pass stopped there`,
+`verify_cold_preprovision_command failed in <tree>; no module ran`, or `the pass
+could not run: …` followed by why, for example `the pass could not run: the
+store <path> cannot be read: …`. The retry bound is two passes started within
+24 hours without a usable one: every lane pass then exits 1 with `the pass could
+not run: the retry bound is reached: …; the next may start <time>`, until the
+24-hour window lets that next pass start. A module whose time limit no longer
+fits the pass's budget is recorded in `pass.json` as not run, with the reason,
+and goes first in the next pass.
+
+Of the store's own problems, only a failure to prune old pass directories lets
+the pass go on: it is noted in `store.log` of the new pass's directory
+(`orchestrator/src/orchestrator/verify_cache/observed_pass.py::_start_pass`). A
+store that is missing, cannot be read, cannot start a pass or cannot take the
+pass's record stops the pass with `the pass could not run: …` and exit 1
+(`orchestrator/src/orchestrator/verify_cache/observed_pass.py::observe_run`).
+The observed pass opens no fallback directory: the `df-verify-cache-audit-*`
+directory under the system temp dir belongs to the audit alone
+(`orchestrator/src/orchestrator/verify_cache/observation_store.py::open_run_directory`),
+and the audit is off.
+
+#### What the observer does not see
+
+The observer sees accesses that pass through the entry points of
+`df_pytest_interception.py` (its `_ENTRY_POINTS` is the full list), and a
+child process's work through the child-trace shim. A child started by
+`os.fork`, an `os.exec*`, `os.system`, `os.posix_spawn`/`os.posix_spawnp`, or
+`_posixsubprocess.fork_exec` called directly is recorded, but its work is not
+traced: Table 2 lists it as a `child started by a route the tracer cannot wrap`.
+The observer does not see a route that does not pass through those entry
+points, for example a file opened in C by a library, or I/O made by a finalizer
+or signal handler while the interception layer is dispatching a call. Table 2
+prints what it knows it missed; what it does not know it missed is not printed.
+The routes the recorder as built cannot see are listed under "Known residuals"
+below.
+
+#### The recorder as built: switched off
+
+As of 2026-12-07 (task 13119, Leo's ruling) the `verify-cache-record` lane command is switched off (`enabled: false`), so no new recordings are made: it recorded one small module and refused every other whole, while each run took 1.5 to 4.7 hours and slowed every offline-lane pass; existing `sampler` recordings stay in the registry and age out. Its code stays, because the test fixtures of the keyer a verify uses today make their recordings with it, and stage 2 decides that keyer. The **enforcement mode is gone**: task 13325 retired it, `df_verify_cache_plugin.py` no longer reads `DF_VERIFY_CACHE_ENFORCE_REPO_STATE`, and setting it arms nothing.
 
 The `verify-cache-record` report prints, per module, one
 `# <module>: recorded N` line, ending `, refused <reason>=<n> …` when any test
@@ -6297,10 +7374,9 @@ through the editable install), or names a repository path in its argv or in
 started through `subprocess.Popen` (and so asyncio's subprocess transport),
 `os.system` and `os.posix_spawn[p]`, through the shared interception layer
 `df_pytest_interception.py`, which the cost-class raiser listens to as well.
-The plugin hides
-`DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
-`DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
-test, so a test's child processes neither record nor enforce.
+The plugin hides its own environment contract from each test, so a test's
+child processes neither record, replay nor observe; the set is
+`df_verify_cache_plugin.py::_SESSION_ONLY_ENV`.
 An access a test makes through a helper in `df_pytest_isolation.py` or
 `df_pytest_child_env.py` (`run_in_new_session` and its siblings) is the test's;
 their guard fixtures and hooks, which pytest calls, are attributed to no test.
@@ -6346,10 +7422,9 @@ Known residuals:
   running when it acts: a thread or loop callback still running work of an
   earlier test, and equally a background thread a library starts on its own
   (a telemetry or exporter thread), which is no test's work. An unkeyable
-  access by such a thread refuses, and once enforcement is on fails, whichever
-  test it lands in, nondeterministically. Before marking a test
-  `repo_state` (task 11957), check that its flag repeats across record runs
-  and names its own access, not such a thread's.
+  access by such a thread refuses, whichever test it lands in,
+  nondeterministically. Before marking a test `repo_state`, check that its flag
+  repeats across record runs and names its own access, not such a thread's.
 - A one-line def (`def m(self) -> int: ...`, `def f(): return x`) shares its
   def line with its body, so line data cannot tell defining it at import from
   calling it. A file whose import defines one is therefore a session read keyed
@@ -6361,13 +7436,8 @@ Known residuals:
   conftests, data files read in `pytest_configure` hooks) are not observed;
   startup coverage keys their code, but not a data file they read.
 
-Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
-`verify_env` makes a **task-role** verify fail an unmarked test that reads
-outside the tracked tree, runs a subprocess in the repository or opens a
-network connection. It is OFF until the tests the record report flags carry
-`@pytest.mark.repo_state`. Design:
-[`plans/verify-result-cache-prd.md`](plans/verify-result-cache-prd.md)
-§ Per-test tier (DF), amendments A3 and A4.
+Enforcement, which would have failed a task-role verify for an unmarked test
+that reads outside the tracked tree, was retired by task 13325 (plan A7.9).
 
 ### Kill switch and re-enabling
 
@@ -6416,6 +7486,20 @@ blocker. `orchestrator verify-cache status` shows the switch meanwhile
 
 The registry is derived state in its own sqlite file; deleting it is a cold
 start, not a data loss.
+
+### A test leg that is not pytest
+
+A test leg's green, and so the tree's, is recorded only when the leg's test
+counts are known and agree. A pytest leg gets its counts from the injected junit
+report and pytest's own tally. Any other test leg (Reify's `verify.sh`) must
+attest them: it writes the JSON described in
+`orchestrator/src/orchestrator/verify_cache/attested_counts.py` to the path in
+`$DF_VERIFY_TEST_COUNTS`. The variable is offered only when the leg has a
+planned report (a full-breadth merge, or a task verify with an attempt), the
+role's cache mode is not `off`, and the leg runs as one command (a task verify
+splits an `&&` chain into segments, which are not offered it). Without an attestation the test unit's admission
+reads `test counts unknown`, and the tree's `units neither admitted nor
+replayed`.
 
 ### Pointer table
 
@@ -6480,6 +7564,7 @@ declared registry and its `LoadState`-aware detector).
 | 02:00 | Shared-repo incremental repack + commit-graph (every orchestrator root, one at a time) | `shared-repo-git-maintenance.timer` |
 | 02:15 | link-heal sweep (adjudicate new triage children; records + report; writes gated) | `fused-memory-link-heal.timer` |
 | 02:30 | Transcript secret sweep (leo-laptop runs its own copy) | `transcript-secret-sweep.timer` |
+| 02:45 | Overtaken-claim adjudicator (landed-files rebuild, then judge declared blocker/fix and file claims; ledger + report; writes per kind gated on calibration) | `fused-memory-overtaken-claims.timer` |
 | 03:00 | Legibility trickle coder | `legibility-trickle@.timer` |
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
@@ -6502,7 +7587,8 @@ for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-
 for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-maintenance.md)
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
 for the 03:30 job; [Nightly link-heal sweep (02:15)](#nightly-link-heal-sweep-0215) for the
-02:15 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
+02:15 one; [Nightly overtaken-claim adjudicator (02:45)](#nightly-overtaken-claim-adjudicator-0245)
+for the 02:45 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
 [Cross-project return brief (05:30)](#cross-project-return-brief-0530) for the 05:30 one, and
 [The owner sweep timer (06:00) and its age](#the-owner-sweep-timer-0600-and-its-age) in §12a
 for the 06:00 one, and
@@ -6663,6 +7749,8 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   applies the same floor. It also covers the repo-root fallback chain and the
   merge-history leg. The fallback chain is a recorded exception
   (`LEGS_SHORT_OF_THEIR_CEILING`, esc-9396-1).
+  The module-independent rules for sizing and raising a module's budget are
+  in `docs/module-verify-budgets.md`.
 - **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,
   agent role `timeout-headroom-selfcheck`). Its opaque `task_id` slot is
   `timeout-headroom:<kind>:<subject>:<bound>`, where `<kind>` is
@@ -6999,6 +8087,169 @@ catches up a missed night. A laptop dry run:
 `ssh leo-laptop 'PATH=$HOME/.local/bin:$PATH /home/leo/src/dark-factory/scripts/transcript-secret-sweep.sh --host-configs-dir /home/leo/.config/orchestrator --no-escalation --dry-run'`
 (uv is not on a non-login ssh PATH).
 
+### Nightly overtaken-claim adjudicator (02:45)
+
+The job asks a judge whether a note's declared claim has been overtaken: a
+`blocker` or `fix` link to a task that has since finished, or a declared file
+that a later commit on `main` touched. The contract is
+`plans/fused-recall-relations-and-routes-prd.md` C7 (task 12466). Its four
+files are `scripts/fused-memory-overtaken-claims.{sh,service,timer}` and
+`scripts/install-overtaken-claims-timer.sh`, which kicks no immediate run.
+Installing it is task π 12468's deployment. This section does not claim the
+timer is installed: `systemctl --user list-timers --all` is the check.
+
+- **What one run does.** The wrapper first reads `DASHBOARD_KNOWN_PROJECT_ROOTS`
+  from the installed `fused-memory.service` (`systemctl --user show
+  fused-memory.service -p Environment`, through
+  `scripts/lib/known_project_roots.sh`) and exports it to `roots`, the
+  rebuilds and `sweep`, so the covered roots are exactly the server unit's.
+  Adding a project to `fused-memory.service` needs nothing on this timer. No
+  drop-in should set the variable for this timer: the unit's value replaces an
+  inherited one, and a WARNING names the difference. When the unit cannot be
+  read, a WARNING names it and the run knows only the roots in its own
+  environment, the home project's; `roots` then names each project it lacks
+  on stderr, and those projects' file claims are counted under
+  `file_markers_without_root`. The wrapper then runs `overtaken_claims.py roots`
+  and rebuilds the landed-files index of each root it prints, one
+  `fused-memory/scripts/rebuild_task_landed_files.py --project-root R --apply`
+  at a time, then runs `overtaken_claims.py sweep`. A failing `roots` or
+  rebuild is named on stderr and never stops the sweep, since a stale index
+  only delays a file claim; the run then exits 1, unless the sweep itself
+  failed, whose status wins. The sweep
+  (`fused-memory/src/fused_memory/maintenance/overtaken_claim_sweep.py::run_sweep`)
+  covers each project of `overtaken_claims.projects`, else the home project.
+  It lists the notes that declare a task link or a file by scanning each
+  project's notes collection directly, skipping superseded notes and its own
+  amendments. A `task_link` claim is due when a declared `blocker` or `fix`
+  task is done or cancelled, whichever project holds it. A `file_marker`
+  claim is due when a commit on `main` touched the declared path after the
+  note was created. A project with no known root cannot be checked, and the
+  report counts its file claims under `file_markers_without_root`; a path
+  whose history git could not read is listed under `unread`. A run judges at
+  most `overtaken_claims.max_adjudications_per_run` (200) claims, oldest note
+  first, and counts the rest as backlog per kind.
+- **The judge.** `overtaken_claims.adjudicator_model` (default `opus`),
+  briefed by `fused-memory/calibration/overtaken_claims_brief.md`, sees the
+  note's text, capped at `overtaken_claims.field_chars`, and the kind. For a
+  task link it also sees the relation and the task's title, status and how it
+  finished; for a file, the path, the titles of the tasks that landed on it
+  since the note was created, and a capped diff of the path over that period.
+  It answers `overtaken`, `holds` or `unclear` with one sentence. Its
+  **identity** is the model as configured together with the sha256 of the
+  prompt. Each judge call is recorded in the invocations ledger under the
+  `overtaken_claim_adjudicator` role.
+- **Each claim is judged once.** A task link is judged again only after its
+  task was seen unfinished since the verdict. An `overtaken` file marker is
+  never judged again; a `holds` or `unclear` one waits for a further commit
+  and `overtaken_claims.rejudge_after_days` (30). The exception is an
+  `overtaken` verdict whose write a writing run tried and did not land: it
+  stays due (task 13915). After `failed` or `withheld`, the next run in which
+  the kind may write writes the same verdict again with no judge call,
+  through the same re-read and adopted-amendment check as a first write, and
+  outside the `max_adjudications_per_run` cap. If the judge's identity
+  changed since the verdict, that run records `stale_input` instead. After
+  `stale_input` the claim is judged again. A verdict whose write failed
+  `overtaken_claims.max_write_attempts` (3) times is given up and counted
+  under the report's `counts.writes_given_up`; raising the leaf re-drives
+  it. A verdict given in shadow is ledgered and counts as that judgment, so
+  switching a kind's writes on later writes nothing for it. A `--dry-run`
+  run's verdicts are ledgered too but bind nothing: the next run judges
+  those claims again, and a dry run's backlog does not count toward the
+  backlog alarm.
+- **Shadow, and when it writes.** As shipped the job only records verdicts and
+  writes its report: `overtaken_claims.writes.task_link` and
+  `.file_marker` are `false`, and no calibration file exists. A kind writes
+  only when its switch is `true`, the run is not a `--dry-run`, and
+  `fused-memory/calibration/overtaken_claims_calibration.json` holds a record
+  for that kind under the judge's current identity. That tracked file is
+  created only by leaf λ (task 12470) from gate θ's ruling (task 12469); an
+  invalid one refuses the run. The report's `standing` names each kind's
+  state: `writes_off`; `allowed`; `identity_unmatched`, where records exist
+  for the kind but none for the current model and prompt, so the model or
+  brief changed since the ruling; or `uncalibrated`, with no record for the
+  kind. A kind whose switch is on but whose standing is not `allowed` records
+  each `overtaken` verdict as `withheld` and files the writes-withheld alarm.
+  An allowed write first re-reads the task's facts (or the path's newest
+  commit) and the note's text hash, and records `stale_input` with no write
+  if either changed since the judgment. Otherwise it adds one amendment
+  through the server's `add_memory` tool. The amendment attaches to the note
+  itself, or to its parent when the note is a child (grouping is one level
+  deep), and takes that note's category. It carries `parent_id` naming that
+  note, `x_overtaken_note` naming the judged note, `kind: amendment`,
+  `x_contested: true`, `source: overtaken_claims` and agent id
+  `overtaken-claims-adjudicator`; its text is the judge's sentence. An amendment a crashed run already left is
+  adopted, not repeated. When a task whose claim got an `overtaken` amendment
+  is later seen unfinished, the next run with `writes.task_link` on adds a
+  second amendment with a fixed sentence saying it was reopened, with no
+  judge call. `holds` and
+  `unclear` write nothing.
+- **Where it records.** The ledger is
+  `data/reconciliation/overtaken_claims.db` (`<reconciliation.data_dir>`): one
+  row per run with its backlog per kind and whether it was a dry run, every
+  judgment with what was seen
+  and the identity, the last time each task was seen unfinished, and each
+  write outcome (`written`, `adopted`, `stale_input`, `failed`, `withheld`).
+  Each run replaces one report,
+  `data/reconciliation/overtaken_claims_report.json`, which lists every
+  judgment with its verdict and sentence, the earlier verdicts written again
+  under `retried`, the standing, the counts, the
+  backlog, what could not be read and the alarms filed. A run that raises
+  after it began still replaces the report, with `complete: false` and the
+  error under `aborted`; its ledger row stays unfinished, and the process
+  exits 1 with the traceback. No run-report
+  escalation is filed. A sweep started while another runs is refused: the
+  first holds `overtaken_claims.lock` in the same directory.
+- **Alarms.** These are the job's only route to a human. Each is filed at
+  level 1 into the home project's escalation queue, folded under its own
+  anchor, so a repeat while one is pending adds nothing
+  (`fused-memory/src/fused_memory/maintenance/overtaken_claim_alarms.py`):
+  - `overtaken-claims-batch-failures`: `overtaken_claims.shard_failure_streak`
+    (3) judge calls failed in a row and the run stopped judging. Read the
+    newest run's failed judgments in the ledger, check the judge model is
+    reachable, and re-run the sweep.
+  - `overtaken-claims-unclear-share`: more than
+    `overtaken_claims.unclear_share_ceiling` (25%) of a kind's verdicts in one
+    run were `unclear`, over at least `share_alarm_min_verdicts` (20). Review
+    those verdicts; improve the brief or raise the ceiling.
+  - `overtaken-claims-overtaken-band`: a writing kind's `overtaken` share in
+    one run fell outside the band of its calibration record, over the same
+    minimum. Compare the verdicts with the record; if the judge drifted,
+    switch the kind off and recalibrate.
+  - `overtaken-claims-backlog`: each of the last
+    `overtaken_claims.backlog_alarm_runs` (3) runs ended with a kind's backlog
+    above zero. Raise `max_adjudications_per_run`, or run the sweep again to
+    drain it.
+  - `overtaken-claims-writes-withheld`: a kind with its switch on withheld
+    writes because no record holds the current identity. Recalibrate and
+    record the new identity, or switch the kind off.
+- **Run it by hand.** From the main checkout, in the wrapper's environment,
+  with the fused-memory server running (the sweep probes it and exits 2 when
+  it does not answer):
+
+  ```bash
+  CONFIG_PATH=fused-memory/config/config.yaml \
+  uv run --no-sync --project fused-memory python fused-memory/scripts/overtaken_claims.py sweep --dry-run
+  ```
+
+  `sweep` takes `--project P` (repeatable) and `--dry-run`, which judges,
+  ledgers and reports but writes no amendment and leaves every claim it
+  judged due for the next run; `--config` and `--server-url`
+  go before the command. `roots` prints the root of each covered project and
+  names any project without one on stderr.
+  `scripts/fused-memory-overtaken-claims.sh --dry-run` runs the whole nightly
+  job, rebuilds included. A bare `python` is the system interpreter, which has
+  no `fused_memory`. A bare `overtaken_claims.py` run knows only the home root
+  unless `DASHBOARD_KNOWN_PROJECT_ROOTS` is exported: the wrapper exports it,
+  or copy it from `systemctl --user show fused-memory.service -p Environment`.
+- **Install the timer.** `scripts/install-overtaken-claims-timer.sh` copies
+  both units into the user unit directory, enables the timer and checks
+  `list-timers`; re-running it is harmless.
+- **Exit codes.** 0 when the run is complete. 1 when a judgment, read or write
+  failed, or the report could not be written; for the wrapper, also when
+  `roots` or a rebuild failed. 2 when the run was refused before it began: the
+  lock is held, the server or the census did not answer, or the calibration
+  file is invalid.
+
 ### Legibility trickle accounts (03:00)
 
 **Which accounts it uses, and how it calls them.** Every model call of the
@@ -7098,16 +8349,28 @@ legibility-trickle@<project>`). The runner's own lines carry its label:
   `shared.invocation_outcome.classify_invocation`. No wording table is
   involved, so a new rejection text fails over like any other.
 
-When no account is left, every remaining digest fails with one of six typed
+When no account is left, every remaining digest fails with one of seven typed
 exhaustions, each prefixed with the label:
 
 - `legibility trickle coder DEFERRED: N/M digests found no pool account with
   headroom`, where each per-digest reason reads `<label>: all 7 pool accounts
   capped`. The run exits **0**: a deferral rather than an incident (task
-  4736), with a WARNING-level escalation. It self-clears at the weekly reset,
-  and the deferred date is retried automatically once a night finishes (see
-  "Retried nights" under "Legibility trickle health probe (04:30)"), so there
-  is nothing to do.
+  4736). It self-clears at the weekly reset, and the deferred date is retried
+  automatically once a night finishes (see "Retried nights" under "Legibility
+  trickle health probe (04:30)"), so there is nothing to do. A DEFERRED night
+  posts its WARNING-level info escalation only in two cases. The first is
+  when any failed digest carries no promised release: a refusal that named
+  none (this all-capped row, the mixed, scope, no-accounts and
+  still-live-account rows below, and a reserve refusal that also names
+  rejected credentials), or a failure that is not a refusal at all, such as
+  an unparseable reply riding inside the deferral. The
+  second is when the deferral streak has outlived the release the pool
+  promised it, and then the summary ends `, past the pool's promised release
+  <iso>`. Otherwise the night is journaled at WARNING as `... ; not
+  escalated: the pool promised this deferral clears by itself at <iso>`,
+  files nothing, and records the promise as `deferral_release_at` in
+  `trickle-state.json` (task 14287;
+  `scripts/legibility/trickle_state.py::deferral_escalation_due`).
 - `<label>: no pool accounts resolved — check that the unit's EnvironmentFile
   supplies the CLAUDE_OAUTH_TOKEN_* vars named in config/usage-accounts.yaml`.
   This is a config fault and will never clear on its own. It is paired with a
@@ -7141,6 +8404,18 @@ exhaustions, each prefixed with the label:
   it, and only when a stage passes that full id; the shipped stages pass
   aliases such as `fable`. It is weather, and the night is DEFERRED. Any
   auth-failed accounts are named as in the mixed case.
+- `<label>: Usage pool refused the reserve 'max-h' until <iso>: no other
+  account is admissible among all 7 account(s) — capped: ...; auth-failed:
+  ... — background work waits for the reserve until its release`. The reserve
+  is the only open account and the trickle is background work, so it may not
+  use it yet; see [The allowance reserve](#the-allowance-reserve-reserve-in-configusage-accountsyaml).
+  The night is DEFERRED and clears at the reserve's release. It is the only
+  exhaustion that names its release as an instant
+  (`scripts/legibility/session_runner.py::NoHeadroom`), so it files no
+  escalation unless the deferral outlives that release. The exception is a
+  refusal whose `auth-failed:` list is not `none`: those accounts will not
+  come back at the release, so it promises no release and posts like the
+  mixed row above, naming them.
 
 One failure is not an exhaustion. `<label>: claude CLI could not be started
 (model='haiku', cwd=...): [Errno 2] ...` means `claude` is missing from the
@@ -7469,14 +8744,16 @@ is how an operator ends up tuning the sampler for a crashed coder:
   is weather; a week has outlasted a
   weekly cap reset, and each further night that does not finish loses one more
   date. The verdict reports `consecutive_deferred_runs`,
-  `consecutive_failed_runs` and the last recorded outcome and exit code. Read
+  `consecutive_failed_runs`, `deferral_release_at` and the last recorded
+  outcome and exit code. Read
   the DEFERRED reason in `journalctl --user -u legibility-trickle@<project>`
   (the verdict prints the `--since` window), and for a failed run its error.
   `no pool accounts resolved` is a config fault that never clears on its own
   (task 5635), and accounts named with credentials rejected need operator
   action; see the pool exhaustions under "Legibility trickle accounts
-  (03:00)". Only an all-capped pool is weather, and then there is nothing to
-  do. The abandoned dates' sessions stay minable by the census within
+  (03:00)". Only an all-capped pool, or a reserve refusal with its release
+  (`deferral_release_at`) still ahead, is weather, and then there is nothing
+  to do. The abandoned dates' sessions stay minable by the census within
   `census.ledger_retention_days`. A failed streak takes precedence over this
   verdict, and this verdict takes precedence over the barren ones; it names no
   door and reports the carried `consecutive_barren_runs`.
@@ -7508,7 +8785,10 @@ is how an operator ends up tuning the sampler for a crashed coder:
   failed streak unchanged, adds one to `consecutive_deferred_runs`, and owes
   its date a retry (see "Retried nights"). A finished night resets
   `consecutive_deferred_runs` and a failed one carries it. No verdict reads
-  that count; the OK line reports it.
+  that count; the OK line reports it. `deferral_release_at` follows the same
+  streak: the earliest release the pool promised it, kept by a failed night
+  and cleared by a finished one. The nightly escalates a deferral that has
+  outlived it.
 - **census fired without advancing** — the census trigger FIREd on at least N
   (default 3) consecutive recorded trickle nights while `last_census_at`
   stayed put, and every such night launches a paid census. A census deferred
@@ -7559,10 +8839,11 @@ running at the catch-up has grown by 03:00, which can change its stratum,
 its dedupe representative or the budget cut, so the pass may code a session
 the catch-up did not select. A manual `--date` pass still re-codes
 everything.
-The progress probe's OK line prints `consecutive_deferred_runs=<n>` and
+The progress probe's OK line prints `consecutive_deferred_runs=<n>`,
+`deferral_release_at=<iso>` (`None` when no promised release stands) and
 `retry_backlog=<n> owed (oldest <date>, window 7 days)` (`retry_backlog=0 owed`
-when nothing is owed), so a growing deferral or backlog is visible before any
-verdict fires.
+when nothing is owed), so a growing deferral or backlog, and when a deferral
+should clear, is visible before any verdict fires.
 
 **The escalation it files.** `task_id=legibility-trickle-health-<project_id>`
 (deliberately distinct from the nightly's own
@@ -7629,17 +8910,64 @@ half is exactly how the writer/reader divergence comes back.
 (`scripts/legibility/nightly.py::_commit_stage`) and the census's outputs
 (`scripts/legibility/census_run.py::persist`: the report `.md`, its `.json`
 record, the codebook, `census-state.json`, and the payloads file under
-`--dry-run-filing`) are committed into the target's main checkout by
-`scripts/legibility/unlanded.py::commit_only`, which never skips the hooks. A
-write does not land when the pre-commit hook refuses it, when a lock is still
-contended after `unlanded.py::COMMIT_ATTEMPTS` attempts, when git fails for
-any other reason, or, for the census only, when its `census.landing_gate`
-command does not pass (`scripts/legibility/landing_gate.py`).
+`--dry-run-filing`) land by one of two routes, picked once per run from the
+target's `legibility.yaml` `landing` field
+(`scripts/legibility/landing_route.py::open_write_landing`). Dark-factory is
+`merge_queue`; every other target is `direct` (the default) until task 7501
+decides theirs.
+
+- **`direct`.** The outputs are written in, and committed into, the target's
+  main checkout by `scripts/legibility/unlanded.py::commit_only`, which never
+  skips the hooks. A write does not land when the pre-commit hook refuses it,
+  when a lock is still contended after `unlanded.py::COMMIT_ATTEMPTS`
+  attempts, when git fails for any other reason, or, for the census only,
+  when its `census.landing_gate` command does not pass
+  (`scripts/legibility/landing_gate.py`).
+- **`merge_queue`.** The run reads its tracked legibility files from, and
+  writes its outputs into, a detached generation worktree of main's tip in a
+  scratch dir, and lands them as one merge request through
+  `scripts/legibility/queue_landing.py::land`
+  (`scripts/_merge_queue_landing.py::land_files`, deploy label
+  `legibility-<project_id>`, waiting up to
+  `queue_landing.py::LANDING_TIMEOUT_SECS`). The main checkout is never
+  written. A write does not land when the queue refuses the request or the
+  wait times out; the queue's reason is in the escalation detail. The
+  census's local landing gate is not run (its verdict is `merge-queue`): the
+  codebook yaml and the census json are outside
+  `narrow_merge_gate.docs_paths`, so the request is not docs-only and takes
+  the full merge gate in the normal lane, which runs the same tests.
+
+  A run first asks whether an earlier legibility landing of its project may
+  still land (`queue_landing.py::in_flight`, which tears down every deploy
+  branch that no longer can). If one may, the run writes nothing, and this is
+  benign: the trickle raises a `landing_in_flight` alarm and records the
+  night `failed`, so its date is retried like any failed night; the census
+  prints `census: SKIPPED for <project_id> -- <reason>` and exits 0, and the
+  next fire tries again. If the generation worktree cannot be made (main is
+  missing, or `git worktree add` failed), that is a fault
+  (`landing_route.py::SkipCause.NO_GENERATION_TREE`): the trickle raises a
+  `no_generation_tree` alarm and records the night `failed`; the census
+  escalates it as a failed precondition and exits 1.
+
+  A landing git confirms on main whose copy in the main checkout is not yet
+  synced is a landing on this route (the route never reads the main
+  checkout): it is journaled and treated as landed. A landing that timed out
+  or was interrupted, whose cancel the queue refused, keeps its deploy and
+  may still land: the escalation then says it may still land instead of
+  "NOT advanced", and its quarantine must not be re-applied until that
+  request settles (`merge_status` on the deploy branch named in the detail).
 
 Then `unlanded.py::roll_back` copies every written file into a fresh
 quarantine dir FIRST, and only then restores those paths to HEAD in the index
-and the worktree; a path HEAD does not track is deleted. If the copy cannot be
-made, the checkout is left untouched (dirty) instead. `census-state.json`
+and the worktree; a path HEAD does not track is deleted. On the direct route
+that is the main checkout, and if the copy cannot be made, the checkout is
+left untouched (dirty) instead. On the queue route the copies come from the
+generation worktree, which is removed once the roll-back completes, so the
+main checkout is never dirty. If the quarantine cannot be written there, or
+the restore fails, that worktree is KEPT
+(`scripts/legibility/queue_landing.py::roll_back`): detached, registered in
+the target repo's `git worktree list`, under a `legibility-generation-*`
+scratch dir, and the escalation names it. `census-state.json`
 rolls back with the rest, so `last_census_at` and the session watermark do not
 move, and the trigger fires again on its next evaluation. Three effects are
 not undone, or were never made:
@@ -7662,8 +8990,11 @@ not undone, or were never made:
 
 - `legibility census commit did not land (<project_id>): outputs rolled back, census-state NOT advanced`
 - `legibility census refused by its landing gate (<project_id>): outputs rolled back, census-state NOT advanced`
-- either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs still dirty in the checkout`
+- either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs left in <dir>`, where `<dir>` is the main checkout on the direct route and the kept generation worktree on the queue route (`unlanded.py::Rollback.left_in`)
+- `legibility census landing unconfirmed, its merge request may still land (<project_id>): outputs rolled back here, census-state may still advance on main` (queue route only)
 - `legibility trickle codebook commit failed`
+- `legibility trickle codebook landing unconfirmed: it may still land` (queue route only)
+- `legibility trickle did not run for <project_id>: it cannot land tonight` (queue route: the `landing_in_flight` alarm, its detail naming the in-flight deploy branches, or the `no_generation_tree` alarm, its detail naming why no generation worktree)
 
 The detail opens with git's diagnostic (the trickle's may be the committer's
 traceback instead), or with the gate command's verdict and its output tail. Next
@@ -7688,8 +9019,8 @@ what one holds, `find <dir> -type f`.
 **Recovering.**
 
 1. Fix why the write did not land first: the escalation names git's
-   diagnostic or the gate command, which you can re-run by hand in the
-   checkout.
+   diagnostic, the queue's refusal reason, or (direct route) the gate
+   command, which you can re-run by hand in the checkout.
 2. Diff before you copy, for each file:
    `git diff --no-index <project_root>/<path> <dir>/<path>`. Lines the copy
    would REMOVE (`-` lines) are content that landed after the refusal, such as
@@ -7705,8 +9036,12 @@ what one holds, `find <dir> -type f`.
    (`census_run.py::_ledger_census_codings`), so the next census re-mines any
    of them its window still covers, the same re-mine cost a failed ledger
    write has.
-4. Re-apply with a normal hooked commit, per
-   [§9](#9-working-in-the-main-checkout): copy the files to their repo paths,
+4. On the queue route, re-apply through the merge queue from a worktree, per
+   [§9](#9-working-in-the-main-checkout): add a worktree on a branch from
+   main's tip, copy the files to their repo paths there, commit them on the
+   branch, and land it with `/merge-queue`. The rest of this step is the
+   direct route's re-apply: a normal hooked commit in the target's checkout.
+   Copy the files to their repo paths,
    then `git -C <project_root> add -- <paths>` and
    `git -C <project_root> commit --only -m '<msg>' -- <paths>`. **Never
    `--no-verify`.** If the hook refuses again, the cause is not fixed: put the
@@ -7718,12 +9053,21 @@ what one holds, `find <dir> -type f`.
 **Cleaning up.** Once the content is on main, or you have decided to drop it,
 `rm -r <dir>`. Nothing else reads a quarantine dir, and nothing expires one.
 
-**Rollback INCOMPLETE.** The paths are still dirty in the main checkout, which
-blocks the target's redeploys and trips the dirty-tree guard
-([§10](#10-troubleshooting)), so fix this first. If a quarantine dir is named,
-confirm it holds every written file by comparing it with the checkout; if none
-is named, copy the files out yourself. Then restore those paths to HEAD as in
-step 4.
+**Rollback INCOMPLETE.** The escalation names `<dir>`, where the written
+outputs still are.
+
+- Direct route: `<dir>` is the main checkout. The paths are still dirty
+  there, which blocks the target's redeploys and trips the dirty-tree guard
+  ([§10](#10-troubleshooting)), so fix this first. If a quarantine dir is
+  named, confirm it holds every written file by comparing it with the
+  checkout; if none is named, copy the files out yourself. Then restore those
+  paths to HEAD as in step 4.
+- Queue route: the main checkout is clean and main's census-state did not
+  advance. `<dir>` is the kept generation worktree. Copy the outputs out of
+  it, into a quarantine dir or into a branch worktree to re-apply per step 4.
+  Then remove the tree with
+  `git -C <project_root> worktree remove --force <dir>` and `rm -r` its
+  `legibility-generation-*` parent. Nothing expires a kept tree.
 
 **Breaking a repeated-unlanded-census loop.** The signs: the same census
 escalation recurs on every FIRE night, each adding a `census-<date>-*` dir
@@ -7908,10 +9252,11 @@ not an oversight: the JSON is a **cited, read** artifact —
 `fused-memory/scripts/memory_eval_retrieval_probe.py`
 (`DEFAULT_CENSUS_PATH`) reads it from the repo, so a snapshot that is
 only regenerated on demand would be silently stale for whoever reads it
-next. Each drift night also costs **one full-gate merge**: the landing takes
-the normal lane unverified, so it pays the project's whole merge gate (no
-docs gate exists until task 5411 lands; `land_files` special-cases nothing,
-so the census inherits one through that module when it does). If the growth
+next. Each drift night also costs **one full-gate merge**: the request is
+submitted to the normal lane unverified, and the queue moves a request to the
+docs lane by itself only when every path it lands is on
+`narrow_merge_gate.docs_paths`; the census JSON is not, so the landing pays
+the project's whole merge gate. If the growth
 or the gate cost ever needs bounding, the `ARTIFACTS` array in the wrapper
 is the single place that decides which paths are landed — change it there,
 and update this paragraph.
@@ -7945,7 +9290,9 @@ advance main, which halts the whole queue (`wip_overlap`).
   `scripts/_merge_queue_landing.py::land_files` as one commit,
   `chore(census): nightly canonical/topic coverage census <UTC date>`, on a
   unique `task/deploy-memory-metadata-census-<UTC stamp>` branch, through
-  one **normal-lane**, unverified merge request. There is no carrier task:
+  one unverified merge request submitted to the normal lane (the queue lanes
+  a request itself, and the census JSON is not a docs path, so it stays
+  there). There is no carrier task:
   the deploy branch is both the request's task id and its branch.
 - The run **waits** for its landing to settle, confirmed by git, before it
   exits. The request is named on stderr as soon as the queue accepts it.

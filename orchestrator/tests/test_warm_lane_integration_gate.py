@@ -43,9 +43,10 @@ from orchestrator.git_ops import (
     WorktreeInfo,
     _run,
 )
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LANE_STATE_DIRNAME
 from orchestrator.merge_lane.worker import _classify_branch_presence
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.warm_lane_pool import LaneState

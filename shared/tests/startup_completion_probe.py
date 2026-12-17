@@ -92,11 +92,6 @@ from _oauth_accounts import (
     first_available_token,
 )
 
-from shared.cli_invoke import (
-    _resolve_transcript_path,
-    count_transcript_turns,
-    read_transcript_records,
-)
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
@@ -104,6 +99,11 @@ from shared.config_dir import (
     sweep_stale_pid_dirs_once,
 )
 from shared.proc_group import read_stat_fields
+from shared.transcript import (
+    count_transcript_turns,
+    read_transcript_records,
+    transcript_path,
+)
 
 MODES = ('healthy', 'build_wedge', 'uv_wedge', 'mcp_wedge', 'replay')
 
@@ -771,9 +771,9 @@ def sample_proc(pid: int | None) -> dict:
 
 
 def sample_substrate(
-    transcript_path: Path | None, records: list[dict] | None
+    located: Path | None, records: list[dict] | None
 ) -> dict:
-    """Project the already-committed ``shared.cli_invoke`` reader returns.
+    """Project the already-committed ``shared.transcript`` reader returns.
 
     This is the whole point of the probe: the predicate 3326 ports into production
     must be expressible over substrate that exists on main TODAY.  Recording these
@@ -782,9 +782,9 @@ def sample_substrate(
     Takes what :func:`observe` has ALREADY read — the resolved path and the parsed
     records — rather than re-globbing and re-reading the transcript three more
     times.  Correctness, not just cost: `transcript_exists` IS
-    ``_resolve_transcript_path(...) is not None`` and `count_transcript_turns` IS
+    ``transcript_path(...) is not None`` and `count_transcript_turns` IS
     the count of ``type == "assistant"`` records, by their one-line definitions
-    in `shared.cli_invoke`, so re-calling them adds no information — but it does
+    in `shared.transcript`, so re-calling them adds no information — but it does
     add three more sample points, and a transcript that lands BETWEEN them yields
     an internally inconsistent observation (``transcript_relpath: null`` beside
     ``transcript_exists: true``).  One read, one instant, one consistent row.
@@ -794,7 +794,7 @@ def sample_substrate(
     which calls the real committed functions against every materialized row.
     """
     return {
-        'transcript_exists': transcript_path is not None,
+        'transcript_exists': located is not None,
         'read_transcript_records_is_none': records is None,
         'record_count': None if records is None else len(records),
         'count_transcript_turns': (
@@ -821,7 +821,7 @@ def observe(
     extra: dict | None = None,
 ) -> dict:
     """Assemble ONE redacted observation object and gate it before returning."""
-    transcript_path = _resolve_transcript_path(config_dir, session_id)
+    located = transcript_path(config_dir, session_id)
     records = read_transcript_records(config_dir, session_id)
     observation: dict[str, Any] = {
         'probe_run_id': probe_run_id,
@@ -836,12 +836,12 @@ def observe(
         'captured_at': datetime.now(UTC).isoformat(),
         'config_dir_tree': snapshot_config_dir(config_dir, epoch=epoch),
         'transcript_relpath': (
-            str(transcript_path.relative_to(config_dir)) if transcript_path else None
+            str(located.relative_to(config_dir)) if located else None
         ),
         'transcript_records': (
             None if records is None else [redact_record(r) for r in records]
         ),
-        'substrate_returns': sample_substrate(transcript_path, records),
+        'substrate_returns': sample_substrate(located, records),
         'proc': sample_proc(pid),
     }
     if extra:
@@ -1284,7 +1284,7 @@ def run_live_probe(
             filesystem, with the CLI startup whose timing it is measuring.  So
             re-take the candidate only when this key moves.
             """
-            path = _resolve_transcript_path(config_dir, session_id)
+            path = transcript_path(config_dir, session_id)
             if path is None:
                 return None
             try:

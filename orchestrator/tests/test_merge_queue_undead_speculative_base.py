@@ -421,13 +421,21 @@ class TestAnAbandonedPredecessorsCommitIsDead:
         wait for a host. S's waiter goes away, then H lands and frees
         'head-host' while X still verifies. S is abandoned at its dispatch,
         and T, dispatched on 'head-host', must be re-merged before it
-        verifies."""
+        verifies. T's verdict is held until X has been read verifying: a
+        green T contains X and would land it on that verdict (task 10995)."""
         scene = _scene(tmp_path)
         x_entered, release_x = asyncio.Event(), asyncio.Event()
         x_holds = hangs_until(release_x, entered=x_entered)
+        release_t = asyncio.Event()
+
+        async def _hold_t_verdict(verify: _RemoteVerify) -> None:
+            if 'T.txt' in verify.change:
+                await release_t.wait()
+
         async with _running(
             scene, ('H', 'X', 'S', 'T'), local_scripts={'X': [x_holds]}, speculation_depth=3,
         ) as run:
+            run.head_host.before_verdict = _hold_t_verdict
             s_commit = await _stage_behind_a_local_verify(run, 'X', x_entered, ('S', 'T'))
 
             run.reqs['S'].result.cancel()
@@ -449,8 +457,9 @@ class TestAnAbandonedPredecessorsCommitIsDead:
             assert run.divergence_alarms() == []
 
             release_x.set()
-            statuses = {name: await run.outcome_status(name) for name in ('X', 'T')}
-            assert statuses == dict.fromkeys(('X', 'T'), 'done'), statuses
+            assert await run.outcome_status('X') == 'done'
+            release_t.set()
+            assert await run.outcome_status('T') == 'done'
             assert await _tree_of(scene.repo, 'main') == {'H.txt', 'X.txt', 'T.txt'}
             assert run.divergence_alarms() == []
 

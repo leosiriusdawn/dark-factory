@@ -17,6 +17,8 @@ from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation import archive
 from escalation.queue import EscalationQueue
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
+from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
 
@@ -34,6 +36,7 @@ from orchestrator.workflow_types import (
     StewardInterrupted,
     StewardReescalatedL1,
     StewardResolved,
+    WorkflowState,
 )
 
 pytestmark = pytest.mark.medium
@@ -53,7 +56,7 @@ def _attach_invoke_slot(gate: MagicMock) -> MagicMock:
     ``gate.release_probe_slot`` on the mock.
     """
     @contextlib.asynccontextmanager
-    async def _cm(scope=None, *, park=True, max_wait_secs=None, work_class=None):
+    async def _cm(**_kw):
         token = await gate.before_invoke()
         # gate.before_invoke() is mocked to return a bare token (task W4-δ
         # changed the real UsageGate.before_invoke to return an AccountLease
@@ -1082,6 +1085,53 @@ class TestStewardLifetimeBudget:
         assert submitted.level == 1
         assert 'budget exhausted' in submitted.summary.lower()
 
+    @pytest.mark.parametrize('spent', [6.0, 5.0], ids=['overshot', 'exactly-spent'])
+    async def test_a_spent_budget_summary_names_no_floor(self, steward, mock_config, spent):
+        """With nothing left, the floor explains nothing: the summary keeps spent / lifetime."""
+        mock_config.steward_lifetime_budget = 5.0
+        steward.metrics.total_cost_usd = spent
+
+        await steward._handle_escalation(_make_escalation())
+
+        submitted = steward.escalation_queue.submit.call_args[0][0]
+        assert submitted.summary.endswith(f'(${spent:.2f} / $5.00)')
+        assert 'floor' not in submitted.summary
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_sub_floor_remaining_budget_counts_as_exhausted(self, steward, mock_config):
+        """A positive remainder below the floor cannot fund one invocation: give up."""
+        mock_config.steward_lifetime_budget = 12.0
+        mock_config.budgets.steward = 5.0
+        steward.metrics.total_cost_usd = 12.0 - INVOCATION_COST_FLOOR_USD * 0.4
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            await steward._handle_escalation(_make_escalation(id='esc-42-1'))
+
+        submitted = _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
+        assert 'budget exhausted' in submitted.summary.lower()
+        assert 'floor' in submitted.summary
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_remaining_budget_at_floor_still_invokes(self, steward, mock_config):
+        """The boundary: a remainder exactly at the floor still funds one invocation."""
+        mock_config.steward_lifetime_budget = 12.0
+        mock_config.budgets.steward = 5.0
+        steward.metrics.total_cost_usd = 12.0 - INVOCATION_COST_FLOOR_USD
+
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = _make_escalation(
+            status='resolved', resolution='fixed',
+        )
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = _make_result(cost=0.1)
+            await steward._handle_escalation(esc)
+
+        mock_invoke.assert_called_once()
+        assert mock_invoke.call_args.kwargs['max_budget_usd'] == pytest.approx(
+            INVOCATION_COST_FLOOR_USD,
+        )
+
     async def test_per_invocation_budget_capped_by_remaining(self, steward, mock_config):
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.steward = 5.0
@@ -1523,6 +1573,67 @@ class TestStewardTimeoutKillRecovery:
             f'expected ended_awaiting_background key PRESENT; got {data!r}'
         )
         assert data['ended_awaiting_background'] is False
+
+    async def _handle_with_cap_retry_result(self, steward, mock_config, result):
+        """Drive ``_handle_escalation`` with ``invoke_with_cap_retry`` stubbed.
+
+        Patching ``invoke_agent`` would run the real cap-retry loop, which
+        re-stamps resumed / sysprompt_sha / cap_hit_resume_session_ids at its
+        exit, so the stub sits one level higher.
+        """
+        mock_config.steward_max_attempts = 2
+        mock_config.timeouts.steward = 900.0
+        esc = _make_escalation(id='esc-42-1')
+        steward.escalation_queue.get.return_value = _make_escalation(
+            id='esc-42-1', status='pending',
+        )
+        steward.event_store = MagicMock()
+        with patch(
+            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        ) as mock_loop:
+            mock_loop.return_value = result
+            await steward._handle_escalation(esc)
+        return steward.event_store.emit
+
+    @staticmethod
+    def _cap_hit_resume_calls(emit_mock):
+        return [
+            c for c in emit_mock.call_args_list
+            if c.args and c.args[0] == EventType.cap_hit_resume
+        ]
+
+    async def test_invocation_end_records_resume_provenance(self, steward, mock_config):
+        """The steward's invocation_end carries the same resume provenance keys
+        as workflow._invoke's (task 3986), so one runs.db query covers both."""
+        emit = await self._handle_with_cap_retry_result(steward, mock_config, AgentResult(
+            success=True, output='done', cost_usd=0.5, session_id='st-1',
+            resumed=True, sysprompt_sha='ef' * 32,
+            permission_denied_tools=('Bash', 'Bash'),
+            cap_hit_resume_session_ids=('st-1',),
+        ))
+
+        data = _sole_invocation_end_data(emit)
+        assert data['resumed'] is True
+        assert data['session_id'] == 'st-1'
+        assert data['sysprompt_sha'] == 'ef' * 32
+        assert data['permission_denials'] == {'Bash': 2}
+
+        calls = self._cap_hit_resume_calls(emit)
+        assert len(calls) == 1, f'expected one cap_hit_resume emit; got {emit.call_args_list!r}'
+        assert calls[0].kwargs['task_id'] == steward.task_id
+        assert calls[0].kwargs['role'] == 'steward'
+        assert calls[0].kwargs['phase'] == WorkflowState.ESCALATED.value
+        assert calls[0].kwargs['data'] == {'role': 'steward', 'session_ids': ['st-1'], 'count': 1}
+
+    async def test_fresh_invocation_emits_no_cap_hit_resume(self, steward, mock_config):
+        emit = await self._handle_with_cap_retry_result(
+            steward, mock_config, AgentResult(success=True, output='done'),
+        )
+
+        assert self._cap_hit_resume_calls(emit) == []
+        data = _sole_invocation_end_data(emit)
+        assert data['resumed'] is False
+        assert data['permission_denials'] == {}
 
     async def test_invocation_end_event_timed_out_true_via_stderr_fallback(
         self, steward, mock_config,
@@ -3046,6 +3157,26 @@ class TestStewardOutcomeChannelGiveUpGuards:
             esc.id, StewardBudgetExhausted(),
         )
 
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_sub_floor_budget_guard_publishes_budget_exhausted(
+        self, steward, mock_config,
+    ):
+        mock_config.steward_lifetime_budget = 5.0
+        steward.metrics.total_cost_usd = 5.0 - INVOCATION_COST_FLOOR_USD * 0.4
+        channel = asyncio.Queue()
+        steward.set_outcome_channel(channel)
+        esc = _make_escalation(id='esc-42-1')
+        steward._retry_counts['esc-42-1'] = 1
+        steward._timeout_counts['esc-42-1'] = 1
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            await steward._handle_escalation(esc)
+
+        _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardBudgetExhausted(),
+        )
+
     async def test_timeout_cap_wip_present_publishes_interrupted_no_l1(
         self, steward, mock_config,
     ):
@@ -3475,6 +3606,28 @@ class TestStewardDispatchArgv:
         argv = claude_argv(mock_iwcr.call_args.kwargs)
         assert_uncalled_builtins_denied(argv, 'steward')
         assert ('--strict-mcp-config' in argv) is strict
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('listed', 'expected'), [(['steward'], True), ([], False)], ids=['on', 'off'],
+)
+async def test_steward_session_forwards_the_claude_md_switch(make_steward, listed, expected):
+    """The steward forwards its claude_md_in_system_prompt decision (task 10454)."""
+    steward = make_steward(config_overrides={'claude_md_in_system_prompt': listed})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['claude_md_in_system_prompt'] is expected
 
 
 

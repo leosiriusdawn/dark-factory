@@ -35,6 +35,7 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+from shared.cancel_dispositions import CANCEL_REASON_KEY
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
@@ -67,6 +68,14 @@ from fused_memory.backends.defect_records import (
     require_creation_floor,
 )
 from fused_memory.backends.defect_ref_lookup import require_refs_live
+from fused_memory.backends.landed_files_index import (
+    LandedFileHit,
+    LandedFilesQuery,
+    LandedFilesResult,
+    Landing,
+    MergedCompletion,
+    rank_landed_tasks,
+)
 from fused_memory.backends.metadata_lookup import (
     DEFAULT_LOOKUP_LIMIT,
     validate_metadata_lookup,
@@ -102,6 +111,7 @@ from fused_memory.backends.task_backend_types import (
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.backends.task_projection import (
     SCHEMA_OPTIONAL_ROW_KEYS,
     TaskProjection,
@@ -148,7 +158,15 @@ logger = logging.getLogger(__name__)
 #       plans/instruments-honesty-prd.md decision 3); stamped by add_task,
 #       backfilled only by scripts/backfill_task_created_at.py. See
 #       ``_migrate_v5_to_v6``.
-_SCHEMA_VERSION = 6
+#   v7: one-shot ``metadata.pending_since`` back-fill again, for the pending
+#       rows an ``update_task`` replace left anchorless before it carried the
+#       stored anchor (task 13268). No column or index change. See
+#       ``_migrate_v6_to_v7``.
+#   v8: + task_landed_files table and its (path, landed_at) index, and the
+#       task_landings table (task 12462,
+#       PRD plans/fused-recall-relations-and-routes-prd.md C5), + the
+#       ix_tasks_done_provenance index on tasks. See ``_migrate_v7_to_v8``.
+_SCHEMA_VERSION = 8
 
 # Per-process dedup set for the malformed-metadata WARNING below.  `_row_to_task`
 # is invoked once per row on every `get_tasks` / `get_task` call, so a project
@@ -389,6 +407,15 @@ async def _migrate(
       stamped 6. A store the self-gating v3 → v4 step held below v4 still
       gains both columns, unstamped, because ``add_task`` names them on every
       INSERT; its version catches up through this ladder once the index lands.
+    * v6 → v7: see :func:`_migrate_v6_to_v7` — the same one-shot
+      ``metadata.pending_since`` back-fill as v4 → v5 (task 13268). Only a
+      store that reached v6 runs it.
+    * v7 → v8: see :func:`_migrate_v7_to_v8` — ``task_landed_files`` and
+      ``task_landings`` (task 12462). ``TASK_STORE_DDL`` declares both
+      tables, so every open creates them,
+      a store the self-gating v3 → v4 step held below v4 included; this step
+      adds the ``ix_tasks_done_provenance`` index and stamps the version on a
+      store that reached v7.
 
     Each ALTER step is column-presence-guarded, so a fresh DB whose
     ``TASK_STORE_DDL`` already created every column runs all steps as no-op
@@ -498,9 +525,17 @@ async def _migrate(
 
     if version == 5:
         await _migrate_v5_to_v6(conn)
-    else:
+        version = 6
+    elif version < 5:
         await _add_created_at_columns(conn)
         await conn.commit()
+
+    if version == 6:
+        await _migrate_v6_to_v7(conn)
+        version = 7
+
+    if version == 7:
+        await _migrate_v7_to_v8(conn)
 
 
 async def _migrate_v1_to_v2(conn: aiosqlite.Connection) -> None:
@@ -998,8 +1033,8 @@ def _usable_timestamp(value: Any) -> bool:
     (INV-5 ``no-lockstep-duplication``, heuristic 11 SPOT):
     :func:`stamp_pending_since` applies it to the anchor it FINDS — a blank,
     ``None`` or non-string value reads as ABSENT and is re-stamped — and
-    :func:`_migrate_v4_to_v5` applies it both to the anchor it finds and to
-    the ``updated_at`` it would seed FROM.
+    :func:`_backfill_anchorless_pending` applies it both to the anchor it finds
+    and to the ``updated_at`` it would seed FROM.
 
     That second use is why this is one shared predicate rather than two
     spellings of the same idea. ``updated_at`` is NOT NULL yet can still hold
@@ -1011,12 +1046,12 @@ def _usable_timestamp(value: Any) -> bool:
     return isinstance(value, str) and value.strip() != ''
 
 
-async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
-    """v4 -> v5 (task 3816, PRD §C1 back-fill): seed ``metadata.pending_since``.
+async def _backfill_anchorless_pending(conn: aiosqlite.Connection, *, step: str) -> None:
+    """Seed ``metadata.pending_since`` on every anchorless pending row; never commits.
 
-    One shot, at migration: every task currently ``pending`` with no
-    parseable anchor gets ``pending_since = updated_at`` and
-    ``pending_since_backfilled = True``. Logs the count of rows touched.
+    Every task currently ``pending`` with no parseable anchor gets
+    ``pending_since = updated_at`` and ``pending_since_backfilled = True``.
+    Logs the count of rows touched, naming the schema *step* that ran it.
 
     Seeding from ``updated_at`` gives the true filing time for a
     never-touched task and a younger-than-truth anchor for a previously
@@ -1027,10 +1062,10 @@ async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
     key so that distortion is countable and auditable rather than invisible.
 
     Structured after :func:`_migrate_v2_to_v3` — bulk SELECT, accumulate, one
-    ``executemany``, one counted log line, stamp, commit — for the reason
-    that step already documents: on a large legacy tasks table N sequential
+    ``executemany``, one counted log line — for the reason that step already
+    documents: on a large legacy tasks table N sequential
     round-trips would delay the first read after connection-open. Unlike it,
-    this step performs NO ``ALTER``; it is a pure metadata back-fill.
+    it performs NO ``ALTER``; it is a pure metadata back-fill.
 
     Never raises on row data. A corrupt or non-dict blob is skipped and
     counted, because a connection-open migration that raised on one bad row
@@ -1085,16 +1120,43 @@ async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
         )
 
     logger.info(
-        'sqlite_task_backend: schema v4->v5 migration -- metadata.pending_since '
+        'sqlite_task_backend: schema %s migration -- metadata.pending_since '
         'backfilled from updated_at for anchorless pending rows; '
         'rows_backfilled=%d skipped_corrupt_metadata=%d '
-        'skipped_unusable_updated_at=%d (task 3816; every backfilled row is '
-        'marked pending_since_backfilled so the deliberate under-aging stays '
-        'countable)',
-        len(updates), skipped_corrupt, skipped_unusable_updated_at,
+        'skipped_unusable_updated_at=%d (every backfilled row is marked '
+        'pending_since_backfilled so the deliberate under-aging stays countable)',
+        step, len(updates), skipped_corrupt, skipped_unusable_updated_at,
     )
 
+
+async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
+    """v4 -> v5 (task 3816, PRD §C1): :func:`_backfill_anchorless_pending` for the legacy population."""
+    await _backfill_anchorless_pending(conn, step='v4->v5')
     await conn.execute('PRAGMA user_version = 5')
+    await conn.commit()
+
+
+async def _migrate_v6_to_v7(conn: aiosqlite.Connection) -> None:
+    """v6 -> v7 (task 13268): :func:`_backfill_anchorless_pending` once more.
+
+    It repairs the pending rows an ``update_task`` replace left anchorless
+    before the replace carried the stored anchor.
+    """
+    await _backfill_anchorless_pending(conn, step='v6->v7')
+    await conn.execute('PRAGMA user_version = 7')
+    await conn.commit()
+
+
+async def _migrate_v7_to_v8(conn: aiosqlite.Connection) -> None:
+    """v7 -> v8 (task 12462, PRD C5): the landed-files index.
+
+    ``TASK_STORE_DDL``, run on every open before this ladder, creates the
+    ``task_landed_files`` table with its index and the ``task_landings``
+    table. This step adds ``ix_tasks_done_provenance``, which lets the
+    unindexed-merged count read no task's metadata, and stamps.
+    """
+    await conn.execute(_DONE_PROVENANCE_INDEX_SQL)
+    await conn.execute('PRAGMA user_version = 8')
     await conn.commit()
 
 
@@ -1215,9 +1277,9 @@ def stamp_pending_since(
     exactly its ``mode='merge'`` semantics for a single-key patch, so sibling
     preservation is identical with no double parse and no dead branch.
 
-    ``pending_since_backfilled`` is NOT written here — it is the one-shot
-    v4 -> v5 migration's marker alone, so it keeps identifying the
-    back-filled population (PRD D4).
+    ``pending_since_backfilled`` is NOT written here — it is the schema
+    back-fill's marker alone (:func:`_backfill_anchorless_pending`), so it
+    keeps identifying the back-filled population (PRD D4).
 
     ASSUMES ``metadata_raw`` has already been sanitized at the caller
     boundary by :func:`strip_machine_authored_metadata`. The transition table
@@ -1281,7 +1343,8 @@ def stamp_pending_since(
 
 # The wait-anchor keys are MACHINE-authored: ``pending_since`` is written only
 # by :func:`stamp_pending_since` at the status chokepoints, and
-# ``pending_since_backfilled`` only by the one-shot v4 -> v5 migration.  A
+# ``pending_since_backfilled`` only by the schema back-fill
+# (:func:`_backfill_anchorless_pending`).  A
 # caller-supplied value for either is a forgery and is stripped at every
 # caller -> store boundary by :func:`strip_machine_authored_metadata`.
 #
@@ -1339,7 +1402,7 @@ def strip_machine_authored_metadata(
     ``audit_fields`` and ``stamp_audit_metadata``'s ``fields`` — so the
     authority rule is uniformly enforced (heuristic 10) rather than being a
     per-site judgement call. The two MACHINE writers are deliberately NOT
-    routed through it: ``_migrate_v4_to_v5`` legitimately writes both keys,
+    routed through it: ``_backfill_anchorless_pending`` legitimately writes both keys,
     and :func:`stamp_pending_since`'s return value IS the authority.
 
     STRIPS rather than raising, unlike the neighbouring ``done_provenance``
@@ -1401,7 +1464,7 @@ def strip_machine_authored_metadata(
     message = (
         'task_metadata.machine_authored_key_stripped task_id=%s tag=%s'
         ' project_root=%s keys=%s — these keys are written only by the'
-        ' status chokepoints and the v4->v5 back-fill; a caller-supplied'
+        ' status chokepoints and the schema back-fill; a caller-supplied'
         ' value is ignored'
     )
     args = (task_id if task_ref is None else task_ref, tag, project_root, forged)
@@ -1415,6 +1478,18 @@ def strip_machine_authored_metadata(
 
     cleaned = {k: v for k, v in parsed.items() if k not in _MACHINE_AUTHORED_METADATA_KEYS}
     return cleaned if isinstance(metadata, dict) else json.dumps(cleaned)
+
+
+def carry_machine_authored_metadata(stored: Mapping[str, Any], incoming: dict) -> dict:
+    """*incoming* with every machine-authored key the *stored* blob holds, carried across.
+
+    A whole-blob rewrite keeps the machine's wait anchor: it invents no key the
+    row lacks and drops none the row has, so no caller can remove one either.
+    """
+    return {
+        **incoming,
+        **{key: stored[key] for key in _MACHINE_AUTHORED_METADATA_KEYS if key in stored},
+    }
 
 
 def _emit_schema_warning(task_id: int, warning: SchemaWarning) -> None:
@@ -1715,6 +1790,72 @@ SELECT id, title, status,
        {_done_provenance_text_sql('commit')} AS done_commit
 FROM tasks WHERE tag = ? AND id IN ({{placeholders}})
 """
+
+_DONE_PROVENANCE_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS ix_tasks_done_provenance ON tasks (
+    tag, status, ({_done_provenance_text_sql('kind')}), ({_done_provenance_text_sql('commit')}), id
+)
+"""
+
+_UNINDEXED_MERGED_SQL = f"""
+tag = ? AND status = 'done' AND {_done_provenance_text_sql('kind')} = 'merged'
+AND NOT EXISTS (
+    SELECT 1 FROM task_landings g
+    WHERE g.task_id = tasks.id AND g.commit_sha = {_done_provenance_text_sql('commit')}
+)
+"""
+
+_UNINDEXED_MERGED_COMPLETIONS_SQL = f"""
+SELECT id, {_done_provenance_text_sql('commit')} AS done_commit
+FROM tasks WHERE {_UNINDEXED_MERGED_SQL} ORDER BY id
+"""
+
+_LANDED_FILES_STATE_SQL = f"""
+SELECT (SELECT MAX(landed_at) FROM task_landings) AS indexed_through,
+       (SELECT COUNT(*) FROM tasks WHERE {_UNINDEXED_MERGED_SQL}) AS unindexed
+"""
+
+_LANDED_FILE_HITS_SQL = """
+SELECT task_id, path, commit_sha, landed_at FROM task_landed_files
+WHERE path IN (SELECT value FROM json_each(?)) AND landed_at >= ?
+"""
+
+_LANDED_TASK_FACTS_SQL = """
+SELECT id, title, status FROM tasks
+WHERE tag = ? AND id IN (SELECT value FROM json_each(?))
+"""
+
+_INSERT_LANDING_SQL = """
+INSERT OR IGNORE INTO task_landings (task_id, commit_sha, landed_at) VALUES (?, ?, ?)
+"""
+
+_INSERT_LANDED_FILE_SQL = """
+INSERT OR IGNORE INTO task_landed_files (task_id, path, commit_sha, landed_at)
+VALUES (?, ?, ?, ?)
+"""
+
+
+async def _read_landed_files(
+    read_all: _ReadAll, query: LandedFilesQuery,
+) -> LandedFilesResult:
+    """The reply behind :meth:`SqliteTaskBackend.find_tasks_by_landed_files`, ranked by the index module."""
+    hit_rows = await read_all(_LANDED_FILE_HITS_SQL, (json.dumps(query.paths), query.since or ''))
+    hits = [
+        LandedFileHit(row['task_id'], row['path'], row['commit_sha'], row['landed_at'])
+        for row in hit_rows
+    ]
+    hit_ids = sorted({hit.task_id for hit in hits})
+    fact_rows = await read_all(_LANDED_TASK_FACTS_SQL, (DEFAULT_TAG, json.dumps(hit_ids)))
+    facts = {row['id']: (row['title'], _stored_status(row['status'])) for row in fact_rows}
+    [state] = await read_all(_LANDED_FILES_STATE_SQL, (DEFAULT_TAG,))
+    tasks, omitted = rank_landed_tasks(hits, facts, query)
+    return LandedFilesResult(
+        indexed_through=state['indexed_through'],
+        unindexed_merged_tasks=state['unindexed'],
+        tasks=tasks,
+        omitted=omitted,
+    )
+
 
 _TASK_FACT_DEPENDENCIES_SQL = """
 SELECT d.task_id, d.depends_on, t.id AS dep_row, t.status AS dep_status
@@ -2198,19 +2339,21 @@ class SqliteTaskBackend:
         statuses: list[str] | None,
         projection: TaskProjection | None,
         window: TaskWindow | None,
+        ids: list[int] | None = None,
+        order: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
         """The projected wire tasks ``task_rows_query`` selects, and how many tasks the filter matched.
 
-        ``statuses=[]`` matches nothing and runs no query. Dependencies are
-        read only when the projection keeps them, and only for the returned
-        tasks unless those are the whole tag.
+        ``statuses=[]`` or ``ids=[]`` matches nothing and runs no query.
+        Dependencies are read only when the projection keeps them, and only
+        for the returned tasks unless those are the whole tag.
         """
-        if statuses is not None and not statuses:
+        if (statuses is not None and not statuses) or (ids is not None and not ids):
             return {'tasks': [], 'total': 0}
         access = await self._get_read_access(project_root)
         query = task_rows_query(
             tag=tag, statuses=statuses, projection=projection, window=window,
-            columns=self._task_row_columns_cache[project_root],
+            columns=self._task_row_columns_cache[project_root], order=order, ids=ids,
         )
         rows = await access.read_all(query.sql, query.params)
         if window is None:
@@ -2221,7 +2364,7 @@ class SqliteTaskBackend:
         if projection is not None and 'dependencies' not in projection.row_keys:
             deps: dict[int, list[int]] = {}
         else:
-            whole_tag = window is None and statuses is None
+            whole_tag = window is None and statuses is None and ids is None
             deps = await _fetch_dependencies(
                 access.read_all, tag, None if whole_tag else [row['id'] for row in rows],
             )
@@ -2239,12 +2382,16 @@ class SqliteTaskBackend:
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
         fields: Sequence[str] | None = None,
+        *,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> GetTasksResult:
         projection = parse_task_projection(fields)
         await self.ensure_connected()
         page = await self._read_task_rows(
             project_root, tag or DEFAULT_TAG,
             statuses=statuses, projection=projection, window=None,
+            ids=None if ids is None else _int_task_ids(ids), order=order_by,
         )
         return {'tasks': page['tasks']}
 
@@ -2255,8 +2402,10 @@ class SqliteTaskBackend:
         *,
         limit: int,
         offset: int,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
-        """The ``[offset:offset + limit]`` window of what ``get_tasks`` would return, and its full length.
+        """The ``[offset:offset + limit]`` window of what ``get_tasks`` would return for the same filters and order, and its full length.
 
         The window, the projection and the total come from one statement, so
         they describe one snapshot, and only the windowed rows and their
@@ -2272,6 +2421,7 @@ class SqliteTaskBackend:
         return await self._read_task_rows(
             project_root, tag or DEFAULT_TAG,
             statuses=statuses, projection=projection, window=window,
+            ids=None if ids is None else _int_task_ids(ids), order=order_by,
         )
 
     async def get_task(
@@ -2406,6 +2556,39 @@ class SqliteTaskBackend:
             return {}
         access = await self._get_read_access(project_root)
         return await _read_task_facts(access.read_all, DEFAULT_TAG, int_ids)
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """The tasks whose merges landed on *query*'s paths, ranked (PRD C5)."""
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        return await _read_landed_files(access.read_all, query)
+
+    async def unindexed_merged_completions(
+        self, project_root: str,
+    ) -> list[MergedCompletion]:
+        """The merged done tasks of the default tag whose completion's landing is not recorded, by id (PRD C5)."""
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        rows = await access.read_all(_UNINDEXED_MERGED_COMPLETIONS_SQL, (DEFAULT_TAG,))
+        return [MergedCompletion(row['id'], _text_or_none(row['done_commit'])) for row in rows]
+
+    async def record_landed_files(self, project_root: str, landing: Landing) -> int:
+        """Record *landing* and its paths in one unit; return how many path rows were new (PRD C5)."""
+        await self.ensure_connected()
+        rows = [
+            (landing.task_id, path, landing.commit_sha, landing.landed_at)
+            for path in landing.paths
+        ]
+        async with self._write_unit(project_root) as conn:
+            await conn.execute(
+                _INSERT_LANDING_SQL, (landing.task_id, landing.commit_sha, landing.landed_at),
+            )
+            if not rows:
+                return 0
+            cursor = await conn.executemany(_INSERT_LANDED_FILE_SQL, rows)
+            return cursor.rowcount
 
     async def get_statuses_raw(
         self,
@@ -3496,8 +3679,9 @@ class SqliteTaskBackend:
             # merge moves a live anchor BACKWARD (measured
             # 2026-09-19T06:29:11.384Z -> 2000-01-01T00:00:00.000Z), breaking
             # the monotone-non-decreasing invariant in the over-age
-            # direction. metadata_mode='replace' still drops the stored
-            # anchor, unchanged (design decision 8).
+            # direction. No caller may write OR remove a machine-authored
+            # key: metadata_mode='replace' carries the stored ones across
+            # (carry_machine_authored_metadata, below).
             #
             # No dedup triple: this floor deliberately precedes tag
             # normalization and _parse_task_id, so the warning is per-CALL
@@ -3671,11 +3855,17 @@ class SqliteTaskBackend:
                 # the repair payload may not carry a done_provenance, since
                 # passthrough identity cannot be established against a blob
                 # that does not parse (_assert_passthrough_only_keys).
-                new_metadata = _merge_metadata(
-                    row['metadata'], json.dumps(incoming_metadata),
-                    mode=resolved_mode,
-                    project_root=project_root, tag=tag, task_id=tid,
-                )
+                stored_blob = coerce_task_metadata(row['metadata'])
+                if resolved_mode == 'replace' and stored_blob is not None:
+                    new_metadata = json.dumps(
+                        carry_machine_authored_metadata(stored_blob, incoming_metadata),
+                    )
+                else:
+                    new_metadata = _merge_metadata(
+                        row['metadata'], json.dumps(incoming_metadata),
+                        mode=resolved_mode,
+                        project_root=project_root, tag=tag, task_id=tid,
+                    )
                 # Validate the POST-MERGE blob so the deterministic
                 # cross-field invariant (I3) is caught on update, not only
                 # on submit. Warn-mode logs the census line and proceeds;
@@ -3687,7 +3877,6 @@ class SqliteTaskBackend:
                 # findings this write is responsible for. An untouched or
                 # echoed-verbatim legacy field (e.g. a JSON-bool milestone,
                 # esc-4528-2) is tolerated rather than locking the row.
-                stored_blob = coerce_task_metadata(row['metadata'])
                 written_blob = coerce_task_metadata(new_metadata)
                 _assert_deferral_unchanged(
                     stored_blob, parsed_metadata, written_blob, task_id,
@@ -3958,9 +4147,9 @@ class SqliteTaskBackend:
 
         Reachable only from :class:`TaskInterceptor`'s rotation hook
         (``reconciliation/audit_trail_rotation.py``).  Removing keys needs a
-        replace, and a public ``update_task`` replace drops the machine-authored
-        wait anchor; this writer carries the stored anchor across instead.  It
-        admits ``done_provenance`` only as a verbatim passthrough (the same
+        whole-blob rewrite; like a public ``update_task`` replace, it carries
+        the stored machine-authored keys across
+        (:func:`carry_machine_authored_metadata`).  It admits ``done_provenance`` only as a verbatim passthrough (the same
         :func:`_assert_passthrough_only_keys` rule update_task applies, which
         carries the defect keys the same way),
         refuses any change to ``files`` (``candidate_key`` derives from them),
@@ -4009,10 +4198,7 @@ class SqliteTaskBackend:
                 project_root=project_root, tag=tag, task_id=tid,
             ))
             _assert_passthrough_only_keys(row['metadata'], incoming, task_id)
-            new_blob = {
-                **incoming,
-                **{key: stored[key] for key in _MACHINE_AUTHORED_METADATA_KEYS if key in stored},
-            }
+            new_blob = carry_machine_authored_metadata(stored, incoming)
             new_metadata = json.dumps(new_blob)
             _assert_deferral_unchanged(stored, incoming, new_blob, task_id)
             stored_files, new_files = _files_for_key(row['metadata']), _files_for_key(new_metadata)
@@ -4760,7 +4946,9 @@ def _assert_passthrough_only_keys(
             raise refusal(task_id)
 
 
-_STATUS_CLEARABLE_KEYS: frozenset[str] = frozenset({'deferral'}) | GATE_EPISODE_STAMP_KEYS
+_STATUS_CLEARABLE_KEYS: frozenset[str] = (
+    frozenset({'deferral', CANCEL_REASON_KEY}) | GATE_EPISODE_STAMP_KEYS
+)
 
 
 def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:

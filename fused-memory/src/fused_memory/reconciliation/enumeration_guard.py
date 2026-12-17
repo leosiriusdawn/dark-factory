@@ -90,7 +90,7 @@ from typing import Any, NamedTuple
 
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 from fused_memory.models.enums import MemoryCategory, SourceStore
-from fused_memory.models.scope import resolve_project_id_for_root
+from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.citation_verifier import (
     LivenessVerdict,
     MemoryLiveness,
@@ -415,7 +415,7 @@ async def _resolve_members(
     ))
     if not distinct:
         return {}
-    project_id = await asyncio.to_thread(resolve_project_id_for_root, project_root)
+    project_id = resolve_project_id(project_root)
     resolved = await _bounded_verdicts(distinct, memory_service, project_id)
     verdicts = dict(zip(distinct, resolved, strict=True))
     inconclusive = {

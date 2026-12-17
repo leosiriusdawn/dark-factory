@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,14 +24,17 @@ from orchestrator.verify_cache.definition_graph import (
     Target,
     build_graph,
     closure,
+    closure_base,
+    extend,
     import_reach,
 )
-from orchestrator.verify_cache.graph_parts import PART_RETENTION, PartStore
+from orchestrator.verify_cache.graph_parts import PART_RETENTION, PartCache, PartStore
 from orchestrator.verify_cache.source_model import (
     RULE_VERSION,
     FallbackReason,
     ImportBinding,
     Place,
+    SourceModel,
     model,
 )
 
@@ -898,3 +901,127 @@ class TestImportReach:
 
     def test_an_import_under_a_declared_root_resolves_as_module_file_does(self, tmp_path: Path) -> None:
         assert _reach(tmp_path, 'rooted.py') == {'rooted.py', 'src/lib/__init__.py', 'src/lib/mod.py'}
+
+
+def _union(*starts: StartSet) -> StartSet:
+    executed: dict[str, set[str]] = {}
+    for start in starts:
+        for path, qualnames in start.executed.items():
+            executed.setdefault(path, set()).update(qualnames)
+    return StartSet(
+        executed={path: frozenset(names) for path, names in executed.items()},
+        whole=frozenset().union(*(start.whole for start in starts)),
+        loads_started=frozenset().union(*(start.loads_started for start in starts)),
+        ran_at_load=starts[0].ran_at_load,
+    )
+
+
+def _extended(graph: DefinitionGraph, first: StartSet, *more: StartSet) -> Closure:
+    base = closure_base(graph, first)
+    for start in more:
+        base = extend(graph, base, start)
+    return base.closure()
+
+
+class TestClosureBases:
+    """A walk from a finished base with more start tasks reaches the closure of the union, so a base can be shared."""
+
+    @pytest.mark.parametrize(
+        'splits',
+        [
+            (
+                StartSet(whole=frozenset({'tests/conftest.py'})),
+                StartSet(whole=frozenset({'tests/test_mod.py'})),
+                StartSet(executed={'tests/test_mod.py': frozenset({'test_it'})}),
+            ),
+            (
+                StartSet(executed={'shares_root.py': frozenset({'test_it'})}),
+                StartSet(whole=frozenset({'shares_root.py'})),
+            ),
+            (
+                StartSet(executed={'uses_lazy.py': frozenset({'f'}), 'uses_shadow.py': frozenset({'f'})}),
+                StartSet(whole=frozenset({'uses_lazy.py', 'missing.py'})),
+            ),
+        ],
+        ids=['conftest-then-file-then-functions', 'function-then-its-file-whole', 'functions-then-whole-and-absent'],
+    )
+    def test_a_base_extended_equals_the_closure_of_the_union(
+        self, tmp_path: Path, splits: tuple[StartSet, ...],
+    ) -> None:
+        graph = _build(MemoryTree(_WHOLE_FILES), _store(tmp_path))
+        extended = _extended(graph, *splits)
+        assert extended == closure(graph, _union(*splits))
+        whole = _whole_paths(extended)
+        assert not {item for item in extended.items if item.path in whole and item.kind is not ItemKind.WHOLE_FILE}
+
+    def test_loads_started_in_an_extension_equals_the_union(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_LOAD_FILES), _store(tmp_path))
+        first = StartSet(executed={'user.py': frozenset({'f'})}, ran_at_load=_POST_INIT.ran_at_load)
+        more = StartSet(loads_started=frozenset({'models.py'}), ran_at_load=_POST_INIT.ran_at_load)
+        assert _extended(graph, first, more) == closure(graph, _union(first, more))
+
+    def test_a_base_alone_is_the_closure_of_its_start(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_LOAD_FILES), _store(tmp_path))
+        start = StartSet(executed={'user.py': frozenset({'f'})}, ran_at_load=_POST_INIT.ran_at_load)
+        assert closure_base(graph, start).closure() == closure(graph, start)
+
+    def test_extending_with_another_ran_at_load_is_refused(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_LOAD_FILES), _store(tmp_path))
+        base = closure_base(graph, StartSet(executed={'user.py': frozenset({'f'})}, ran_at_load=_POST_INIT.ran_at_load))
+        with pytest.raises(ValueError, match=r'ran_at_load.*C\.__post_init__'):
+            extend(graph, base, StartSet(executed={'lonely.py': frozenset({'g'})}))
+
+    def test_extending_a_base_on_another_graph_is_refused(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        one = _build(MemoryTree(_LOAD_FILES), store)
+        other = _build(MemoryTree(_WHOLE_FILES), store)
+        base = closure_base(one, StartSet(executed={'user.py': frozenset({'f'})}))
+        with pytest.raises(ValueError, match=f'{one.tree}.*{other.tree}'):
+            extend(other, base, StartSet(executed={'uses_lazy.py': frozenset({'f'})}))
+
+
+class TestImportReachIsStable:
+    def test_a_second_call_on_one_graph_gives_the_same_set(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_REACH_FILES), _store(tmp_path))
+        first = import_reach(graph, ['chain.py', 'p/rel.py'])
+        assert import_reach(graph, ['chain.py', 'p/rel.py']) == first
+        assert first == {'chain.py', 'dotted.py', 'a/__init__.py', 'a/b/__init__.py', 'a/b/c.py', 'p/rel.py', 'p/__init__.py', 'p/y.py'}
+
+    def test_overlapping_roots_reach_the_union_of_their_reaches(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_REACH_FILES), _store(tmp_path))
+        dotted = import_reach(graph, ['dotted.py'])
+        chain = import_reach(graph, ['chain.py'])
+        assert import_reach(graph, ['dotted.py', 'chain.py', 'star.py']) == dotted | chain | import_reach(graph, ['star.py'])
+
+
+class _CountingParts:
+    """A part cache that is not a PartStore: it counts each call and keeps parts in memory."""
+
+    def __init__(self) -> None:
+        self.parts: dict[str, SourceModel] = {}
+        self.calls: list[str] = []
+
+    def load(self, oids: Sequence[str], now: datetime) -> dict[str, SourceModel]:
+        self.calls.append('load')
+        return {oid: self.parts[oid] for oid in oids if oid in self.parts}
+
+    def save(self, models: Mapping[str, SourceModel], now: datetime) -> None:
+        self.calls.append('save')
+        self.parts.update(models)
+
+    def prune(self, now: datetime) -> int:
+        self.calls.append('prune')
+        return 0
+
+
+class TestPartCacheSeam:
+    def test_build_graph_takes_any_part_cache(self, tmp_path: Path) -> None:
+        parts = _CountingParts()
+        cache: PartCache = parts
+        tree = MemoryTree(_REACH_FILES)
+        graph = build_graph(tree.tree, tree, cache, now=_NOW)
+        assert graph == _build(tree, _store(tmp_path))
+        assert parts.calls == ['load', 'save', 'prune']
+        tree.requested.clear()
+        assert build_graph(tree.tree, tree, cache, now=_NOW) == graph
+        assert tree.requested == [git_blob_id(_REACH_FILES['pyproject.toml'])]

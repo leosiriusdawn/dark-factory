@@ -10,7 +10,6 @@ import itertools
 import json
 import logging
 import os
-import re
 import sys
 import tempfile
 import uuid
@@ -21,7 +20,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import startup_completion_fixtures as scf
-from _transcript_fixtures import assistant_record, bash_launch, bg_launch_result
+from _transcript_fixtures import (
+    append_records,
+    assert_no_hook_errors,
+    assistant_record,
+    bash_launch,
+    bg_launch_result,
+    observed_config_dir,
+    take_hook_errors,
+    write_transcript,
+)
+from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
@@ -35,20 +44,15 @@ from shared.cli_invoke import (
     TranscriptWatch,
     _cpu_priority_prefix,
     _materialize_stdin,
-    _to_token_count,
     build_failure_message,
     classify_agent_failure,
     classify_cap_kill,
-    count_transcript_turns,
-    detect_transcript_model_id,
     invoke_claude_agent,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
     is_zero_output_timeout,
     parse_claude_output,
-    read_transcript_records,
     run_cli_subprocess,
-    transcript_model_id_for_session,
 )
 from shared.cost_store import CapReason
 from shared.invocation_outcome import classify_invocation
@@ -60,25 +64,24 @@ from shared.testing_stdin import (
     STDIN_STARVATION_STUB,
     make_starving_exec,
 )
+from shared.transcript import (
+    count_transcript_turns,
+    detect_transcript_model_id,
+    read_transcript_records,
+    transcript_model_id_for_session,
+)
 from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off_env
 from shared.watchdog_bounds import KillRegime
 
 pytestmark = pytest.mark.medium
 
 
-class TestToTokenCount:
-
-    def test_zero_returns_none(self):
-        """_to_token_count(0) returns None — zero means provider did not report."""
-        assert _to_token_count(0) is None
-
-    def test_none_returns_none(self):
-        """_to_token_count(None) returns None — provider did not report."""
-        assert _to_token_count(None) is None
-
-    def test_positive_int_returned_unchanged(self):
-        """_to_token_count(42) returns 42 — real token count passes through."""
-        assert _to_token_count(42) == 42
+@pytest.fixture(autouse=True)
+def _no_swallowed_hook_errors():
+    """Fail a test whose ObservedConfigDir hook raised (the locator swallows it)."""
+    take_hook_errors()
+    yield
+    assert_no_hook_errors()
 
 
 def _make_result(**overrides: Any) -> AgentResult:
@@ -2465,6 +2468,34 @@ class TestInvokeClaudeAgentForwardsStartupGraceSecs:
         )
 
 
+class TestInvokeClaudeAgentForwardsServerErrorStartupGrace:
+    """invoke_claude_agent hands server_error_startup_grace_secs to the runner's TranscriptWatch (C5)."""
+
+    @staticmethod
+    async def _captured_watch(tmp_path, **kwargs) -> TranscriptWatch:
+        captured: dict = {}
+
+        async def capturing_run_subprocess(cmd, cwd, env, **runner_kwargs):
+            captured.update(runner_kwargs)
+            return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
+
+        await invoke_claude_agent(
+            prompt='x', system_prompt='s', cwd=tmp_path,
+            runner=capturing_run_subprocess, **kwargs,
+        )
+        return captured['transcript']
+
+    async def test_a_set_extension_reaches_the_transcript_watch(self, tmp_path):
+        watch = await self._captured_watch(tmp_path, server_error_startup_grace_secs=444.0)
+
+        assert watch.server_error_startup_grace_secs == 444.0
+
+    async def test_an_omitted_extension_leaves_it_unset(self, tmp_path):
+        watch = await self._captured_watch(tmp_path)
+
+        assert watch.server_error_startup_grace_secs is None
+
+
 class TestInvokeClaudeAgentForwardsProgressExtensionParams:
     """invoke_claude_agent must forward working_idle_secs/absolute_cap_secs to run_cli_subprocess.
 
@@ -2501,231 +2532,15 @@ class TestInvokeClaudeAgentForwardsProgressExtensionParams:
         )
 
 
-def _make_gate(
-    *,
-    account_count: int = 2,
-    before_invoke_tokens: str | list[str] = 'token-a',
-    handle_cap_detected: bool = False,
-    active_account_name: str = 'acct-a',
-) -> MagicMock:
-    """Factory for a gate mock used in TestHeuristicCapGating.
-
-    Layers the heuristic-specific ``_handle_cap_detected`` attribute onto the
-    canonical ``make_gate_mock()`` so the heuristic cap path can be exercised.
-    """
-    if isinstance(before_invoke_tokens, list):
-        before_invoke = AsyncMock(side_effect=before_invoke_tokens)
-    else:
-        before_invoke = AsyncMock(return_value=before_invoke_tokens)
-    gate = make_gate_mock(
-        account_count=account_count,
-        before_invoke=before_invoke,
-        active_account_name=active_account_name,
-    )
-    gate._handle_cap_detected = MagicMock(return_value=handle_cap_detected)
-    # Post-W4-ε, cli_invoke derives heuristic-cap attribution from
-    # usage_gate.lease_is_current(slot.lease) (captured before slot.report()
-    # runs), not from _handle_cap_detected's return value. Mirror the two so
-    # the ``handle_cap_detected`` knob drives retry-gating either way — and so
-    # _handle_cap_detected stays meaningful against the pre-rewrite path.
-    gate.lease_is_current = MagicMock(return_value=handle_cap_detected)
-    return gate
-
-
-@pytest.mark.asyncio
-class TestHeuristicCapGating:
-    """Tests that the heuristic cap-detection path gates retry on
-    _handle_cap_detected's return value."""
-
-    async def test_heuristic_cap_no_retry_when_handle_returns_false(self):
-        """Heuristic fires but _handle_cap_detected returns False → no retry."""
-        gate = _make_gate()
-
-        # Craft a result that triggers the heuristic: error, zero cost, instant
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=heuristic_result,
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            # Previously tested with max_cap_retries=1; param removed in task-1401.
-            # The fix should return without raising.
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='hi',
-            )
-
-        assert got.success is False
-        mock_invoke.assert_called_once()
-        mock_asyncio.sleep.assert_not_called()
-        # confirm_account_ok is skipped when cap_marked=False (token unresolvable)
-        gate.confirm_account_ok.assert_not_called()
-        # on_agent_complete is also skipped — unattributed cap hits must not be
-        # miscounted as legitimate zero-cost completions by downstream consumers.
-        gate.on_agent_complete.assert_not_called()
-
-    async def test_heuristic_cap_retries_when_handle_returns_true(self):
-        """Heuristic fires and _handle_cap_detected returns True → retry happens."""
-        gate = _make_gate(
-            before_invoke_tokens=['token-a', 'token-b'],
-            handle_cap_detected=True,
-            active_account_name='acct-b',
-        )
-
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-        ok_result = _make_result(success=True, cost_usd=0.5)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[heuristic_result, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
-
-        assert got.success is True
-        assert mock_invoke.call_count == 2
-        mock_asyncio.sleep.assert_called_once_with(_CAP_HIT_COOLDOWN_SECS)
-
-    async def test_heuristic_cap_unresolved_token_logs_warning(self, caplog):
-        """When _handle_cap_detected returns False, warning is logged."""
-        gate = _make_gate()
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=heuristic_result,
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
-
-        assert 'suspicious zero-cost instant exit' in caplog.text
-        assert 'heuristic cap suspected but no account could be marked' in caplog.text
-        assert 'token unresolved' in caplog.text
-
-    async def test_heuristic_cap_false_does_not_increment_consecutive_hits(self):
-        """_handle_cap_detected returning False never increments consecutive_cap_hits."""
-        gate = _make_gate()
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[heuristic_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            # Unlimited retries: if consecutive_cap_hits were incremented the loop
-            # would never terminate (or exhaust side_effect).  The fix must exit
-            # immediately without incrementing the counter.  Using side_effect
-            # (finite list) means a spurious retry raises StopIteration instantly
-            # rather than hanging — faster and more descriptive failure.
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='hi',
-            )
-
-        # invoke_claude_agent called exactly once — no retry loop entered
-        mock_invoke.assert_called_once()
-        mock_asyncio.sleep.assert_not_called()
-        assert got.success is False
-
-    async def test_unattributed_heuristic_cap_on_a_resume_is_returned(self):
-        """cap_marked=False + resume_session_id → the attempt is returned, no retry, no sleep.
-
-        The heuristic fires but _handle_cap_detected returns False (token
-        unresolvable), so the attempt is treated as a normal failure.  It took
-        a turn and carries no rejection marker, so it is not a resume rejection
-        (task 5579): it is the terminal attempt, exactly as for a fresh call.
-        """
-        gate = _make_gate(before_invoke_tokens=['token-a', 'token-b'])
-
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=heuristic_result,
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='hi', resume_session_id='sess-123',
-            )
-
-        mock_invoke.assert_called_once()
-        mock_asyncio.sleep.assert_not_called()
-        assert got.success is False
-        assert got.resume_fallbacks == 0
-
-    async def test_heuristic_cap_exponential_backoff_on_consecutive_hits(self):
-        """Two consecutive heuristic-True hits produce exponentially increasing cooldowns.
-
-        With account_count=1, each hit increments full_cycles:
-          hit 1 → full_cycles=0 → cooldown = _CAP_HIT_COOLDOWN_SECS * 2^0
-          hit 2 → full_cycles=1 → cooldown = _CAP_HIT_COOLDOWN_SECS * 2^1
-        This pins the counter-increment and backoff formula for the heuristic path.
-        """
-        gate = _make_gate(account_count=1, handle_cap_detected=True)
-
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-        ok_result = _make_result(success=True, cost_usd=0.5)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[heuristic_result, heuristic_result, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
-
-        assert got.success is True
-        assert mock_invoke.call_count == 3
-        assert mock_asyncio.sleep.call_count == 2
-
-        # Cooldown should double on the second hit
-        first_cooldown = mock_asyncio.sleep.call_args_list[0][0][0]
-        second_cooldown = mock_asyncio.sleep.call_args_list[1][0][0]
-        assert first_cooldown == _CAP_HIT_COOLDOWN_SECS
-        assert second_cooldown == _CAP_HIT_COOLDOWN_SECS * 2
-
-
 @pytest.mark.asyncio
 class TestInvokeWithCapRetryOutcomeRouting:
-    """Pin invoke_with_cap_retry's auth/wedge/heuristic routing to a single
-    classify_invocation call (task beta consumer-rewire, reify-3604 at the
-    cli layer).
+    """Pin invoke_with_cap_retry's caller-visible routing of a local CLI
+    error, an unresolvable resume, an auth failure and a zero-output wedge
+    (task beta consumer-rewire, reify-3604 at the cli layer).
 
-    Each test asserts both (1) the caller-visible routing behaviour is
-    unchanged, and (2) the routing decision is actually driven by
-    ``classify_invocation`` via a ``wraps=`` spy on
-    ``shared.invocation_outcome.classify_invocation``. Assertion (2) is RED
-    today — invoke_with_cap_retry does not call classify_invocation at all
-    yet (auth/wedge/heuristic routing reads AgentResult fields directly, and
-    the cap path delegates to ``slot.detect_cap_hit`` on a *mocked* gate here,
-    which never touches the real classifier) — and turns GREEN once the
-    consumer-rewire lands.
+    That routing is derived from one ``classify_invocation`` per attempt;
+    test_cap_retry_attempt_verdict.py (B6) pins that single classification on
+    a real gate, so these tests assert routing only.
     """
 
     async def test_reify_3604_cli_local_error_not_treated_as_cap(self):
@@ -2744,8 +2559,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   return_value=result) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.invocation_outcome.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
 
@@ -2754,10 +2567,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         mock_sleep.assert_not_awaited()
         assert got is result
         assert got.success is False
-        assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
-            'classify_invocation so CliLocalError precedence applies'
-        )
 
     async def test_unresolvable_resume_session_not_treated_as_cap(self):
         """An unresolvable ``--resume`` must not mark a HEALTHY account CAPPED.
@@ -2766,12 +2575,11 @@ class TestInvokeWithCapRetryOutcomeRouting:
         escape of 2026-07-29): a zero-cost, <=1-turn, sub-5s failure the CLI
         produced entirely LOCALLY — it resolves the session id against the
         on-disk transcript store and exits before contacting the API, so a usage
-        cap can never be the cause.  Without a positive non-cap attribution the
-        heuristic net takes its ``else`` branch and reports a SYNTHETIC cap hit,
-        churning the account pool through compounding cooldowns for an error the
-        API never saw.
+        cap can never be the cause.  Before S20 η the zero-cost heuristic net
+        reported such a failure as a SYNTHETIC cap hit, churning the account pool
+        through compounding cooldowns for an error the API never saw.
 
-        A genuine rejection exits in about 1s, inside the net's 5000 ms window
+        A genuine rejection exits in about 1s, inside the old net's 5000 ms window
         (re-measured on CLI 2.1.314, task 5579).  The stderr string and its
         placement were first measured against Claude Code CLI 2.1.236 on
         2026-08-19.
@@ -2815,8 +2623,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[auth_failed, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.invocation_outcome.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
 
@@ -2824,10 +2630,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         assert mock_invoke.await_count == 2
         gate._handle_auth_failure.assert_called_once()
         mock_sleep.assert_not_awaited()
-        assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
-            'classify_invocation so AuthFailed is derived from it'
-        )
 
     async def test_zero_output_wedge_on_resume_clears_session(self):
         """A zero-output timed-out result on a caller-initiated resume clears
@@ -2845,8 +2647,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[wedge, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            patch('shared.invocation_outcome.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(
                 gate, 'lbl', prompt='real-prompt', resume_session_id='wedged-Y',
@@ -2857,10 +2657,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         second = mock_invoke.call_args_list[1]
         assert second.kwargs.get('resume_session_id') is None
         assert second.kwargs.get('prompt') == 'real-prompt'
-        assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
-            'classify_invocation so ZeroOutputWedge is derived from it'
-        )
 
 
 # ── run_cli_subprocess process-group fix ────────────────────────────────────────
@@ -3065,7 +2861,7 @@ class TestClassifyAgentFailureOutcomeProjection:
         """result.success=True (classify_invocation -> OK) => kind SUCCESS,
         and the verdict is actually derived via classify_invocation."""
         result = AgentResult(success=True, output='done', subtype='success', turns=3)
-        with patch('shared.invocation_outcome.classify_invocation',
+        with patch('shared.agent_failure.classify_invocation',
                    wraps=classify_invocation) as spy_classify:
             cls = classify_agent_failure(result)
         assert cls.kind is AgentFailureKind.SUCCESS
@@ -3081,7 +2877,7 @@ class TestClassifyAgentFailureOutcomeProjection:
         result = AgentResult(
             success=False, output='Unauthorized', subtype='', api_error_status=status,
         )
-        with patch('shared.invocation_outcome.classify_invocation',
+        with patch('shared.agent_failure.classify_invocation',
                    wraps=classify_invocation) as spy_classify:
             cls = classify_agent_failure(result)
         assert cls.kind is AgentFailureKind.API_ERROR
@@ -4240,34 +4036,10 @@ def _kill_decision_clock():
     return _side_effect, decided_at
 
 
-@pytest.mark.asyncio
-def _make_watchdog_proc(*, flush: tuple[bytes, bytes] | None = None) -> MagicMock:
-    """A fake CLI proc that drives ``run_cli_subprocess``'s watchdog kill path.
-
-    communicate() hangs on its first call until the watchdog cancels it. Its
-    second call, inside the SIGTERM grace, raises TimeoutError when *flush* is
-    None (the SIGKILL branch, so ``terminate_process_group`` is called) and
-    returns *flush* otherwise (the SIGTERM-flush branch).
-    """
-    calls = 0
-
-    async def communicate(input=None):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await asyncio.Event().wait()
-        if flush is None:
-            raise TimeoutError
-        return flush
-
-    proc = MagicMock()
-    proc.communicate = communicate
-    proc.terminate = MagicMock()
-    proc.kill = MagicMock()
-    proc.wait = AsyncMock()
-    proc.returncode = None
-    proc.pid = 12345
-    return proc
+# Transcripts for the watchdog suites.  A started session that has written no
+# assistant turn reads 0 turns; one assistant record reads 1.
+_ZERO_TURNS = [{'type': 'user'}]
+_ONE_TURN = [assistant_record([])]
 
 
 class TestRunSubprocessWatchdog:
@@ -4276,7 +4048,7 @@ class TestRunSubprocessWatchdog:
     These tests verify that the new watchdog param ``startup_grace_secs``
     enables a fast pre-turn-1 kill when a zero-turn startup wedge is detected,
     distinct from the per-role post-turn-1 ceiling. They drive the kill path
-    with ``_make_watchdog_proc``'s SIGKILL-branch fake.
+    with ``make_watchdog_proc``'s SIGKILL-branch fake.
     """
 
     async def test_startup_wedge_killed_at_grace_not_ceiling(self, tmp_path):
@@ -4291,9 +4063,10 @@ class TestRunSubprocessWatchdog:
 
         sid = str(uuid.uuid4())
         cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
+        # A started session with no assistant turn: every poll reads 0 turns.
+        write_transcript(cfg_dir, sid, _ZERO_TURNS)
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -4304,7 +4077,6 @@ class TestRunSubprocessWatchdog:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
             patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke.count_transcript_turns', return_value=0),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4326,7 +4098,7 @@ class TestRunSubprocessWatchdog:
         """B7 conservative degrade: unreadable/absent transcript (None) must NOT trigger
         the startup-grace fast kill.
 
-        When count_transcript_turns returns None, the watchdog cannot prove a wedge.
+        With no transcript on disk every read is None, and the watchdog cannot prove a wedge.
         The run must survive past startup_grace_secs and be killed only at the ceiling
         (timeout_seconds).  Wall-clock must be >= ~0.25s (past the 0.05s grace).
 
@@ -4340,7 +4112,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4349,7 +4121,6 @@ class TestRunSubprocessWatchdog:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.count_transcript_turns', return_value=None),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4381,7 +4152,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         _write_model_transcript(cfg_dir, sid, [{'type': 'assistant'}] * 5)
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4412,22 +4183,24 @@ class TestRunSubprocessWatchdog:
 
         After startup_grace_secs expires with live_turns=None (unreadable transcript),
         the poll must NOT degenerate to 0.0 (causing a tight-spin that hammers
-        count_transcript_turns hundreds/thousands of times).
+        the transcript hundreds/thousands of times).
 
-        Asserts that count_transcript_turns is called at most 20 times across the
-        full 0.4s window (~8 calls expected at the 0.05s poll cadence).
+        Asserts that the transcript is read at most 20 times across the full
+        0.4s window (~8 poll reads expected at the 0.05s poll cadence, plus the
+        post-kill re-read).  No transcript is written, so every read is None;
+        the observed config dir counts the reads, one glob each.
 
         Fails before step-8: once elapsed >= startup_grace_secs with live_turns=None,
         time_to_grace = max(0.0, grace - elapsed) = 0.0, so
         poll = min(_WATCHDOG_POLL_SECS=0.05, 0.0, time_to_ceiling) = 0.0;
         asyncio.wait(timeout=0.0) returns immediately and the loop tight-spins,
-        calling count_transcript_turns hundreds/thousands of times in the 0.4s window.
+        reading the transcript hundreds/thousands of times in the 0.4s window.
         """
         sid = str(uuid.uuid4())
-        cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
+        plain_cfg_dir = tmp_path / 'cfg'
+        plain_cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4435,14 +4208,14 @@ class TestRunSubprocessWatchdog:
 
         call_counter = [0]
 
-        def counting_count_turns(config_dir, session_id):
+        def count_lookup():
             call_counter[0] += 1
-            return None
+
+        cfg_dir = observed_config_dir(plain_cfg_dir, count_lookup)
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=counting_count_turns),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.05),
         ):
             result = await run_cli_subprocess(
@@ -4453,7 +4226,7 @@ class TestRunSubprocessWatchdog:
 
         assert result.timed_out is True, 'Expected timed_out=True (killed at ceiling)'
         assert call_counter[0] <= 20, (
-            f'count_transcript_turns called {call_counter[0]} times — '
+            f'transcript read {call_counter[0]} times — '
             f'busy-loop detected; expected ≤20 (bounded by ~0.05s poll cadence)'
         )
 
@@ -4470,7 +4243,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4479,7 +4252,6 @@ class TestRunSubprocessWatchdog:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.count_transcript_turns', return_value=None),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.05),
         ):
             task = asyncio.ensure_future(run_cli_subprocess(
@@ -4501,18 +4273,7 @@ class TestRunSubprocessWatchdog:
         terminate_pg_mock.assert_called_once()
 
 
-_KILL_STDERR_RE = re.compile(
-    r'after (\d+\.\d)s: (\w+) timeout \(bound=([^),]+)(?:, idle=(\d+\.\d)s)?\)'
-)
-_ELAPSED_ROUNDING_SECS = 0.05
 _SLOW_SPAWN_SECS = 0.5
-
-
-def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
-    match = _KILL_STDERR_RE.search(stderr)
-    assert match is not None, f'stderr names no attributed watchdog kill: {stderr!r}'
-    idle = None if match.group(4) is None else float(match.group(4))
-    return float(match.group(1)), match.group(2), match.group(3), idle
 
 
 @pytest.mark.asyncio
@@ -4522,13 +4283,13 @@ def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
 class TestWatchdogKillAttribution:
     """Each watchdog kill tier names its own regime, bound and real elapsed time in stderr.
 
-    Drives ``run_cli_subprocess`` with ``_make_watchdog_proc``, through both
+    Drives ``run_cli_subprocess`` with ``make_watchdog_proc``, through both
     its SIGKILL and its SIGTERM-flush branch. No poll cadence is patched: in
     both regimes each poll already wakes at the nearest kill deadline.
     """
 
     @staticmethod
-    async def _run(tmp_path, proc, *, timeout_seconds, transcript, turns_patch, spawn_secs=0.0):
+    async def _run(tmp_path, proc, *, timeout_seconds, transcript, spawn_secs=0.0):
         async def fake_exec(*args, **kwargs):
             await asyncio.sleep(spawn_secs)
             return proc
@@ -4541,8 +4302,6 @@ class TestWatchdogKillAttribution:
             stack.enter_context(
                 patch('shared.cli_invoke.snapshot_process_group', return_value='stubbed tree')
             )
-            if turns_patch is not None:
-                stack.enter_context(turns_patch)
             return await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
                 backend='claude', model='opus', timeout_seconds=timeout_seconds,
@@ -4552,7 +4311,7 @@ class TestWatchdogKillAttribution:
     @staticmethod
     def _assert_attributed(result, *, regime, bound, timeout_seconds):
         assert result.timed_out is True
-        elapsed, named_regime, named_bound, idle = _parse_kill_stderr(result.stderr)
+        elapsed, named_regime, named_bound, idle = parse_kill_stderr(result.stderr)
         assert named_regime == regime.value
         assert named_bound == bound
         if regime is not KillRegime.ROLE_CEILING:
@@ -4560,31 +4319,35 @@ class TestWatchdogKillAttribution:
         bound_secs = float(bound.removesuffix('s'))
         governed = idle if regime is KillRegime.WORKING_IDLE else elapsed
         assert governed is not None, f'a {regime.value} kill names no idle time: {result.stderr!r}'
-        assert governed + _ELAPSED_ROUNDING_SECS >= bound_secs, (
+        assert governed + ELAPSED_ROUNDING_SECS >= bound_secs, (
             f'kill reported at {governed}s, before its own {bound} bound'
         )
         if idle is not None:
             assert regime is KillRegime.WORKING_IDLE, result.stderr
-            assert idle - _ELAPSED_ROUNDING_SECS <= elapsed, (
+            assert idle - ELAPSED_ROUNDING_SECS <= elapsed, (
                 f'idle {idle}s exceeds the total elapsed {elapsed}s'
             )
-        assert elapsed - _ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
+        assert elapsed - ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
             f'kill reported at {elapsed}s, after the run ended ({result.duration_ms}ms)'
         )
 
     @staticmethod
-    def _watch(tmp_path, **bounds):
+    def _watch(tmp_path, records=None, **bounds):
+        """A watch on a fresh config dir holding *records* as its transcript, or
+        no transcript at all when *records* is None (every read is unreadable)."""
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
-        return TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=cfg_dir, **bounds)
+        sid = str(uuid.uuid4())
+        if records is not None:
+            write_transcript(cfg_dir, sid, records)
+        return TranscriptWatch(session_id=sid, config_dir=cfg_dir, **bounds)
 
     async def test_startup_grace_sigkill_names_the_grace_not_the_ceiling(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=12.0,
-            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
-            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+            transcript=self._watch(tmp_path, _ZERO_TURNS, startup_grace_secs=0.05),
         )
 
         self._assert_attributed(
@@ -4594,9 +4357,8 @@ class TestWatchdogKillAttribution:
 
     async def test_startup_grace_sigterm_flush_keeps_the_cli_tail(self, tmp_path):
         result = await self._run(
-            tmp_path, _make_watchdog_proc(flush=(b'', b'cli tail')), timeout_seconds=12.0,
-            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
-            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+            tmp_path, make_watchdog_proc(flush=(b'', b'cli tail')), timeout_seconds=12.0,
+            transcript=self._watch(tmp_path, _ZERO_TURNS, startup_grace_secs=0.05),
         )
 
         self._assert_attributed(
@@ -4606,14 +4368,14 @@ class TestWatchdogKillAttribution:
         assert result.stderr.endswith('cli tail')
 
     async def test_working_idle_names_the_idle_bound(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.05,
             transcript=self._watch(
-                tmp_path, startup_grace_secs=0.02, working_idle_secs=0.1, absolute_cap_secs=30.0
+                tmp_path, _ONE_TURN,
+                startup_grace_secs=0.02, working_idle_secs=0.1, absolute_cap_secs=30.0,
             ),
-            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=1),
         )
 
         # idle_bound = max(working_idle_secs, timeout_seconds)
@@ -4622,27 +4384,40 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_absolute_cap_names_the_cap(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.05,
             transcript=self._watch(
-                tmp_path, startup_grace_secs=0.02, working_idle_secs=30.0, absolute_cap_secs=0.2
+                tmp_path, _ONE_TURN,
+                startup_grace_secs=0.02, working_idle_secs=30.0, absolute_cap_secs=0.2,
             ),
-            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=1),
         )
 
         self._assert_attributed(
             result, regime=KillRegime.ABSOLUTE_CAP, bound='0.2s', timeout_seconds=0.05
         )
 
+    async def test_server_error_startup_grace_names_the_extended_bound(self, tmp_path):
+        watch = self._watch(
+            tmp_path, _ZERO_TURNS, startup_grace_secs=0.05, server_error_startup_grace_secs=0.2
+        )
+
+        result = await self._run(
+            tmp_path, make_watchdog_proc(), timeout_seconds=12.0, transcript=watch,
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.SERVER_ERROR_STARTUP_GRACE, bound='0.2s',
+            timeout_seconds=12.0,
+        )
+
     async def test_unreadable_transcript_kill_names_the_role_ceiling(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.3,
             transcript=self._watch(tmp_path, startup_grace_secs=0.05),
-            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=None),
         )
 
         self._assert_attributed(
@@ -4650,10 +4425,10 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_flat_path_without_transcript_names_the_role_ceiling(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
-            tmp_path, proc, timeout_seconds=0.2, transcript=None, turns_patch=None,
+            tmp_path, proc, timeout_seconds=0.2, transcript=None,
         )
 
         self._assert_attributed(
@@ -4671,13 +4446,13 @@ class TestWatchdogKillAttribution:
         proc.pid = 12345
 
         result = await self._run(
-            tmp_path, proc, timeout_seconds=30.0, transcript=None, turns_patch=None,
+            tmp_path, proc, timeout_seconds=30.0, transcript=None,
             spawn_secs=_SLOW_SPAWN_SECS,
         )
 
-        elapsed, regime, _, _ = _parse_kill_stderr(result.stderr)
+        elapsed, regime, _, _ = parse_kill_stderr(result.stderr)
         assert regime == KillRegime.ROLE_CEILING.value
-        assert elapsed + _SLOW_SPAWN_SECS <= result.duration_ms / 1000 + _ELAPSED_ROUNDING_SECS, (
+        assert elapsed + _SLOW_SPAWN_SECS <= result.duration_ms / 1000 + ELAPSED_ROUNDING_SECS, (
             f'kill elapsed {elapsed}s counts the {_SLOW_SPAWN_SECS}s spawn '
             f'(duration {result.duration_ms}ms)'
         )
@@ -4695,7 +4470,7 @@ class TestWatchdogKillAttribution:
         (``docs/startup-completion-artifact-matrix.md`` F2).
         """
         config_dir, sid = scf.materialize_config_dir(row, tmp_path / row['id'])
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         startup_killable = row['substrate_returns']['count_transcript_turns'] == 0
 
         result = await self._run(
@@ -4703,7 +4478,6 @@ class TestWatchdogKillAttribution:
             transcript=TranscriptWatch(
                 session_id=sid, config_dir=config_dir, startup_grace_secs=0.05
             ),
-            turns_patch=None,
         )
 
         if startup_killable:
@@ -4724,8 +4498,8 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
     When BOTH ``working_idle_secs`` and ``absolute_cap_secs`` are set, the
     WORKING regime (post-turn-1) extends past the flat ``timeout_seconds``
-    ceiling: once ``seen_turn`` latches, the watchdog keeps polling
-    ``count_transcript_turns`` at a coarse cadence
+    ceiling: once ``seen_turn`` latches, the watchdog keeps polling the
+    transcript's turn count at a coarse cadence
     (``_WATCHDOG_WORKING_POLL_SECS``) and kills only when either:
 
       - no NEW assistant turn has appeared for
@@ -4740,6 +4514,11 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
     wall regardless of ``working_idle_secs``/``absolute_cap_secs`` (accepted
     since step-4 but not yet consulted by ``run_cli_subprocess``), and
     ``_WATCHDOG_WORKING_POLL_SECS`` does not exist yet.
+
+    Each test writes a real transcript and scripts its growth per read through
+    an observed config dir (``_growing_transcript``): every read globs the
+    config dir once, so the lookup callback runs before each read and appends
+    the assistant record that read will count.
     """
 
     _HELD_READ = 1
@@ -4784,63 +4563,51 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         proc.pid = 12345
         return proc
 
-    @staticmethod
-    def _always_growing_turns():
-        """count_transcript_turns side_effect: 1, 2, 3, ... on every call (never plateaus)."""
-        counter = [0]
-
-        def _side_effect(config_dir, session_id):
-            counter[0] += 1
-            return counter[0]
-
-        return _side_effect
-
-    @staticmethod
-    def _grow_then_plateau_turns(plateau_at):
-        """count_transcript_turns side_effect: grows 1..plateau_at then holds."""
-        counter = [0]
-
-        def _side_effect(config_dir, session_id):
-            counter[0] += 1
-            return min(counter[0], plateau_at)
-
-        return _side_effect
-
-    @staticmethod
-    def _flat_turns(value):
-        """count_transcript_turns side_effect: always returns *value*."""
-
-        def _side_effect(config_dir, session_id):
-            return value
-
-        return _side_effect
-
     @classmethod
-    def _recorded_with_held_read(cls, turns_side_effect, reads, *, held_secs):
-        """count_transcript_turns side_effect appending each read's index to *reads*
-        as it STARTS, holding read ``_HELD_READ`` for *held_secs*, then delegating.
+    def _growing_transcript(cls, tmp_path, sid, *, grows, reads=None, held_secs=0.0):
+        """A config dir holding an empty transcript for *sid*, observed per read.
 
-        The read runs on the asyncio.to_thread worker, so the hold blocks no loop
-        yet guarantees the kill checks after the held read run at least
+        Each read's lookup appends the read's index to *reads* (if given) as it
+        STARTS, holds read ``_HELD_READ`` for *held_secs*, then appends one
+        assistant record when ``grows(index)`` — so read *index* counts the
+        records the reads up to and including it appended.  ``lambda i: True``
+        grows on every read (1, 2, 3, ...); ``lambda i: i < n`` grows to *n*
+        and plateaus; ``lambda i: i == 0`` reads 1 forever.
+
+        The lookup runs on the asyncio.to_thread worker, so the hold blocks no
+        loop yet guarantees the kill checks after the held read run at least
         *held_secs* after it started.  *reads* is appended on the worker thread
-        and read on the loop thread; at most one read is in flight, so this is safe.
+        and read on the loop thread; at most one read is in flight, so this is
+        safe.
         """
         import time as _time
 
-        def _side_effect(config_dir, session_id):
-            index = len(reads)
-            reads.append(index)
-            if index == cls._HELD_READ:
-                _time.sleep(held_secs)
-            return turns_side_effect(config_dir, session_id)
+        cfg_dir = tmp_path / 'cfg'
+        transcript = write_transcript(cfg_dir, sid, [])
+        lookups = [0]
 
-        return _side_effect
+        def on_lookup():
+            index = lookups[0]
+            lookups[0] += 1
+            if reads is not None:
+                reads.append(index)
+            if index == cls._HELD_READ and held_secs:
+                _time.sleep(held_secs)
+            if grows(index):
+                append_records(transcript, [assistant_record([])])
+
+        return observed_config_dir(cfg_dir, on_lookup)
 
     @classmethod
     def _assert_extension_exercised_past_ceiling(cls, reads):
-        """Witness for a run recorded with ``_recorded_with_held_read``."""
-        assert len(reads) >= cls._WITNESS_READS, (
-            f'Expected >= {cls._WITNESS_READS} transcript reads, got {len(reads)}: '
+        """Witness for a run recorded with ``_growing_transcript(reads=...)``.
+
+        The normal-exit read is a lookup too, so the in-loop witness is one
+        short of the total.
+        """
+        assert len(reads) >= cls._WITNESS_READS + 1, (
+            f'Expected >= {cls._WITNESS_READS} in-loop transcript reads plus the '
+            f'normal-exit read, got {len(reads)} read(s): '
             f'read 0 latches seen_turn, read {cls._HELD_READ} is the extension poll held '
             f'past the old ceiling, and read {cls._HELD_READ + 1} starts only after the '
             f'kill checks that followed it let the run live. Fewer reads means the run '
@@ -4856,8 +4623,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         import time as _time
 
         sid = str(uuid.uuid4())
-        cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
 
         valid_json = json.dumps({
             'result': 'ok', 'subtype': 'success', 'cost_usd': 0.02,
@@ -4870,8 +4635,8 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             0.3, valid_json, reads_observed=reads, min_reads=self._WITNESS_READS,
             working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs,
         )
-        turns = self._recorded_with_held_read(
-            self._always_growing_turns(), reads, held_secs=old_ceiling,
+        cfg_dir = self._growing_transcript(
+            tmp_path, sid, grows=lambda index: True, reads=reads, held_secs=old_ceiling,
         )
 
         async def fake_exec(*args, **kwargs):
@@ -4879,7 +4644,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=turns),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
@@ -4912,10 +4676,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         import time as _time
 
         sid = str(uuid.uuid4())
-        cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
+        cfg_dir = self._growing_transcript(tmp_path, sid, grows=lambda index: index < 3)
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -4926,7 +4689,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
             patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=self._grow_then_plateau_turns(3)),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
@@ -4963,8 +4725,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         import time as _time
 
         sid = str(uuid.uuid4())
-        cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
 
         valid_json = json.dumps({
             'result': 'ok', 'subtype': 'success', 'cost_usd': 0.01,
@@ -4977,8 +4737,8 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             0.2, valid_json, reads_observed=reads, min_reads=self._WITNESS_READS,
             working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs,
         )
-        turns = self._recorded_with_held_read(
-            self._flat_turns(1), reads, held_secs=old_ceiling,
+        cfg_dir = self._growing_transcript(
+            tmp_path, sid, grows=lambda index: index == 0, reads=reads, held_secs=old_ceiling,
         )
 
         async def fake_exec(*args, **kwargs):
@@ -4986,7 +4746,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=turns),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
@@ -5018,10 +4777,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         import time as _time
 
         sid = str(uuid.uuid4())
-        cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
+        cfg_dir = self._growing_transcript(tmp_path, sid, grows=lambda index: True)
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -5032,7 +4790,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
             patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=self._always_growing_turns()),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
@@ -5056,7 +4813,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         )
 
     async def test_unreadable_transcript_degrades_to_old_ceiling_even_with_extension_params_set(self, tmp_path):
-        """(e) UNREADABLE-DEGRADE: count_transcript_turns always returns None (B7
+        """(e) UNREADABLE-DEGRADE: no transcript is ever written, so every read is None (B7
         conservative degrade), so seen_turn never latches and the extension never
         engages — even though working_idle_secs/absolute_cap_secs are both set (and
         far larger than timeout_seconds).  The old flat timeout_seconds ceiling must
@@ -5069,7 +4826,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -5080,7 +4837,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
             patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke.count_transcript_turns', return_value=None),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
@@ -5384,7 +5140,7 @@ class TestUnreadableTranscriptEscapeWiring:
     def _proc(release: asyncio.Event, release_timeout_secs: float):
         """A process that stays pending until the watchdog has polled enough times.
 
-        The child exits on `release`, which `_drive`'s read wrapper sets once
+        The child exits on `release`, which `_drive`'s lookup hook sets once
         `required_reads` polls have happened — not on a timer, so no amount of
         host contention can decide how many polls a test observes.
 
@@ -5421,7 +5177,7 @@ class TestUnreadableTranscriptEscapeWiring:
         self,
         tmp_path,
         *,
-        turns_side_effect,
+        turns_script,
         required_reads: int,
         config_dir,
         session_id,
@@ -5430,7 +5186,17 @@ class TestUnreadableTranscriptEscapeWiring:
         absolute_cap_secs=None,
         release_timeout_secs: float = _CHILD_RELEASE_TIMEOUT_SECS,
     ):
-        """Run the watchdog loop at millisecond cadence with a patched transcript read.
+        """Run the watchdog loop at millisecond cadence over a scripted real transcript.
+
+        Returns the number of transcript POLLS the watchdog loop made.  Every
+        read globs the config dir once, so an observed config dir counts them,
+        and before read *i* it lays the transcript down as ``turns_script(i)``
+        says: None removes it (the read is unreadable), *n* writes *n*
+        assistant turns.  When a transcript is configured (config dir AND
+        session id), the normal-exit path reads it once more after the child is
+        released; that read is not a poll, so it is checked and subtracted
+        here. A watchdog that never polls therefore returns 0, and every
+        caller's ``reads >= required_reads`` precondition keeps its power.
 
         `required_reads` is the caller's stated precondition: the fake child stays
         pending until the watchdog has polled the transcript that many times, or
@@ -5444,16 +5210,27 @@ class TestUnreadableTranscriptEscapeWiring:
         release = asyncio.Event()
         proc = self._proc(release, release_timeout_secs)
 
-        reads = itertools.count(1)
+        reads = [0]
 
-        def counted_read(*args, **kwargs):
-            value = turns_side_effect(*args, **kwargs)
+        def scripted_lookup():
+            index = reads[0]
+            reads[0] += 1
+            turns = turns_script(index)
+            if turns is None:
+                transcript_file.unlink(missing_ok=True)
+            else:
+                write_transcript(plain_dir, session_id, [assistant_record([])] * turns)
             # The read is dispatched through `asyncio.to_thread`, so this runs on
             # a worker thread and must not touch the Event directly. Re-releasing
             # on later reads is idempotent.
-            if next(reads) >= required_reads:
+            if reads[0] >= required_reads:
                 loop.call_soon_threadsafe(release.set)
-            return value
+
+        if config_dir is not None:
+            plain_dir = Path(config_dir)
+            plain_dir.mkdir(parents=True, exist_ok=True)
+            transcript_file = plain_dir / 'projects' / 'p' / f'{session_id}.jsonl'
+            config_dir = observed_config_dir(plain_dir, scripted_lookup)
 
         async def fake_exec(*args, **kwargs):
             return proc
@@ -5463,10 +5240,6 @@ class TestUnreadableTranscriptEscapeWiring:
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.005),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.005),
             patch('shared.cli_invoke._WATCHDOG_MIN_POLL_SECS', 0.001),
-            patch(
-                'shared.cli_invoke.count_transcript_turns',
-                side_effect=counted_read,
-            ) as mock_turns,
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -5477,7 +5250,12 @@ class TestUnreadableTranscriptEscapeWiring:
         # The process exited normally — no kill decision was taken, which is the
         # invariant the escape must not disturb.
         assert result.timed_out is False, 'the escape must not change the kill decision'
-        return mock_turns
+        exit_reads = 1 if (config_dir is not None and session_id) else 0
+        assert reads[0] >= exit_reads, (
+            f'the normal-exit path must read a configured transcript once; got '
+            f'{reads[0]} lookup(s) in total'
+        )
+        return reads[0] - exit_reads
 
     async def test_a_slow_read_cannot_starve_the_poll_count(self, tmp_path, caplog):
         """One slow transcript read must not decide how many polls a test gets.
@@ -5494,35 +5272,34 @@ class TestUnreadableTranscriptEscapeWiring:
         sleep inside the side_effect reproduces it deterministically instead of
         probabilistically: the read is dispatched through `asyncio.to_thread`, so
         the sleep stalls the loop's await exactly the way executor-queue
-        saturation does, with no host load required. Same principle the
+        saturation does, with no host load required.  The sleep runs in the
+        first read's config-dir lookup, on that worker thread. Same principle the
         stdin-starvation block below already states for its own gap injection —
         the failure is not "load" per se, it is the gap, so the test injects
         exactly the gap.
         """
         import time as _time
 
-        reads = itertools.count(1)
-
-        def _stalling_read(*a, **k):
-            if next(reads) == 1:
+        def _stalling_read(index):
+            if index == 0:
                 _time.sleep(_STARVATION_STALL_SECS)
             return None
 
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-            mock_turns = await self._drive(
+            reads = await self._drive(
                 tmp_path,
-                turns_side_effect=_stalling_read,
+                turns_script=_stalling_read,
                 required_reads=3,
                 config_dir=tmp_path / 'cfg',
                 session_id='sid',
                 startup_grace_secs=30.0,
             )
 
-        assert mock_turns.call_count >= 3, (
+        assert reads >= 3, (
             f'a read slower than the child must not decide how many polls this '
             f'class gets: the child has to stay pending until the watchdog has '
             f'actually polled, not until a timer expires; got '
-            f'{mock_turns.call_count}'
+            f'{reads}'
         )
 
     async def test_an_unreachable_read_count_releases_the_child_instead_of_hanging(
@@ -5554,9 +5331,9 @@ class TestUnreadableTranscriptEscapeWiring:
 
         started = _time.monotonic()
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-            mock_turns = await self._drive(
+            reads = await self._drive(
                 tmp_path,
-                turns_side_effect=lambda *a, **k: 1,
+                turns_script=lambda index: 1,
                 required_reads=unreachable_reads,
                 release_timeout_secs=0.05,
                 config_dir=tmp_path / 'cfg',
@@ -5569,10 +5346,10 @@ class TestUnreadableTranscriptEscapeWiring:
             f'an unsatisfiable barrier must be released by the valve, not waited '
             f'out at the 300s pytest timeout; the run took {elapsed:.2f}s'
         )
-        assert mock_turns.call_count < unreachable_reads, (
+        assert reads < unreachable_reads, (
             f'the valve must release the child WITHOUT the barrier being '
             f'satisfied, so the surviving failure is the caller\'s own poll-count '
-            f'assertion; got {mock_turns.call_count} of the {unreachable_reads} '
+            f'assertion; got {reads} of the {unreachable_reads} '
             f'polls demanded'
         )
 
@@ -5587,23 +5364,23 @@ class TestUnreadableTranscriptEscapeWiring:
         this exists to raise. The caller owns that latch.
         """
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-            mock_turns = await self._drive(
+            reads = await self._drive(
                 tmp_path,
-                turns_side_effect=lambda *a, **k: None,
+                turns_script=lambda index: None,
                 required_reads=3,
                 config_dir=tmp_path / 'cfg',
                 session_id='sid',
                 startup_grace_secs=0.0,
             )
 
-        assert mock_turns.call_count >= 3, (
+        assert reads >= 3, (
             f'harness must produce several polls for "once" to mean anything; '
-            f'got {mock_turns.call_count}'
+            f'got {reads}'
         )
         records = _escape_records(caplog)
         assert len(records) == 1, (
             f'an always-unreadable transcript must fire exactly one escape over '
-            f'{mock_turns.call_count} polls; got {[r.getMessage() for r in records]}'
+            f'{reads} polls; got {[r.getMessage() for r in records]}'
         )
 
     async def test_no_escape_inside_grace(self, tmp_path, caplog):
@@ -5616,9 +5393,9 @@ class TestUnreadableTranscriptEscapeWiring:
         so emit this WARNING once on every healthy invocation.
         """
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-            mock_turns = await self._drive(
+            reads = await self._drive(
                 tmp_path,
-                turns_side_effect=lambda *a, **k: None,
+                turns_script=lambda index: None,
                 required_reads=3,
                 config_dir=tmp_path / 'cfg',
                 session_id='sid',
@@ -5626,31 +5403,31 @@ class TestUnreadableTranscriptEscapeWiring:
                 startup_grace_secs=30.0,
             )
 
-        assert mock_turns.call_count >= 3, (
+        assert reads >= 3, (
             f'harness must actually poll for this to mean anything; '
-            f'got {mock_turns.call_count}'
+            f'got {reads}'
         )
         records = _escape_records(caplog)
         assert not records, (
-            f'no escape may fire inside grace over {mock_turns.call_count} polls; '
+            f'no escape may fire inside grace over {reads} polls; '
             f'got {[r.getMessage() for r in records]}'
         )
 
     async def test_no_escape_when_transcript_readable(self, tmp_path, caplog):
         """A readable transcript never fires the escape, even with grace at zero."""
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-            mock_turns = await self._drive(
+            reads = await self._drive(
                 tmp_path,
-                turns_side_effect=lambda *a, **k: 1,
+                turns_script=lambda index: 1,
                 required_reads=1,
                 config_dir=tmp_path / 'cfg',
                 session_id='sid',
                 startup_grace_secs=0.0,
             )
 
-        assert mock_turns.call_count >= 1, (
+        assert reads >= 1, (
             f'a run that never read the transcript proves nothing about the escape; '
-            f'got {mock_turns.call_count} polls'
+            f'got {reads} polls'
         )
         records = _escape_records(caplog)
         assert not records, (
@@ -5666,11 +5443,10 @@ class TestUnreadableTranscriptEscapeWiring:
         all further reads and the alternation would be untestable). The idle and
         absolute bounds are far beyond this run's length, so no kill is in play.
         """
-        alternating = itertools.cycle([None, 1])
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-            mock_turns = await self._drive(
+            reads = await self._drive(
                 tmp_path,
-                turns_side_effect=lambda *a, **k: next(alternating),
+                turns_script=lambda index: None if index % 2 == 0 else 1,
                 required_reads=6,
                 config_dir=tmp_path / 'cfg',
                 session_id='sid',
@@ -5679,14 +5455,14 @@ class TestUnreadableTranscriptEscapeWiring:
                 absolute_cap_secs=30.0,
             )
 
-        assert mock_turns.call_count >= 6, (
+        assert reads >= 6, (
             f'need several alternations for this to mean anything; '
-            f'got {mock_turns.call_count} polls'
+            f'got {reads} polls'
         )
         records = _escape_records(caplog)
         assert len(records) >= 2, (
             f'each relapse after a readable read is a new crossing; got '
-            f'{[r.getMessage() for r in records]} over {mock_turns.call_count} polls'
+            f'{[r.getMessage() for r in records]} over {reads} polls'
         )
 
     async def test_no_escape_without_config_dir_or_session_id(self, tmp_path, caplog):
@@ -5700,6 +5476,10 @@ class TestUnreadableTranscriptEscapeWiring:
         handshake: a run that can never read has nothing to hand the barrier, so
         pre-setting it would end the run before the first poll body and take this
         assertion's power with it.
+
+        Reads are counted on the config dir, so the read-count assertion has
+        power only in the ``session_id=None`` case; with no config dir the
+        no-escape assertion carries the case alone.
         """
         for config_dir, session_id in (
             (None, 'sid'),
@@ -5708,9 +5488,9 @@ class TestUnreadableTranscriptEscapeWiring:
         ):
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
-                mock_turns = await self._drive(
+                reads = await self._drive(
                     tmp_path,
-                    turns_side_effect=lambda *a, **k: None,
+                    turns_script=lambda index: None,
                     required_reads=1,
                     release_timeout_secs=0.25,
                     config_dir=config_dir,
@@ -5718,9 +5498,9 @@ class TestUnreadableTranscriptEscapeWiring:
                     startup_grace_secs=0.0,
                 )
 
-            assert mock_turns.call_count == 0, (
+            assert reads == 0, (
                 f'no transcript read is expected for config_dir={config_dir!r} '
-                f'session_id={session_id!r}; got {mock_turns.call_count} calls'
+                f'session_id={session_id!r}; got {reads} calls'
             )
             records = _escape_records(caplog)
             assert not records, (
@@ -6050,7 +5830,7 @@ class TestDetectTranscriptModelId:
         assert detect_transcript_model_id(records) == 'claude-opus-5'
 
     def test_reads_the_flat_model(self):
-        """A flat ``record['model']`` is accepted too, mirroring _content_blocks."""
+        """A flat ``record['model']`` is accepted too, as for content blocks: both read through ``transcript_fields.record_field``."""
         records = [{'type': 'assistant', 'model': 'claude-sonnet-5'}]
         assert detect_transcript_model_id(records) == 'claude-sonnet-5'
 

@@ -35,6 +35,7 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
         _B.build_plan_completion_prompt,
         _B.build_plan_tightening_prompt,
         _B.build_plan_schema_repair_prompt,
+        _B.build_defect_plan_repair_prompt,
         _B.build_replan_prompt,
     ),
     'implementer': (
@@ -49,8 +50,9 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
         _B.build_context_complete_reviewer_prompt,
     ),
     'judge': (_B.build_completion_judge_prompt,),
-    'merger': (_B.build_merger_prompt,),
+    'merger': (_B.build_merger_prompt, _B.build_paused_replay_prompt),
     'simple_task': (_B.build_simple_task_prompt,),
+    'leaf_owner': (_B.build_leaf_owner_prompt,),
     'steward': (_B.build_steward_initial_prompt, _B.build_steward_continuation_prompt),
     'resettled_adjudicator': (build_resettled_adjudicator_prompt,),
 })

@@ -38,7 +38,8 @@ from escalation.authority import (
 )
 from escalation.classify import SeatTier, classify_resolver_tier
 from escalation.models import Escalation
-from escalation.queue import EscalationQueue, iter_all_escalation_paths
+from escalation.queue import EscalationQueue
+from escalation.scan import iter_all_escalation_paths
 from escalation.shadow_ruling import (
     COMPARABLE_ACTIONS,
     DETECTABLE_GATES,

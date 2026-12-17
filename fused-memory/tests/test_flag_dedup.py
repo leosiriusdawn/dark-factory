@@ -17,14 +17,14 @@ from _code_writer_links import assert_writes_c5
 
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-from fused_memory.reconciliation import flag_dedup
-from fused_memory.reconciliation.flag_dedup import build_suppression_payload
-from fused_memory.reconciliation.flag_identity import FamilyMatch
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     GROUNDS_TOKEN_FAMILIES,
     RECORD_KIND_ENTITY_STANDING_DECISION,
 )
+from fused_memory.reconciliation import flag_dedup
+from fused_memory.reconciliation.flag_dedup import build_suppression_payload
+from fused_memory.reconciliation.flag_identity import FamilyMatch
 
 
 @pytest.fixture(autouse=True)

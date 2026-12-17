@@ -1,0 +1,18 @@
+{
+  "task_id": "12569",
+  "reason": "task 12569: the verifier loop's head wait also wakes when an in-flight chain build decides its successor base (SpeculativeMergeWorker._undecided_successor_bases), so an item parked behind it re-dispatches at once instead of on the abandon poll",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1552,
+      "current": 1554
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6423,
+      "current": 6425
+    }
+  ]
+}

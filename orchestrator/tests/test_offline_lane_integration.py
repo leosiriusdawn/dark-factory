@@ -79,8 +79,9 @@ from _orch_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_id import project_id_for_root
 
-from orchestrator.config import FusedMemoryConfig, GitConfig, LaneCommand, OrchestratorConfig
+from orchestrator.config import GitConfig, LaneCommand, OrchestratorConfig
 from orchestrator.flake_ledger import (
     FlakeCallSite,
     FlakeVerdict,
@@ -275,10 +276,6 @@ def harness(git_config: GitConfig, git_ops: GitOps, mock_orch_config) -> Harness
     return h
 
 
-# The project id a red pass's flake-ledger rows are written under.
-_PROJECT_ID = 'offline_lane_integration'
-
-
 def _build_worker(
     git_ops: GitOps,
     tmp_path: Path,
@@ -296,13 +293,12 @@ def _build_worker(
     Every seam left ``None`` is the worker's own default: B1-B3 pass only a
     numeric ``suite_runner``; a red-path row (:func:`_red_lane`) passes the
     fake task store, a real escalation queue and the clock it spaces passes
-    with, and leaves every run seam at its default. The config is real, with a
-    declared project id, so a red pass's flake-ledger write succeeds.
+    with, and leaves every run seam at its default. The config is real, so its
+    project id derives from the repo root and a red pass's flake-ledger write succeeds.
     """
     config = OrchestratorConfig(
         project_root=git_ops.project_root,
         git=GitConfig(**(git_overrides or {})),
-        fused_memory=FusedMemoryConfig(project_id=_PROJECT_ID),
     )
     return OfflineLaneWorker(
         git_ops,
@@ -1626,7 +1622,7 @@ async def test_b4_a_confirmed_red_is_held_then_a_spaced_reproduction_files_one_t
 
     first = await _drive_lane_pass(lane, 'red')
 
-    reproduction = (_TARGET, FlakeVerdict.fails_in_isolation, FlakeCallSite.offline_lane, _PROJECT_ID)
+    reproduction = (_TARGET, FlakeVerdict.fails_in_isolation, FlakeCallSite.offline_lane, project_id_for_root(git_ops.project_root))
     assert first.outcome == _confirmed(reproduced=[_TARGET])
     assert first.effect['tasks_filed'] == []
     assert lane.client.submitted == []

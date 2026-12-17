@@ -21,13 +21,22 @@ the pgid MUST be captured by the caller immediately after spawn::
     )
     pgid = proc.pid  # start_new_session guarantees pgid == pid at spawn
 
-    try:
-        await proc.communicate(...)
-    except TimeoutError:
-        await terminate_process_group(proc, pgid, grace_secs=5.0)
+    with open_leader_pidfd(proc) as leader_pidfd:
+        try:
+            await proc.communicate(...)
+        except TimeoutError:
+            await terminate_process_group(
+                proc, pgid, grace_secs=5.0, leader_pidfd=leader_pidfd,
+            )
 
 ``terminate_process_group`` gives the group a graceful SIGTERM grace period;
-``sigkill_process_group`` kills it at once and leaves the reap to the caller.
+``sigterm_process_group`` only sends the TERM; ``sigkill_process_group``
+kills the group at once and leaves the reap to the caller.  A leader pidfd
+held from spawn names the group itself, not its recyclable number, so each
+of them still reaches the group's survivors once the leader is reaped, which
+a wrapper leader such as bwrap, dying on TERM without forwarding it, leaves
+behind.  Without one, the survivors of a leader reaped before the call are
+forgone, and ``sigterm_process_group`` TERMs the leader alone.
 
 Why the caller captures pgid instead of the helper calling
 ``os.getpgid(proc.pid)``:
@@ -64,8 +73,9 @@ If a grandchild calls ``setsid()`` on its own it will escape into a new
 session and process group, making it invisible to ``killpg``.  This is
 acceptable for the current codebase because cargo/rustc do not call
 ``setsid``.  ``shared.git_async``'s children are group-killed through
-``sigkill_process_group`` when interrupted (task 4155), through a leader
-pidfd held from spawn (task 6251).
+``sigkill_process_group`` when interrupted (task 4155), and
+``shared.cli_invoke.run_cli_subprocess``'s through all three helpers, each
+through a leader pidfd held from spawn (tasks 6251, 13849).
 """
 
 from __future__ import annotations
@@ -441,15 +451,26 @@ async def _group_terminated_within(
     return True
 
 
-async def _sigkill_remaining(proc: asyncio.subprocess.Process, pgid: int) -> bool:
-    """SIGKILL whatever still runs in group *pgid*; True iff a SIGKILL was dispatched."""
+async def _sigkill_remaining(
+    proc: asyncio.subprocess.Process, pgid: int, leader_pidfd: LeaderPidfd | None
+) -> bool:
+    """SIGKILL whatever still runs in group *pgid*; True iff a SIGKILL was dispatched.
+
+    Once the leader is reaped, a held *leader_pidfd* carries the SIGKILL; the
+    number is signalled only without one, or on a kernel that cannot group-send.
+    """
     if proc.returncode is None:
-        return sigkill_process_group(proc, pgid) is not SigkillDispatch.NOT_SIGNALLED
+        dispatch = sigkill_process_group(proc, pgid, leader_pidfd=leader_pidfd)
+        return dispatch is not SigkillDispatch.NOT_SIGNALLED
     survivors = await asyncio.to_thread(_killable_survivors_of_reaped_leader, pgid)
     if not survivors:
         return False
-    with contextlib.suppress(OSError):
-        os.killpg(pgid, signal.SIGKILL)
+    sent = _signal_group_through_pidfd(leader_pidfd, pgid, signal.SIGKILL)
+    if sent is _PidfdGroupSend.GROUP_EMPTY:
+        return False
+    if sent.needs_the_number:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
     logger.debug(
         'terminate_process_group: SIGKILLed group %s, whose reaped leader left '
         'running: %s',
@@ -464,6 +485,7 @@ async def terminate_process_group(
     pgid: int,
     *,
     grace_secs: float = 5.0,
+    leader_pidfd: LeaderPidfd | None = None,
 ) -> None:
     """Send SIGTERM to *pgid*, then SIGKILL if the group outlives *grace_secs*.
 
@@ -472,18 +494,27 @@ async def terminate_process_group(
     by POSIX guarantee).  Passing a value fetched via ``os.getpgid(proc.pid)``
     after *proc* may have been reaped is unsafe — see module docstring.
 
+    A held *leader_pidfd*, from :func:`open_leader_pidfd`, names the group
+    itself rather than its recyclable number, so every signal below goes
+    through it and still reaches the group's survivors after *proc* is reaped.
+
     Behaviour:
-    1. If *proc* has already been reaped (``returncode is not None``), return
-       immediately without signalling: its pid may be recycled, so surviving
-       members are deliberately forgone, as in :func:`sigkill_process_group`.
+    1. If *proc* has already been reaped (``returncode is not None``) and no
+       *leader_pidfd* is held, return immediately without signalling: its pid
+       may be recycled, so surviving members are deliberately forgone, as in
+       :func:`sigkill_process_group`.
     2. Sanity-check *pgid* via :func:`unsafe_pgid_reason`.  If unsafe, log
        and return without signalling.
-    3. ``os.killpg(pgid, SIGTERM)``.  Wait up to *grace_secs* for *proc* to
+    3. SIGTERM the group: through *leader_pidfd* when held, returning at once
+       if the group is already empty; else, or on a kernel that cannot
+       group-send through a pidfd, ``os.killpg(pgid, SIGTERM)`` while *proc*
+       is unreaped.  Wait up to *grace_secs* for *proc* to
        exit AND every member of the group to terminate: the leader exiting
        is not enough.
     4. If anything still runs, SIGKILL it: through :func:`sigkill_process_group`
        while the leader is unreaped, and once it is reaped only while a running
-       survivor pins the pgid (:func:`_killable_survivors_of_reaped_leader`).  Then wait
+       survivor pins the pgid (:func:`_killable_survivors_of_reaped_leader`),
+       through *leader_pidfd* when held and by number otherwise.  Then wait
        another *grace_secs*.  Returning does not mean *proc* was reaped: this
        SIGKILL leg is bounded by *grace_secs* as well, so ``proc.returncode``
        may still be ``None``, and a caller that needs the exit status must
@@ -492,7 +523,7 @@ async def terminate_process_group(
     No ``killpg`` failure propagates, because the group may vanish between our
     liveness check and the signal dispatch.
     """
-    if proc.returncode is not None:
+    if proc.returncode is not None and leader_pidfd is None:
         # Reaped before we were called: its pid may be recycled, so survivors
         # are deliberately forgone (see sigkill_process_group).
         return
@@ -506,11 +537,15 @@ async def terminate_process_group(
         )
         return
 
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.killpg(pgid, signal.SIGTERM)
+    sent = _signal_group_through_pidfd(leader_pidfd, pgid, signal.SIGTERM)
+    if sent is _PidfdGroupSend.GROUP_EMPTY:
+        return
+    if sent.needs_the_number and proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGTERM)
     if await _group_terminated_within(proc, pgid, grace_secs):
         return
-    if await _sigkill_remaining(proc, pgid):
+    if await _sigkill_remaining(proc, pgid, leader_pidfd):
         await _group_terminated_within(proc, pgid, grace_secs)
 
 
@@ -580,7 +615,8 @@ class SigkillDispatch(Enum):
 
 #: A pidfd :func:`open_leader_pidfd` verified names this process's unreaped
 #: child, the leader of its own process group: the only fd
-#: :func:`sigkill_process_group` will send a group SIGKILL through.
+#: :func:`sigterm_process_group`, :func:`sigkill_process_group` and
+#: :func:`terminate_process_group` will send a group signal through.
 LeaderPidfd = NewType('LeaderPidfd', int)
 
 
@@ -648,23 +684,77 @@ def _leader_pidfd_refusal(fd: int, pid: int) -> str | None:
     return None
 
 
-def _sigkill_group_through_pidfd(leader_pidfd: LeaderPidfd, pgid: int) -> SigkillDispatch | None:
-    """SIGKILL the group *leader_pidfd* names; None if this kernel cannot signal a group so."""
+class _PidfdGroupSend(Enum):
+    """What one group send through a leader pidfd achieved."""
+
+    SENT = auto()
+    #: The group has no member left, so nothing may be signalled by its number either.
+    GROUP_EMPTY = auto()
+    #: This kernel cannot signal a group through a pidfd (EINVAL before Linux 6.9, or EBADF).
+    UNSUPPORTED = auto()
+    #: The caller holds no leader pidfd.
+    NO_PIDFD = auto()
+
+    @property
+    def needs_the_number(self) -> bool:
+        """Nothing went through a pidfd, so the group is reachable only by its number."""
+        return self in (_PidfdGroupSend.UNSUPPORTED, _PidfdGroupSend.NO_PIDFD)
+
+
+def _signal_group_through_pidfd(
+    leader_pidfd: LeaderPidfd | None, pgid: int, sig: signal.Signals
+) -> _PidfdGroupSend:
+    """Send *sig* to the group *leader_pidfd* names, which may outlive its reaped leader."""
+    if leader_pidfd is None:
+        return _PidfdGroupSend.NO_PIDFD
     try:
-        pidfd_send_signal(leader_pidfd, signal.SIGKILL, flags=PIDFD_SIGNAL_PROCESS_GROUP)
+        pidfd_send_signal(leader_pidfd, sig, flags=PIDFD_SIGNAL_PROCESS_GROUP)
     except ProcessLookupError:
-        logger.debug('sigkill_process_group: group %s has no member left to signal', pgid)
-        return SigkillDispatch.NOT_SIGNALLED
+        logger.debug('proc_group: group %s has no member left to signal', pgid)
+        return _PidfdGroupSend.GROUP_EMPTY
     except OSError as exc:
         logger.debug(
-            'sigkill_process_group: cannot signal group %s through its leader pidfd '
-            '(%s: %s) — falling back to killpg',
+            'proc_group: cannot send %s to group %s through its leader pidfd (%s: %s)',
+            sig.name,
             pgid,
             type(exc).__name__,
             exc,
         )
-        return None
-    return SigkillDispatch.GROUP_KILLED
+        return _PidfdGroupSend.UNSUPPORTED
+    return _PidfdGroupSend.SENT
+
+
+_SIGKILL_DISPATCH_OF_PIDFD_SEND = {
+    _PidfdGroupSend.SENT: SigkillDispatch.GROUP_KILLED,
+    _PidfdGroupSend.GROUP_EMPTY: SigkillDispatch.NOT_SIGNALLED,
+}
+
+
+def sigterm_process_group(
+    proc: asyncio.subprocess.Process, pgid: int, *, leader_pidfd: LeaderPidfd | None
+) -> None:
+    """SIGTERM group *pgid* through a held *leader_pidfd*, else *proc* alone; signal-only.
+
+    Never raises, never waits.  A group TERM goes only through a pidfd from
+    :func:`open_leader_pidfd`, which names the group rather than its
+    recyclable number and so reaches it even after *proc* is reaped; a
+    caller holding none keeps the direct ``proc.terminate()`` it had before,
+    unlike :func:`sigkill_process_group` and :func:`terminate_process_group`,
+    which signal the group by its number then: a TERM by number would reach
+    whatever group a mocked proc's fake pid names.
+    A *pgid* refused by :func:`unsafe_pgid_reason` also TERMs *proc* alone.
+    A kernel that cannot group-send through a pidfd falls back to
+    ``killpg`` by number, only while *proc* is unreaped.
+    """
+    if leader_pidfd is not None and unsafe_pgid_reason(pgid, proc.pid) is None:
+        sent = _signal_group_through_pidfd(leader_pidfd, pgid, signal.SIGTERM)
+        if sent is _PidfdGroupSend.UNSUPPORTED and proc.returncode is None:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGTERM)
+        return
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.terminate()
 
 
 def sigkill_process_group(
@@ -695,10 +785,10 @@ def sigkill_process_group(
     Returns the :class:`SigkillDispatch` naming which of those it dispatched.
     """
     reason = unsafe_pgid_reason(pgid, proc.pid)
-    if leader_pidfd is not None and reason is None:
-        dispatch = _sigkill_group_through_pidfd(leader_pidfd, pgid)
-        if dispatch is not None:
-            return dispatch
+    if reason is None:
+        sent = _signal_group_through_pidfd(leader_pidfd, pgid, signal.SIGKILL)
+        if not sent.needs_the_number:
+            return _SIGKILL_DISPATCH_OF_PIDFD_SEND[sent]
     if proc.returncode is not None:
         logger.debug(
             'sigkill_process_group: proc %s already reaped — not signalling '

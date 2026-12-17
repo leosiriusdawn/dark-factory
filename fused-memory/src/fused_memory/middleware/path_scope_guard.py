@@ -300,6 +300,21 @@ def find_paths(text: str, prefixes: tuple[str, ...]) -> list[str]:
 # to a neutral name is a tracked followup.
 _ERROR_TYPE: str = 'DarkFactoryPathScopeViolation'
 
+#: The remedy a rejection carries besides re-routing, so the caller learns the
+#: override where it is bounced. This hint is the rule's one agent-facing home:
+#: submit_task's agent-facing description only points at it; its docstring
+#: keeps the full rationale.
+_REJECTION_HINT = (
+    'If the task does belong to this project, correct metadata.files to the '
+    "files it changes here: declared files that are this project's own pass "
+    'with no bypass and no audit record. Only when the task must cite another '
+    "project's paths and still be filed here (e.g. a task about this path "
+    "guard), resubmit with submit_task's TOP-LEVEL parameter "
+    'routing_override_reason=<why>; as a metadata key it has no effect. It '
+    'skips every path-scope check, and every use files a scope_violation '
+    'audit escalation.'
+)
+
 
 @dataclass(frozen=True)
 class PathGuardVerdict:
@@ -359,6 +374,7 @@ class PathGuardVerdict:
             'project_id': self.project_id,
             'matched_paths': list(self.matched_paths),
             'suggested_project': self.suggested_project,
+            'hint': _REJECTION_HINT,
         }
 
 

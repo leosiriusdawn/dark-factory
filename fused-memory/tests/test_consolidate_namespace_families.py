@@ -6,7 +6,9 @@ test_purge_knowlive_namespace.py.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +16,7 @@ from typing import Any, NamedTuple
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import load_script_module
+from _fm_helpers import identity_lock_held_by_another_task, load_script_module
 from _graph_access_fake import FakeGraphAccess
 from _maintenance_stores_over import stores_over_doubles
 from _store_mutation_preflight_contract import (
@@ -23,10 +25,15 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.maintenance._utils import MaintenanceStores
-from fused_memory.maintenance.cross_graph_move import SubgraphEdgeResult
+from fused_memory.maintenance.cross_graph_move import (
+    SourceRelationshipsAppeared,
+    SubgraphEdgeResult,
+)
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
@@ -831,6 +838,43 @@ class TestMergeGraphFamily:
 
         assert summary['nodes_blocked'] == 1
         assert summary['nodes_moved'] == 1
+
+    @pytest.mark.asyncio
+    async def test_each_entity_delete_carries_its_phase_b_snapshot(self, monkeypatch):
+        mocks = self._patch_primitives(
+            monkeypatch,
+            recreate_result=SubgraphEdgeResult(relationships_seen={'entity-1': frozenset({'e1'})}),
+        )
+        entity_rows = [{'uuid': 'entity-1', 'name': 'Alice'}, {'uuid': 'entity-2', 'name': 'Bob'}]
+
+        await _mod.merge_graph_family(MagicMock(), 'know-live', 'know_live', entity_rows, [])
+
+        assert {c.args[1]: c.kwargs for c in mocks['delete_node'].call_args_list} == {
+            'entity-1': {'relationships_seen': frozenset({'e1'})},
+            'entity-2': {'relationships_seen': frozenset()},
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_refused_entity_delete_blocks_that_entity_and_the_family_goes_on(
+        self, monkeypatch,
+    ):
+        def _delete_node(_graphiti, uuid, source_graph, **_kwargs):
+            if uuid == 'entity-1':
+                raise SourceRelationshipsAppeared(
+                    uuid=uuid, source_graph=source_graph, appeared=['e-new'],
+                )
+
+        mocks = self._patch_primitives(monkeypatch, delete_node_side_effect=_delete_node)
+        entity_rows = [{'uuid': 'entity-1', 'name': 'Alice'}, {'uuid': 'entity-2', 'name': 'Bob'}]
+
+        summary = await _mod.merge_graph_family(
+            MagicMock(), 'know-live', 'know_live', entity_rows, [{'uuid': 'episode-1'}],
+        )
+
+        assert (summary['nodes_moved'], summary['nodes_blocked']) == (1, 1)
+        assert [c.args[1] for c in mocks['delete_node'].call_args_list] == ['entity-1', 'entity-2']
+        mocks['delete_episode'].assert_awaited_once()
+        assert summary['episodes_moved'] == 1
 
     @pytest.mark.asyncio
     async def test_withholds_deletion_for_phase_b_blocked_uuid(self, monkeypatch):
@@ -1824,6 +1868,55 @@ class TestDeleteJunkKey:
 
         graph.delete.assert_not_called()
         assert disposition == 'UNRESOLVED'
+
+
+_HANG_GUARD_S = 5
+_PATH_SHAPED_JUNK_KEY = '-home-leo-src-dark-factory'
+
+
+class TestDeleteJunkKeyHoldsTheKeysIdentityLock:
+    """delete_junk_key decides emptiness and deletes under the key's MAINTENANCE identity lock."""
+
+    @virtual_clock_test
+    async def test_a_busy_key_refuses_before_any_delete(self, make_backend, mock_config):
+        graph = _make_graph_mock([])
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'my-project': graph}))
+        graphiti.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(graphiti, 'my-project'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await _mod.delete_junk_key(graphiti, 'my-project', 0)
+
+        assert exc_info.value.group_id == 'my_project'
+        graph.delete.assert_not_awaited()
+
+    @virtual_clock_test
+    async def test_a_key_that_gained_nodes_since_it_was_counted_is_not_deleted(
+        self, make_backend, mock_config,
+    ):
+        graph = _make_graph_mock([[3]])
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'my-project': graph}))
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            disposition = await _mod.delete_junk_key(graphiti, 'my-project', 0)
+
+        assert disposition == 'UNRESOLVED'
+        graph.delete.assert_not_awaited()
+
+    @virtual_clock_test
+    async def test_a_path_shaped_key_is_skipped_by_lock_groups_and_deleted(self, make_backend, mock_config):
+        """Without lock_groups' path-shaped skip, the lock call would raise PathShapedProjectIdError."""
+        graph = _make_graph_mock([])
+        graphiti = make_backend(
+            mock_config, graph_access=FakeGraphAccess({_PATH_SHAPED_JUNK_KEY: graph}),
+        )
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            disposition = await _mod.delete_junk_key(graphiti, _PATH_SHAPED_JUNK_KEY, 0)
+
+        assert disposition == 'DELETE'
+        graph.delete.assert_awaited_once_with()
 
 
 # ===========================================================================
@@ -3254,6 +3347,38 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
         assert (rows['default']['success'], rows['default']['error']) == (False, 'UNRESOLVED')
         assert rows['my-project']['success'] is False
         assert {row['project_id'] for row in rows.values()} == {None}
+
+    @virtual_clock_test
+    async def test_a_busy_junk_key_is_unresolved_naming_its_holder_and_the_run_goes_on(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        _patch_merge_primitives(monkeypatch)
+        wiring, wired, _ = self._wiring(make_run_graphiti)
+        wired.backend.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(wired.backend, 'test-project'):
+                report = await _mod.run(
+                    _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant,
+                    limit=1000,
+                )
+
+        junk_by_key = {item['key']: item for item in report['junk_key_deletions']}
+        assert junk_by_key['test-project'] == {
+            'key': 'test-project', 'node_count': 0, 'disposition': 'UNRESOLVED',
+            'refused_by_pid': os.getpid(),
+        }
+        wired.graphs['test-project'].delete.assert_not_awaited()
+        rows = {
+            row['params']['key']: row
+            for row in _journal_rows(wiring.write_journal, _JUNK_KEY_DELETE_OPERATION)
+        }
+        assert (rows['test-project']['success'], rows['test-project']['error']) == (
+            False, 'UNRESOLVED',
+        )
+        assert list(junk_by_key) == [*_mod.JUNK_KEYS, *_mod.GRAPH_FAMILY_ALIASES]
+        assert junk_by_key['default']['disposition'] == 'DELETE'
+        wired.graphs['default'].delete.assert_awaited_once_with()
 
 
 # ===========================================================================

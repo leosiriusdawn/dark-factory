@@ -97,6 +97,7 @@ from typing import Any, Protocol
 
 from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.canonical_marker import is_canonical
+from fused_memory.memory_metadata import declaration
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult, mem0_category, mem0_hit_attribution
 from fused_memory.utils.async_utils import gather_collect
@@ -462,4 +463,5 @@ def _anchor_from_payload(canonical: dict) -> MemoryResult:
         created_at=created_at if isinstance(created_at, str) else None,
         **mem0_hit_attribution(managed, custom),
         topic_anchored=True,
+        declared_links=declaration(custom).task_links,
     )

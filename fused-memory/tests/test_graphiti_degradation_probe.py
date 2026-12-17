@@ -16,7 +16,7 @@ import sys
 import pytest
 from df_pytest_child_env import workspace_child_env
 
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     GRAPHITI_DEGRADATION_REPRODUCED_STAT_KEY,
     GRAPHITI_MIXED_STORE_PROBES_RUN_STAT_KEY,
     HIGH_FANOUT_LIMIT_FLOOR,
@@ -129,7 +129,7 @@ def test_module_is_import_light():
     """
     probe = (
         'import sys; '
-        'import fused_memory.reconciliation.graphiti_degradation_probe as p; '
+        'import fused_memory.recon_state.graphiti_degradation_probe as p; '
         "assert 'mem0' not in sys.modules, sorted(k for k in sys.modules if 'mem0' in k); "
         "assert 'fused_memory.config.schema' not in sys.modules; "
         "assert 'fused_memory.reconciliation.harness' not in sys.modules; "

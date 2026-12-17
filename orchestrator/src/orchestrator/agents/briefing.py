@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
@@ -14,20 +15,31 @@ from typing import Any
 from escalation.models import Escalation
 from shared.briefing_queries import BriefingScope
 from shared.declared_checks import DeclaredChecks, declared_checks
+from shared.defects import PlanCheck
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, parse_item
 from shared.task_text_fingerprint import TaskTextDrift
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.base_staleness_briefing import render_base_staleness_section
 from orchestrator.agents.branch_history_guidance import BRANCH_HISTORY_HEADING
 from orchestrator.agents.defect_briefing import (
     format_closures_awaiting_ruling,
     format_declared_defects,
     format_defect_test_retirements,
 )
+from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from orchestrator.agents.harness_guidance import WAIT_PATTERN_REMINDER
 from orchestrator.agents.landed_sha_searches import LandedShaSearches, already_merged_step
 from orchestrator.agents.memory_recall import MemoryRecall
 from orchestrator.agents.metadata_list_block import MetadataListBlock
+from orchestrator.agents.related_tasks import (
+    Caller,
+    DependencyFacts,
+    ReadFailed,
+    RelatedTaskReads,
+    dependency_refs,
+    render_dependency_line,
+)
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -41,6 +53,7 @@ from orchestrator.agents.steward_digest import (
     render_handled_digest,
 )
 from orchestrator.artifacts import format_issue_section
+from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_rulings import (
     Ruling,
@@ -190,6 +203,60 @@ def _format_commit_bullets(commits: list[dict], limit: int | None = None) -> str
             f'`git log --oneline` to see the rest)'
         )
     return '\n'.join(lines)
+
+
+COMMITTED_WORK_HEADING = "## Already-Committed Work On This Branch — Pre-Satisfy, Don't Re-Plan-As-Pending"
+"""The heading of :func:`format_committed_work_section`, which the architect and leaf-owner briefings share."""
+
+
+def format_committed_work_section(committed_work: list[dict] | None) -> str:
+    """The already-committed-work section for *committed_work*, or ``''`` when it is None or empty.
+
+    *committed_work* is HEAD-first ``[{'sha': ..., 'subject': ...}]`` as
+    ``TaskWorkflow._detect_committed_branch_work`` produces it (task 3033 /
+    PRD §A1). The section teaches a planning session, the architect's or the
+    leaf owner's, to pre-satisfy already-implemented steps via
+    ``mark_step_committed`` instead of leaving them pending, so its wording
+    names no role. It mirrors ``build_implementer_prompt``'s wip_section
+    structurally (same bullet format, same corroborate-then-attribute numbered
+    protocol) so both briefings teach one consistent habit; the substantive
+    differences are the tool named (mark_step_committed, an authoring-time
+    authority, vs mark_step_done) and the explicit VERIFY-is-the-gate warning.
+    """
+    if not committed_work:
+        return ''
+    commits_list = _format_commit_bullets(committed_work, limit=COMMIT_BULLET_LIMIT)
+    return f"""
+{COMMITTED_WORK_HEADING}
+
+This branch already carries the commit(s) below beyond its base. A prior
+dispatch may have implemented some (or all) of this task before the plan was
+lost, so part of the work you are about to plan may already be done, committed,
+and green on this very branch.
+
+{commits_list}
+
+Protocol:
+
+1. Run `git show <sha>` for each commit above to see exactly what it contains.
+2. Author the plan's steps as normal — do NOT drop or merge steps just because
+   the work exists. The full TDD structure and its provenance must be preserved.
+3. For every step the committed work ALREADY satisfies — confirmed first-hand by
+   running that step's tests on this branch and seeing them pass — call
+   `mark_step_committed(step_id, <sha>)` with the commit that carries it,
+   instead of leaving the step pending. That marks the step done and tags its
+   description `[COMMITTED <sha>]` so the provenance is durable.
+4. Leave genuinely-unsatisfied steps pending, so only the remaining work is
+   done.
+5. If EVERY step is pre-satisfied, no implementation work remains and the
+   branch flows straight on to VERIFY → REVIEW → MERGE.
+
+VERIFY is the semantic gate, not `mark_step_committed`. A falsely pre-satisfied
+step surfaces as a VERIFY failure and BLOCKS the task — so never pre-satisfy a
+step you have not actually seen pass on this branch. When in doubt, leave it
+pending: redoing a step is cheap, a false green is not.
+"""
+
 
 DELIVERED_CHECK_BULLET_LIMIT = 20
 """Max delivered-check bullets rendered in one briefing section (task 5359).
@@ -480,6 +547,11 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
     return f'claude-task-{task_id}-{role}' if task_id else f'claude-{role}'
 
 
+def _caller(scope: BriefingScope, role: str) -> Caller:
+    """Who a dispatch about *scope* by *role* asks the task store as."""
+    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+
+
 def _plan_scope(plan: dict, task_id: str | None) -> BriefingScope:
     """Scope a post-planning role from the plan it was handed.
 
@@ -506,12 +578,14 @@ class VerifyAttemptContext:
 
     ``attempt`` is the 1-based number of the verify attempt that just failed.
     ``prior_causes`` holds one entry per earlier failed attempt in the same
-    loop, oldest first.
+    loop, oldest first. ``base_staleness`` says how far the base that attempt
+    verified trails main, when it does.
     """
 
     attempt: int
     max_attempts: int
     prior_causes: tuple[PriorAttemptCause, ...] = ()
+    base_staleness: BaseStaleness | None = None
 
 
 def _format_prior_cause(attempt: int, prior: PriorAttemptCause) -> str:
@@ -604,6 +678,10 @@ COMPLETION_JUDGE_SCHEMA = {
 }
 
 
+#: The first line of the merger's brief for a paused replay at merge entry (BriefingAssembler.build_paused_replay_prompt).
+PAUSED_REPLAY_PROMPT_HEADING = '# A paused replay of this task\'s own commits'
+
+
 class BriefingAssembler:
     """Builds prompts for agent invocations."""
 
@@ -611,6 +689,9 @@ class BriefingAssembler:
         self.config = config
         self.project_id = config.fused_memory.project_id
         self._memory_recall = MemoryRecall(config.fused_memory.url, self.project_id)
+        self._related_tasks = RelatedTaskReads(
+            self._memory_recall.call_tool, self.project_id, config.project_root,
+        )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
         agent_id = _caller_agent_id(task_id, role)
@@ -629,10 +710,11 @@ class BriefingAssembler:
         include_files: bool = True,
     ) -> str:
         """The memory, identity and ``# Task`` header a task-scoped briefing opens with."""
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(task), role)
+            context, dependencies = await self._task_context(task, role)
         identity = self._agent_identity(task.get('id'), role)
-        task_block = self._format_task(task, include_files=include_files)
+        task_block = self._format_task(task, include_files=include_files, dependencies=dependencies)
         return f'{context}\n\n{identity}\n\n# Task\n\n{task_block}'
 
     async def build_architect_prompt(
@@ -680,46 +762,7 @@ class BriefingAssembler:
         if include_prior_proposals:
             prior_proposal_section = self._format_prior_proposal(task)
 
-        # Mirrors build_implementer_prompt's wip_section structurally (same
-        # bullet format, same corroborate-then-attribute numbered protocol) so
-        # both briefings teach one consistent habit; the substantive differences
-        # are the tool named (mark_step_committed, an authoring-time authority,
-        # vs mark_step_done) and the explicit VERIFY-is-the-gate warning.
-        committed_section = ''
-        if committed_work:
-            commits_list = _format_commit_bullets(
-                committed_work, limit=COMMIT_BULLET_LIMIT,
-            )
-            committed_section = f"""
-## Already-Committed Work On This Branch — Pre-Satisfy, Don't Re-Plan-As-Pending
-
-This branch already carries the commit(s) below beyond its base. A prior
-dispatch may have implemented some (or all) of this task before the plan was
-lost, so part of the work you are about to plan may already be done, committed,
-and green on this very branch.
-
-{commits_list}
-
-Protocol:
-
-1. Run `git show <sha>` for each commit above to see exactly what it contains.
-2. Author the plan's steps as normal — do NOT drop or merge steps just because
-   the work exists. The full TDD structure and its provenance must be preserved.
-3. For every step the committed work ALREADY satisfies — confirmed first-hand by
-   running that step's tests on this branch and seeing them pass — call
-   `mark_step_committed(step_id, <sha>)` with the commit that carries it,
-   instead of leaving the step pending. That marks the step done and tags its
-   description `[COMMITTED <sha>]` so the provenance is durable.
-4. Leave genuinely-unsatisfied steps pending, so the implementer does only the
-   remaining work.
-5. If EVERY step is pre-satisfied, the EXECUTE loop is skipped entirely and the
-   branch flows PLAN → VERIFY → REVIEW → MERGE with zero implementer turns.
-
-VERIFY is the semantic gate, not `mark_step_committed`. A falsely pre-satisfied
-step surfaces as a VERIFY failure and BLOCKS the task — so never pre-satisfy a
-step you have not actually seen pass on this branch. When in doubt, leave it
-pending: an unnecessary implementer turn is cheap, a false green is not.
-"""
+        committed_section = format_committed_work_section(committed_work)
 
         return f"""\
 {preamble}
@@ -1066,6 +1109,16 @@ If the file holds no step content to restructure, do not invent steps: stop
 without calling `confirm_plan()` and the task will be re-planned.
 """
 
+    async def build_defect_plan_repair_prompt(
+        self,
+        task: dict,
+        check: PlanCheck,
+        context: str | None = None,
+    ) -> str:
+        """Architect pass that repairs a plan the declared-defect plan check refused."""
+        preamble = await self._task_preamble(task, 'architect', context)
+        return f'{preamble}\n\n{render_defect_plan_repair(check)}'
+
     async def build_replan_prompt(
         self,
         task: dict,
@@ -1149,6 +1202,39 @@ instead.
 {files_section}
 """
 
+    async def build_leaf_owner_prompt(
+        self,
+        task: dict,
+        worktree: Path | None = None,
+        context: str | None = None,
+        *,
+        committed_work: list[dict] | None = None,
+        rulings: Sequence[Ruling] = (),
+    ) -> str:
+        """Build prompt for the LEAF_OWNER agent (task 5372).
+
+        The workflow, its exits and its stop rule live in
+        ``orchestrator/src/orchestrator/agents/roles.py::_leaf_owner_system_prompt``,
+        which ``LEAF_OWNER.system_prompt`` carries, so this briefing adds only
+        the task preamble with its files, the already-committed-work section
+        (:func:`format_committed_work_section`, shared with the architect, so a
+        re-dispatch pre-satisfies the steps an earlier session committed) and
+        the rulings, rendered for the PLAN_AND_EXECUTE audience since this one
+        agent both plans and implements.
+        """
+        preamble = await self._task_preamble(task, 'leaf_owner', context)
+
+        return f"""\
+{preamble}
+
+{format_committed_work_section(committed_work)}
+{render_rulings_section(rulings, RulingAudience.PLAN_AND_EXECUTE)}# Action
+
+Own this leaf end to end in this one session: plan it, implement it step by
+step and commit each step, following the workflow in your role instructions,
+which also give the exits and say when to stop.
+"""
+
     async def build_implementer_prompt(
         self,
         plan: dict,
@@ -1175,7 +1261,7 @@ instead.
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1325,7 +1411,7 @@ Before writing any new code, walk the pending steps in plan order:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1423,10 +1509,13 @@ This task holds locks for the following modules:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'debugger')
+            context = await self._get_memory_context(scope, 'debugger', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'debugger')
         verify_attempt = _format_verify_attempt(attempt_context) if attempt_context else ''
+        base_staleness = render_base_staleness_section(
+            attempt_context.base_staleness if attempt_context else None,
+        )
         scope_drift_block = _format_scope_drift(scope_drift)
         scope_drift_section = f'{scope_drift_block}\n' if scope_drift_block else ''
 
@@ -1440,7 +1529,7 @@ This task holds locks for the following modules:
 **Task:** {plan.get('title', 'Unknown')}
 **Analysis:** {plan.get('analysis', 'N/A')}
 
-{verify_attempt}{scope_drift_section}# Failures
+{verify_attempt}{base_staleness}{scope_drift_section}# Failures
 
 ```
 {failures}
@@ -1539,13 +1628,14 @@ This task holds locks for the following modules:
         a ruling and the defect-test retirements; the task block already lists
         the declared defects.
         """
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(subject.task), 'reviewer')
+            context, dependencies = await self._task_context(subject.task, 'reviewer')
         prompt = render_context_complete_review(
             reviewer_type=reviewer_type,
             subject=subject,
             context=context,
-            task_block=self._format_task(subject.task, include_test_strategy=True),
+            task_block=self._format_task(subject.task, include_test_strategy=True, dependencies=dependencies),
             amendment_suggestions=amendment_suggestions,
         )
         metadata = _task_metadata(subject.task)
@@ -1577,7 +1667,7 @@ This task holds locks for the following modules:
         """Build prompt for the completion judge agent."""
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'judge')
+            context = await self._get_memory_context(scope, 'judge', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'judge')
 
@@ -1663,6 +1753,42 @@ diff is empty or trivial, `substantive_work=false` and `complete=false`.
 Your disposition is read from the `submit_merge_disposition` tool call, not from your prose output — you MUST call it before finishing.
 """
 
+    async def build_paused_replay_prompt(
+        self, conflicted_paths: Sequence[str], onto: str, task_intent: str,
+    ) -> str:
+        """Build the merger's brief for a replay of the task's own commits that paused at a conflict.
+
+        The settle at merge entry (``orchestrator/src/orchestrator/queued_work_settle.py``)
+        replays the task's own commits onto main and pauses at a conflict; the
+        merger resolves it in place and stages it, and the settle continues the
+        replay itself. Like :meth:`build_merger_prompt` it carries no memory block.
+        """
+        paths = '\n'.join(f'- {path}' for path in conflicted_paths) or '- (git lists none: see `git status`)'
+        return f"""\
+{PAUSED_REPLAY_PROMPT_HEADING}
+
+A replay of this task's own commits onto main ({onto}) paused at a conflict.
+The worktree is in the middle of that replay: one of the task's commits is
+being applied and these paths conflict:
+
+{paths}
+
+# Task Intent
+
+{task_intent}
+
+# Action
+
+1. Read both sides of each conflicted path: main's side is work that has landed, the other is this task's commit.
+2. Resolve each conflict in place, preserving both intents.
+3. Stage every resolved path with `git add -- <path>`. Do not commit and do not continue the replay: the orchestrator continues it.
+4. Never `git merge` main in, never rebase the whole branch, and never run `git rebase --abort`: each of those discards the replay the orchestrator is driving.
+5. If you cannot confidently resolve, call `submit_merge_disposition(blocked=true, reason="<why>")` and stop; the orchestrator aborts the replay and leaves the branch as it was.
+6. Once every conflicted path is resolved and staged, call `submit_merge_disposition(blocked=false, reason="")`.
+
+Your disposition is read from the `submit_merge_disposition` tool call, not from your prose output — you MUST call it before finishing.
+"""
+
     async def build_resume_prompt(
         self,
         task: dict,
@@ -1712,7 +1838,7 @@ where the previous agent left off.
         prompt claims nothing about the plan's progress.
         """
         scope = _plan_scope(plan, task_id)
-        context = await self._get_memory_context(scope, 'implementer')
+        context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
         identity = self._agent_identity(scope.task_id, 'implementer')
         return f"""\
 {context}
@@ -1825,9 +1951,31 @@ Handle this escalation, then call `resolve_issue` with a summary.
             lines.append(f'- **Suggested action:** {escalation["suggested_action"]}')
         return chr(10).join(lines)
 
-    async def _get_memory_context(self, scope: BriefingScope, role: str) -> str:
-        """The ``# Context`` block for a dispatch about *scope* by *role*."""
-        return await self._memory_recall.context_block(scope, _caller_agent_id(scope.task_id, role))
+    async def _get_memory_context(
+        self, scope: BriefingScope, role: str, *, landed_paths: Sequence[str] = (),
+    ) -> str:
+        """The ``# Context`` block for a dispatch about *scope* by *role*, then its ``# Related tasks`` section.
+
+        *landed_paths* are the files whose recent landings the section lists;
+        only the plan-briefed roles pass them.
+        """
+        caller = _caller(scope, role)
+        context, related = await asyncio.gather(
+            self._memory_recall.context_block(scope, caller.agent_id),
+            self._related_tasks.related_section(landed_paths, caller),
+        )
+        return f'{context}\n\n{related}' if related else context
+
+    async def _task_context(
+        self, task: Mapping[str, Any], role: str,
+    ) -> tuple[str, DependencyFacts | ReadFailed | None]:
+        """The memory context for a task-scoped dispatch, read alongside the live facts of the task's dependencies."""
+        scope = BriefingScope.from_task(task)
+        context, dependencies = await asyncio.gather(
+            self._get_memory_context(scope, role),
+            self._related_tasks.dependency_facts(dependency_refs(task), _caller(scope, role)),
+        )
+        return context, dependencies
 
     def _format_prior_proposal(self, task: dict) -> str:
         """Format the most recent dry-run block-time proposal, if any.
@@ -1903,6 +2051,7 @@ A prior block-time investigation concluded the following; verify against the cur
     def _format_task(
         self, task: Mapping[str, Any], *,
         include_files: bool = True, include_test_strategy: bool = False,
+        dependencies: DependencyFacts | ReadFailed | None = None,
     ) -> str:
         """Format a task dict as readable text.
 
@@ -1918,6 +2067,8 @@ A prior block-time investigation concluded the following; verify against the cur
                 rendered. Only the context-complete reviewer passes it, so
                 ``review.reviewer_briefing`` stays the one switch that turns
                 that briefing change on and off (task 5369).
+            dependencies: The dependencies' live facts as read for this
+                dispatch; None (nothing read) prints the bare ids.
 
         Appends the task's own ``metadata.delivered_checks`` as a capability-gate
         section via :func:`_format_delivered_checks` (task 5359) — the gate
@@ -1964,10 +2115,9 @@ A prior block-time investigation concluded the following; verify against the cur
             lines.append(f'**Test strategy:** {task["testStrategy"]}')
         if include_files and metadata.get('files'):
             lines.append(f'**Files:** {", ".join(metadata["files"])}')
-        deps = task.get('dependencies', [])
-        if deps:
-            dep_ids = [str(d.get('id', d)) if isinstance(d, dict) else str(d) for d in deps]
-            lines.append(f'**Dependencies:** {", ".join(dep_ids)}')
+        dependency_line = render_dependency_line(dependency_refs(task), dependencies, self.project_id)
+        if dependency_line:
+            lines.append(dependency_line)
         body = '\n'.join(lines) if lines else json.dumps(dict(task), indent=2)
         blocks = (
             body,

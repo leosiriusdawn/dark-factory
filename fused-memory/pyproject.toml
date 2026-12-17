@@ -45,12 +45,20 @@ markers = [
 ]
 pythonpath = ["src", "../orchestrator/src"]
 asyncio_mode = "strict"
+filterwarnings = [
+    # Rationale and the two emission paths: orchestrator/pyproject.toml's filterwarnings block.
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error:Exception ignored.*coroutine object:pytest.PytestUnraisableExceptionWarning",
+]
 # --max-worker-restart=0 (task 5114) stays under signal, as in
 # orchestrator/pyproject.toml, for the worker deaths a timeout no longer causes.
 # The reason, the recorded set that pins it (RESTART_DISABLED_CONFIGS), and an
 # executable reproduction of the unattributed INTERNALERROR abort that permitted
 # restarts produce, live in tests/scripts/test_xdist_worker_restart_policy.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not integration and not large and not host'"
+# ``-n 8`` is task 3589's cap; layering and the merge re-pin: the
+# verify_admission_pytest_n block of dark-factory-orchestrator.yaml and
+# orchestrator/src/orchestrator/verify.py::_with_ini_worker_override_str.
+addopts = "-n 8 --dist loadgroup --max-worker-restart=0 -m 'not integration and not large and not host'"
 # Default per-test timeout — see shared/pyproject.toml for the full rationale
 # (UsageGate mock hang, make_gate_mock, asyncio-sleep footguns, and why this
 # is large rather than the original 60: the cap is WALL-CLOCK, so a healthy test
@@ -100,6 +108,10 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "UP", "B", "SIM", "I"]
 ignore = ["E501"]
+
+# Held by tests/scripts/test_member_ruff_first_party_isort.py.
+[tool.ruff.lint.isort]
+known-first-party = ["fused_memory"]
 
 # NOT an enforced gate — style config only: it shapes an ad-hoc or editor-on-save
 # `ruff format` into a repo-consistent single-quoted diff. Do not delete as unused,

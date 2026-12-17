@@ -25,10 +25,8 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.scope import Scope
 from fused_memory.services.graph_mutations import RemoveEdgesResult
 from fused_memory.services.id_resolver import IdResolver
-from fused_memory.services.memory_service import (
-    MemoryService,
-    StoreInventory,
-)
+from fused_memory.services.memory_reads import StoreInventory
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 #: Enrolled in the whole-tree guard family for the boundary-16 scan below,
@@ -322,11 +320,8 @@ GRAPHITI_MUTATORS = frozenset({
     'update_node_summary',
     'update_node_name',
     'update_node_embedding',
-    'update_edge_embedding',
     'ensure_indices',
     'drop_index',
-    'drop_vector_index',
-    'drop_vector_indices',
     '_detach_delete_entity_node',
 })
 
@@ -336,6 +331,7 @@ _MUTATOR_ALLOWED_FILES = frozenset({
     _BACKEND_OWNER,
     'services/episode_identity.py',
     'services/graph_mutations.py',
+    'services/memory_mutations.py',
     'services/corroboration_commentary.py',
 })
 _MUTATOR_ALLOWED_DIRS = ('backends/', 'arm_harness/')
@@ -518,8 +514,10 @@ class TestBoundary16OverTheTree:
             _BACKEND_OWNER,
             'services/episode_identity.py',
             'services/graph_mutations.py',
+            'services/memory_mutations.py',
+            'services/memory_reads.py',
             'reconciliation/degenerate_task_node_sweep.py',
-            'maintenance/reindex.py',
+            'maintenance/reembed/prepare.py',
         } <= rels
 
     def test_rule_i_no_backend_reach_outside_the_service(self):
@@ -544,7 +542,10 @@ class TestBoundary16OverTheTree:
         }
         assert hits == {}
 
-    @pytest.mark.parametrize('collaborator', ['episode_identity.py', 'graph_mutations.py'])
+    @pytest.mark.parametrize(
+        'collaborator',
+        ['episode_identity.py', 'graph_mutations.py', 'memory_mutations.py', 'memory_reads.py'],
+    )
     def test_a_service_collaborator_imports_no_service(self, collaborator):
         tree = ast.parse((_PACKAGE_ROOT / 'services' / collaborator).read_text())
         assert service_import_sites(tree, 'fused_memory.services') == []

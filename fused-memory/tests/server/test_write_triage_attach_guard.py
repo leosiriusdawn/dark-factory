@@ -49,7 +49,7 @@ from fused_memory.server.write_triage import (
     resolve_min_parent_cosine,
     triage_write,
 )
-from fused_memory.services.memory_service import RRF_K, SearchResults
+from fused_memory.services.memory_reads import RRF_K, SearchResults
 from server.write_triage_harness import configure_triage_config, search_candidate
 
 pytestmark = [pytest.mark.whole_tree_guard]

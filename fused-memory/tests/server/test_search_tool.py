@@ -14,12 +14,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _graphiti_fake import FakeGraphitiClient
 from _injected_backends import injected_backends
+from _qdrant_width import qdrant_reporting_width
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 _PROJECT_ID = 'dark_factory'
 
@@ -368,7 +369,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
     file stubs `service.search` itself, so it asserts the MCP boundary's
     MAPPING of an already-degraded SearchResults.  The defect this class guards
     lived entirely BELOW that — `Mem0Backend.search` swallowed `TimeoutError`
-    into `{}`, `_search_mem0` read `.get('results', [])` -> `[]`, and no
+    into `{}`, `MemoryReads._search_mem0` read `.get('results', [])` -> `[]`, and no
     exception ever reached `MemoryService.search`'s per-task handler.  So the
     real `Mem0Backend` object must be in the path or the test is green before
     the fix and could never have caught it.
@@ -383,8 +384,11 @@ class TestSearchToolBackendReadTimeoutSurfacing:
     def _service(mock_config, build_memory_service, instance_search):
         """Real MemoryService over a REAL Mem0Backend whose mem0 instance is mocked.
 
-        Only `_get_instance` is patched — the swallow under test lives in
-        `Mem0Backend.search` itself, between that call and the service.
+        Only `_get_instance` and `_get_async_qdrant` are patched — the swallow
+        under test lives in `Mem0Backend.search` itself, between that call and
+        the service.  The async Qdrant client is a double reporting the
+        configured width, so the embedder width probe in front of the search
+        never dials a real Qdrant.
         """
         backend = Mem0Backend(mock_config)
         backend._read_timeout = 0.05
@@ -395,7 +399,11 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=backend)
         injected_backends(service).graphiti.search = AsyncMock(return_value=[])
         injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
-        return service, patch.object(backend, '_get_instance', AsyncMock(return_value=instance))
+        return service, patch.multiple(
+            backend,
+            _get_instance=AsyncMock(return_value=instance),
+            _get_async_qdrant=AsyncMock(return_value=qdrant_reporting_width(mock_config.embedder.dimensions)),
+        )
 
     @pytest.mark.asyncio
     async def test_backend_read_timeout_surfaces_as_degraded(self, mock_config, build_memory_service):

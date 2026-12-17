@@ -41,6 +41,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Generic,
     Literal,
     NamedTuple,
     Protocol,
@@ -68,6 +69,7 @@ from shared.secret_env import without_account_pool
 from shared.task_metadata import RetryLedger
 from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefix
 from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
+from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator import (
     junit_executions,
@@ -75,12 +77,20 @@ from orchestrator import (
     narrow_gate_delta,
     narrow_gate_plan,
     remote_gate,
+    verify_budget,
     verify_evidence,
     verify_fallback_floor,
     verify_outcome_store,
     verify_plan,
+    verify_tests_only_selection,
 )
-from orchestrator.cargo_scope import discover_workspace_crates, files_to_crates
+from orchestrator.attempt_summary import AttemptSummary
+from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
+from orchestrator.cargo_scope import (
+    discover_workspace_crates,
+    files_to_crates,
+    read_workspace_crates,
+)
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 # The discriminator's VOCABULARY only (flake-ledger PRD task β). Deliberately
@@ -88,7 +98,15 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # PURE (INV-5), and keeping every side-effecting name out of this import
 # surface is what makes that structural rather than a reviewing burden.
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
-from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.flake_ledger import (
+    EvidenceKind,
+    FailureEvidence,
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+)
+from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.narrow_gate_class import (
@@ -123,6 +141,12 @@ from orchestrator.verify_admission_record import (
     plan_request,
 )
 from orchestrator.verify_cache import per_test
+from orchestrator.verify_cache.attested_counts import (
+    TEST_COUNTS_ENV,
+    AttestedCounts,
+    attestation_path,
+    read_attestation,
+)
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
 from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import LegResult
@@ -145,6 +169,7 @@ from orchestrator.verify_categories import (
     CATEGORY_PRIORITY as _CATEGORY_PRIORITY,  # already list[str] — see verify_categories
 )
 from orchestrator.verify_classify import (
+    NPM_ERROR_LINE_RE,
     classify_failure,
     is_external_kill_rc,
     is_interpreter_missing_workspace_packages,
@@ -167,6 +192,7 @@ from orchestrator.verify_cmd import (
     carries_defect_plugin,
     govern_cpu,
     parse_config_command,
+    positive_worker_count,
     render,
     reproject,
     serial_confirm_pytest,
@@ -186,7 +212,15 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
+from orchestrator.verify_scope_registry import record_scope
+from orchestrator.verify_scope_systemd import (
+    SCOPE_KILL_ACTIONS,
+    SYSTEMCTL_STDERR_TAIL_CHARS,
+    ScopeLiveness,
+    classify_is_active,
+)
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
+from orchestrator.verify_worker_pin import pin_ini_literal_worker_count
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +291,22 @@ def _scope_to_keyword(cmd: str | None, keyword: str, files: list[str]) -> str | 
     rule (keyword truncation, chain-tail preservation, bail-outs, and the dropped-clause record).
     """
     return None if cmd is None else render(verify_plan.scope_prefix_to_keyword(cmd, keyword, files))
+
+
+def _isolation_scope_str(cmd: str | None, node_ids: list[str]) -> str | None:
+    """*cmd*'s pytest invocation narrowed to *node_ids* with every trailing module flag shed.
+
+    The flake-confirm isolation re-run and its collect-only probe are the one
+    pytest consumer left on ``verify_plan.py::scope_truncated_to_keyword``
+    rather than the flag-keeping scoper (task 14032): the re-run asks whether
+    the failing node ids pass ALONE, so the module's selection flags
+    (``-m``, ``--ignore``) and parallel flags (``-n``, ``--dist``) are not
+    carried, and ``verify_cmd.py::serial_confirm_pytest`` picks the serial
+    form from the governing config only. ``test_flake_discriminator.py``'s
+    ``TestRootFallbackRerunWithoutModuleConfigs`` and
+    ``TestRegisteredModuleWithUvSyncFlagsIsRerunScoped`` pin that shape.
+    """
+    return None if cmd is None else render(verify_plan.scope_truncated_to_keyword(cmd, 'pytest', node_ids))
 
 
 def _reproject_str(cmd: str | None, project: str) -> str | None:
@@ -1316,10 +1366,17 @@ _XDIST_CRASH_SURFACES = (
     (_XDIST_NODE_DOWN_PRECEDING_NODEID_RE, FailureKind.FAILED),
 )
 _SUMMARY_REASON_SEPARATOR = ' - '
+_TRIMMED_REASON_SUFFIX = '...'  # _pytest/terminal.py::_format_trimmed
 _SECTION_HEADER_RE = re.compile(r'^_+ (.+?) _+$', re.MULTILINE)
 _SECTION_END_RE = re.compile(rf'^(?:_+ .+ _+|{_PYTEST_BARRED_HEADER})$', re.MULTILINE)
 _ERROR_SECTION_PREFIX_RE = re.compile(r'^ERROR (?:at (?:setup|teardown) of|collecting) ')
 _TRACEBACK_E_PREFIX = 'E   '
+_CHAIN_SEPARATOR_RE = re.compile(
+    r'^(?:The above exception was the direct cause of the following exception:'
+    r'|During handling of the above exception, another exception occurred:)$',
+    re.MULTILINE,
+)
+_CAPTURED_SUBHEADER_RE = re.compile(r'^-+ Captured .+ -+$', re.MULTILINE)
 
 
 def _summary_reason(test_output: str, match: re.Match[str]) -> str:
@@ -1372,10 +1429,23 @@ def _section_body_of(sections: _SectionBodies, node_id: str, kind: FailureKind) 
     return naming_path[0] if len(naming_path) == 1 else None
 
 
+def _outermost_exception_span(body: str) -> tuple[int, int]:
+    """Where *body*'s report of its outermost chained exception starts and its captured output begins."""
+    captured = _CAPTURED_SUBHEADER_RE.search(body)
+    end = captured.start() if captured else len(body)
+    separators = list(_CHAIN_SEPARATOR_RE.finditer(body, 0, end))
+    return (separators[-1].end() if separators else 0), end
+
+
 def _section_first_error_line(sections: _SectionBodies, node_id: str, kind: FailureKind) -> str:
-    """First ``E   `` line of the FAILURES/ERRORS section pytest printed for the test."""
+    """First ``E   `` line of the outermost exception in the section pytest printed for the test.
+
+    That is the reason pytest's own short-summary line carries when the terminal is wide enough.
+    """
     body = _section_body_of(sections, node_id, kind)
-    traceback_line = _PYTEST_TRACEBACK_E_RE.search(body) if body is not None else None
+    traceback_line = (
+        _PYTEST_TRACEBACK_E_RE.search(body, *_outermost_exception_span(body)) if body is not None else None
+    )
     if traceback_line:
         return traceback_line.group(0).removeprefix(_TRACEBACK_E_PREFIX).strip()
     return ''
@@ -1391,14 +1461,31 @@ def _stated_first_line(matches: list[_FailureMatch]) -> str | None:
     return ''
 
 
+def _may_be_trimmed(stated: str | None) -> bool:
+    return stated is None or stated.endswith(_TRIMMED_REASON_SUFFIX)
+
+
+def _first_line(stated: str | None, sections: _SectionBodies, node_id: str, kind: FailureKind) -> str:
+    """*stated*, completed from the test's section when pytest left it off or trimmed it to fit."""
+    if stated is None:
+        return _section_first_error_line(sections, node_id, kind)
+    if not stated.endswith(_TRIMMED_REASON_SUFFIX):
+        return stated
+    from_section = _section_first_error_line(sections, node_id, kind)
+    kept = stated.removesuffix(_TRIMMED_REASON_SUFFIX)
+    return from_section if from_section and from_section.startswith(kept) else stated
+
+
 def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     """Parse the failing, errored and crashed tests named in pytest *test_output*.
 
     Reads the five surfaces documented above ``_FAILED_LINE_NODEID_RE``, in
     first-seen (leftmost-match) order, de-duplicated on ``(node_id, kind)``: a
     node that is both FAILED and ERROR yields two entries.  ``first_line`` is the
-    reason on the short-summary line, else the first ``E   `` line of the test's
-    own FAILURES/ERRORS section, else ``''``; it is not length-capped.  Sections
+    reason on the short-summary line, else the first ``E   `` line of the
+    outermost chained exception in the test's own FAILURES/ERRORS section, else
+    ``''``; it is not length-capped.  A reason pytest trimmed to ``...`` is
+    replaced by that ``E   `` line when the line extends it.  Sections
     sharing a title are told apart by the ``path:line:`` lines naming the test's
     file; if that does not single one out, ``first_line`` is ``''``.  Returns
     ``()`` for falsy *test_output*.
@@ -1409,12 +1496,9 @@ def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     for match in _failure_matches(test_output):
         by_identity.setdefault((match.node_id, match.kind), []).append(match)
     stated = {identity: _stated_first_line(matches) for identity, matches in by_identity.items()}
-    sections = _section_bodies(test_output) if None in stated.values() else {}
+    sections = _section_bodies(test_output) if any(map(_may_be_trimmed, stated.values())) else {}
     return tuple(
-        PytestFailure(
-            node_id, kind,
-            _section_first_error_line(sections, node_id, kind) if line is None else line,
-        )
+        PytestFailure(node_id, kind, _first_line(line, sections, node_id, kind))
         for (node_id, kind), line in stated.items()
     )
 
@@ -1758,7 +1842,8 @@ def _extract_cause_hint(output: str) -> str:
     5. ``… FAILED``         — Rust test runner failure lines
     6. ``Command timed out after Ns: …`` — our own timeout wrapper
     7. ``ERROR: …``         — flock/script wrapper errors
-    8. ``… npm (ERR!|error) …`` — npm errors
+    8. ``npm ERR! …`` / ``npm error …`` at column 0
+       (``verify_classify.py::NPM_ERROR_LINE_RE``) — npm errors
     9. last ``E   …`` line  — pytest traceback (last match wins; most specific)
     10. fallback: last non-blank line of output, with pytest progress lines
         filtered. If only progress lines remain, returns an opaque-exit message.
@@ -1811,7 +1896,7 @@ def _extract_cause_hint(output: str) -> str:
             re.MULTILINE,
         ),
         re.compile(r'^ERROR: .+$', re.MULTILINE),
-        re.compile(r'^.*npm (ERR!|error).*$', re.MULTILINE),
+        NPM_ERROR_LINE_RE,
     ]
 
     for pattern in _HINT_PATTERNS:
@@ -2195,7 +2280,7 @@ def seed_main_baseline(
 async def main_baseline_failing_ids(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     *,
     red_module_prefixes: frozenset[str] | None = None,
@@ -2217,7 +2302,7 @@ async def main_baseline_failing_ids(
     this sha) answers any request; per-module entries answer the modules
     they cover. No probe, no worktree.
 
-    Cache miss: probes bare main inside ONE
+    Cache miss: probes bare main inside ONE merge-role provisioned
     ``ephemeral_worktree(WorktreeKind.MAIN_PROBE, ..., warm_seed=True)`` —
     a leaseless, local-only probe that NEVER routes through
     :class:`~orchestrator.verify_runner.HostAllocator` or
@@ -2260,6 +2345,19 @@ def red_module_prefixes_of(result: 'VerifyResult') -> frozenset[str] | None:
 _ProbeOutcome = TypeVar('_ProbeOutcome')
 
 
+@dataclass(frozen=True)
+class _MainProbeAnswer(Generic[_ProbeOutcome]):
+    """A main probe's answer, and whether the tree it ran in was provisioned.
+
+    An answer from an unprovisioned tree still stands for its own caller
+    (fail-open, task 6917), but no cache may keep it: it may describe the
+    host's environment rather than main.
+    """
+
+    outcome: _ProbeOutcome
+    provisioned: bool
+
+
 def _host_failure_categories(result: 'VerifyResult') -> list[str]:
     """The infra-transient categories a main probe's run or failing legs hit; any makes it evidence about the host, not main.
 
@@ -2272,15 +2370,19 @@ def _host_failure_categories(result: 'VerifyResult') -> list[str]:
 
 
 async def _on_main_probe_worktree(
-    git_ops: object,
+    config: 'OrchestratorConfig',
+    git_ops: 'GitOps',
     main_sha: str,
     body: Callable[[Path], Awaitable[_ProbeOutcome]],
     *,
+    role: 'CallerVerifyRole',
     log_label: str,
-) -> _ProbeOutcome | None:
+) -> _MainProbeAnswer[_ProbeOutcome] | None:
     """*body*'s answer in a MAIN_PROBE worktree of *main_sha*; None when the worktree or *body* raised.
 
-    *log_label* names the caller in the failure log line.
+    The tree is provisioned under *role* before *body* runs, so an environment
+    gap cannot read as a red main (tasks 6917, 13540). *log_label* names the
+    caller in the failure log line.
 
     warm_seed=True: the probe shares the rolling warm-lane CoW base with the
     ordinary task verifies it adjudicates, so any warm-base artifact bias is
@@ -2291,10 +2393,10 @@ async def _on_main_probe_worktree(
     from orchestrator.git_ops import EphemeralWorktreeError, WorktreeKind
 
     try:
-        async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
-            WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
-        ) as worktree:
-            return await body(worktree)
+        async with _provisioned_ephemeral_worktree(
+            config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
+        ) as tree:
+            return _MainProbeAnswer(await body(tree.path), tree.provisioned)
     except EphemeralWorktreeError as e:
         logger.warning('%s: %s — main probe disabled for this attempt', log_label, e)
     except Exception:
@@ -2305,7 +2407,7 @@ async def _on_main_probe_worktree(
 async def _whole_tree_main_baseline(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
 ) -> 'frozenset[str] | None':
     _cached = _recall_main_baseline(main_sha, touch=True)
@@ -2317,15 +2419,17 @@ async def _whole_tree_main_baseline(
         )
         return _hit
 
-    probe_result = await _on_main_probe_worktree(
-        git_ops, main_sha,
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha,
         lambda worktree: run_scoped_verification(
             worktree, config, module_configs, task_files=None, max_retries=0, role='merge',
         ),
+        role='merge',
         log_label='main_baseline_failing_ids',
     )
-    if probe_result is None:
+    if answer is None:
         return None
+    probe_result = answer.outcome
     if probe_result.failing_test_ids is None:
         # OPAQUE / non-pytest / probe-side failure to collect a junit
         # report — degrade (B3). Deliberately not cached: a transient
@@ -2343,14 +2447,24 @@ async def _whole_tree_main_baseline(
         )
         return None
     ids = frozenset(probe_result.failing_test_ids)
-    seed_main_baseline(main_sha, ids, skipped=probe_result.skipped_test_ids)
+    if answer.provisioned:
+        seed_main_baseline(main_sha, ids, skipped=probe_result.skipped_test_ids)
+    else:
+        _log_unprovisioned_probe_not_cached('main_baseline_failing_ids', main_sha)
     return ids
+
+
+def _log_unprovisioned_probe_not_cached(log_label: str, main_sha: str) -> None:
+    logger.warning(
+        '%s: the probe tree failed to provision (main_sha=%.8s) — its answer '
+        'stands for this caller only, not cached', log_label, main_sha,
+    )
 
 
 async def _red_module_main_baseline(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     prefixes: frozenset[str],
 ) -> 'frozenset[str] | None':
@@ -2373,40 +2487,40 @@ async def _red_module_main_baseline(
     if hit is not None:
         return hit
     missing = prefixes - known.by_module.keys()
-    probed = await _probe_modules_on_main(
+    answer = await _probe_modules_on_main(
         config, git_ops, main_sha, [registered[p] for p in sorted(missing)],
     )
-    if probed:
-        current = _recall_main_baseline(main_sha, touch=False) or _MainShaBaseline()
-        _remember_main_baseline(
-            main_sha, replace(current, by_module={**current.by_module, **probed}),
-        )
-    if probed is None:
+    if answer is None:
         return None
-    learned = _recall_main_baseline(main_sha, touch=False) or _MainShaBaseline()
+    current = _recall_main_baseline(main_sha, touch=False) or _MainShaBaseline()
+    learned = replace(current, by_module={**current.by_module, **answer.outcome})
+    if not answer.provisioned:
+        _log_unprovisioned_probe_not_cached('main_baseline_failing_ids', main_sha)
+    elif answer.outcome:
+        _remember_main_baseline(main_sha, learned)
     return learned.complete_for(prefixes)
 
 
 async def _probe_modules_on_main(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     module_configs: 'list[ModuleConfig]',
-) -> dict[str, frozenset[str]] | None:
+) -> _MainProbeAnswer[dict[str, frozenset[str]]] | None:
     """Each module's failing ids on bare *main_sha*, keyed by prefix.
 
     A module whose run collected no junit is absent from the result; the
     whole answer is ``None`` when the worktree or any run raised, or any run
     hit an ``INFRA_TRANSIENT_CATEGORIES`` leg.
     """
-    results = await _run_modules_on_main(
+    answer = await _run_modules_on_main(
         config, git_ops, main_sha, module_configs, log_label='main_baseline_failing_ids',
     )
-    if results is None:
+    if answer is None:
         return None
 
     collected: dict[str, frozenset[str]] = {}
-    for mc, result in zip(module_configs, results, strict=True):
+    for mc, result in zip(module_configs, answer.outcome, strict=True):
         host_categories = _host_failure_categories(result)
         if host_categories:
             logger.warning(
@@ -2417,17 +2531,17 @@ async def _probe_modules_on_main(
             return None
         if result.failing_test_ids is not None:
             collected[mc.prefix] = frozenset(result.failing_test_ids)
-    return collected
+    return _MainProbeAnswer(collected, answer.provisioned)
 
 
 async def _run_modules_on_main(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     module_configs: 'list[ModuleConfig]',
     *,
     log_label: str,
-) -> 'list[VerifyResult] | None':
+) -> '_MainProbeAnswer[list[VerifyResult]] | None':
     """Each of *module_configs* run once on bare *main_sha* as the merge gate runs it, in order;
     None when the worktree or any run raised."""
     sem = _module_fanout_semaphore(config, 'merge')
@@ -2442,16 +2556,18 @@ async def _run_modules_on_main(
             *(_probe(worktree, mc) for mc in module_configs), return_exceptions=True,
         )
 
-    results = await _on_main_probe_worktree(git_ops, main_sha, _probe_each, log_label=log_label)
-    if results is None:
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha, _probe_each, role='merge', log_label=log_label,
+    )
+    if answer is None:
         return None
     ran: list[VerifyResult] = []
-    for mc, result in zip(module_configs, results, strict=True):
+    for mc, result in zip(module_configs, answer.outcome, strict=True):
         if isinstance(result, BaseException):
             logger.warning('%s: probe of module %s raised', log_label, mc.prefix, exc_info=result)
             return None
         ran.append(result)
-    return ran
+    return _MainProbeAnswer(ran, answer.provisioned)
 
 
 def cached_main_baseline_failing_ids(
@@ -2800,6 +2916,37 @@ def _with_pytest_numprocesses_str(cmd: str | None, n: str) -> str | None:
     if rewritten is parsed:
         return cmd
     return render(rewritten)
+
+
+_XDIST_AUTO_WORKERS_ENV = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
+
+
+def _effective_auto_num_workers(verify_env: 'Mapping[str, str] | None') -> str | None:
+    """``PYTEST_XDIST_AUTO_NUM_WORKERS`` as a leg's own subprocess sees it, raw.
+
+    Resolved through ``_target_subprocess_env``, so an ambient value counts.
+    """
+    return _target_subprocess_env(dict(verify_env) if verify_env else None).get(
+        _XDIST_AUTO_WORKERS_ENV,
+    )
+
+
+def _auto_worker_count(verify_env: 'Mapping[str, str] | None') -> str | None:
+    """The positive count ``-n auto`` resolves to in a leg's own subprocess env, else None.
+
+    An unset or non-numeric value is None: the leg then runs at whatever its
+    own config names.
+    """
+    return positive_worker_count(_effective_auto_num_workers(verify_env))
+
+
+def _with_ini_worker_override_str(
+    cmd: str | None, n: str, *, invocation_dir: Path | None,
+) -> str | None:
+    """``verify_worker_pin.py::pin_ini_literal_worker_count`` over *invocation_dir*, None for None."""
+    if cmd is None:
+        return None
+    return pin_ini_literal_worker_count(cmd, n, _worktree_reader(invocation_dir))
 
 
 def _with_junitxml_str(cmd: str | None, junit_path: str) -> str | None:
@@ -3710,9 +3857,10 @@ def _clear_junit_report(junit_path: Path) -> None:
 
     The sibling collection map goes with it, so a run that writes no map (mode
     off, or a crash) never leaves a predecessor's map beside a fresh junit, to
-    be archived as this run's.
+    be archived as this run's. So does the leg's test-count attestation, never
+    to be read as this run's counts (verify_cache/attested_counts.py).
     """
-    for path in (junit_path, collection_map_path(junit_path)):
+    for path in (junit_path, collection_map_path(junit_path), attestation_path(junit_path)):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
@@ -3847,6 +3995,19 @@ def _persist_attempt_logs(
     return written
 
 
+def task_archive_dir(archive_root: Path, task_id: str, subdir: str | None = None) -> Path:
+    """The durable archive directory of one task's verify artefacts: ``<archive_root>/<task_id>[/<subdir>]``.
+
+    The one home of that layout; every archive writer builds its directory here.
+    A *subdir* keeps a run that is not the task's own verify beside the task it
+    belongs to, without sharing the task's file names: the drift check's legs
+    archive under ``drift`` (task 8927).  Readers that glob one task directory
+    level do not see a subdirectory's files.
+    """
+    task_dir = archive_root / task_id
+    return task_dir if subdir is None else task_dir / subdir
+
+
 def _archive_attempt_log(
     worktree_log_paths: list[Path],
     archive_root: 'Path | None',
@@ -3886,7 +4047,7 @@ def _archive_attempt_log(
     if not (infra_reclassified or _should_archive_category(category)):
         return []
 
-    target_dir = archive_root / task_id
+    target_dir = task_archive_dir(archive_root, task_id)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -3940,6 +4101,7 @@ def _archive_junit_report(
     *,
     module_prefix: 'str | None' = None,
     segment_label: 'str | None' = None,
+    archive_subdir: 'str | None' = None,
 ) -> 'Path | None':
     """Gzip one leg's junit report into the durable archive, GREEN OR RED.
 
@@ -3965,7 +4127,7 @@ def _archive_junit_report(
     try:
         if archive_root is None or task_id is None or not junit_path.is_file():
             return None
-        target_dir = archive_root / task_id
+        target_dir = task_archive_dir(archive_root, task_id, archive_subdir)
         target_dir.mkdir(parents=True, exist_ok=True)
         segment = f'.{segment_label}' if segment_label is not None else ''
         dest = target_dir / (
@@ -4012,22 +4174,53 @@ def _record_leg_outcomes(
     writing one leaves no row behind.
     """
     try:
-        results = _junit_testcase_results(report)
-        if results is None:
+        executions = _report_executions(report, worktree=worktree, module_prefix=module_prefix)
+        if executions is None:
             return
         verify_outcome_store.record_leg(
             db_path, run,
-            leg=module_prefix or verify_evidence.GLOBAL_MODULE,
+            leg=_outcome_leg(module_prefix),
             segment=segment_label,
-            executions=junit_executions.leg_executions(
-                results, worktree=worktree, module_prefix=module_prefix,
-            ),
+            executions=executions,
             recorded_at=datetime.now(UTC),
         )
     except Exception:  # observability may not fail a verify
         logger.warning(
             '_record_leg_outcomes: could not record %s into %s', report, db_path, exc_info=True,
         )
+
+
+def leg_outcomes_of(reports: Iterable[JunitReportRef], *, worktree: Path) -> tuple[LegOutcomes, ...] | None:
+    """Each of *reports* that parsed, as the per-test outcomes a runner host ships.
+
+    () when no leg wrote a junit report: a lint-only verify, a test command
+    that is not a structured pytest, or a leg killed before writing its report.
+    None only when a report was written and none parsed. Never raises: a
+    report that cannot be converted warns and contributes nothing.
+    """
+    written = tuple(report for report in reports if report.path.is_file())
+    legs: list[LegOutcomes] = []
+    for report in written:
+        try:
+            executions = _report_executions(report.path, worktree=worktree, module_prefix=report.module_prefix)
+            if executions is not None:
+                legs.append(LegOutcomes.of(_outcome_leg(report.module_prefix), report.segment_label, executions))
+        except Exception:  # observability may not fail a verify
+            logger.warning('leg_outcomes_of: could not read the junit report %s', report.path, exc_info=True)
+    return tuple(legs) if legs or not written else None
+
+
+def _report_executions(
+    report: Path, *, worktree: Path, module_prefix: str | None,
+) -> list[verify_outcome_store.NodeExecution] | None:
+    results = _junit_testcase_results(report)
+    if results is None:
+        return None
+    return junit_executions.leg_executions(results, worktree=worktree, module_prefix=module_prefix)
+
+
+def _outcome_leg(module_prefix: str | None) -> str:
+    return module_prefix or verify_evidence.GLOBAL_MODULE
 
 
 def _write_json_artifact(path: Path, payload: dict, caller: str) -> 'Path | None':
@@ -4051,6 +4244,7 @@ def _persist_verify_plan(
     task_id: 'str | None',
     archive_root: 'Path | None',
     run_key: 'str | None' = None,
+    archive_subdir: 'str | None' = None,
 ) -> None:
     """Persist the derived verify plan as an attempt artefact, green or red.
 
@@ -4081,7 +4275,7 @@ def _persist_verify_plan(
         )
     if archive_root is not None and task_id is not None:
         _write_json_artifact(
-            archive_root / task_id / (
+            task_archive_dir(archive_root, task_id, archive_subdir) / (
                 f'attempt-{_archive_attempt_id(attempt_id)}'
                 f'.plan-{_archive_stamp()}.json'
             ),
@@ -4097,6 +4291,7 @@ def _archive_attempt_summary(
     *,
     module_prefix: 'str | None',
     stamp: str,
+    archive_subdir: 'str | None' = None,
 ) -> 'Path | None':
     """Write one attempt's summary, green or red, directly into the durable archive.
 
@@ -4111,7 +4306,7 @@ def _archive_attempt_summary(
     if archive_root is None:
         return None
     return _write_json_artifact(
-        archive_root / task_id / (
+        task_archive_dir(archive_root, task_id, archive_subdir) / (
             f'attempt-{attempt_id}{_make_infix(module_prefix)}.summary-{stamp}.json'
         ),
         summary_record,
@@ -4129,6 +4324,7 @@ def archive_verify_logs(
     *,
     module_prefix: 'str | None' = None,
     role: Literal['merge', 'task'],
+    archive_subdir: 'str | None' = None,
 ) -> list[Path]:
     """Write a verify's run outputs + summary DIRECTLY to the durable archive.
 
@@ -4159,6 +4355,8 @@ def archive_verify_logs(
     The summary is written by ``_archive_attempt_summary``, the single owner
     of its archived name, with the same ``utc_ts`` so a run's logs join it.
 
+    The directory is ``task_archive_dir(archive_root, task_id, archive_subdir)``.
+
     Returns the list of paths actually written (both .log and .json).
     Returns ``[]`` when ``archive_root`` is ``None``.
     All filesystem errors are caught, logged, and swallowed (best-effort).
@@ -4166,7 +4364,7 @@ def archive_verify_logs(
     if archive_root is None:
         return []
 
-    target_dir = archive_root / task_id
+    target_dir = task_archive_dir(archive_root, task_id, archive_subdir)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -4192,7 +4390,7 @@ def archive_verify_logs(
     summary_path = _archive_attempt_summary(
         _build_summary_payload(runs, category, cause_hint, role=role),
         archive_root, task_id, attempt_id,
-        module_prefix=module_prefix, stamp=utc_ts,
+        module_prefix=module_prefix, stamp=utc_ts, archive_subdir=archive_subdir,
     )
     if summary_path is not None:
         archived.append(summary_path)
@@ -4437,6 +4635,17 @@ def _apply_cargo_scope(
     )
 
 
+def _global_mode_line(task_files: list[str] | None) -> str:
+    """The global tail's mode line: it names the task files known but left unscoped."""
+    if not task_files:
+        return 'Verification mode: global (no scope info)'
+    noun = 'task file' if len(task_files) == 1 else 'task files'
+    return (
+        f'Verification mode: global ({len(task_files)} {noun} known; no module config, '
+        'Python fallback or cargo rewrite scopes them)'
+    )
+
+
 def _trivial_pass(reason: str) -> 'VerifyResult':
     """Build a VerifyResult that represents 'verify trivially passed'.
 
@@ -4579,16 +4788,23 @@ async def _verify_pipeline_guard_requires_full_gate(
     """Return True iff reify's verify-pipeline-guard.sh says the full gate is required.
 
     Shells out to ``<worktree>/scripts/verify-pipeline-guard.sh requires-full-gate
-    <changed_files...>`` and returns ``True`` when the script exits 0 (conventional
-    Unix predicate: exit 0 ⟹ condition is true ⟹ full gate is required).
+    <changed_files...>``.  The guard's exit-code contract is 0 = full gate
+    required, 1 = fast-path safe, 2 = usage error.
 
-    Fail-open contract — returns False for ANY of:
+    Only exit 1 is read as "fast-path safe" (returns False).  Fail-closed
+    contract — returns True for ANY of:
+    - Script exits 0 (guard says the full gate is required).
+    - Script exits 2 (usage error / flag mismatch) or any other code (crash,
+      127 command-not-found from a broken interpreter, signal): a broken guard
+      must never make its own inputs fast-path-safe.
+    - Spawn fails, script non-executable, WorktreeMissing, or any other
+      exception on a present script (log WARNING, return True).
+
+    Returns False only when there is nothing to consult:
     - ``scripts/verify-pipeline-guard.sh`` absent in the worktree (backward-compat:
       dark-factory's own merges, pre-4626 reify, non-reify projects).
     - ``changed_files`` is empty.
-    - Script exits non-zero (guard says fast-path is safe).
-    - Script non-executable, spawn fails, WorktreeMissing, or any other exception
-      (guard hiccup must never wedge the merge pipeline → log WARNING, return False).
+    - Script exits 1 (guard says fast-path is safe).
 
     Mirrors GitOps._provision_reify_debug_port (the canonical cross-repo seam).
     """
@@ -4601,13 +4817,13 @@ async def _verify_pipeline_guard_requires_full_gate(
             [str(script), 'requires-full-gate', *changed_files],
             cwd=worktree,
         )
-        return rc == 0
+        return rc != 1
     except Exception:
         logger.warning(
             '_verify_pipeline_guard_requires_full_gate: unexpected error for %s',
             worktree, exc_info=True,
         )
-        return False
+        return True
 
 
 def _merge_config_only_diff_forces_full_gate(
@@ -4774,11 +4990,18 @@ async def _narrow_gate_decision_over_delta(
     classification = await classify()
     if classification.miss is not None:
         return NarrowGateDecision.full(classification.miss, changed)
-    # The guard-family scan reads and parses thousands of test files: keep it off the event loop (INV-8).
+    # The guard-family scan reads and parses thousands of test files, and the crate map reads every
+    # member Cargo.toml: keep both off the event loop (INV-8). Only the global form's comments gate
+    # scopes to crates, so only it reads the map, uncached: a merge worktree is re-decided in place
+    # after a rebase, and a stale map would mis-scope clippy.
+    scopes_to_crates = not modules and classification.resolution is MergeGateResolution.COMMENTS
     plan = await asyncio.to_thread(
-        narrow_gate_plan.narrow_gate_plan,
-        classification.resolution, changed, modules,
-        list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+        lambda: narrow_gate_plan.narrow_gate_plan(
+            classification.resolution, changed, modules,
+            list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+            global_commands=config.narrow_merge_gate.global_commands,
+            workspace_crates=read_workspace_crates(worktree) if scopes_to_crates else {},
+        ),
     )
     if plan is None:
         return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_COMMAND_SET), changed)
@@ -5769,6 +5992,13 @@ class VerifyResult:
     # None when the run was not eligible to record; off-wire because a runner records no rows.
     run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
+    # Task 12335: set on a runner host by leg_outcomes_of, () when no leg wrote a junit report;
+    # None from a host predating the field, or junit reports that were written and none parsed.
+    # Consumed and dropped by orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._recorded.
+    leg_outcomes: tuple[LegOutcomes, ...] | None = field(default=None, compare=False)
+    # Task 14087: each module's census-shaped attempt summary record, attached on the task path
+    # by run_verification; archived on a green by verify_runner.py::RemoteRunner._archive_attempt_summaries.
+    attempt_summaries: tuple[AttemptSummary, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
     # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
@@ -5949,10 +6179,10 @@ async def _kill_cgroup_scope(unit: str) -> None:
     in ``suppress`` and bounded by a short timeout so a hung manager cannot
     block the verify path.
     """
-    for action in (['kill', '--signal=SIGKILL', unit], ['stop', unit]):
+    for action in SCOPE_KILL_ACTIONS:
         with contextlib.suppress(Exception):
             p = await asyncio.create_subprocess_exec(
-                'systemctl', '--user', *action,
+                'systemctl', '--user', *action, unit,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -5962,7 +6192,6 @@ async def _kill_cgroup_scope(unit: str) -> None:
 
 _SCOPE_ENUMERATION_TIMEOUT_SECS = 30.0
 _SCOPE_PROBE_TIMEOUT_SECS = 10.0
-_SYSTEMCTL_STDERR_TAIL_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -5987,7 +6216,7 @@ class SystemctlOutcome:
         call = f"systemctl --user {' '.join(self.args)}"
         if self.error is not None:
             return f'{call}: {self.error}'
-        stderr = self.stderr.strip()[-_SYSTEMCTL_STDERR_TAIL_CHARS:]
+        stderr = self.stderr.strip()[-SYSTEMCTL_STDERR_TAIL_CHARS:]
         return f'{call}: rc={self.returncode} stderr={stderr!r}'
 
 
@@ -6097,35 +6326,11 @@ def _scope_origin(
     return ScopeOrigin.CURRENT
 
 
-class ScopeLiveness(StrEnum):
-    GONE = 'gone'
-    ACTIVE = 'active'
-    UNKNOWN = 'unknown'
-
-
-_SCOPE_GONE_STATES = frozenset({'inactive', 'failed'})
-_SCOPE_ACTIVE_STATES = frozenset({
-    'active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance',
-})
-
-
 def _scope_liveness(probe: SystemctlOutcome) -> ScopeLiveness:
-    """Classify a ``systemctl --user is-active`` *probe* by the state it printed.
-
-    The token decides, not the rc: is-active exits 3 for an inactive unit and
-    4 for a GC'd or unknown one, printing ``inactive`` either way.  A probe
-    that printed no known state (it failed, or systemd grew a new state)
-    cannot confirm anything and is UNKNOWN.
-    """
+    """Classify a ``systemctl --user is-active`` *probe*; a failed probe is UNKNOWN."""
     if probe.error is not None:
         return ScopeLiveness.UNKNOWN
-    lines = probe.stdout.splitlines()
-    state = lines[0].strip() if lines else ''
-    if state in _SCOPE_GONE_STATES:
-        return ScopeLiveness.GONE
-    if state in _SCOPE_ACTIVE_STATES:
-        return ScopeLiveness.ACTIVE
-    return ScopeLiveness.UNKNOWN
+    return classify_is_active(probe.stdout)
 
 
 def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
@@ -6334,8 +6539,10 @@ def _target_subprocess_env(
     minus the orchestrator's ``ORCH_*``
     control-plane namespace (``_ORCH_ENV_PREFIX`` — so an ambient, leaked
     ``ORCH_CONFIG_PATH`` can't make a snapshot-era test load the production
-    config; task 2957), and minus the venv ``bin`` dir on PATH, so the target's
-    toolchain resolves the target's OWN .venv.  Then injects
+    config; task 2957), minus an enclosing verify's ``TEST_COUNTS_ENV`` (a
+    leg sees an attestation path only when THIS verify offers one, through
+    *extra*; task 11446), and minus the venv ``bin`` dir on PATH, so the
+    target's toolchain resolves the target's OWN .venv.  Then injects
     ``PYTHONUNBUFFERED=1`` (the partial-log invariant — see ``_run_cmd``) and
     finally overlays *extra* (the caller's ``_resolve_verify_env`` result:
     ``DF_VERIFY_ROLE`` plus reify's ``RUSTC_WRAPPER`` / ``CARGO_*`` / jobserver
@@ -6367,7 +6574,7 @@ def _target_subprocess_env(
     env = {
         k: v
         for k, v in without_account_pool(without_python_env_selection(os.environ)).items()
-        if not k.startswith(_ORCH_ENV_PREFIX)
+        if not k.startswith(_ORCH_ENV_PREFIX) and k != TEST_COUNTS_ENV
     }
     env['PYTHONUNBUFFERED'] = '1'
     # This assignment's POSITION is load-bearing, not incidental: it must stay
@@ -7267,6 +7474,10 @@ async def _run_cmd(
     defeated post-merge verify strand live ``cargo`` for up to 30 minutes.
     A scope the command moves itself into (a nested ``systemd-run --scope``)
     is reaped too, found by the command's session (``_reap_command_subtree``).
+    A clean exit tears nothing down here, so a child the command leaves
+    running keeps its scope alive; the scope is recorded before the spawn in
+    the run bound by ``verify_scope_registry.py::scope_run`` (if any; the
+    remote verify CLI binds one), which stops it when that run ends.
     Falls back to the plain ``start_new_session`` + ``killpg`` path when the
     flag is off or ``systemd-run`` is missing, so the default behaviour and the
     existing test suite are unchanged. When *cpu_weight* is not None the scope
@@ -7372,11 +7583,13 @@ async def _run_cmd(
         with contextlib.ExitStack() as log_closer:
             log_fh = None if log_path is None else log_closer.enter_context(open(log_path, 'wb'))
             if scope_unit is not None:
+                record_scope(scope_unit)
                 # Launch inside a transient --user scope (its own cgroup) so a
                 # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
                 # bash as a direct child of systemd-run, inheriting our cwd/env and
-                # forwarding stdio to our pipe; --collect auto-removes the scope when
-                # it exits (no unit leak on the normal-completion path).
+                # forwarding stdio to our pipe; --collect auto-removes the scope once
+                # its last process exits (a leaked child keeps it until the bound
+                # scope run, if any, stops it).
                 handshake = ScopeLaunchHandshake()
                 if capture is not None:
                     capture.launched(scope_unit)
@@ -7925,71 +8138,17 @@ def _mark_verify_warm(worktree: Path, module_prefix: str | None = None) -> None:
     logger.debug('verify warm marker set: %s', marker_path)
 
 
-def _resolve_verify_timeout(
-    config: OrchestratorConfig,
-    module_config: ModuleConfig | None,
-    *,
-    is_cold: bool,
-    is_merge_verify: bool = False,
-) -> float:
-    """Return the effective per-command verify timeout.
-
-    When *is_cold* is False (warm cache), the warm timeout is returned:
-    ``module_config.verify_command_timeout_secs`` takes precedence over
-    ``config.verify_command_timeout_secs``.
-
-    When *is_cold* is True (first verify in a fresh worktree), the cold
-    timeout is resolved via the cascade:
-      0. ``config.merge_verify_cold_command_timeout_secs`` (if set AND
-         *is_merge_verify* is True) — merge-verify-specific cold budget;
-         wins before the per-module and general cold knobs.
-      1. ``module_config.verify_cold_command_timeout_secs`` (if set)
-      2. ``config.verify_cold_command_timeout_secs`` (if set)
-      3. The warm timeout computed above (fallback when cold knob is unset
-         at every level — preserves existing behaviour for deployments that
-         don't configure the cold window).
-
-    *is_merge_verify* only affects the cold track; for warm resolves (or
-    when ``config.merge_verify_cold_command_timeout_secs`` is None) the
-    resolver falls through to the existing cascade unchanged.
-    """
-    # Warm track: module override wins over top-level.
-    warm: float
-    if module_config is not None and module_config.verify_command_timeout_secs is not None:
-        warm = module_config.verify_command_timeout_secs
-    else:
-        warm = config.verify_command_timeout_secs
-
-    if not is_cold:
-        return warm
-
-    # Cold track: merge-verify budget wins first, then cascade module → top → warm.
-    if is_merge_verify and config.merge_verify_cold_command_timeout_secs is not None:
-        return config.merge_verify_cold_command_timeout_secs
-    if module_config is not None and module_config.verify_cold_command_timeout_secs is not None:
-        return module_config.verify_cold_command_timeout_secs
-    if config.verify_cold_command_timeout_secs is not None:
-        return config.verify_cold_command_timeout_secs
-    return warm
-
-
 def merge_verify_command_budget_secs(
     config: OrchestratorConfig, module_configs: list[ModuleConfig],
 ) -> float:
     """The longest per-command timeout a merge verify of *module_configs* can be granted.
 
-    The max of :func:`_resolve_verify_timeout`'s warm and merge-cold resolutions
-    over the global fallback and every module the merge verify covers, so it is
-    never shorter than the command timeout that would actually kill the verify.
+    :func:`orchestrator.verify_budget.merge_verify_command_budget_secs` over the
+    global fallback and every module the merge verify covers.
     Consumer: the restart drain's in-flight deadlines (task 5371).
     """
-    covered: list[ModuleConfig | None] = [
-        None, *verify_plan.effective_merge_module_configs(config, module_configs),
-    ]
-    return max(
-        _resolve_verify_timeout(config, module, is_cold=is_cold, is_merge_verify=True)
-        for module in covered
-        for is_cold in (False, True)
+    return verify_budget.merge_verify_command_budget_secs(
+        config, [None, *verify_plan.effective_merge_module_configs(config, module_configs)],
     )
 
 
@@ -8205,7 +8364,9 @@ async def _admission_slot(
     the cross-process flock slot.
 
     Yields the gate's grant with the flock's answer stamped on as
-    ``slot_held``. Only an admitted waiter polls the flock, so the admission
+    ``slot_held``. Both waits, for the turn and for the flock, are verify-slot
+    waits on any bound ``shared.wait_ledger`` ledger; the held slot is not.
+    Only an admitted waiter polls the flock, so the admission
     executor holds at most ``verify_admission_task_slots`` pollers, plus any
     cancelled leg's thread still finishing its poll. Callers gate only a
     verify's test leg; WHICH roles are gated is T1's ``is_gated_role`` to
@@ -8225,7 +8386,9 @@ async def _admission_slot(
     async with gate.admit(request, lambda: admission_policy(config)) as grant:
         _mark_plan_granted(grant.request)
         report_pick(grant)
-        async with _flock_slot(role, config) as held:
+        async with contextlib.AsyncExitStack() as holding:
+            with waiting(SpanKind.VERIFY_SLOT_WAIT):
+                held = await holding.enter_async_context(_flock_slot(role, config))
             yield replace(grant, slot_held=held)
 
 
@@ -8414,7 +8577,7 @@ async def _provision_main_tip_worktree(
     return await _preprovision_shared_venv(
         worktree, config,
         verify_env=_resolve_verify_env(config, None, role=role),
-        timeout=_resolve_verify_timeout(config, None, is_cold=False),
+        timeout=verify_budget.resolve_verify_timeout(config, None, is_cold=False, merge_cold=False),
     )
 
 
@@ -8427,6 +8590,19 @@ async def provision_merge_tree(worktree: Path, config: OrchestratorConfig) -> bo
     return await _provision_main_tip_worktree(worktree, config, role='merge')
 
 
+@dataclass(frozen=True)
+class _ProvisionedTree:
+    """An ephemeral main-tip worktree, and whether its provisioning succeeded.
+
+    ``provisioned`` is False only when the provisioning command ran and failed;
+    the tree is still usable (fail-open), but what it measures may be an
+    environment gap rather than main, so no cache may keep it.
+    """
+
+    path: Path
+    provisioned: bool
+
+
 @contextlib.asynccontextmanager
 async def _provisioned_ephemeral_worktree(
     config: OrchestratorConfig,
@@ -8436,7 +8612,7 @@ async def _provisioned_ephemeral_worktree(
     *,
     warm_seed: bool,
     role: Literal['merge', 'task', 'background'],
-) -> AsyncIterator[Path]:
+) -> AsyncIterator[_ProvisionedTree]:
     """``GitOps.ephemeral_worktree``, provisioned before the body runs.
 
     Every ``WorktreeKind`` passed here is a main-tip kind, so each takes
@@ -8449,8 +8625,8 @@ async def _provisioned_ephemeral_worktree(
     async with git_ops.ephemeral_worktree(
         kind, sha, warm_seed=warm_seed,
     ) as worktree:
-        await _provision_main_tip_worktree(worktree, config, role=role)
-        yield worktree
+        provisioned = await _provision_main_tip_worktree(worktree, config, role=role)
+        yield _ProvisionedTree(worktree, provisioned)
 
 
 def _log_event_channel(label: str, channel: VerifyEventChannel) -> None:
@@ -8532,6 +8708,7 @@ async def run_verification(
     attempt_id: int | None = None,
     task_id: str | None = None,
     archive_root: Path | None = None,
+    archive_subdir: str | None = None,
     role: Literal['merge', 'task', 'background'] = 'task',
     segment_chained_test: bool = False,
     admission_request: AdmissionRequest | None = None,
@@ -8540,6 +8717,10 @@ async def run_verification(
     outcome_run: verify_outcome_store.RunIdentity | None = None,
 ) -> VerifyResult:
     """Run test suite, linter, and type checker. Return structured result.
+
+    *archive_subdir* puts the merge path's archived logs, summary and junit
+    reports under ``task_archive_dir(archive_root, task_id, archive_subdir)``
+    rather than the task's own archive directory (task 8927).
 
     *outcome_run* names the run each archived junit report's tests are
     recorded under in the verify outcome store; None records nothing.
@@ -8680,12 +8861,12 @@ async def run_verification(
         is_cold = _is_verify_cold(worktree, module_prefix)
     else:
         is_cold = False
-    timeout = _resolve_verify_timeout(config, module_config, is_cold=is_cold, is_merge_verify=is_merge_verify)
+    timeout = verify_budget.resolve_verify_timeout(config, module_config, is_cold=is_cold, merge_cold=is_merge_verify)
     if max_retries is None:
         max_retries = config.verify_timeout_retries
 
     if is_cold:
-        warm_timeout = _resolve_verify_timeout(config, module_config, is_cold=False)
+        warm_timeout = verify_budget.resolve_verify_timeout(config, module_config, is_cold=False, merge_cold=False)
         if timeout != warm_timeout:
             logger.info(
                 'Cold-cache verify: using %ds timeout (warm would be %ds)',
@@ -8717,6 +8898,12 @@ async def run_verification(
             'Verification mode: %s',
             'concurrent' if concurrent else 'sequential',
         )
+
+    # Once per call, before any leg: concurrent module verifies share the
+    # worktree, and the reap inside must run before a leg rebuilds (PRD C8).
+    launcher = await resolve_leg_launcher_reaping_stamped(
+        config.build_canon, worktree, config.git.reap_build_artifact_dirs,
+    )
 
     # Resolve the streaming log path for each label.  Identical to the
     # filename computed in ``_persist_attempt_logs`` so that ``_run_cmd``'s
@@ -8813,8 +9000,13 @@ async def run_verification(
             # re-run — so clearing here is once per pytest run, which is the
             # granularity the report's ownership actually has.
             _clear_junit_report(junit.leg_path)
+            uninstrumented = cmd
             cmd = _with_junitxml_str(cmd, str(junit.leg_path))
             assert cmd is not None  # None only when the input is None; guarded above
+            if in_verify_cache and cmd is uninstrumented:
+                # Not instrumented (no --junitxml injected): the leg may attest its counts
+                # (verify_cache/attested_counts.py).
+                leg_env = {**leg_env, TEST_COUNTS_ENV: str(attestation_path(junit.leg_path))}
         # After the junitxml injection and before the `-n` cap and the
         # governance wrap, for the same opaque-after-governance reason.
         if inject_defect_plugin and chain_segments is None:
@@ -8848,6 +9040,15 @@ async def run_verification(
         pytest_n_capped = (
             slot_gated and config.verify_admission_pytest_n not in {'', 'auto'}
         )
+        # Merge keeps the verify_env worker-count knob over an ini-literal
+        # `-n` (Leo 2026-09-17, esc-5204-1), applied after the cap at both
+        # sites below. Which layer governs where: the comment block above
+        # verify_admission_pytest_n in dark-factory-orchestrator.yaml.
+        merge_worker_count = (
+            _auto_worker_count(verify_env)
+            if role == 'merge' and label is LegSlot.TEST
+            else None
+        )
         # _with_pytest_numprocesses_str identity-checks the mutation before
         # rendering (mirrors _govern_cpu_str's `governed is parsed` guard
         # below), so a no-op leaves cmd byte-identical rather than
@@ -8865,6 +9066,9 @@ async def run_verification(
         if pytest_n_capped:
             cmd = _with_pytest_numprocesses_str(cmd, config.verify_admission_pytest_n)
             assert cmd is not None  # None only when the input is None; guarded above
+        if merge_worker_count is not None:
+            cmd = _with_ini_worker_override_str(cmd, merge_worker_count, invocation_dir=worktree)
+            assert cmd is not None  # None only when the input is None; guarded above
         # Load stamp (task 3353, ruling D17): read the xdist facts off the
         # RENDERED command — post `-n` cap, post junitxml, PRE the governance
         # wrap below. The SAME ordering constraint those two already document,
@@ -8880,256 +9084,258 @@ async def run_verification(
         # so a misconfig never makes a verify spawn fail.
         cmd = _govern_cpu_str(cmd, _resolve_governed_exec_path(config, worktree, role))
         assert cmd is not None  # _govern_cpu_str returns None only when cmd is None; guarded above
-        if admission:
-            prefix = _resolve_nice_prefix(config, role)
-            if prefix:
-                cmd = f'{shlex.join(prefix)} /bin/bash -c {shlex.quote(cmd)}'
+        cmd = launcher.shell_command(cmd, _resolve_nice_prefix(config, role) if admission else [])
         if label is LegSlot.TEST and not admission:
             _mark_plan_granted(admission_request)
         slot_requested = time.monotonic()
-        async with (
-            _admission_slot(role, config, admission_request) if admission
-            else contextlib.nullcontext()
-        ) as grant, contextlib.AsyncExitStack() as captures:
-            # The queueing half of the leg, which `load_start` below excludes.
-            slot_taken = time.monotonic()
-            slot_wait_secs = slot_taken - slot_requested if slot_gated else None
-            started_at = datetime.now(UTC).isoformat()
-            # The clock `_run_cmd` enforces this command's timeout on.
-            clock = asyncio.get_running_loop().time
-            t0 = clock()
-            # INSIDE the admission slot, beside the clock it belongs to: the
-            # recorded load must be the load the command RAN under, not the
-            # load while it queued for a slot — which on a busy host is a
-            # different number, and the more flattering one.
-            load_start = _load_sample()
-            # Pass use_cgroup_scope only when enabled so the default-off call
-            # signature stays byte-identical (test doubles stub the legacy kwargs).
-            _scope_kw: _ScopeKw = (
-                {
-                    'use_cgroup_scope': True,
-                    'scope_tag': scope_tag_for(config.project_root),
-                    'slice_name': project_slice_name(config.fused_memory.project_id),
-                    'cpu_weight': _resolve_scope_cpu_weight(config, role),
-                    'memory_properties': config.verify_cgroup_memory.systemd_properties(),
-                }
-                if config.verify_use_cgroup_scope
-                else {}
-            )
-            # Pass clock_stop only when enabled (mirrors _scope_kw pattern) so the
-            # default-off call signature stays byte-identical for existing test doubles.
-            _clock_kw: _ClockKw = (
-                {
-                    'clock_stop': ClockStopConfig(
-                        marker_stop=config.verify_clock_stop_marker_stop,
-                        marker_heartbeat=config.verify_clock_stop_marker_heartbeat,
-                        marker_start=config.verify_clock_stop_marker_start,
-                        heartbeat_idle_max=config.verify_clock_stop_heartbeat_idle_max,
-                        max_total_secs=config.verify_clock_stop_max_total_secs,
-                    ),
-                }
-                if config.verify_clock_stop_enabled
-                else {}
-            )
-            # A segmented leg (chain_segments, resolved above) runs inside the
-            # admission slot held ONCE around this whole block, so
-            # slot-counting semantics are unchanged no matter how many
-            # segments run.
-            #
-            # Co-occurrence guard (task 3478). An ATTRIBUTING junit report
-            # and segmentation do not co-occur today: a caller-named report
-            # with segment_chained_test is refused at entry, and the
-            # role-derived report requires role=='merge' and breadth=='full'
-            # while the one segmenting call site passes
-            # `segment_chained_test=role != 'merge'`. So per-segment
-            # attribution junit is deliberately UNWIRED, and node-id
-            # attribution on this path comes from _extract_failing_test_ids
-            # over the aggregated segment stdout instead. The task-path COST
-            # record is per segment, each at its own path (task 5671), so it
-            # does not warn.
-            #
-            # If a future change ever relaxes either gate, the tempting
-            # "fix" is to hand every segment the SAME --junitxml path, which
-            # is last-writer-wins: N pytest runs, one report, silently
-            # describing only the last segment. Say so at the point it
-            # becomes observable rather than letting it look like it worked.
-            # Storm-safe without extra machinery: at most once per test leg,
-            # and only in a configuration that does not exist today.
-            if chain_segments is not None and junit.kind == 'attributing':
-                logger.warning(
-                    'Segmented verify (%d segments) co-occurs with a junit report '
-                    'path at %s, which will NOT be written: per-segment attribution '
-                    'junitxml is deliberately unwired (task 3478). These two do not '
-                    'co-occur today — run_verification refuses a caller-named report '
-                    'with segment_chained_test, and the role-derived report requires '
-                    'role==\'merge\' with merge_verify_breadth==\'full\' while the one '
-                    'segmenting call site passes segment_chained_test only for '
-                    'role!=\'merge\' — so reaching here means that call site or one of '
-                    'those gates changed. Do NOT resolve this by injecting one shared '
-                    '--junitxml: %d pytest runs writing one path is last-writer-wins, '
-                    'a report describing only the final segment. Node-id attribution '
-                    'for THIS run remains available via _extract_failing_test_ids '
-                    'over the aggregated segment stdout.',
-                    len(chain_segments),
-                    junit.leg_path,
-                    len(chain_segments),
+        async with contextlib.AsyncExitStack() as captures:
+            async with (
+                _admission_slot(role, config, admission_request) if admission
+                else contextlib.nullcontext()
+            ) as grant:
+                # The queueing half of the leg, which `load_start` below excludes.
+                slot_taken = time.monotonic()
+                slot_wait_secs = slot_taken - slot_requested if slot_gated else None
+                started_at = datetime.now(UTC).isoformat()
+                # The clock `_run_cmd` enforces this command's timeout on.
+                clock = asyncio.get_running_loop().time
+                t0 = clock()
+                # INSIDE the admission slot, beside the clock it belongs to: the
+                # recorded load must be the load the command RAN under, not the
+                # load while it queued for a slot — which on a busy host is a
+                # different number, and the more flattering one.
+                load_start = _load_sample()
+                # Pass use_cgroup_scope only when enabled so the default-off call
+                # signature stays byte-identical (test doubles stub the legacy kwargs).
+                _scope_kw: _ScopeKw = (
+                    {
+                        'use_cgroup_scope': True,
+                        'scope_tag': scope_tag_for(config.project_root),
+                        'slice_name': project_slice_name(config.fused_memory.project_id),
+                        'cpu_weight': _resolve_scope_cpu_weight(config, role),
+                        'memory_properties': config.verify_cgroup_memory.systemd_properties(),
+                    }
+                    if config.verify_use_cgroup_scope
+                    else {}
                 )
-            if chain_segments is not None:
-                # Each segment's own xdist facts (task 5671) and C4 record (task
-                # 6355), keyed by label and attached to its segment dict once
-                # _run_segmented returns.
-                segment_xdist: dict[str, dict] = {}
-                segment_resources: dict[str, dict] = {}
-
-                async def _run_one_segment(
-                    segment_cmd: str,
-                    segment_cwd: Path,
-                    segment_timeout: float,
-                    segment_label: str,
-                ) -> tuple[int, str, bool]:
-                    # The `-n` cap, cpu-governance and the nice prefix are all
-                    # per-segment: each segment is its own subprocess, so each
-                    # needs its own wrap.
-                    #
-                    # Per SEGMENT is the right granularity, not N times the
-                    # parallelism (task 3478, correcting task 3338's comment):
-                    # _run_segmented awaits `run_one` once per loop iteration,
-                    # so segments run SEQUENTIALLY. A per-segment `-n N`
-                    # therefore caps N workers at any instant — exactly what
-                    # `-n N` means for a single pytest command. Without this
-                    # the cap was silently dropped on this path, since the
-                    # rewrite above lands on `cmd` while segments are built
-                    # from `config_cmd`.
-                    #
-                    # BEFORE _govern_cpu_str — the SAME order as the
-                    # unsegmented site above (and as the junitxml injection,
-                    # which documents the constraint first): a governed
-                    # command is an opaque outer `<exec> -- /bin/bash -c
-                    # '...'` string that parse_config_command can no longer
-                    # see as pytest. Governance is inert here
-                    # (_resolve_governed_exec_path returns None for role !=
-                    # 'merge', and segmentation only happens for role !=
-                    # 'merge'), so ordering it first is defence in depth
-                    # against a future change to that gate rather than a live
-                    # dependency — but it is deliberately the same defence the
-                    # unsegmented path takes, so widening the governance gate
-                    # cannot make one path honour the operator's cap while the
-                    # other silently discards it (the asymmetry task 3478
-                    # exists to remove).
-                    # The cost-record junit (task 5671) comes first, in the
-                    # unsegmented site's order: junit, cap, xdist, governance.
-                    reported = segment_cmd
-                    segment_report = junit.segment_path(segment_label)
-                    if segment_report is not None:
-                        _clear_junit_report(segment_report)
-                        reported = _with_junitxml_str(segment_cmd, str(segment_report))
-                        assert reported is not None  # None only for a None input
-                    segment_plugin_kw: _DefectPluginKw = {}
-                    if inject_defect_plugin:
-                        reported = _with_defect_plugin_str(reported)
-                        assert reported is not None  # None only for a None input
-                        segment_plugin_kw = _defect_plugin_kw(reported)
-                    capped = reported
-                    if pytest_n_capped:
-                        capped = _with_pytest_numprocesses_str(
-                            reported, config.verify_admission_pytest_n,
-                        )
-                        assert capped is not None  # None only for a None input
-                    # Read at the unsegmented stamp's point, post-cap and
-                    # pre-governance, for the same opaque-after-governance reason.
-                    segment_xdist[segment_label] = _xdist_workers(capped, verify_env)
-                    governed = _govern_cpu_str(
-                        capped, _resolve_governed_exec_path(config, worktree, role),
-                    )
-                    assert governed is not None  # None only for a None input
-                    if admission:
-                        seg_prefix = _resolve_nice_prefix(config, role)
-                        if seg_prefix:
-                            governed = (
-                                f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
-                            )
-                    segment_started_at = datetime.now(UTC).isoformat()
-                    capture = await captures.enter_async_context(allocate_command_capture())
-                    segment_outcome = await _run_cmd(
-                        governed,
-                        segment_cwd,
-                        segment_timeout,
-                        env=leg_env or None,
-                        log_path=_stream_log_path(
-                            f'{label}.{segment_label}', current_attempt,
+                # Pass clock_stop only when enabled (mirrors _scope_kw pattern) so the
+                # default-off call signature stays byte-identical for existing test doubles.
+                _clock_kw: _ClockKw = (
+                    {
+                        'clock_stop': ClockStopConfig(
+                            marker_stop=config.verify_clock_stop_marker_stop,
+                            marker_heartbeat=config.verify_clock_stop_marker_heartbeat,
+                            marker_start=config.verify_clock_stop_marker_start,
+                            heartbeat_idle_max=config.verify_clock_stop_heartbeat_idle_max,
+                            max_total_secs=config.verify_clock_stop_max_total_secs,
                         ),
+                    }
+                    if config.verify_clock_stop_enabled
+                    else {}
+                )
+                # A segmented leg (chain_segments, resolved above) runs inside the
+                # admission slot held ONCE around this whole block, so
+                # slot-counting semantics are unchanged no matter how many
+                # segments run.
+                #
+                # Co-occurrence guard (task 3478). An ATTRIBUTING junit report
+                # and segmentation do not co-occur today: a caller-named report
+                # with segment_chained_test is refused at entry, and the
+                # role-derived report requires role=='merge' and breadth=='full'
+                # while the one segmenting call site passes
+                # `segment_chained_test=role != 'merge'`. So per-segment
+                # attribution junit is deliberately UNWIRED, and node-id
+                # attribution on this path comes from _extract_failing_test_ids
+                # over the aggregated segment stdout instead. The task-path COST
+                # record is per segment, each at its own path (task 5671), so it
+                # does not warn.
+                #
+                # If a future change ever relaxes either gate, the tempting
+                # "fix" is to hand every segment the SAME --junitxml path, which
+                # is last-writer-wins: N pytest runs, one report, silently
+                # describing only the last segment. Say so at the point it
+                # becomes observable rather than letting it look like it worked.
+                # Storm-safe without extra machinery: at most once per test leg,
+                # and only in a configuration that does not exist today.
+                if chain_segments is not None and junit.kind == 'attributing':
+                    logger.warning(
+                        'Segmented verify (%d segments) co-occurs with a junit report '
+                        'path at %s, which will NOT be written: per-segment attribution '
+                        'junitxml is deliberately unwired (task 3478). These two do not '
+                        'co-occur today — run_verification refuses a caller-named report '
+                        'with segment_chained_test, and the role-derived report requires '
+                        'role==\'merge\' with merge_verify_breadth==\'full\' while the one '
+                        'segmenting call site passes segment_chained_test only for '
+                        'role!=\'merge\' — so reaching here means that call site or one of '
+                        'those gates changed. Do NOT resolve this by injecting one shared '
+                        '--junitxml: %d pytest runs writing one path is last-writer-wins, '
+                        'a report describing only the final segment. Node-id attribution '
+                        'for THIS run remains available via _extract_failing_test_ids '
+                        'over the aggregated segment stdout.',
+                        len(chain_segments),
+                        junit.leg_path,
+                        len(chain_segments),
+                    )
+                if chain_segments is not None:
+                    # Each segment's own xdist facts (task 5671) and C4 record (task
+                    # 6355), keyed by label and attached to its segment dict once
+                    # _run_segmented returns.
+                    segment_xdist: dict[str, dict] = {}
+                    segment_resources: dict[str, dict] = {}
+
+                    async def _run_one_segment(
+                        segment_cmd: str,
+                        segment_cwd: Path,
+                        segment_timeout: float,
+                        segment_label: str,
+                    ) -> tuple[int, str, bool]:
+                        # The `-n` cap, cpu-governance and the nice prefix are all
+                        # per-segment: each segment is its own subprocess, so each
+                        # needs its own wrap.
+                        #
+                        # Per SEGMENT is the right granularity, not N times the
+                        # parallelism (task 3478, correcting task 3338's comment):
+                        # _run_segmented awaits `run_one` once per loop iteration,
+                        # so segments run SEQUENTIALLY. A per-segment `-n N`
+                        # therefore caps N workers at any instant — exactly what
+                        # `-n N` means for a single pytest command. Without this
+                        # the cap was silently dropped on this path, since the
+                        # rewrite above lands on `cmd` while segments are built
+                        # from `config_cmd`.
+                        #
+                        # BEFORE _govern_cpu_str — the SAME order as the
+                        # unsegmented site above (and as the junitxml injection,
+                        # which documents the constraint first): a governed
+                        # command is an opaque outer `<exec> -- /bin/bash -c
+                        # '...'` string that parse_config_command can no longer
+                        # see as pytest. Governance is inert here
+                        # (_resolve_governed_exec_path returns None for role !=
+                        # 'merge', and segmentation only happens for role !=
+                        # 'merge'), so ordering it first is defence in depth
+                        # against a future change to that gate rather than a live
+                        # dependency — but it is deliberately the same defence the
+                        # unsegmented path takes, so widening the governance gate
+                        # cannot make one path honour the operator's cap while the
+                        # other silently discards it (the asymmetry task 3478
+                        # exists to remove).
+                        # The cost-record junit (task 5671) comes first, in the
+                        # unsegmented site's order: junit, cap, xdist, governance.
+                        reported = segment_cmd
+                        segment_report = junit.segment_path(segment_label)
+                        if segment_report is not None:
+                            _clear_junit_report(segment_report)
+                            reported = _with_junitxml_str(segment_cmd, str(segment_report))
+                            assert reported is not None  # None only for a None input
+                        segment_plugin_kw: _DefectPluginKw = {}
+                        if inject_defect_plugin:
+                            reported = _with_defect_plugin_str(reported)
+                            assert reported is not None  # None only for a None input
+                            segment_plugin_kw = _defect_plugin_kw(reported)
+                        capped = reported
+                        if pytest_n_capped:
+                            capped = _with_pytest_numprocesses_str(
+                                reported, config.verify_admission_pytest_n,
+                            )
+                            assert capped is not None  # None only for a None input
+                        if merge_worker_count is not None:
+                            capped = _with_ini_worker_override_str(
+                                capped, merge_worker_count, invocation_dir=segment_cwd,
+                            )
+                            assert capped is not None  # None only for a None input
+                        # Read at the unsegmented stamp's point, post-cap and
+                        # pre-governance, for the same opaque-after-governance reason.
+                        segment_xdist[segment_label] = _xdist_workers(capped, verify_env)
+                        governed = _govern_cpu_str(
+                            capped, _resolve_governed_exec_path(config, worktree, role),
+                        )
+                        assert governed is not None  # None only for a None input
+                        governed = launcher.shell_command(
+                            governed, _resolve_nice_prefix(config, role) if admission else [],
+                        )
+                        segment_started_at = datetime.now(UTC).isoformat()
+                        capture = await captures.enter_async_context(allocate_command_capture())
+                        segment_outcome = await _run_cmd(
+                            governed,
+                            segment_cwd,
+                            segment_timeout,
+                            env=leg_env or None,
+                            log_path=_stream_log_path(
+                                f'{label}.{segment_label}', current_attempt,
+                            ),
+                            **_scope_kw,
+                            **_clock_kw,
+                            **segment_plugin_kw,
+                            capture=capture,
+                        )
+                        segment_resources[segment_label] = _command_resources(
+                            capture, label=label, segment=segment_label,
+                            started_at=segment_started_at,
+                        ).to_dict()
+                        return segment_outcome
+
+                    rc, out, timed_out_flag, segment_dicts = await _run_segmented(
+                        chain_segments,
+                        run_one=_run_one_segment,
+                        worktree=worktree,
+                        # The single value run_verification already resolved via
+                        # verify_budget.resolve_verify_timeout governs the WHOLE segmented run,
+                        # preserving today's total wall-clock contract exactly.
+                        budget_secs=timeout,
+                    )
+                    # A not_run segment was never rendered, so it ran with nothing.
+                    segment_dicts = [
+                        {
+                            **seg,
+                            'xdist': segment_xdist.get(seg['label']),
+                            'resources': segment_resources.get(seg['label']),
+                        }
+                        for seg in segment_dicts
+                    ]
+                    launch_refused = _segments_red_only_from_launch_refusal(
+                        segment_dicts,
+                    )
+                    resources = None
+                else:
+                    segment_dicts = None
+                    capture = await captures.enter_async_context(allocate_command_capture())
+                    outcome = await _run_cmd(
+                        cmd,
+                        worktree,
+                        timeout,
+                        env=leg_env or None,
+                        log_path=_stream_log_path(label, current_attempt),
                         **_scope_kw,
                         **_clock_kw,
-                        **segment_plugin_kw,
+                        **_plugin_kw,
                         capture=capture,
                     )
-                    segment_resources[segment_label] = _command_resources(
-                        capture, label=label, segment=segment_label,
-                        started_at=segment_started_at,
-                    ).to_dict()
-                    return segment_outcome
-
-                rc, out, timed_out_flag, segment_dicts = await _run_segmented(
-                    chain_segments,
-                    run_one=_run_one_segment,
-                    worktree=worktree,
-                    # The single value run_verification already resolved via
-                    # _resolve_verify_timeout governs the WHOLE segmented run,
-                    # preserving today's total wall-clock contract exactly.
-                    budget_secs=timeout,
-                )
-                # A not_run segment was never rendered, so it ran with nothing.
-                segment_dicts = [
-                    {
-                        **seg,
-                        'xdist': segment_xdist.get(seg['label']),
-                        'resources': segment_resources.get(seg['label']),
-                    }
-                    for seg in segment_dicts
-                ]
-                launch_refused = _segments_red_only_from_launch_refusal(
-                    segment_dicts,
-                )
-                resources = None
-            else:
-                segment_dicts = None
-                capture = await captures.enter_async_context(allocate_command_capture())
-                outcome = await _run_cmd(
-                    cmd,
-                    worktree,
-                    timeout,
-                    env=leg_env or None,
-                    log_path=_stream_log_path(label, current_attempt),
-                    **_scope_kw,
-                    **_clock_kw,
-                    **_plugin_kw,
-                    capture=capture,
-                )
-                resources = _command_resources(
-                    capture, label=label, segment=None, started_at=started_at,
-                )
-                rc, out, timed_out_flag = outcome
-                launch_refused = isinstance(outcome, LaunchRefused)
-            # Both branches converge here, still INSIDE the slot and one
-            # statement after the command returned. The clock and the load
-            # window close at the SAME instant, so `duration_secs` and
-            # `load` describe the same interval — and that interval is the
-            # command's own, which is what `CheckRun.load` claims and what
-            # `load_start`'s placement above is for. Closing them at the
-            # `CheckRun` below instead put both ends past the slot release,
-            # and on a contended host the release is exactly when the next
-            # queued leg is admitted: the end reading would then include load
-            # this command did not run under, the same distortion `load_start`
-            # sits inside the slot to avoid, in the opposite direction. It
-            # also swept in the post-run DIAGNOSTICS below — a lint leg's
-            # `_report_ruff_config_escape` spawns a subprocess — which belong
-            # to no command's duration. The window also closes before
-            # `captures` removes the capture directories, a removal that spawns
-            # an `rm -rf` child (orchestrator/tree_removal.py::remove_tree):
-            # tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_window_closes_before_the_capture_directories_are_removed.
-            elapsed = clock() - t0
-            load_end = _load_sample()
-        slot_released = time.monotonic()
+                    resources = _command_resources(
+                        capture, label=label, segment=None, started_at=started_at,
+                    )
+                    rc, out, timed_out_flag = outcome
+                    launch_refused = isinstance(outcome, LaunchRefused)
+                # Both branches converge here, still INSIDE the slot and one
+                # statement after the command returned. The clock and the load
+                # window close at the SAME instant, so `duration_secs` and
+                # `load` describe the same interval — and that interval is the
+                # command's own, which is what `CheckRun.load` claims and what
+                # `load_start`'s placement above is for. Closing them at the
+                # `CheckRun` below instead put both ends past the slot release,
+                # and on a contended host the release is exactly when the next
+                # queued leg is admitted: the end reading would then include load
+                # this command did not run under, the same distortion `load_start`
+                # sits inside the slot to avoid, in the opposite direction. It
+                # also swept in the post-run DIAGNOSTICS below — a lint leg's
+                # `_report_ruff_config_escape` spawns a subprocess — which belong
+                # to no command's duration. The window also closes, and the slot
+                # is released, before `captures` removes the capture directories,
+                # a removal that spawns an `rm -rf` child
+                # (orchestrator/tree_removal.py::remove_tree):
+                # tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_window_closes_before_the_capture_directories_are_removed,
+                # tests/test_verify_admission_wiring.py::TestVerifyAdmissionAcquireWiring::test_the_slot_is_released_before_the_test_legs_capture_directory_is_removed.
+                elapsed = clock() - t0
+                load_end = _load_sample()
+            slot_released = time.monotonic()
         # Mis-resolved interpreter (task 3367 / esc-3359-1): make the condition
         # LEGIBLE at the point it is observed. Classification alone routes the
         # merge lane correctly (ENV_TRANSIENT -> a loud infra_issue hold) but
@@ -9493,6 +9699,7 @@ async def run_verification(
 
     worktree_log_paths: list[str] = []
     archive_log_paths: list[str] = []
+    attempt_summaries: tuple[AttemptSummary, ...] | None = None
     if role == 'merge':
         # Merge worktrees have .task/ scrubbed by design (git_ops.py); there
         # are no worktree log files to copy.  Write directly to the durable
@@ -9500,14 +9707,15 @@ async def run_verification(
         # debugger loop — every failure goes straight to a human/steward —
         # so infra_timeout and test_failure (the exact categories that
         # distinguish timeout-vs-real-failure) must be archived
-        # unconditionally.  archive_root is not None is the discriminator
-        # that auto-excludes cold-shadow / drift paths (left at None).
+        # unconditionally.  archive_root is not None is the discriminator:
+        # cold-shadow leaves it None and archives nothing, while a drift
+        # check's leg archives into its own archive_subdir (task 8927).
         if archive_root is not None and task_id is not None and not passed:
             try:
                 arch_paths = archive_verify_logs(
                     runs, archive_root, task_id, _archive_attempt_id(attempt_id),
                     category, cause_hint, module_prefix=module_prefix,
-                    role=role,
+                    role=role, archive_subdir=archive_subdir,
                 )
                 archive_log_paths = [str(p) for p in arch_paths]
             except Exception as exc:
@@ -9523,6 +9731,8 @@ async def run_verification(
             summary_record = _build_summary_payload(
                 runs, category, cause_hint, role=role,
             )
+            # A runner's worktree dies with it: the record also ships (task 14087).
+            attempt_summaries = (AttemptSummary(module_prefix, summary_record),)
             stamp = _archive_stamp()
             _archive_attempt_summary(
                 summary_record, archive_root, task_id, attempt_id,
@@ -9567,6 +9777,10 @@ async def run_verification(
     owned_reports = junit.reports_to_archive(attempt.test.segments)
     if junit.kind == 'cost' and in_verify_cache:
         junit_testcases = await _junit_testcases_of(owned_reports)
+    attested = (
+        await asyncio.to_thread(read_attestation, attestation_path(junit.leg_path))
+        if in_verify_cache and junit.leg_path is not None else None
+    )
     # The report dies with its worktree; the LOG archival above is gated on
     # `not passed`, this deliberately is not. The gzip runs off the event
     # loop, which also carries the scheduler, the MCP server and the merge
@@ -9578,6 +9792,7 @@ async def run_verification(
             _archive_junit_report,
             report, archive_root, task_id, _archive_attempt_id(attempt_id),
             module_prefix=module_prefix, segment_label=segment_label,
+            archive_subdir=archive_subdir,
         )
         if outcome_run is not None:
             await asyncio.to_thread(
@@ -9605,6 +9820,7 @@ async def run_verification(
         worktree_log_paths=worktree_log_paths,
         archive_log_paths=archive_log_paths,
         duration_secs=_wall_secs,
+        attempt_summaries=attempt_summaries,
         failing_test_ids=failing_test_ids,
         skipped_test_ids=skipped_test_ids,
         failing_test_ids_by_module=failing_test_ids_by_module,
@@ -9623,7 +9839,7 @@ async def run_verification(
         ),
         cache_record=CacheRecord(
             role=role, modes=config.verify_cache,
-            legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases),
+            legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases, attested=attested),
         ) if in_verify_cache else None,
         junit_reports=tuple(
             JunitReportRef(report, module_prefix, segment_label) for report, segment_label in owned_reports
@@ -9674,23 +9890,38 @@ async def _junit_testcases_of(reports: list[tuple[Path, str | None]]) -> int | N
 
 
 def _leg_runs(
-    checks: Iterable[CheckRun], module_config: ModuleConfig | None, *, junit_testcases: int | None,
+    checks: Iterable[CheckRun], module_config: ModuleConfig | None, *,
+    junit_testcases: int | None, attested: AttestedCounts | None,
 ) -> tuple[LegRun, ...]:
-    """What each check that ran says about recording its green (verify_cache/policy.py::LegResult)."""
+    """What each check that ran says about recording its green (verify_cache/policy.py::LegResult).
+
+    The test leg's counts come from one source: its attestation when it wrote
+    one, else its junit testcases and pytest's own tally.
+    """
     never_cache = module_config is not None and module_config.verify_cache == 'never'
     prefix = module_config.prefix if module_config is not None else None
-    return tuple(
-        LegRun(verify_evidence.module_leg_name(prefix, check.label), LegResult(
+    runs: list[LegRun] = []
+    for check in checks:
+        if check.cmd is None:
+            continue
+        reported, selected = _test_counts(check, junit_testcases=junit_testcases, attested=attested)
+        runs.append(LegRun(verify_evidence.module_leg_name(prefix, check.label), LegResult(
             leg=verify_evidence.Leg(check.label), rc=check.rc, timed_out=check.timed_out,
             trivial=False, flake_suppressed=False, never_cache=never_cache,
-            junit_tests=junit_testcases if check.label == verify_evidence.Leg.TEST else None,
-            collected=(
-                pytest_reported_when_complete(check.output)
-                if check.label == verify_evidence.Leg.TEST else None
-            ),
-        ))
-        for check in checks if check.cmd is not None
-    )
+            reported_tests=reported, selected_tests=selected,
+        )))
+    return tuple(runs)
+
+
+def _test_counts(
+    check: CheckRun, *, junit_testcases: int | None, attested: AttestedCounts | None,
+) -> tuple[int | None, int | None]:
+    """*check*'s (reported, selected) test counts; (None, None) for a lint or type leg."""
+    if check.label != verify_evidence.Leg.TEST:
+        return None, None
+    if attested is not None:
+        return attested.reported, attested.selected
+    return junit_testcases, pytest_reported_when_complete(check.output)
 
 
 def _aggregate_failing_ids_by_module(
@@ -9864,6 +10095,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         incomplete_causes=_aggregate_incomplete_causes(results),
         test_leg_failed=any(r.test_leg_failed for r in results),
         admission_legs=tuple(leg for r in results for leg in (r.admission_legs or ())) or None,
+        attempt_summaries=tuple(s for r in results for s in (r.attempt_summaries or ())) or None,
         units=_aggregate_units(results),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
         junit_reports=tuple(report for r in results for report in r.junit_reports),
@@ -9956,7 +10188,7 @@ async def run_full_verification(
                     project_root, config, mc, role=role, max_retries=max_retries,
                     admission_request=plan_request(admission_plan, mc.prefix),
                 )
-                for mc in module_configs.values()
+                for mc in drop_foreign_test_targets(list(module_configs.values()))
             )
         )
         return _aggregate_results(list(results))
@@ -10259,7 +10491,7 @@ def _executed_fallback_plan(
     plan: verify_plan.VerifyPlan,
     fallback: ModuleConfig,
     *,
-    pytest_reason: str | None = None,
+    pytest_rewrite: verify_plan.PytestSlotRewrite | None = None,
 ) -> verify_plan.VerifyPlan:
     """Rebuild *plan* (``derive_verify_plan``'s fallback-branch DECISION record)
     into the EXECUTED plan, using *fallback* — the ``ModuleConfig``
@@ -10296,17 +10528,14 @@ def _executed_fallback_plan(
     over from the decision unchanged: they answer WHY a tool slot was scoped
     a given way, not WHERE/HOW it actually ran.
 
-    *pytest_reason* is the ONE exception: it carries an execution-layer
+    *pytest_rewrite* is the ONE exception: it carries an execution-layer
     rewrite of the pytest slot (marker widening, task 3513; fallback test
-    floor, task 8714), where the fallback branch's WHY genuinely changed. When
-    ``verify_plan.widen_fallback_for_marker_deselection`` proves the decision's
-    file-scoped pytest run would collect zero items, the call site drops the
-    file targets from the ModuleConfig that is about to EXECUTE; passing that
-    function's reason here rebuilds the pytest slot through
-    ``PlannedRun.widened_to_full_suite``, so both of ``PlannedRun``'s
-    invariants hold and the record matches. Without it the plan would still read FILE_SCOPED to files
-    the executed command no longer names — the very intent-vs-execution gap
-    this reconciliation exists to close.
+    floor, task 8714; tests-only selection, task 8400), where the fallback
+    branch's WHY genuinely changed. The pytest slot is rebuilt through
+    ``PytestSlotRewrite.applied_to``, so ``PlannedRun``'s invariants hold and
+    the record names what the executed command runs. Without it the plan would
+    still read the decision's scope — the very intent-vs-execution gap this
+    reconciliation exists to close.
 
     It is an explicit keyword rather than re-derived from *fallback* because
     after widening a ``test_command == 'pytest'`` is byte-identical to an
@@ -10340,9 +10569,9 @@ def _executed_fallback_plan(
             if executed_cmd_str is not None
             else None
         )
-        if pytest_reason is not None and attr == 'test_command':
+        if pytest_rewrite is not None and attr == 'test_command':
             executed_runs.append(replace(
-                run.widened_to_full_suite(pytest_reason), module_prefix=fallback.prefix, cmd=cmd,
+                pytest_rewrite.applied_to(run), module_prefix=fallback.prefix, cmd=cmd,
             ))
             continue
         executed_runs.append(replace(run, module_prefix=fallback.prefix, cmd=cmd))
@@ -10357,7 +10586,7 @@ def _safe_derive_executed_fallback_plan(
     *,
     role: Literal['merge', 'task'],
     executed_fallback: ModuleConfig | None = None,
-    fallback_pytest_reason: str | None = None,
+    fallback_pytest_rewrite: verify_plan.PytestSlotRewrite | None = None,
 ) -> verify_plan.VerifyPlan | None:
     """Best-effort executed plan for ``VerifyResult.plan`` and the fallback leg's scope kind.
 
@@ -10372,11 +10601,10 @@ def _safe_derive_executed_fallback_plan(
     through :func:`_executed_fallback_plan` first, so the returned plan
     records what actually ran (module_prefix + rendered command) rather than
     the idealized flat ``'__fallback__'`` decision alone.
-    *fallback_pytest_reason* rides along on that same path (and only that
+    *fallback_pytest_rewrite* rides along on that same path (and only that
     path — it is meaningless without an *executed_fallback* to reconcile
-    against): it is ``widen_fallback_for_marker_deselection``'s or the fallback
-    test floor's reason, which :func:`_executed_fallback_plan` needs in order to
-    record a pytest-slot rewrite the executed config already applied. With an
+    against): it is the pytest-slot rewrite the executed config already
+    applied, which :func:`_executed_fallback_plan` records. With an
     *executed_fallback* the decision is derived before its test floor, so the
     executed record takes its floor from the execution layer alone; without one
     the floored decision is returned. A bug in the
@@ -10393,7 +10621,7 @@ def _safe_derive_executed_fallback_plan(
         )
         if executed_fallback is not None:
             plan = _executed_fallback_plan(
-                plan, executed_fallback, pytest_reason=fallback_pytest_reason,
+                plan, executed_fallback, pytest_rewrite=fallback_pytest_rewrite,
             )
         return plan
     except Exception as exc:  # best-effort; must never fail the verify gate
@@ -10618,7 +10846,7 @@ async def _replay_plan(
     if is_merge_verify or any(_is_verify_cold(worktree, None if mc is None else mc.prefix) for mc in executed):
         await _preprovision_shared_venv(
             worktree, config, verify_env=_resolve_verify_env(config, None, role=role),
-            timeout=_resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=is_merge_verify),
+            timeout=verify_budget.resolve_verify_timeout(config, None, is_cold=True, merge_cold=is_merge_verify),
         )
     return await plan_replay(
         worktree, plan, executed, config=config, role=role, access=joined,
@@ -10712,12 +10940,17 @@ async def _run_narrow_gate(
 ) -> VerifyResult | None:
     """The verdict of *decision*'s narrow plan over *registry*; None when the full gate must run instead.
 
-    A full decision carries no plan. A plan the registry would run no command of is refused too:
-    a merge verdict never vouches for a tree nothing ran on (INV-1).
+    An empty *registry* runs the plan's global form as its one ModuleConfig. A full decision carries
+    no plan. A plan that would run no command is refused too: a merge verdict never vouches for a
+    tree nothing ran on (INV-1).
     """
     if decision is None or decision.plan is None:
         return None
-    scoped = _executed_module_configs_from_plan(registry, decision.plan)
+    scoped = (
+        _executed_module_configs_from_plan(registry, decision.plan)
+        if registry
+        else [narrow_gate_plan.global_form_module_config(decision.plan)]
+    )
     commands = sum(cmd is not None for mc in scoped for cmd in (mc.test_command, mc.lint_command, mc.type_check_command))
     if not commands:
         logger.warning('Verification mode: %s has no registered command to run; full gate', decision.resolution)
@@ -10741,6 +10974,7 @@ async def run_scoped_verification(
     attempt_id: int | None = None,
     task_id: str | None = None,
     archive_root: Path | None = None,
+    archive_subdir: str | None = None,
     force_workspace: bool = False,
     role: Literal['merge', 'task'] = 'task',
     event_store: 'EventStore | None' = None,
@@ -10750,6 +10984,7 @@ async def run_scoped_verification(
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
     chain_task_ids: tuple[str, ...] | None = None,
+    dispatch_reason: str | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
@@ -10759,7 +10994,11 @@ async def run_scoped_verification(
     verify outcome store (verify_outcome_store.py) under a fresh run key, which
     the result carries as ``run_key`` and the archived plan as ``'run_key'``.
     *chain_task_ids* (role ``'merge'`` only) names the merge chain the run
-    verifies. Any other verify records nothing and returns ``run_key`` None.
+    verifies. *dispatch_reason* records why its dispatcher ran it here.
+    Any other verify records nothing and returns ``run_key`` None.
+    *archive_subdir* moves the archived plan, logs, summary and junit reports
+    into ``task_archive_dir(archive_root, task_id, archive_subdir)``; the
+    archive prune still walks all of *archive_root*.
 
     *only_modules* (role ``'task'`` only) makes the module-config branch run only the
     executed modules it names, each exactly as the full plan scopes it, and run them
@@ -10841,6 +11080,7 @@ async def run_scoped_verification(
             worktree, config,
             run_key=verify_outcome_store.new_run_key(),
             role=role, task_id=task_id, attempt_id=attempt_id, chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
         )
     scoped_verify = _run_scoped_verification_body(
         worktree, config, module_configs, task_files,
@@ -10849,6 +11089,7 @@ async def run_scoped_verification(
         attempt_id=attempt_id,
         task_id=task_id,
         archive_root=archive_root,
+        archive_subdir=archive_subdir,
         force_workspace=force_workspace,
         role=role,
         event_store=event_store,
@@ -10872,6 +11113,7 @@ async def _outcome_run(
     task_id: str,
     attempt_id: int | None,
     chain_task_ids: tuple[str, ...] | None,
+    dispatch_reason: str | None,
 ) -> verify_outcome_store.RunIdentity | None:
     """The identity a recorded verify's rows carry; None, recording nothing, when it cannot be built.
 
@@ -10895,6 +11137,7 @@ async def _outcome_run(
             sha=sha,
             base_sha=base_sha,
             chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
         )
     except (TypeError, ValueError):  # observability may not fail a verify
         logger.warning('_outcome_run: verify run %s records nothing', run_key, exc_info=True)
@@ -10934,6 +11177,7 @@ async def _run_scoped_verification_body(
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
     outcome_run: verify_outcome_store.RunIdentity | None = None,
+    archive_subdir: str | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -10948,6 +11192,7 @@ async def _run_scoped_verification_body(
             max_retries=max_retries,
             is_merge_verify=is_merge_verify,
             attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+            archive_subdir=archive_subdir,
             role=role,
             admission_request=plan_request(admission_plan, None if mc is None else mc.prefix, scope_kind),
             in_verify_cache=in_verify_cache,
@@ -10981,6 +11226,18 @@ async def _run_scoped_verification_body(
     # branch returns, preventing concurrent per-module prune races and removing
     # the repetitive guard at every return site.
     try:
+        # A narrow ruling is explicit and evidence-checked, so it outranks the workspace override below.
+        narrowed = await _run_narrow_gate(
+            narrow_gate if role == 'merge' else None,
+            list(config.module_configs_or_empty.values()),
+            lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
+            lambda plan_dict: _persist_verify_plan(
+                plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+                run_key=run_key, archive_subdir=archive_subdir,
+            ),
+        )
+        if narrowed is not None:
+            return narrowed
         # Train-member workspace override: bypass ALL scoping and run the
         # project-wide workspace command verbatim (config.test_command/…).
         # Cargo --workspace→-p rewrites only fire when task_files are passed,
@@ -11024,8 +11281,8 @@ async def _run_scoped_verification_body(
                 # value-preserving no-op, while every other caller (CLI,
                 # tests, the remote in-worktree path) still gets the real
                 # expansion here.
-                registered_modules = verify_plan.effective_merge_module_configs(
-                    config, module_configs,
+                registered_modules = drop_foreign_test_targets(
+                    verify_plan.effective_merge_module_configs(config, module_configs),
                 )
                 if registered_modules:
                     plan = verify_plan.VerifyPlan(runs=tuple(
@@ -11061,6 +11318,7 @@ async def _run_scoped_verification_body(
                         _persist_verify_plan(
                             plan_dict, worktree, attempt_id=attempt_id,
                             task_id=task_id, archive_root=archive_root, run_key=run_key,
+                            archive_subdir=archive_subdir,
                         )
                         aggregated = await _execute(plan, scoped, _verify_planned(plan))
                         aggregated.plan = plan_dict
@@ -11088,23 +11346,13 @@ async def _run_scoped_verification_body(
         # manifest is read from disk at most once per attempt instead of once
         # per (module, observability) consumer.
         _content_cache: dict[str, str | None] = {}
-        narrowed = await _run_narrow_gate(
-            narrow_gate if role == 'merge' else None,
-            list(config.module_configs_or_empty.values()),
-            lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
-            lambda plan_dict: _persist_verify_plan(
-                plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
-                run_key=run_key,
-            ),
-        )
-        if narrowed is not None:
-            return narrowed
         screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Tasks 5296 and 7920: the task-role module set is widened by the
-            # registered modules the plan demands, the consumers of a touched
-            # behavioural artifact and the modules holding runnable merge
-            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # Tasks 5296, 7920 and 9592: the task-role module set is widened by
+            # the registered modules the plan demands, the consumers of a
+            # touched behavioural artifact, the never-cached legs on a
+            # production diff, and the modules holding runnable merge screen
+            # ids (verify_plan.py::with_demanded_modules). Idempotent:
             # the remote task leg already receives the widened set from
             # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
             # screen is evaluated once per attempt, on a worker thread, and
@@ -11120,7 +11368,7 @@ async def _run_scoped_verification_body(
             if added:
                 logger.info(
                     'Verification scope: adding %d module(s) the plan demands '
-                    '(behavioural-artifact consumers, merge screen): %s',
+                    '(behavioural-artifact consumers, never-cached legs, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
@@ -11163,13 +11411,17 @@ async def _run_scoped_verification_body(
                 module_configs = verify_plan.effective_merge_module_configs(
                     config, module_configs,
                 )
+                if verify_plan.merge_breadth_is_full(config):
+                    module_configs = drop_foreign_test_targets(module_configs)
             # Apply file-level scoping within each subproject when task_files given
             if task_files:
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan is the
-                # SOLE decision tree for module scope now — classify_file
-                # runs exactly once per touched file here, not a second time
-                # in a hand-mirrored scope_module_config tree.
+                # SOLE decision tree for module scope now — every touched
+                # file is classified by verify_plan.classify_file, never by a
+                # hand-mirrored scope_module_config tree. With a never-cached
+                # module in play, the never-cached trigger asks that same
+                # classify_file again (verify_plan.py::_never_cached_trigger).
                 # _executed_module_configs_from_plan renders each module's
                 # PlannedRuns into the ModuleConfig run_verification actually
                 # executes; a module whose only run is "no files under
@@ -11305,6 +11557,7 @@ async def _run_scoped_verification_body(
                 _persist_verify_plan(
                     plan_dict, worktree, attempt_id=attempt_id,
                     task_id=task_id, archive_root=archive_root, run_key=run_key,
+                    archive_subdir=archive_subdir,
                 )
                 # Reverse-dependency test widening (task 2607): the plan
                 # above is authoritative for file-classification scope (task
@@ -11508,6 +11761,20 @@ async def _run_scoped_verification_body(
                         fallback.test_command, widen_reason,
                     )
                 fallback_pytest_reason = widen_reason if widen_reason is not None else floor_reason
+                fallback_pytest_rewrite = (
+                    verify_plan.PytestSlotRewrite(fallback_pytest_reason)
+                    if fallback_pytest_reason is not None else None
+                )
+                if fallback_pytest_rewrite is None:
+                    fallback, fallback_pytest_rewrite = await asyncio.to_thread(
+                        verify_tests_only_selection.apply_tests_only_selection,
+                        fallback, list(task_files), existing_files,
+                        test_command=config.test_command, role=role,
+                        mode=config.verify_task_tests_only_selection,
+                        worktree=worktree, reader=fallback_reader,
+                    )
+                    if fallback_pytest_rewrite is not None:
+                        logger.info('Tests-only selection: %s', fallback_pytest_rewrite.reason)
                 logger.info('Verification mode: fallback-scoped (%d files)', len(existing_files))
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan's
@@ -11531,7 +11798,7 @@ async def _run_scoped_verification_body(
                 fallback_plan = _safe_derive_executed_fallback_plan(
                     existing_files, module_configs, config, fallback_reader, role=role,
                     executed_fallback=fallback,
-                    fallback_pytest_reason=fallback_pytest_reason,
+                    fallback_pytest_rewrite=fallback_pytest_rewrite,
                 )
                 plan_dict = fallback_plan.to_dict() if fallback_plan is not None else None
                 if plan_dict is not None:
@@ -11539,6 +11806,7 @@ async def _run_scoped_verification_body(
                 _persist_verify_plan(
                     plan_dict, worktree, attempt_id=attempt_id,
                     task_id=task_id, archive_root=archive_root, run_key=run_key,
+                    archive_subdir=archive_subdir,
                 )
                 fallback_scope_kind = _test_scope_kind(fallback_plan, fallback.prefix)
 
@@ -11547,6 +11815,7 @@ async def _run_scoped_verification_body(
                         worktree, config, mc, max_retries=max_retries,
                         is_merge_verify=is_merge_verify,
                         attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+                        archive_subdir=archive_subdir,
                         role=role,
                         # Task 3338 / esc-3062-2: the fallback runs the fleet-wide
                         # `&&` chain, where the shell's short-circuit means an
@@ -11619,7 +11888,7 @@ async def _run_scoped_verification_body(
             )
             return _merge_no_evidence_fail('empty_command_set')
 
-        logger.info('Verification mode: global (no scope info)')
+        logger.info(_global_mode_line(task_files))
         return await _execute(None, [None], _verify_alone)
     finally:
         _maybe_prune_archive(archive_root)
@@ -11651,7 +11920,7 @@ async def _wholly_preexisting_after_flake_gate(
     branch_ids: frozenset[str],
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -11690,18 +11959,23 @@ async def _wholly_preexisting_after_flake_gate(
     # registered module, so a red id from a module the task never touched must still
     # map to its subproject.
     rerun_modules = verify_plan.effective_merge_module_configs(config, module_configs)
-    observation = await _on_main_probe_worktree(
-        git_ops, main_sha,
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha,
         lambda probe_worktree: confirm_isolated_rerun_verdict(
             probe_worktree, config, rerun_modules, failing_result,
             call_site=FlakeCallSite.main_probe, role=role,
         ),
+        role=role,
         log_label='verify_failure_is_preexisting_on_main mu-fork flake gate',
     )
-    if observation is None:
+    if answer is None:
         return True, main_sha
+    observation = answer.outcome
     if observation.verdict is FlakeVerdict.fails_in_isolation:
-        _PROBE_CACHE[cache_key] = (time.monotonic(), True)
+        if answer.provisioned:
+            _PROBE_CACHE[cache_key] = (time.monotonic(), True)
+        else:
+            _log_unprovisioned_probe_not_cached('verify_failure_is_preexisting_on_main mu-fork flake gate', main_sha)
         return True, main_sha
     if observation.verdict is not FlakeVerdict.passes_in_isolation:
         return True, main_sha
@@ -11758,7 +12032,7 @@ async def verify_failure_is_preexisting_on_main(
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
     failing_result: VerifyResult,
-    git_ops: object,
+    git_ops: 'GitOps',
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
@@ -11888,7 +12162,7 @@ async def verify_failure_is_preexisting_on_main(
             return False, ''
         # Resolve the current main SHA.
         try:
-            main_sha: str = await git_ops.get_main_sha()  # type: ignore[union-attr]
+            main_sha: str = await git_ops.get_main_sha()
         except Exception:
             logger.debug('verify_failure_is_preexisting_on_main: get_main_sha failed', exc_info=True)
             return False, ''
@@ -11928,7 +12202,7 @@ async def _id_diff_verdict(
     failing_result: VerifyResult,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -11992,7 +12266,7 @@ async def _signature_probe_verdict(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     *,
     role: CallerVerifyRole,
@@ -12014,6 +12288,12 @@ async def _signature_probe_verdict(
             )
             return _cached, (main_sha if _cached else '')
 
+    def _remember(verdict: bool, tree: _ProvisionedTree) -> None:
+        if tree.provisioned:
+            _probe_cache[_cache_key] = (time.monotonic(), verdict)
+        else:
+            _log_unprovisioned_probe_not_cached('verify_failure_is_preexisting_on_main', main_sha)
+
     # Probe worktree lifecycle (mint under worktree_base with the
     # '_mainprobe-' band, retry-on-lock-contention add, GUARANTEED scoped
     # cleanup on exit — never a broad 'git worktree prune', DD5) is owned
@@ -12031,9 +12311,10 @@ async def _signature_probe_verdict(
     # periodic cold control plus the cold '_mainsweepconfirm-' confirm
     # worktree (task 5812, superseding 2026-08-12 — cold here would
     # cost 30-45min per probe on the contagion-guard hot path).
-    async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
-        WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
-    ) as tmp_path:
+    async with _provisioned_ephemeral_worktree(
+        config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
+    ) as probe_tree:
+        tmp_path = probe_tree.path
         # A task-role probe re-runs only the modules red in the failing
         # verify, each scoped as the full plan scopes it: module level is
         # sound per the task-4585 note above. Under breadth='full' a
@@ -12056,7 +12337,7 @@ async def _signature_probe_verdict(
 
         if main_result.passed:
             # Main is clean — the break is task-own.
-            _probe_cache[_cache_key] = (time.monotonic(), False)
+            _remember(False, probe_tree)
             return False, ''
 
         # Compare (category, normalised cause_hint).
@@ -12112,7 +12393,7 @@ async def _signature_probe_verdict(
                 # hits this cache key within the TTL.
                 return False, ''
 
-        _probe_cache[_cache_key] = (time.monotonic(), is_preexisting)
+        _remember(is_preexisting, probe_tree)
         return is_preexisting, (main_sha if is_preexisting else '')
 
 
@@ -12123,7 +12404,7 @@ async def _verdict_with_lint_type_reds(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -12162,7 +12443,7 @@ async def _probe_units_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
     *,
@@ -12177,14 +12458,16 @@ async def _probe_units_on_main(
             worktree, config, module_configs, task_files=task_files, max_retries=0, role='task', only_units=units,
         )
 
-    result = await _on_main_probe_worktree(git_ops, main_sha, _run, log_label='verify_failure_is_preexisting_on_main')
-    return None if result is None else result.units
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha, _run, role='task', log_label='verify_failure_is_preexisting_on_main',
+    )
+    return None if answer is None else answer.outcome.units
 
 
 async def _probe_merge_units_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
 ) -> tuple[verify_evidence.VerifyUnit, ...] | None:
@@ -12203,13 +12486,13 @@ async def _probe_merge_units_on_main(
         for prefix, legs in sorted(named.items())
     ]
     to_run = [mc for mc in stripped if mc is not None]
-    results = await _run_modules_on_main(
+    answer = await _run_modules_on_main(
         config, git_ops, main_sha, to_run, log_label='verify_failure_is_preexisting_on_main',
     )
-    if results is None:
+    if answer is None:
         return None
     collected: list[verify_evidence.VerifyUnit] = []
-    for mc, result in zip(to_run, results, strict=True):
+    for mc, result in zip(to_run, answer.outcome, strict=True):
         if result.units is None:
             logger.warning(
                 'verify_failure_is_preexisting_on_main: unit probe of module %s gave no units', mc.prefix,
@@ -12353,7 +12636,10 @@ async def run_main_tip_sweep(
         async with _provisioned_ephemeral_worktree(
             config, git_ops, WorktreeKind.MAIN_SWEEP, main_sha,
             warm_seed=seed_mode is SweepSeedMode.WARM, role='background',
-        ) as tmp_path:
+        ) as sweep_tree:
+            tmp_path = sweep_tree.path
+            own_roots = (str(tmp_path), *filter(None, [config.build_canon.root]))
+
             def _enoent_on_self(r: 'VerifyResult') -> bool:
                 """SECONDARY backstop (task 2507): True iff *r* is a
                 not-passed result whose cause_hint names an ENOENT ('No
@@ -12369,14 +12655,15 @@ async def run_main_tip_sweep(
                 stops the warm-lane-GC race that used to cause exactly
                 this ENOENT); it backstops residual worktree-vanish causes
                 (disk fault, a manual ``rm``) after the flock closes the
-                GC race.
+                GC race. Compiler errors name CANON (build_canon.root), not
+                tmp_path, for a leg that ran there (PRD C8).
                 """
                 if r.passed or not r.cause_hint:
                     return False
                 hint_lower = r.cause_hint.lower()
                 return (
                     ('no such file or directory' in hint_lower or '[errno 2]' in hint_lower)
-                    and str(tmp_path) in r.cause_hint
+                    and any(root in r.cause_hint for root in own_roots)
                 )
 
             # Run full (unscoped) verification — all discovered subprojects, no scope filter.
@@ -13050,7 +13337,7 @@ def _node_id_test_config(
         peeled = peel_uv_run_sync_flags(test_command)
         rewritten = _with_pytest_timeout_str(
             _serial_confirm_pytest_str(
-                _scope_to_keyword(peeled.core, 'pytest', list(node_ids)),
+                _isolation_scope_str(peeled.core, list(node_ids)),
                 invocation_dir=tree,
             ),
             timeout_secs,
@@ -13277,7 +13564,7 @@ def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Pat
         return None
     peeled = peel_uv_run_sync_flags(module_config.test_command)
     serial = _serial_confirm_pytest_str(
-        _scope_to_keyword(peeled.core, 'pytest', [target]), invocation_dir=tree,
+        _isolation_scope_str(peeled.core, [target]), invocation_dir=tree,
     )
     if serial is None:
         return None
@@ -13421,6 +13708,45 @@ async def run_node_id_groups(
     if concurrent_groups:
         return tuple(await gather_unwound(*(run_group(i, g) for i, g in enumerate(groups))))
     return tuple([await run_group(i, g) for i, g in enumerate(groups)])
+
+
+class LegVerdict(StrEnum):
+    """What one module leg run alone says of its tree (:func:`run_leg_alone`)."""
+
+    PASSED = 'passed'
+    FAILED = 'failed'
+    NO_VERDICT = 'no_verdict'
+
+
+@dataclass(frozen=True)
+class LegAloneRun:
+    """A leg's verdict and the run behind it; ``verify`` is None when nothing ran or the run raised."""
+
+    verdict: LegVerdict
+    verify: VerifyResult | None
+
+
+async def run_leg_alone(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, leg: verify_evidence.Leg,
+) -> LegAloneRun:
+    """*module_config*'s *leg* command alone on *tree*, once, in the merge role, as the merge gate runs a module leg.
+
+    NO_VERDICT when the module has no command for *leg*, or the run raised,
+    timed out or hit an infra-transient category (``_host_failure_categories``,
+    the main probes' predicate); otherwise PASSED or FAILED by its exit.
+    A cancellation propagates.
+    """
+    alone = verify_evidence.without_legs(module_config, frozenset(verify_evidence.Leg) - {leg})
+    if alone is None:
+        return LegAloneRun(LegVerdict.NO_VERDICT, None)
+    try:
+        result = await run_verification(tree, config, alone, max_retries=0, role='merge')
+    except Exception:
+        logger.warning('run_leg_alone: the %s leg of module %s raised in %s', leg, module_config.prefix, tree, exc_info=True)
+        return LegAloneRun(LegVerdict.NO_VERDICT, None)
+    if result.timed_out or _host_failure_categories(result):
+        return LegAloneRun(LegVerdict.NO_VERDICT, result)
+    return LegAloneRun(LegVerdict.PASSED if result.passed else LegVerdict.FAILED, result)
 
 
 #: Generous per-test timeout (seconds) injected into the main-tip-sweep
@@ -13946,7 +14272,7 @@ def _psi_load_components(read: Callable[[], 'PsiSample']) -> dict:
         )
         return {'cpu_some10': None, 'cpu_some60': None, 'runqueue_ratio': None}
     return {
-        'cpu_some10': sample.cpu_some10 if sample.read_ok else None,
+        'cpu_some10': cpu_some10_or_none(sample),
         'cpu_some60': sample.cpu_some60 if sample.read_ok else None,
         'runqueue_ratio': (
             sample.runqueue_ratio if sample.runqueue_read_ok else None
@@ -14017,9 +14343,7 @@ def _xdist_workers(cmd: str, verify_env: 'Mapping[str, str] | None') -> dict:
     n_flag: str | None = None
     auto_num_workers: str | None = None
     try:
-        auto_num_workers = _target_subprocess_env(
-            dict(verify_env) if verify_env else None,
-        ).get('PYTEST_XDIST_AUTO_NUM_WORKERS')
+        auto_num_workers = _effective_auto_num_workers(verify_env)
         parsed = parse_config_command(cmd)
         if parsed.tool is ToolKind.PYTEST and parsed.raw is None:
             n_flag = applied_worker_count(parsed.base_flags)
@@ -14108,10 +14432,68 @@ def _unconfirmable_rerun_reason(observation: _RerunObservation) -> str:
     return f'{observation.non_verdict_cause}:{observation.category or "unknown"}'
 
 
+@dataclass(frozen=True)
+class _FailingOutput:
+    """A failing run's test output and the failures parsed from it.
+
+    ``failures`` is derived from ``text`` on construction and cannot be passed,
+    so the two always agree.
+    """
+
+    text: str
+    failures: tuple[PytestFailure, ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'failures', parse_pytest_failures(self.text))
+
+
+_NO_FAILING_OUTPUT = _FailingOutput('')
+
+
+def _failure_evidence(
+    test_ids: Sequence[str], failing: _FailingOutput,
+) -> dict[str, FailureEvidence] | None:
+    """Each named test's kind and first line, from the first of *failing*'s
+    failures (parse order) that names it with a non-empty first line, and as
+    its report that failure's own section of *failing*'s text; ``None`` when no
+    test is described.
+
+    NEVER RAISES (INV-1): a fault here is logged and costs the evidence, never
+    the verdict it rides on.
+    """
+    try:
+        first_described: dict[str, PytestFailure] = {}
+        for failure in failing.failures:
+            if failure.first_line:
+                first_described.setdefault(failure.node_id, failure)
+        chosen = {
+            test_id: first_described[test_id] for test_id in test_ids if test_id in first_described
+        }
+        if not chosen:
+            return None
+        reports = failure_sections(failing.text, chosen.values())
+        return {
+            test_id: FailureEvidence(
+                EvidenceKind(described.kind), described.first_line, report=reports.get(described),
+            )
+            for test_id, described in chosen.items()
+        }
+    except Exception:
+        shown = list(test_ids[:10])
+        extra = len(test_ids) - len(shown)
+        logger.warning(
+            'confirm_isolated_rerun_verdict: could not build failure evidence for %s%s '
+            '— recording the verdict without it',
+            shown, f' (+{extra} more)' if extra else '', exc_info=True,
+        )
+        return None
+
+
 def _observe(
     verdict: FlakeVerdict,
     test_ids: Iterable[str],
     *,
+    failing: _FailingOutput,
     call_site: FlakeCallSite | str,
     runner: str,
     reason: str | None = None,
@@ -14122,20 +14504,24 @@ def _observe(
     Routing every return through one builder is what makes INV-2 (the
     discriminator is TOTAL) structural rather than a reviewing burden: no
     branch can construct a verdict that forgets ``observed_at`` or the psi
-    reading, and no branch can return ``None``.
+    reading, and no branch can return ``None``. The per-test evidence is built
+    here from *failing*, a required argument, so no branch can forget it, and
+    each entry's report is its failure's own pytest section in that output.
 
     ``observed_at`` is stamped HERE, at OBSERVATION time — not at record time
     — because it is one third of §8.3's ``(test_id, observed_at, call_site)``
     idempotency key: a replayed merge-path write must land one row, not two.
     """
+    ids = tuple(test_ids)
     return FlakeSuppression(
         verdict=verdict,
-        test_ids=tuple(test_ids),
+        test_ids=ids,
         observed_at=(now or datetime.now(UTC)).isoformat(),
         call_site=call_site,  # type: ignore[arg-type]  # see coercion in the caller
         runner=runner,
         psi_cpu_some10=_psi_cpu_some10_or_none(),
         unconfirmable_reason=reason,
+        evidence=_failure_evidence(ids, failing),
     )
 
 
@@ -14180,11 +14566,14 @@ async def confirm_isolated_rerun_verdict(
     and no worktree churn. Those side-effects belong to the RECORDER (task ε),
     and keeping them out is what lets this run wherever the worktree is —
     local or remote — with the dispatcher doing the recording afterwards from
-    the returned ``FlakeSuppression``. This is why the module imports only the
-    three vocabulary types from ``flake_ledger`` and never its writers: the
+    the returned ``FlakeSuppression``. This is why the module imports only
+    vocabulary types from ``flake_ledger`` and never its writers: the
     import surface makes the purity structural rather than a reviewing burden.
     ``read_psi_sample`` is the one read added, and it is wrapped so it can
     never raise — a telemetry read must never change a gate's verdict.
+    The per-test evidence (each described test's kind, first line and own
+    pytest section, its report) is parsed from ``failing_result.test_output``,
+    with no I/O.
 
     SAME-TREE (INV-3): every re-run targets the GIVEN *worktree*. No
     ``git worktree add``/``remove``, no cleanup ``finally``.
@@ -14252,6 +14641,7 @@ async def confirm_isolated_rerun_verdict(
     # local and re-raise a NameError out of a public entry point (α's
     # record_flake_occurrence sets this precedent for the same reason).
     node_ids: list[str] = []
+    failing_output = _NO_FAILING_OUTPUT
     try:
         coerced_site: FlakeCallSite | str = FlakeCallSite(call_site)
     except ValueError:
@@ -14273,7 +14663,7 @@ async def confirm_isolated_rerun_verdict(
                 'call_site %r — unconfirmable', str(coerced_site),
             )
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
                 call_site=coerced_site, runner=runner,
                 reason=f'unsupported_call_site:{coerced_site}', now=now,
             )
@@ -14282,7 +14672,7 @@ async def confirm_isolated_rerun_verdict(
             'failing closed to red', call_site,
         )
         return _observe(
-            FlakeVerdict.fails_in_isolation, (),
+            FlakeVerdict.fails_in_isolation, (), failing=_NO_FAILING_OUTPUT,
             call_site=coerced_site, runner=runner, now=now,
         )
     if policy.fixed_role is not None and role != policy.fixed_role:
@@ -14297,7 +14687,7 @@ async def confirm_isolated_rerun_verdict(
         # type_output and the next check would misreport a failed type leg.
         if failing_result.category == _MERGE_NO_EVIDENCE_CATEGORY:
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
                 call_site=coerced_site, runner=runner,
                 reason=_MERGE_NO_EVIDENCE_CATEGORY, now=now,
             )
@@ -14318,13 +14708,13 @@ async def confirm_isolated_rerun_verdict(
         # ``_VERDICT_BEARING_LEG_CATEGORIES``).
         if failing_result.lint_output or failing_result.type_output:
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
                 call_site=coerced_site, runner=runner,
                 reason='other_leg_failed', now=now,
             )
 
         node_ids = _extract_failing_test_ids(failing_result.test_output)
-        original_failures = parse_pytest_failures(failing_result.test_output)
+        failing_output = _FailingOutput(failing_result.test_output)
         # PRECONDITION, merge_gate only: a leg that reached no test verdict, or
         # a worker death, means the named failures are not the only unmeasured
         # tests. At the merge gate a passes_in_isolation LANDS the tree, and no
@@ -14346,7 +14736,7 @@ async def confirm_isolated_rerun_verdict(
                 policy.log_label, unmeasured_reason, node_ids[:10],
             )
             return _observe(
-                FlakeVerdict.unconfirmable, node_ids,
+                FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
                 call_site=coerced_site, runner=runner,
                 reason=unmeasured_reason, now=now,
             )
@@ -14354,7 +14744,7 @@ async def confirm_isolated_rerun_verdict(
             # We examined NOTHING — an opaque/lint/type-only failure names no
             # test. test_ids is empty, which §8 permits only on `unconfirmable`.
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failing=failing_output,
                 call_site=coerced_site, runner=runner,
                 reason='no_recoverable_node_ids', now=now,
             )
@@ -14389,7 +14779,7 @@ async def confirm_isolated_rerun_verdict(
             # We DID examine these specific tests, so they are named (PRD B6)
             # — unlike the "nothing to examine" branch above.
             return _observe(
-                FlakeVerdict.unconfirmable, node_ids,
+                FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
                 call_site=coerced_site, runner=runner,
                 reason='node_ids_unmapped_to_subproject', now=now,
             )
@@ -14422,7 +14812,7 @@ async def confirm_isolated_rerun_verdict(
             )
             observation = await policy.engine(
                 worktree, config, scoped_mc,
-                _group_originals(original_failures, prefix, group_node_ids),
+                _group_originals(failing_output.failures, prefix, group_node_ids),
                 role=role,
             )
             if observation.outcome is _RerunOutcome.passed:
@@ -14433,7 +14823,7 @@ async def confirm_isolated_rerun_verdict(
                 # A genuine red anywhere is decisive — return at once,
                 # preserving today's early `return None`.
                 return _observe(
-                    FlakeVerdict.fails_in_isolation, node_ids,
+                    FlakeVerdict.fails_in_isolation, node_ids, failing=failing_output,
                     call_site=coerced_site, runner=runner, now=now,
                 )
             # We could not RE-RUN this group, which is not evidence the test is
@@ -14448,7 +14838,7 @@ async def confirm_isolated_rerun_verdict(
 
         if unconfirmable_observation is not None:
             return _observe(
-                FlakeVerdict.unconfirmable, node_ids,
+                FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
                 call_site=coerced_site, runner=runner,
                 reason=_unconfirmable_rerun_reason(unconfirmable_observation),
                 now=now,
@@ -14456,7 +14846,7 @@ async def confirm_isolated_rerun_verdict(
 
         policy.log_success(node_ids, worktree)
         return _observe(
-            FlakeVerdict.passes_in_isolation, node_ids,
+            FlakeVerdict.passes_in_isolation, node_ids, failing=failing_output,
             call_site=coerced_site, runner=runner, now=now,
         )
 
@@ -14466,7 +14856,7 @@ async def confirm_isolated_rerun_verdict(
             policy.log_label, policy.error_log_tail, exc_info=True,
         )
         return _observe(
-            FlakeVerdict.fails_in_isolation, tuple(node_ids),
+            FlakeVerdict.fails_in_isolation, tuple(node_ids), failing=failing_output,
             call_site=coerced_site, runner=runner, now=now,
         )
 

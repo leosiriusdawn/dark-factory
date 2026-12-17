@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 
 import pytest
+from shared.task_statuses import TaskStatus
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_own_time import run_on_own_time
 
@@ -1051,3 +1053,67 @@ class TestModuleBoundary:
             f'and re-exports none of its names.'
             f'\nloaded={sorted(loaded)!r}'
         )
+
+
+# ---------------------------------------------------------------------------
+# STATUS_WORD_ALTERNATION / COUNT_SNAPSHOT_WORD_ALTERNATION — lexicons derived
+# from TaskStatus (C3)
+# ---------------------------------------------------------------------------
+
+
+def _status_respellings(status: TaskStatus) -> list[str]:
+    spellings = [status.value, status.value.upper()]
+    if '-' in status.value:
+        spellings += [status.value.replace('-', '_'), status.value.replace('-', ' ')]
+        spellings.append(status.value.replace('-', '_').upper())
+    return spellings
+
+
+class TestStatusWordAlternation:
+    """STATUS_WORD_ALTERNATION is generated from TaskStatus alone, and
+    COUNT_SNAPSHOT_WORD_ALTERNATION from TaskStatus plus the non-status
+    count-snapshot words, so a new member is covered by both automatically.
+    """
+
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    def test_every_task_status_spelling_fullmatches(self, status: TaskStatus):
+        from fused_memory.reconciliation.recon_prose_grammar import (
+            COUNT_SNAPSHOT_WORD_ALTERNATION,
+            STATUS_WORD_ALTERNATION,
+        )
+
+        for alternation in (STATUS_WORD_ALTERNATION, COUNT_SNAPSHOT_WORD_ALTERNATION):
+            for spelling in _status_respellings(status):
+                assert re.fullmatch(alternation, spelling, re.IGNORECASE), spelling
+
+    def test_hyphenated_respellings_include_the_named_examples(self):
+        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+
+        for spelling in ('in_progress', 'infra hold', 'MERGE_DEFERRED'):
+            assert re.fullmatch(STATUS_WORD_ALTERNATION, spelling, re.IGNORECASE), spelling
+
+    @pytest.mark.parametrize('word', ['total', 'canceled'])
+    def test_count_words_match_only_the_count_snapshot_alternation(self, word: str):
+        from fused_memory.reconciliation.recon_prose_grammar import (
+            COUNT_SNAPSHOT_WORD_ALTERNATION,
+            STATUS_WORD_ALTERNATION,
+        )
+
+        assert re.fullmatch(COUNT_SNAPSHOT_WORD_ALTERNATION, word, re.IGNORECASE)
+        assert re.fullmatch(STATUS_WORD_ALTERNATION, word, re.IGNORECASE) is None
+
+    @pytest.mark.parametrize('word', ['stalled', 'open', 'infrahold-x', 'pendings'])
+    def test_non_status_words_do_not_fullmatch(self, word: str):
+        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+
+        assert re.fullmatch(STATUS_WORD_ALTERNATION, word, re.IGNORECASE) is None
+
+    def test_alternation_is_a_self_contained_group(self):
+        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+
+        pattern = re.compile(rf'\d+\s+{STATUS_WORD_ALTERNATION}\b', re.IGNORECASE)
+
+        match = pattern.search('snapshot says 12 infra-hold today')
+        assert match is not None
+        assert match.group(0) == '12 infra-hold'
+        assert pattern.groups == 0

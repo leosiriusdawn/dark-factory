@@ -77,20 +77,29 @@ def _pyproject_pytest_table(pyproject_text: str) -> dict | None:
     return table if isinstance(table, dict) else {}
 
 
+def ini_options(pyproject_text: str | None) -> dict | None:
+    """The ``[tool.pytest.ini_options]`` table of *pyproject_text*.
+
+    None for malformed TOML, a missing or non-dict table on the way, and a
+    native ``[tool.pytest]`` (toml mode) table, which has no ``ini_options``.
+    """
+    if not pyproject_text:
+        return None
+    options = (_pyproject_pytest_table(pyproject_text) or {}).get('ini_options')
+    return options if isinstance(options, dict) else None
+
+
 def addopts_tokens(pyproject_text: str | None) -> list[str] | None:
     """``[tool.pytest.ini_options].addopts`` from *pyproject_text*, as a token list.
 
     A ``str`` addopts is split with ``shlex``; a list keeps only its ``str``
-    elements.  Any other type, any malformed TOML, and any missing/non-dict
-    intermediate table yields None — including a native ``[tool.pytest]``
-    (toml mode) table, which has no ``ini_options``.
+    elements.  Any other type, and every case :func:`ini_options` answers None
+    for, yields None.
     """
-    if not pyproject_text:
+    options = ini_options(pyproject_text)
+    if options is None or 'addopts' not in options:
         return None
-    ini_options = (_pyproject_pytest_table(pyproject_text) or {}).get('ini_options')
-    if not isinstance(ini_options, dict) or 'addopts' not in ini_options:
-        return None
-    node = ini_options['addopts']
+    node = options['addopts']
     if isinstance(node, str):
         try:
             return shlex.split(node)

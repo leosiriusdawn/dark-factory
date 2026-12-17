@@ -12,7 +12,13 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
+from shared.built_on_edge import EdgeKind
+from shared.task_runtime_state import (
+    BuiltOnAttempt,
+    QueuedWorkEntry,
+    TaskRuntimeEntry,
+    TaskRuntimeSnapshot,
+)
 
 
 class TestTaskRuntimeEntry:
@@ -182,6 +188,7 @@ class TestTaskRuntimeSnapshot:
                     'phase': 'EXECUTE',
                     'lane_state': 'assigned',
                     'error': None,
+                    'queued_work': None,
                 }
             ],
         }
@@ -199,3 +206,65 @@ class TestTaskRuntimeSnapshot:
             'tasks': [],
         }
         assert TaskRuntimeSnapshot(**dumped) == snapshot
+
+
+def _entry(**overrides) -> TaskRuntimeEntry:
+    fields = {
+        'task_id': 42,
+        'has_worktree': True,
+        'loops': 3,
+        'attempts': 1,
+        'started': '2026-07-16T00:00:00+00:00',
+        'lane': None,
+        'phase': 'EXECUTE',
+        'lane_state': None,
+        'error': None,
+    }
+    fields.update(overrides)
+    return TaskRuntimeEntry(**fields)
+
+
+class TestQueuedWorkFacet:
+    """The start-on-queued-work facet (task 12593): what a task is built on,
+    the sealed holders of its files, and what it waits on at merge entry."""
+
+    _EDGE = BuiltOnAttempt(
+        task_id='41', attempt=3, kind=EdgeKind.LOCK, state='sealed'
+    )
+    _EDGE_JSON = {'task_id': '41', 'attempt': 3, 'kind': 'lock', 'state': 'sealed'}
+
+    def test_facet_round_trips_through_json(self):
+        facet = QueuedWorkEntry(
+            built_on=(self._EDGE,),
+            sealed_holders={'f.py': ('41',)},
+            merge_entry_wait=(self._EDGE,),
+        )
+        entry = _entry(queued_work=facet)
+        dumped = entry.model_dump(mode='json')
+        assert dumped['queued_work'] == {
+            'built_on': [self._EDGE_JSON],
+            'sealed_holders': {'f.py': ['41']},
+            'merge_entry_wait': [self._EDGE_JSON],
+        }
+        assert TaskRuntimeEntry.model_validate(dumped) == entry
+
+    def test_old_server_payload_decodes_to_none(self):
+        """A server that predates the facet omits the key entirely."""
+        payload = _entry().model_dump(mode='json')
+        del payload['queued_work']
+        assert TaskRuntimeEntry.model_validate(payload).queued_work is None
+
+    def test_entry_without_facet_dumps_null(self):
+        assert _entry().model_dump(mode='json')['queued_work'] is None
+
+    def test_state_outside_vocabulary_raises(self):
+        with pytest.raises(ValidationError):
+            BuiltOnAttempt.model_validate(
+                {'task_id': '41', 'attempt': 3, 'kind': EdgeKind.LOCK, 'state': 'bogus'}
+            )
+
+    def test_kind_outside_vocabulary_raises(self):
+        with pytest.raises(ValidationError):
+            BuiltOnAttempt.model_validate(
+                {'task_id': '41', 'attempt': 3, 'kind': 'bogus', 'state': 'sealed'}
+            )

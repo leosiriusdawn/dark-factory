@@ -34,6 +34,7 @@ from shared.proc_group import (
 from shared.secret_env import without_account_pool
 from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import UNPREFIXED, LegLauncher
 from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_records import (
     FIRST_LINE_MAX_CHARS,
@@ -46,6 +47,12 @@ from orchestrator.offline_lane_records import (
     RunRecord,
     RunRecordStore,
     classify_exit,
+)
+from orchestrator.offline_lane_starvation import (
+    HostStallSnapshot,
+    PressureMeter,
+    host_pressure_totals,
+    window_pressure,
 )
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.verify import (
@@ -66,6 +73,15 @@ _T = TypeVar('_T')
 ProbeSeam: TypeAlias = 'Callable[[LaneCommand, Path], Awaitable[ProbeResult]]'
 # The wall-clock bound, in seconds, of one lane run; read at each launch, so a reload reaches the next run.
 RunBound: TypeAlias = Callable[[], float]
+# The launcher a lane run in a worktree starts through; resolved at each launch, so a reload reaches the next run.
+LauncherResolver: TypeAlias = Callable[[Path], Awaitable[LegLauncher]]
+
+
+async def unprefixed(worktree: Path) -> LegLauncher:
+    """The resolver that never starts a run through the build primitive."""
+    return UNPREFIXED
+
+
 # Provisions a reset worktree with a shell command, bounded in seconds; true if it did.
 Provisioner: TypeAlias = Callable[[Path, str, float], Awaitable[bool]]
 
@@ -310,6 +326,18 @@ async def _within_bound(
             await _terminate_group(proc)
 
 
+def _pressure_reading(meter: PressureMeter, lane_pass: LanePass, phase: Phase) -> HostStallSnapshot | None:
+    """One reading of *meter*; a meter that fails is logged and reads as none, never failing the sub-run."""
+    try:
+        return meter()
+    except Exception as exc:
+        logger.warning(
+            'offline-lane: %s %s run head=%s: no pressure reading: %s',
+            lane_pass.command, phase.value, lane_pass.head[:12], exc,
+        )
+        return None
+
+
 def _log_overrun(lane_pass: LanePass, phase: Phase, timeout_secs: float, overran: _Overran) -> None:
     logger.warning(
         'offline-lane: %s %s run head=%s timed out after %ss; %s',
@@ -327,7 +355,10 @@ async def launch(
     phase: Phase,
     output_format: OutputFormat,
     timeout_secs: float,
+    launcher: LegLauncher,
+    nice: Sequence[str],
     junit_path: Path | None = None,
+    meter: PressureMeter = host_pressure_totals,
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
 
@@ -338,16 +369,20 @@ async def launch(
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
     A child still running after *timeout_secs* has its process group killed, and any other group still
     under *cwd* with it, and its run is recorded ``ended_by`` timeout.
+    The record's ``pressure`` is the window between *meter*'s readings just before the spawn and after the end.
+    *nice* is the run's priority tier; a prefixed *launcher* starts *argv* through the tree's build primitive inside it.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
     async with private_pytest_temp_root() as temp_root:
         with output_path.open('wb') as output:
+            before = _pressure_reading(meter, lane_pass, phase)
             proc = await spawn_group_leader(
-                *argv, kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
+                *launcher.argv(argv, nice), kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
                 stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
             )
             ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
+            after = _pressure_reading(meter, lane_pass, phase)
         ended_at = store.now()
     returncode = proc.returncode or 0
     ended_by = EndedBy.TIMEOUT if isinstance(ended, _Overran) else classify_exit(returncode)
@@ -373,6 +408,7 @@ async def launch(
             outcomes=_outcomes(text, output_format, junit_path, cwd),
             session_complete=_session_complete(text, output_format, ended_by),
             probe=None,
+            pressure=window_pressure(before, after),
         )
         store.write_run(lane_pass, record)
         return Launched(record, text[-_TAIL_CHARS:], text)
@@ -510,7 +546,7 @@ async def provision_worktree(worktree: Path, command: str, timeout_secs: float) 
 
 
 class ConfirmRunner(Protocol):
-    """Runs one confirm sub-run of a bound pass; a junit-producing confirm writes to ``junit_path``."""
+    """Runs one confirm sub-run of a bound pass at the *nice* tier; a junit-producing confirm writes to ``junit_path``."""
 
     @property
     def junit_path(self) -> Path: ...
@@ -522,6 +558,7 @@ class ConfirmRunner(Protocol):
         cwd: Path,
         output_format: OutputFormat,
         junit_path: Path | None,
+        nice: Sequence[str],
     ) -> Launched: ...
 
 
@@ -531,6 +568,8 @@ class _PassConfirmRunner:
     lane_pass: LanePass
     junit_path: Path
     run_bound: RunBound
+    launcher: LegLauncher
+    meter: PressureMeter
 
     async def __call__(
         self,
@@ -539,6 +578,7 @@ class _PassConfirmRunner:
         cwd: Path,
         output_format: OutputFormat,
         junit_path: Path | None,
+        nice: Sequence[str],
     ) -> Launched:
         return await launch(
             argv,
@@ -549,13 +589,23 @@ class _PassConfirmRunner:
             phase=Phase.CONFIRM,
             output_format=output_format,
             timeout_secs=self.run_bound(),
+            launcher=self.launcher,
+            nice=nice,
             junit_path=junit_path,
+            meter=self.meter,
         )
 
 
-def confirm_runner(store: RunRecordStore, lane_pass: LanePass, run_bound: RunBound) -> ConfirmRunner:
+def confirm_runner(
+    store: RunRecordStore,
+    lane_pass: LanePass,
+    run_bound: RunBound,
+    *,
+    launcher: LegLauncher = UNPREFIXED,
+    meter: PressureMeter = host_pressure_totals,
+) -> ConfirmRunner:
     """*lane_pass*'s confirm seam: ``launch`` in the confirm phase with the lane's environment, bounded by *run_bound*."""
-    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound)
+    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound, launcher, meter)
 
 
 def require_current_pass(store: RunRecordStore, command: str) -> LanePass:
@@ -573,12 +623,19 @@ def _with_junit(command: str, junit_path: Path) -> tuple[str, Path | None]:
     return render(rewritten), junit_path
 
 
-def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
+def suite_runner(
+    store: RunRecordStore,
+    run_bound: RunBound,
+    *,
+    launcher_for: LauncherResolver = unprefixed,
+    meter: PressureMeter = host_pressure_totals,
+) -> SuiteRunner:
     """The numeric leg's detect seam: reify's offline-deep script, which self-nices."""
 
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
         launched = await launch(
             [RUN_OFFLINE_DEEP_SCRIPT, f'--test-threads={threads}'],
+            nice=nice_prefix('background'),
             cwd=wt_path,
             env=_lane_env(),
             store=store,
@@ -586,18 +643,27 @@ def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.OPAQUE,
             timeout_secs=run_bound(),
+            launcher=await launcher_for(wt_path),
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 
     return run_suite
 
 
-def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
+def infra_runner(
+    store: RunRecordStore,
+    run_bound: RunBound,
+    *,
+    launcher_for: LauncherResolver = unprefixed,
+    meter: PressureMeter = host_pressure_totals,
+) -> SuiteRunner:
     """The infra leg's detect seam: H9's host-infra scope, serial under its own flock."""
 
     async def run_infra(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
         launched = await launch(
             [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE],
+            nice=(),
             cwd=wt_path,
             env=_lane_env(),
             store=store,
@@ -605,13 +671,21 @@ def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.INFRA,
             timeout_secs=run_bound(),
+            launcher=await launcher_for(wt_path),
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 
     return run_infra
 
 
-def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
+def command_runner(
+    store: RunRecordStore,
+    run_bound: RunBound,
+    *,
+    launcher_for: LauncherResolver = unprefixed,
+    meter: PressureMeter = host_pressure_totals,
+) -> CommandRunner:
     """A generic command's detect seam: ``sh -c`` at idle nice/ionice in ``<wt>/<cmd.cwd>``.
 
     A structured pytest command also writes a junit report into the pass directory.
@@ -621,7 +695,8 @@ def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
         lane_pass = require_current_pass(store, cmd.name)
         command, junit_path = _with_junit(cmd.command, lane_pass.junit_path(Phase.DETECT))
         launched = await launch(
-            [*nice_prefix('background'), 'sh', '-c', command],
+            ['sh', '-c', command],
+            nice=nice_prefix('background'),
             cwd=await asyncio.to_thread(command_cwd, wt_path, cmd),
             env=_lane_env(),
             store=store,
@@ -629,7 +704,9 @@ def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.PYTEST,
             timeout_secs=run_bound(),
+            launcher=await launcher_for(wt_path),
             junit_path=junit_path,
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 

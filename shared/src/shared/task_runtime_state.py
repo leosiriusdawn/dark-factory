@@ -55,16 +55,47 @@ honest per-task error entry instead of letting the ``ValidationError``
 fail the whole snapshot; see ``escalation.server._project_task_runtime_entry``.
 This model itself still raises on construction with an out-of-vocab value
 (INV-1) — it does not silently widen the type to catch drift.
+
+``TaskRuntimeEntry.queued_work`` (task 12593) mirrors
+``orchestrator.task_runtime.TaskRuntimeState.queued_work``: what a start on
+queued work is built on, the sealed holders of its files, and what it waits
+on at merge entry. It is additive and defaulted, by ``offline_reason``'s
+interop rule, so an old server decodes to ``None``. ``BuiltOnAttempt.state``
+mirrors ``orchestrator/src/orchestrator/attempt_register.py::AttemptState``;
+``orchestrator/tests/test_queued_work_view.py`` pins the two vocabularies
+equal.
 """
 
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from shared.built_on_edge import EdgeKind
+
 __all__ = [
+    'BuiltOnAttempt',
+    'QueuedWorkEntry',
     'TaskRuntimeEntry',
     'TaskRuntimeSnapshot',
 ]
+
+
+class BuiltOnAttempt(BaseModel):
+    """One edge: the attempt a task is built on, its kind and current state."""
+
+    task_id: str
+    attempt: int
+    kind: EdgeKind
+    state: Literal['working', 'sealed', 'ended']
+
+
+class QueuedWorkEntry(BaseModel):
+    """What a task is built on, who else sealed holds its files, and what it
+    waits on at merge entry (empty when it is not waiting)."""
+
+    built_on: tuple[BuiltOnAttempt, ...] = ()
+    sealed_holders: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    merge_entry_wait: tuple[BuiltOnAttempt, ...] = ()
 
 
 class TaskRuntimeEntry(BaseModel):
@@ -84,6 +115,7 @@ class TaskRuntimeEntry(BaseModel):
     phase: Literal['PLAN', 'EXECUTE', 'DONE'] | None
     lane_state: Literal['assigned', 'quarantined', 'released'] | None
     error: str | None = None
+    queued_work: QueuedWorkEntry | None = None
 
 
 class TaskRuntimeSnapshot(BaseModel):

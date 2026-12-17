@@ -29,7 +29,7 @@ Code structure, module paths, function signatures, call chains — `/review` dis
 
 ## Mode: Validate (`--validate`)
 
-Per-section staleness checks against the existing `review/briefing.yaml`. There is no commit-count or age rule: a briefing is stale exactly where one of these checks fails. Resolve `project_root` (the main checkout: `git worktree list | head -1 | awk '{print $1}'`) and `project_id` (`fused_memory.project_id` in `<project_root>/dark-factory-orchestrator.yaml`) first. Read tasks by id (`get_task`, or `get_statuses(ids=[…])` for a batch) — never `get_tasks` over the whole store.
+Per-section staleness checks against the existing `review/briefing.yaml`. There is no commit-count or age rule: a briefing is stale exactly where one of these checks fails. Resolve `project_root` (the main checkout: `git worktree list | head -1 | awk '{print $1}'`) and `project_id` (the basename rule `factory-init` Stage 3 states, computed by `shared.project_id.project_id_for_root`: `/home/leo/src/dark-factory/.venv/bin/python -c 'import sys; from shared.project_id import project_id_for_root; print(project_id_for_root(sys.argv[1]))' <project_root>`; it is never declared in the yaml) first. Read tasks by id (`get_task`, or `get_statuses(ids=[…])` for a batch) — never `get_tasks` over the whole store.
 
 1. **`last_updated`** — the top-level key exists and parses as an ISO-8601 date. A header comment does not count.
 2. **Subprojects == workspace members** — every workspace member (root `pyproject.toml` `[tool.uv.workspace].members`, Cargo `[workspace].members`, `package.json` `workspaces`) is a `subprojects` key, and every `subprojects` key is a member or an existing directory the briefing says why it covers. A member with no entry is a defect: the findings contract's area vocabulary is these keys (`docs/quality-findings-contract.md` §3).
@@ -164,7 +164,8 @@ r = submit_task(project_root=project_root, planning_mode=True,
                 title="Accepted gap: <what>", description="<what is incomplete>",
                 details="Accepted by <who> on <date>. Revisit when <condition>.",
                 metadata={"source": "review-briefing", "x_acceptance_reason": "<why>"})
-set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
+set_task_status(id=r["task_id"], status="cancelled", project_root=project_root,
+                cancel_reason={"kind": "wont_fix", "note": "accepted: see x_acceptance_reason"})
 ```
 
 The reason goes in at submit because a cancelled task's metadata is frozen; never record an acceptance by deferring a task.

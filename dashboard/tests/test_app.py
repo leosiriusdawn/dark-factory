@@ -557,7 +557,7 @@ _TASK_ROW_KEYS = frozenset({
     'loops', 'attempts', 'lane', 'phase', 'lane_state', 'runtime_offline',
     'runtime_status', 'claimant_run_id', 'heartbeat_at', 'stranded',
     'created_at', 'created_at_source',
-    'train', 'external_deps', 'prd', 'started', 'deps',
+    'train', 'external_deps', 'prd', 'started', 'deps', 'queued_work',
 })
 """One active wire ``TaskRow``'s keys: ``_build_task_row``'s, less the in-process-only
 ``meta_files``, plus ``started`` and ``deps``.

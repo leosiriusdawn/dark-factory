@@ -108,7 +108,7 @@ class EscalationCorpus:
 def _escalation_paths(root: Path) -> Iterator[Path]:
     """Root esc-*.json first, then the archive subtree; the first copy of a stem wins.
 
-    Mirrors escalation/src/escalation/queue.py::iter_all_escalation_paths
+    Mirrors escalation/src/escalation/scan.py::iter_all_escalation_paths
     (root wins on a collision, archive-only duplicates yield once), except that
     the archive is walked newest date first, so which of two archived copies
     is read does not depend on filesystem order.

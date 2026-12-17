@@ -5660,7 +5660,7 @@ class TestStage1LiveStateFreshnessSection:
         assert STAGE1_SYSTEM_PROMPT.count(LIVE_STATE_FRESHNESS_HEADING) == 1
 
     def test_section_renders_the_shared_deleter_list(self):
-        from fused_memory.reconciliation.recon_self_model import format_mem0_tombstone_deleters
+        from fused_memory.recon_state.recon_self_model import format_mem0_tombstone_deleters
 
         deleters = format_mem0_tombstone_deleters()
         assert deleters in self._section(), (

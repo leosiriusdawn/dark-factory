@@ -32,8 +32,8 @@ import yaml
 from escalation.queue import EscalationQueue
 from fused_memory.config.schema import ConsolidationAutoConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state import recon_pool_map
 from fused_memory.recon_state.recon_ledger import SERVICE_SCOPE_PROJECT_ID, ReconLedgerStore
-from fused_memory.reconciliation import recon_pool_map
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     EVAL_SET_PATH,
@@ -1044,6 +1044,40 @@ class TestRejections:
         assert code == 1
         assert result['reasons'] == ['queue_unreadable']
         assert result['producers']['queue'] == 'no_producer'
+
+
+class TestCommittedThresholds:
+    """The shipped alarm over the observed volume: docs/auto-consolidation-reviews.md, the 2026-12-14 entry."""
+
+    async def test_a_month_at_the_observed_rate_is_evaluated_and_holds(self, world, capsys):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:3], dropped=TOPICS[3:4])
+
+        code, result = check(capsys, rejections_args(world, COMMITTED_THRESHOLDS))
+
+        assert code == 0
+        assert result['reasons'] == ['thresholds_hold']
+
+    async def test_a_month_mostly_rejected_fires(self, world, capsys):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:1], dropped=TOPICS[1:4])
+
+        code, result = check(capsys, rejections_args(world, COMMITTED_THRESHOLDS))
+
+        assert code == 1
+        assert 'rejected_share' in result['reasons']
+
+    async def test_an_open_blocking_record_at_the_observed_rate_fires(self, world, capsys):
+        config = await live_world(world)
+        await revert_failure(world, config, run_id='cycle-01')
+        (blocking,) = pending_findings(world, 'closure_failed_revert_failed')
+        await ruled_cycle(world, config, 'cycle-02', executed=TOPICS[1:3])
+
+        code, result = check(capsys, rejections_args(world, COMMITTED_THRESHOLDS))
+
+        assert code == 1
+        assert 'open_blocking_records' in result['reasons']
+        assert result['read']['digest']['open_blocking_records'] == [blocking.id]
 
 
 def test_every_proposal_state_is_classified_exactly_once():

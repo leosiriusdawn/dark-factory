@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
 from orchestrator import offline_lane_confirm, offline_lane_runs
+from orchestrator.build_canon import LegLauncher, resolve_leg_launcher_reaping_stamped
 from orchestrator.offline_lane_episodes import LaneEngine, LaneTaskClient
 from orchestrator.offline_lane_pass import (
     ConfirmSeam,
@@ -72,6 +73,7 @@ from orchestrator.offline_lane_pass import (
     run_pass,
 )
 from orchestrator.offline_lane_records import Leg, RunRecordStore
+from orchestrator.offline_lane_starvation import PressureMeter, host_pressure_totals
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -131,6 +133,9 @@ class OfflineLaneWorker:
             ended then leaves its pass with no effect.  Defaults to never.
         provision: Provisions each reset worktree before its first leg; defaults to
             ``orchestrator/src/orchestrator/offline_lane_runs.py::provision_worktree``.
+        pressure_meter: Reads the host's CPU and IO some-stall totals around every
+            sub-run the default seams launch, detect and confirm alike; defaults to
+            ``orchestrator/src/orchestrator/offline_lane_starvation.py::host_pressure_totals``.
     """
 
     def __init__(
@@ -149,6 +154,7 @@ class OfflineLaneWorker:
         now: Callable[[], datetime] | None = None,
         stopping: Callable[[], bool] = never_stopping,
         provision: offline_lane_runs.Provisioner = offline_lane_runs.provision_worktree,
+        pressure_meter: PressureMeter = host_pressure_totals,
     ) -> None:
         self.git_ops = git_ops
         self.config = config
@@ -156,15 +162,16 @@ class OfflineLaneWorker:
         self._provision = provision
         self.lock_path = Path(lock_path)
         self._now = now or _utc_now
+        self._pressure_meter = pressure_meter
         self.records = RunRecordStore(config.project_root, clock=self._now)
         self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(
-            self.records, self._run_timeout_secs,
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
         )
         self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(
-            self.records, self._run_timeout_secs,
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
         )
         self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(
-            self.records, self._run_timeout_secs,
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
         )
         self._confirm: ConfirmSeam = confirm or offline_lane_confirm.confirm
         self._engine = LaneEngine(
@@ -328,6 +335,9 @@ class OfflineLaneWorker:
     def _run_timeout_secs(self) -> float:
         return self.config.git.offline_lane_run_timeout_secs
 
+    async def _launcher_for(self, wt: Path) -> LegLauncher:
+        return await resolve_leg_launcher_reaping_stamped(self.config.build_canon, wt, self.config.git.reap_build_artifact_dirs)
+
     def _enabled_legs(self) -> tuple[LaneLeg, ...]:
         git = self.config.git
         legacy = [
@@ -358,6 +368,8 @@ class OfflineLaneWorker:
                 hooks=self._hooks,
                 run_bound=self._run_timeout_secs,
                 stopping=self.stopping,
+                meter=self._pressure_meter,
+                launcher_for=self._launcher_for,
             )
 
     # ------------------------------------------------------------------

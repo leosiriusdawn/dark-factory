@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock
 import pytest
 from _park_test_helpers import event_payloads, make_task, make_withheld_task
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -244,13 +246,13 @@ def test_a_child_park_does_not_refuse_a_parent_that_has_room():
     assert table.try_acquire('P', ['pkg/a.py'])
 
 
-def _scheduler(module_overrides: dict[str, int]) -> tuple[Scheduler, _RecordingEventStore]:
+def _scheduler(schedulers: Schedulers, module_overrides: dict[str, int]) -> tuple[Scheduler, _RecordingEventStore]:
     """A started Scheduler where withheld F parks 'wide.json' and C declares it."""
     config = OrchestratorConfig(
         max_per_module=1, lock_depth=2, module_overrides=module_overrides,
     )
     store = _RecordingEventStore()
-    scheduler = Scheduler(config, event_store=cast(EventStore, store))
+    scheduler = schedulers.own(Scheduler(config, event_store=cast(EventStore, store)))
     scheduler.finish_startup()
     scheduler.lock_table.install_parks('F', ['wide.json'], 'high')
     scheduler.get_tasks = AsyncMock(return_value=[
@@ -261,8 +263,8 @@ def _scheduler(module_overrides: dict[str, int]) -> tuple[Scheduler, _RecordingE
 
 
 @pytest.mark.asyncio
-async def test_a_widened_park_admits_a_declarer_through_the_ordinary_gate():
-    scheduler, store = _scheduler({'wide.json': WIDE_LIMIT})
+async def test_a_widened_park_admits_a_declarer_through_the_ordinary_gate(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers, {'wide.json': WIDE_LIMIT})
 
     assignment = await scheduler.acquire_next()
 
@@ -275,7 +277,7 @@ async def test_a_widened_park_admits_a_declarer_through_the_ordinary_gate():
 
 
 @pytest.mark.asyncio
-async def test_a_limit_one_park_still_withholds_the_declarer():
-    scheduler, _store = _scheduler({})
+async def test_a_limit_one_park_still_withholds_the_declarer(schedulers: Schedulers):
+    scheduler, _store = _scheduler(schedulers, {})
 
     assert await scheduler.acquire_next() is None

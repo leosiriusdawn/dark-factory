@@ -1,4 +1,4 @@
-"""The culprit scan's input and its pure verdict: ``scan_input`` and ``attribute``.
+"""The culprit scan's input, live checks and pure verdict: ``scan_input``, ``live_checks`` and ``attribute``.
 
 plans/merge-pool-batches-prd.md §6.3 "Attributing": the outcome table, the
 four member rules in order, and invariants N1, N2 (exhaustively over a small
@@ -24,6 +24,7 @@ from orchestrator.merge_lane.culprit_scan import (
     TreeProblem,
     TreeRun,
     attribute,
+    live_checks,
     scan_input,
 )
 
@@ -176,6 +177,45 @@ class TestScanInputFromATestedTree:
         with pytest.raises(ScanInputViolation) as caught:
             scan_input('obs-9', _tested_tree(stacked=False), failing)
         assert 'no_ids' in str(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# The live checks
+# ---------------------------------------------------------------------------
+
+
+class TestLiveChecks:
+
+    @pytest.mark.parametrize('on_root', [PASS, ABSENT])
+    def test_a_check_failing_on_the_tip_and_clean_on_the_root_is_live(self, on_root: CheckStatus) -> None:
+        assert live_checks(_scan(), _controls(root={T: on_root}, tip={T: FAIL})) == (T,)
+
+    @pytest.mark.parametrize('on_base', [PASS, ABSENT])
+    def test_a_check_clean_on_the_root_and_the_base_of_a_stacked_scan_is_live(self, on_base: CheckStatus) -> None:
+        controls = _controls(root={T: PASS}, base={T: on_base}, tip={T: FAIL})
+
+        assert live_checks(_scan(stacked=True), controls) == (T,)
+
+    def test_a_check_failing_on_the_root_is_not_live(self) -> None:
+        assert live_checks(_scan(), _controls(root={T: FAIL}, tip={T: FAIL})) == ()
+
+    def test_a_check_failing_on_the_base_of_a_stacked_scan_is_not_live(self) -> None:
+        controls = _controls(root={T: PASS}, base={T: FAIL}, tip={T: FAIL})
+
+        assert live_checks(_scan(stacked=True), controls) == ()
+
+    def test_a_check_passing_on_the_tip_is_not_live(self) -> None:
+        assert live_checks(_scan(checks=(T, U)), _controls(root={T: PASS, U: PASS}, tip={T: PASS, U: FAIL})) == (U,)
+
+    def test_a_control_with_a_problem_gives_none(self) -> None:
+        controls = [_run('root', {}, problem=TreeProblem.MERGE_FAILED), _run('tip', {T: FAIL})]
+
+        assert live_checks(_scan(), controls) == ()
+
+    def test_a_missing_control_gives_none(self) -> None:
+        controls = _controls(root={T: PASS}, tip={T: FAIL})
+
+        assert live_checks(_scan(stacked=True), controls) == ()
 
 
 # ---------------------------------------------------------------------------

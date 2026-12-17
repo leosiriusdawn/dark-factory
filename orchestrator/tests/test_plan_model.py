@@ -751,8 +751,10 @@ def test_row_1_an_authored_plan_confirms_as_the_architect_with_today_s_bytes(lan
         'files': ['a.py', 'b.py'],
         'prerequisites': [],
         'steps': [
-            {'id': 'step-1', 'type': 'test', 'description': 'first', 'status': 'pending', 'commit': None},
-            {'id': 'step-2', 'type': 'impl', 'description': 'second', 'status': 'pending', 'commit': None},
+            {'id': 'step-1', 'type': 'test', 'description': 'first', 'status': 'pending', 'commit': None,
+             'reproduces': [], 'added_at': on_disk['steps'][0]['added_at']},
+            {'id': 'step-2', 'type': 'impl', 'description': 'second', 'status': 'pending', 'commit': None,
+             'reproduces': [], 'added_at': on_disk['steps'][1]['added_at']},
         ],
         'design_decisions': [],
         'reuse': [],

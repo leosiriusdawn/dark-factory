@@ -9,7 +9,9 @@ the steward main invoke (``steward.py``), the deep reviewer
 (``workflow.py::_record_routing_decision``). This module gives the three
 out-of-band sites the SAME behaviour through one shared async helper
 (``resolve_and_record_route``) rather than N copied emit/mirror blocks
-(design-invariant: no-lockstep-duplication).
+(design-invariant: no-lockstep-duplication). Its pure half,
+``route_inputs_for``, is the one derivation of an out-of-band ``RouteInputs``,
+for a caller that resolves a route without recording it.
 
 Why a new module (not ``routing.py`` or ``workflow.py``):
 
@@ -73,36 +75,37 @@ logger = logging.getLogger(__name__)
 
 
 def _trailing_24h_window() -> tuple[str, str]:
-    """Return ``(start_iso, end_iso)`` for the trailing-24h window ending now.
-
-    Mirrors ``workflow.py::_trailing_24h_window`` (that module is locked out of
-    this task, so this helper carries its own copy rather than importing the
-    heavy ``workflow`` module just for a two-line datetime helper).
-    """
+    """Return ``(start_iso, end_iso)`` for the trailing-24h window ending now."""
     now = datetime.now(UTC)
     return (now - timedelta(hours=24)).isoformat(), now.isoformat()
 
 
-async def _ceiling_spend_by_model(
+async def ceiling_spend_by_model(
     config: OrchestratorConfig,
     cost_store: Any | None,
-) -> dict[str, float]:
+) -> dict[str, float | None]:
     """Trailing-24h USD spend per model carrying a configured
-    ``routing.per_model_daily_ceiling_usd`` entry (PRD invariant 6).
+    ``routing.per_model_daily_ceiling_usd`` entry (PRD invariant 6), the
+    ``RouteInputs.spend_by_model`` of every dispatch site.
 
-    Queried ONLY for ceiling'd models, and only when a cost_store is wired —
-    empty ``{}`` at stock config (no ceilings configured), so zero cost_store
-    reads fire and byte-equivalence (invariant 3) holds. Best-effort per model:
-    a query failure for one model is logged and that model is omitted from the
-    result (``resolve_route`` then defaults its spend to 0.0 — fail-open; a
-    dispatch is never blocked by a cost-query hiccup). Mirrors
-    ``workflow.py::TaskWorkflow._ceiling_spend_by_model``.
+    Every ceiling'd model is mapped: to its measured spend, or to ``None``
+    when that spend could not be read -- its cost_store query raised (logged
+    at WARNING), or no cost_store is wired. ``resolve_route`` refuses a
+    ``None`` model as ``'model-ceiling-unevaluated'`` and falls back one
+    layer (task 5366), so an unreadable ceiling fails closed without
+    blocking the dispatch. Empty ``{}`` at stock config (no ceilings
+    configured), so zero cost_store reads fire and byte-equivalence
+    (invariant 3) holds. An eval cell reaches this with no cost_store but
+    with no ceilings either (see ``evals/runner.py::_cell_routing``), so it
+    gets ``{}``, which is the pre-ceiling route.
     """
     ceilings = config.routing.per_model_daily_ceiling_usd
-    if not ceilings or not cost_store:
+    if not ceilings:
         return {}
+    if not cost_store:
+        return dict.fromkeys(ceilings)
     start_iso, end_iso = _trailing_24h_window()
-    spend: dict[str, float] = {}
+    spend: dict[str, float | None] = {}
     for model_name in ceilings:
         try:
             spend[model_name] = await cost_store.model_cost_in_window(
@@ -110,9 +113,11 @@ async def _ceiling_spend_by_model(
             )
         except Exception:
             logger.warning(
-                'routing_dispatch: failed to fetch trailing-24h spend for model %s',
+                'routing_dispatch: failed to fetch trailing-24h spend for model %s; '
+                'its ceiling is unevaluated and the model is refused',
                 model_name, exc_info=True,
             )
+            spend[model_name] = None
     return spend
 
 
@@ -161,6 +166,29 @@ def _out_of_band_inputs_digest(
     }
     basis = json.dumps(payload, sort_keys=True).encode('utf-8')
     return hashlib.sha256(basis).hexdigest()[:16]
+
+
+def route_inputs_for(
+    *,
+    role_name: str,
+    role_defaults: RoleDefaults,
+    task_id: str | None = None,
+    task_metadata: Mapping[str, Any] | None = None,
+    plan_shape: PlanShape | None = None,
+    spend_by_model: Mapping[str, float | None] | None = None,
+) -> RouteInputs:
+    """The ``RouteInputs`` of one out-of-band invocation: tier and dispatch count read off the metadata."""
+    metadata: Mapping[str, Any] = task_metadata or {}
+    return RouteInputs(
+        role_name=role_name,
+        task_id=str(task_id) if task_id is not None else '',
+        task_metadata=metadata,
+        plan_shape=plan_shape,
+        routing_tier=RoutingState.from_metadata(dict(metadata)).routing_tier,
+        dispatch_count=int(metadata.get('dispatch_count') or 0),
+        role_defaults=role_defaults,
+        spend_by_model=spend_by_model or {},
+    )
 
 
 async def resolve_and_record_route(
@@ -220,6 +248,7 @@ async def resolve_and_record_route(
         are given; mutated in-memory on ``in_memory_task`` when given.
     cost_store:
         Trailing-24h ceiling-spend source (only read when ceilings configured).
+        ``None`` leaves every ceiling'd model unevaluated, so each is refused.
     applied_budget_usd:
         The per-invocation USD cap the CALLER actually enforces on its invoke,
         when it differs in KIND from the resolver-owned ``decision.budget_usd``.
@@ -239,18 +268,13 @@ async def resolve_and_record_route(
         phase that row carries.
         ``None`` (project-level deep_reviewer) leaves the column NULL.
     """
-    md: Mapping[str, Any] = task_metadata or {}
-    routing_state = RoutingState.from_metadata(dict(md))
-    spend_by_model = await _ceiling_spend_by_model(config, cost_store)
-    route_inputs = RouteInputs(
+    route_inputs = route_inputs_for(
         role_name=role_name,
-        task_id=str(task_id) if task_id is not None else '',
-        task_metadata=md,
-        plan_shape=plan_shape,
-        routing_tier=routing_state.routing_tier,
-        dispatch_count=int(md.get('dispatch_count') or 0),
         role_defaults=role_defaults,
-        spend_by_model=spend_by_model,
+        task_id=task_id,
+        task_metadata=task_metadata,
+        plan_shape=plan_shape,
+        spend_by_model=await ceiling_spend_by_model(config, cost_store),
     )
     decision = resolve_route(route_inputs, config)
 
@@ -264,7 +288,7 @@ async def resolve_and_record_route(
             route_inputs.task_id,
             plan_shape.step_count if plan_shape is not None else 0,
             modules or [],
-            routing_state.routing_tier,
+            route_inputs.routing_tier,
         )
         mirror = RoutingDecisionMirror(
             role=role_name,
@@ -275,7 +299,7 @@ async def resolve_and_record_route(
             source_layer=decision.source_layer,
             rule_id=decision.rule_id,
             rejected=list(decision.rejected),
-            routing_tier=routing_state.routing_tier,
+            routing_tier=route_inputs.routing_tier,
             decided_at=datetime.now(UTC).isoformat(),
             **plan_shape_fields(plan_shape),
         )
@@ -311,6 +335,7 @@ async def resolve_and_record_route(
             data=event_data,
         )
 
+    routing_state = RoutingState.from_metadata(dict(route_inputs.task_metadata))
     new_state_dump = routing_state.with_decision(mirror).model_dump()
     # In-memory mirror is unconditional (regardless of the scheduler write's
     # outcome) so successive calls within one dispatch accumulate history

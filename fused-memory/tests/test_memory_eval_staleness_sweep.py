@@ -2031,7 +2031,7 @@ class TestFetchSurfacingRanks:
         """
         from unittest.mock import AsyncMock, MagicMock
 
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         m = _mod()
         refs = m.pointer_targets(_record('rec-1', 'the successor text', supersedes=UUID_B))
@@ -2068,7 +2068,7 @@ class TestFetchSurfacingRanks:
         """
         from unittest.mock import AsyncMock, MagicMock
 
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         m = _mod()
         empty = SearchResults([], degraded=True, failed_stores=['mem0'])
@@ -2086,7 +2086,7 @@ class TestFetchSurfacingRanks:
         """``degraded=True`` alone is enough; so is a store name alone."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         m = _mod()
         refs = m.pointer_targets(_record('rec-1', 'the successor text', supersedes=UUID_B))
@@ -2106,7 +2106,7 @@ class TestFetchSurfacingRanks:
         """The exclusion is PER EDGE, so a blip costs only its own query."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         m = _mod()
         refs = [
@@ -2446,7 +2446,7 @@ class _StoreDouble:
         # A seeded SearchResults is handed back VERBATIM: its degraded /
         # failed_stores ride on a list SUBCLASS and would not survive the
         # list(...) copy, which is the very metadata the degrade tests seed.
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
         if isinstance(seeded, SearchResults):
             return seeded
         return list(seeded)
@@ -3086,7 +3086,7 @@ class TestReport:
         outage rendered as a corpus with nothing to compare, in the report an
         operator reads to decide whether to trust the numbers.
         """
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         m = _mod()
         outcome = _sweep(monkeypatch, tmp_path, _seeded_double(

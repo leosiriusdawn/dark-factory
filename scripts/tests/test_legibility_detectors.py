@@ -16,6 +16,8 @@ from legibility.detectors import AgentClass, CarrierKind, SignalClass
 from legibility_carrier_fixtures import (
     CLIENT_RENDERED_IDS,
     CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_PATTERN,
+    GUARD_TRIP_TEXT,
     LOCAL_COMMAND_STDOUT_TURN,
     PROSE_QUOTING_THE_SCHEMA,
     SDK_GUI_CLIENT_HUMAN_TURNS,
@@ -105,17 +107,20 @@ class TestRecordHitsPerClass:
 
     def test_column_is_the_match_offset_within_the_stripped_line(self):
         hits = detectors.record_hits(
-            tool_result_record('tu-1', 'header line\n    see: Blocked: refused because X'),
+            tool_result_record('tu-1', 'header line\n    see: <tool_use_error>Blocked: refused because X'),
         )
 
         [hit] = hits.patterns[SignalClass.DF_GUARD]
-        assert hit.line == 'see: Blocked: refused because X'
+        assert hit.line == 'see: <tool_use_error>Blocked: refused because X'
         assert hit.column == 5
         assert hit.line[hit.column:hit.column + len(hit.pattern)].lower() == hit.pattern
 
     def test_column_survives_a_carrier_that_lowercasing_lengthens(self):
         # U+0130 lowercases to two code points, once per occurrence.
-        text = 'İ' * 100 + ' x\n' + 'İİİ ' + 'a' * 300 + ' Blocked: the stated reason ' + 'b' * 300
+        text = (
+            'İ' * 100 + ' x\n' + 'İİİ ' + 'a' * 300 + ' <tool_use_error>Blocked: the stated reason '
+            + 'b' * 300
+        )
 
         [hit] = detectors.record_hits(tool_result_record('tu-1', text)).patterns[SignalClass.DF_GUARD]
 
@@ -140,16 +145,16 @@ class TestRecordHitsPerClass:
     @pytest.mark.parametrize(
         ('record', 'carrier'),
         [
-            (tool_result_record('tu-1', 'BLOCKED: merge gate refused'), CarrierKind.TOOL_RESULT),
-            (assistant_record(text_block('BLOCKED: merge gate refused')), CarrierKind.ASSISTANT_TEXT),
-            (user_record('BLOCKED: merge gate refused'), CarrierKind.USER_TEXT),
+            (tool_result_record('tu-1', GUARD_TRIP_TEXT), CarrierKind.TOOL_RESULT),
+            (assistant_record(text_block(GUARD_TRIP_TEXT)), CarrierKind.ASSISTANT_TEXT),
+            (user_record(GUARD_TRIP_TEXT), CarrierKind.USER_TEXT),
         ],
         ids=['tool_result', 'assistant_text', 'user_text'],
     )
     def test_df_guard_in_each_of_its_three_carriers(self, record, carrier):
         [hit] = detectors.record_hits(record).patterns[SignalClass.DF_GUARD]
 
-        assert hit.pattern == 'blocked:'
+        assert hit.pattern == GUARD_TRIP_PATTERN
         assert hit.carrier is carrier
 
     def test_interrupt_as_a_user_turn(self):
@@ -189,6 +194,128 @@ class TestRecordHitsPerClass:
         assert hits.errors == ()
 
 
+class TestGuardTripIsTheHarnessRefusal:
+    """df_guard's refusal literal is Claude Code's tool-call refusal prefix, not
+    a bare 'blocked:', which source, diffs, enums, logs and escalation prose
+    all carry (task 13520). Every measured shape arrived in a tool_result."""
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('+def _reasons(mark_blocked: AsyncMock) -> list[str]:', id='sighted_diff_identifier'),
+            pytest.param('            if exec_outcome == WorkflowOutcome.BLOCKED:', id='enum_member'),
+            pytest.param(
+                '"summary": "task 7316 blocked: declared plan file fused-memory/scripts/x.py untouched"',
+                id='escalation_summary_prose',
+            ),
+            pytest.param(
+                'WARNING  orchestrator.workflow:workflow.py:18898 Task 50 BLOCKED: Workflow error: boom',
+                id='orchestrator_log_line',
+            ),
+            pytest.param(
+                "evidence_quote: 'Blocked: sleep 90 followed by: tail -5 x.log'",
+                id='codebook_quote_without_its_tag',
+            ),
+        ],
+    )
+    def test_blocked_text_that_is_no_refusal_is_no_guard_trip(self, text):
+        hits = detectors.record_hits(tool_result_record('tu-1', text))
+
+        assert hits.count(SignalClass.DF_GUARD) == 0
+
+    def test_the_harness_refusal_is_one_guard_trip(self):
+        hits = detectors.record_hits(tool_result_record('tu-1', GUARD_TRIP_TEXT, is_error=True))
+
+        [hit] = hits.patterns[SignalClass.DF_GUARD]
+        assert hit.pattern == GUARD_TRIP_PATTERN
+        assert hit.carrier is CarrierKind.TOOL_RESULT
+        assert hit.column == 0
+        assert hit.line.startswith('<tool_use_error>Blocked: sleep 60')
+
+
+_RECON_WRITE_REFUSAL_TEXT = (
+    '{"error":"recon-stage write blocked: task 9319 has a live workflow (worktree/branch or '
+    'orchestrator lock active); recon-stage agents may not write status while a workflow is '
+    'live.","error_type":"ReconLiveWorkflowWriteRejected","agent_id":"recon-stage-task_knowledge_sync",'
+    '"task_id":"9319","op":"set_task_status","live_status":"pending","target_status":"cancelled",'
+    '"snapshot_token":null,"hint":"A live orchestrator workflow (worktree, recent commit, or '
+    'project-level lock) is active for this task. Recon-stage status writes would race the '
+    'pipeline and are rejected; wait for the workflow to complete.","corrective_path":""}'
+)
+"""One real refusal, verbatim from archived recon session recon-0cba24f8 (record 70)."""
+
+_RECON_WRITE_REFUSAL_PATTERN = '"error":"recon-stage write blocked:'
+"""The df_guard literal the refusal trips, spelled here rather than read from
+``detectors.DF_GUARD_PATTERNS`` so the test pins that table."""
+
+
+def _unflagged_tool_result_record(content: str) -> dict:
+    return user_record([{'type': 'tool_result', 'tool_use_id': 'tu-1', 'content': content}])
+
+
+class TestGuardTripIsTheReconWriteRefusal:
+    """dark-factory's recon write guard (fused_memory/middleware/recon_write_policy.py::check)
+    refuses with a compact-JSON MCP tool_result carrying no is_error flag, so the
+    trip is its JSON error, not the bare prefix its source and quotes also hold
+    (task 13520)."""
+
+    @pytest.mark.defect('review:13520:38f20d021767')
+    def test_the_recon_refusal_is_one_guard_trip(self):
+        hits = detectors.record_hits(_unflagged_tool_result_record(_RECON_WRITE_REFUSAL_TEXT))
+
+        [hit] = hits.patterns[SignalClass.DF_GUARD]
+        assert hit.pattern == _RECON_WRITE_REFUSAL_PATTERN
+        assert hit.carrier is CarrierKind.TOOL_RESULT
+        assert hit.column == 1
+        assert hits.count(SignalClass.TOOL_ERROR) == 0
+
+    @pytest.mark.defect('review:13520:38f20d021767')
+    def test_a_bulk_status_reply_nesting_the_refusal_is_one_guard_trip(self):
+        reply = (
+            '{"success":false,"results":[{"task_id":"8160","result":{"error":"recon-stage write '
+            'blocked: task 8160 has a live workflow (worktree/branch or orchestrator lock active); '
+            'recon-stage agents may not write status while a workflow is live.",'
+            '"error_type":"ReconLiveWorkflowWriteRejected"}}]}'
+        )
+
+        assert _patterns(_unflagged_tool_result_record(reply), SignalClass.DF_GUARD) == [
+            _RECON_WRITE_REFUSAL_PATTERN,
+        ]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param(
+                "436\t                f'recon-stage write blocked: task {task_id} is {live_status!r} '",
+                id='source_read',
+            ),
+            pytest.param(
+                r'_memory/middleware/recon_write_policy.py:\n\n  {\"error\":\"recon-stage write '
+                r"blocked: task 1175 is 'done' (terminal); recon-stage agents may not write to "
+                r'terminal tasks.\"}',
+                id='escaped_json_quote',
+            ),
+            pytest.param(
+                'error_type: ReconTerminalWriteRejected\n  message: "recon-stage write blocked: '
+                "task 644 is 'done' (terminal); recon-stage agents may not write to terminal tasks.\"",
+                id='yaml_message_quote',
+            ),
+        ],
+    )
+    def test_the_bare_prefix_in_a_tool_result_is_no_guard_trip(self, text):
+        hits = detectors.record_hits(tool_result_record('tu-1', text))
+
+        assert hits.count(SignalClass.DF_GUARD) == 0
+
+    def test_the_bare_prefix_in_assistant_prose_is_no_guard_trip(self):
+        record = assistant_record(text_block(
+            'recon_write_policy.py refuses writes with the fixed text '
+            '`recon-stage write blocked: task N ...`',
+        ))
+
+        assert detectors.record_hits(record).count(SignalClass.DF_GUARD) == 0
+
+
 # ---------------------------------------------------------------------------
 # (c) Carrier scoping and filtering.
 # ---------------------------------------------------------------------------
@@ -206,7 +333,7 @@ class TestCarrierScoping:
 
     def test_a_sidechain_user_turn_is_no_interrupt_or_guard_carrier(self):
         record = user_record(
-            '[Request interrupted by user]\nBLOCKED: merge gate refused', isSidechain=True,
+            f'[Request interrupted by user]\n{GUARD_TRIP_TEXT}', isSidechain=True,
         )
         hits = detectors.record_hits(record)
 
@@ -215,7 +342,7 @@ class TestCarrierScoping:
 
     def test_a_tool_use_input_never_yields_a_hit(self):
         literals = (
-            "that's wrong / No such file or directory / BLOCKED: / "
+            f"that's wrong / No such file or directory / {GUARD_TRIP_TEXT} / "
             '[Request interrupted by user] / exit code 2'
         )
         record = assistant_record(
@@ -235,7 +362,7 @@ class TestCarrierScoping:
         assert hit.line == 'cat: b: No such file or directory'
 
     def test_a_carrier_holding_only_decoy_lines_yields_nothing(self):
-        record = tool_result_record('tu-1', 'BLOCKED: fixture data  # DECOY-FAIL')
+        record = tool_result_record('tu-1', f'{GUARD_TRIP_TEXT}  # DECOY-FAIL')
 
         assert detectors.record_hits(record).count(SignalClass.DF_GUARD) == 0
 
@@ -243,14 +370,14 @@ class TestCarrierScoping:
         'record',
         [
             assistant_record(text_block(coder_judgment(
-                note="that's wrong: BLOCKED: no such file or directory, request interrupted by user",
+                note=f"that's wrong: {GUARD_TRIP_TEXT} no such file or directory, request interrupted by user",
             ))),
             user_record(briefing_text(
-                body_filler='BLOCKED: merge gate refused\n[Request interrupted by user]',
+                body_filler=f'{GUARD_TRIP_TEXT}\n[Request interrupted by user]',
             )),
-            user_record(f'{TRICKLE_CODER_PREAMBLE}\n- (turn 3) BLOCKED: refused'),
+            user_record(f'{TRICKLE_CODER_PREAMBLE}\n- (turn 3) {GUARD_TRIP_TEXT}'),
             with_origin(
-                user_record('BLOCKED: merge gate refused\n[Request interrupted by user]'),
+                user_record(f'{GUARD_TRIP_TEXT}\n[Request interrupted by user]'),
                 'task-notification',
             ),
         ],
@@ -263,7 +390,7 @@ class TestCarrierScoping:
 
     def test_a_non_human_origin_record_still_yields_its_structured_error(self):
         record = with_origin(
-            tool_result_record('tu-1', 'BLOCKED: refused, exit code 2', is_error=True),
+            tool_result_record('tu-1', f'{GUARD_TRIP_TEXT}\nexit code 2', is_error=True),
             'task-notification',
         )
         hits = detectors.record_hits(record)
@@ -273,15 +400,15 @@ class TestCarrierScoping:
 
     def test_one_hit_per_pattern_per_carrier_on_its_first_line(self):
         record = tool_result_record('tu-1', (
-            'step 1: BLOCKED: gate a\n'
-            'step 2: BLOCKED: gate b\n'
+            'step 1: <tool_use_error>Blocked: gate a</tool_use_error>\n'
+            'step 2: <tool_use_error>Blocked: gate b</tool_use_error>\n'
             'step 3: done_gate_missing_files'
         ))
 
         hits = detectors.record_hits(record).patterns[SignalClass.DF_GUARD]
 
         assert [(h.pattern, h.line, h.column) for h in hits] == [
-            ('blocked:', 'step 1: BLOCKED: gate a', 8),
+            (GUARD_TRIP_PATTERN, 'step 1: <tool_use_error>Blocked: gate a</tool_use_error>', 8),
             ('done_gate_missing_files', 'step 3: done_gate_missing_files', 8),
         ]
 
@@ -295,7 +422,7 @@ class TestCarrierScoping:
     def test_count_is_the_hit_count_for_every_class(self):
         record = user_record([
             {'type': 'tool_result', 'tool_use_id': 'tu-1', 'is_error': True,
-             'content': 'BLOCKED: x\nNo such file or directory\nexit code 2'},
+             'content': f'{GUARD_TRIP_TEXT}\nNo such file or directory\nexit code 2'},
             {'type': 'tool_result', 'tool_use_id': 'tu-2', 'is_error': True,
              'content': _CEILING_DECLARATION},
             {'type': 'text', 'text': '[Request interrupted by user]'},
@@ -368,11 +495,11 @@ class TestNonDialogueCarrierPredicate:
         assert detectors.is_non_dialogue_carrier(record, text) is False
 
     def test_a_headless_sdk_prompt_counts_no_text_signal_but_its_sessions_tool_results_do(self):
-        text = 'BLOCKED: merge gate refused the branch\n[Request interrupted by user for tool use]'
+        text = f'{GUARD_TRIP_TEXT}\n[Request interrupted by user for tool use]'
         headless = detectors.record_hits(sdk_prompt(text))
         gui_client = detectors.record_hits(sdk_prompt(text, entrypoint='t3-code'))
         tool_result = detectors.record_hits({
-            **tool_result_record('tool-1', 'BLOCKED: gate refused\nls: cannot access x: No such file or directory'),
+            **tool_result_record('tool-1', f'{GUARD_TRIP_TEXT}\nls: cannot access x: No such file or directory'),
             'entrypoint': 'sdk-cli',
         })
 

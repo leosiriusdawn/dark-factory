@@ -68,6 +68,7 @@ UUID_PREFIX_EXEMPT_TOOLS: frozenset[str] = frozenset({
     'update_edge',  # rewrites an edge by id, and soft-deletes edges
     'reassign_edge',  # rewrites an edge's endpoints by id
     'merge_entities',  # folds one node into another by id
+    'split_entity',  # moves edges by id onto the node it mints
     'consolidate_memories',  # deletes the superseded ids it names
     'scan_memory_content',  # its needles legitimately carry bare hex
 })

@@ -2,8 +2,21 @@
 
 import json
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED
 from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
 from fused_memory.models.reconciliation import FindingSeverity
+from fused_memory.recon_state.recon_pool_map import (
+    CYCLE_SUMMARY_KIND,
+    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
+)
+from fused_memory.recon_state.recon_self_model import (
+    MCP_DELETE_MEMORY_DELETER,
+    format_mem0_tombstone_deleters,
+    render_entity_standing_decision_schema_section,
+    render_marker_lifecycle_section,
+    render_source_completion_section,
+    render_suppression_schema_section,
+)
 from fused_memory.reconciliation.consolidation_gate import (
     render_consolidation_gate_section,
 )
@@ -35,18 +48,6 @@ from fused_memory.reconciliation.prompts import (
     get_recon_report_tool_guidance,
     render_escalation_boundary_note,
     render_finding_provenance_section,
-)
-from fused_memory.reconciliation.recon_pool_map import (
-    CYCLE_SUMMARY_KIND,
-    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    MCP_DELETE_MEMORY_DELETER,
-    format_mem0_tombstone_deleters,
-    render_entity_standing_decision_schema_section,
-    render_marker_lifecycle_section,
-    render_source_completion_section,
-    render_suppression_schema_section,
 )
 from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,
@@ -100,6 +101,16 @@ CHILD_MEMORY_AUTHORITY_RULE = (
     f'overrides the duplicate rule above: a sighting restates its parent by design and is '
     f"what the parent's sighting count counts, and an amendment holds the only copy of its "
     f'newer text.'
+)
+
+#: The Authority-Model rule for a memory that HAS children (task 7163).
+PARENT_MEMORY_CONTENT_RULE = (
+    f"- A Mem0 memory whose id appears as another payload line's `{PARENT_ID_KEY}` has "
+    'children, and they were judged against its current text. Never amend its text in '
+    'place: when it is stale or contradicted, including when a contesting child is right, '
+    'write the correction as a new memory with `add_memory` and '
+    "`metadata={'supersedes': ['<its id>']}`. An in-place content amend is refused with "
+    f'`{PARENT_CONTENT_AMEND_REFUSED}`. Metadata-only patches stay allowed.'
 )
 
 STAGE1_SYSTEM_PROMPT = f"""\
@@ -168,7 +179,8 @@ You do not have access to task *write* tools — task reconciliation is Stage 2'
 ## Your Consolidation Tasks
 1. **Within Mem0**: Identify duplicates, contradictions, and stale entries. PROPOSE a \
 duplicate cluster (see the **{PROPOSING_A_CONSOLIDATION_TITLE}** section below) rather \
-than merging it by hand; delete or amend stale and contradicted entries.
+than merging it by hand; delete or amend stale and contradicted entries, but supersede \
+(never amend) one that has children.
 2. **Within Graphiti**: Review entity consistency and superseded temporal facts via episodes.
 3. **Cross-store**: Check for contradictions between stores. Promote solidified patterns from \
 observations to preferences/procedures when warranted.
@@ -205,8 +217,9 @@ and topic-cluster guards exactly as every other caller's do. A \
 `ProceduralKnowledgeKnownTopicClusterWriteRejected` is therefore a SIGNAL, not an \
 obstacle: the block NAMES the incumbent record, which is to say the cluster you were \
 about to add to already exists. Propose it with `propose_consolidation`, or amend that \
-incumbent in place with `mcp__fused-memory__update_memory` — do not add one more \
-paraphrase beside it. Do NOT answer a soft-block with \
+incumbent in place with `mcp__fused-memory__update_memory` unless it has children, in \
+which case write the correction as a new memory whose `metadata.supersedes` names it — \
+do not add one more paraphrase beside it. Do NOT answer a soft-block with \
 `metadata={{'allow_near_duplicate': True}}` as a reflex: that flag is for content \
 genuinely DISTINCT from the record the block named, and reaching for it in a loop is \
 precisely how the cluster grew in the first place. Where `write_triage.enabled` is on \
@@ -218,6 +231,7 @@ ack is a successful outcome and needs no retry.
 - Knowledge contradicts task assumptions → Knowledge wins (more recent). Flag for Stage 2.
 - Duplicate knowledge across stores → Keep most recent / highest confidence. Delete duplicate.
 {CHILD_MEMORY_AUTHORITY_RULE}
+{PARENT_MEMORY_CONTENT_RULE}
 
 ## Guidelines
 - Be surgical: only modify what needs changing. Don't rewrite memories that are fine.

@@ -61,18 +61,96 @@ class TestCadence:
         state = _owed(land_count=3)
         for _ in range(3):
             state = state.after_land(every_n=3)
-        assert state == DriftCheckState(land_count=6, owed=True, sample=None)
+        assert state == DriftCheckState(land_count=6, owed=True, sample=None, owed_landings=3)
 
     def test_a_due_tick_while_sampled_keeps_the_sample(self) -> None:
         sample = _sample(remote=_PASS)
         state = _owed(land_count=3, sample=sample)
         for _ in range(3):
             state = state.after_land(every_n=3)
-        assert state == DriftCheckState(land_count=6, owed=True, sample=sample)
+        assert state == DriftCheckState(land_count=6, owed=True, sample=sample, owed_landings=3)
 
     def test_a_non_positive_cadence_is_refused(self) -> None:
         with pytest.raises(ValueError, match='every_n'):
             DriftCheckState().after_land(every_n=0)
+
+
+class TestOwedLandings:
+    def test_each_landing_past_the_one_that_owed_the_check_counts(self) -> None:
+        state = DriftCheckState()
+        counted = []
+        for _ in range(6):
+            state = state.after_land(every_n=3)
+            counted.append(state.owed_landings)
+        assert counted == [0, 0, 0, 1, 2, 3]
+        assert state.owed is True
+
+    def test_concluded_resets_the_count(self) -> None:
+        state = DriftCheckState(land_count=9, owed=True, owed_landings=4, sample=_sample(remote=_PASS))
+        assert state.concluded().owed_landings == 0
+
+    def test_resampled_keeps_the_count(self) -> None:
+        state = DriftCheckState(land_count=9, owed=True, owed_landings=4, sample=_sample(remote=_PASS))
+        assert state.resampled().owed_landings == 4
+
+    @pytest.mark.parametrize(('owed_landings', 'starved'), [
+        (0, False), (1, False), (2, True), (3, False), (4, True),
+    ])
+    def test_starved_at_each_whole_cadence_owed(self, owed_landings: int, starved: bool) -> None:
+        state = DriftCheckState(land_count=9, owed=True, owed_landings=owed_landings)
+        assert state.starved(every_n=2) is starved
+
+    def test_a_negative_count_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='never negative'):
+            DriftCheckState(land_count=9, owed=True, owed_landings=-1)
+
+    def test_a_count_on_a_check_not_owed_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='only an owed check counts owed landings'):
+            DriftCheckState(land_count=9, owed=False, owed_landings=1)
+
+
+class TestRemoteLegMove:
+    def test_a_fresh_sample_runs_its_remote_leg_on_its_first_host(self) -> None:
+        assert _sample().remote_host == 'laptop'
+        assert _sample().remote_moved_to is None
+
+    def test_remote_moved_names_the_new_host_and_keeps_the_first(self) -> None:
+        original = _sample()
+        moved = original.remote_moved('desktop')
+        assert (moved.remote_moved_to, moved.remote_host, moved.first_host) == ('desktop', 'desktop', 'laptop')
+        assert original == _sample()
+
+    def test_moving_again_before_the_leg_is_recorded_replaces_the_target(self) -> None:
+        assert _sample().remote_moved('a').remote_moved('b').remote_host == 'b'
+
+    def test_a_recorded_remote_leg_does_not_move(self) -> None:
+        with pytest.raises(ValueError, match='only an owed remote leg moves host'):
+            _sample(remote=_PASS).remote_moved('desktop')
+
+    def test_an_empty_move_target_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='invariant'):
+            DriftSample(
+                merge_sha='abc123', task_id='42', request_id='req-42', first_host='laptop',
+                remote_moved_to='',
+            )
+
+    def test_with_remote_moved_moves_the_persisted_samples_remote_leg(self) -> None:
+        original = DriftCheckState(land_count=5, owed=True, owed_landings=2, sample=_sample(local=_PASS))
+        moved = original.with_remote_moved('desktop')
+        assert moved == DriftCheckState(
+            land_count=5, owed=True, owed_landings=2, sample=_sample(local=_PASS).remote_moved('desktop'),
+        )
+        assert original.sample == _sample(local=_PASS)
+
+    def test_with_remote_moved_on_an_unsampled_state_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='no sample'):
+            _owed().with_remote_moved('desktop')
+
+    def test_a_recorded_leg_after_a_move_keeps_the_host_it_ran_on(self) -> None:
+        state = _owed(sample=_sample()).with_remote_moved('desktop')
+        recorded = state.with_leg(DriftLeg.REMOTE, _PASS)
+        assert recorded.sample is not None
+        assert (recorded.sample.remote, recorded.sample.remote_host) == (_PASS, 'desktop')
 
 
 class TestTransitions:
@@ -153,6 +231,33 @@ class TestStoreRoundTrip:
             False, 'infra_kill', ['killed'],
         )
 
+    def test_round_trip_keeps_the_owed_landings(self, tmp_path: Path) -> None:
+        store = DriftStateStore(tmp_path / 'drift.json')
+        state = DriftCheckState(land_count=11, owed=True, owed_landings=5, sample=_sample(remote=_PASS))
+        store.save(state)
+        assert store.load() == state
+
+    def test_a_file_without_owed_landings_loads_a_zero_count(self, tmp_path: Path) -> None:
+        path = tmp_path / 'drift.json'
+        path.write_text('{"land_count": 7, "owed": true, "sample": null}')
+        assert DriftStateStore(path).load() == DriftCheckState(land_count=7, owed=True, owed_landings=0)
+
+    def test_round_trip_keeps_a_moved_remote_leg(self, tmp_path: Path) -> None:
+        store = DriftStateStore(tmp_path / 'drift.json')
+        state = _owed(sample=_sample(local=_PASS).remote_moved('desktop'))
+        store.save(state)
+        assert store.load() == state
+
+    def test_a_sample_written_without_a_move_loads_on_its_first_host(self, tmp_path: Path) -> None:
+        path = tmp_path / 'drift.json'
+        path.write_text(
+            '{"land_count": 7, "owed": true, "sample": {"merge_sha": "abc", "task_id": "1",'
+            ' "request_id": "r", "first_host": "laptop", "local": null, "remote": null}}'
+        )
+        sample = DriftStateStore(path).load().sample
+        assert sample is not None
+        assert (sample.remote_moved_to, sample.remote_host) == (None, 'laptop')
+
     def test_round_trip_with_no_sample(self, tmp_path: Path) -> None:
         store = DriftStateStore(tmp_path / 'drift.json')
         store.save(DriftCheckState(land_count=4))
@@ -217,7 +322,9 @@ class TestStoreMigratesTheDeferralFormat:
     def test_an_owed_deferral_count_loads_as_an_owed_check(self, tmp_path: Path) -> None:
         path = tmp_path / 'drift.json'
         path.write_text('{"land_count": 7, "consecutive_deferrals": 2}')
-        assert DriftStateStore(path).load() == DriftCheckState(land_count=7, owed=True, sample=None)
+        loaded = DriftStateStore(path).load()
+        assert loaded == DriftCheckState(land_count=7, owed=True, sample=None)
+        assert loaded.owed_landings == 0
 
     def test_no_deferrals_loads_as_not_owed(self, tmp_path: Path) -> None:
         path = tmp_path / 'drift.json'

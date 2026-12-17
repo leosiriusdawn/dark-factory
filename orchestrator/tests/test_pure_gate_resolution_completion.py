@@ -99,6 +99,7 @@ def _pending(h: Harness, task_id: str) -> list[Escalation]:
     return _queue(h).get_by_task(task_id, status='pending')
 
 
+@pytest.mark.defect('review:4691:e5238849e9ca')
 async def test_resume_closes_a_dependency_free_gate_without_a_dispatch(
     det_harness: Harness,
 ) -> None:

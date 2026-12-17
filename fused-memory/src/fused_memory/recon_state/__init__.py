@@ -1,1 +1,1 @@
-"""Reconciliation write-path stores: event queue and buffer, journals, ledger and audit-trail rotation."""
+"""Reconciliation stores, vocabularies and write-path policies that modules below reconciliation read."""

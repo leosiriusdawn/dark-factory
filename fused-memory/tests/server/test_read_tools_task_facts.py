@@ -20,7 +20,8 @@ from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from fused_memory.services.memory_service import MemoryService
 
 PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}
@@ -75,6 +76,7 @@ class TestSearch:
 
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': ['m1'],
+            'links': [{'result_id': 'm1', 'binding': 'mentioned', 'relation': None, 'reading': None}],
             'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
             'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
         }]
@@ -209,6 +211,7 @@ class TestGetEntityByUuid:
 
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'structural', 'result_ids': ['n1'],
+            'links': [{'result_id': 'n1', 'binding': 'structural', 'relation': None, 'reading': None}],
             'lookup': 'found', 'status': 'done', 'title': 'Wire the reply',
             'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
         }]

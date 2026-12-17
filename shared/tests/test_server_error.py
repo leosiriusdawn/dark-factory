@@ -719,12 +719,15 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         assert cli.calls == 2, f'expected auth-then-failover (2 calls), got {cli.calls}'
         assert auth_acct.phase == AccountPhase.AUTH_FAILED
 
-    async def test_non_5xx_zero_cost_instant_failure_still_trips_the_heuristic_net(self):
-        """Pins that the cap-net guard is NARROWED to ServerError, not a blanket
-        disable: a zero-cost instant 499 with no recognisable body still reaches
-        the heuristic net and caps the account exactly as it does today."""
+    async def test_non_5xx_zero_cost_instant_failure_is_returned_not_capped(self):
+        """A zero-cost instant 499 with no recognisable body is not a cap.
+
+        Inverted in S20 η: this pinned the heuristic cap net (deleted by D3)
+        firing on a non-5xx.  A cap is now only what the classifier
+        recognises, so the failure is returned after one dispatch, no sleep,
+        and the account stays in service (B10)."""
         gate = _make_gate(['acct-0', 'acct-1'])
-        capped = gate._accounts[0]
+        first = gate._accounts[0]
         result = AgentResult(
             success=False,
             output='client closed request',
@@ -736,16 +739,15 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
+        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             returned = await invoke_with_cap_retry(
-                gate, 'server-error[non-5xx-net]',
+                gate, 'server-error[non-5xx-no-net]',
                 invoke_fn=cli,
                 backend='claude',
                 prompt='hi',
             )
 
-        assert returned.success is True
-        assert capped.phase == AccountPhase.CAPPED, (
-            'the heuristic cap net must still fire for a non-5xx zero-cost '
-            'instant failure'
-        )
+        assert returned.success is False
+        assert cli.calls == 1
+        mock_sleep.assert_not_awaited()
+        assert first.phase == AccountPhase.AVAILABLE

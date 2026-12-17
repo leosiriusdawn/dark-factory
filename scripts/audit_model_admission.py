@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from shared.invocation_attempts import invocation_key_sql_sync, returned_attempt_sql_sync
 from shared.project_layout import default_project_root, runs_db
 
 
@@ -57,7 +58,7 @@ def default_runs_db() -> Path:
 _WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
 
 # orchestrator/src/orchestrator/routing.py::_model_rejection_reason returns
-# exactly these three; resolve_route namespaces each as "<layer>:<reason>"
+# exactly these four; resolve_route namespaces each as "<layer>:<reason>"
 # before appending it to the decision's `rejected` list.  Kept here as the one
 # place the vocabulary is written down.
 #
@@ -68,6 +69,7 @@ _WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
 MODEL_REJECTION_REASONS = frozenset({
     'model-not-in-allowlist',
     'model-ceiling-exhausted',
+    'model-ceiling-unevaluated',
     'model-capacity-exhausted',
 })
 
@@ -308,6 +310,9 @@ class InvocationRecord:
     ``escalation_id`` is the escalation the end event names (steward runs only).
     ``routing_tier`` and ``dispatch_max_turns`` come from the run's own
     `routing_decision` (see :func:`_dispatch_decision`).
+
+    ``cost_usd`` is the whole invocation's in-window spend, every attempt of
+    it; the other fields are its returned attempt's (see :func:`scan_invocations`).
     """
 
     task_id: str | None
@@ -401,13 +406,20 @@ def _merger_starts_by_task(
     than that can end any audited run's window.  One extra scan of the same
     table, not a correlated subquery per audited row.  Unbounded ABOVE: a
     later start ends a window even when it falls after *until*.
+
+    Every ATTEMPT's start is a boundary, a discarded one included: a later
+    merger run took the task over when its first attempt started, and that
+    attempt may have done the work behind a merge finalized before the run's
+    returned attempt began.  Only the lower bound keeps to returned attempts,
+    because only those are audited rows.
     """
     grouped: dict[str | None, list[str]] = {}
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
     cursor = conn.execute(
         'SELECT task_id, started_at FROM invocations WHERE role = ? AND started_at > '
         '(SELECT MIN(started_at) FROM invocations '
-        f'WHERE model = ? AND role = ? AND {bounds}) '
+        f'WHERE model = ? AND role = ? AND {bounds} AND {returned}) '
         'ORDER BY started_at, id',
         (MERGER_ROLE, model, MERGER_ROLE, *params),
     )
@@ -427,9 +439,11 @@ def _dispatch_decisions_by_task(
     and a post-completion one follows its run's completion, even past *until*.
     """
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
     return _by_task(_event_rows(conn.execute(
         'SELECT timestamp, task_id, role, data FROM events WHERE event_type = ? '
-        f'AND task_id IN (SELECT task_id FROM invocations WHERE model = ? AND {bounds}) '
+        'AND task_id IN (SELECT task_id FROM invocations '
+        f'WHERE model = ? AND {bounds} AND {returned}) '
         'ORDER BY timestamp, id',
         ('routing_decision', model, *params),
     )))
@@ -507,7 +521,11 @@ def scan_invocations(
 
     MERGE OUTCOME, for merger runs, from the `merge_finalized` events inside
     this run's attribution window — see :func:`_merge_outcome` for the window
-    and :func:`_merger_starts_by_task` for the boundary that closes it.
+    and :func:`_merger_starts_by_task` for the boundary that closes it.  The
+    window opens at the run's FIRST attempt completed in the window, not its
+    returned one: that first start is already the boundary closing the
+    previous run's window, so a merge finalized between the two would
+    otherwise belong to no run.
     Matched on task_id ALONE — the producer leaves these events' `role` column
     empty — which is exactly why the window has to do the attributing.  A
     merge finalized at or after *until* is not attributed, so a later re-run
@@ -519,6 +537,21 @@ def scan_invocations(
     The `invocation_end` load is NOT bounded by *until*: it is the run's OWN
     record, stamped a few ms after ``invocations.completed_at``, so bounding it
     would drop the turns of a run completing just inside the window.
+
+    One record per invocation, built from its returned attempt
+    (``shared/src/shared/invocation_attempts.py``). ``cost_usd`` adds every
+    attempt of it completed in the window, because a discarded attempt was
+    still spent. The records therefore add up to :func:`spend_in_window`
+    over the same window, short only the attempts of an invocation whose
+    returned attempt is not in it. The other fields are the returned
+    attempt's: the flat role ceiling bounds one CLI process, every attempt
+    is its own process, and the end event is matched from the returned
+    attempt's start. Only the merge window's lower bound is the invocation's,
+    as above.
+
+    The inner select names only the columns the record needs, because its
+    window functions keep SQLite from flattening it and every column it
+    selects is materialised for the sort.
     """
     ceilings = DEFAULT_ROLE_CEILINGS_SECS if role_ceilings_secs is None else role_ceilings_secs
     ends = _by_task(load_events(conn, 'invocation_end', since))
@@ -526,15 +559,23 @@ def scan_invocations(
     merger_starts = _merger_starts_by_task(conn, model=model, since=since, until=until)
     decisions = _dispatch_decisions_by_task(conn, model=model, since=since, until=until)
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
+    key = invocation_key_sql_sync(conn)
     cursor = conn.execute(
-        'SELECT task_id, project_id, role, account_name, cost_usd, duration_ms, '
-        'capped, started_at, completed_at FROM invocations '
-        f'WHERE model = ? AND {bounds} ORDER BY completed_at, id',
+        'SELECT task_id, project_id, role, account_name, invocation_cost_usd, '
+        'duration_ms, capped, started_at, first_started_at, completed_at FROM ('
+        'SELECT id, task_id, project_id, role, account_name, duration_ms, capped, '
+        f'started_at, completed_at, {returned} AS is_returned, '
+        'SUM(cost_usd) OVER invocation AS invocation_cost_usd, '
+        'MIN(started_at) OVER invocation AS first_started_at '
+        f'FROM invocations WHERE model = ? AND {bounds} '
+        f'WINDOW invocation AS (PARTITION BY {key})'
+        ') WHERE is_returned ORDER BY completed_at, id',
         (model, *params),
     )
     records = []
     for (task_id, project_id, role, account_name, cost_usd, duration_ms,
-         capped, started_at, completed_at) in cursor:
+         capped, started_at, first_started_at, completed_at) in cursor:
         end = next(
             (row.payload for row in ends.get(task_id, ())
              if row.role == role and row.timestamp >= started_at),
@@ -549,7 +590,7 @@ def scan_invocations(
             later_starts = merger_starts.get(task_id, ())
             merge = _merge_outcome(
                 merges.get(task_id, ()),
-                after=started_at,
+                after=first_started_at,
                 before=next((s for s in later_starts if s > started_at), None),
             )
         ceiling_secs = ceilings.get(role)
@@ -794,9 +835,14 @@ def spend_in_window(
     an alarm.  Same convention as ``InvocationRecord.
     at_or_over_flat_role_ceiling`` — a limit we were not given is unknown, never
     a plausible-looking False.
+
+    The total adds every attempt; the count is of invocations, by their
+    returned attempt (``shared/src/shared/invocation_attempts.py``).
     """
+    returned = returned_attempt_sql_sync(conn)
     total, count = conn.execute(
-        'SELECT COALESCE(SUM(cost_usd), 0.0), COUNT(*) FROM invocations '
+        'SELECT COALESCE(SUM(cost_usd), 0.0), '
+        f'COUNT(CASE WHEN {returned} THEN 1 END) FROM invocations '
         'WHERE model = ? AND completed_at >= ? AND completed_at < ?',
         (model, iso(window_start), iso(window_end)),
     ).fetchone()
@@ -845,12 +891,17 @@ def roles_on_model(
     first, so an admitted role that never ran renders as a visible zero — "the
     merger never ran on this model at all" is the loudest finding this check can
     make, and an omitted row would render it as silence.
+
+    A role's count is of invocations, by their returned attempt; its total adds
+    every attempt.
     """
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
     observed = {
         role: (count, total)
         for role, count, total in conn.execute(
-            'SELECT role, COUNT(*), COALESCE(SUM(cost_usd), 0.0) FROM invocations '
+            f'SELECT role, COUNT(CASE WHEN {returned} THEN 1 END), '
+            'COALESCE(SUM(cost_usd), 0.0) FROM invocations '
             f'WHERE model = ? AND {bounds} GROUP BY role ORDER BY role',
             (model, *params),
         )

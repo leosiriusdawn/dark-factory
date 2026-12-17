@@ -12,6 +12,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from pydantic import ValidationError
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
@@ -80,7 +82,7 @@ class TestReserveNowArmedDiffEmit:
     """_emit_override_diff_events fires reserve_now_armed on False→True transition."""
 
     @pytest.mark.asyncio
-    async def test_reserve_now_armed_emitted_on_false_to_true_transition(self, tmp_path):
+    async def test_reserve_now_armed_emitted_on_false_to_true_transition(self, schedulers: Schedulers, tmp_path):
         """reserve_now_armed fires when reserve_now transitions False→True between ticks.
 
         Tick 1: no override → no event (seeds _overrides_initialized).
@@ -93,6 +95,8 @@ class TestReserveNowArmedDiffEmit:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -119,7 +123,7 @@ class TestReserveNowArmedDiffEmit:
         assert armed_after_tick2[0][1]['task_id'] == 'X'
 
     @pytest.mark.asyncio
-    async def test_boost_only_change_does_not_emit_reserve_now_armed(self, tmp_path):
+    async def test_boost_only_change_does_not_emit_reserve_now_armed(self, schedulers: Schedulers, tmp_path):
         """A boost_tier change with no reserve_now transition must not emit reserve_now_armed."""
         from orchestrator.overrides import OverrideStore
 
@@ -128,6 +132,8 @@ class TestReserveNowArmedDiffEmit:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -153,7 +159,7 @@ class TestReserveNowConsumedShortCircuit:
     """reserve_now_consumed is emitted when parks are installed via the short-circuit."""
 
     @pytest.mark.asyncio
-    async def test_reserve_now_consumed_emitted_when_parks_install(self, tmp_path):
+    async def test_reserve_now_consumed_emitted_when_parks_install(self, schedulers: Schedulers, tmp_path):
         """reserve_now_consumed fires when parks are installed for reserve_now=True task.
 
         Mirrors TestReserveNowShortCircuit setup: A's modules are pre-held so
@@ -169,6 +175,7 @@ class TestReserveNowConsumedShortCircuit:
 
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -553,7 +560,7 @@ _SNAPSHOT_KEYS = frozenset({
     'pin_queue', 'overrides', 'current_holders', 'lock_depth', 'snapshot_at',
     'is_paused', 'pause_reason', 'pause_class', 'requeue_cooldowns',
     'pin_reservations', 'held_by_task', 'holder_limits', 'successor_of',
-    'holder_roles', 'built_on',
+    'holder_roles', 'built_on', 'start_first_queue', 'active_holds',
 })
 
 
@@ -584,6 +591,7 @@ class TestGetStateSnapshotShape:
         assert snap.park_stacks == {}
         assert snap.effective_priorities == {}
         assert snap.pin_queue == ()
+        assert snap.start_first_queue == ()
         assert snap.overrides == {}
         assert snap.current_holders == {}
         assert snap.held_by_task == {}
@@ -729,36 +737,36 @@ class TestGetStateSnapshotPopulated:
 
     @pytest.mark.asyncio
     async def test_snapshot_after_real_tick_with_skips_parks_overrides_holders(
-        self, tmp_path
+        self, schedulers: Schedulers, tmp_path
     ):
         """Full integration: snapshot reflects real data after two acquire_next ticks.
 
         Setup:
         - T1 (medium): boost_tier='high' override → effective priority 'high'
         - T2 (medium): pinned=True → pin_queue entry with order 1
-        - T3 (critical): pre-hold T3's modules → accumulates skip then park
+        - T3 (critical): reserve_now=True, modules pre-held → parks its
+          modules through reserve_now and accumulates a skip
 
         Tick 1: T2 dispatches (pinned, bypasses scored loop).
         Tick 2: T3 is top scored (critical > high), can't acquire (modules
                 pre-held by 'holder').  T1 (high) dispatches instead.
-                T3 skip counter bumped; skip_threshold(critical)=0 so parks
-                installed after 1 skip.
+                T3 skip counter bumped.  No skip installs a park (task
+                12326), so T3's park comes from its reserve_now override.
 
         Assertions mirror the step-13 spec exactly.
         """
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        config.fairness.skip_threshold = {
-            'critical': 0, 'high': 1, 'medium': 2, 'low': 4, 'polish': 9999,
-        }
         store = OverrideStore(tmp_path / 'o.db')
 
         # T1 gets a boost override (medium → high).
         store.set_override('/proj', 'T1', boost_tier='high')
         # T2 gets pinned (auto-assigns pin_order=1).
         store.set_override('/proj', 'T2', pinned=True)
+        # T3 is armed to park its modules (reserve_now).
+        store.set_override('/proj', 'T3', reserve_now=True)
 
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             override_store=store,
             event_store=event_store,  # type: ignore[arg-type]
@@ -768,7 +776,7 @@ class TestGetStateSnapshotPopulated:
             # required as the OverrideStore lookup key for set_override
             # ('/proj', ...) above.
             state_snapshot_path=tmp_path / 'scheduler_state.json',
-        )
+        ))
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -785,7 +793,8 @@ class TestGetStateSnapshotPopulated:
         # Tick 1: T2 dispatches (pinned — bypasses the scored candidate loop).
         await scheduler.acquire_next()
 
-        # Tick 2: T3 is top scored (critical), modules pre-held → skip+park.
+        # Tick 2: T3 is top scored (critical), modules pre-held → skip (and
+        #          its reserve_now park).
         #          T1 (high boosted) acquires its free modules.
         await scheduler.acquire_next()
 

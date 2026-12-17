@@ -247,7 +247,7 @@ default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
 default off and are not enabled for this project.
 
 An OS-level write sandbox for the implementer, debugger, simple_task,
-architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
+leaf_owner, architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
 `agents/sandbox_dispatch.py`). The shipped default stays off; a project
 enables it with a `sandbox:` block (this fleet's convention is to pin
 `backend: landlock`), and one that declares none inherits `enabled: false`
@@ -368,22 +368,25 @@ fire-and-forget follow-up tasks via `submit_task` as they work.
 
 ### 3.3 Scheduler tick
 
-`Scheduler.acquire_next()` runs a **23-phase pipeline** every tick
+`Scheduler.acquire_next()` runs a **28-phase pipeline** every tick
 (`orchestrator/src/orchestrator/scheduler.py`, `_TICK_PHASE_ORDER`):
 
 ```
-backfill_dep_status → backfill_terminal_dep_records → stale_sweep →
-cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
-delivered_check_gate → drain_park_eviction → park_gc → stamp_milestone →
-override_snapshot_gc → compute_priorities → reserve_now → override_diff →
-build_candidates → landed_outbox_gate → already_landed_gate → starvation →
-empty_candidate_gate → psi_gate → select_pins → select_timed_gates →
-select_scored
+backfill_dep_status → unfinished_dep_graph → backfill_terminal_dep_records →
+stale_sweep → cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
+delivered_check_gate → queued_work_reads → drain_park_eviction → park_gc →
+stamp_milestone → override_snapshot_gc → compute_priorities → reserve_now →
+override_diff → build_candidates → landed_outbox_gate → already_landed_gate →
+auto_eval_pair_gate → starvation → empty_candidate_gate → psi_gate →
+select_main_health_fix → select_start_first → select_pins →
+select_timed_gates → select_scored
 ```
 
 The first phase that short-circuits ends the tick early; otherwise
-`select_pins`/`select_timed_gates`/`select_scored` produce the next
-`TaskAssignment`. A deterministic predicate or pure gate whose milestone has
+`select_main_health_fix`/`select_start_first`/`select_pins`/`select_timed_gates`/`select_scored`
+produce the next `TaskAssignment`. The main-health-fix pin is started first,
+then a task whose restored hold waits for a start (a rejoin), ahead of every
+other pin (OPERATIONS.md §"Start-first step"). A deterministic predicate or pure gate whose milestone has
 opened dispatches ahead of the tier-scored candidates
 (`orchestrator/src/orchestrator/timed_gates.py`). A task
 becomes dispatch-eligible only once every dependency gate is satisfied:
@@ -402,9 +405,11 @@ becomes dispatch-eligible only once every dependency gate is satisfied:
 - **Milestones** (`metadata.milestone`) — a `dated` or `delayed` time gate,
   independent of `task_kind`.
 
-Beyond dependency gates, a live-claimant check, a dispatch cooldown, and
-fairness/starvation logic (skip-threshold parking for repeatedly-passed-over
-tasks) all factor into whether a ready task is actually selected. Eligible
+Beyond dependency gates, a live-claimant check, a dispatch cooldown, the
+starvation watchdog (which counts a repeatedly-passed-over top's skips and can
+auto-pin it), and operator pins and `reserve_now` parks all factor into
+whether a ready task is actually selected. No skip count installs a park on
+its own: the skip-earned automatic reservation was retired (task 12326). Eligible
 tasks are scored by
 `score = TIER_BASE[priority] + min(age_alpha·age + cpm_beta·log1p(transitive_dependents), TIER_WIDTH-1)` —
 tier-bucketed so priority dominates, with age and downstream fan-out
@@ -445,16 +450,28 @@ For a normal task, `TaskWorkflow._drive()`
    the architect creates the plan, the iterations link until the first
    iteration is logged. A ghost-loop check (`_recover_if_already_merged`) sends an already-landed
    branch straight to `done`.
-2. **Simple-task fast path (optional).** If `metadata.complexity == 'simple'`
-   and no hard-blocker token vetoes it (`migration`, `architecture`,
-   `integration test`, `design ... new`, `implement ... new feature`) and
-   `metadata.force_full_path` isn't set, `_run_simple_task()` runs: **one**
-   Sonnet agent (role `simple_task`) explores, plans, implements, and
-   commits in a single session. Success falls through to VERIFY; any other
-   verdict ends the dispatch there — done, blocked, or a requeue when the
-   plan's file scope needs a module lock another task holds. Only a give-up
-   (no plan, no step marked done, agent failure) discards the plan and runs
-   the full architect path instead.
+2. **Single-session paths (optional).** `_select_execution_path()` adapts the
+   task to `orchestrator/execution_path.py::select_execution_path`, the one
+   place the precedence lives, and every dispatch records its choice as an
+   `execution_path_selected` event. Two declarations can take a single
+   session instead of PLAN and EXECUTE:
+   `metadata.execution_path == 'leaf_owner'` runs one Opus agent (role
+   `leaf_owner`) on the full task record, and `metadata.complexity ==
+   'simple'` runs one Sonnet agent (role `simple_task`), unless a
+   hard-blocker token (`migration`, `architecture`, `integration test`,
+   `design ... new`, `implement ... new feature`) vetoes it.
+   `metadata.force_full_path` and the other runtime vetoes force the full
+   path for both. `_run_single_session()` then runs the chosen role, which
+   explores, plans, implements and commits in one session. Success falls
+   through to VERIFY. Any other verdict ends the dispatch there: done,
+   blocked, or a requeue when the plan's file scope needs a module lock
+   another task holds. Only a give-up (no plan, no step marked done, agent
+   failure) discards the plan and runs the full architect path instead. A
+   give-up at the turn or budget cap also stamps the path's
+   `metadata.routing` saturation flag, so later dispatches skip it. A
+   re-dispatch whose worktree already holds an accepted plan with every step
+   done runs no new session: it resumes that plan through PLAN's
+   revalidation.
 3. **PLAN.** `architect` explores the codebase, verifies its premises, and
    builds a step-by-step TDD plan (alternating test-step, implementation-
    step) via plan-tools (`create_plan`/`add_plan_step`/`confirm_plan`).
@@ -781,11 +798,13 @@ and are not restated here.
   `max_consecutive_merge_thrash`, `max_failure_signature_repeat`; shipped
   values in `orchestrator/src/orchestrator/defaults.yaml`) — past the cap,
   the task escalates instead of looping.
-- **Park-and-stop.** If 15 or more distinct tasks land in `blocked` within
-  an hour, the scheduler pauses itself entirely (in-flight work and the
-  merge queue drain, then dispatch halts) until a human calls
-  `resume_scheduler` — a circuit breaker against systemic breakage, not a
-  per-task response.
+- **Park-and-stop** escalates and never pauses: 15 or more distinct tasks
+  landing in `blocked` within an hour files `park_stop_exceeded` on
+  `__park_stop__` (task 4688). What does pause dispatch is the **hold set**
+  (`orchestrator/src/orchestrator/pause_holds.py::ActiveHolds`): one hold per
+  pause class, with dispatch held while any is active. `resume_scheduler`
+  releases one class (default `operator`), and resolving the `__scheduler__`
+  L1 releases only the automatic holds (task 4691).
 
 ### 3.8 Deterministic tasks (no LLM in the loop)
 
@@ -819,8 +838,8 @@ most for reasoning about safety:
   (`_mark_blocked`, `_finalise_merged_done`, `DeterministicRunner`) — no
   other agent can unilaterally declare a task's fate.
 - **`sandboxed=True`** is set on `implementer`, `debugger`, `simple_task`,
-  `architect`, `reviewer_comprehensive` and `judge` (the last three since
-  task 3262). For those roles it is an OS-enforced write boundary in
+  `leaf_owner`, `architect`, `reviewer_comprehensive` and `judge` (the last
+  three since task 3262, `leaf_owner` since task 5372). For those roles it is an OS-enforced write boundary in
   every project that enables the sandbox (Landlock; census:
   `docs/sandbox-fleet-status.md`), not just a scope declaration. §9 lists
   what it does not cover.
@@ -837,6 +856,7 @@ most for reasoning about safety:
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
 | `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
+| `leaf_owner` | Leaf-owner path (`execution_path='leaf_owner'`) | One session plans, implements and self-checks a band leaf; sandboxed | opus / max / $25 / 200 (4 h absolute cap, `invocation_timeout_by_role`) |
 | `module_tagger` (retired) | None: deleted by task 4523 (`plans/module-tagger-retirement-prd.md`) | Formerly predicted `metadata.files` for module-lock prediction; the name survives only in historical `runs.db` invocation rows and old `model_overrides` pins | — |
 | `unblock_auto` (skill-level) | `/unblock-low-risk`, watcher dry-run | Read-only, risk-labelled fix proposal | sonnet / high / $5 / 50 / 1200s |
 | `escalation-watcher-auto` (skill-level) | L1 rotations | Triage loop over pending escalations; rotates on a time/count limit | sonnet / high / $40 per rotation / 400 turns |
@@ -902,12 +922,14 @@ submit→poll contract for both humans and agents; prefer it over raw
 ### 5.2 Two layers
 
 - **Layer 1 — the speculative suffix.** A reorderable graph of queued
-  requests, ordered by conflict footprint. A younger request that conflicts
-  with an older one is bounced (a mechanical speculative rebase is tried
-  first, and a clean rebase simply stays queued); a request whose rebase hits
-  a real conflict, or that is bounced more than `MERGE_BOUNCE_CAP` times,
-  resolves `blocked` with a needs-rebase `reason` (block category
-  `merge_needs_rebase`).
+  requests, ordered by conflict footprint. The pick order follows
+  `merge_pool.order` (`arrival` by default; `priority` takes each lane by task
+  priority, `orchestrator/src/orchestrator/merge_lane/pool_order.py`). A
+  younger request that conflicts with an older one is bounced (a mechanical
+  speculative rebase is tried first, and a clean rebase simply stays queued);
+  a request whose rebase hits a real conflict, or that is bounced more than
+  `merge_pool.bounce_cap` times (default 20), resolves `blocked` with a
+  needs-rebase `reason` (block category `merge_needs_rebase`).
 - **Layer 2 — the frozen verify frontier.** The prefix of
   `{verifying} ∪ {landed}` requests is immutable; the actively-verifying
   request's tests run against that frozen prefix's tip, not a
@@ -1204,8 +1226,8 @@ capture (crashes, startup, stack traces).
 Being direct about what's built but not (yet) turned on, so you don't assume
 a defense is active when it isn't:
 
-- **The OS sandbox confines writes only, and only for six roles.**
-  `implementer`, `debugger`, `simple_task`, `architect`,
+- **The OS sandbox confines writes only, and only for seven roles.**
+  `implementer`, `debugger`, `simple_task`, `leaf_owner`, `architect`,
   `reviewer_comprehensive` and `judge` run under Landlock in
   projects that enable it (the census lists which; a project without a
   `sandbox:` block runs them unconfined), with the whole worktree as their

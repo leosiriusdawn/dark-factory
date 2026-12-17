@@ -51,7 +51,7 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import QueryType, SourceStore
 from fused_memory.models.memory import ReadRouteResult
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import RRF_K
+from fused_memory.services.memory_reads import RRF_K
 
 pytestmark = [
     qdrant_skipif(),

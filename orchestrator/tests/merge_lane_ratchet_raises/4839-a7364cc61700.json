@@ -1,0 +1,12 @@
+{
+  "task_id": "4839",
+  "reason": "The journal's admission lifecycle moves into queue_store.py: survives_restart/resolved_with_shutdown move here from intake_buffers.py (whose cognitive falls by the same code) and MergeQueueStore.admit/rerecord_admitted absorb intake_buffers' _on_terminal block, so the store is the one owner of journal admission and terminal removal.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py",
+      "baseline": 85,
+      "current": 96
+    }
+  ]
+}

@@ -8,7 +8,7 @@ from starlette.testclient import TestClient
 
 from fused_memory.config.schema import ServerConfig
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import StoreInventory
+from fused_memory.services.memory_reads import StoreInventory
 
 _BOTH_STORES_ANSWER = StoreInventory(
     graph_ids=('dark_factory',), graphiti_error=None,

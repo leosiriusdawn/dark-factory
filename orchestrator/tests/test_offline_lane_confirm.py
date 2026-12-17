@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shlex
 import signal
@@ -34,10 +35,12 @@ from _lane_confirm_project import (
 )
 from _orch_helpers import env_resolving_running_interpreter
 from _poll_responsive import poll_responsive
+from _pytest_output_shapes import CONFTEST_IMPORT_ERROR
 from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
 from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
     CONFIRM_TEST_TIMEOUT_SECS,
@@ -61,6 +64,7 @@ from orchestrator.offline_lane_confirm import (
     serial_confirm_command,
 )
 from orchestrator.offline_lane_records import (
+    FIRST_LINE_MAX_CHARS,
     LEGACY_INFRA_COMMAND,
     LEGACY_NUMERIC_COMMAND,
     EndedBy,
@@ -109,6 +113,13 @@ _VERIFY_USAGE_DUMP = (
     '  --scope <all|rust|gui|infra>  Restrict verification to a subsystem.\n'
 )
 
+_TRACEBACK_IMPORT_ERROR = (
+    'Traceback (most recent call last):',
+    '  File "/p/cli.py", line 3, in <module>',
+    '    from y import X',
+    "ImportError: cannot import name 'X' from 'y' (/p/y.py)",
+)
+
 
 def _run(
     *failures: tuple[str, str],
@@ -149,6 +160,7 @@ class _Call:
     cwd: Path
     output_format: OutputFormat
     junit_path: Path | None
+    nice: list[str]
 
 
 @dataclass
@@ -161,9 +173,9 @@ class _FakeRunner:
     calls: list[_Call] = field(default_factory=list)
 
     async def __call__(
-        self, argv: Any, *, cwd: Path, output_format: OutputFormat, junit_path: Path | None,
+        self, argv: Any, *, cwd: Path, output_format: OutputFormat, junit_path: Path | None, nice: Any,
     ) -> Launched:
-        self.calls.append(_Call(list(argv), cwd, output_format, junit_path))
+        self.calls.append(_Call(list(argv), cwd, output_format, junit_path, list(nice)))
         return Launched(self.rerun, self.text[-2000:], self.text)
 
     @property
@@ -231,7 +243,7 @@ class TestConfirmMode:
         run_cwd = target.worktree / 'fused-memory'
         call = runner.only_call
         assert (call.cwd, call.output_format) == (run_cwd, OutputFormat.PYTEST)
-        assert call.argv[0] == 'nice' and call.argv[-3:-1] == ['sh', '-c']
+        assert call.nice == nice_prefix('background') and call.argv[-3:-1] == ['sh', '-c']
         if _narrowable(command):
             assert outcome == Confirmed(ConfirmMode.NARROWED, ('tests/t.py::test_a',), (), ())
             assert call.junit_path == JUNIT_PATH
@@ -505,6 +517,95 @@ class TestConfirmUnconfirmable:
         assert runner.calls == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('leg', [Leg.GENERIC, Leg.INFRA])
+    @pytest.mark.parametrize(
+        ('lines', 'returncode', 'detail'),
+        [
+            (CONFTEST_IMPORT_ERROR, 4, "exit 4: ModuleNotFoundError: No module named 'openai'"),
+            (_TRACEBACK_IMPORT_ERROR, 1, "exit 1: ImportError: cannot import name 'X' from 'y' (/p/y.py)"),
+        ],
+        ids=['conftest-load', 'traceback'],
+    )
+    async def test_a_red_detection_naming_no_test_that_printed_an_import_error_names_it(
+        self, tmp_path: Path, leg: Leg, lines: tuple[str, ...], returncode: int, detail: str,
+    ) -> None:
+        target = _generic(tmp_path) if leg is Leg.GENERIC else ConfirmTarget.infra(tmp_path)
+        log = tmp_path / 'detect.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        runner = _FakeRunner(_rerun())
+
+        outcome = await confirm(target, replace(_run(returncode=returncode), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_IMPORT_ERROR, detail)
+        assert runner.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'lines',
+        [
+            (
+                'Traceback (most recent call last):',
+                '  File "/p/cli.py", line 3, in <module>',
+                "UnicodeEncodeError: 'ascii' codec can't encode character",
+            ),
+            (
+                "  warning: ModuleNotFoundError: No module named 'x'",
+                "see ImportError: cannot import name 'X' from 'y'",
+                "E  ModuleNotFoundError: No module named 'x'",
+            ),
+        ],
+        ids=['no-import-error', 'indented-or-mid-line'],
+    )
+    async def test_a_log_without_a_line_starting_with_an_import_error_names_no_import_error(
+        self, tmp_path: Path, lines: tuple[str, ...],
+    ) -> None:
+        log = tmp_path / 'detect.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        runner = _FakeRunner(_rerun())
+
+        outcome = await confirm(_generic(tmp_path), replace(_run(returncode=3), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '3')
+        assert runner.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind', ['missing', 'directory'])
+    async def test_an_unreadable_detect_log_keeps_red_named_no_test_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str,
+    ) -> None:
+        log = tmp_path / 'detect.log'
+        if kind == 'directory':
+            log.mkdir()
+        runner = _FakeRunner(_rerun())
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_confirm'):
+            outcome = await confirm(_generic(tmp_path), replace(_run(returncode=4), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '4')
+        assert runner.calls == []
+        warnings = [
+            record for record in caplog.records
+            if record.name == 'orchestrator.offline_lane_confirm' and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert str(log) in warnings[0].getMessage()
+        assert warnings[0].getMessage().startswith('offline-lane: unit detect run head=abcdef0123:')
+
+    @pytest.mark.asyncio
+    async def test_an_import_error_line_in_the_detail_is_capped(self, tmp_path: Path) -> None:
+        exception = f"ModuleNotFoundError: No module named '{'x' * 600}'"
+        log = tmp_path / 'detect.log'
+        log.write_text(f'E   {exception}\n', encoding='utf-8')
+
+        outcome = await confirm(
+            _generic(tmp_path), replace(_run(returncode=4), output_path=str(log)), _FakeRunner(_rerun()),
+        )
+
+        assert isinstance(outcome, Unconfirmable)
+        assert outcome.reason is UnconfirmableReason.DETECT_IMPORT_ERROR
+        assert outcome.detail == f'exit 4: {exception[:FIRST_LINE_MAX_CHARS]}'
+
+    @pytest.mark.asyncio
     async def test_an_id_failing_the_round_trip_runs_no_confirm(self, tmp_path: Path) -> None:
         runner = _FakeRunner(_rerun())
         detect = _run(('tests/t.py::test_ok', 'failed'), ('tests/t.py::test_a[x', 'failed'))
@@ -576,6 +677,7 @@ class TestConfirmUnconfirmable:
             UnconfirmableReason.DETECT_SIGNAL_ENDED,
             UnconfirmableReason.DETECT_TIMED_OUT,
             UnconfirmableReason.DETECT_RED_NAMED_NO_TEST,
+            UnconfirmableReason.DETECT_IMPORT_ERROR,
             UnconfirmableReason.ID_FAILED_ROUND_TRIP,
             UnconfirmableReason.CONFIRM_SIGNAL_ENDED,
             UnconfirmableReason.CONFIRM_TIMED_OUT,
@@ -596,6 +698,7 @@ class TestLegacyLegs:
         assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ())
         assert runner.only_call == _Call(
             [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.OPAQUE, None,
+            nice_prefix('background'),
         )
 
     @pytest.mark.asyncio
@@ -616,7 +719,7 @@ class TestLegacyLegs:
 
         assert outcome == Confirmed(ConfirmMode.INTERSECTED, ('test_x.sh',), ('test_y.sh',), ('test_z.sh',))
         assert runner.only_call == _Call(
-            [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE], tmp_path, OutputFormat.INFRA, None,
+            [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE], tmp_path, OutputFormat.INFRA, None, [],
         )
 
     @pytest.mark.asyncio
@@ -857,7 +960,7 @@ def _appending(command: str = AUDIT_COMMAND) -> LaneCommand:
 
 
 def _appended_ids_argv(command: str, *ids: str) -> list[str]:
-    return [*nice_prefix('background'), 'sh', '-c', f'{command} "$@"', 'sh', *ids]
+    return ['sh', '-c', f'{command} "$@"', 'sh', *ids]
 
 
 class TestAppendedIdsNarrowing:
@@ -886,6 +989,7 @@ class TestAppendedIdsNarrowing:
         assert outcome == Confirmed(ConfirmMode.NARROWED, ids, (), ())
         assert runner.only_call == _Call(
             _appended_ids_argv(AUDIT_COMMAND, *ids), project / 'fused-memory', OutputFormat.PYTEST, None,
+            nice_prefix('background'),
         )
 
     @pytest.mark.asyncio
@@ -1168,6 +1272,29 @@ class TestRealPytestGenericLeg:
         assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, 'tests/test_t.py::test_a[a]')
         assert store.last_record(LANE.name, Phase.CONFIRM) is None
 
+    @pytest.mark.large
+    @pytest.mark.asyncio
+    async def test_a_detection_whose_conftest_cannot_import_a_module_is_an_import_error(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        project = tmp_path / 'wt'
+        (project / 'tests').mkdir(parents=True)
+        write_pytest_config(project)
+        (project / 'tests' / 'conftest.py').write_text('import df_lane_absent_module_14066\n')
+        (project / 'tests' / 'test_t.py').write_text('def test_ok():\n    assert True\n')
+
+        detect = await _detect(store, LANE, project)
+        assert detect.returncode == 4
+        assert detect.failures == ()
+
+        outcome = await _confirm(store, LANE, project, detect)
+
+        assert outcome == Unconfirmable(
+            UnconfirmableReason.DETECT_IMPORT_ERROR,
+            "exit 4: ModuleNotFoundError: No module named 'df_lane_absent_module_14066'",
+        )
+        assert store.last_record(LANE.name, Phase.CONFIRM) is None
+
 
 _ECHOING_AUDIT = """\
 printf '%s\n' "$@" > argv.txt
@@ -1255,7 +1382,7 @@ class TestCancelledLaunch:
         sub_run = asyncio.create_task(launch(
             ['sh', '-c', script], cwd=tmp_path, env=dict(os.environ), store=store,
             lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
-            timeout_secs=_unreached_bound(),
+            timeout_secs=_unreached_bound(), launcher=UNPREFIXED, nice=(),
         ))
         root = Path(await _wait_for_file(started))
         sleeper = int(await _wait_for_file(grandchild))

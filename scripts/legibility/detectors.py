@@ -244,20 +244,32 @@ NOT_FOUND_PATTERNS: tuple[str, ...] = (
 """Matched case-insensitively against tool_result content only."""
 
 DF_GUARD_PATTERNS: tuple[str, ...] = (
-    'blocked:',
+    '<tool_use_error>blocked:',
     'darkfactorypathscopeviolation',
     'done_gate_missing_files',
     'known-false premise about recon internals',
+    '"error":"recon-stage write blocked:',
 )
-"""Real dark-factory guard TRIP literals -- never the bare, lowercase
-category-name mention (e.g. ``category="scope_violation"``). Grounded in
-the actual enforcement code: PathGuardVerdict's ``DarkFactoryPathScopeViolation``
-error_type (fused_memory/middleware/path_scope_guard.py), the phantom-done
-gate's ``done_gate_missing_files`` error code
+"""Guard TRIP literals: a guard's own refusal text, never a bare mention of
+it. ``<tool_use_error>blocked:`` is Claude Code's tool-call refusal prefix,
+which its anti-polling sleep guard writes into an is_error tool_result as
+'<tool_use_error>Blocked: sleep N followed by: ...'. The others come from
+dark-factory's enforcement code: PathGuardVerdict's
+``DarkFactoryPathScopeViolation`` error_type
+(fused_memory/middleware/path_scope_guard.py), the phantom-done gate's
+``done_gate_missing_files`` error code
 (fused_memory/middleware/task_interceptor.py, orchestrator/scheduler.py),
-and premise_lint_guard's fixed error-message prefix. ``scope_violation`` and
-``phantom-done`` alone are common bare mentions (category labels, design-intent
-prose/docstrings) and are deliberately NOT matched."""
+premise_lint_guard's fixed error-message prefix, and recon_write_policy's
+refusal (fused_memory/middleware/recon_write_policy.py::check, error_types
+``ReconTerminalWriteRejected`` / ``ReconLiveWorkflowWriteRejected`` /
+``ReconStaleSnapshotRejected``). ``"error":"recon-stage write blocked:``
+includes the JSON error key because that refusal reaches the transcript as a
+compact-JSON MCP reply with no is_error flag, while its bare prefix also
+appears in that module's source and in escaped quotes of the refusal. A bare ``blocked:``,
+``recon-stage write blocked:``, ``scope_violation`` or ``phantom-done`` is
+common in source, diffs, enum members, logs and prose
+(``mark_blocked: AsyncMock``, ``category="scope_violation"``), so none is
+matched."""
 
 INTERRUPT_PATTERN = 'request interrupted by user'
 """The literal Claude-Code-injected marker for a user-interrupted tool call

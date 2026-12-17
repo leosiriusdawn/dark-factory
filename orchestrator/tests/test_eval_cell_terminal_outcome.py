@@ -8,7 +8,6 @@ fields, and only those, onto the cell's outcome.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import subprocess
 from pathlib import Path
@@ -63,12 +62,6 @@ class _ImplementerFails(AgentStub):
         return answer
 
 
-class _HangingImplementer(AgentStub):
-    async def _implementer(self, cwd: Path) -> AgentResult:
-        await asyncio.Event().wait()
-        raise AssertionError('the event is never set')
-
-
 def _git_head(repo: Path) -> str:
     return subprocess.run(
         ['git', 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True,
@@ -88,7 +81,6 @@ class _Cell:
             cell_id='0123456789abcdef0123456789abcdef',
         )
         fixture['plan']['task_id'] = fixture['id']
-        self._fixture = fixture
         self.task_path = tmp_path / 'fixture.json'
         self.task_path.write_text(json.dumps(fixture))
         config_path = tmp_path / 'orch.yaml'
@@ -115,9 +107,6 @@ class _Cell:
             return report
 
         self._monkeypatch.setattr(TaskWorkflow, 'run', recording_run)
-
-    def ceiling(self, minutes: float) -> None:
-        self.task_path.write_text(json.dumps({**self._fixture, 'timeout_minutes': minutes}))
 
     def agents(self, stub: AgentStub) -> None:
         self._monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
@@ -199,14 +188,3 @@ async def test_a_clean_run_is_done(cell: _Cell) -> None:
 
     assert outcome is EvalOutcome.DONE
     assert cell.report.cap_patience_spent is False
-
-
-@pytest.mark.asyncio
-async def test_a_fired_ceiling_is_a_timeout(cell: _Cell) -> None:
-    cell.agents(_HangingImplementer())
-    cell.ceiling(0.05)
-
-    outcome = await cell.run(_NATIVE)
-
-    assert outcome is EvalOutcome.TIMEOUT
-    assert all(report.cap_patience_spent is False for report in cell.reports)

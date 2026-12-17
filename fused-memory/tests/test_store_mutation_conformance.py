@@ -84,20 +84,24 @@ WHAT THIS CHECK PROVABLY DOES NOT COVER
     to the sweep_toolcall_xml_leak incident this whole module exists
     because of;
   * raw Cypher/SQL built inside a STRING LITERAL is invisible to a
-    call-shaped AST check -- ``migrate_cross_graph_leak.py``'s graph
-    ``DETACH DELETE`` is classified a non-candidate by this detector. It is
-    guarded by hand, so greenness is unaffected, but this check would not
-    have caught it if it were not;
+    call-shaped AST check. ``migrate_cross_graph_leak.py`` issues no raw
+    graph write of its own: its REKEY write is
+    ``fused-memory/src/fused_memory/maintenance/cross_graph_move.py::rekey_node_in_place``.
+    Raw graph write call sites in operator code are dispositioned instead by
+    ``fused-memory/tests/test_identity_write_census.py::PINNED``, each as held
+    under the MAINTENANCE identity lock or as not identity-class, with a reason;
   * ``cgl_eta_auto_apply_impl.py`` is a deliberate NON-candidate: its only
     mutation is ``migrate_cross_graph_leak.run()`` reached through
     ``importlib``, so it inherits migrate's guard and needs no allowlist
     entry. Being undetected and being exempt are different dispositions --
     conflating them would re-file it as a gap. The production module's
     GUARDED BY INHERITANCE column is the only place that records it;
-  * writes ``MemoryService.initialize()`` performs before ``run()`` is ever
-    called (Graphiti index creation, the W6-epsilon dup-uuid-edge
-    scan-and-repair) are outside this check entirely, and remain tracked by
-    tasks 4318 and 4350.
+  * no graph write precedes ``run()``: since PRD epsilon
+    (plans/fm-cross-process-identity-exclusion-prd.md R3)
+    ``MemoryService.initialize()`` performs no graph write, because Graphiti
+    index creation and the W6-epsilon dup-uuid-edge scan-and-repair run only
+    in the server (``MemoryService.run_startup_maintenance``). The gap tasks
+    4318 and 4350 tracked is closed.
 
 Hermetic by construction for the classifier's own unit tests below: tmp_path
 + synthetic sources only, mirroring test_store_mutation_preflight.py's

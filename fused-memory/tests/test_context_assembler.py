@@ -1192,7 +1192,7 @@ async def test_degraded_hint_search_is_distinguishable_from_a_genuine_miss(
     a healthy search that genuinely found nothing — a wrong answer in the field
     leaf eta reads first, rather than a missing one.
     """
-    from fused_memory.services.memory_service import SearchResults
+    from fused_memory.services.memory_reads import SearchResults
 
     mock_taskmaster.get_task = AsyncMock(return_value=_hint_task('only hint'))
     mock_memory.search = AsyncMock(

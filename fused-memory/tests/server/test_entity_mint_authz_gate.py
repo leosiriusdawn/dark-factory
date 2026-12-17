@@ -851,11 +851,11 @@ class TestRefusalEnvelopeShape:
         mcp_tool_errors, with the same status discriminator (task 9194)."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.backends.graphiti_client import IdentityLockBusy
+        from fused_memory.backends.identity_lock import IdentityLockBusy
 
         mock_service = _mock_service()
         mock_service.ensure_entity_node = AsyncMock(
-            side_effect=IdentityLockBusy('dark_factory', 0.25),
+            side_effect=IdentityLockBusy('dark_factory', 0.25, holder_pid=4242),
         )
         server, _interceptor = TestMintNameTaskVerification._server(
             mock_service, statuses={'3222': 'done'},

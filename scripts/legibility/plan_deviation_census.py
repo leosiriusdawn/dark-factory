@@ -19,7 +19,7 @@ from pathlib import Path
 from escalation.categories import EscalationCategory
 from escalation.disposition import ObservationConsumed
 from escalation.models import NOTE_TO_FILE_CLASS, Escalation, normalised_severity
-from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
+from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from legibility import alarm, state_docs, trickle_state
 from legibility.config import LegibilityConfig, PlanDeviationCensus
 from shared.mcp_session import SyncMcpSession

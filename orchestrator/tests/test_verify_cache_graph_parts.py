@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +16,7 @@ from shared.project_layout import CheckoutRootError
 
 from orchestrator.verify_cache.graph_parts import (
     PART_RETENTION,
+    MemoizedParts,
     PartStore,
     graph_parts_db_path,
     parts_store_for,
@@ -140,3 +141,73 @@ class TestStoreForACheckout:
     def test_a_directory_in_no_checkout_raises(self, tmp_path: Path) -> None:
         with pytest.raises(CheckoutRootError):
             parts_store_for(tmp_path)
+
+
+
+_SOURCE_C = dedent_source('def g():\n    return 1\n')
+
+
+class _CountingBacking:
+    """A part cache over a real PartStore that records the oids each load asks for, and each save and prune."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.store = PartStore(db_path)
+        self.asked: list[list[str]] = []
+        self.saved: list[list[str]] = []
+        self.pruned: list[datetime] = []
+
+    def load(self, oids: Sequence[str], now: datetime) -> dict[str, SourceModel]:
+        self.asked.append(sorted(oids))
+        return self.store.load(oids, now)
+
+    def save(self, models: Mapping[str, SourceModel], now: datetime) -> None:
+        self.saved.append(sorted(models))
+        self.store.save(models, now)
+
+    def prune(self, now: datetime) -> int:
+        self.pruned.append(now)
+        return self.store.prune(now)
+
+
+class TestMemoizedParts:
+    def test_a_second_load_asks_the_backing_store_only_for_unseen_oids(self, tmp_path: Path) -> None:
+        backing = _CountingBacking(tmp_path / 'parts.db')
+        a, b, c = _part(_SOURCE_A), _part(_SOURCE_B), _part(_SOURCE_C)
+        backing.store.save(dict([a, b, c]), _T0)
+        memo = MemoizedParts(backing)
+        assert memo.load([a[0], b[0]], _T0) == dict([a, b])
+        assert memo.load([b[0], c[0], a[0]], _T0) == dict([a, b, c])
+        assert backing.asked == [sorted([a[0], b[0]]), [c[0]]]
+
+    def test_a_load_of_only_seen_oids_asks_the_backing_store_nothing(self, tmp_path: Path) -> None:
+        backing = _CountingBacking(tmp_path / 'parts.db')
+        a = _part(_SOURCE_A)
+        backing.store.save(dict([a]), _T0)
+        memo = MemoizedParts(backing)
+        memo.load([a[0]], _T0)
+        assert memo.load([a[0]], _T0) == dict([a])
+        assert backing.asked == [[a[0]]]
+
+    def test_an_oid_the_backing_store_lacks_is_asked_again(self, tmp_path: Path) -> None:
+        backing = _CountingBacking(tmp_path / 'parts.db')
+        memo = MemoizedParts(backing)
+        oid = git_blob_id(_SOURCE_A)
+        assert memo.load([oid], _T0) == {}
+        assert memo.load([oid], _T0) == {}
+        assert backing.asked == [[oid], [oid]]
+
+    def test_saved_parts_are_served_without_asking_and_the_save_delegates(self, tmp_path: Path) -> None:
+        backing = _CountingBacking(tmp_path / 'parts.db')
+        memo = MemoizedParts(backing)
+        a = _part(_SOURCE_A)
+        memo.save(dict([a]), _T0)
+        assert backing.saved == [[a[0]]]
+        assert backing.store.load([a[0]], _T0) == dict([a])
+        assert memo.load([a[0]], _T0) == dict([a])
+        assert backing.asked == []
+
+    def test_prune_delegates(self, tmp_path: Path) -> None:
+        backing = _CountingBacking(tmp_path / 'parts.db')
+        backing.store.save(dict([_part(_SOURCE_A)]), _T0 - PART_RETENTION - timedelta(days=1))
+        assert MemoizedParts(backing).prune(_T0) == 1
+        assert backing.pruned == [_T0]

@@ -30,7 +30,12 @@ import pytest
 import pytest_asyncio
 from _briefing_helpers import MEMORY_TRANSPORT
 from _eval_config_lookup import named_eval_config
-from _merge_intake_fixtures import build_intake, fresh_request, settled
+from _merge_intake_fixtures import (
+    RecordingLifecycle,
+    build_intake,
+    fresh_request,
+    settled,
+)
 from _shadow_live_rig import (
     CANDIDATES,
     HELD_STATES,
@@ -50,18 +55,25 @@ from _shadow_live_rig import (
     observe_shadow_sessions,
     pool_frozen,
     probe_blocked_until,
+    refs_naming,
     refs_of,
     report_of,
     saturated_host,
     shadow_config,
+    tip_ref_line,
     two_account_gate,
 )
 from _workflow_helpers import _derive_meta_root_like_production
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult, AllAccountsCappedException
 from shared.cost_store import CostStore
-from test_merge_lane_intake_buffers import RecordingLifecycle
 
-from orchestrator import shadow_eval
+from orchestrator import (
+    shadow_eval,
+    shadow_open_policy,
+    shadow_run_contract,
+    shadow_scoring,
+    shadow_storm_policy,
+)
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS
 from orchestrator.agents.token_pricing import TokenUsage
@@ -78,7 +90,7 @@ from orchestrator.evals.shadow_runner import fresh_plan
 from orchestrator.event_store import EventType
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_lane.types import MergeOutcome
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState
 
 pytestmark = [pytest.mark.usefixtures(
@@ -255,7 +267,7 @@ class TestRow8HostSaturated:
 
 @pytest.mark.asyncio
 class TestRow13NeverReachesTheMergeLane:
-    async def test_a_cell_that_ran_left_no_ref_no_merge_request_and_no_lane_worktree(self, live):
+    async def test_a_cell_that_ran_left_only_its_tip_ref_no_merge_request_and_no_lane_worktree(self, live):
         base = live.base_config(shadow_config(CANDIDATES[0]))
         baseline = await live.baseline(base)
         wired = live.wire(base)
@@ -267,7 +279,7 @@ class TestRow13NeverReachesTheMergeLane:
         [cell] = wired.cells()
         assert cell.state is ShadowCellState.AWAITING_REFERENCE
         refs = refs_of(wired.production.repo)
-        assert cell.cell_id not in refs
+        assert refs_naming(wired.production.repo, cell) == [tip_ref_line(cell)]
         assert fixture_id_of(cell) not in refs
         assert wired.events_of(EventType.merge_queued) == []
         assert wired.production.merge_queue.empty()
@@ -277,8 +289,13 @@ class TestRow13NeverReachesTheMergeLane:
         assert not is_under(Path(cell.worktree_path), lane_base)
 
 
-def test_row_13_the_coordinator_module_imports_no_merge_client():
-    imported = _imports_of(Path(shadow_eval.__file__))
+@pytest.mark.parametrize(
+    'module',
+    [shadow_eval, shadow_open_policy, shadow_storm_policy, shadow_run_contract, shadow_scoring],
+    ids=lambda module: module.__name__.rpartition('.')[2],
+)
+def test_row_13_the_coordinator_and_its_policy_modules_import_no_merge_client(module):
+    imported = _imports_of(Path(module.__file__))
 
     assert not {name for name in imported if name.startswith('orchestrator.merge_lane')}
     assert not imported & _MERGE_CLIENTS

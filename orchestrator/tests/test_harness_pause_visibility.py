@@ -299,7 +299,7 @@ class TestPausedWaitingDigest:
         pause_esc_id, _ = await _pause_with_overdue_l1_and_repend(digest_rig)
         await _write_digest(digest_rig)
 
-        await digest_rig.harness.resume_scheduler()
+        await digest_rig.harness.resume_scheduler(PauseClass.WATCHER_GUARD)
         section = _paused_waiting(await _write_digest(digest_rig))
 
         assert '- Not paused' in section.splitlines()
@@ -372,8 +372,8 @@ async def _pause_and_repend_in_first_process(
 def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
     run_store = RunStore(_runs_db(rig.tmp_path))
     project_id = rig.harness.config.fused_memory.project_id
-    row = run_store.load_scheduler_pause(project_id)
-    assert row is not None
+    [row] = run_store.load_scheduler_pauses(project_id)
+    run_store.clear_scheduler_pause(project_id, row['pause_class'])
     run_store.save_scheduler_pause(
         project_id,
         reason=row['reason'],

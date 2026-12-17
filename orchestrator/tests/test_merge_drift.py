@@ -20,14 +20,16 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import subprocess
 from collections.abc import AsyncIterator, Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _drift_lanes import registered_drift_lanes
-from _gate_fixtures import TEST_DEPLOYED_SHA
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -43,24 +45,48 @@ from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
     make_seed_test_repo,
+    persistent_lane_pool_git_config,
     seed_default_warm_base,
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
+from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.drift_conclusion import DriftLeg
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.git_ops import (
+    GitOps,
+    MergeVerifyLeaseContended,
+    MergeVerifyLeaseHeld,
+    WorktreeKind,
+)
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.merge_lane import MergeLane, intake
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import DriftDetector, HostAllocator, RunnerUnavailable
+from orchestrator.verify_cancel import lane_lock_path
+from orchestrator.verify_outcome_store import (
+    NodeExecution,
+    Outcome,
+    Stage,
+    non_passing,
+    run_identity,
+)
+from orchestrator.verify_runner import (
+    DriftDetector,
+    HostAllocator,
+    RemoteRunner,
+    RunnerUnavailable,
+    result_to_json,
+)
+from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF
 
 pytestmark = pytest.mark.medium
 
@@ -94,6 +120,17 @@ def _no_pool_git_ops(throwaway: Path, *, main_tip: str = 'drift-sha') -> MagicMo
     git_ops.cleanup_merge_worktree = AsyncMock()
     git_ops.get_main_sha = AsyncMock(return_value=main_tip)
     git_ops.is_ancestor_checked = AsyncMock(return_value=False)
+    git_ops.promote_warm_base_if_due = AsyncMock(return_value=None)
+    return git_ops
+
+
+def _persistent_lane_git_ops(lane: Path, *, main_tip: str = 'drift-sha') -> MagicMock:
+    """A GitOps double on a host with a warm-lane pool whose merge verifies run in *lane*,
+    the persistent merge-verify lane, reset in place for every local run."""
+    git_ops = _no_pool_git_ops(lane, main_tip=main_tip)
+    git_ops.pool_in_use.return_value = True
+    git_ops.config.persistent_merge_worktree = True
+    git_ops.reset_persistent_merge_worktree = AsyncMock(return_value=lane)
     return git_ops
 
 
@@ -258,6 +295,28 @@ def _local_verdict(sha: str = 'local-sha', request_id: str = 'req-local') -> Vou
     return VouchingVerdict(request_id=request_id, merge_sha=sha, host='local')
 
 
+def _remote_double(name: str, verify: AsyncMock) -> MagicMock:
+    remote = MagicMock()
+    remote.name = name
+    remote.is_local = False
+    remote.run_merge_verify = verify
+    return remote
+
+
+@dataclasses.dataclass
+class _ManualWindow:
+    """The drift check's sleep port: it records each window asked for, sets *asked*, and ends when *elapse* is set."""
+
+    requested: list[float] = dataclasses.field(default_factory=list)
+    asked: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    elapse: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    async def __call__(self, secs: float) -> None:
+        self.requested.append(secs)
+        self.asked.set()
+        await self.elapse.wait()
+
+
 @dataclasses.dataclass
 class _DriftScene:
     """A :class:`DriftCheck` over a git_ops double and a REAL allocator with a 'laptop' double.
@@ -281,6 +340,7 @@ class _DriftScene:
     halt: bool = False
     benched: list[str] = dataclasses.field(default_factory=list)
     slot_when_benched: list[str] = dataclasses.field(default_factory=list)
+    window: _ManualWindow = dataclasses.field(default_factory=_ManualWindow)
 
     @classmethod
     def build(
@@ -298,10 +358,7 @@ class _DriftScene:
         config.setdefault('merge_verify_breadth', 'full')
         config.setdefault('verify_drift_check_every_n_lands', 1)
         config.setdefault('verify_env_probes', _LEVER_C_OFF)
-        remote = MagicMock()
-        remote.name = 'laptop'
-        remote.is_local = False
-        remote.run_merge_verify = remote_verify or AsyncMock(return_value=_PASS)
+        remote = _remote_double('laptop', remote_verify or AsyncMock(return_value=_PASS))
         quarantine: set[str] = set()
         return cls(
             config=registry_config(
@@ -336,7 +393,14 @@ class _DriftScene:
             escalation_queue=lambda: self.escalations,
             on_unavailable=lambda name, _exc: self._bench(name),
             halted=lambda: self.halt,
+            sleep=self.window,
         ))
+
+    def add_remote(self, name: str, verify: AsyncMock) -> MagicMock:
+        """A second remote *name* beside the laptop; build checks after adding it."""
+        remote = _remote_double(name, verify)
+        self.allocator = HostAllocator([self.remote, remote], quarantine=self.quarantine)
+        return remote
 
     def _bench(self, name: str) -> None:
         """The lane's sink as the scene's allocator sees it: *name* is quarantined; its slot state then is noted."""
@@ -598,34 +662,27 @@ _REGISTRY_PREFIXES = frozenset(mc.prefix for mc in _DRIFT_REGISTRY)
 
 
 @pytest.mark.asyncio
-class TestDriftCheckFullGateSpecNoDerivation:
-    """The check's spec is the full gate over the config's registry, task_files None."""
+class TestDriftCheckRunsTheFullGateOnBothLegs:
+    """Both legs run the full gate: no leg narrows it to a diff of its host's main."""
 
-    async def test_the_check_runs_the_full_gate_over_the_registry(self, tmp_path: Path) -> None:
-        """Fix 1b (task 2886, PRD §8δ): re-dispatching a scoped spec that produced a
-        trivial pass would trivially pass on both hosts and could never catch the
-        trivial-pass divergence class.  The spec is built from config alone, so
-        no landing's task scope can narrow it and nothing derives task files.
+    async def test_neither_leg_derives_a_scope_from_its_host(self, tmp_path: Path) -> None:
+        """Fix 1b (task 2886, PRD §8δ): a leg scoped to a diff could never see an
+        environment difference elsewhere in the gate.  The local leg is handed no
+        files and the remote leg's spec carries None, both the full gate (task 7466).
         """
-        import orchestrator.verify_runner as _vr
+        scene = _DriftScene.build(tmp_path, registry=_DRIFT_REGISTRY, merge_verify_breadth='scoped')
+        local_scopes: list[Any] = []
 
-        scene = _DriftScene.build(tmp_path, registry=_DRIFT_REGISTRY)
-        spec_calls: list[tuple[Any, frozenset[str]]] = []
-        orig_build_spec = _vr.build_merge_verify_spec
+        async def record(_wt: Path, _config: Any, _modules: Any, task_files: Any, **_options: Any) -> VerifyResult:
+            local_scopes.append(task_files)
+            return _PASS
 
-        def spy_build_spec(config, module_configs, task_files, **kw):
-            spec_calls.append((task_files, frozenset(mc.prefix for mc in module_configs)))
-            return orig_build_spec(config, module_configs, task_files, **kw)
+        verifier = FakeVerifier(delegates_to(record))
 
-        derive_spy = AsyncMock(return_value=['derived/from/mq.py'])
-        with (
-            patch('orchestrator.merge_lane.drift.build_merge_verify_spec', side_effect=spy_build_spec),
-            patch('orchestrator.merge_lane.post_merge_verify._derive_task_files_from_git', derive_spy),
-        ):
-            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+        await _finished(await scene.land(scene.check(verifier), _laptop_verdict()))
 
-        assert spec_calls == [(None, _REGISTRY_PREFIXES)]
-        derive_spy.assert_not_awaited()
+        assert local_scopes == [()]
+        assert scene.remote.run_merge_verify.await_args.args[1].task_files is None
 
 
 # ---------------------------------------------------------------------------
@@ -862,6 +919,172 @@ class TestDriftCheckLocalLegRunsWarm:
         assert scene.store.load() == DriftCheckState(land_count=1)
         assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
         assert not wt.exists()
+        assert _built_at(scene.git_ops.project_root) is None, 'a seeded lane offers nothing to the warm base'
+
+
+# ---------------------------------------------------------------------------
+# task 13703: a passing local run in the persistent _merge-verify lane offers
+# its build to the warm base, after its result is recorded, while it still
+# holds its slot and the lane lease, and never on the landing path
+# ---------------------------------------------------------------------------
+
+_RECORDING_REFRESH_SCRIPT = """#!/usr/bin/env bash
+lane="$(dirname "$1")"
+flock -n -E 75 "${lane}.lock" true
+rc=$?
+case $rc in 0) word=free;; 75) word=held;; *) word="error-$rc";; esac
+echo "$word $*" >> "${lane}.refresh-calls"
+"""
+
+
+def _built_at(repo: Path) -> str | None:
+    """The commit the warm-base built-at ref names, or None when it is absent."""
+    out = subprocess.run(
+        ['git', 'rev-parse', '--verify', '--quiet', MERGE_VERIFY_BUILT_AT_REF],
+        cwd=repo, capture_output=True, text=True,
+    )
+    return out.stdout.strip() or None
+
+
+def _refresh_calls(lane: Path) -> list[str]:
+    calls = lane.with_name(lane.name + '.refresh-calls')
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+async def _persistent_lane_drift_scene(tmp_path: Path, verifier_results: list[VerifyResult]) -> tuple[
+    _DriftScene, str, list[Path], FakeVerifier,
+]:
+    """A drift scene over a REAL GitOps whose merge verifies run in the persistent lane.
+
+    The refresh script records each call beside the lane, with whether the
+    lane lock was held. It is committed before any worktree exists, so the
+    lane checks it out. The rolling base is a separate, absent directory, so
+    its stamp is unreadable and a promote is due.
+    """
+    repo = make_seed_test_repo(tmp_path, warm_base=False)
+    script = repo / 'scripts' / 'refresh-warm-base.sh'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(_RECORDING_REFRESH_SCRIPT)
+    script.chmod(0o755)
+    subprocess.run(['git', 'add', 'scripts/refresh-warm-base.sh'], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'add recording refresh script'], cwd=repo, check=True)
+    await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+    git_ops = GitOps(
+        persistent_lane_pool_git_config(base_target_dir=tmp_path / 'base'), repo,
+        warm_lane_pool_size=1, merge_spec_warm_lane_pool_size=1,
+    )
+    scene = _DriftScene.build(
+        tmp_path, git_ops=git_ops, project_root=repo,
+        state_path=tmp_path / 'drift_check_state.json',
+    )
+    seen: list[Path] = []
+    results = iter(verifier_results)
+
+    async def _verify(worktree: Path, *_args: Any, **_options: Any) -> VerifyResult:
+        seen.append(worktree)
+        return next(results)
+
+    return scene, await git_ops.get_main_sha(), seen, FakeVerifier(default=delegates_to(_verify))
+
+
+@dataclasses.dataclass
+class _GatedPromote:
+    """A promote that sets *entered* and then waits for *gate*."""
+
+    entered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    gate: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    async def promote(self, *_args: Any) -> None:
+        self.entered.set()
+        await self.gate.wait()
+
+
+@pytest.mark.asyncio
+class TestAPassingLocalLegPromotesTheWarmBase:
+    """A local run that passes in the persistent lane offers the commit it built
+    to the warm base (task 13703); a failing or replayed leg offers nothing."""
+
+    async def test_a_passing_leg_pins_its_sample_and_refreshes_under_the_lane_lease(
+        self, tmp_path: Path,
+    ) -> None:
+        scene, head, seen, verifier = await _persistent_lane_drift_scene(tmp_path, [_PASS])
+        git_ops = scene.git_ops
+
+        await _finished(await scene.land(scene.check(verifier), _laptop_verdict(head)))
+
+        lane = git_ops.persistent_merge_worktree_path
+        assert seen == [lane]
+        assert _built_at(git_ops.project_root) == head
+        (refresh,) = _refresh_calls(lane)
+        assert refresh.startswith('held '), 'the refresh runs while the leg holds the lane lease'
+        assert f'--landed-commit {head}' in refresh
+        assert scene.parity_events() == 1
+        assert scene.store.load() == DriftCheckState(land_count=1)
+
+    async def test_a_leg_that_diverged_offers_nothing(self, tmp_path: Path) -> None:
+        scene, head, seen, verifier = await _persistent_lane_drift_scene(
+            tmp_path, [_LOCAL_LINT_RED, _LOCAL_LINT_RED],
+        )
+        git_ops = scene.git_ops
+
+        await _finished(await scene.land(scene.check(verifier), _laptop_verdict(head)))
+
+        lane = git_ops.persistent_merge_worktree_path
+        assert seen == [lane, lane]
+        assert _outcomes(scene) == [EventType.drift_check_diverged]
+        assert _refresh_calls(lane) == []
+        assert _built_at(git_ops.project_root) is None
+
+    async def test_the_promote_runs_off_the_landing_path_after_the_record_under_the_held_slot(
+        self, tmp_path: Path,
+    ) -> None:
+        lane = tmp_path / '_merge-verify'
+        promote = _GatedPromote()
+        git_ops = _persistent_lane_git_ops(lane)
+        git_ops.promote_warm_base_if_due = AsyncMock(side_effect=promote.promote)
+        scene = _DriftScene.build(tmp_path, git_ops=git_ops)
+
+        legs = await scene.land(scene.check(FakeVerifier()), _laptop_verdict())
+        assert legs is not None
+        await wait_responsive(promote.entered.wait(), timeout=_WAIT_SECS, label='the promote entered')
+
+        assert not legs.done()
+        assert scene.slot('local') == 'busy'
+        sample = scene.store.load().sample
+        assert sample is not None and sample.local is not None, 'the leg is recorded before it promotes'
+
+        promote.gate.set()
+        await _finished(legs)
+
+        git_ops.promote_warm_base_if_due.assert_awaited_once_with(lane, 'drift-sha')
+        assert scene.slot('local') == 'free'
+
+    async def test_a_descendant_tip_run_that_passes_offers_the_tip_it_built(self, tmp_path: Path) -> None:
+        lane = tmp_path / '_merge-verify'
+        git_ops = _persistent_lane_git_ops(lane, main_tip='tip-sha')
+        git_ops.is_ancestor_checked.return_value = True
+        scene = _DriftScene.build(tmp_path, git_ops=git_ops)
+
+        await _finished(await scene.land(
+            scene.check(_local_runs(_LOCAL_LINT_RED, _LOCAL_LINT_RED, _PASS)), _laptop_verdict(),
+        ))
+
+        assert _outcomes(scene) == [EventType.drift_check_fixed_since]
+        git_ops.promote_warm_base_if_due.assert_awaited_once_with(lane, 'tip-sha')
+
+    async def test_a_replayed_leg_runs_nothing_and_offers_nothing(self, tmp_path: Path) -> None:
+        lane = tmp_path / '_merge-verify'
+        git_ops = _persistent_lane_git_ops(lane)
+        scene = _DriftScene.build(tmp_path, git_ops=git_ops, merge_verify_breadth='scoped')
+        scene.store.save(_owed_sample(local=_PASS, remote=None))
+        verifier = FakeVerifier()
+
+        await _finished(scene.check(verifier).resume(scene.config))
+
+        assert verifier.entered_count == 0
+        scene.remote.run_merge_verify.assert_awaited_once()
+        git_ops.promote_warm_base_if_due.assert_not_awaited()
+        git_ops.reset_persistent_merge_worktree.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1050,10 +1273,12 @@ def _laptop_hangs_then(gate: asyncio.Event, entered: asyncio.Event, *then: Verif
     return AsyncMock(side_effect=_body)
 
 
-def _owed_sample(*, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None) -> DriftCheckState:
+def _owed_sample(
+    *, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None, first_host: str = 'laptop',
+) -> DriftCheckState:
     return DriftCheckState(land_count=1, owed=True, sample=DriftSample(
         merge_sha='drift-sha', task_id='task-sampled', request_id='req-laptop',
-        first_host='laptop', local=local, remote=remote,
+        first_host=first_host, local=local, remote=remote,
     ))
 
 
@@ -1261,6 +1486,129 @@ class TestANarrowerFirstLegRunsOnItsOwnHost:
 
 
 # ---------------------------------------------------------------------------
+# task 7316: a remote leg moves off a host it cannot claim to an eligible remote
+# ---------------------------------------------------------------------------
+
+
+def _parity_remote_runners(scene: _DriftScene) -> list[str]:
+    return [d['remote_runner'] for d in scene.event_store.data_for(EventType.verdict_parity_ok)]
+
+
+@pytest.mark.asyncio
+class TestARemoteLegMovesOffAnUnclaimableHost:
+    """A quarantined or retired first host hands its owed leg to an eligible remote, persisted."""
+
+    async def test_a_quarantined_first_host_moves_the_leg_to_an_eligible_remote(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        desktop.run_merge_verify.assert_awaited_once()
+        assert desktop.run_merge_verify.await_args.args[0] == 'drift-sha'
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+        assert any(
+            r.levelno == logging.INFO and 'from laptop' in r.getMessage()
+            and 'quarantined' in r.getMessage() and 'to desktop' in r.getMessage()
+            for r in caplog.records
+        ), 'the move must say from where, why and to where'
+        assert scene.store.load() == DriftCheckState(land_count=1)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+    async def test_a_busy_first_host_is_claimable_so_nothing_moves(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        legs = await scene.land(scene.check(), _laptop_verdict())
+        assert legs is not None
+        await _settle()
+        desktop.run_merge_verify.assert_not_awaited()
+        assert not legs.done()
+
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+        scene.remote.run_merge_verify.assert_awaited_once()
+        desktop.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['laptop']
+
+    async def test_the_move_persists_across_a_restart(self, tmp_path: Path) -> None:
+        state_path = tmp_path / 'drift_check_state.json'
+        scene = _DriftScene.build(tmp_path, state_path=state_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        gate, entered = asyncio.Event(), asyncio.Event()
+        desktop = scene.add_remote('desktop', _laptop_hangs_then(gate, entered, _PASS))
+        before = scene.check()
+
+        assert await scene.land(before, _laptop_verdict()) is not None
+        await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='desktop leg entered')
+        await before.stop()
+
+        persisted = DriftStateStore(state_path).load().sample
+        assert persisted is not None and persisted.remote_moved_to == 'desktop'
+
+        scene.allocator.clear_quarantine('laptop')
+        scene.store = DriftStateStore(state_path)
+        await _finished(scene.check().resume(scene.config))
+
+        assert desktop.run_merge_verify.await_count == 2
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+
+    async def test_a_moved_legs_red_reruns_on_the_moved_host(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        desktop = scene.add_remote('desktop', _laptop_runs(_LAPTOP_RED, _PASS))
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_flaked]
+        first, again = desktop.run_merge_verify.await_args_list
+        assert again == first
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert scene.benched == []
+
+    async def test_a_first_host_no_longer_a_verify_host_moves_to_the_eligible_remote(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.store.save(_owed_sample(first_host='retired', remote=None, local=_PASS))
+
+        await _finished(scene.check().resume(scene.config))
+
+        scene.remote.run_merge_verify.assert_awaited_once()
+        assert _parity_remote_runners(scene) == ['laptop']
+
+    async def test_with_no_eligible_remote_a_retired_host_holds_the_leg_with_a_reason(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        scene.store.save(_owed_sample(first_host='retired', remote=None, local=_PASS))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(scene.check().resume(scene.config))
+
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert any(
+            r.levelno == logging.INFO and 'retired is no longer a verify host' in r.getMessage()
+            for r in caplog.records
+        )
+        scene.remote.run_merge_verify.assert_not_awaited()
+        sample = scene.store.load().sample
+        assert sample is not None
+        assert (sample.pending_legs, sample.remote_moved_to) == ((DriftLeg.REMOTE,), None)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+
+# ---------------------------------------------------------------------------
 # task 11001: a held leg (halt, unseedable lane) stays owed; no result resamples
 # ---------------------------------------------------------------------------
 
@@ -1336,6 +1684,39 @@ class TestAHeldLegStaysOwed:
         assert scene.parity_events() == 1
         assert scene.store.load() == DriftCheckState(land_count=2)
 
+    @pytest.mark.parametrize('busy', ['contended', 'held_by_another_process'])
+    async def test_a_busy_persistent_lane_holds_the_leg_until_the_lane_frees(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, busy: str,
+    ) -> None:
+        lane = tmp_path / '_merge-verify'
+        refusal = (
+            MergeVerifyLeaseContended(lane_lock_path(lane), 30.0) if busy == 'contended'
+            else MergeVerifyLeaseHeld(lane, 4242)
+        )
+        git_ops = _persistent_lane_git_ops(lane)
+        git_ops.reset_persistent_merge_worktree = AsyncMock(side_effect=[refusal, lane])
+        scene = _DriftScene.build(tmp_path, git_ops=git_ops)
+        verifier = FakeVerifier()
+        check = scene.check(verifier)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(check, _laptop_verdict()))
+
+        assert verifier.entered_count == 0
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+        sample = scene.store.load().sample
+        assert sample is not None and sample.pending_legs == (DriftLeg.LOCAL,)
+        assert _outcomes(scene) == []
+        git_ops.promote_warm_base_if_due.assert_not_awaited()
+        assert _lane_warnings(caplog) == [], 'a busy lane holds the leg at INFO, not as a failure'
+
+        await _finished(await scene.land(check, _local_verdict()))
+
+        assert verifier.entered_count == 1
+        assert scene.parity_events() == 1
+        assert scene.store.load() == DriftCheckState(land_count=2)
+        git_ops.promote_warm_base_if_due.assert_awaited_once_with(lane, 'drift-sha')
+
     async def test_a_leg_without_a_verdict_drops_the_sample_and_stays_owed(self, tmp_path: Path) -> None:
         scene = _DriftScene.build(tmp_path)
         verifier = _local_runs(_LOCAL_KILLED, _PASS)
@@ -1357,6 +1738,234 @@ class TestAHeldLegStaysOwed:
         assert scene.parity_events() == 1
         assert verifier.entered_count == 2
         assert scene.store.load() == DriftCheckState(land_count=1)
+
+
+# ---------------------------------------------------------------------------
+# task 7316: a check that stays owed for another whole cadence is reported
+# ---------------------------------------------------------------------------
+
+
+def _lane_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.merge_lane' and r.levelno == logging.WARNING
+    ]
+
+
+async def _land_and_finish(scene: _DriftScene, check: DriftCheck, verdict: VouchingVerdict, **kw: Any) -> None:
+    legs = await scene.land(check, verdict, **kw)
+    if legs is not None:
+        await _finished(legs)
+
+
+@pytest.mark.asyncio
+class TestAStarvedCheckWarns:
+    """Each whole cadence an owed check misses is one WARNING naming what it waits on."""
+
+    async def test_an_unsampled_check_warns_at_each_whole_cadence_it_stays_owed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        check = scene.check()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            owed_landings = []
+            for n in range(1, 6):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'))
+                owed_landings.append(scene.store.load().owed_landings)
+            assert owed_landings == [0, 0, 1, 2, 3]
+            (starved,) = _lane_warnings(caplog)
+            assert 'owed for 2 counted landings' in starved
+            assert 'cadence 2' in starved
+            assert "no landing has rested on a remote host's verdict on main" in starved
+            assert 'hosts: local (free); laptop (free)' in starved
+
+            await _land_and_finish(scene, check, _local_verdict('l6'))
+
+        assert scene.store.load().owed_landings == 4
+        assert len(_lane_warnings(caplog)) == 2
+        assert 'owed for 4 counted landings' in _lane_warnings(caplog)[1]
+
+    async def test_a_held_sampled_check_warns_naming_its_commit_legs_and_host(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        verifier = FakeVerifier()
+        check = scene.check(verifier)
+        scene.halt = True
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            await _land_and_finish(scene, check, _local_verdict('l1'))
+            await _land_and_finish(scene, check, _local_verdict('l2'))
+            await _land_and_finish(scene, check, _laptop_verdict())
+            assert _lane_warnings(caplog) == []
+            await _land_and_finish(scene, check, _local_verdict('l3'))
+
+            (starved,) = _lane_warnings(caplog)
+            assert 'owed for 2 counted landings' in starved
+            assert 'drift-sha' in starved
+            assert "['local']" in starved
+            assert 'laptop' in starved
+            assert 'no leg holds a slot' in starved
+            assert verifier.entered_count == 0
+
+            scene.halt = False
+            await _land_and_finish(scene, check, _local_verdict('l4'), counted=False)
+
+            assert scene.parity_events() == 1
+            assert scene.store.load() == DriftCheckState(land_count=4, owed=False, owed_landings=0)
+
+            await _land_and_finish(scene, check, _local_verdict('l5'))
+            await _land_and_finish(scene, check, _local_verdict('l6'))
+
+        assert scene.store.load() == DriftCheckState(land_count=6, owed=True, owed_landings=0)
+        assert len(_lane_warnings(caplog)) == 1, 'a new owed check starts a new episode'
+
+    async def test_a_starved_check_whose_leg_is_verifying_says_where_it_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        gate, entered = asyncio.Event(), asyncio.Event()
+        check = scene.check(FakeVerifier(default=hangs_until(gate, entered=entered)))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(check, _laptop_verdict())
+            await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
+            await scene.land(check, _local_verdict('l1'))
+
+            (starved,) = _lane_warnings(caplog)
+            assert "a leg is running on ['local']" in starved
+            assert 'local (busy' in starved
+
+            gate.set()
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+
+    async def test_an_uncounted_landing_never_advances_the_count(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        check = scene.check()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            for n in range(1, 4):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'))
+            assert scene.store.load().owed_landings == 1
+            for n in range(4, 8):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'), counted=False)
+
+        assert scene.store.load().owed_landings == 1
+        assert _lane_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# task 7316: a leg's slot claim that outlasts one merge verify's budget is reported
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestAnOverdueSlotWaitWarns:
+    """A leg still waiting for its slot after one merge verify's budget gets one WARNING."""
+
+    @pytest.mark.defect('review:7316:8f74bf0a0c17')
+    async def test_the_window_is_the_merge_verify_cold_budget_not_the_warm_fallback(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(
+            tmp_path, merge_verify_cold_command_timeout_secs=5400, verify_command_timeout_secs=1800,
+        )
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        legs = await scene.land(scene.check(), _laptop_verdict())
+        await scene.window.asked.wait()
+
+        assert scene.window.requested == [5400]
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+    async def test_an_overdue_local_wait_warns_once_and_the_leg_still_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await scene.window.asked.wait()
+            scene.window.elapse.set()
+            await _settle()
+
+            (overdue,) = _lane_warnings(caplog)
+            assert 'drift-sha' in overdue
+            assert 'local leg' in overdue
+            assert 'local (busy)' in overdue
+            assert f'{scene.window.requested[0]:.0f}s' in overdue
+            assert not legs.done() and scene.slot('local') == 'busy'
+
+            await scene.allocator.release(merge)
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert len(_lane_warnings(caplog)) == 1
+
+    async def test_a_claim_granted_in_time_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            await scene.window.asked.wait()
+            await scene.allocator.release(merge)
+            await _finished(legs)
+            scene.window.elapse.set()
+            await _settle()
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert _lane_warnings(caplog) == []
+
+    async def test_a_free_slot_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+            scene.window.elapse.set()
+            await _settle()
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert _lane_warnings(caplog) == []
+
+    async def test_an_overdue_remote_wait_warns_naming_the_remote_host(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await scene.window.asked.wait()
+            scene.window.elapse.set()
+            await _settle()
+
+            (overdue,) = _lane_warnings(caplog)
+            assert 'remote leg' in overdue
+            assert 'laptop (busy)' in overdue
+
+            await scene.allocator.release(merge)
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert len(_lane_warnings(caplog)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1769,3 +2378,101 @@ class TestTheLaneOwnsTheDriftCheck:
             assert verifier.entered_count == 1
             assert scene.store.load() == DriftCheckState(land_count=1)
         assert scene.events.types().count(EventType.verdict_parity_ok) == 1
+
+
+# ---------------------------------------------------------------------------
+# task 8927: each drift leg archives under data/verify-logs/<task_id>/drift/
+# as a drift_check run, and the divergence escalation names the failing tests
+# and the archived logs
+# ---------------------------------------------------------------------------
+
+_DRIFT_PROBE_BOOM = 'tests/test_drift_probe.py::test_boom'
+_REMOTE_DRIFT_RED = VerifyResult(
+    passed=False, test_output=f'FAILED {_DRIFT_PROBE_BOOM} - AssertionError', lint_output='',
+    type_output='', summary='Failures: tests failed', category='test_failure',
+    failing_leg_categories=['test_failure'],
+)
+
+
+def _laptop_runner_answering(
+    tmp_path: Path, verdict: VerifyResult, ssh_stderr: str, *, outcomes_db: Path | None = None,
+) -> RemoteRunner:
+    """A REAL RemoteRunner named 'laptop' whose transport answers every git call, and every ssh verify with *verdict*.
+
+    Given *outcomes_db*, the runner records the per-test outcomes *verdict* ships there.
+    """
+
+    async def transport(argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+        if argv[0] == 'git':
+            return (0, '', '')
+        return (0, result_to_json(verdict), ssh_stderr)
+
+    return gated_remote_runner('laptop', 'laptop.local', 'origin', tmp_path, outcomes_db=outcomes_db, run=transport)
+
+
+@pytest.mark.asyncio
+class TestDriftLegsArchiveAndNameTheirFailures:
+    """A drift leg archives where a reader can find it, and a divergence names what failed."""
+
+    async def test_the_local_leg_archives_under_the_drift_subdirectory_as_a_drift_check_run(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        handed: list[dict[str, Any]] = []
+
+        async def record(_wt: Path, _config: Any, _modules: Any, _task_files: Any, **options: Any) -> VerifyResult:
+            handed.append(options)
+            return _PASS
+
+        await _finished(await scene.land(scene.check(FakeVerifier(delegates_to(record))), _laptop_verdict()))
+
+        (options,) = handed
+        assert options['task_id'] == 'task-11001'
+        assert options['archive_root'] == verify_logs_dir(tmp_path) == tmp_path / 'data' / 'verify-logs'
+        assert options['archive_subdir'] == 'drift'
+        assert options['dispatch_reason'] == RunnerReason.DRIFT_CHECK
+
+    async def test_a_remote_divergence_names_its_failing_test_and_its_archived_logs(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        laptop = _laptop_runner_answering(tmp_path, _REMOTE_DRIFT_RED, f'remote stderr: FAILED {_DRIFT_PROBE_BOOM}')
+        scene.allocator = HostAllocator([laptop], quarantine=scene.quarantine)
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_diverged]
+        (escalation,) = scene.escalations.submitted
+        assert _DRIFT_PROBE_BOOM in escalation.detail
+        drift_dir = tmp_path / 'data' / 'verify-logs' / 'task-11001' / 'drift'
+        archived = sorted(path for path in drift_dir.rglob('*') if path.is_file()) if drift_dir.exists() else []
+        named = [path for path in archived if str(path) in escalation.detail]
+        assert named, f'the escalation names no archived log under {drift_dir}: {escalation.detail}'
+        (diverged,) = scene.event_store.data_for(EventType.drift_check_diverged)
+        assert diverged['remote']['failing_names'] == [_DRIFT_PROBE_BOOM]
+        assert diverged['remote']['archive_paths'], 'the remote run must name its archived logs'
+
+    async def test_each_remote_leg_run_records_its_outcomes_as_a_drift_check_of_the_sampled_task(
+        self, tmp_path: Path,
+    ) -> None:
+        db = verify_outcomes_db(tmp_path)
+        boom = NodeExecution(_DRIFT_PROBE_BOOM, Outcome.FAIL, 0.5, 'AssertionError', 'AssertionError: boom')
+        red = dataclasses.replace(
+            _REMOTE_DRIFT_RED, leg_outcomes=(LegOutcomes.of('orchestrator', None, [boom]),),
+        )
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        laptop = _laptop_runner_answering(tmp_path, red, '', outcomes_db=db)
+        scene.allocator = HostAllocator([laptop], quarantine=scene.quarantine)
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_diverged]
+        now = datetime.now(UTC)
+        recorded = non_passing(db, since=now - timedelta(hours=1), until=now + timedelta(hours=1))
+        assert recorded is not None
+        run_keys = sorted({row.run_key for row in recorded})
+        # The first remote leg and its same-commit re-run: a re-run records as a drift check too.
+        assert len(run_keys) == 2
+        identities = [run_identity(db, run_key) for run_key in run_keys]
+        assert [
+            None if run is None else (run.stage, run.runner, run.task_id, run.dispatch_reason)
+            for run in identities
+        ] == [(Stage.MERGE, 'laptop', 'task-11001', 'drift_check')] * 2

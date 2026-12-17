@@ -1,6 +1,6 @@
 ---
 name: merge-queue
-description: "Merge a task branch to main via the orchestrator's merge queue using the submit→poll protocol. Use this skill whenever you need to merge a completed task branch into main and the orchestrator might be running — it submits via merge_request(wait_secs=100) then polls merge_status until the outcome is terminal, preventing races without blocking indefinitely. Trigger this when an agent says 'merge to main', 'submit merge', 'merge task branch', finishes fixing a blocked task and needs to merge, or any time code on a task branch is ready to land on main. If the escalation MCP isn't reachable, the skill falls back to direct merge. Prefer this over raw git merge --no-ff whenever working in the dark-factory repo."
+description: "Merge a task branch to main via the orchestrator's merge queue using the submit→poll protocol. Use this skill whenever you need to merge a completed task branch into main and the orchestrator might be running — it submits via merge_request(wait_secs=100) then polls merge_status until the outcome is terminal, preventing races without blocking indefinitely. Trigger this when an agent says 'merge to main', 'submit merge', 'merge task branch', finishes fixing a blocked task and needs to merge, or any time code on a task branch is ready to land on main. If the escalation MCP isn't reachable, the skill falls back to direct merge, except for a docs-only branch, which is kept and resubmitted once the MCP answers. Prefer this over raw git merge --no-ff whenever working in the dark-factory repo."
 ---
 
 # Merge Queue
@@ -41,7 +41,7 @@ mcp__escalation__get_pending_escalations()
 ```
 
 - **If it responds:** proceed to step 3 (use the merge queue).
-- **If it errors or times out:** the orchestrator isn't running. Fall back to direct merge (step 6).
+- **If it errors or times out:** the orchestrator isn't running. A **docs-only branch** never takes the fallback: keep the branch and resubmit once the escalation MCP answers (docs reach main only through the merge queue — CLAUDE.md §"Working in the main checkout"). A red-main fix follows that same section. Any other branch falls back to direct merge (step 6).
 
 ### 3. Submit the merge request
 
@@ -374,7 +374,7 @@ The outcome arrives from either the submit call (terminal at submit time) or the
   - CAS retry limit — main was moving too fast (rare at normal concurrency). Wait a moment and retry.
   - `.task/` contamination detected — check that `.task/` isn't committed on your branch.
   - No commits beyond the recorded creation point — there is nothing on the branch to merge, and the orchestrator did not check whether earlier work landed: a task whose merge landed and was later re-dispatched or rebased reads the same way. Run the [canonical ancestry check](#canonical-ancestry-check)'s exact-subject marker search first. If it finds the merge, treat the outcome as `already_merged`. If it comes back empty, the task's work was never committed on this branch: do not mark the task done; commit the work, then resubmit.
-  - Needs rebase — a `reason` starting with the needs-rebase prefix (`orchestrator/src/orchestrator/merge_lane/worker.py::NEEDS_REBASE_REASON_PREFIX`) means your branch was bounced at conflict-graph time against the frozen-prefix tip, before any verify slot was consumed: either the mechanical rebase hit a real conflict, or the branch was bounced more than `MERGE_BOUNCE_CAP` times. Fix the conflict against current main in your worktree and resubmit. A **clean** auto-rebase produces no outcome at all: the request stays live (`queued`) with its aging priority (`merge_first_enqueued_at`) unchanged — keep polling.
+  - Needs rebase — a `reason` starting with the needs-rebase prefix (`orchestrator/src/orchestrator/merge_lane/worker.py::NEEDS_REBASE_REASON_PREFIX`) means your branch was bounced at conflict-graph time against the frozen-prefix tip, before any verify slot was consumed: either the mechanical rebase hit a real conflict, or the branch was bounced more than `merge_pool.bounce_cap` times (default 20). Fix the conflict against current main in your worktree and resubmit. A **clean** auto-rebase produces no outcome at all: the request stays live (`queued`) with its aging priority (`merge_first_enqueued_at`) unchanged — keep polling.
 
 **`error`** — The merge worker encountered an unexpected error (surfaces from the submit call only; `merge_status` collapses this into `blocked`). Treat it the same as `blocked`: read any `failure_diagnostic` or `reason` field, fix the underlying problem, and resubmit.
 
@@ -418,6 +418,8 @@ Separately — if you're holding a `coalesce-*` train id from a `superseded` res
 
 **This fallback is ONLY for orchestrator down/congested — NEVER a response to an epistemic `merge_status` answer.**
 
+**Never for a docs-only branch** (every path it changes is a docs file): keep the branch and resubmit once the escalation MCP answers, since docs reach main only through the merge queue (CLAUDE.md §"Working in the main checkout"). A red-main fix follows that same section.
+
 If the escalation MCP is down (orchestrator not running), merge directly. There's no queue to race with.
 
 ```bash
@@ -439,7 +441,7 @@ After a successful direct merge:
 | Situation | Action |
 |-----------|--------|
 | Orchestrator running | Submit via `merge_request(wait_secs=100, verified_green=...)` — `True` only when verification actually passed, `False` otherwise — then poll `merge_status` |
-| Orchestrator not running | Direct `git merge --no-ff` |
+| Orchestrator not running | Docs-only branch: keep it, resubmit once the escalation MCP answers. Red-main fix: CLAUDE.md §"Working in the main checkout". Any other branch: direct `git merge --no-ff` |
 | Submit returns `queued` or `attached` | Durable intent confirmed; poll the handle `poll_by` names (`request_id` for `queued` and the `poll_by=="request_id"` arm; `task_id`/`branch` when `attached` discloses them) with 15 s→60 s backoff (realise each wait per [Waiting between polls](#waiting-between-polls)) |
 | `merge_status` returns an epistemic state | Switch on `reason` per [the shared reason switch](../_shared/merge-status-reasons.md#the-switch), never on ancestry exit codes. `prior_run_terminal` → report `last_outcome` and stop; resubmit only on a task_id-confirmed `never_submitted` with nothing queued for the branch. `poll_by == "branch"` arm: it is that arm's live state — keep polling to the 20-min ceiling — except `landing_unattributable`, which exits at once to verify. Never direct-merge in response to one. |
 | Terminal state arrived on an unscoped arm (`poll_by` `"branch"` or `"task_id"`) | Unconfirmed — a branch- or task-keyed poll can match a *prior* round's record on the same reused branch/task_id. A `done` with `kind: "found_on_main"` is git-authoritative — accept directly. Otherwise accept `done` only when the canonical ancestry check says landed (rc=0, or rc=128 with a merge-marker hit); re-check `get_merge_queue()` before acting on a `conflict`/`blocked`/`abandoned`. |
@@ -460,7 +462,7 @@ The orchestrator's merge queue uses a **two-layer pipeline** to separate fast co
 The unfrozen suffix (the lane buffers in `MergeIntake`) holds items that are queued but not yet verifying. The **conflict graph** (`suffix_conflict_graph`) tracks footprint overlaps between suffix items. At each recompute cycle (`recompute_suffix_conflict_graph()`), the queue detects textual conflicts and:
 
 - **Bounces the younger conflicting suffix item** (`MergeIntake.bounce_conflicting_suffix_items`) — graph-time, disk-free, before any verify slot is consumed or `_merge-*` worktree is created.
-- Attempts a **mechanical speculative rebase** first: if clean, the item is re-queued with work preserved and `merge_first_enqueued_at` unchanged; if a real conflict is found, the bounce escalates; if the cap (`MERGE_BOUNCE_CAP=3`) is hit, the 1688 thrash-backstop triggers → blocked without further rebase.
+- Attempts a **mechanical speculative rebase** first: if clean, the item is re-queued with work preserved and `merge_first_enqueued_at` unchanged; if a real conflict is found, the bounce escalates; if the cap (`merge_pool.bounce_cap`, default 20, read at each bounce) is hit, the 1688 thrash-backstop triggers → blocked without further rebase.
 
 Reordering within the suffix is always disk-free (only recomputes the merge-tree for the affected suffix items, never touches in-flight verify state).
 
@@ -477,7 +479,9 @@ Dispatch-time detector: `verify_base_divergences()` → `()` unless a real verif
 
 ### Conflict-clique aging order and disjoint throughput bypass
 
-Within a footprint conflict clique, items are ordered by **age of first submission** (`_aging_key = (merge_first_enqueued_at, request_id)`). The oldest first-submission wins — preserving the most expensive work. `merge_first_enqueued_at` is persisted write-once in task metadata and survives orchestrator restarts (falls back to `enqueued_at` for legacy entries).
+The pick order follows `merge_pool.order`. This section describes `arrival`, the default; under `priority` each lane is taken by task priority (`task_priority.order_key`) and the same-files rule below does not apply (`orchestrator/src/orchestrator/merge_lane/pool_order.py::pick_next`).
+
+Within a footprint conflict clique, items are ordered by **age of first submission** (`aging_key = (merge_first_enqueued_at, request_id)`). The oldest first-submission wins — preserving the most expensive work. `merge_first_enqueued_at` is persisted write-once in task metadata and survives orchestrator restarts (falls back to `enqueued_at` for legacy entries).
 
 Items whose footprint is **disjoint from everything ahead** bypass out-of-order for throughput — a disjoint item never waits behind a blocked clique.
 

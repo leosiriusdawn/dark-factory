@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import enum
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
@@ -39,6 +42,7 @@ from shared.task_transitions import (
 )
 
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify_categories import FailureCategory
 
@@ -55,9 +59,11 @@ __all__ = [
     "StewardBudgetExhausted",
     "classify_failure",
     "StewardInterrupted",
+    "StewardL0",
     "StewardOutcome",
     "StewardReescalatedL1",
     "StewardResolved",
+    "StewardShadowSink",
     "StewardTerminalDecision",
     "StewardWait",
     "TerminalReport",
@@ -322,6 +328,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         PoolFrozen,
         ProbeSpawnError,
         SessionBudgetExhausted,
+        SlotAlreadySettled,
     )
 
     from orchestrator.branch_stack import RestackBlocked, RestackConflict
@@ -351,6 +358,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.queued_work_launch import QueuedWorkStartAbandoned
     from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
@@ -705,6 +713,17 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             block_class=BlockClass.AGENT_FAILURE,
             requeue_cause=RequeueCause.RESTACK_CONFLICT,
         ),
+        # A start on queued work abandoned before its first agent (task 12589,
+        # PRD 5.5): the task never ran, so the requeue counts toward nothing.
+        QueuedWorkStartAbandoned: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=False,
+            reason_prefix='queued_work_start_abandoned',
+            block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.QUEUED_WORK_START_ABANDONED,
+        ),
         RestackBlocked: BlockDisposition(
             category=FailureCategory.NONE,
             escalate_to_human=True,
@@ -848,6 +867,16 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Illegal usage-gate transition',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # A second verdict asked of one attempt's slot (S20 η): a caller bug
+        # in the cap-retry executor, so it mirrors IllegalTransitionError.
+        SlotAlreadySettled: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Usage-gate slot observed twice',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # advance_main's WIP-parking safety mechanism (task 2556) — both are
@@ -1095,10 +1124,65 @@ class ShadowPhaseSink(Protocol):
 
     The workflow reports each raw ``prev -> new`` move, self-moves included,
     and applies no shadow policy: which moves are phase edges is the
-    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    listener's decision (``orchestrator/shadow_open_policy.py::phase_edges``).
     """
 
     def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...
+
+
+@dataclass(frozen=True)
+class StewardL0:
+    """One L0 production's steward is about to hand its agent, as the steward shadow hears it.
+
+    ``lineage_id`` names the ``TaskSteward`` instance (one per instance), so
+    the shadow can carry a session across that instance's L0s. ``task`` and
+    ``escalation`` are read-only copies taken at the handling, so a later
+    mutation of either record never reaches the shadow.
+    ``pending_escalations`` is every pending escalation of the task as
+    production read it at the handling, the handled L0 included. Production
+    briefs its first dispatch from it, and the shadow arm every dispatch; a
+    production cap-retry rebuild re-reads the live queue instead.
+    """
+
+    lineage_id: str
+    task_id: str
+    task: Mapping
+    escalation: Mapping
+    escalation_id: str
+    worktree: Path
+    production_mode: StewardSessionMode
+    pending_escalations: tuple[Mapping, ...]
+
+    def __post_init__(self) -> None:
+        for name in ('lineage_id', 'task_id', 'escalation_id'):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f'StewardL0: {name} must be non-blank (got {value!r})')
+        object.__setattr__(self, 'task', MappingProxyType(copy.deepcopy(dict(self.task))))
+        object.__setattr__(
+            self, 'escalation', MappingProxyType(copy.deepcopy(dict(self.escalation))),
+        )
+        object.__setattr__(self, 'pending_escalations', tuple(
+            MappingProxyType(copy.deepcopy(dict(record)))
+            for record in self.pending_escalations
+        ))
+
+
+class StewardShadowSink(Protocol):
+    """Who hears production's steward work, for the steward shadow shape (task 5820).
+
+    Every method returns at once and never raises: the steward calls them on
+    its own handling path, and the shadow must never change what production
+    does.
+    """
+
+    def notify_steward_l0(self, l0: StewardL0) -> None: ...
+
+    def notify_steward_concluded(
+        self, lineage_id: str, escalation_id: str, outcome: StewardOutcome,
+    ) -> None: ...
+
+    def notify_steward_ended(self, lineage_id: str) -> None: ...
 
 
 # WorkflowState -> TaskStatus projection consumed by WorkflowStateMachine.transition.

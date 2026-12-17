@@ -247,6 +247,16 @@ def _past(threshold_secs: float) -> float:
 
 @pytest.mark.asyncio
 class TestAStalledSlotWithALiveClaimant:
+    async def test_the_filed_stall_names_its_real_task(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+
+        await rig.detector.run_pass()
+
+        [l1] = rig.pending()
+        assert l1.task_id == STALL_SENTINEL
+        assert l1.target_task_id == TID
+
     async def test_the_claimant_is_live_and_the_stall_is_still_filed(self, rig):
         rig.enter_escalated()
         now = rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))

@@ -101,15 +101,15 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 from shared.task_statuses import TaskStatus
 
+from fused_memory.recon_state.standing_decision_constants import (
+    MEM0_KIND_INVESTIGATION_OUTCOME,
+)
 from fused_memory.reconciliation.flag_identity import (
     FamilyMatch,
     FlagTypeFamily,
     parse_flag_subject,
 )
 from fused_memory.reconciliation.flag_shape import contains_any_casefolded
-from fused_memory.reconciliation.standing_decision_constants import (
-    MEM0_KIND_INVESTIGATION_OUTCOME,
-)
 
 # The scroll-row text reader, IMPORTED rather than re-spelled: it reads the
 # canonical raw-payload key fallback through
@@ -577,7 +577,7 @@ def preservation_mem0_filters(task_id: str) -> dict[str, Any]:
 
     Channel 1's recall rests on writers stamping ``metadata.task_id``; the
     schema they are taught is
-    ``reconciliation/recon_self_model.py::render_investigation_outcome_section``.
+    ``recon_state/recon_self_model.py::render_investigation_outcome_section``.
 
     Pure, sync, no I/O.
     """

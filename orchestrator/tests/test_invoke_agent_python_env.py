@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
@@ -134,7 +134,7 @@ async def test_child_inherits_no_python_env_selection(agent_child, tmp_path, spa
             backend=spawn_path.backend,
             model=spawn_path.model,
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             sandbox_modules=spawn_path.sandbox_modules,
             timeout_seconds=30,
         )

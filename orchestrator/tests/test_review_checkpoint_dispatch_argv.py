@@ -1,5 +1,5 @@
 """The deep reviewer's dispatch argv denies the uncalled built-ins and follows
-config.strict_mcp_config (task 10451)."""
+config.strict_mcp_config (task 10451) and config.claude_md_in_system_prompt (task 10454)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ from orchestrator.verify import VerifyResult
 pytestmark = pytest.mark.medium
 
 
-def _make_checkpoint(*, strict_mcp_config: bool, project_root: Path) -> ReviewCheckpoint:
+def _make_checkpoint(
+    *, strict_mcp_config: bool, project_root: Path,
+    claude_md_in_system_prompt: list[str] | None = None,
+) -> ReviewCheckpoint:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = project_root
     config.review.reports_dir = Path('reports')
@@ -33,6 +36,7 @@ def _make_checkpoint(*, strict_mcp_config: bool, project_root: Path) -> ReviewCh
     config.escalation.host = 'localhost'
     config.escalation.port = 9999
     config.strict_mcp_config = strict_mcp_config
+    config.claude_md_in_system_prompt = claude_md_in_system_prompt or []
     stamp_stock_routing_config(config)
 
     mcp = MagicMock()
@@ -43,9 +47,7 @@ def _make_checkpoint(*, strict_mcp_config: bool, project_root: Path) -> ReviewCh
     return checkpoint
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('strict', [True, False])
-async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
+def _patch_dispatch(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     mock_invoke = AsyncMock(return_value=AgentResult(
         success=True, output='', subtype='success',
         structured_output={'findings': [], 'summary': 'all good'},
@@ -57,6 +59,13 @@ async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
             passed=True, summary='OK', test_output='', lint_output='', type_output='',
         )),
     )
+    return mock_invoke
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('strict', [True, False])
+async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
+    mock_invoke = _patch_dispatch(monkeypatch)
 
     with review_scratch_root('review-dispatch-argv-') as project_root:
         await _make_checkpoint(strict_mcp_config=strict, project_root=project_root).run_focused()
@@ -64,3 +73,19 @@ async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
     argv = claude_argv(mock_invoke.call_args.kwargs)
     assert_uncalled_builtins_denied(argv, 'deep_reviewer')
     assert ('--strict-mcp-config' in argv) is strict
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('listed', 'expected'), [(['deep_reviewer'], True), ([], False)], ids=['on', 'off'],
+)
+async def test_deep_reviewer_dispatch_forwards_the_claude_md_switch(monkeypatch, listed, expected):
+    mock_invoke = _patch_dispatch(monkeypatch)
+
+    with review_scratch_root('review-dispatch-argv-') as project_root:
+        await _make_checkpoint(
+            strict_mcp_config=False, project_root=project_root,
+            claude_md_in_system_prompt=listed,
+        ).run_focused()
+
+    assert mock_invoke.call_args.kwargs['claude_md_in_system_prompt'] is expected

@@ -25,6 +25,9 @@ Covers:
 - is_ttl_override_fact: pure classifier — True iff BOTH the "priority
   override" phrase AND a "TTL" token are present (either order,
   separator-tolerant).
+- asserts_override_absence: pure classifier — True iff the fact reports that
+  an override was cleared, ended or is absent; such a fact is never a sweep
+  candidate.
 - select_stale_priority_override_edges: pure decision core — selects edges
   whose task is absent from the live override map, or whose TTL edge's live
   ttl_until has elapsed.
@@ -54,6 +57,7 @@ from fused_memory.backends.graphiti_client import (
 from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
+    asserts_override_absence,
     extract_priority_override_task_id,
     flatten_dedup_edges,
     is_ttl_override_fact,
@@ -207,6 +211,48 @@ def _ttl_edge(uuid: str = 'edge-ttl-4940') -> dict:
     }
 
 
+# The exact phrasings the pre-task-3853 override audit wrote on a clear, then
+# LLM paraphrases of the same event as Graphiti extraction renders them.
+_OVERRIDE_ABSENCE_FACTS = (
+    'Cleared all priority override(s) for task 4880',
+    'Cleared boost_tier priority override(s) for task 4880',
+    'The priority override for task 4880 was cleared.',
+    'Task 4880 no longer has a priority override.',
+    "Task 4880's priority override expired.",
+    'The priority override for task 4880 was removed.',
+    'Task 4880 is not pinned; its priority override is absent.',
+)
+
+# Live reify specimen: edge 0d3eb1e7, from episode 'Cleared all priority
+# override(s) for task 4880'; the over-match was filed as task 4074.
+_REIFY_CLEARED_SPECIMEN = 'All priority overrides for task 4880 have been cleared.'
+
+_OVERRIDE_STATE_FACTS = (
+    "Set priority override for task 5166: {'boost_tier': 'high'}",
+    'Task 4079 priority override pin order 3',
+    'Task 4940 priority override with a TTL of 3600s',
+)
+
+
+class TestAssertsOverrideAbsence:
+    """asserts_override_absence(fact) is True iff *fact* reports that an
+    override was cleared, ended or is absent. Such a fact stays true once the
+    task leaves the live overrides table, so the sweep's absence arm would
+    retire a correct record if it were ever a candidate.
+    """
+
+    @pytest.mark.parametrize('fact', (*_OVERRIDE_ABSENCE_FACTS, _REIFY_CLEARED_SPECIMEN))
+    def test_clear_and_absence_phrasings_are_recognised(self, fact):
+        assert asserts_override_absence(fact) is True
+
+    @pytest.mark.parametrize('fact', _OVERRIDE_STATE_FACTS)
+    def test_state_asserting_facts_are_not_absence(self, fact):
+        assert asserts_override_absence(fact) is False
+
+    def test_empty_fact_is_not_absence(self):
+        assert asserts_override_absence('') is False
+
+
 class TestExtractPriorityOverrideTaskId:
     """extract_priority_override_task_id(fact) returns the single subject
     task_id a priority-override edge asserts, or None.
@@ -321,6 +367,15 @@ class TestExtractPriorityOverrideTaskId:
             )
             == 5166
         )
+
+    @pytest.mark.parametrize(
+        'fact', (*_OVERRIDE_ABSENCE_FACTS, _REIFY_CLEARED_SPECIMEN),
+    )
+    def test_override_absence_fact_has_no_subject(self, fact):
+        """A fact reporting the override is gone asserts no override, so it
+        has no subject and is never a candidate. The plural reify specimen
+        stays None even if the gate is ever widened to 'overrides'."""
+        assert extract_priority_override_task_id(fact) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -446,6 +501,20 @@ class TestSelectStalePriorityOverrideEdges:
         result = select_stale_priority_override_edges([edge], {}, now=_NOW)
         assert len(result) == 1
         assert result[0]['uuid'] == 'edge-carries-uuid'
+
+    def test_absence_retires_the_state_fact_but_never_the_clear_fact(self):
+        """With task 5166 absent from the live map, its 'Set' edge is stale,
+        while the edge reporting the clear is exactly what absence confirms."""
+        set_edge = _boost_edge()
+        cleared_edge = {
+            'uuid': 'edge-cleared-5166',
+            'fact': 'Cleared all priority override(s) for task 5166',
+            'name': '',
+        }
+        result = select_stale_priority_override_edges(
+            [cleared_edge, set_edge], {}, now=_NOW,
+        )
+        assert result == [set_edge]
 
 
 # --------------------------------------------------------------------------- #
@@ -639,6 +708,43 @@ class TestSweepStalePriorityOverrideEdgesCore:
             'Expected both priority-override edges counted as candidates, exactly '
             f'the one stale edge selected+invalidated, got stats={stats!r}'
         )
+
+    @pytest.mark.asyncio
+    async def test_clear_facts_are_neither_candidates_nor_invalidated(self):
+        """A Set edge, a verbatim Cleared edge and a paraphrased cleared edge,
+        all for task 5166, with no live overrides: only the Set edge is a
+        candidate, and only it is invalidated."""
+        memory_service = _make_memory_service()
+        set_edge = _boost_edge(uuid='edge-set')
+        verbatim_cleared = {
+            'uuid': 'edge-cleared-verbatim',
+            'fact': 'Cleared all priority override(s) for task 5166',
+            'name': '',
+        }
+        paraphrased_cleared = {
+            'uuid': 'edge-cleared-paraphrase',
+            'fact': 'The priority override for task 5166 was cleared.',
+            'name': '',
+        }
+        memory_service.enumerate_valid_edges = AsyncMock(
+            return_value=(
+                {'entity-a': [set_edge, verbatim_cleared, paraphrased_cleared]},
+                complete_paged_read(rows_seen=3),
+            ),
+        )
+        read_live = AsyncMock(return_value={})
+
+        stats = await sweep_stale_priority_override_edges(
+            memory_service, 'test_project', '/tmp/reify',
+            run_id='run-1', read_live=read_live, now=_NOW,
+        )
+
+        memory_service.update_edge.assert_awaited_once()
+        assert memory_service.update_edge.await_args.args[0] == 'edge-set'
+        assert stats['scanned'] == 3
+        assert stats['candidate_edges'] == 1
+        assert stats['stale_selected'] == 1
+        assert stats['invalidated'] == 1
 
 
 def _boost_fact_edge(uuid: str, task_id: int) -> dict:

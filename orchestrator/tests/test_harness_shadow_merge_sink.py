@@ -29,10 +29,7 @@ async def _worker_kwargs(
     monkeypatch.setattr(harness_mod, 'build_shadow_coordinator', lambda *a, **k: coordinator)
     worker_cls = MagicMock()
     monkeypatch.setattr('orchestrator.merge_lane.worker.SpeculativeMergeWorker', worker_cls)
-    harness._build_lifecycle_registry()
-    assert harness._lifecycle is not None
-
-    for service in harness._lifecycle.services:
+    for service in harness.lifecycle_services():
         if service.name in ('shadow-eval', 'merge-worker'):
             assert isinstance(service, ManagedService)
             await service.start()

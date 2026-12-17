@@ -27,6 +27,7 @@ from _merge_lane_fakes import (
     hangs_until,
     lane_scene_config,
     lane_state,
+    lane_timing,
     main_health_probe_spawned,
     make_lane,
     merge_through_lane,
@@ -36,8 +37,9 @@ from _merge_lane_fakes import (
     running_lane,
     times_out,
 )
+from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -49,7 +51,10 @@ from _orch_helpers import (
 )
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
+from _scene_git import gitops_task_branch
 from _verify_result_doubles import fake_verify_result, real_verify_result
+from shared import project_layout
+from shared.project_layout import verify_logs_dir
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
@@ -84,6 +89,7 @@ from orchestrator.merge_lane.types import (
     RemergeReason,
     TerminalOutcomeRecord,
 )
+from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
     verify_hit_enospc,
@@ -113,6 +119,8 @@ from orchestrator.merge_lane.worker import (
     _is_speculation_race,
     item_merge_wt,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
@@ -238,9 +246,9 @@ def _mock_verify_pass(*, failing_test_ids: frozenset[str] | None = None):
 class TestCasUpdateRef:
     async def test_advance_main_with_expected(self, git_ops: GitOps):
         """CAS succeeds when expected_main matches actual main."""
-        worktree = (await git_ops.create_worktree('cas-ok')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cas-ok', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'cas-ok')
         assert result.success
@@ -264,9 +272,9 @@ class TestCasUpdateRef:
         the new main, advance_main cannot make the commit a descendant, so
         it returns 'not_descendant' before reaching the CAS step.
         """
-        worktree = (await git_ops.create_worktree('cas-fail')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cas-fail', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'cas-fail')
         assert result.success
@@ -291,9 +299,9 @@ class TestCasUpdateRef:
 
     async def test_advance_main_none_expected(self, git_ops: GitOps):
         """Backward compat: no expected_main → unconditional update-ref."""
-        worktree = (await git_ops.create_worktree('cas-none')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cas-none', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'cas-none')
         assert result.success
@@ -320,10 +328,14 @@ class TestCheckPlanTargetsInTree:
         self, git_ops: GitOps,
     ):
         """Plan targets that exist in the merge commit → empty missing list."""
-        worktree = (await git_ops.create_worktree('plan-all-present')).path
-        (worktree / 'alpha.py').write_text('alpha = 1\n')
-        (worktree / 'beta.py').write_text('beta = 2\n')
-        await git_ops.commit(worktree, 'Add files')
+        worktree = await _make_branch_with_files(
+            git_ops, 'plan-all-present',
+            {
+                'alpha.py': 'alpha = 1\n',
+                'beta.py': 'beta = 2\n',
+            },
+            'Add files',
+        )
 
         artifacts = TaskArtifacts(worktree)
         artifacts.init('t1', 'T1', 'desc')
@@ -358,9 +370,9 @@ class TestCheckPlanTargetsInTree:
         task) are a different class of problem and are out of scope for
         the merge-time drop-guard; catching them belongs to review/verify.
         """
-        worktree = (await git_ops.create_worktree('plan-one-missing')).path
-        (worktree / 'present.py').write_text('present = 1\n')
-        await git_ops.commit(worktree, 'Add present only')
+        worktree = await _make_branch_with_files(
+            git_ops, 'plan-one-missing', {'present.py': 'present = 1\n'}, 'Add present only',
+        )
 
         artifacts = TaskArtifacts(worktree)
         artifacts.init('t2', 'T2', 'desc')
@@ -555,9 +567,9 @@ class TestCheckPlanTargetsInTree:
         self, git_ops: GitOps,
     ):
         """No plan.json (architect never ran) → empty missing list."""
-        worktree = (await git_ops.create_worktree('no-plan')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'no-plan', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         # Deliberately NOT creating .task/plan.json
         merge_result = await git_ops.merge_to_main(worktree, 'no-plan')
@@ -624,9 +636,9 @@ class TestCheckPlanTargetsInTree:
         )
 
         # ── Sub-case 2: dropped is empty → no WARNING ──────────────────────
-        worktree2 = (await git_ops.create_worktree('struct-warn-empty')).path
-        (worktree2 / 'present.py').write_text('p = 1\n')
-        await git_ops.commit(worktree2, 'Add present.py')
+        worktree2 = await _make_branch_with_files(
+            git_ops, 'struct-warn-empty', {'present.py': 'p = 1\n'}, 'Add present.py',
+        )
 
         merge_result2 = await git_ops.merge_to_main(worktree2, 'struct-warn-empty')
         assert merge_result2.success
@@ -666,11 +678,15 @@ class TestCheckPlanTargetsInTree:
         merge commit directly — plan['files'] is no longer consulted —
         so gitignored entries cannot reach the dropped list.
         """
-        worktree = (await git_ops.create_worktree('drop-guard-gitignore')).path
         # Add a real file plus a .gitignore that excludes the planned-but-generated path.
-        (worktree / '.gitignore').write_text('generated/\n')
-        (worktree / 'real.py').write_text('real = 1\n')
-        await git_ops.commit(worktree, 'Add real.py + .gitignore')
+        worktree = await _make_branch_with_files(
+            git_ops, 'drop-guard-gitignore',
+            {
+                '.gitignore': 'generated/\n',
+                'real.py': 'real = 1\n',
+            },
+            'Add real.py + .gitignore',
+        )
 
         # Plan lists a gitignored path AND a structured step — under the OLD
         # heuristic this would skip the narrow-against-task-HEAD filter and
@@ -855,9 +871,9 @@ class TestCheckPlanTargetsInTree:
         )
 
         # Victim forks here carrying old/ast.rs, and only adds unrelated.py.
-        worktree = (await git_ops.create_worktree('sibling-move')).path
-        (worktree / 'unrelated.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Victim: add unrelated.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'sibling-move', {'unrelated.py': 'x = 1\n'}, 'Victim: add unrelated.py',
+        )
         rc, task_head_out, _ = await _run(
             ['git', 'rev-parse', 'HEAD'], cwd=worktree,
         )
@@ -1100,9 +1116,9 @@ class TestClassifyBranchPresence:
 
         # Merge a branch into main so a 'Merge task/am-marker into main' marker
         # exists, then remove the worktree + branch ref so only the marker is left.
-        worktree = (await git_ops.create_worktree('am-marker')).path
-        (worktree / 'm.py').write_text('m = 1\n')
-        await git_ops.commit(worktree, 'Add m')
+        worktree = await _make_branch_with_files(
+            git_ops, 'am-marker', {'m.py': 'm = 1\n'}, 'Add m',
+        )
         result = await git_ops.merge_to_main(worktree, 'am-marker')
         assert result.success
         assert result.merge_commit is not None
@@ -1225,9 +1241,9 @@ class TestClassifyBranchPresence:
         event_store = EventStore(db_path=db_path, run_id='test-run')
 
         # Create, merge, advance, and clean up task/cp-m1
-        worktree = (await git_ops.create_worktree('cp-m1')).path
-        (worktree / 'cpm.py').write_text('cpm = 1\n')
-        await git_ops.commit(worktree, 'Add cpm')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cp-m1', {'cpm.py': 'cpm = 1\n'}, 'Add cpm',
+        )
         result = await git_ops.merge_to_main(worktree, 'cp-m1')
         assert result.success
         assert result.merge_commit is not None
@@ -1276,9 +1292,9 @@ class TestClassifyBranchPresence:
         event_store = EventStore(db_path=db_path, run_id='test-run')
 
         # Create worktree + commit a file → HEAD carries commits beyond main
-        wt = (await git_ops.create_worktree('ghost')).path
-        (wt / 'ghost_work.py').write_text('ghost = True\n')
-        await git_ops.commit(wt, 'Add ghost work file')
+        wt = await _make_branch_with_files(
+            git_ops, 'ghost', {'ghost_work.py': 'ghost = True\n'}, 'Add ghost work file',
+        )
 
         # Detach HEAD and delete the ref — mimics the ref-absent scenario
         await _run(['git', 'checkout', '--detach'], cwd=wt)
@@ -1365,9 +1381,9 @@ class TestMergeLaneSingleRequest:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
         """Submit a merge request → the lane merges → file appears on main."""
-        worktree = (await git_ops.create_worktree('queue-basic')).path
-        (worktree / 'queued.py').write_text('queued = True\n')
-        await git_ops.commit(worktree, 'Add queued file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'queue-basic', {'queued.py': 'queued = True\n'}, 'Add queued file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = make_lane(git_ops, queue)
@@ -1394,10 +1410,14 @@ class TestMergeLaneSingleRequest:
         test is awkward, so we mock the detector to simulate the drop
         and verify the lane's handling (reason text, no advance).
         """
-        worktree = (await git_ops.create_worktree('drop-guard-task')).path
-        (worktree / 'kept.py').write_text('kept = True\n')
-        (worktree / 'dropped.py').write_text('dropped = True\n')
-        await git_ops.commit(worktree, 'Add kept + dropped')
+        worktree = await _make_branch_with_files(
+            git_ops, 'drop-guard-task',
+            {
+                'kept.py': 'kept = True\n',
+                'dropped.py': 'dropped = True\n',
+            },
+            'Add kept + dropped',
+        )
 
         artifacts = TaskArtifacts(worktree)
         artifacts.init('drop-guard', 'Drop guard', 'desc')
@@ -1507,9 +1527,9 @@ class TestMergeLaneSingleRequest:
         which is NOT an ancestor of main, so it proceeds to merge instead of
         returning 'already_merged'.
         """
-        wt = (await git_ops.create_worktree('snap-already-merged')).path
-        (wt / 'snap_am.py').write_text('snap = 1\n')
-        await git_ops.commit(wt, 'Add snap_am.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'snap-already-merged', {'snap_am.py': 'snap = 1\n'}, 'Add snap_am.py',
+        )
 
         # Capture SNAP (the branch tip that was merged)
         rc, snap_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
@@ -1570,9 +1590,9 @@ class TestMergeLaneSingleRequest:
 
         MUST STILL PASS after step-12.
         """
-        wt = (await git_ops.create_worktree('snap-backcompat-none')).path
-        (wt / 'snap_bc.py').write_text('bc = 1\n')
-        await git_ops.commit(wt, 'Add snap_bc.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'snap-backcompat-none', {'snap_bc.py': 'bc = 1\n'}, 'Add snap_bc.py',
+        )
 
         # snapshot_tip=None — the check should use worktree HEAD
         # HEAD is a non-ancestor of main (branch not yet merged) → proceed to merge
@@ -1647,9 +1667,9 @@ class TestMergeLaneSingleRequest:
         the merge_to_main double-prefixes the ref → git-merge fails → status != done.
         GREEN after step-6: merge_to_main resolves via the same canonical resolver.
         """
-        worktree = (await git_ops.create_worktree('queue-prefixed')).path
-        (worktree / 'prefixed.py').write_text('prefixed = True\n')
-        await git_ops.commit(worktree, 'Add prefixed file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'queue-prefixed', {'prefixed.py': 'prefixed = True\n'}, 'Add prefixed file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = make_lane(git_ops, queue)
@@ -1680,9 +1700,13 @@ class TestMergeLaneSingleRequest:
         the branch-presence classifier so the worktree-HEAD fallback fires.
         """
         # Create worktree + commit a file → HEAD carries commits beyond main
-        wt = (await git_ops.create_worktree('orphan-merge-test')).path
-        (wt / 'orphan_landing.py').write_text('landed = True\n')
-        await git_ops.commit(wt, 'Add orphan_landing.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'orphan-merge-test',
+            {
+                'orphan_landing.py': 'landed = True\n',
+            },
+            'Add orphan_landing.py',
+        )
 
         # Detach HEAD and delete the branch ref — work sits in the worktree
         await _run(['git', 'checkout', '--detach'], cwd=wt)
@@ -1830,12 +1854,12 @@ class TestBuildMergeFailureDiagnostic:
         same ref).  With the resolver in place, 'task/X' is found directly
         and never double-prefixed.
         """
-        worktree = (await git_ops.create_worktree('diag-prefixed')).path
-        (worktree / 'diag.py').write_text('diag = 1\n')
-        await git_ops.commit(worktree, 'Add diag')
+        worktree = await _make_branch_with_files(
+            git_ops, 'diag-prefixed', {'diag.py': 'diag = 1\n'}, 'Add diag',
+        )
 
         expected_sha = await git_ops.resolve_branch_sha('task/diag-prefixed')
-        assert expected_sha is not None, 'task/diag-prefixed must exist after create_worktree'
+        assert expected_sha is not None, 'task/diag-prefixed must exist after the scene branch is built'
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -1868,10 +1892,23 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await _make_branch_with_files(
+        git_ops, branch_name, {filename: content}, f'Add {filename}',
+    )
+
+
+async def _make_branch_with_files(
+    git_ops: GitOps,
+    branch_name: str,
+    files: Mapping[str, str],
+    message: str,
+) -> Path:
+    """Create *git_ops*'s worktree branch holding one commit of *files*; return its path.
+
+    The scene GitOps.create_worktree plus commit would build; tests whose
+    claim is create_worktree or commit call them.
+    """
+    return await gitops_task_branch(git_ops, branch_name, files, message)
 
 
 def _cap_is_full(cap: asyncio.Semaphore, bound: int = 1) -> bool:
@@ -2251,15 +2288,14 @@ class TestSpeculativeMergeWorker:
             git_ops, 'cfl-n', 'file_cfl_n.py', 'cfl_n = 1\n',
         )
 
-        # Create N+1 worktree from current main, then advance main via
+        # Create N+1 branch from current main, then advance main via
         # a direct commit to cause a conflict on the same file.
-        wt_n1 = (await git_ops.create_worktree('cfl-n1')).path
-        # Write conflicting content to README.md in both main and wt_n1
+        wt_n1 = await _make_branch_with_files(
+            git_ops, 'cfl-n1', {'README.md': '# N+1 conflict\n'}, 'N+1 conflicting change',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main conflict\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main side change'], cwd=git_ops.project_root)
-        (wt_n1 / 'README.md').write_text('# N+1 conflict\n')
-        await git_ops.commit(wt_n1, 'N+1 conflicting change')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
@@ -2383,9 +2419,9 @@ class TestSpeculativeMergeWorker:
             git_ops, 'am-n', 'file_am_n.py', 'am_n = 1\n',
         )
         # Create N+1 as already-merged: merge it first, then submit it
-        wt_n1 = (await git_ops.create_worktree('am-n1')).path
-        (wt_n1 / 'file_am_n1.py').write_text('am_n1 = 2\n')
-        await git_ops.commit(wt_n1, 'N+1 file')
+        wt_n1 = await _make_branch_with_files(
+            git_ops, 'am-n1', {'file_am_n1.py': 'am_n1 = 2\n'}, 'N+1 file',
+        )
         result = await git_ops.merge_to_main(wt_n1, 'am-n1')
         assert result.success
         assert result.merge_commit is not None
@@ -2396,24 +2432,21 @@ class TestSpeculativeMergeWorker:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
+        try:
+            lane_run = LaneRun(worker_task)
+            req_n = _make_request('am-n', 'am-n', wt_n, config)
+            req_n1 = _make_request('am-n1', 'am-n1', wt_n1, config)
+            await queue.put(req_n)
+            await queue.put(req_n1)
 
-        req_n = _make_request('am-n', 'am-n', wt_n, config)
-        req_n1 = _make_request('am-n1', 'am-n1', wt_n1, config)
-        await queue.put(req_n)
-        await queue.put(req_n1)
+            outcome_n = await lane_run.outcome(req_n, timeout=None)
+            outcome_n1 = await lane_run.outcome(req_n1, timeout=None)
 
-        outcome_n = await wait_responsive(
-            req_n.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='am-n: MergeOutcome',
-        )
-        outcome_n1 = await wait_responsive(
-            req_n1.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='am-n1: MergeOutcome',
-        )
-
-        assert outcome_n.status == 'done', f'N: {outcome_n}'
-        assert outcome_n1.status == 'already_merged', f'N+1: {outcome_n1}'
-
-        await worker.stop()
-        await worker_task
+            assert outcome_n.status == 'done', f'N: {outcome_n}'
+            assert outcome_n1.status == 'already_merged', f'N+1: {outcome_n1}'
+        finally:
+            await worker.stop()
+            await worker_task
 
     async def test_unknown_branch_emits_terminal_merge_attempt(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
@@ -3549,9 +3582,9 @@ class TestSpeculativeMergeWorker:
             git_ops, 'sphase-n', 'sphase_n.py', 'sphase_n = 1\n',
         )
         # Create N+1 as already-merged: merge it first, then submit it
-        wt_n1 = (await git_ops.create_worktree('sphase-n1')).path
-        (wt_n1 / 'sphase_n1.py').write_text('sphase_n1 = 2\n')
-        await git_ops.commit(wt_n1, 'Add sphase_n1.py')
+        wt_n1 = await _make_branch_with_files(
+            git_ops, 'sphase-n1', {'sphase_n1.py': 'sphase_n1 = 2\n'}, 'Add sphase_n1.py',
+        )
         r = await git_ops.merge_to_main(wt_n1, 'sphase-n1')
         assert r.success
         assert r.merge_commit is not None
@@ -3594,12 +3627,16 @@ class TestSpeculativeMergeWorker:
             git_ops, 'sphase-n2', 'sphase_n2.py', 'sphase_n2 = 1\n',
         )
         # Create a conflicting N+2 (README conflict)
-        wt_cfl = (await git_ops.create_worktree('sphase-cfl')).path
+        wt_cfl = await _make_branch_with_files(
+            git_ops, 'sphase-cfl',
+            {
+                'README.md': '# conflict-task-sphase\n',
+            },
+            'Conflict task sphase',
+        )
         (git_ops.project_root / 'README.md').write_text('# conflict-src-sphase\n')
         await _run(['git', 'add', '-A'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Conflict source sphase'], cwd=git_ops.project_root)
-        (wt_cfl / 'README.md').write_text('# conflict-task-sphase\n')
-        await git_ops.commit(wt_cfl, 'Conflict task sphase')
 
         q_b: asyncio.Queue[MergeRequest] = asyncio.Queue()
         w_b = SpeculativeMergeWorker(git_ops, q_b, event_store=es_b)
@@ -3794,14 +3831,12 @@ class TestSpeculativeMergeWorker:
         # Worktree created BEFORE the main-side README.md change so the merge
         # base is the initial main.  Both sides then diverge on README.md →
         # three-way merge detects a conflict.
-        wt = (await git_ops.create_worktree('oob-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'oob-cfl', {'README.md': '# Branch side\n'}, 'Branch oob-cfl conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main oob-cfl side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch side\n')
-        await git_ops.commit(wt, 'Branch oob-cfl conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -3864,14 +3899,12 @@ class TestSpeculativeMergeWorker:
 
         # M: also created BEFORE the main-side README.md change so the merge
         # base is the initial main.  Both main and M then diverge on README.md.
-        wt_m = (await git_ops.create_worktree('oob-spec-m')).path
-
+        wt_m = await _make_branch_with_files(
+            git_ops, 'oob-spec-m', {'README.md': '# M spec conflict\n'}, 'M spec conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main spec side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main spec side'], cwd=git_ops.project_root)
-
-        (wt_m / 'README.md').write_text('# M spec conflict\n')
-        await git_ops.commit(wt_m, 'M spec conflict')
 
         # Pre-load N + M + sentinel.
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
@@ -3940,12 +3973,12 @@ class TestSpeculativeMergeWorker:
 
         # M: created BEFORE main-side README.md change so the merge base is
         # the initial main — both main and M then diverge on README.md.
-        wt_m = (await git_ops.create_worktree('oob-e2e-m')).path
+        wt_m = await _make_branch_with_files(
+            git_ops, 'oob-e2e-m', {'README.md': '# M e2e conflict\n'}, 'M e2e conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main e2e\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main e2e change'], cwd=git_ops.project_root)
-        (wt_m / 'README.md').write_text('# M e2e conflict\n')
-        await git_ops.commit(wt_m, 'M e2e conflict')
 
         verify_started = asyncio.Event()
         release = asyncio.Event()
@@ -4223,14 +4256,16 @@ class TestSpeculativeMergeWorker:
         db_path = tmp_path / 'events_oob_cfl.db'
         event_store = EventStore(db_path=db_path, run_id='oob-evt-run')
 
-        wt = (await git_ops.create_worktree('oob-evt-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'oob-evt-cfl',
+            {
+                'README.md': '# Branch evt side\n',
+            },
+            'Branch oob-evt conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main evt side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main oob-evt side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch evt side\n')
-        await git_ops.commit(wt, 'Branch oob-evt conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -4284,14 +4319,12 @@ class TestSpeculativeMergeWorker:
         """
         from orchestrator.merge_lane import WaiterRecord
 
-        wt = (await git_ops.create_worktree('mw-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'mw-cfl', {'README.md': '# Branch mw side\n'}, 'Branch mw conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main mw side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main mw side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch mw side\n')
-        await git_ops.commit(wt, 'Branch mw conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -4346,14 +4379,12 @@ class TestSpeculativeMergeWorker:
         event_store = EventStore(db_path=db_path, run_id='ret-oob-run')
         retention = TerminalOutcomeRetention()
 
-        wt = (await git_ops.create_worktree('ret-oob-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'ret-oob-cfl', {'README.md': '# Branch ret side\n'}, 'Branch ret conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main ret side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main ret side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch ret side\n')
-        await git_ops.commit(wt, 'Branch ret conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -4908,23 +4939,18 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # Wait for both N+1 and N+2 to sit in the verifier queue — proves the
-            # two-deep speculative prefetch ran (only possible at K=2).
-            # 30s (not the file's more common 15s poll budget): under heavy
-            # `-n auto` host load the real git-subprocess merges backing N+1/N+2
-            # can exceed 15s wall-clock with no logic fault (mirrors the sibling
-            # test_chain_invalidated_pre_rebased_n2_verify_runs).  The assertion
-            # — N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 (K=2).'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound. Both waiting proves the two-deep speculative
+            # prefetch ran, which only K=2 allows.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='sf-n1 and sf-n2 awaiting verify behind gated sf-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             # Release gate → N passes verify → main advances; N+1 and N+2 land in
             # order on the advanced tree.
@@ -5030,24 +5056,17 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # 30 s (not the file's more common 15 s poll budget) to match this
-            # same test's own wait_for(..., timeout=30) calls below: under
-            # heavy host load the real git-subprocess merges backing N+1/N+2
-            # can occasionally exceed 15 s wall-clock with no logic fault
-            # (observed flake: attempt-1 timed out at 15 s while 667/668
-            # sibling tests passed; the identical scenario passed repeatedly
-            # in isolation and full-file reruns). The assertion itself —
-            # N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 (K=2).'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='pr-n1 and pr-n2 awaiting verify behind gated pr-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             gate_open.set()
             outcome_n = await wait_responsive(req_n.result, label='pr-n: MergeOutcome')
@@ -5147,21 +5166,17 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # 30s (not the file's more common 15s poll budget): under heavy
-            # `-n auto` host load the real git-subprocess merges backing N+1/N+2
-            # can exceed 15s wall-clock with no logic fault (mirrors the sibling
-            # test_chain_invalidated_pre_rebased_n2_verify_runs).  The assertion
-            # — N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 is built.'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='prb-n1 and prb-n2 awaiting verify behind gated prb-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             gate_open.set()
             outcome_n = await wait_responsive(req_n.result, label='prb-n: MergeOutcome')
@@ -5848,9 +5863,9 @@ class TestEmitTrainEventHelper:
 @pytest.mark.asyncio
 class TestSpeculativeBackwardCompat:
     async def test_basic_merge(self, git_ops: GitOps, config: OrchestratorConfig):
-        worktree = (await git_ops.create_worktree('compat-basic')).path
-        (worktree / 'compat.py').write_text('compat = True\n')
-        await git_ops.commit(worktree, 'Add compat file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'compat-basic', {'compat.py': 'compat = True\n'}, 'Add compat file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
@@ -5870,9 +5885,9 @@ class TestSpeculativeBackwardCompat:
         await worker_task
 
     async def test_already_merged(self, git_ops: GitOps, config: OrchestratorConfig):
-        worktree = (await git_ops.create_worktree('compat-am')).path
-        (worktree / 'am.py').write_text('am = True\n')
-        await git_ops.commit(worktree, 'Add am file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'compat-am', {'am.py': 'am = True\n'}, 'Add am file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'compat-am')
         assert result.success
@@ -5894,9 +5909,9 @@ class TestSpeculativeBackwardCompat:
         await worker_task
 
     async def test_verify_failure(self, git_ops: GitOps, config: OrchestratorConfig):
-        worktree = (await git_ops.create_worktree('compat-vf')).path
-        (worktree / 'bad.py').write_text('bad = True\n')
-        await git_ops.commit(worktree, 'Add bad file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'compat-vf', {'bad.py': 'bad = True\n'}, 'Add bad file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -6013,8 +6028,10 @@ class TestLaneSceneVerifyIsNotCalledDead:
         gate = asyncio.Event()
         verifier = FakeVerifier(default=dataclasses.replace(passes(), release=gate))
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = make_lane(git_ops, queue, verifier=verifier)
-        lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 10 * lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS
+        lane = make_lane(
+            git_ops, queue, verifier=verifier,
+            timing=lane_timing(no_progress_budget_secs=10 * VerifyDispatcher.VERIFY_ABANDON_POLL_SECS),
+        )
 
         async with running_lane(lane) as run:
             req = _make_request('slow-verify', 'slow-verify', wt, config)
@@ -7974,15 +7991,13 @@ class TestPushHook:
         worker_task = asyncio.create_task(worker.run())
 
         push_mock = AsyncMock(return_value='pushed')
-        with patch.object(git_ops, 'push_main', push_mock):
-            req = _make_request('spec-push', 'spec-push', worktree, config)
-            await queue.put(req)
-            result = await wait_responsive(req.result, label='spec-push: MergeOutcome')
-
-        await worker.stop()
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+        try:
+            with patch.object(git_ops, 'push_main', push_mock):
+                req = _make_request('spec-push', 'spec-push', worktree, config)
+                await queue.put(req)
+                result = await LaneRun(worker_task).outcome(req, timeout=None)
+        finally:
+            await stop_merge_worker(worker, worker_task)
 
         assert result.status == 'done'
         assert result.push_status == 'pushed'
@@ -8002,16 +8017,19 @@ class TestCheckPlanFilesTouchedInBranch:
 
     async def test_all_plan_files_touched_in_branch(self, git_ops: GitOps):
         """Every plan entry appears in the branch history → empty not_touched."""
-        wt = (await git_ops.create_worktree('plan-touched-all')).path
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-all',
+            {
+                'src/a.py': 'a = 1\n',
+                'src/b.py': 'b = 2\n',
+            },
+            'Add a.py + b.py',
+        )
         rc, base_out, _ = await _run(
-            ['git', 'rev-parse', 'HEAD'], cwd=wt,
+            ['git', 'rev-parse', 'HEAD^'], cwd=wt,
         )
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src').mkdir()
-        (wt / 'src' / 'a.py').write_text('a = 1\n')
-        (wt / 'src' / 'b.py').write_text('b = 2\n')
-        await git_ops.commit(wt, 'Add a.py + b.py')
         rc, head_out, _ = await _run(
             ['git', 'rev-parse', 'HEAD'], cwd=wt,
         )
@@ -8027,13 +8045,12 @@ class TestCheckPlanFilesTouchedInBranch:
         self, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
     ):
         """A plan entry the branch never touched → flagged + structured WARNING."""
-        wt = (await git_ops.create_worktree('plan-touched-missing')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-missing', {'src/a.py': 'a = 1\n'}, 'Add a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src').mkdir()
-        (wt / 'src' / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8054,14 +8071,17 @@ class TestCheckPlanFilesTouchedInBranch:
         """A plan entry that resolves to a directory passes when any touched
         file has it as a path prefix.
         """
-        wt = (await git_ops.create_worktree('plan-touched-dir')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-dir',
+            {
+                'src/pkg/mod_a.py': 'a = 1\n',
+                'src/pkg/mod_b.py': 'b = 2\n',
+            },
+            'Add pkg/*.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src' / 'pkg').mkdir(parents=True)
-        (wt / 'src' / 'pkg' / 'mod_a.py').write_text('a = 1\n')
-        (wt / 'src' / 'pkg' / 'mod_b.py').write_text('b = 2\n')
-        await git_ops.commit(wt, 'Add pkg/*.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8077,12 +8097,12 @@ class TestCheckPlanFilesTouchedInBranch:
     ):
         """Plan entry that's neither a touched file nor a directory in the
         branch tree → flagged (it's a typo or stale plan reference)."""
-        wt = (await git_ops.create_worktree('plan-touched-typo')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-typo', {'real.py': 'r = 1\n'}, 'Add real.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'real.py').write_text('r = 1\n')
-        await git_ops.commit(wt, 'Add real.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8106,12 +8126,16 @@ class TestCheckPlanFilesTouchedInBranch:
         ls-tree result has no ' tree ' so the entry falls through to
         not_touched.
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-root')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-root',
+            {
+                '.tool-config.jsonc': '{"a": 1}\n',
+            },
+            'Add .tool-config.jsonc',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / '.tool-config.jsonc').write_text('{"a": 1}\n')
-        await git_ops.commit(wt, 'Add .tool-config.jsonc')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8130,13 +8154,12 @@ class TestCheckPlanFilesTouchedInBranch:
         RED before fix: literal membership check misses because
         './src/a.py' != 'src/a.py'.
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-subdir')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-subdir', {'src/a.py': 'a = 1\n'}, 'Add src/a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src').mkdir()
-        (wt / 'src' / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add src/a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8155,13 +8178,12 @@ class TestCheckPlanFilesTouchedInBranch:
         RED before fix: the directory prefix is built as './src/pkg/' which
         fails to prefix-match the un-prefixed touched path 'src/pkg/mod_a.py'.
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-dir')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-dir', {'src/pkg/mod_a.py': 'a = 1\n'}, 'Add src/pkg/mod_a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src' / 'pkg').mkdir(parents=True)
-        (wt / 'src' / 'pkg' / 'mod_a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add src/pkg/mod_a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8181,12 +8203,12 @@ class TestCheckPlanFilesTouchedInBranch:
         match.  Also pins the contract that not_touched preserves the
         architect's declared string (not a rewritten form).
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-phantom')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-phantom', {'real.py': 'r = 1\n'}, 'Add real.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'real.py').write_text('r = 1\n')
-        await git_ops.commit(wt, 'Add real.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8209,13 +8231,12 @@ class TestCheckPlanFilesTouchedInBranch:
         slashes and ``//``-style redundant separators, not just the ``./``
         prefix.
         """
-        wt = (await git_ops.create_worktree('plan-redundant-sep')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-redundant-sep', {'src/pkg/mod_a.py': 'a = 1\n'}, 'Add src/pkg/mod_a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src' / 'pkg').mkdir(parents=True)
-        (wt / 'src' / 'pkg' / 'mod_a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add src/pkg/mod_a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8242,9 +8263,9 @@ class TestCheckPostMergeEquivalence:
 
     async def test_ff_merge_passes(self, git_ops: GitOps):
         """A clean merge whose advanced main matches branch HEAD → empty list."""
-        wt = (await git_ops.create_worktree('equiv-ff')).path
-        (wt / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add a.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'equiv-ff', {'a.py': 'a = 1\n'}, 'Add a.py',
+        )
 
         # Capture the pre-merge main tip — the gate anchors its merge-base on
         # main_sha, not the post-advance SHA.
@@ -8275,9 +8296,9 @@ class TestCheckPostMergeEquivalence:
 
         Synthesized by pointing the check at a SHA that doesn't match the
         branch — cheaper than orchestrating a real conflict resolution."""
-        wt = (await git_ops.create_worktree('equiv-diverge')).path
-        (wt / 'branch_only.py').write_text('b = 1\n')
-        await git_ops.commit(wt, 'Add branch_only.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'equiv-diverge', {'branch_only.py': 'b = 1\n'}, 'Add branch_only.py',
+        )
         rc, branch_head_out, _ = await _run(
             ['git', 'rev-parse', 'HEAD'], cwd=wt,
         )
@@ -8304,9 +8325,9 @@ class TestCheckPostMergeEquivalence:
     async def test_dot_task_diff_excluded(self, git_ops: GitOps):
         """``.task/`` differences are excluded — they legitimately diverge
         post-cleanup and would false-positive otherwise."""
-        wt = (await git_ops.create_worktree('equiv-task-only')).path
-        (wt / 'real.py').write_text('r = 1\n')
-        await git_ops.commit(wt, 'Add real.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'equiv-task-only', {'real.py': 'r = 1\n'}, 'Add real.py',
+        )
 
         pre_merge_main = await git_ops.get_main_sha()
         merge_result = await git_ops.merge_to_main(wt, 'equiv-task-only')
@@ -8356,11 +8377,13 @@ class TestCheckPostMergeEquivalence:
         )
 
         # Victim forks here and adds its dep near the TOP of the file.
-        wt = (await git_ops.create_worktree('lockfile-victim')).path
-        (wt / 'Cargo.lock').write_text(
-            base_lock.replace('line1\n', 'line1\nvictim-dep\n')
+        wt = await _make_branch_with_files(
+            git_ops, 'lockfile-victim',
+            {
+                'Cargo.lock': base_lock.replace('line1\n', 'line1\nvictim-dep\n'),
+            },
+            'Victim: add victim-dep to Cargo.lock',
         )
-        await git_ops.commit(wt, 'Victim: add victim-dep to Cargo.lock')
         rc, branch_head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         assert rc == 0
         branch_head = branch_head_out.strip()
@@ -8455,9 +8478,9 @@ class TestCheckPostMergeEquivalence:
         self, git_ops: GitOps,
     ):
         """A merge-base failure (bogus main_sha) fails open → no divergence."""
-        wt = (await git_ops.create_worktree('failopen-equiv')).path
-        (wt / 'g.py').write_text('g = 1\n')
-        await git_ops.commit(wt, 'Add g.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'failopen-equiv', {'g.py': 'g = 1\n'}, 'Add g.py',
+        )
 
         failed = await _check_post_merge_equivalence(
             wt, await git_ops.get_main_sha(), git_ops,
@@ -8485,9 +8508,9 @@ class TestCheckPostMergeEquivalence:
 
         RED until step-8 adds the merged_tip kwarg to _check_post_merge_equivalence.
         """
-        wt = (await git_ops.create_worktree('drifted-worktree-equiv')).path
-        (wt / 'h.py').write_text('h = 1\n')
-        await git_ops.commit(wt, 'Add h.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'drifted-worktree-equiv', {'h.py': 'h = 1\n'}, 'Add h.py',
+        )
 
         # Capture SNAP = the branch tip that will be merged
         rc, snap_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
@@ -8561,9 +8584,9 @@ class TestCheckPostMergeEquivalence:
         RED until step-2 adds the `allow_worktree_head_fallback` kwarg to
         _check_post_merge_equivalence (TypeError on current code).
         """
-        wt = (await git_ops.create_worktree('suppress-head-read')).path
-        (wt / 'i.py').write_text('i = 1\n')
-        await git_ops.commit(wt, 'Add i.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'suppress-head-read', {'i.py': 'i = 1\n'}, 'Add i.py',
+        )
 
         pre_merge_main = await git_ops.get_main_sha()
         merge_result = await git_ops.merge_to_main(wt, 'suppress-head-read')
@@ -8623,9 +8646,9 @@ async def test_speculative_merger_surfaces_worktree_missing_after_plan_touched_c
     """Re-anchor the speculative-merger worktree-missing test after the
     plan-files-touched test class (the original function body was clipped
     when the new class was inserted)."""
-    worktree = (await git_ops.create_worktree('spec-worktree-missing')).path
-    (worktree / 'f.py').write_text('y=2\n')
-    await git_ops.commit(worktree, 'add f')
+    worktree = await _make_branch_with_files(
+        git_ops, 'spec-worktree-missing', {'f.py': 'y=2\n'}, 'add f',
+    )
     import shutil as _shutil
     _shutil.rmtree(worktree)
 
@@ -8984,11 +9007,13 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
             ['git', 'commit', '-m', f'Add shared.py for {branch_name}'],
             cwd=git_ops.project_root,
         )
-        branch_wt = (await git_ops.create_worktree(branch_name)).path
-        (branch_wt / 'shared.py').write_text(
-            self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch_name,
+            {
+                'shared.py': self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n'),
+            },
+            f'Branch {branch_name}: edit top of shared.py',
         )
-        await git_ops.commit(branch_wt, f'Branch {branch_name}: edit top of shared.py')
         req = _make_request(branch_name, branch_name, branch_wt, config)
         return branch_wt, req
 
@@ -9130,13 +9155,12 @@ class TestMergedBranchTipCarryThroughRebuild:
         )
         base_main = await git_ops.get_main_sha()
 
-        branch_wt = (await git_ops.create_worktree(branch_name)).path
-        (branch_wt / 'shared.py').write_text(
-            self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')
-        )
+        branch_files = {'shared.py': self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')}
         if extra_branch_file is not None:
-            (branch_wt / extra_branch_file).write_text(extra_branch_content)
-        await git_ops.commit(branch_wt, f'Branch {branch_name}: edit shared.py + extras')
+            branch_files[extra_branch_file] = extra_branch_content
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch_name, branch_files, f'Branch {branch_name}: edit shared.py + extras',
+        )
 
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=branch_wt)
         assert rc == 0
@@ -9349,9 +9373,9 @@ class TestMergedBranchTipCarryThroughRebuild:
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
         # Simple branch; no overlap needed (advance_main is mocked).
-        branch_wt = (await git_ops.create_worktree(branch)).path
-        (branch_wt / 'tip_carry_c.py').write_text('tip_c = 1\n')
-        await git_ops.commit(branch_wt, 'Add tip_carry_c.py')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch, {'tip_carry_c.py': 'tip_c = 1\n'}, 'Add tip_carry_c.py',
+        )
 
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=branch_wt)
         assert rc == 0
@@ -9569,9 +9593,9 @@ class TestMergedBranchTipCarryThroughRebuild:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
-        branch_wt = (await git_ops.create_worktree(branch)).path
-        (branch_wt / 'tip_carry_c2.py').write_text('tip_c2 = 1\n')
-        await git_ops.commit(branch_wt, 'Add tip_carry_c2.py')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch, {'tip_carry_c2.py': 'tip_c2 = 1\n'}, 'Add tip_carry_c2.py',
+        )
 
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=branch_wt)
         assert rc == 0
@@ -13819,14 +13843,15 @@ class TestRunPostMergeVerify:
         call_kwargs = git_ops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt}
 
-    async def test_local_path_archive_root_wired(self, tmp_path: Path) -> None:
-        """(task 1768 step-7 RED) On the local path, the inline LocalRunner is built with
-        archive_root == req.config.project_root / 'data' / 'verify-logs'.
+    async def test_local_path_archive_root_wired(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """On the local path the scoped verify archives under the layout's verify_logs_dir.
 
-        Fails today because the inline LocalRunner construction at merge_queue.py:788
-        passes no archive_root (→ default None), so run_scoped_verification receives
-        archive_root=None.
+        The store is relocated first, so a path spelled anywhere but
+        shared.project_layout fails here.
         """
+        monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         git_ops = self._make_git_ops()
@@ -13835,7 +13860,7 @@ class TestRunPostMergeVerify:
         req.config.project_root = tmp_path
         merge_wt = MagicMock()
 
-        expected_archive_root = tmp_path / 'data' / 'verify-logs'
+        expected_archive_root = verify_logs_dir(tmp_path)
 
         verifier = _AnswerListVerifier(answers=[passes(summary='ok')])
         result = await run_post_merge_verify(
@@ -14314,9 +14339,9 @@ class TestUnscopedTypecheckGate:
 
         # Create a branch and merge it (to get a real merge_wt)
         branch = 'gate-typecheck-a'
-        wt = (await git_ops.create_worktree(branch)).path
-        (wt / 'mod.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Add mod.py')
+        wt = await _make_branch_with_files(
+            git_ops, branch, {'mod.py': 'x = 1\n'}, 'Add mod.py',
+        )
 
         merge_result = await git_ops.merge_to_main(wt, branch)
         assert merge_result.success
@@ -14370,9 +14395,9 @@ class TestUnscopedTypecheckGate:
         real unscoped type-check gate runs; only the scoped verify is patched.
         """
         branch = 'gate-typecheck-b'
-        wt = (await git_ops.create_worktree(branch)).path
-        (wt / 'mod.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Add mod.py')
+        wt = await _make_branch_with_files(
+            git_ops, branch, {'mod.py': 'x = 1\n'}, 'Add mod.py',
+        )
 
         main_sha_before = await git_ops.get_main_sha()
 
@@ -14422,9 +14447,9 @@ class TestUnscopedTypecheckGate:
 
         # Create a branch and merge it (to get a real merge_wt)
         branch = 'gate-timeout-c'
-        wt = (await git_ops.create_worktree(branch)).path
-        (wt / 'mod.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Add mod.py')
+        wt = await _make_branch_with_files(
+            git_ops, branch, {'mod.py': 'x = 1\n'}, 'Add mod.py',
+        )
 
         merge_result = await git_ops.merge_to_main(wt, branch)
         assert merge_result.success
@@ -15596,9 +15621,9 @@ class TestAdvanceMainReverifyOnRebase:
         rebased SHA.
         """
         # Build a branch commit
-        worktree = (await git_ops.create_worktree('rev-branch')).path
-        (worktree / 'branch_only.py').write_text('branch = 1\n')
-        await git_ops.commit(worktree, 'Add branch_only.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'rev-branch', {'branch_only.py': 'branch = 1\n'}, 'Add branch_only.py',
+        )
 
         # Capture base_sha and create the merge commit
         base_sha = await git_ops.get_main_sha()
@@ -15687,9 +15712,9 @@ class TestAdvanceMainReverifyOnRebase:
         main.  No rebase occurs, so the gate is not triggered even with the
         flag set.
         """
-        worktree = (await git_ops.create_worktree('rev-no-rebase')).path
-        (worktree / 'no_rebase.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add no_rebase.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'rev-no-rebase', {'no_rebase.py': 'x = 1\n'}, 'Add no_rebase.py',
+        )
 
         base_sha = await git_ops.get_main_sha()
         result = await git_ops.merge_to_main(worktree, 'rev-no-rebase')
@@ -15724,9 +15749,9 @@ class TestAdvanceMainReverifyOnRebase:
         Callers that don't pass reverify_on_rebase (_do_train_merge among
         them) must be unaffected.
         """
-        worktree = (await git_ops.create_worktree('rev-compat')).path
-        (worktree / 'compat.py').write_text('c = 1\n')
-        await git_ops.commit(worktree, 'Add compat.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'rev-compat', {'compat.py': 'c = 1\n'}, 'Add compat.py',
+        )
 
         base_sha = await git_ops.get_main_sha()
         result = await git_ops.merge_to_main(worktree, 'rev-compat')
@@ -15793,9 +15818,13 @@ class TestRebaseDeltaTouchedOverlap:
 
         # Create the branch worktree at the fork point (current main)
         fork_sha = await git_ops.get_main_sha()  # F = rebased_from
-        wt = (await git_ops.create_worktree('delta-disjoint')).path
-        (wt / 'branch_only.py').write_text('branch = 1\n')
-        await git_ops.commit(wt, 'Branch: add branch_only.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'delta-disjoint',
+            {
+                'branch_only.py': 'branch = 1\n',
+            },
+            'Branch: add branch_only.py',
+        )
 
         # Simulate intervening main commit (disjoint file)
         (git_ops.project_root / 'main_only.py').write_text('main = 1\n')
@@ -15832,11 +15861,13 @@ class TestRebaseDeltaTouchedOverlap:
         fork_sha = await git_ops.get_main_sha()  # F = rebased_from
 
         # Branch edits near the TOP (line1 area)
-        wt = (await git_ops.create_worktree('delta-overlap')).path
-        (wt / 'shared.py').write_text(
-            base_content.replace('line1\n', 'line1\nbranch-edit\n')
+        wt = await _make_branch_with_files(
+            git_ops, 'delta-overlap',
+            {
+                'shared.py': base_content.replace('line1\n', 'line1\nbranch-edit\n'),
+            },
+            'Branch: edit top of shared.py',
         )
-        await git_ops.commit(wt, 'Branch: edit top of shared.py')
 
         # Intervening main commit edits near the BOTTOM (line18 area)
         (git_ops.project_root / 'shared.py').write_text(
@@ -15910,9 +15941,9 @@ class TestRebaseDeltaTouchedOverlap:
         """
         from orchestrator.merge_lane.gates import _rebase_delta_touched_overlap
 
-        wt = (await git_ops.create_worktree('delta-failclosed')).path
-        (wt / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Branch: add file.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'delta-failclosed', {'file.py': 'x = 1\n'}, 'Branch: add file.py',
+        )
         rebased_onto = await git_ops.get_main_sha()
 
         # Pass a nonsense SHA as rebased_from — merge-base or diff will fail
@@ -16627,11 +16658,13 @@ class TestSpeculativeMergeWorkerGate:
         )
 
         # Branch edits line1 (top) — non-adjacent to the line18 main edit
-        branch_wt = (await git_ops.create_worktree(branch_name)).path
-        (branch_wt / 'shared.py').write_text(
-            self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch_name,
+            {
+                'shared.py': self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n'),
+            },
+            f'Branch {branch_name}: edit top of shared.py',
         )
-        await git_ops.commit(branch_wt, f'Branch {branch_name}: edit top of shared.py')
 
         req = _make_request(branch_name, branch_name, branch_wt, config)
         return branch_wt, req
@@ -19819,7 +19852,7 @@ class TestSoftCancelMidVerify:
           - return False without advancing main.
 
         The blocked verify is never released, so a drive whose abort poll
-        misses the detach fails at the wait bound instead of hanging.
+        misses the detach is a real hang, left to the per-test timeout.
         """
         wt = await _make_branch_with_file(
             git_ops, 'sc-a', 'sc_a.py', 'y = 2\n',
@@ -19874,17 +19907,15 @@ class TestSoftCancelMidVerify:
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
             # Wait until the blocking verify has started.
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Simulate sole-waiter detach: cancels req.result.
             registry.detach(req.branch.bare_id, req.request_id)
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it, and one that never notices the detach
-            # fails at the bound instead of hanging.
-            result = await wait_responsive(task, label='the abandoned verify is aborted')
+            # abort poll cancels it, and one that never notices the detach is
+            # a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) result must be False — no advance.
         assert result is False, (
@@ -20243,8 +20274,10 @@ class TestLanePickOrderHelpers:
 
 async def _intake_over_branches(
     git_ops: GitOps, requests: Sequence[MergeRequest], paths: Mapping[str, str],
+    **worker_kwargs: Any,
 ):
-    """Buffer *requests* on a fresh worker and recompute its suffix-conflict graph.
+    """Buffer *requests* on a fresh worker (built with *worker_kwargs*) and
+    recompute its suffix-conflict graph.
 
     *paths* maps a request_id to the one path its branch commits; requests whose
     branches commit the SAME path form a footprint clique. A request absent from
@@ -20255,7 +20288,7 @@ async def _intake_over_branches(
             await _make_branch_with_file(
                 git_ops, req.branch.bare_id, paths[req.request_id], f'{req.request_id}\n',
             )
-    intake = SpeculativeMergeWorker(git_ops, asyncio.Queue())._intake
+    intake = SpeculativeMergeWorker(git_ops, asyncio.Queue(), **worker_kwargs)._intake
     for req in requests:
         intake.buffer_owned_request(req)
     await intake.recompute_suffix_conflict_graph()
@@ -20433,6 +20466,59 @@ class TestAgingPickOrder:
             "High-lane item must beat normal-lane regardless of aging key"
         )
         assert intake_c.pop_next_pickable() is req_lo
+
+    @staticmethod
+    def _resubmission_scene(
+        config: OrchestratorConfig, git_repo: Path,
+    ) -> tuple[list[MergeRequest], dict[str, str], dict[str, TaskPriority]]:
+        """An older and a younger request, then a re-submitted one: the oldest
+        first submission and the newest enqueue, all three on one path. The
+        younger is critical and the other two low."""
+        older = _make_request('t-old', 't-old', git_repo, config, request_id='mr-old')
+        younger = _make_request('t-young', 't-young', git_repo, config, request_id='mr-young')
+        resubmitted = _make_request(
+            't-resub', 't-resub', git_repo, config,
+            merge_first_enqueued_at=older.enqueued_at - 3600.0, request_id='mr-resub',
+        )
+        younger.enqueued_at = older.enqueued_at + 1.0
+        resubmitted.enqueued_at = older.enqueued_at + 2.0
+        reqs = [older, younger, resubmitted]
+        paths = {req.request_id: 'clique.py' for req in reqs}
+        tiers = {
+            't-old': TaskPriority(tier='low'), 't-young': TaskPriority(tier='critical'),
+            't-resub': TaskPriority(tier='low'),
+        }
+        return reqs, paths, tiers
+
+    async def test_arrival_ignores_a_wired_priority_lookup(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ):
+        """O3 / boundary row 6: under 'arrival' a lookup changes no pick, and a
+        re-submitted request keeps the seniority of its first submission."""
+        reqs, paths, tiers = self._resubmission_scene(config, git_repo)
+        unwired = drain_picks(await _intake_over_branches(git_ops, reqs, paths))
+        for req in reqs:
+            req.result = asyncio.get_running_loop().create_future()
+
+        wired = drain_picks(await _intake_over_branches(
+            git_ops, reqs, {},  # the branches committed above still stand
+            task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='arrival'),
+        ))
+
+        assert unwired == ['t-resub', 't-old', 't-young']
+        assert wired == unwired
+
+    async def test_priority_hands_the_worker_lookup_to_its_intake(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ):
+        reqs, paths, tiers = self._resubmission_scene(config, git_repo)
+
+        intake = await _intake_over_branches(
+            git_ops, reqs, paths,
+            task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='priority'),
+        )
+
+        assert drain_picks(intake) == ['t-young', 't-resub', 't-old']
 
 
 @pytest.mark.asyncio
@@ -20827,16 +20913,15 @@ class TestOperatorHalt:
             caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'),
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it on the halt.
-            result = await wait_responsive(task, label='the halted verify is aborted')
+            # abort poll cancels it on the halt. A drive that never notices the
+            # halt is a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'
@@ -20914,9 +20999,7 @@ class TestOperatorHalt:
             side_effect=_blocking_verify,
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Automatic WIP halt while the verify is in flight.
             worker.halt_for_wip('wip halt regression')
@@ -20935,7 +21018,7 @@ class TestOperatorHalt:
 
             # Let the verify run to completion — proves it was never aborted.
             release_event.set()
-            result = await asyncio.wait_for(task, timeout=30)
+            result = await task
 
         assert completed, 'verify must run to completion under an automatic WIP halt'
         assert result is True, 'verify completion must advance main (no abort)'

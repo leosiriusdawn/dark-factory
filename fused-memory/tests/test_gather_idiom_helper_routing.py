@@ -46,7 +46,7 @@ ASYNC_UTILS_MODULE = 'fused_memory.utils.async_utils'
 NAMED_HELPERS = {'gather_or_raise', 'gather_collect'}
 
 TOUCHED_FILES = [
-    SRC_ROOT / 'services' / 'memory_service.py',
+    SRC_ROOT / 'services' / 'memory_reads.py',
     SRC_ROOT / 'backends' / 'graphiti_client.py',
     SRC_ROOT / 'reconciliation' / 'context_assembler.py',
 ]

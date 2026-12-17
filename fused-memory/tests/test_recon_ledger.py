@@ -34,12 +34,7 @@ from fused_memory.recon_state.recon_ledger import (
     ReconLedgerStore,
     SuppressionStreakRow,
 )
-from fused_memory.reconciliation.mem0_tombstone import (
-    RECORD_KIND_MEM0_TOMBSTONE,
-    record_mem0_deletion_tombstone,
-    record_mem0_deletion_tombstones,
-)
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_TTL,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     RECORD_KIND_ENTITY_STANDING_DECISION,
@@ -48,6 +43,11 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STATE_EXPIRED,
     STREAK_PAYLOAD_KEY,
     STREAK_WINDOW_PAYLOAD_KEY,
+)
+from fused_memory.reconciliation.mem0_tombstone import (
+    RECORD_KIND_MEM0_TOMBSTONE,
+    record_mem0_deletion_tombstone,
+    record_mem0_deletion_tombstones,
 )
 from fused_memory.server import main as server_main
 

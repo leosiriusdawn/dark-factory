@@ -929,18 +929,32 @@ def _expect_upstream_gate_and_duties(text: str, written: Invocation) -> None:
            f'the decompose brief carries release duties {duties}', written)
 
 
+def _landing(run: ProgramRun, stream: str) -> Path:
+    """A landing worktree outside the checkout holding *stream*'s published PRD."""
+    landing = run.root / f'landing-{stream}'
+    prd = landing / fixture_return(f'{stream}.author.json')['prd_path']
+    prd.parent.mkdir(parents=True, exist_ok=True)
+    prd.write_text(f'# {stream} PRD\n', encoding='utf-8')
+    return landing
+
+
 def _expect_decompose_brief(run: ProgramRun) -> None:
     applied = ('S1.author.json', 'S1.decompose.json', 'S2.author.json')
     run.apply_returns(*applied)
-    written = expect_exit(_brief(run, 'S2', 'decompose'), 0, 'gen_brief.py S2 decompose')
+    landing = str(_landing(run, 'S2'))
+    written = expect_exit(_brief(run, 'S2', 'decompose', '--landing', landing), 0,
+                          'gen_brief.py S2 decompose')
     text = (run.home / 'briefs' / 'S2.decompose.md').read_text(encoding='utf-8')
+    expect(landing in text and 'manifest_root' in text,
+           'the decompose brief names the landing worktree as manifest_root', written)
     _expect_return_section(run, text, 'S2.decompose', written)
     _expect_upstream_gate_and_duties(text, written)
     xrefs = [xref['text'] for name in applied for xref in fixture_return(name)['xrefs'] if xref['to'] == 'S2']
     expect(bool(xrefs) and all(xref in text for xref in xrefs), 'the decompose brief carries every xref to S2', written)
     expect('## Spawn' not in text.splitlines(), 'the decompose brief has no ## Spawn section', written)
     sessions = (run.home / 'sessions.json').read_bytes()
-    refused = expect_exit(_brief(run, 'S2', 'decompose', '--spawn', 'x'), 2, '--spawn on a decompose pass')
+    refused = expect_exit(_brief(run, 'S2', 'decompose', '--landing', landing, '--spawn', 'x'), 2,
+                          '--spawn on a decompose pass')
     expect('--spawn' in refused.stderr, 'the usage error names --spawn', refused)
     expect((run.home / 'sessions.json').read_bytes() == sessions, 'a refused --spawn leaves sessions.json', refused)
 
@@ -953,7 +967,8 @@ def b9_brief(walk: Walk) -> str:
     expect('ruling D1' in ruled.stdout, 'the S1 ruling is D1', ruled)
     _expect_spawned_author_brief(run)
     _expect_decompose_brief(run)
-    return 'S1 author brief spawned and recorded; S2 decompose brief carries upstream, gate, duties, xrefs; --spawn refused'
+    return ('S1 author brief spawned and recorded; S2 decompose brief names its landing worktree and '
+            'carries upstream, gate, duties, xrefs; --spawn refused')
 
 
 FIXTURE_SESSIONS = FIXTURE_DIR / 'sessions'

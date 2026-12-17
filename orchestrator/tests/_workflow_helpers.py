@@ -30,6 +30,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
+from shared.defects import PlanCheck
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
@@ -71,9 +72,12 @@ if TYPE_CHECKING:
 class FakeMcp:
     """Minimal McpLifecycle stand-in."""
 
+    def __init__(self, url: str = 'http://localhost:9999') -> None:
+        self._url = url
+
     @property
     def url(self) -> str:
-        return 'http://localhost:9999'
+        return self._url
 
     def mcp_config_json(self, escalation_url: str | None = None) -> dict:
         return {'mcpServers': {}}
@@ -617,6 +621,11 @@ class FakeBriefing:
     async def build_merger_prompt(self, conflicts: str, task_intent: str) -> str:
         return f'Merge: {conflicts[:100]}'
 
+    async def build_paused_replay_prompt(
+        self, conflicted_paths: Sequence[str], onto: str, task_intent: str,
+    ) -> str:
+        return f'Replay onto {onto}: {", ".join(conflicted_paths)[:100]}'
+
     async def build_resume_prompt(
         self,
         task: dict,
@@ -661,6 +670,11 @@ class FakeBriefing:
     ) -> str:
         return f'Repair plan schema: {task.get("title", "")}'
 
+    async def build_defect_plan_repair_prompt(
+        self, task: dict, check: PlanCheck, context: str | None = None,
+    ) -> str:
+        return f'Repair the plan for declared defects ({check.outcome}): {task.get("title", "")}'
+
     async def build_replan_prompt(
         self, task: dict, review_feedback: str, context: str | None = None,
         *, rulings: Sequence[Ruling] = (),
@@ -672,6 +686,12 @@ class FakeBriefing:
         *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Simple task: {task.get("title", "")}'
+
+    async def build_leaf_owner_prompt(
+        self, task: dict, worktree=None, context: str | None = None,
+        *, committed_work: list[dict] | None = None, rulings: Sequence[Ruling] = (),
+    ) -> str:
+        return f'Leaf owner: {task.get("title", "")}'
 
 
 def lib_task_assignment(task_id: str) -> TaskAssignment:
@@ -816,6 +836,7 @@ def _make(
     main_sha: str = 'mainsha123',
     landing_citation: str | None = 'citationsha123',
     landing_effect_present: bool = True,
+    steward_factory: type | None = None,
 ) -> _Fixture:
     """A workflow wired to git stubs for the already-merged recovery guards.
 
@@ -884,6 +905,7 @@ def _make(
         scheduler=scheduler,
         briefing=MagicMock(),
         mcp=MagicMock(),
+        steward_factory=steward_factory,
     )
 
     worktree.mkdir(parents=True, exist_ok=True)
@@ -1125,6 +1147,7 @@ class AgentStub:
         # Last env_overrides seen per role — set by invoke_agent before dispatch.
         self.env_overrides_by_role: dict[str, dict[str, str] | None] = {}
         self.sandbox_extras_by_role: dict[str, list[str] | None] = {}
+        self.canon_root_by_role: dict[str, str] = {}
         self._impl_iteration = 0
         # Sequence of verify results to return (pops from front)
         self._verify_results = list(verify_results or [VerifyResult(
@@ -1162,16 +1185,21 @@ class AgentStub:
         env_overrides: dict[str, str] | None = None,
         spawn_env: dict[str, str] | None = None,
         startup_grace_secs: float = 120.0,
+        server_error_startup_grace_secs: float | None = None,
+        required_mcp_servers: frozenset[str] = frozenset(),
         working_idle_secs: float | None = None,
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
+        claude_md_in_system_prompt: bool = False,
+        canon_root: str = '',
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
         self.calls.append(role)
         self.env_overrides_by_role[role] = env_overrides
         self.sandbox_extras_by_role[role] = sandbox_extras
+        self.canon_root_by_role[role] = canon_root
 
         if role == 'architect':
             return await self._architect(cwd)
@@ -1411,9 +1439,10 @@ def _build_workflow_with_escalation(
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
     When ``spawn_merge_worker=False``, skips the MergeLane/asyncio.create_task
-    setup — use for tests that exercise _mark_blocked directly and never enqueue
-    merge work; omitting create_task avoids the 'Task was destroyed but it is
-    pending!' warning in pytest teardown.  ``queue`` lets a caller submit
+    setup: nothing consumes ``merge_queue``, so either the test never enqueues
+    merge work (e.g. it exercises _mark_blocked directly) or it answers each
+    request itself; omitting create_task avoids the 'Task was destroyed but it
+    is pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
     workflow exists; ``steward_factory`` and ``stack_target`` go to the public
     constructor arguments of the same names.
@@ -1521,10 +1550,13 @@ def _make_git_ops(git_repo: Path, **kwargs) -> GitOps:
     )
 
 
-async def _make_transcript_workflow(config, git_ops, task_assignment):
+async def _make_transcript_workflow(
+    config, git_ops, task_assignment, *, event_store=None, escalation_queue=None,
+):
     """Build a probe TaskWorkflow over a REAL worktree, with ``_config_dir``
     set manually (driving ``_invoke`` directly skips ``run()``'s setup where
-    ``_config_dir`` is normally created).
+    ``_config_dir`` is normally created). *event_store* and *escalation_queue*
+    are forwarded to the constructor.
 
     Named ``_make_transcript_workflow`` rather than the bare ``_make_workflow``
     for the same reason Group B's ``_make_warmlane_workflow`` was: that bare
@@ -1541,6 +1573,8 @@ async def _make_transcript_workflow(config, git_ops, task_assignment):
         scheduler=FakeScheduler(),  # type: ignore[arg-type]
         briefing=FakeBriefing(),  # type: ignore[arg-type]
         mcp=FakeMcp(),  # type: ignore[arg-type]
+        event_store=event_store,
+        escalation_queue=escalation_queue,
     )
     workflow.artifacts = None
     workflow._config_dir = TaskConfigDir(task_assignment.task_id, base_dir=cwd / '.task')

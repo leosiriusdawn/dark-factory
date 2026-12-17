@@ -112,6 +112,8 @@ Every gating rule of the existing NO-SILENT-CAPS sections is unchanged.
  "remediation": {"path": "…", "change": "…"} | null}
 ```
 
+Amendment (task 8682): `verified` may be `null` when the verifier could not read the tree. `parse_verdict` treats that as no verdict, so the cluster fails closed and `scripts/legibility/census_run.py::_detect_mass_rejection` counts it among the clusters that got no Verdict.
+
 The parser normalises the anchor (repo-relative, forward slashes, no line numbers) and requires the anchor's path to exist below the root, exactly as `census.py::_in_tree_remediation` already requires of a remediation. If the anchor is invalid, it falls back to the remediation path, and then to `slug:<kebab of title>`.
 
 Tags outside the contract §1 vocabulary are dropped. `kind:confusion` is always appended, so the primary tag is a heuristic or an `inv-` id whenever the verifier names one.

@@ -1,9 +1,18 @@
-"""scripts/legibility/unlanded.py — land a machine-written legibility write
-with one bounded, lock-tolerant scoped commit, or put it back when that commit
-does not land.
+"""scripts/legibility/unlanded.py — the DIRECT landing route's committer, and
+the quarantine and roll-back home for both routes.
 
-The trickle and the census write into a target repo's machine-operated main
-checkout and then commit with :func:`commit_only`. When that commit does not
+``legibility/landing_route.py`` picks a run's route once, from the target's
+``legibility.yaml`` ``landing`` field. On the ``direct`` route the trickle and
+the census write into a target repo's machine-operated main checkout and
+commit with :func:`commit_only`, one bounded, lock-tolerant scoped commit. On
+the ``merge_queue`` route they write in a generation worktree and land through
+``legibility/queue_landing.py``; a write that does not land there is put back
+with :func:`roll_back` in that worktree, so the main checkout is never dirty.
+A roll-back there that cannot complete keeps the generation worktree for
+recovery (``legibility/queue_landing.py::roll_back``), and
+:attr:`Rollback.left_in` names it.
+
+On the direct route, when that commit does not
 land — refused by the target repo's pre-commit hook, still contended after
 its bounded lock retries, or failed for a plain git reason — the written
 paths stay dirty (or, after the scoped ``git add`` fallback, staged). Left
@@ -61,12 +70,15 @@ rollback-INCOMPLETE result, so the caller's escalation is still sent."""
 @dataclass(frozen=True)
 class CommitResult:
     """What :func:`commit_only` did: landed as ``sha``, or not, with git's
-    diagnostic from the last of its ``attempts``."""
+    diagnostic from the last of its ``attempts``. ``may_still_land`` is set
+    only by the merge-queue route, for a landing that was not confirmed but
+    whose request the queue may still land (its deploy was kept)."""
 
     ok: bool
     sha: str | None
     stderr: str
     attempts: int
+    may_still_land: bool = False
 
 
 _Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -165,6 +177,12 @@ class Rollback:
     failure: str | None = None
     """Why the checkout is NOT back at HEAD for these paths, or ``None``."""
 
+    left_in: Path | None = None
+    """When the roll-back is incomplete, the directory that still holds the
+    written content outside any quarantine: the checkout :func:`roll_back` ran
+    in, which is the main checkout on the direct route and the kept generation
+    worktree on the queue route. ``None`` once restored."""
+
     @property
     def restored(self) -> bool:
         return self.failure is None
@@ -203,20 +221,25 @@ def roll_back(
     Never raises: both callers are already inside a failure branch whose
     escalation must not be lost. If the quarantine cannot be written the
     checkout is left untouched, because a dirty tree is recoverable and a
-    destroyed night of mining is not.
+    destroyed night of mining is not. Every result that is not restored names
+    that checkout in :attr:`Rollback.left_in`.
     """
     try:
         root, rels = _repo_relative(repo, paths)
     except (OSError, RuntimeError, ValueError) as exc:
-        return Rollback(None, (), failure=f'{exc}; checkout left untouched')
+        return Rollback(None, (), failure=f'{exc}; {repo} left untouched', left_in=Path(repo))
     try:
         quarantine_dir = _quarantine(root, rels, project_id=project_id, label=label)
     except OSError as exc:
         return Rollback(
             None, rels,
-            failure=f'could not quarantine the refused content: {exc}; checkout left untouched',
+            failure=f'could not quarantine the refused content: {exc}; {root} left untouched',
+            left_in=root,
         )
-    return Rollback(quarantine_dir, rels, failure=_restore_to_head(root, rels))
+    failure = _restore_to_head(root, rels)
+    return Rollback(
+        quarantine_dir, rels, failure=failure, left_in=None if failure is None else root,
+    )
 
 
 def _repo_relative(

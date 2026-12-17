@@ -46,7 +46,7 @@ from fused_memory.server.write_triage import (
     triage_write,
 )
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
-from fused_memory.services.memory_service import RRF_K, SearchResults
+from fused_memory.services.memory_reads import RRF_K, SearchResults
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

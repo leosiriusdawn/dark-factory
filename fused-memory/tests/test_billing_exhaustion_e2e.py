@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -30,8 +31,9 @@ from _fm_polling import poll_until
 from _injected_backends import injected_backends
 from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
-from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
+from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from shared.project_layout import escalation_queue_dir
+from shared.testing_fake_clock import FakeClock
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import SourceStore
@@ -43,10 +45,13 @@ pytestmark = [pytest.mark.whole_tree_guard]
 
 _BILLING = 'provider_billing_exhausted'
 _DEAD_LETTER = 'durable_write_dead_letter'
+_QUEUE_CLOCK_START = 1_800_000_000.0
 
 
 @asynccontextmanager
-async def _running_service(config, build_memory_service, tmp_path) -> AsyncIterator[MemoryService]:
+async def _running_service(
+    config, build_memory_service, tmp_path, *, queue_clock: Callable[[], float] = time.time,
+) -> AsyncIterator[MemoryService]:
     """A MemoryService over a real queue and journal, re-probing parked writes fast.
 
     Every entry over one *tmp_path* opens the same queue and journal files, so
@@ -59,7 +64,7 @@ async def _running_service(config, build_memory_service, tmp_path) -> AsyncItera
     await journal.initialize()
     svc = build_memory_service(
         config, write_journal=journal, known_projects={'main': str(tmp_path)},
-        **mock_memory_backends(),
+        queue_clock=queue_clock, **mock_memory_backends(),
     )
     await svc.initialize()
     await svc.start()
@@ -139,30 +144,35 @@ class TestExhaustedCreditsOnTheDurablePath:
 
     @pytest.mark.asyncio
     async def test_restored_credits_drain_the_parked_writes_and_resolve_the_page(
-        self, billing_service,
+        self, mock_config, build_memory_service, tmp_path,
     ):
-        svc = billing_service
-        injected_backends(svc).graphiti.add_episode = AsyncMock(
-            side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
-        )
-        await _add_episode(svc, 'first')
-        await _add_episode(svc, 'second')
-        await poll_until(
-            lambda: _parked_counts(svc, at_least=2), timeout=20.0, message='nothing parked',
-        )
+        """The frozen queue clock holds the parked rows still until the test moves it to their re-probe horizon."""
+        clock = FakeClock(_QUEUE_CLOCK_START)
+        async with _running_service(
+            mock_config, build_memory_service, tmp_path, queue_clock=clock,
+        ) as svc:
+            injected_backends(svc).graphiti.add_episode = AsyncMock(
+                side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
+            )
+            await _add_episode(svc, 'first')
+            await _add_episode(svc, 'second')
+            await poll_until(
+                lambda: _parked_counts(svc, at_least=2), timeout=None, message='nothing parked',
+            )
 
-        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+            injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+            clock.advance(svc.config.queue.retry_max_delay_seconds)
 
-        async def _drained():
-            counts = await _counts(svc)
-            return counts if counts.get('completed', 0) >= 2 and not counts.get('parked') else None
+            async def _drained():
+                counts = await _counts(svc)
+                return counts if counts.get('completed', 0) >= 2 and not counts.get('parked') else None
 
-        await poll_until(_drained, timeout=20.0, message='the parked writes never drained')
-        root = _primary_root(svc)
-        await poll_until(
-            lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
-            timeout=20.0, message='the billing page was not resolved',
-        )
+            await poll_until(_drained, timeout=None, message='the parked writes never drained')
+            root = _primary_root(svc)
+            await poll_until(
+                lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
+                timeout=None, message='the billing page was not resolved',
+            )
 
     @pytest.mark.asyncio
     async def test_a_transient_429_still_dead_letters_without_a_billing_page(

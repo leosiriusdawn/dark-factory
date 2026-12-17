@@ -1,7 +1,8 @@
 """The worktrees a drift check's local leg can build, as git records them.
 
-A warm leg verifies in a ``_driftcheck-<hex>`` tree and a cold one in a
-``_merge-<hex>`` throwaway
+A seeded leg verifies in a ``_driftcheck-<hex>`` tree, a cold one in a
+``_merge-<hex>`` throwaway, and a leg on a project with a persistent merge
+lane in ``_merge-verify``, which the ``_merge-`` prefix also matches
 (orchestrator/src/orchestrator/merge_lane/liveness.py::drift_check_lane).
 """
 from __future__ import annotations

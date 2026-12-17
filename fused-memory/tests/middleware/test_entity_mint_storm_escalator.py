@@ -28,14 +28,19 @@ from __future__ import annotations
 
 import json
 import logging
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _edge_detail_builder import edge_detail
+from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from shared.project_layout import escalation_queue_dir
 
+from fused_memory.backends.edge_detail import EdgeEndpoint
 from fused_memory.middleware import entity_mint_storm_escalator as emse_mod
 from fused_memory.middleware.entity_mint_storm_escalator import (
     emit_entity_mint_storm_escalation,
 )
+from fused_memory.services.write_journal import WriteJournal
 
 pytestmark = pytest.mark.skipif(
     not emse_mod.HAS_ESCALATION,
@@ -166,6 +171,76 @@ class TestTheFiledEscalation:
             'the reversal path is only clean while a minted node is edgeless, '
             f'so the alarm has to say so: {detail!r}'
         )
+
+    def test_the_detail_names_every_minting_operation(self, tmp_path):
+        """A split_entity mint counts toward the alarm (task 3010), so an
+        operator reconciling the count against journal rows must be told to
+        sum split_entity rows too, and how a split-minted node is reversed:
+        reassign_edge each of its moved_edges back, or delete_entity when
+        moved_edges is empty."""
+        _emit(tmp_path)
+        detail = _filed(tmp_path)[0]['detail']
+
+        for op in emse_mod.ENTITY_MINT_OPERATIONS:
+            assert f"operation='{op}'" in detail, (op, detail)
+        assert 'split_entity' in emse_mod.ENTITY_MINT_OPERATIONS
+        assert 'new_entity_uuid' in detail and 'moved_edges' in detail, detail
+        assert 'reassign_edge' in detail, detail
+
+
+_MINT_PROJECT = 'dark_factory'
+_SPLIT_ENTITY = 'uuid-conflated'
+
+
+async def _mint_via_ensure_entity_node(mutations) -> None:
+    await mutations.ensure_entity_node(
+        name='Task 3222', project_id=_MINT_PROJECT, agent_id='curator-x',
+    )
+
+
+async def _mint_via_split_entity(mutations) -> None:
+    await mutations.split_entity(
+        _SPLIT_ENTITY, 'Task 3222', ['e1'], project_id=_MINT_PROJECT, agent_id='curator-x',
+    )
+
+
+@pytest.mark.asyncio
+async def test_every_minting_operation_journals_a_counted_operation_and_fires_the_alarm(
+    mock_config, tmp_path, monkeypatch,
+):
+    """ENTITY_MINT_OPERATIONS is the one home of the operations whose mint
+    counts toward the alarm, and the alarm text sends an operator to sum the
+    journal rows of exactly those operations. So each minting operation must
+    count toward the alarm and journal under a name in that set, and together
+    they must journal every name in it."""
+    mock_config.entity_mint.storm_threshold = 1
+    journaled: set[str] = set()
+    for mint in (_mint_via_ensure_entity_node, _mint_via_split_entity):
+        graphiti = graph_double(config=mock_config)
+        graphiti.get_edge_detail.return_value = edge_detail(
+            uuid='e1',
+            source=EdgeEndpoint(uuid=_SPLIT_ENTITY, name='conflated'),
+            target=EdgeEndpoint(uuid='uuid-other', name='other'),
+        )
+        journal = AsyncMock(spec=WriteJournal)
+        mutations = build_graph_mutations(
+            mock_config, graphiti, write_journal=journal,
+            known_projects={_MINT_PROJECT: str(tmp_path)},
+        )
+        emitter = MagicMock(return_value='esc-entity-mint-storm-1')
+        monkeypatch.setattr(
+            'fused_memory.services.graph_mutations.emit_entity_mint_storm_escalation', emitter,
+        )
+
+        await mint(mutations)
+
+        journal.log_write_op.assert_awaited_once()
+        row = journal.log_write_op.await_args.kwargs
+        assert row['success'] is True, (mint.__name__, row)
+        emitter.assert_called_once()
+        journaled.add(row['operation'])
+
+    assert journaled == set(emse_mod.ENTITY_MINT_OPERATIONS)
 
 
 class TestDedupeFold:

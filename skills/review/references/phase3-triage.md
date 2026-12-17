@@ -79,8 +79,7 @@ submit_result = submit_task(
         "suggestion_hash": hashlib.sha256(f"{finding['key']}|{run_id}".encode()).hexdigest()[:16],
     },
 )
-resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_root,
-                         timeout_seconds=<see skills/_shared/ticket-failure-handling.md>)
+resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_root)
 ```
 
 A correctness finding (a contract §6 live correctness defect, or one whose `tags[0]` is `kind:defect`, `run-record.md`) also carries `defects` in that `metadata` (contract §8):
@@ -126,7 +125,8 @@ The user's answer sets the disposition:
                   details="Accepted by <who> on <date>. Reopen if <condition>.",
                   metadata={"source": "review", "x_finding_key": finding["key"], "x_finding_run": run_id,
                             "x_acceptance_reason": "<the reason, as the user gave it>"})
-  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
+  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root,
+                  cancel_reason={"kind": "wont_fix", "note": "accepted: see x_acceptance_reason"})
   ```
 
   The reason goes in at submit, so the task is never seen cancelled without it. The acceptance task was filed a moment ago, so nothing depends on it or was spawned from it, and the cancel needs no `children`. A `cancel_children_undispositioned` refusal means something attached to it since: run `/cancel-with-children <task_id>`. Never accept by deferring: a `deferred` task is postponed work (contract §7).

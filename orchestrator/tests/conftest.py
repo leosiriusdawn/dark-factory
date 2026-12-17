@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import _async_mock_orphans
+import _leaked_task_drain
 import pytest
 import pytest_asyncio
 from _agent_cli_guard import assert_no_agent_cli_spawns, install_agent_cli_guard
@@ -53,6 +54,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directories at the front of sys.path so that
@@ -89,6 +91,7 @@ from _orch_helpers import (  # noqa: E402
     CLAIMANT_TTL_SECS,
     ExitContractViolationCollector,
     ample_disk_usage,
+    give_lane_timing_inputs,
     idle_psi_sample,
     pydantic_spec,
     reap_leaked_aiosqlite_connections,
@@ -101,6 +104,10 @@ from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 )
 from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     scrub_secret_env as scrub_secret_env,
+)
+from shared.sqlite_durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    Durability,
+    use_durability,
 )
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
@@ -126,26 +133,32 @@ _async_mock_orphans.track_async_mock_coroutines()
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _drain_leaked_tasks(_no_unexpected_exit_contract_violation):
-    """Cancel every task a test left pending, then wait, before its loop closes.
+async def _drain_leaked_tasks(monkeypatch, _no_unexpected_exit_contract_violation):
+    """Fail this test if it leaves a task on its event loop, draining every such task first.
 
-    A task cancelled between spawning a subprocess and connecting its pipes
-    survives ONE cancel: asyncio then awaits a transport exit that an
-    unconnected pipe can never signal. pytest-asyncio's ``Runner.close``
-    delivers exactly one, and hung on it. This cancel is the first of the two
-    such a task needs, and the bounded wait lets it land before ``Runner.close``
-    throws the second. Pinned end to end by test_leaked_task_drain.py.
-    Requesting ``_no_unexpected_exit_contract_violation`` keeps that guard
-    tearing down AFTER this drain, so a leaked run() that exits while being
-    cancelled is judged against the test that leaked it.
+    Task 5741; mechanism and bound in ``_leaked_task_drain.py``
+    (``CANCEL_ROUND_SECS``). The drain re-cancels each round and, as a last
+    resort, closes the coroutine of a task that ignores every cancel, so
+    ``asyncio.runners._cancel_all_tasks`` meets no leak and cannot hang. The
+    one exception is a coroutine that also swallows that close's
+    ``GeneratorExit``: it is still pending, and the failure names it
+    ``unstoppable`` and warns that loop teardown may hang on it.
+
+    Unlike the ``_reap_leaked_*`` fixtures, which silently clean up KNOWN leak
+    classes and never fail a test, this backstop names whatever they leave:
+    ``_drain_*`` fixtures fail the test, ``_reap_*`` fixtures never do.
+
+    It must tear down LAST of the async fixtures, so a task an inner fixture
+    leaks in its own teardown is still seen: both reapers request it, and it is
+    the first async fixture set up. Requesting ``monkeypatch`` keeps a test's
+    patches live while leaked tasks run their cancel handlers. Requesting
+    ``_no_unexpected_exit_contract_violation`` keeps that guard tearing down
+    AFTER this drain, so a leaked run() that exits while being cancelled is
+    judged against the test that leaked it. Pinned end to end, the
+    inner-fixture case included, by test_leaked_task_drain.py.
     """
     yield
-    own = asyncio.current_task()
-    pending = [t for t in asyncio.all_tasks() if t is not own and not t.done()]
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.wait(pending, timeout=5.0)
+    await _leaked_task_drain.fail_on_leaked_tasks()
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -157,11 +170,12 @@ async def _reap_leaked_merge_workers(_drain_leaked_tasks):
     subprocess work. The graceful ``worker.stop()`` (sets ``_running=False`` +
     sends sentinels + bounded drain) lets each loop FINISH its in-flight
     subprocess and exit cleanly; the abrupt cancel that loop teardown would
-    apply instead can wedge. Requesting ``_drain_leaked_tasks`` keeps that net
-    tearing down AFTER this one even if fixture names change. There are 100+
-    ``create_task(worker.run())`` sites with inline-only cleanup, so per-test
-    ``try/finally`` is not tractable. Best-effort and bounded: it never fails a
-    test and is a cheap no-op for tests that leak nothing.
+    apply instead can wedge. Requesting ``_drain_leaked_tasks`` keeps that
+    failing backstop tearing down AFTER this one even if fixture names change.
+    There are 100+ ``create_task(worker.run())`` sites with inline-only
+    cleanup, so per-test ``try/finally`` is not tractable. Best-effort and
+    bounded: it never fails a test and is a cheap no-op for tests that leak
+    nothing. Whatever it leaves on the loop, ``_drain_leaked_tasks`` fails loudly.
 
     Works for sync and async tests alike: pytest-asyncio (strict mode) provides a
     loop for this async fixture even under a sync test, where ``all_tasks()`` is
@@ -191,7 +205,7 @@ async def _reap_leaked_merge_workers(_drain_leaked_tasks):
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _reap_leaked_aiosqlite_connections():
+async def _reap_leaked_aiosqlite_connections(_drain_leaked_tasks):
     """Close any leaked aiosqlite connection before the per-test event loop closes.
 
     Task 2413 — fix for the scheduler-test xdist flake. ``aiosqlite.Connection``
@@ -222,7 +236,8 @@ async def _reap_leaked_aiosqlite_connections():
     never touch a closed loop. Best-effort and bounded (see
     ``reap_leaked_aiosqlite_connections`` in ``_orch_helpers.py``): it never
     fails a test and is a cheap no-op for the (vast majority of) tests that
-    leak no connection.
+    leak no connection. Requesting ``_drain_leaked_tasks`` tears that failing
+    backstop down after this; whatever this leaves on the loop, it fails loudly.
 
     ASSUMPTION: every aiosqlite connection in this suite is function-scoped
     (verified at task-2413 authorship time — no test uses a
@@ -269,7 +284,7 @@ def repo_root() -> Path | None:
 
 @pytest.fixture(scope='session', autouse=True)
 def pristine_repo_templates(
-    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest,
 ) -> Iterator[RepoTemplates]:
     """Install the process-wide ``_git_fixtures`` templates that ``seed_repo`` copies from.
 
@@ -279,8 +294,21 @@ def pristine_repo_templates(
     gets its own, mirroring the set-and-restore shape of
     ``df_pytest_isolation.py::_df_git_ceiling_at_basetemp``.  Templates build
     lazily: an unused worker pays one mkdir.
+
+    Scene templates are the exception to per-worker: loadgroup hands a class's
+    tests to many workers, so scenes publish into the controller's per-run
+    basetemp (an xdist worker's basetemp parent) and publish once per RUN; a
+    worker that finds the build in flight builds its own instead of waiting.
     """
-    with session_templates(tmp_path_factory.mktemp('git-templates')) as templates:
+    if hasattr(request.config, 'workerinput'):
+        scene_root = tmp_path_factory.getbasetemp().parent / 'git-scenes'
+    else:
+        scene_root = tmp_path_factory.mktemp('git-scenes')
+    with session_templates(
+        tmp_path_factory.mktemp('git-templates'),
+        scene_root=scene_root,
+        build_root=tmp_path_factory.mktemp('git-scene-builds'),
+    ) as templates:
         yield templates
 
 
@@ -304,7 +332,7 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
     The suite's one shared ``briefing``, so no test module imports one.
     """
     config = OrchestratorConfig(
-        project_root=tmp_path,
+        project_root=tmp_path / 'dark-factory',
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',
@@ -317,14 +345,22 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
 
 #: Guaranteed-absent ORCH_VERIFY_HOSTS_FILE (orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV); fixed like _ABSENT_WARM_LANE_SCRIPT_DIR below.
 _ABSENT_VERIFY_HOSTS_FILE = "/nonexistent/df-verify-hosts.yaml"
+#: Guaranteed-absent ORCH_EVAL_PRICE_SHEET (orchestrator/src/orchestrator/evals/price_sheet.py::PRICE_SHEET_ENV), so no test reads the operator's sheet.
+_ABSENT_EVAL_PRICE_SHEET = "/nonexistent/df-eval-price-sheet.yaml"
 
-#: The roster-locating inputs as the session inherited them, before any test pins them.
-_SESSION_ROSTER_LOCATING_ENV = {
-    name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
-}
+@pytest.fixture(scope="session")
+def _session_roster_locating_env() -> dict[str, str]:
+    """HOME and XDG_CONFIG_HOME as the session holds them before any test pins them.
+
+    Read at session setup, not at import, because DF_TEST_EMPTY_HOME masks both in
+    pytest_configure, after this conftest loads.
+    """
+    return {
+        name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
+    }
 
 
-def _refuse_the_operators_roster_file(monkeypatch) -> None:
+def _refuse_the_operators_roster_file(monkeypatch, session_roster_locating_env: dict[str, str]) -> None:
     """Make any config load that would resolve the session's default roster path fail the test.
 
     The ORCH_VERIFY_HOSTS_FILE pin alone cannot see a test that rebuilds the
@@ -333,7 +369,7 @@ def _refuse_the_operators_roster_file(monkeypatch) -> None:
     from orchestrator.verify_host_roster_file import RosterFileError, roster_file_path
 
     try:
-        operators_roster = roster_file_path(_SESSION_ROSTER_LOCATING_ENV)
+        operators_roster = roster_file_path(session_roster_locating_env)
     except RosterFileError:
         return
 
@@ -350,7 +386,7 @@ def _refuse_the_operators_roster_file(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_orch_config(monkeypatch, tmp_path):
+def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     """Isolate OrchestratorConfig from the real project tree for every test.
 
     ORCH_CONFIG_PATH is pinned to the canonical top-level
@@ -388,7 +424,8 @@ def _isolate_orch_config(monkeypatch, tmp_path):
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
     monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
-    _refuse_the_operators_roster_file(monkeypatch)
+    monkeypatch.setenv("ORCH_EVAL_PRICE_SHEET", _ABSENT_EVAL_PRICE_SHEET)
+    _refuse_the_operators_roster_file(monkeypatch, _session_roster_locating_env)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")
     monkeypatch.setenv("ORCH_VERIFY_USE_CGROUP_SCOPE", "false")
     monkeypatch.setenv("ORCH_VERIFY_COLD_PREPROVISION_COMMAND", "")
@@ -646,6 +683,7 @@ def pytest_configure(config: pytest.Config) -> None:
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
     from shared import usage_gate
@@ -770,6 +808,27 @@ def _hermetic_disk_usage(monkeypatch):
     patches ``shutil.disk_usage`` over this one with its own numbers.
     """
     monkeypatch.setattr(shutil, 'disk_usage', ample_disk_usage)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _scratch_sqlite_durability():
+    """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
+
+    A ``production_durability`` test sees FULL. Guard: test_scratch_sqlite_durability.py. The selection
+    lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
+    """
+    with use_durability(Durability.SCRATCH):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _production_durability_when_marked(request):
+    """A ``production_durability`` test's stores apply ``shared.sqlite_durability.DURABILITY_TRIAD``."""
+    if request.node.get_closest_marker('production_durability') is None:
+        yield
+        return
+    with use_durability(Durability.FULL):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -1098,7 +1157,7 @@ def make_steward(tmp_path: Path):
         below (``test_steward.py``'s ``steward_max_attempts=1`` rides this channel)
       - ``task`` — the task dict; ``task_id`` is derived from ``task['id']`` so
         the two can never disagree
-      - ``event_store`` / ``cost_store`` — forwarded verbatim
+      - ``event_store`` / ``cost_store`` / ``shadow`` — forwarded verbatim
       - ``escalation_queue`` — substitutes a caller-built queue (e.g. a real
         filesystem-backed ``EscalationQueue``) for the mock one; when supplied,
         no mock queue is built and the caller's own ``queue_dir`` is left alone
@@ -1145,6 +1204,7 @@ def make_steward(tmp_path: Path):
         event_store=None,
         cost_store=None,
         escalation_queue=None,
+        shadow=None,
     ):
         from orchestrator.steward import TaskSteward
 
@@ -1237,6 +1297,7 @@ def make_steward(tmp_path: Path):
             usage_gate=None,
             event_store=event_store,
             cost_store=cost_store,
+            shadow=shadow,
         )
 
     return _make
@@ -1364,6 +1425,7 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # Always-on services (task 5344): no enable gate, so the interval must be real.
     config.merge_heartbeat_interval_secs = 15.0
     config.stale_service_restart_interval_secs = 15.0
+    give_lane_timing_inputs(config)
     point_harness_stores_at(config, tmp_path)
     # Production default (task 4757). Unassigned, TaskWorkflow._invoke would
     # read a truthy Mock and run every mock-config workflow test strictly scoped.

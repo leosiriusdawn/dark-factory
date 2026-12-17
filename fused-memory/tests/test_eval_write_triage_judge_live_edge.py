@@ -41,7 +41,7 @@ from fused_memory.server.write_triage_judge import (
     JUDGE_VERDICTS,
     VERDICT_KEY,
 )
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 #: The committed curator-labelled corpus the seeded eval runs over.
 SEEDED_FIXTURE = Path(__file__).parent / 'fixtures' / 'write_triage_calibration.jsonl'

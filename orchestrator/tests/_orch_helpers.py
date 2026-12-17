@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
 import json
@@ -31,7 +32,7 @@ from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
-from orchestrator.config import ModuleConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
 
 if TYPE_CHECKING:
@@ -113,7 +114,9 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     This wires real implementations closing over the mock's own mutable
     state, so tests may still freely reassign ``scheduler_mock._dispatched``
     (a plain set) or ``scheduler_mock.lock_table`` (use :func:`mock_lock_table`)
-    and have the accessors reflect it.
+    and have the accessors reflect it. As on the real Scheduler, a task in
+    ``scheduler_mock._unconfirmed_claims`` counts for ``is_actively_held`` but
+    not for ``held_task_ids``.
 
     It also pins ``is_paused=False`` / ``pause_reason=None`` (task 5311): a
     bare MagicMock attribute is truthy, so every re-pend would otherwise read
@@ -124,6 +127,7 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     scheduler_mock._dispatched = set()
     scheduler_mock.lock_table = mock_lock_table()
     scheduler_mock._workflow_cancel_at = {}
+    scheduler_mock._unconfirmed_claims = set()
     scheduler_mock._RECONCILE_CANCEL_GRACE_S = 30.0
     scheduler_mock.is_dispatched = lambda tid: tid in scheduler_mock._dispatched
     scheduler_mock.note_workflow_cancelled = lambda tid: (
@@ -146,6 +150,11 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         or scheduler_mock.lock_table.is_held(tid)
         or scheduler_mock.workflow_cancel_recent(tid)
     )
+    scheduler_mock.held_task_ids = lambda: frozenset(
+        tid
+        for tid in {*scheduler_mock._dispatched, *scheduler_mock.lock_table._held, *scheduler_mock._workflow_cancel_at}
+        if scheduler_mock.is_actively_held(tid)
+    ) - scheduler_mock._unconfirmed_claims
 
 
 def wire_clear_claim_then_set_status(scheduler_mock: MagicMock) -> None:
@@ -355,7 +364,7 @@ class SpawnBudget(NamedTuple):
 # asyncio.  pytest-timeout then ended the worker AT THIS MARKER, which is why no
 # widening could close it.  The scene now runs with the probe switched off
 # (`escalate_preexisting_main_break=False` in `_make_config`), and conftest's
-# `_drain_leaked_tasks` delivers the first cancel before any loop closes.
+# `_drain_leaked_tasks` fails any test that leaks a task, draining it first.
 # Why the `+++ Timeout +++` banner's absence from a log proved nothing, and
 # what now reaches the log instead: test_whole_tree_scan_timeout_guard.py::
 # TestTimeoutConstants.
@@ -1166,8 +1175,8 @@ class HermeticMcpSession:
 
         Supported tools: ``get_tasks``, ``get_statuses``,
         ``get_external_statuses``, ``set_task_claimant``, ``set_task_status``,
-        ``get_task``, ``update_task``. Unknown tool names raise
-        ``NotImplementedError``.
+        ``get_task``, ``update_task``, ``find_tasks_by_metadata`` (an empty
+        page). Unknown tool names raise ``NotImplementedError``.
         """
         if name == 'get_tasks':
             return self._envelope(json.dumps({'tasks': self._tasks}))
@@ -1200,6 +1209,8 @@ class HermeticMcpSession:
             return self._envelope(json.dumps({'id': arguments.get('id')}))
         if name == 'update_task':
             return self._envelope(json.dumps({'id': arguments.get('id')}))
+        if name == 'find_tasks_by_metadata':
+            return self._envelope(json.dumps({'results': [], 'pagination': {'has_more': False}}))
         raise NotImplementedError(
             f'HermeticMcpSession: unknown tool {name!r} — add a branch in '
             'call_tool if this tool is needed by the test'
@@ -1334,6 +1345,32 @@ def _init_harness_state_for_test(h: Harness) -> None:
     h._init_digest_state()
 
 
+_LANE_TIMING_INPUTS = (
+    'verify_command_timeout_secs',
+    'verify_cold_command_timeout_secs',
+    'merge_verify_cold_command_timeout_secs',
+    'merge_verify_progress',
+    'orchestrator_restart_min_interval_secs',
+)
+
+
+@functools.cache
+def _package_defaults() -> OrchestratorConfig:
+    return package_defaults_config()
+
+
+def give_lane_timing_inputs(config: MagicMock) -> None:
+    """Give a mock config the package defaults of every field the lane timing derivation reads.
+
+    ``Harness._start_merge_worker`` derives the lane timing budgets (task 9140,
+    INV-16) outside any non-fatal guard, so a mock value there fails the start.
+    """
+    defaults = _package_defaults()
+    for name in _LANE_TIMING_INPUTS:
+        setattr(config, name, getattr(defaults, name))
+    config.module_configs_or_empty = {}
+
+
 def pydantic_spec(model: type[BaseModel]) -> type:
     """Return a proxy class exposing ``model``'s fields for ``MagicMock(spec_set=...)``.
 
@@ -1388,12 +1425,12 @@ def pydantic_spec(model: type[BaseModel]) -> type:
     # between BaseModel and the target model) are also included.  This is
     # intentional: spec_set should permit access to any non-BaseModel callable
     # the real object exposes, including helpers inherited from mixins.
-    for name, _ in inspect.getmembers(model, callable):
+    for name, value in inspect.getmembers(model, callable):
         if name.startswith('_'):
             continue
         if name in _BASEMODEL_ATTRS:
             continue
-        if isinstance(getattr(model, name, None), property):
+        if isinstance(value, property):
             # Belt-and-braces: plain properties fail callable() and are already
             # excluded by the predicate above.  This guard catches exotic
             # descriptors that subclass property AND implement __call__, which

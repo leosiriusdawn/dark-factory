@@ -1,13 +1,15 @@
 // Plumbing shared by the jsdom render suites (jsx_render.test.mjs,
 // jsx_render_quality.test.mjs, jsx_render_memory.test.mjs,
 // jsx_render_overview.test.mjs, jsx_render_task_deps.test.mjs,
-// render_app_shell.test.mjs, render_asset_skew.test.mjs): opening a dashboard
-// window that must stay console.error-free, or one whose contained throws the
-// test checks itself; clicking, switching the page's tab from its rail, and
-// finding a task's graph node, its Orchestrators-table row and its Tasks-tab
-// detail pane; mounting a child inside a RenderFailureBoundary
-// and reading render-failure notices; letting React's async act() run; and
-// answering on-demand fetches by url.
+// jsx_render_task_built_on.test.mjs,
+// jsx_render_escalations.test.mjs, render_app_shell.test.mjs,
+// render_asset_skew.test.mjs): opening a dashboard window that must stay
+// console.error-free, or one whose contained throws the test checks itself;
+// clicking, switching the page's tab from its rail, and finding a task's graph
+// node, its Orchestrators-table row and its Tasks-tab detail pane; finding the
+// one element carrying a data-testid; mounting a child inside a
+// RenderFailureBoundary and reading render-failure notices; letting React's
+// async act() run; and answering on-demand fetches by url.
 import assert from 'node:assert/strict';
 
 import { buildDashboardWindow } from './dom_harness.mjs';
@@ -84,6 +86,12 @@ export function openContainingWindow(t, options) {
   const harness = buildDashboardWindow(options);
   t.after(() => harness.close());
   return harness;
+}
+
+export function oneByTestId(root, testId) {
+  const found = root.querySelectorAll(`[data-testid="${testId}"]`);
+  assert.equal(found.length, 1, `expected exactly one [data-testid="${testId}"], found ${found.length}`);
+  return found[0];
 }
 
 export const NOTICE_SELECTOR = '[data-testid$="-render-failure-banner"]';

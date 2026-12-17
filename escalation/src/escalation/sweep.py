@@ -34,13 +34,14 @@ from pathlib import Path
 
 from escalation import archive
 from escalation.models import Escalation
-from escalation.queue import SEQ_COUNTER_SUFFIX, escalation_id_lock, read_escalation_for_scan
+from escalation.queue import SEQ_COUNTER_SUFFIX, escalation_id_lock
+from escalation.scan import read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
 #: Parse-failure exceptions caught by ``sweep.py``'s two scan sites, passed to
-#: ``read_escalation_for_scan``.  Deliberately WIDER than queue.py's
-#: ``_SCAN_PARSE_ERRORS``: the bare ``ValueError`` is what makes a sweep
+#: ``read_escalation_for_scan``.  Deliberately WIDER than the default tuple in
+#: ``scan.py::read_escalation_for_scan``: the bare ``ValueError`` is what makes a sweep
 #: tolerate a validation failure from ``Escalation.from_json`` — and, since
 #: ``UnicodeDecodeError`` subclasses ``ValueError``, an undecodable file too —
 #: by skipping that one record instead of aborting the whole pass.  Named once

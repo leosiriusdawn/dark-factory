@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from _edge_detail_builder import edge_detail
 from _fm_helpers import install_identity_mocks
 
 from fused_memory.backends.graphiti_client import ReadCompleteness, StaleSummaryResult
@@ -18,10 +19,14 @@ from fused_memory.services.write_journal import WriteJournal
 _COMPLETE = ReadCompleteness(complete=True, incomplete_kind=None)
 
 
-def graph_double() -> MagicMock:
-    """A Graphiti double holding a real identity lock, with a canned answer for every call a mutator awaits."""
+def graph_double(config: FusedMemoryConfig | None = None) -> MagicMock:
+    """A Graphiti double holding a real identity lock, with a canned answer for every call a mutator awaits.
+
+    Pass *config* when the test tunes its identity-lock bounds, so the double
+    reads them as the backend reads the shared config in production.
+    """
     graphiti = MagicMock()
-    install_identity_mocks(graphiti)
+    install_identity_mocks(graphiti, config=config)
     graphiti.update_edge = AsyncMock(
         return_value={'uuid': 'test-uuid', 'fact': 'updated', 'refreshed_nodes': []}
     )
@@ -36,6 +41,7 @@ def graph_double() -> MagicMock:
         'moved': True,
         'refreshed_nodes': ['old-uuid', 'new-uuid'],
     })
+    graphiti.get_edge_detail = AsyncMock(return_value=edge_detail())
     graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     graphiti.remove_episode = AsyncMock(return_value=None)

@@ -86,6 +86,9 @@ from shared.transcript_archive import ArchiveBeforeDelete, archive_before_delete
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_types import MetadataLookupRow
+from fused_memory.embedder.width import ContainerFamily
+from fused_memory.embedder.width_guard import Access, EmbedderWidthGuard
+from fused_memory.embedder.width_probes import WidthProbeResult, probe_collection_width
 from fused_memory.mcp_tools.scheduler_state import effective_lock_depth
 from fused_memory.middleware.cancelled_premise_blocklist import BlocklistEntry, load_blocklist
 from fused_memory.middleware.cancelled_premise_blocklist import (
@@ -123,6 +126,9 @@ from fused_memory.middleware.curator_types import (
     is_combine_eligible,
     item_count_of,
     render_declared_scope,
+    stored_task_embedding_text,
+    stored_task_files,
+    stored_task_title,
 )
 from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.middleware.operational_ask_registry import (
@@ -905,9 +911,11 @@ class TaskCurator:
         invoke: CuratorInvoke = invoke_with_cap_retry,
         embedder: CorpusEmbedder | None = None,
         qdrant_client: AsyncQdrantClient | None = None,
+        width_guard: EmbedderWidthGuard | None = None,
     ) -> None:
         self._config = config
         self._invoke = invoke
+        self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._taskmaster = taskmaster
         self._usage_gate = usage_gate
         self._cost_store = cost_store
@@ -1026,10 +1034,20 @@ class TaskCurator:
     def _collection_name(self, project_id: str) -> str:
         return f'task_curator_{project_id}'
 
+    async def _require_width(self, name: str, access: Access) -> None:
+        """Pass the embedder width guard (``embedder/width_guard.py``) for corpus *name*, probing over this curator's client."""
+        async def probe() -> WidthProbeResult:
+            return await probe_collection_width(
+                await self._get_qdrant(), name, width=self._width_guard.configured_width,
+            )
+
+        await self._width_guard.require(ContainerFamily.QDRANT_CURATOR, name, access, probe)
+
     async def _ensure_collection(self, project_id: str) -> str:
         name = self._collection_name(project_id)
         if name in self._initialized_collections:
             return name
+        await self._require_width(name, Access.WRITE)
         client = await self._get_qdrant()
         if not await client.collection_exists(name):
             from qdrant_client.models import Distance, VectorParams
@@ -2149,6 +2167,7 @@ class TaskCurator:
         try:
             client = await self._get_qdrant()
             name = self._collection_name(project_id)
+            await self._require_width(name, Access.SEARCH)
             if not await client.collection_exists(name):
                 return []
             embedding = await (await self._get_embedder()).create(clip_for_embedding(query))
@@ -2187,6 +2206,7 @@ class TaskCurator:
         try:
             client = await self._get_qdrant()
             name = self._collection_name(project_id)
+            await self._require_width(name, Access.SEARCH)
             if not await client.collection_exists(name):
                 raise NoStoredVectorError(project_id, task_id)
             records = await client.retrieve(
@@ -2253,7 +2273,10 @@ class TaskCurator:
         if not tasks:
             return BackfillResult()
 
-        titled = [task for task in tasks if _task_title(task)]
+        titled = [
+            (task, text) for task in tasks
+            if (text := stored_task_embedding_text(task)) is not None
+        ]
         result = BackfillResult(skipped=len(tasks) - len(titled))
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
@@ -2274,7 +2297,8 @@ class TaskCurator:
                 )
                 break
             embedded = await asyncio.gather(*(
-                self._backfill_point(task, project_id, embedder, embed_slots) for task in batch
+                self._backfill_point(task, text, project_id, embedder, embed_slots)
+                for task, text in batch
             ))
             points = [point for point in embedded if point is not None]
             landed = await self._upsert_backfill_batch(
@@ -2339,20 +2363,19 @@ class TaskCurator:
     async def _backfill_point(
         self,
         task: dict,
+        text: str,
         project_id: str,
         embedder: CorpusEmbedder,
         embed_slots: asyncio.Semaphore,
     ) -> PointStruct | None:
-        """The corpus point for titled *task*, or None when its embed fails (logged)."""
+        """The corpus point for titled *task* embedded over *text*, or None when its embed fails (logged)."""
         task_id = str(task.get('id', '') or '')
-        title = _task_title(task)
+        title = stored_task_title(task)
         description = str(task.get('description', '') or '')
-        files = _task_files(task)
+        files = stored_task_files(task)
         try:
             async with embed_slots:
-                embedding = await embedder.create(
-                    embedding_text(title, description, files, subject=task_id),
-                )
+                embedding = await embedder.create(text)
         except Exception:
             logger.warning(
                 'task_curator: backfill embed failed for task %s', task_id, exc_info=True,
@@ -2698,7 +2721,7 @@ class TaskCurator:
             # ignored the filter must not widen the stream.
             if str(t.get('status', '')) not in _OPEN_BACKLOG_STATUSES:
                 continue
-            task_modules = set(files_to_modules(_task_files(t), depth=lock_depth))
+            task_modules = set(files_to_modules(stored_task_files(t), depth=lock_depth))
             if not (task_modules & candidate_modules):
                 continue
             entry = _to_pool_entry(t, source='module', lock_depth=lock_depth)
@@ -3563,30 +3586,6 @@ def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:
     return len({tid for tid in task_ids if tid and tid not in admitted})
 
 
-def _task_title(task: dict) -> str:
-    """The stripped title of a raw taskmaster task dict; '' when it has none."""
-    return str(task.get('title', '') or '').strip()
-
-
-def _task_files(task: dict) -> list[str]:
-    """Extract files_to_modify from a raw taskmaster task dict.
-
-    Priority: top-level ``files_to_modify`` (curator wire shape) →
-    ``metadata.files`` (canonical orchestrator field) →
-    ``metadata.files_to_modify`` (legacy curator-internal name).
-    """
-    files = task.get('files_to_modify')
-    if files is None:
-        meta = task.get('metadata') or {}
-        if isinstance(meta, dict):
-            files = meta.get('files') or meta.get('files_to_modify')
-    if not files:
-        return []
-    if isinstance(files, str):
-        return [files]
-    return [str(f) for f in files if f]
-
-
 # The module and dependency streams pool the open backlog only: a done task
 # reaches the pool through the similarity-ordered embedding stream.
 _OPEN_BACKLOG_STATUSES: tuple[str, ...] = tuple(sorted(status.value for status in ACTIVE))
@@ -3631,7 +3630,7 @@ def _to_pool_entry(
     if not tid:
         return None
     status = str(task.get('status', 'unknown'))
-    files = _task_files(task)
+    files = stored_task_files(task)
     metadata = coerce_task_metadata(task.get('metadata')) or {}
     return PoolEntry(
         task_id=tid,

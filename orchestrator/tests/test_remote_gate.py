@@ -32,6 +32,7 @@ from typing import Any, ClassVar
 
 import pytest
 from _drift_probes import UncalledProbe
+from _flock_waiters import a_child_flock_waits_on
 from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
 from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
@@ -101,7 +102,7 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        '2be622f7358bad5b6ac94295bb7de0c0edc832368c2f636ab801109d90f0fbca'
+        '0307fe66b04333844f431c9ff73f2fd626ae62c33a304c6f5b9482c27c80b36d'
     )
 
 
@@ -630,23 +631,6 @@ def test_an_ensure_that_times_out_on_the_build_lock_leaves_it_in_place(
         assert os.fstat(held.fileno()).st_ino == lock_path.stat().st_ino
 
 
-def _a_child_flock_waits_on(parent: int, handle: typing.IO[str]) -> bool:
-    """Whether a child of *parent* is blocked in flock on the file *handle* has open.
-
-    A waiter row reads ``<id>: -> FLOCK <mode> <access> <pid> <maj:min:inode> ...``.
-    Its device is the superblock's, which can differ from st_dev, so only the
-    inode is matched; the parent keeps another process's waiter from matching.
-    """
-    inode = f':{os.fstat(handle.fileno()).st_ino}'
-    for line in Path('/proc/locks').read_text().splitlines():
-        match line.split():
-            case [_, '->', 'FLOCK', _, _, pid, file_id, *_] if file_id.endswith(inode):
-                waiter = read_stat_fields(Path('/proc', pid), skip_malformed=True)
-                if waiter is not None and waiter.ppid == parent:
-                    return True
-    return False
-
-
 _ENSURE_EXIT_CEILING_SECS = 60
 
 
@@ -659,7 +643,8 @@ def test_an_ensure_whose_lock_file_is_replaced_while_it_waits_locks_the_new_file
     proc = remote.popen()
     try:
         first = handles[0]
-        assert _holds_within(lambda: _a_child_flock_waits_on(proc.pid, first), 30)
+        first_inode = os.fstat(first.fileno()).st_ino
+        assert _holds_within(lambda: a_child_flock_waits_on(proc.pid, first_inode), 30)
 
         lock.unlink()
         second = lock.open('w')
@@ -667,7 +652,8 @@ def test_an_ensure_whose_lock_file_is_replaced_while_it_waits_locks_the_new_file
         fcntl.flock(second, fcntl.LOCK_EX)
         first.close()
 
-        assert _holds_within(lambda: _a_child_flock_waits_on(proc.pid, second), 10)
+        second_inode = os.fstat(second.fileno()).st_ino
+        assert _holds_within(lambda: a_child_flock_waits_on(proc.pid, second_inode), 10)
         assert remote.builds() == 0
 
         second.close()
@@ -719,8 +705,8 @@ def _gate_uv(fingerprint: str, verdict_json: str) -> str:
     """A fake ``uv sync`` building a gate binary that answers like a real one.
 
     ``gate-identity`` prints its own checkout's HEAD with *fingerprint*;
-    ``verify-merge`` logs that HEAD and its arguments to ``$GATE_VERIFY_LOG``
-    and prints *verdict_json*.
+    ``verify-merge`` and ``reap-verify-worktrees`` log that HEAD and their
+    arguments to ``$GATE_VERIFY_LOG``; ``verify-merge`` prints *verdict_json*.
     """
     return (
         '#!/usr/bin/env bash\nset -eu\nmkdir -p .venv/bin\n'
@@ -732,6 +718,7 @@ def _gate_uv(fingerprint: str, verdict_json: str) -> str:
         f'"$here" {fingerprint} ;;\n'
         'verify-merge) echo "$here $*" >> "$GATE_VERIFY_LOG"; '
         f'printf "%s\\n" {shlex.quote(verdict_json)} ;;\n'
+        'reap-verify-worktrees) echo "$here $*" >> "$GATE_VERIFY_LOG" ;;\n'
         '*) exit 2 ;;\n'
         'esac\n'
         'BIN\n'
@@ -1908,31 +1895,36 @@ def test_reap_stamp_script_text_is_the_packaged_script():
 
 
 @pytest.mark.asyncio
-async def test_reap_idle_gates_launches_the_reaper_detached():
+async def test_launch_remote_reapers_launches_both_reapers_detached():
     transport = _Scripted(reap=(0, '{"gate_root": true, "age_secs": 42}', ''))
 
-    reading = await _scripted_runner(transport).reap_idle_gates()
+    reading = await _scripted_runner(transport, config_path='/cfg/laptop.yaml').launch_remote_reapers()
 
     assert reading == ReapStamp(path='/gates/.last-reap', gate_root=True, age_secs=42)
-    [(_, argv, _)] = transport.calls
+    [(role, argv, _)] = transport.calls
+    assert role == 'reap'
     command = argv[-1]
     probe = shlex.join(['env', 'GATE_ROOT=/gates', 'bash', '-c', reap_stamp_script_text(), 'reap-stamp'])
     assert command.startswith(f'{probe}; ')
     assert f'; {REMOTE_TOOL_PATH_PRELUDE} nohup env GATE_ROOT=/gates bash -c ' in command
-    assert command.endswith(' reap-gates </dev/null >/dev/null 2>&1 &')
+    assert ' reap-gates </dev/null >/dev/null 2>&1 & ' in command
+    assert command.endswith(
+        f'& {REMOTE_TOOL_PATH_PRELUDE} nohup env ORCH_GATE_BIN={_GATE_BIN} orchestrator '
+        'reap-verify-worktrees --config /cfg/laptop.yaml </dev/null >/dev/null 2>&1 &'
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reply', [(255, '', 'unreachable'), OSError('no ssh')])
 async def test_a_reap_launch_that_never_reached_the_host_reads_none(reply):
-    assert await _scripted_runner(_Scripted(reap=reply)).reap_idle_gates() is None
+    assert await _scripted_runner(_Scripted(reap=reply)).launch_remote_reapers() is None
 
 
 @pytest.mark.asyncio
 async def test_a_reap_stamp_reply_that_does_not_parse_reads_unreadable_with_sshs_stderr():
     transport = _Scripted(reap=(0, '', 'stat: invalid option -- c\n'))
 
-    reading = await _scripted_runner(transport).reap_idle_gates()
+    reading = await _scripted_runner(transport).launch_remote_reapers()
 
     assert isinstance(reading, ReapStampUnreadable)
     assert reading.path == '/gates/.last-reap'
@@ -1946,7 +1938,7 @@ _DETACHED_REAP_HANG_CEILING_SECS = 120
 
 
 @pytest.mark.asyncio
-async def test_reap_idle_gates_reads_the_stamp_of_the_run_it_launched_before(
+async def test_launch_remote_reapers_reads_the_stamp_of_the_run_it_launched_before(
     gate_scene: _GateScene,
 ):
     gates = gate_scene.gates
@@ -1956,18 +1948,34 @@ async def test_reap_idle_gates_reads_the_stamp_of_the_run_it_launched_before(
     stamp = gates / REAP_STAMP
     runner = gate_scene.runner()
 
-    first = await runner.reap_idle_gates()
+    first = await runner.launch_remote_reapers()
 
     assert first == ReapStamp(path=str(stamp), gate_root=True, age_secs=None)
     assert await asyncio.to_thread(_holds_within, stamp.exists, _DETACHED_REAP_HANG_CEILING_SECS)
     assert not idle.exists()
 
     first_run = stamp.stat().st_mtime_ns
-    second = await runner.reap_idle_gates()
+    second = await runner.launch_remote_reapers()
 
     assert isinstance(second, ReapStamp) and second.gate_root
     assert second.age_secs is not None
     assert 0 <= second.age_secs <= math.ceil(time.time() - first_run / 1e9) + 1
     assert await asyncio.to_thread(
         _holds_within, lambda: stamp.stat().st_mtime_ns > first_run, _DETACHED_REAP_HANG_CEILING_SECS,
+    )
+
+
+@pytest.mark.asyncio
+async def test_launch_remote_reapers_runs_the_worktree_sweep_through_the_gate_binary(
+    gate_scene: _GateScene,
+):
+    runner = gate_scene.runner()
+    await runner.ensure_gate()
+
+    await runner.launch_remote_reapers()
+
+    log, ran = gate_scene.verify_log, f'{gate_scene.deployed} reap-verify-worktrees'
+    assert await asyncio.to_thread(
+        _holds_within, lambda: log.exists() and ran in log.read_text().splitlines(),
+        _DETACHED_REAP_HANG_CEILING_SECS,
     )

@@ -7,8 +7,9 @@
 // Babel compile once, so render tests share as few files as possible: this
 // one, jsx_render_quality.test.mjs for the quality dashboard's seams,
 // jsx_render_memory.test.mjs for MemoryTab's, jsx_render_overview.test.mjs
-// for the Overview's Host load card, and jsx_render_task_deps.test.mjs for the
-// dependency chips' seam. The window/act/fetch plumbing they use is
+// for the Overview's Host load card, jsx_render_task_deps.test.mjs for the
+// dependency chips' seam, and jsx_render_escalations.test.mjs for the
+// Escalations sidebar's. The window/act/fetch plumbing they use is
 // _render_helpers.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,7 +18,6 @@ import { caughtFrom } from './_caught.mjs';
 import {
   NOTICE_SELECTOR,
   UNIT_NOTICE_TESTID,
-  allowAsyncAct,
   assertReportsOnlyContainedThrows,
   assertSiblingRenders,
   click,
@@ -26,12 +26,11 @@ import {
   listFlat,
   mountInsideBoundary,
   noticeLines,
+  oneByTestId,
   openContainingWindow,
   openTab,
   openWindow,
   orchTaskRow,
-  settle,
-  stubFetch,
   taskDetailOf,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
@@ -39,8 +38,6 @@ import {
   burndownBlock,
   burndownProjectBlock,
   escalationAnalytics,
-  escalationRow,
-  escalationsPayload,
   memoryEvalCard,
   memoryEvalEscalation,
   memoryEvalMetric,
@@ -1061,229 +1058,6 @@ test("app.jsx leaves a full-page notice naming the error when App's own body thr
   assertReportsOnlyContainedThrows(page.consoleErrors);
 });
 
-// ── Decision 7: the sidebar's check-owner section (escalation_check_owner.js::checkOwnerPanel) ──
-// A dependency_capability record names two tasks: its own task_id is the
-// blocked dependent, and delivered_check_owner.task_id is the owner whose
-// declaration sites are edited. The fixture ids differ, so a swap is caught.
-
-const CHECK_OWNER_TASK = '7514';
-const CHECK_DEPENDENT_TASK = '7600';
-const CHECK_SIDECAR_PATH = 'plans/x.capabilities.yaml';
-
-function checkOwnerRow(deliveredCheckOwner) {
-  return escalationRow({
-    id: `esc-${CHECK_DEPENDENT_TASK}-1`,
-    taskId: CHECK_DEPENDENT_TASK,
-    summary: 'delivered check graph-index-provisioned fails on main',
-    project: PROJECT,
-    deliveredCheckOwner,
-  });
-}
-
-function declaredCheckOwner(sidecar) {
-  return { task_id: CHECK_OWNER_TASK, check_name: 'graph-index-provisioned', sidecar };
-}
-
-function shownTaskId(window, id) {
-  return `T-${window.DF_SHELL.taskId(id)}`;
-}
-
-// Land `row` as the only escalation, open the tab, click the row, and return
-// the sidebar it opens.
-function openSidebar(harness, row) {
-  const { window } = harness;
-  seedDashboardData(window, {
-    ESCALATIONS: escalationsPayload([{ project: PROJECT, rows: [row] }]),
-    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ESCALATIONS']),
-  });
-  const { container } = harness.mount(window.DF_TABS.EscalationsTab, { projectFilter: [] });
-  const tableRow = [...container.querySelectorAll('tbody tr')].find(
-    tr => tr.querySelector('td')?.textContent === shownTaskId(window, row.task_id),
-  );
-  assert.ok(tableRow, "the escalation's row did not render, so its sidebar cannot be opened");
-  click(window, tableRow);
-  const dialog = container.querySelector('[role="dialog"]');
-  assert.ok(dialog, 'clicking the row opened no sidebar');
-  return dialog;
-}
-
-function oneByTestId(root, testId) {
-  const found = root.querySelectorAll(`[data-testid="${testId}"]`);
-  assert.equal(found.length, 1, `expected exactly one [data-testid="${testId}"], found ${found.length}`);
-  return found[0];
-}
-
-test("tab_escalations.jsx::EscalationSidebar renders checkOwnerPanel's owner, check, declaration sites and dependent", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner({ path: CHECK_SIDECAR_PATH, on_main: 'declares' }));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  const owner = shownTaskId(harness.window, panel.ownerTaskId);
-  const dependent = shownTaskId(harness.window, panel.dependentTaskId);
-  assert.notEqual(owner, dependent, 'the fixture must make the owner and the dependent differ');
-  const section = oneByTestId(dialog, 'esc-check-owner');
-
-  const ownerLine = oneByTestId(section, 'esc-check-owner-owner').textContent;
-  assert.ok(ownerLine.includes(owner) && ownerLine.includes(panel.checkName), ownerLine);
-  assert.ok(!ownerLine.includes(dependent), `the owner line names the dependent: ${ownerLine}`);
-
-  const metadataSite = oneByTestId(section, 'esc-check-owner-metadata').textContent;
-  assert.ok(metadataSite.includes(owner) && metadataSite.includes(panel.checkName), metadataSite);
-
-  const sidecarSite = oneByTestId(section, 'esc-check-owner-sidecar').textContent;
-  assert.ok(sidecarSite.includes(panel.sidecarPath) && sidecarSite.includes(panel.sidecarCaption), sidecarSite);
-
-  const dependentLine = oneByTestId(section, 'esc-check-owner-dependent').textContent;
-  assert.ok(dependentLine.includes(dependent), dependentLine);
-  assert.ok(!dependentLine.includes(owner), `the dependent line names the owner: ${dependentLine}`);
-});
-
-test("tab_escalations.jsx::EscalationSidebar tones an unverified sidecar's caption with checkOwnerPanel's tone", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner({ path: CHECK_SIDECAR_PATH, on_main: 'unverified' }));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  assert.ok(panel.sidecarTone, 'the fixture must be a toned sidecar state');
-  const captions = [...oneByTestId(dialog, 'esc-check-owner-sidecar').querySelectorAll('span')].filter(
-    span => span.textContent === panel.sidecarCaption,
-  );
-  assert.equal(captions.length, 1, 'the sidecar site must render its caption in exactly one span');
-  assert.ok(captions[0].classList.contains(panel.sidecarTone), captions[0].className);
-});
-
-test("tab_escalations.jsx::EscalationSidebar renders checkOwnerPanel's no-sidecar caption and no sidecar path", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner(null));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  assert.equal(panel.sidecarPath, null);
-  const sidecarSite = oneByTestId(dialog, 'esc-check-owner-sidecar');
-  assert.ok(sidecarSite.textContent.includes(panel.sidecarCaption), sidecarSite.textContent);
-  assert.equal(sidecarSite.querySelector('.mono'), null, 'a site with no sidecar renders no sidecar path');
-  assert.ok(!dialog.textContent.includes(CHECK_SIDECAR_PATH), 'the sidebar names a sidecar path it was not given');
-  oneByTestId(dialog, 'esc-check-owner-owner');
-});
-
-test("tab_escalations.jsx::EscalationSidebar renders a sidecar with no path or on_main as a sidecar, in checkOwnerPanel's words", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner({}));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  const sidecarSite = oneByTestId(dialog, 'esc-check-owner-sidecar');
-  assert.equal(sidecarSite.querySelector('.mono')?.textContent, panel.sidecarPath, 'a pathless sidecar must keep its path slot');
-  assert.ok(sidecarSite.textContent.includes(panel.sidecarCaption), sidecarSite.textContent);
-  assert.ok(!dialog.textContent.includes('undefined'), dialog.textContent);
-});
-
-test('tab_escalations.jsx::EscalationSidebar renders no check-owner section without an owner, the same for an absent key as for null', t => {
-  const absentHarness = openWindow(t);
-  const absent = checkOwnerRow(undefined);
-  assert.equal('delivered_check_owner' in absent, false, 'the fixture must make absence real, not undefined-valued');
-  const absentDialog = openSidebar(absentHarness, absent);
-  assert.equal(absentHarness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(absent), null);
-  assert.equal(absentDialog.querySelector('[data-testid="esc-check-owner"]'), null);
-
-  const nullHarness = openWindow(t);
-  const nullDialog = openSidebar(nullHarness, checkOwnerRow(null));
-
-  assert.equal(nullDialog.innerHTML, absentDialog.innerHTML);
-});
-
-// ── The sidebar's linked-task description (data.js::ON_DEMAND_KEYS.taskProse) ──
-// Task rows carry no prose, so the drawer reads the linked task's description
-// through the on-demand read the Task Detail pane uses, addressed by the uid
-// active_tasks.task_uid builds: `<project>/T-<id>`.
-
-const PROSE_TASK = '7700';
-const PROSE_URL_PREFIX = '/api/v2/dashboard/task/';
-
-function linkedTaskRow(task) {
-  return escalationRow({ id: `esc-${PROSE_TASK}-1`, taskId: PROSE_TASK, summary: 'needs a ruling', project: PROJECT, task });
-}
-
-// Answers the taskProse url for `uid` with `response`, a fetch Response or a
-// promise of one. Returns every url asked for.
-function stubProseFetch(window, uid, response) {
-  return stubFetch(window, { [window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.url(uid)]: response });
-}
-
-function proseResponse(window, uid, prose) {
-  const { key } = window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse;
-  return { ok: true, status: 200, json: async () => ({ [key(uid)]: prose }) };
-}
-
-const PROSE_UNAVAILABLE = 'The description of this task could not be fetched.';
-
-test("tab_escalations.jsx::EscalationSidebar renders the linked task's description from the taskProse on-demand read", async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  const asked = stubProseFetch(window, uid, proseResponse(window, uid, { description: 'why it exists', details: '' }));
-  const row = linkedTaskRow(undefined);
-  assert.equal('description' in row.task.value, false, 'the card itself must carry no description');
-
-  const dialog = openSidebar(harness, row);
-  await settle(window);
-
-  assert.ok(dialog.textContent.includes('why it exists'), dialog.textContent);
-  assert.deepEqual(
-    asked.filter(url => url.startsWith(PROSE_URL_PREFIX)),
-    [window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.url(uid)],
-  );
-});
-
-test('tab_escalations.jsx::EscalationSidebar requests no taskProse for a card that is a hole', async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  const asked = stubProseFetch(window, uid, proseResponse(window, uid, { description: 'why it exists', details: '' }));
-  const row = linkedTaskRow(wireDatum(null, { state: 'unknown', reason: 'the task could not be read' }));
-
-  const dialog = openSidebar(harness, row);
-  await settle(window);
-
-  assert.ok(dialog.textContent.includes('the task could not be read'), dialog.textContent);
-  assert.deepEqual(asked.filter(url => url.startsWith(PROSE_URL_PREFIX)), []);
-});
-
-test("tab_escalations.jsx::EscalationSidebar shows loading… until the linked task's taskProse read answers", async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  let answer;
-  stubProseFetch(window, uid, new Promise(resolve => { answer = resolve; }));
-
-  const dialog = openSidebar(harness, linkedTaskRow(undefined));
-  await settle(window);
-  assert.ok(dialog.textContent.includes('loading…'), dialog.textContent);
-
-  answer(proseResponse(window, uid, { description: 'why it exists', details: '' }));
-  await settle(window);
-  assert.ok(dialog.textContent.includes('why it exists'), dialog.textContent);
-  assert.equal(dialog.textContent.includes('loading…'), false, dialog.textContent);
-});
-
-test("tab_escalations.jsx::EscalationSidebar says the linked task's description could not be fetched when its taskProse read fails", async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  stubProseFetch(window, uid, { ok: false, status: 503, json: async () => ({}) });
-
-  const dialog = openSidebar(harness, linkedTaskRow(undefined));
-  await settle(window);
-
-  assert.ok(dialog.textContent.includes(PROSE_UNAVAILABLE), dialog.textContent);
-  assert.equal(dialog.textContent.includes('loading…'), false, dialog.textContent);
-});
-
 // ── Decision 8: the Tasks tab's preferences go through persisted_state.js ──
 // A key exists only while its value differs from its default, and a write the
 // browser refuses is reported on console.warn rather than swallowed.
@@ -1944,7 +1718,7 @@ test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdict
     }),
     memoryEvalMetric({
       metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire', value: 1, limit_ref: limitRef,
-      trend: { labels: ['20260704T031500Z', '20260705T031500Z'], values: [1, 1] },
+      trend: { values: [1, 1] },
       verdicts: [
         memoryEvalVerdict({
           item: 't-alpha', verdict: 'alarm', verdict_detail: "Item 't-alpha' newly fails and is not grandfathered.",
@@ -1965,6 +1739,31 @@ test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdict
   assertItemsNamed(rows.filter(row => row.metric.metric_id === TRIPWIRE));
   assert.equal(occurrences(container.textContent, limitRef), 1, "the tripwire's limit_ref renders once");
   assert.ok(rows[1].tr.textContent.includes(limitRef), 'limit_ref renders on the metric row, not an item row');
+});
+
+const THREE_RUN_STAMPS = ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'];
+
+// The one metric row of a card over THREE_RUN_STAMPS whose metric carries `values`.
+function mountMetricOverThreeRuns(t, values) {
+  const metrics = [memoryEvalMetric({ trend: { values } })];
+  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics, THREE_RUN_STAMPS)] });
+  const { container } = mountMemoryEvals(t, payload);
+  return metricRowElements(container, metrics)[0].tr;
+}
+
+test("tab_memory_evals.jsx::MemoryEvalMetricRow draws a metric's trend over its eval card's run_stamps", t => {
+  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8, 0.9]);
+  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
+  assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
+});
+
+test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disagree with its card's run_stamps", t => {
+  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8]);
+  assert.equal(tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length, 0, 'a misaligned trend was drawn');
+  const mismatch = oneByTestId(tr, 'memory-eval-trend-mismatch').textContent;
+  assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
+  const footers = [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
+  assert.deepEqual(footers, ['2 pts'], 'the footer must count the values the trend states read, not the run_stamps');
 });
 
 // ── Decision 12: the filed cell (task_row_cells.js::filedCellState) ──

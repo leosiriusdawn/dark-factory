@@ -17,6 +17,7 @@ import dataclasses
 import json
 import logging
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -44,7 +45,7 @@ from shared.proc_group import unified_cgroup_path
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
-from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.verify import _run_cmd, run_verification
 from orchestrator.verify_command_resources import (
@@ -380,6 +381,16 @@ class TestRecordAtExit:
 
         assert record.capture is Capture.UNAVAILABLE
         assert 'ended before its capture completed' in record.capture_reason
+
+    def test_an_incomplete_capture_keeps_the_noted_relocations(self, tmp_path):
+        capture = _launched_capture(_exit_capture_dir(tmp_path, complete=False))
+        capture.note_relocated({'run-u1.scope'})
+
+        record = capture.record(**IDENTITY)
+
+        assert record.capture is Capture.UNAVAILABLE
+        assert 'ended before its capture completed' in record.capture_reason
+        assert record.relocated_scopes == frozenset({'run-u1.scope'})
 
     def test_a_complete_capture_reads_exit(self, tmp_path):
         record = _launched_capture(_exit_capture_dir(tmp_path)).record(**IDENTITY)
@@ -948,6 +959,32 @@ def _relocating(unit: str, seconds: int) -> str:
     return f'systemd-run --user --scope --quiet --collect --unit={unit} sleep {seconds}; true'
 
 
+def _relocating_until_released(unit: str, release: Path) -> str:
+    wait = f'until [ -e {shlex.quote(str(release))} ]; do sleep 0.05; done'
+    return (
+        f'systemd-run --user --scope --quiet --collect --unit={unit} '
+        f'/bin/sh -c {shlex.quote(wait)}; true'
+    )
+
+
+RELOCATION_RECHECK_SECS = 0.05
+
+
+async def _until_relocation_noted(
+    capture: CommandCapture, unit: str, run: asyncio.Task[tuple[int, str, bool]]
+) -> None:
+    """Return once the relocation watch has noted *unit*; fail at once if *run* ends first.
+
+    A watch that never notes it is left to the per-test timeout.
+    """
+    while unit not in capture.record(**IDENTITY).relocated_scopes:
+        if run.done():
+            raise AssertionError(
+                f'the command ended with {run.result()!r} before the relocation watch noted {unit}'
+            )
+        await asyncio.wait({run}, timeout=RELOCATION_RECHECK_SECS)
+
+
 ALLOCATE_200_MIB = (
     "python3 -c \"x = b'x' * (200 * 1024 * 1024); print('allocated', len(x))\"; exec true"
 )
@@ -1013,17 +1050,24 @@ class TestRunCmdCapturesInItsRealScope:
     @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
-    @pytest.mark.timing(reason='the watcher must sample while the inner scope lives')
     async def test_a_relocating_command_that_exits_reads_relocated(
         self, tmp_path, inner_unit, real_project_slice: RealProjectSlice
     ):
+        release = tmp_path / 'release'
         async with allocate_command_capture() as capture:
-            rc, _output, _ = await _scoped(
-                _relocating(inner_unit, 4),
-                tmp_path,
-                real_project_slice.slice_name,
-                capture=capture,
+            run = asyncio.create_task(
+                _scoped(
+                    _relocating_until_released(inner_unit, release),
+                    tmp_path,
+                    real_project_slice.slice_name,
+                    capture=capture,
+                )
             )
+            try:
+                await _until_relocation_noted(capture, inner_unit, run)
+            finally:
+                release.touch()
+            rc, _output, _ = await run
             record = capture.record(**IDENTITY)
 
         assert rc == 0
@@ -1123,13 +1167,12 @@ class TestRunVerificationRecordsTheRealScope:
     async def test_the_summary_records_cpu_and_peak_captured_at_exit(
         self, tmp_path, real_project_slice: RealProjectSlice
     ):
-        worktree = tmp_path / 'wt'
-        (worktree / '.task').mkdir(parents=True)
+        worktree = real_project_slice.project_root
+        (worktree / '.task').mkdir()
         config = OrchestratorConfig(
             project_root=worktree,
             verify_use_cgroup_scope=True,
             verify_admission_enabled=False,
-            fused_memory=FusedMemoryConfig(project_id=real_project_slice.project_id),
         )
         module = ModuleConfig(
             prefix='pkg',

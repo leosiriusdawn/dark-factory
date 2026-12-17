@@ -78,9 +78,8 @@ A dry run is NOT gated on write capability -- it mutates nothing, so the
 classification report stays obtainable from anywhere, sandboxed or not.
 
 The delete/re-add is VERIFIED-PERSISTED, not assumed. ``MemoryService.add_memory``
-swallows a Mem0 write failure into ``AddMemoryResponse.message`` as
-``[mem0_error: ...]`` and returns NORMALLY, so a returned response is not by
-itself evidence of a write. A non-raising add that did not persist is therefore
+reports a Mem0 write failure in ``AddMemoryResponse.store_errors`` and returns
+NORMALLY, so a returned response is not by itself evidence of a write. A non-raising add that did not persist is therefore
 treated IDENTICALLY to a throw -- ``content_lost_in_flight``, a ``logger.error``,
 ``repaired`` left False, and a non-zero exit. And because a repaired record has
 to land back in mem0 to replace what the delete removed, a record whose category
@@ -324,22 +323,22 @@ def readd_persisted(response: Any) -> tuple[bool, str]:
 
     Pure, no I/O. This exists because a non-raising ``add_memory`` is NOT
     evidence of a write: ``MemoryService.add_memory`` catches ``Exception`` on
-    the Mem0 path, logs it, sets ``_mem0_error``, and then returns a perfectly
-    NORMAL ``AddMemoryResponse`` whose ``message`` carries
-    ``[mem0_error: ...]``. Trusting the absence of an exception would therefore
-    mark the record repaired AFTER the delete already removed the only copy --
-    permanent content loss reported as a clean sweep.
+    the Mem0 path, logs it, and then returns a perfectly NORMAL
+    ``AddMemoryResponse`` whose ``store_errors`` carries a ``mem0`` entry.
+    Trusting the absence of an exception would therefore mark the record
+    repaired AFTER the delete already removed the only copy -- permanent
+    content loss reported as a clean sweep.
 
     Three independent things must all hold, because each can fail alone:
       * ``memory_ids`` is non-empty  -- an empty result is mem0's silent
         dedup/infer no-op drop;
       * ``mem0`` appears in ``stores_written`` -- a Graphiti-only write has not
         restored the Qdrant copy the delete removed;
-      * ``message`` carries no ``mem0_error`` -- the swallowed-failure marker.
+      * ``store_errors`` has no ``mem0`` entry -- the swallowed failure.
 
-    Stores are compared via ``getattr(s, 'value', s)`` so a real
-    ``SourceStore`` member, a plain ``'mem0'`` string, and a test double all
-    read identically.
+    Stores, in the lists and as ``store_errors`` keys, are compared via
+    ``getattr(s, 'value', s)`` so a real ``SourceStore`` member, a plain
+    ``'mem0'`` string, and a test double all read identically.
     """
     memory_ids = getattr(response, 'memory_ids', None) or []
     if not memory_ids:
@@ -349,9 +348,10 @@ def readd_persisted(response: Any) -> tuple[bool, str]:
     if not any(getattr(store, 'value', store) == 'mem0' for store in stores):
         return False, 'add_memory did not report a mem0 write in stores_written'
 
-    message = getattr(response, 'message', '') or ''
-    if 'mem0_error' in message:
-        return False, 'add_memory reported a swallowed mem0_error'
+    store_errors = getattr(response, 'store_errors', None) or {}
+    for store, text in store_errors.items():
+        if getattr(store, 'value', store) == 'mem0':
+            return False, f'add_memory reported a mem0 store error: {text}'
 
     return True, ''
 

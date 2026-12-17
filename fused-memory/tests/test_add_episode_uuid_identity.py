@@ -647,7 +647,7 @@ async def _graphiti_only_search(svc, query: str, **kwargs: Any) -> list[Any]:
     """``svc.search`` restricted to the seam under test.
 
     ``stores=['graphiti']`` takes ``ReadRouter.route``'s override branch, so no
-    classification (and no LLM) runs, and ``_search_mem0`` is never scheduled.
+    classification (and no LLM) runs, and ``MemoryReads._search_mem0`` is never scheduled.
     ``anchor_topics=False`` skips the topic-anchoring pin, whose Qdrant
     round-trip is unrelated to planned-episode filtering.
     """
@@ -662,7 +662,7 @@ class TestPlanningEpisodeIsFilteredFromSearch:
     The three tests in :class:`TestPlanningRegistrationKeysOnTheRealUuid` prove
     ``is_planned(minted_uuid)``.  That is necessary but not sufficient: before
     this task, registration stored a uuid naming no graph node, so
-    ``_search_graphiti`` compared ``get_planned_uuids(...)`` against edge
+    ``MemoryReads._search_graphiti`` compared ``get_planned_uuids(...)`` against edge
     episode provenance and never matched — the criterion passed as a
     registration fact while failing as a *filtering* fact, silently, which is
     exactly the shape the task description calls out.  These tests close that
@@ -685,7 +685,7 @@ class TestPlanningEpisodeIsFilteredFromSearch:
 
         # THE IDENTITY, asserted directly — this is the whole fix. Registration
         # keys on result.episode.uuid and provenance carries the same minted
-        # uuid, so the set-membership test in _search_graphiti can match.
+        # uuid, so the set-membership test in MemoryReads._search_graphiti can match.
         assert edge.episodes == [minted_uuid]
         assert await reg.get_planned_uuids('p') == {minted_uuid}, (
             'The registry must hold exactly the minted uuid, under the group the '
@@ -899,11 +899,9 @@ async def test_the_write_creates_a_real_episodic_node_in_falkordb(
     config = _live_config(mock_config, os.environ['OPENAI_API_KEY'])
 
     backend = GraphitiBackend(config)
-    # skip_maintenance=True is load-bearing, not an optimisation: the default
-    # path provisions every registered project graph and runs a dup-uuid-edge
-    # REPAIR (a write) over EVERY graph on the server. A test must never sweep
-    # the real project graphs sharing this FalkorDB instance.
-    await backend.initialize(skip_maintenance=True)
+    # initialize() writes nothing to the graph: provisioning and the dup-uuid
+    # edge repair are run_startup_maintenance(), the server's alone (PRD ε).
+    await backend.initialize()
     try:
         # The scratch graph is virgin, and graphiti's entity-dedup search needs
         # its indices. It is unregistered (PRD D5), so first-write provisioning

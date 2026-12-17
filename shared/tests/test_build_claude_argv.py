@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from shared.cli_invoke import (
+from shared.claude_argv import (
     build_claude_argv,
     no_mcp_servers_config,
 )
@@ -23,7 +23,7 @@ _TMP_PLACEHOLDER = '<TMP>'
 # The tool registry CLI 2.1.283 reported in its ``system/init`` event on
 # 2026-09-27 under the argv this module USED to build for output_schema +
 # ``disallowed_tools=['*']`` (an enumerated 18-name built-in deny list).  It is
-# an INDEPENDENT literal, deliberately not derived from cli_invoke: asserting an
+# an INDEPENDENT literal, deliberately not derived from claude_argv: asserting an
 # argv against the module's own list is the tautology that let that list go
 # stale while ToolSearch loaded and ran CronList.  RemoteTrigger appeared only
 # on an authenticated run, so the real inventory is account-dependent and no
@@ -359,7 +359,7 @@ def test_build_claude_argv_refuses_available_tools_with_wildcard_deny(
     over the list; the refusal comes before any temp file exists.
     """
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp') as mkstemp,
+        patch('tempfile.mkstemp') as mkstemp,
         pytest.raises(ValueError, match='available_tools') as excinfo,
     ):
         _registry_argv(['Read'], disallowed_tools=['*'], output_schema=output_schema)
@@ -371,7 +371,7 @@ def test_build_claude_argv_refuses_available_tools_with_wildcard_deny(
 def test_build_claude_argv_refuses_a_non_bare_registry_entry(entry: str) -> None:
     """A permission-rule spec belongs in allowed_tools, never in the registry."""
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp') as mkstemp,
+        patch('tempfile.mkstemp') as mkstemp,
         pytest.raises(ValueError) as excinfo,
     ):
         _registry_argv(['Read', entry], output_schema={'type': 'object'})
@@ -431,7 +431,7 @@ def test_build_claude_argv_refuses_an_unknown_setting_source(entry: str) -> None
     entry and comes before any temp file exists.
     """
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp') as mkstemp,
+        patch('tempfile.mkstemp') as mkstemp,
         pytest.raises(ValueError) as excinfo,
     ):
         _sources_argv(['user', entry])
@@ -655,7 +655,7 @@ def test_build_claude_argv_resume_keeps_mcp_config_and_strict_flag() -> None:
     and prose cannot fail a suite.
 
     What that prose claims, and what this pins: the ``if mcp_config:`` block of
-    ``shared/src/shared/cli_invoke.py::build_claude_argv`` sits OUTSIDE its
+    ``shared/src/shared/claude_argv.py::build_claude_argv`` sits OUTSIDE its
     ``if resume_session_id: / elif session_id:`` conditional.  A refactor moving
     that block into the ``elif session_id:`` branch would silently drop both
     --mcp-config and --strict-mcp-config from every turn >= 2 — reinstating the
@@ -747,7 +747,7 @@ def test_build_claude_argv_falls_back_to_spec_and_warns_when_unresolvable(
     """
     missing = str(tmp_path / 'no-such-claude')
     monkeypatch.setenv('CLAUDE_BINARY', missing)
-    with caplog.at_level('WARNING', logger='shared.cli_invoke'):
+    with caplog.at_level('WARNING', logger='shared.claude_argv'):
         cmd, temp_files = _minimal_argv()
     try:
         assert cmd[0] == missing, f'expected fail-open fallback to the spec; got {cmd[:2]!r}'
@@ -876,7 +876,7 @@ def test_argv_never_carries_the_user_prompt(pinned_claude: str) -> None:
 
 def test_build_claude_argv_unlinks_temp_files_when_build_raises() -> None:
     """Pins the exception-path cleanup contract documented on
-    ``shared/src/shared/cli_invoke.py::build_claude_argv``: "On exception
+    ``shared/src/shared/claude_argv.py::build_claude_argv``: "On exception
     (e.g. a non-serializable mcp_config), any temp files already created
     during this call are unlinked before the exception propagates — callers
     never need to clean up after a raised call."
@@ -907,7 +907,7 @@ def test_build_claude_argv_unlinks_temp_files_when_build_raises() -> None:
         return fd, path
 
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp', side_effect=tracking_mkstemp),
+        patch('tempfile.mkstemp', side_effect=tracking_mkstemp),
         pytest.raises(TypeError, match='not JSON serializable'),
     ):
         build_claude_argv(

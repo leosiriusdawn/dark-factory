@@ -156,8 +156,15 @@ class TestWatchdogHeartbeatTimeout:
         assert repr(value) in message
 
 
+@pytest.fixture(autouse=True)
+def _project_root_named_after_the_roster_project(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / PROJECT
+    project_root.mkdir()
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(project_root))
+
+
 def _write_yaml(tmp_path: Path, name: str, runners: Sequence[Mapping[str, object]] | None = None) -> Path:
-    document: dict[str, object] = {'fused_memory': {'project_id': PROJECT}}
+    document: dict[str, object] = {}
     if runners is not None:
         document['verify_runners'] = runners
     path = tmp_path / name

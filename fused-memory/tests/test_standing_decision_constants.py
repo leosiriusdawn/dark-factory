@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from fused_memory.reconciliation import standing_decision_constants as sdc
+from fused_memory.recon_state import standing_decision_constants as sdc
 
 
 def test_grounds_enum_is_closed_frozenset_with_structural_size_conflation():

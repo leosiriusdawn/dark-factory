@@ -366,6 +366,10 @@ from fused_memory.recon_state.recon_ledger import (
     ReconLedgerRecord,
     nonnegative_int_from_payload,
 )
+from fused_memory.recon_state.standing_decision_constants import (
+    GROUNDS_TOKEN_FAMILIES,
+    STATE_ACTIVE,
+)
 from fused_memory.reconciliation.flag_identity import (
     FamilyMatch,
     FlagSubject,
@@ -382,10 +386,6 @@ from fused_memory.reconciliation.flag_record_contract import (
     STAGE1_FLAG_SUPPRESSION_KIND,
     canonical_flag_types,
     normalize_flag_record_metadata,
-)
-from fused_memory.reconciliation.standing_decision_constants import (
-    GROUNDS_TOKEN_FAMILIES,
-    STATE_ACTIVE,
 )
 from fused_memory.reconciliation.task_corroboration import (
     MAX_CITED_TASK_STR_CHARS,

@@ -62,6 +62,9 @@ PAYLOAD_BUDGET_EXEMPTIONS = governed_exceptions(
     [exemption.path for exemption in load_budget_table().exempt],
     default=Debt(TicketRef('tkt_0RWZFP07XTSRAT1K10N2GR1Q8D')),
     default_covers=1,
+    dispositions={
+        '/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}': Debt(TicketRef('tkt_0RY4K8CXWHHWA8XVTMN9SNY95Y')),
+    },
 )
 """Every exemption silences the completeness guard below, so each carries an INV-12 disposition."""
 

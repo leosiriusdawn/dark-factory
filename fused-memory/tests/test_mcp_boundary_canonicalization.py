@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.tools import create_mcp_server
 
 _KNOWN_PROJECTS = {'dark_factory': '/home/leo/src/dark-factory'}
@@ -44,6 +45,9 @@ class TestGatedWriteCanonicalization:
         the underscore-canonical form.
         """
         mock_service = AsyncMock()
+        mock_service.add_memory = AsyncMock(
+            return_value=AddMemoryResponse(memory_ids=['mem-1']),
+        )
         server = create_mcp_server(mock_service, known_projects=_KNOWN_PROJECTS)
 
         result = await server._tool_manager.call_tool(

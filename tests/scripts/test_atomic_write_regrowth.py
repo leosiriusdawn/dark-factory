@@ -183,6 +183,12 @@ _ALLOWED_RENAMERS = {
         'leg removes it (task 12088). No content to write; the rename is the '
         'operation. Same class as EventQueue.replay_dead_letters / '
         'GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/build_canon.py', '_claim'):
+        'MOVES an existing stamped build DIRECTORY out of the worktree into an '
+        'owned claims dir under a held flock, as an atomic CLAIM so exactly one '
+        'concurrent resolver removes it (task 10785). No content to write; the '
+        'rename is the operation. Same class as pytest_temp_root._claim_if_stale '
+        '/ GitOps._rename_unregistered.',
     ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
         'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
         'so the relay stops retrying it. No content to write; the rename is '
@@ -307,6 +313,12 @@ _ALLOWED_RENAMERS = {
         're-replay, since a second call finds nothing left to snapshot. A '
         'claim, not a write; same class as escalation sweep._atomic_move / '
         'queue._archive_resolved.',
+    ('fused-memory/src/fused_memory/maintenance/reembed/backup_store.py', 'BackupWriter.mark_complete'):
+        'MOVES an existing, finished SQLite backup file (<out>.partial, '
+        'written by sqlite3) onto <out> once its complete marker is set (task '
+        '6803, D7). No content string exists for atomic_write_text; the rename '
+        'is the publish. Same class as EventQueue.replay_dead_letters / '
+        '_move_to_archive.',
     ('fused-memory/scripts/bake_off_storage_shape.py', '_atomic_write_text'):
         'Out of task 3223 enumerated scope; left alone deliberately — but note '
         'what this entry COSTS, because leaving that implicit would hide a '

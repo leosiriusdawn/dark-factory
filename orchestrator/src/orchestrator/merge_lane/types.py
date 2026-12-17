@@ -13,22 +13,35 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import functools
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    assert_never,
+)
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
+from shared.merge_outcomes import OutcomeKind as OutcomeKind
 
 from orchestrator.branch_stack import PreStackTip
+from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
@@ -44,6 +57,7 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
+from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_timing
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -451,6 +465,26 @@ class TerminalOutcomeRetention:
         return rec is not None
 
 
+class InFlightEntryObserver(Protocol):
+    """Hears when a branch's in-flight entry opens and when it is popped
+    (``plans/start-on-queued-work-prd.md`` section 5.2)."""
+
+    def entry_opened(self, task_id: str) -> None: ...
+
+    def entry_closed(self, task_id: str) -> None: ...
+
+
+class _NoObserver:
+    def entry_opened(self, task_id: str) -> None:
+        pass
+
+    def entry_closed(self, task_id: str) -> None:
+        pass
+
+
+_NO_OBSERVER = _NoObserver()
+
+
 class InFlightMergeRegistry:
     """Per-branch in-flight de-dup registry for the merge-request chokepoint.
 
@@ -465,8 +499,16 @@ class InFlightMergeRegistry:
     loop (no ``await`` between the presence check and the dict write).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, observer: InFlightEntryObserver = _NO_OBSERVER) -> None:
         self._slots: dict[str, _InFlightEntry] = {}
+        self._observer = observer
+
+    def _tell_observer(self, report: Callable[[InFlightEntryObserver], None]) -> None:
+        """An observer fault is logged, never raised: no merge path fails on it."""
+        try:
+            report(self._observer)
+        except Exception:
+            logger.exception('in-flight merge entry observer raised')
 
     def acquire(
         self,
@@ -527,6 +569,7 @@ class InFlightMergeRegistry:
         )]
         self._slots[branch] = entry
         future.add_done_callback(lambda _: self._release_if_current(branch, entry))
+        self._tell_observer(lambda observer: observer.entry_opened(task_id))
         return True
 
     def is_inflight(self, branch: str) -> bool:
@@ -718,11 +761,12 @@ class InFlightMergeRegistry:
         as already-done and skip delivery — regressing coalesced waiters
         from receiving the real outcome to being cancelled instead.
         """
+        entry = self._slots.pop(branch, None)
+        if entry is None:
+            return
         if detach_waiters:
-            entry = self._slots.get(branch)
-            if entry is not None:
-                entry.release_waiters()
-        self._slots.pop(branch, None)
+            entry.release_waiters()
+        self._tell_observer(lambda observer: observer.entry_closed(entry.task_id))
 
     def _release_if_current(self, branch: str, entry: _InFlightEntry) -> None:
         """Identity-aware acquire-time done-callback.
@@ -749,6 +793,7 @@ class InFlightMergeRegistry:
         """
         if self._slots.get(branch) is entry:
             self._slots.pop(branch, None)
+            self._tell_observer(lambda observer: observer.entry_closed(entry.task_id))
 
     # Keep the private alias so callers that hold a reference to ``_release``
     # continue to work, and for the legacy path.  The acquire-time done-callback
@@ -1106,6 +1151,23 @@ class MergeRequest:
     reaper and journal recovery, whose submitters never park. Not journaled: a
     recovered request's workflow died with the process. Read only on single
     requests; a GroupMergeRequest is never a coalesce candidate."""
+    submitted_by_settle: bool = field(default=False, kw_only=True)
+    """True only on the first submission after the settle at merge entry
+    (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
+    commits were replayed onto main and its stack-base record dropped
+    (plans/start-on-queued-work-prd.md section 7). Every other submission,
+    a retry after that first one included, says False.
+
+    Read by the intake's placement on the request's first sighting
+    (``merge_lane/intake_buffers.py::_keeps_its_place``): a settled request
+    joins its lane at its first-enqueue age instead of at the back.
+
+    Restart disposition (INV-15): dropped. The journal
+    (``merge_lane/queue_store.py::PersistedMergeRequest``) carries neither this
+    flag nor ``merge_first_enqueued_at``, so a request recovered at start-up
+    says False and joins its lane at the back in recovery order, as every
+    recovered request does. Owner: task 11062, the merge lane's register of
+    restart state."""
 
     @property
     def first_enqueued_at(self) -> float:
@@ -1602,25 +1664,23 @@ class ChainResult:
     §Contract, task β).
 
     Returned by :func:`orchestrator.merge_lane.worker.build_chain`, which
-    sequentially merges queued items in submission order onto the frozen
-    head's merge commit inside ONE scratch worktree, truncating at the first
-    item refused or not merging cleanly.  Sibling of the ``classify_and_merge`` sum type
+    sequentially merges the members it is given, in their order, onto the
+    dispatching item's merge commit inside ONE scratch worktree, truncating
+    at the first member refused or not merging cleanly.  Sibling of the ``classify_and_merge`` sum type
     (:class:`MergedOk` / :class:`Decided`) — same family, one level up: those
     describe a single item's merge, this describes a whole speculative chain.
 
     Field semantics:
 
-    * ``links`` — ``(task_id, merge_commit)`` in LAND order.  A contiguous
-      PREFIX of the queue snapshot: never a subset with a hole, because δ
-      lands these in order through the existing CAS advance and a hole would
-      break the in-order / frozen-prefix invariant.
+    * ``links`` — ``(task_id, merge_commit)`` in LAND order.  A PREFIX of
+      the members the build was given, in their order: never a subset with a
+      hole, because δ lands these in order through the existing CAS advance
+      and a hole would break the in-order invariant.
     * ``tip`` — the SHA the chain ends at.  Equals ``head_merge_commit`` when
       ``links`` is empty, so a zero-link result still names a verifiable tip.
-    * ``truncated_at`` — ``task_id`` of the first item that did NOT chain, or
-      ``None``.  **A depth stop is NOT a truncation**: when the walk stopped
-      because it reached ``target_depth``/``cap``, or ran the whole snapshot
-      clean, ``truncated_at`` is ``None``.  On ``'lane_base_mismatch'`` it
-      names the snapshot's FIRST item, which was never attempted.
+    * ``truncated_at`` — ``task_id`` of the first member that did NOT chain,
+      or ``None`` when every member merged.  On ``'lane_base_mismatch'`` it
+      names the FIRST member, which was never attempted.
     * ``truncated_reason`` — ``'conflict'`` (genuine textual conflict — an
       expected, benign chain outcome), ``'train_request'`` (a
       :class:`GroupMergeRequest`, which ``_do_train_merge`` owns),
@@ -1723,11 +1783,14 @@ class ChainPlan:
 class DeepPlacement:
     """What the deep gate decided for one dispatch: the chain it planned and
     reserved, if any, and why the policy chose its depth (``None`` when it
-    was not asked). The dispatch's verify task builds *plan*.
+    was not asked). The dispatch's verify task builds *plan*. *rule_plan* is
+    the batch rule's plan for the same dispatch, which *plan*'s links follow
+    (tasks 11053, 11055); ``None`` when the rule was not asked.
     """
 
     plan: ChainPlan | None
     depth_reason: ChainDepthReason | None
+    rule_plan: RulePlan | None = None
 
 
 NO_DEEP_PLACEMENT = DeepPlacement(plan=None, depth_reason=None)
@@ -1756,91 +1819,6 @@ class InflightStatus(StrEnum):
     VERIFIED_PENDING_LANDING = 'VERIFIED_PENDING_LANDING'
 
 
-class OutcomeKind(StrEnum):
-    """The ``_emit_merge_attempt`` outcome vocabulary (task 2165).
-
-    A single str-compatible Enum (mirrors ``InflightStatus`` above /
-    ``event_store.EventType``) enumerating every ``data['outcome']`` value
-    passed to :func:`orchestrator.merge_lane.worker._emit_merge_attempt`. Members
-    are ``str`` instances, so every existing ``==``/``in``/JSON comparison
-    against the raw outcome strings keeps working unchanged, and
-    ``EventStore.emit``'s ``json.dumps`` produces byte-identical payloads to
-    before this enum existed.
-
-    Member names are lowercase and match their values, following
-    ``EventType``'s convention (the event-vocabulary sibling emitted
-    alongside this one in the same ``merge_attempt`` row) rather than
-    ``InflightStatus``'s uppercase sentinels — the wire values here are
-    already lowercase.
-
-    ``'blocked'`` is intentionally NOT a member: bare-infrastructure
-    ``blocked`` outcomes (merge-infra failures unrelated to conflicts,
-    ``advance_main``'s ``not_descendant``/``contaminated``/``stash_failed``
-    codes) are documented as never passed to ``_emit_merge_attempt`` — see
-    its docstring. Only specific diagnostic ``blocked`` outcomes (e.g.
-    ``dropped_plan_targets``, ``cas_exhausted``) are emitted, and those have
-    their own members here.
-    """
-
-    done = 'done'
-    already_merged = 'already_merged'
-    unknown_branch = 'unknown_branch'
-    degenerate_branch = 'degenerate_branch'
-    conflict = 'conflict'
-    merge_failed = 'merge_failed'
-    verify_failed = 'verify_failed'
-    advance_failed = 'advance_failed'
-    dropped_plan_targets = 'dropped_plan_targets'
-    abandoned_verify_timeouts = 'abandoned_verify_timeouts'
-    train_incomplete = 'train_incomplete'
-    train_rebase_conflict = 'train_rebase_conflict'
-    train_partial_flip = 'train_partial_flip'
-    cas_exhausted = 'cas_exhausted'
-    main_health_red = 'main_health_red'
-    post_merge_equivalence_failed = 'post_merge_equivalence_failed'
-    post_merge_pyright_broken = 'post_merge_pyright_broken'
-    plan_files_not_touched = 'plan_files_not_touched'
-    plan_files_narrowed = 'plan_files_narrowed'
-    plan_files_cross_repo = 'plan_files_cross_repo'
-    plan_files_already_landed = 'plan_files_already_landed'
-    plan_files_unmeasured = 'plan_files_unmeasured'
-    cas_retry = 'cas_retry'
-    gate_retry = 'gate_retry'
-    post_merge_generation_chained = 'post_merge_generation_chained'
-    screen_failed = 'screen_failed'
-
-    @property
-    def is_terminal(self) -> bool:
-        """False for the four outcomes where the attempt/merge is still live.
-
-        See ``_NON_TERMINAL_OUTCOMES`` below (defined after this class;
-        looked up here at call time, once the module has finished loading).
-        """
-        return self not in _NON_TERMINAL_OUTCOMES
-
-
-_NON_TERMINAL_OUTCOMES: frozenset[OutcomeKind] = frozenset({
-    OutcomeKind.cas_retry,
-    OutcomeKind.gate_retry,
-    OutcomeKind.post_merge_generation_chained,
-    OutcomeKind.plan_files_narrowed,
-})
-"""The non-terminal subset of :class:`OutcomeKind` — attempt/merge still live.
-
-``cas_retry``/``gate_retry``: the attempt continues (a retry is queued).
-``post_merge_generation_chained``: the gen-(n+1) request is enqueued by
-``_maybe_auto_chain_generation`` BEFORE this emit, so the merge is still live.
-``plan_files_narrowed``: a mid-submission waypoint — enqueue / ``merge_queued``
-follows in the same flow.
-
-FROZEN CONTRACT: ``scripts/merge_lane_throughput.py::NON_TERMINAL_OUTCOMES``
-mirrors this exact set as literal strings, since scripts/ cannot import this
-module. ``orchestrator/tests/test_outcome_kind.py::TestOutcomeKindFrozenContract``
-pins this set and fails if that mirror drifts from it, so change both in the
-same commit.
-"""
-
-
 class ItemLifecycleState(StrEnum):
     """The single source of an item's merge-queue lifecycle state
     (merge-queue-reliability PRD scope-4 iota / task 2164, L-1).
@@ -1858,7 +1836,7 @@ class ItemLifecycleState(StrEnum):
     finalizing -> terminal.
 
     Members are ``str`` instances (mirrors :class:`InflightStatus` /
-    :class:`OutcomeKind` above). Only THREE members share a wire value with
+    :class:`OutcomeKind`). Only THREE members share a wire value with
     an existing live phase string today — ``VERIFYING`` ('verifying', set in
     ``VerifyDispatcher.run_inflight_verify``), ``GATE_REVERIFY`` ('gate_reverify'), and
     ``FINALIZING`` ('finalizing') (the latter two set in
@@ -2333,6 +2311,15 @@ class InflightEntry:
                      and read there to defer the look-ahead decision to the
                      build; it holds only the reserved links. ``None`` when
                      the dispatch planned no chain.
+    rule_plan      : the batch rule's plan for this dispatch, recorded
+                     on its ``merge_observation`` row; ``None`` when the rule
+                     was not asked (tasks 11053, 11055).
+    successor_base_decided: done once this dispatch's planned chain build
+                     returned, built or degraded, or once its verify task
+                     ended first (task 12569); ``None`` when the dispatch
+                     planned no chain, so it exists iff :attr:`chain_plan`
+                     does.  Until it is done the successor base is provisional
+                     (remerge_base.py::undecided_build).
     """
 
     item: SpeculativeItem
@@ -2356,6 +2343,8 @@ class InflightEntry:
     tree: TestedTree | None = None
     verdict_facts: VerdictFacts | None = None
     chain_plan: ChainPlan | None = None
+    rule_plan: RulePlan | None = None
+    successor_base_decided: asyncio.Future[None] | None = None
 
     @property
     def lands_on_vouch(self) -> bool:
@@ -2421,7 +2410,8 @@ class InflightEntry:
 
         A passthrough entry (immediate-outcome delivery, no real verify) must
         wrap a DECIDED item — i.e. passthrough_outcome is set only when the
-        wrapped item is a :class:`DecidedItem` (task ο).
+        wrapped item is a :class:`DecidedItem` (task ο).  A planned chain and
+        its build decision exist together (task 12569).
         """
         if self.passthrough_outcome is not None and not isinstance(self.item, DecidedItem):
             raise ValueError(
@@ -2429,25 +2419,51 @@ class InflightEntry:
                 f'passthrough_outcome={self.passthrough_outcome!r} on an item of type '
                 f'{type(self.item).__name__}',
             )
+        if (self.chain_plan is None) != (self.successor_base_decided is None):
+            plan = None if self.chain_plan is None else f'base {self.chain_plan.base!r}'
+            raise ValueError(
+                'InflightEntry.successor_base_decided exists iff chain_plan does; got '
+                f'task={self.item.request.task_id!r} chain_plan={plan} '
+                f'successor_base_decided={self.successor_base_decided!r}',
+            )
 
 
 @dataclass(frozen=True)
-class NoHost:
-    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``.
+class ParkedDispatch:
+    """``VerifyDispatcher.dispatch`` started no verify, so the loop parks
+    ``item`` on the redispatch park.
 
     ``item`` is what the dispatch produced, so a dispatch-time re-merge's
     replacement rather than the item it superseded, and its merger-ahead cap
-    is already released.
+    is already released.  ``reason`` names the kind on the wire: the worker
+    counts its parks by it (``snapshot()['parked_dispatches']``).
     """
 
+    reason: ClassVar[str]
     item: RealMergeItem
 
     def __post_init__(self) -> None:
         if self.item.cap_permit is not None:
             raise ValueError(
-                'NoHost.item must hold no cap_permit: dispatch released it; got '
+                f'{type(self).__name__}.item must hold no cap_permit: dispatch released it; got '
                 f'task={self.item.request.task_id!r} cap_permit={self.item.cap_permit!r}',
             )
+
+
+@dataclass(frozen=True)
+class NoHost(ParkedDispatch):
+    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``."""
+
+    reason = 'no_host'
+
+
+@dataclass(frozen=True)
+class AnchorPending(ParkedDispatch):
+    """``item``'s live anchor is still building its planned chain, so its
+    successor base is undecided: park ``item``, holding its permit, with no
+    lease and no re-merge, until the build decides (task 12569)."""
+
+    reason = 'anchor_pending'
 
 
 @dataclass
@@ -2608,26 +2624,37 @@ class VerifyInFlight:
         }
 
 
+# What benched a remote host: a RunnerUnavailable's kind, or 'power' for a
+# reached host whose battery is draining below the floor (task 9050), which is
+# never raised as a RunnerUnavailable.
+BenchKind = RunnerUnavailableKind | Literal['power']
+
 # How a benched remote host is held and re-probed (design D6): 'ru' hosts are
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
-# but could not run the dispatcher's gate, and come back when ensure-gate passes.
-QuarantineClass = Literal['ru', 'skew']
+# but could not run the dispatcher's gate, and come back when ensure-gate passes;
+# 'power' hosts come back once their battery recharges (task 9050).
+QuarantineClass = Literal['ru', 'skew', 'power']
 
-# When a bench files its L1: at once, or on the 3-consecutive / 600 s ladder.
-EscalationTiming = Literal['immediate', 'ladder']
+# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, or never.
+EscalationTiming = Literal['immediate', 'ladder', 'never']
 
 
-def quarantine_class(kind: RunnerUnavailableKind) -> QuarantineClass:
-    """The quarantine class of a RunnerUnavailable *kind* (design D6)."""
+def quarantine_class(kind: BenchKind) -> QuarantineClass:
+    """The quarantine class of a bench *kind* (design D6)."""
+    if kind == 'power':
+        return 'power'
     return 'ru' if kind == 'transport' else 'skew'
 
 
-def escalation_policy(kind: RunnerUnavailableKind, *, sticky: bool) -> EscalationTiming:
+def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
     """When a bench of *kind* files its L1 (design D6).
 
+    A power bench never does: the host is healthy and recovers on its own.
     A wire-shape skew is filed at once.  So is a sticky bench: it can no
     longer clear itself, so the ladder's wait would buy nothing.
     """
+    if kind == 'power':
+        return 'never'
     return 'immediate' if sticky or kind == 'wire_shape' else 'ladder'
 
 
@@ -2641,6 +2668,7 @@ class RecoveryEvidence(StrEnum):
     SSH_HEALTH_PROBE = 'ssh_health_probe'
     ENSURE_GATE = 'ensure_gate'
     OPERATOR_CLEAR = 'operator_clear'
+    BATTERY_RECOVERED = 'battery_recovered'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2655,6 +2683,9 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
         'and handshaken',
     RecoveryEvidence.OPERATOR_CLEAR:
         'an operator called clear_verify_host_quarantine; health was not probed',
+    RecoveryEvidence.BATTERY_RECOVERED:
+        'the host was reached and its battery read at the readmit level, '
+        'or charging at the floor or above, or could not be read (fail-open)',
 })
 
 
@@ -2669,31 +2700,41 @@ class _HostUnavailability:
     ------
     streak              : consecutive RunnerUnavailable count for this host.
     first_unavailable_at: time.time() of the first failure in this episode.
-    reason              : str(exc) from the RunnerUnavailable that set ``kind``.
-    kind                : what benched the host; a 'skew'-class kind is never
-                          downgraded to 'transport' within the episode.
+    reason              : why the host is out: str(exc) from the RunnerUnavailable
+                          that set ``kind``, or a 'power' bench's latest battery
+                          reading (or, once its read cannot reach it, since
+                          when it is unreachable).
+    kind                : what benched the host; a 'skew'- or 'power'-class kind
+                          is never downgraded to 'transport' within the episode.
     identity            : both gate identities, when a handshake mismatched.
     sticky              : no automatic readmit until an operator clear or a
                           restart (the second skew bench of one host and sha).
+    unreached_since     : when a 'power' bench's battery read first failed to
+                          reach the host, until a read reaches it again.
     """
 
     streak: int
     first_unavailable_at: float
     reason: str
-    kind: RunnerUnavailableKind = 'transport'
+    kind: BenchKind = 'transport'
     identity: GateIdentityPair | None = None
     sticky: bool = False
+    unreached_since: float | None = None
 
     def alarm_due(self, now: float, *, after_n: int, after_secs: float) -> bool:
         """THE definition of "this bench episode warrants an open alarm" (task 5290).
 
         The immediate :func:`escalation_policy`, the *after_n* streak ladder,
-        or *after_secs* of downtime when that gate is enabled (> 0).  The bench
-        site and every still-down reprobe sweep ask it, so a resolve issued
-        while it still holds is re-opened by the next sweep.
+        or *after_secs* of downtime when that gate is enabled (> 0); never for
+        a 'never' policy, so this is the one home of "a power bench files no
+        L1".  The bench site and every still-down reprobe sweep ask it, so a
+        resolve issued while it still holds is re-opened by the next sweep.
         """
+        policy = escalation_policy(self.kind, sticky=self.sticky)
+        if policy == 'never':
+            return False
         return (
-            escalation_policy(self.kind, sticky=self.sticky) == 'immediate'
+            policy == 'immediate'
             or critical_filing_gate(streak=self.streak, threshold=after_n)
             or (after_secs > 0 and now - self.first_unavailable_at >= after_secs)
         )
@@ -2847,3 +2888,36 @@ class EscalationRecord:
     summary: str
     detail: str
     suggested_action: str
+
+
+@dataclass(frozen=True)
+class LaneTimingBudgets:
+    """The merge lane's timing budgets, all derived from the merge-verify authorised budget (INV-16).
+
+    Built by :meth:`derive`, which checks every ordering of
+    ``orchestrator/src/orchestrator/verify_budget.py::derive_lane_timing``.
+    Direct construction checks nothing, so a test can pin small values.
+    """
+
+    authorised_command_budget_secs: float
+    no_progress_budget_secs: float
+    no_progress_probe_secs: float
+    worktree_grace_secs: float
+    periodic_reap_min_age_secs: float
+
+    @classmethod
+    def derive(
+        cls, config: OrchestratorConfig, covered: Sequence[ModuleConfig | None],
+    ) -> LaneTimingBudgets:
+        return cls(**derive_lane_timing(config, covered))
+
+    @classmethod
+    def for_registry(cls, config: OrchestratorConfig) -> LaneTimingBudgets:
+        """The budgets of the lane verifying the root and every registered module, as load_config checks them."""
+        return cls(**derive_registry_lane_timing(config))
+
+
+@functools.cache
+def package_default_lane_timing() -> LaneTimingBudgets:
+    """:meth:`LaneTimingBudgets.derive` over the package defaults alone: a bare worker's timing."""
+    return LaneTimingBudgets.derive(package_defaults_config(), [None])

@@ -100,7 +100,7 @@ from shared.project_layout import (
     main_checkout_of,
     reconciliation_ledger_db,
 )
-from shared.sqlite_readonly import connect_readonly
+from shared.tasks_db_readonly import connect_readonly
 
 EXIT_ROWS = 0
 EXIT_NO_ROWS = 2

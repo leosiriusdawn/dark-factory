@@ -57,6 +57,7 @@ from _orch_helpers import (
     MERGE_RESULT_TIMEOUT,
     wait_responsive,
 )
+from _scene_git import gitops_task_branch
 from _verify_result_doubles import (
     fail_open_records,
     format_fail_open_records,
@@ -130,10 +131,7 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await gitops_task_branch(git_ops, branch_name, {filename: content}, f'Add {filename}')
 
 
 RemergeCall = tuple[str, RemergeClaim, SpeculativeItem]
@@ -4864,7 +4862,7 @@ class TestVerifyTeardownHelper:
         assert [
             (row['task_id'], row['data'])
             for row in store.speculative_events(EventType.merge_verify_cancelled)
-        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local'})]
+        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local', 'batch_size': None})]
 
     async def test_a_second_canceller_of_one_dispatch_records_nothing(
         self, git_ops: GitOps,
@@ -4895,10 +4893,10 @@ class TestVerifyTeardownHelper:
         ] == ['operator_halt']
 
 # ---------------------------------------------------------------------------
-# task 4164: stop()'s shutdown-drain teardowns must pass shutdown_defensive=True
+# task 4164: the shutdown drain's teardowns must pass shutdown_defensive=True
 # ---------------------------------------------------------------------------
 
-_MQ_SHUTDOWN_DRAIN_METHODS: tuple[str, ...] = ('stop',)
+_MQ_SHUTDOWN_DRAIN_METHODS: tuple[str, ...] = ('stop', '_end_entry_for_shutdown')
 _MQ_SHUTDOWN_DEFENSIVE_KWARG = 'shutdown_defensive'
 _MQ_SHUTDOWN_DRAIN_SITE_FLOOR = 2
 
@@ -4958,7 +4956,9 @@ def _undefended_shutdown_teardown_offenders(source: str) -> list[str]:
 
 class TestShutdownDrainTeardownIsDefensive:
     """Every ``_teardown_verify_task`` call inside ``SpeculativeMergeWorker.stop``
-    passes ``shutdown_defensive=True`` (task 4164). Without it a SIGTERM-driven
+    and ``SpeculativeMergeWorker._end_entry_for_shutdown`` (the per-entry
+    ``_inflight`` drain body, task 7664) passes ``shutdown_defensive=True``
+    (task 4164). Without it a SIGTERM-driven
     CancelledError escaping ``_abort_remote_verify`` aborts the drain loop and
     leaves the remaining ``_inflight`` entries un-drained — the task-1757
     orphaned-remote-verify class. The helper's two arms are pinned separately
@@ -5055,7 +5055,7 @@ class TestShutdownDrainTeardownIsDefensive:
     # ── the ratchet ────────────────────────────────────────────────────────
 
     def test_stop_drain_teardowns_all_pass_shutdown_defensive(self) -> None:
-        """STRUCTURAL: deleting the flag at either stop() drain site must fail
+        """STRUCTURAL: deleting the flag at either shutdown drain site must fail
         here, not pass silently.
         """
         source_file = inspect.getsourcefile(SpeculativeMergeWorker)

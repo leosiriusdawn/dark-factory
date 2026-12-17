@@ -8,7 +8,7 @@ not importable from the orchestrator pytest rootdir and both suites drive it.
 
 from __future__ import annotations
 
-from shared.cli_invoke import AgentResult, parse_claude_cli_output
+from shared.cli_result import AgentResult, parse_claude_cli_output
 
 __all__ = ['measured_resume_rejection']
 

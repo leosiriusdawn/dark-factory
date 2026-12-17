@@ -280,7 +280,7 @@ class TestSearchHitsNameTheirEndpoints:
 
     @pytest.mark.asyncio
     async def test_a_failing_name_read_fails_the_graph_leg(self, mock_config, make_backend, build_memory_service):
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         graph = _failing_name_graph()
 

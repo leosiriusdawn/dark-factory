@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock
 import pytest
 from _harness_digest_rig import ago, digest_ready_harness, digest_section, written_digest
 
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON

@@ -141,6 +141,7 @@ async def test_the_example_is_accepted_and_every_argument_lands(harness, tmp_pat
     await wait_responsive(rig.written.wait(), label="the example abandon's cancel")
     rig.set_task_status.assert_awaited_once_with(
         str(P), 'cancelled', children=children, superseded_by=example['superseded_by'],
+        cancel_reason={'kind': 'superseded_by'},
     )
 
 

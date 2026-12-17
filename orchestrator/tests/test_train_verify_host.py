@@ -329,11 +329,12 @@ async def test_a_refused_cancel_parks_the_aborted_trains_remote_until_it_probes_
     assert (unwound.host['slot_state'], unwound.host['quarantined']) == ('free', False)
 
 
-async def test_a_train_of_more_than_two_members_verifies_on_local_until_task_6106(
+async def test_a_three_member_train_verifies_on_a_free_remote_under_prefer_remote(
     remote_scene: _Scene,
 ) -> None:
-    """Pins the member cap: until task 6106 lands, a remote MemoryMax kill
-    reads as a red verdict, so a train of three stays off a free remote."""
+    """A train's member count does not decide its verify host, so a
+    three-member train takes a free remote under prefer_remote as a
+    two-member one does."""
     train = await _stacked_train(remote_scene, 3)
     remote = FakeRemoteRunner()
     verifier = FakeVerifier()
@@ -346,8 +347,11 @@ async def test_a_train_of_more_than_two_members_verifies_on_local_until_task_610
     outcome = await merge_through_lane(lane, queue, train.request)
 
     assert outcome.status == 'done', outcome
-    assert remote.calls == []
-    assert verifier.verified == [train.tip]
+    assert len(remote.calls) == 1
+    assert verifier.verified == []
+    assert train.mark_member_done.await_args_list == [
+        call(member, outcome.merge_sha) for member in train.request.member_task_ids
+    ]
 
 
 async def _until(predicate: Callable[[], bool]) -> None:

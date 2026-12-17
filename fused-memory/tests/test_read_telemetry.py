@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections import Counter
 
+from fused_memory.middleware.recall_annotation import Reading
 from fused_memory.models.memory import MemoryCategory, MemoryResult, SourceStore
 from fused_memory.services.read_telemetry import (
     SEARCH_TELEMETRY_MAX_QUERY_CHARS,
@@ -569,3 +571,25 @@ class TestSummarizeTaskSearch:
         assert summary['results_logged'] == 2
         assert [hit['task_id'] for hit in summary['results']] == ['1', '2']
         assert summary['results_truncated'] is False
+
+
+class TestSearchSummaryReadings:
+    """``readings``: how often a search reply showed each relation reading (relations PRD C3, gate theta)."""
+
+    def test_the_counts_are_keyed_by_reading_word(self):
+        readings = Counter({Reading.FIX_NOT_LANDED: 2, Reading.BLOCKER_CLEARED: 1})
+
+        summary = summarize_search_results([_make_result()], readings=readings)
+
+        assert summary['readings'] == {'fix not landed': 2, 'blocker cleared': 1}
+        assert all(type(word) is str for word in summary['readings'])
+        assert json.loads(json.dumps(summary))['readings'] == {'fix not landed': 2, 'blocker cleared': 1}
+
+    def test_no_readings_count_to_an_empty_map(self):
+        assert summarize_search_results([], readings=Counter())['readings'] == {}
+
+    def test_without_readings_there_is_no_readings_key_and_the_version_holds(self):
+        summary = summarize_search_results([_make_result()])
+
+        assert 'readings' not in summary
+        assert summary['schema_version'] == SEARCH_TELEMETRY_SCHEMA_VERSION == 1

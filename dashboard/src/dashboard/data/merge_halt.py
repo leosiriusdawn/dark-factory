@@ -4,8 +4,12 @@ Each orchestrator runs its own escalation MCP, and that MCP owns the
 merge-queue halt state for its orchestrator. To surface halt status on
 the dashboard we fan out ``get_merge_halt_status`` calls across every
 known escalation URL concurrently and aggregate the results into a
-``{project_label: {wired, halted, owner_esc_id, offline}}`` dict, keyed by
-project label (``dashboard/project_labels.py::ProjectLabels``).
+``{project_label: {wired, halted, owner_esc_id, admission_halt, offline}}``
+dict, keyed by project label (``dashboard/project_labels.py::ProjectLabels``).
+``halted`` is true while either halt holds new merges, the lane halt or the
+restart drain's admission halt; ``admission_halt`` is that drain halt's
+``{reason, holder, since_ts}``, or None, including from an orchestrator on
+code that predates it (task 6451).
 
 The default ``mcp_tool_call`` timeout is 10s — too slow for a 3s polling
 loop. The probe budget is bounded at **two complementary layers**, both
@@ -68,6 +72,7 @@ async def _probe_one(
         'wired': bool(result.get('wired', True)),
         'halted': bool(result.get('halted', False)),
         'owner_esc_id': result.get('owner_esc_id'),
+        'admission_halt': result.get('admission_halt'),
         'offline': False,
     }
 

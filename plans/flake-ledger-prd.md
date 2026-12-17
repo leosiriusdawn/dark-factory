@@ -237,6 +237,12 @@ evidence, leaving the diagnosis to the de-flake task.
 
 **Corollary, binding on every task in this batch:** do not widen a timeout as a fix for anything.
 
+*Amended 2026-12 (task 12679):* the offline lane withholds the debt of a cleared or recovered test whose
+every failing run is a test-harness wall-clock bound firing in a window where the lane was starved of CPU
+(`plans/offline-lane-red-path-prd.md` D6, amended by the same task). That keeps the observation, since the
+test's occurrence rows are written as before, and declines only the remedy. Such rows still feed §5.6
+class 3 for call site `offline_lane`.
+
 The third verdict, **`unconfirmable`**, is the one that has been missing. `_group_node_ids_by_subproject`
 already computes it and already logs the literal word at INFO (`verify.py:7027`) — a textbook INV-2
 violation, since the emitter holds the fact in a variable and the only consumer would have to scrape a

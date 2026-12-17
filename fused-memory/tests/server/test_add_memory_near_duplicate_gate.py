@@ -32,7 +32,6 @@ from fused_memory.config.schema import (
     ReconciliationConfig,
 )
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.models.scope import Scope
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore, derive_topic_cluster
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
@@ -386,7 +385,7 @@ class TestAddMemoryNearDuplicateGate:
         procedural_knowledge lives only in Mem0, but memory_service.search
         defaults to text-based routing (see routing/router.py): content
         containing temporal keywords like "before"/"after" is classified
-        QueryType.temporal and routed graphiti-only, so _search_mem0 never
+        QueryType.temporal and routed graphiti-only, so MemoryReads._search_mem0 never
         runs and the guard would silently fail open on exactly the gotcha
         phrasing it exists to catch. Passing stores=['mem0'] short-circuits
         that routing decision via router.route()'s stores_override branch,
@@ -431,10 +430,10 @@ class TestAddMemoryNearDuplicateGate:
         Every other test here hand-builds the result shape, so all of them
         would have stayed green while the guard went dark in production.  This
         one drives ``memory_service.search`` with results produced by the real
-        ``MemoryService._search_mem0`` — the actual RRF stamping, not a fixture
-        approximating it — and asserts the write is still soft-blocked.
+        ``MemoryService.search`` over Mem0 — the actual RRF stamping, not a
+        fixture approximating it — and asserts the write is still soft-blocked.
         """
-        # Real _search_mem0, real stamping, stubbed only at the backend seam.
+        # Real search path, real stamping, stubbed only at the backend seam.
         svc = build_memory_service(mock_config, mem0=MagicMock())
         injected_backends(svc).mem0.search = AsyncMock(return_value={
             'results': [
@@ -446,11 +445,13 @@ class TestAddMemoryNearDuplicateGate:
                 },
             ]
         })
-        real_results = await svc._search_mem0(
+        real_results = await svc.search(
             _CONTENT,
-            Scope(project_id=_PROJECT_ID),
+            project_id=_PROJECT_ID,
+            stores=['mem0'],
             limit=5,
             categories=['procedural_knowledge'],
+            anchor_topics=False,
         )
 
         # Sanity-check the premise: this is genuinely the post-RRF shape.

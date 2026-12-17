@@ -78,7 +78,10 @@ class MergeTestScheduleConfig(BaseModel):
     )
     gate_only_modules: list[str] = Field(
         default_factory=lambda: ['tests/repo_guards'],
-        description='Module prefixes no task verify runs; their files always run.',
+        description=(
+            'Module prefixes whose files every scheduled merge runs '
+            '(plans/rotating-merge-test-schedule-prd.md decision L6).'
+        ),
     )
     root_inputs: list[str] = Field(
         default_factory=lambda: ['uv.lock', 'pyproject.toml', 'conftest.py', 'df_pytest_isolation.py'],

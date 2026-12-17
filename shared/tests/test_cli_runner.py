@@ -178,6 +178,11 @@ class TestNegativeBounds:
                 lambda: TranscriptWatch(absolute_cap_secs=-450.0), 'absolute_cap_secs',
                 id='absolute_cap_secs',
             ),
+            pytest.param(
+                lambda: TranscriptWatch(server_error_startup_grace_secs=-450.0),
+                'server_error_startup_grace_secs',
+                id='server_error_startup_grace_secs',
+            ),
         ],
     )
     def test_transcript_watch_rejects_a_negative_bound(
@@ -185,6 +190,9 @@ class TestNegativeBounds:
     ) -> None:
         with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
             build()
+
+    def test_transcript_watch_requires_no_mcp_server_by_default(self) -> None:
+        assert TranscriptWatch().required_mcp_servers == frozenset()
 
     async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
         fake = install_fake_claude_cli(tmp_path, ['out'])
