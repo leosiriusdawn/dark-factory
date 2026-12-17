@@ -14,6 +14,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
+from shared.account_state import (
+    AccountPhase,
+    AccountState,
+    IllegalTransitionError,
+    ProbeSpawnError,
+)
 from shared.cli_invoke import AgentResult, parse_claude_cli_output, resolve_claude_binary
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
@@ -25,14 +31,7 @@ from shared.invocation_outcome import (
     NearCap,
     classify_invocation,
 )
-from shared.usage_gate import (
-    _SPAWN_FAULT_THRESHOLD,
-    AccountPhase,
-    AccountState,
-    IllegalTransitionError,
-    ProbeSpawnError,
-    UsageGate,
-)
+from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, UsageGate
 
 pytestmark = pytest.mark.medium
 
@@ -371,17 +370,23 @@ class TestProbeLoopLifecycle:
         assert acct.capped is True
         gate._run_probe.assert_not_awaited()
 
-    async def test_no_resets_at_defaults_to_1h(self):
-        """No resets_at -> defaults target to 1h from now, sleep doesn't complete quickly."""
+    async def test_unknown_reset_sleeps_on_the_plain_backoff(self, caplog):
+        """No resets_at -> the plain exponential backoff, and no invented reset.
+
+        Task 9804 (fk-005378a1b462): the loop used to invent a reset one hour
+        out and bound its sleep by it.  probe_count=6 puts the backoff,
+        min(60 * 2**6, 7200) = 3840 s, beyond that invented 3600 s target, so
+        an invented reset would show as a ~3600 s sleep.
+        """
         gate = make_gate(
             ['a'],
             probe_interval_secs=60,
-            max_probe_interval_secs=3600,
+            max_probe_interval_secs=7200,
         )
         acct = _capped_account(
             gate,
             resets_at=None,
-            probe_count=0,
+            probe_count=6,
         )
 
         captured_sleep: list[float] = []
@@ -392,15 +397,19 @@ class TestProbeLoopLifecycle:
 
         gate._run_probe = AsyncMock(return_value=True)
 
-        with patch('asyncio.sleep', side_effect=capture_and_uncap):
+        with (
+            caplog.at_level(logging.DEBUG, logger='shared.usage_gate'),
+            patch('asyncio.sleep', side_effect=capture_and_uncap),
+        ):
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
 
         assert len(captured_sleep) == 1
-        # base=60, ceiling=3600, count=0 -> interval=60
-        # remaining ~ 3600 (1h default), so sleep_for = min(60, ~3600) = 60
-        assert captured_sleep[0] == pytest.approx(60, abs=2)
+        assert captured_sleep[0] == pytest.approx(3840, abs=2)
+        messages = [r.getMessage() for r in caplog.records]
+        assert not [m for m in messages if 'resets in' in m]
+        assert acct.resets_at is None
 
     async def test_pause_duration_tracked(self):
         """pause_started_at consumed, _total_pause_secs updated on success."""
@@ -513,6 +522,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         mock_write.assert_awaited_once()
         args = mock_write.call_args[0]
@@ -542,6 +553,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         details = json.loads(mock_write.call_args[0][2])
         assert 'label' in details
@@ -568,6 +581,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         mock_write.assert_not_awaited()
 
@@ -595,6 +610,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         # Only the 'resumed' event on success, not a 'failed' event
         assert mock_write.await_count == 1
@@ -623,6 +640,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         details = json.loads(mock_write.call_args[0][2])
         assert details['label'] == 'probe #1 confirmed'
@@ -652,6 +671,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         assert mock_write.await_count == 1
         details = json.loads(mock_write.call_args[0][2])
@@ -1240,7 +1261,7 @@ class TestRunProbeSpawnFault:
         with (
             patch('asyncio.create_subprocess_exec', return_value=proc),
             patch(
-                'shared.usage_gate.terminate_process_group',
+                'shared.account_probe.terminate_process_group',
                 new_callable=AsyncMock,
             ) as mock_terminate,
         ):
@@ -1335,10 +1356,7 @@ async def _drain_cost_events(gate: UsageGate) -> None:
     loop would race it — and race it in the direction that makes a missing
     event look like a correctly-suppressed one.
     """
-    for _ in range(5):
-        if not gate._background_tasks:
-            return
-        await asyncio.gather(*list(gate._background_tasks))
+    await gate.flush_events()
 
 
 def _events_of(mock_write, event_type: str) -> list[tuple]:
@@ -2030,17 +2048,15 @@ class TestProbeLoopSpawnFault:
     # --- the fault path -------------------------------------------------
 
     async def test_spawn_fault_stops_repeating_the_fabricated_clock(self, caplog):
-        """The misleading lines fire once, pre-evidence, and never again.
+        """The misleading lines never fire.
 
-        Exactly once, not never. On the FIRST iteration the loop has not yet
-        run a probe, so it cannot know a spawn fault is coming — and it must
-        behave identically to a genuine cap at that point, or the control
-        tests below would be describing a different code path. What the fix
-        removes is the REPETITION: every iteration after the first knows, and
-        must not keep asserting a reset time it has no evidence for.
+        Task 4512 removed their REPETITION once the loop knew the probe could
+        not spawn; task 9804 removed the invented reset itself, so not even the
+        first, pre-evidence iteration reports a reset time or a countdown for
+        an account whose reset is unknown.
 
         Driven well past the threshold (7 probes) so a still-repeating loop
-        would show 7 occurrences, not 1.
+        would show 7 occurrences.
         """
         gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
         acct = _capped_account(gate, resets_at=None)
@@ -2050,11 +2066,10 @@ class TestProbeLoopSpawnFault:
             await _drive_loop(gate, acct, max_sleeps=8)
 
         assert gate._run_probe.await_count == 7, 'test harness drove the wrong depth'
-        assert _count_matching(caplog, 'no resets_at') == 1, (
-            'the fabricated-1h default must not repeat once the loop knows '
-            'the probe cannot spawn'
+        assert acct.resets_at is None, (
+            'no reset may be invented for an account whose reset is unknown'
         )
-        assert _count_matching(caplog, 'resets in') == 1, (
+        assert _count_matching(caplog, 'resets in') == 0, (
             'a synthetic countdown must not be reported for an account whose '
             'reset time is genuinely unknown'
         )
@@ -2200,14 +2215,9 @@ class TestProbeLoopSpawnFault:
         with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
             await _drive_loop(gate, acct, max_sleeps=20)
 
-        assert _count_matching(caplog, 'no resets_at') >= 1
-        assert _count_matching(caplog, 'resets in') >= 1
+        # An unknown reset reports no countdown (task 9804).
+        assert _count_matching(caplog, 'resets in') == 0
         assert _count_matching(caplog, 'retrying after backoff') == 1
-        warnings = [
-            r for r in caplog.records
-            if r.levelno == logging.WARNING and 'no resets_at' in r.getMessage()
-        ]
-        assert warnings, 'the 1h-default line must stay a WARNING'
 
     async def test_genuine_cap_is_not_an_infrastructure_fault(self):
         """A probe that RAN and found the account capped latches nothing."""
@@ -2230,6 +2240,8 @@ class TestProbeLoopSpawnFault:
 
         with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
             await _drive_loop(gate, acct, max_sleeps=20)
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         assert not acct.capped
         assert mock_write.await_count == 1

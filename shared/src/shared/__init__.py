@@ -16,6 +16,13 @@ if TYPE_CHECKING:
     # (Python executes a package's __init__ before any submodule), dragging
     # pydantic, yaml, aiosqlite, dotenv and aiohttp into stdlib-only consumers
     # such as `shared.locking` and `shared.task_claimant`.
+    from shared.account_state import (
+        AccountPhase,
+        AccountState,
+        IllegalTransitionError,
+        ProbeSpawnError,
+        SessionBudgetExhausted,
+    )
     from shared.agent_failure import (
         AgentFailureClass,
         AgentFailureKind,
@@ -93,15 +100,7 @@ if TYPE_CHECKING:
         transcript_model_id_for_session,
         transcript_path,
     )
-    from shared.usage_gate import (
-        AccountPhase,
-        AccountState,
-        IllegalTransitionError,
-        InvokeSlot,
-        ProbeSpawnError,
-        SessionBudgetExhausted,
-        UsageGate,
-    )
+    from shared.usage_gate import InvokeSlot, UsageGate
 
 __version__ = '0.1.0'
 
@@ -117,6 +116,12 @@ __version__ = '0.1.0'
 #: the TYPE_CHECKING block — in neither this map nor __all__ — type-checks
 #: cleanly and fails at the consumer's import site; add all three together.
 _SYMBOL_MODULE: dict[str, str] = {
+    # shared.account_state
+    'AccountPhase': 'account_state',
+    'AccountState': 'account_state',
+    'IllegalTransitionError': 'account_state',
+    'ProbeSpawnError': 'account_state',
+    'SessionBudgetExhausted': 'account_state',
     # shared.agent_failure
     'AgentFailureClass': 'agent_failure',
     'AgentFailureKind': 'agent_failure',
@@ -200,12 +205,7 @@ _SYMBOL_MODULE: dict[str, str] = {
     'transcript_path': 'transcript',
     'TranscriptEvidence': 'transcript',
     # shared.usage_gate
-    'AccountPhase': 'usage_gate',
-    'AccountState': 'usage_gate',
-    'IllegalTransitionError': 'usage_gate',
     'InvokeSlot': 'usage_gate',
-    'ProbeSpawnError': 'usage_gate',
-    'SessionBudgetExhausted': 'usage_gate',
     'UsageGate': 'usage_gate',
 }
 

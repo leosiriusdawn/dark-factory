@@ -10,6 +10,11 @@ uncap. If the uncap is premature, the retry loop in ``invoke_with_cap_retry``
 re-detects the cap on the next invocation.
 
 Works with 1 or N accounts — there is no separate "single-account" path.
+
+The account vocabulary lives in ``shared.account_state``, the capacity probe
+in ``shared.account_probe`` and the per-scope cap overlay in
+``shared.scope_caps`` (S20 ε, PRD D10); the partitions kept here, and why,
+are recorded in the task 9804 step-10 commit message (heuristic 14).
 """
 
 from __future__ import annotations
@@ -21,14 +26,15 @@ import logging
 import os
 import signal
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
 
+from shared import invocation_outcome, scope_caps
+from shared.account_probe import ProbeFinding, ProbeVerdict, run_probe
 from shared.account_reserve import (
     ActiveReserve,
     InvalidReserve,
@@ -52,8 +58,8 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.claude_argv import claude_binary_spec
-from shared.cli_result import AgentResult, CliSubtype, parse_claude_cli_output
+from shared.account_state import is_legal_edge
+from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
@@ -79,8 +85,7 @@ from shared.invocation_outcome import (
 # fails any production call to the bare name outside the owning module — the
 # guard that keeps a fabricating fork from being re-introduced here.
 from shared.invocation_outcome import _parse_resets_at as _parse_resets_at_strict
-from shared.proc_group import terminate_process_group
-from shared.secret_env import agent_subprocess_env
+from shared.scope_caps import ScopeCaps
 from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
@@ -88,25 +93,28 @@ if TYPE_CHECKING:
 
     from shared.cost_store import CostStore
 
+# ── Transitional re-exports (S20 ε, D8) ─────────────────────────────────────
+# These names moved to shared.account_state.  This block keeps each old import
+# path resolving to the identical object while its importers are repointed,
+# and also serves this module's own uses.  shared/tests/test_usage_gate_layering.py
+# governs it: the block's name set, identity, and the shrinking owned importer
+# allow-list.  ο3 (task 9898) deletes it.
+from shared.account_state import _LEGAL_TRANSITIONS as _LEGAL_TRANSITIONS
+from shared.account_state import AccountLease as AccountLease
+from shared.account_state import AccountPhase as AccountPhase
+from shared.account_state import AccountState as AccountState
+from shared.account_state import IllegalTransitionError as IllegalTransitionError
+from shared.account_state import PoolFrozen as PoolFrozen
+from shared.account_state import ProbeSpawnError as ProbeSpawnError
+from shared.account_state import ScopeCap as ScopeCap
+from shared.account_state import SessionBudgetExhausted as SessionBudgetExhausted
+from shared.account_state import scope_for as scope_for
+
+# ── End of transitional re-exports ──────────────────────────────────────────
+
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    'UsageGate',
-    'InvokeSlot',
-    'AccountState',
-    'AccountPhase',
-    'SessionBudgetExhausted',
-    'IllegalTransitionError',
-    'ProbeSpawnError',
-]
-# NOTE: AccountLease is intentionally NOT listed here even though it is part
-# of this module's public surface (consumed by callers of
-# before_invoke()/InvokeSlot.lease). shared/tests/test_public_api.py pins
-# this module's __all__ to an exact set (and shared.__all__ to the union of
-# every submodule's __all__); AccountLease is out of that pinned set's scope.
-# __all__ only governs `from shared.usage_gate import *`; explicit
-# `from shared.usage_gate import AccountLease` works regardless of __all__
-# membership.
+__all__ = ['UsageGate', 'InvokeSlot']
 
 # The cap/near-cap/backend-pattern string tables that used to live here have
 # moved to shared.invocation_outcome (task W4-beta single-source collapse);
@@ -226,302 +234,6 @@ def _sweep_stale_probe_dirs_once() -> int:
     )
 
 
-def _classify_probe_result(result: AgentResult) -> InvocationOutcome:
-    """Classify the probe's parsed CLI result under the DD-2 probe regime.
-
-    ``success`` is withheld so ``classify_invocation``'s OK short-circuit
-    cannot skip the cap tier: the probe runs only while an account is already
-    blocked, and any cap prefix in its output means the account is still
-    capped, even beside a served result. ``strict_confirm=False`` for the same
-    reason: a bare prefix with no confirm keyword still counts, deliberately
-    asymmetric with ``detect_cap_hit``. Served-ness is decided afterwards by
-    ``_probe_hit_local_budget_cap`` and ``_probe_succeeded``. Pinned by
-    ``shared/tests/test_probe_loop.py::TestRunProbe::test_probe_prefix_only_without_confirm_keyword_still_returns_false``.
-    """
-    return classify_invocation(replace(result, success=False), strict_confirm=False, backend='claude')
-
-
-def _probe_hit_local_budget_cap(result: AgentResult) -> bool:
-    """Return True iff the probe's CLI result reports that the local
-    ``--max-budget-usd`` cap was hit, with no API error status.
-
-    This indicates the Anthropic API accepted the request and consumed real
-    tokens — the account is NOT capped. Distinct from account-level cap hits
-    (which surface as text prefixes in stderr, not JSON subtypes).
-    """
-    return result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD and result.api_error_status is None
-
-
-def _probe_succeeded(returncode: int, result: AgentResult) -> bool:
-    """Return True iff the probe's CLI result is POSITIVE evidence that the
-    API served the request: exit 0, subtype ``success``, no ``is_error`` and
-    no ``api_error_status``.
-
-    Under subtype ``success``, ``success and not schema_salvaged`` is exactly
-    ``not is_error``. The absence of recognised failure text is never enough —
-    an org-disabled account answers with a ``success``-subtype result carrying
-    ``is_error`` and a 403 (task 5944).
-    """
-    return (
-        returncode == 0
-        and result.subtype == CliSubtype.SUCCESS
-        and result.success
-        and not result.schema_salvaged
-        and result.api_error_status is None
-    )
-
-
-def _probe_result_snippet(result: AgentResult) -> str:
-    """One line of the probe's result text, cut to 120 characters."""
-    return ' '.join(result.output.split())[:120]
-
-
-class AccountPhase(StrEnum):
-    """Explicit lifecycle phase for one account (PRD §7.3, task W4-γ).
-
-    Exactly one phase is active per account at any time — this is the single
-    source of truth that replaces the old, independently-mutable
-    ``capped``/``probing``/``probe_in_flight``/``auth_failed`` booleans on
-    :class:`AccountState` (which could — and did — drift out of sync, e.g.
-    ``capped`` and ``auth_failed`` both True simultaneously).
-    """
-
-    AVAILABLE = 'available'
-    PROBING = 'probing'
-    PROBE_IN_FLIGHT = 'probe_in_flight'
-    CAPPED = 'capped'
-    AUTH_FAILED = 'auth_failed'
-
-
-class IllegalTransitionError(Exception):
-    """Raised by :meth:`UsageGate._transition` on a phase edge not present in
-    ``_LEGAL_TRANSITIONS``. Account state is left unchanged."""
-
-
-class ProbeSpawnError(Exception):
-    """The cap-resume probe could not be SPAWNED at all (task 4512).
-
-    An INFRASTRUCTURE fault — a missing or non-executable ``claude`` binary, a
-    broken self-update symlink, an unresolvable PATH — never a usage cap. The
-    distinction matters because the two are indistinguishable downstream once
-    collapsed: :meth:`UsageGate._run_probe` used to swallow the spawn's
-    ``FileNotFoundError`` and return the same ``False`` it returns for "the
-    probe ran and the account is still capped", so
-    :meth:`UsageGate._account_resume_probe_loop` took the cap path, invented a
-    reset time an hour out, and reported a synthetic countdown forever. A
-    permanent host fault presented as a self-inflicted usage cap.
-
-    INVARIANT: raised ONLY when the spawn itself failed. A non-zero exit, a
-    probe timeout, a mid-read ``BrokenPipeError``, or a successfully parsed cap
-    message all mean the probe RAN, and all keep their existing ``bool``
-    verdict. Callers rely on that: a raised ProbeSpawnError is proof that
-    nothing was learned about the account's capacity.
-
-    Deliberately derives from ``Exception``, NOT from ``OSError``, even though
-    it always wraps one. An ``except OSError`` arm anywhere downstream would
-    otherwise reabsorb it and restore exactly the swallow it exists to remove.
-
-    Attributes:
-        binary: The command that could not be spawned (``cmd[0]``).
-        cause: The originating ``OSError`` from ``create_subprocess_exec``.
-    """
-
-    def __init__(self, binary: str, cause: OSError) -> None:
-        super().__init__(f'probe binary {binary!r} could not be spawned: {cause}')
-        self.binary = binary
-        self.cause = cause
-
-
-# Legal phase edges (PRD §7.3, task W4-γ). Any edge not listed here raises
-# IllegalTransitionError from _transition unless called with force=True (the
-# escape hatch reserved for _on_sighup_async's operator-driven hard reset).
-_LEGAL_TRANSITIONS: dict[AccountPhase, frozenset[AccountPhase]] = {
-    AccountPhase.AVAILABLE: frozenset({AccountPhase.CAPPED, AccountPhase.AUTH_FAILED}),
-    AccountPhase.PROBING: frozenset(
-        {
-            AccountPhase.AVAILABLE,
-            AccountPhase.PROBE_IN_FLIGHT,
-            AccountPhase.CAPPED,
-            AccountPhase.AUTH_FAILED,
-        }
-    ),
-    AccountPhase.PROBE_IN_FLIGHT: frozenset(
-        {
-            AccountPhase.AVAILABLE,
-            AccountPhase.CAPPED,
-            AccountPhase.AUTH_FAILED,
-        }
-    ),
-    AccountPhase.CAPPED: frozenset({AccountPhase.PROBING}),
-    AccountPhase.AUTH_FAILED: frozenset({AccountPhase.AVAILABLE, AccountPhase.CAPPED}),
-}
-
-
-def scope_for(model: str, config: UsageCapConfig) -> str | None:
-    """Derive the cap scope a model belongs to.
-
-    Returns the model string itself when ``model`` is a scoped-cap model (it
-    gets its own per-account cap scope), else an explicit ``None`` — the general
-    scope, i.e. today's exact paths. With ``config.scoped_cap_models`` empty (the
-    kill switch) this always returns ``None``, so every model — including a
-    formerly-scoped one — falls back to the general scope (boundary B6).
-    """
-    if model in config.scoped_cap_models:
-        return model
-    return None
-
-
-@dataclass
-class ScopeCap:
-    """Per-(account, model) cap overlay — a flag+timer snapshot, NOT a phase machine.
-
-    A lightweight mirror of the account-level cap flags/timers scoped to a single
-    model (see :func:`scope_for`), lazily populated by later tasks when a scoped
-    cap is actually observed. The account-level :class:`AccountPhase` machine is
-    untouched — this is a pure overlay (PRD decision 1).
-    """
-
-    capped: bool = False
-    resets_at: datetime | None = None
-    near_cap: bool = False
-    capped_at: datetime | None = None
-
-
-@dataclass
-class AccountState:
-    """Per-account cap tracking."""
-
-    name: str
-    token: str | None  # None = default account (no override)
-    phase: AccountPhase = AccountPhase.AVAILABLE
-    resets_at: datetime | None = None
-    pause_started_at: datetime | None = None
-    resume_task: asyncio.Task | None = field(default=None, repr=False)
-    probe_count: int = 0
-    near_cap: bool = False
-    auth_failed_at: datetime | None = None
-    auth_reprobe_task: asyncio.Task | None = field(default=None, repr=False)
-    # Serialises `UsageGate._reprobe_account` per account (task 5946): SIGHUP
-    # probes an AUTH_FAILED account while its re-probe loop may be mid-probe,
-    # and two overlapping spawn faults would count one host fault twice.
-    reprobe_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
-    # CONSECUTIVE probe-spawn failures (task 4512), reset to 0 by any probe
-    # that actually RAN — whatever its verdict — and by this account leaving
-    # the CAPPED/AUTH_FAILED set, after which it spawns no probes at all and
-    # so can never produce that proof itself. Deliberately NOT part of the
-    # AccountPhase machine: a spawn fault says nothing about this account's
-    # capacity, so it must not move the account off CAPPED/AUTH_FAILED, and
-    # inventing a phase for it would need edges into and out of every existing
-    # one. It is host state that happens to be observed per account.
-    probe_spawn_failures: int = 0
-    # Monotonic counter bumped once per successful `_transition` edge (task
-    # W4-δ, PRD §7.4). Lets a capturer of an `AccountLease` (see below)
-    # detect whether the account has re-transitioned since the lease was
-    # taken — see `UsageGate.lease_is_current`.
-    generation: int = 0
-    # Releases a PROBE_IN_FLIGHT claim whose holder has reported no verdict
-    # within UsageCapConfig.probe_slot_hold_secs (task 9327). Armed by
-    # `UsageGate._transition` on entering PROBE_IN_FLIGHT, cancelled on
-    # leaving it and by `UsageGate.shutdown`.
-    probe_hold_timer: asyncio.TimerHandle | None = field(
-        default=None, repr=False, compare=False,
-    )
-
-    # Per-(account, model) cap overlay (task 2855 / PRD scope substrate).
-    # Lazily populated by later tasks when a scoped cap is observed; keys are a
-    # subset of UsageCapConfig.scoped_cap_models. Empty by default, so today's
-    # general (unscoped) paths stay byte-identical.
-    scope_caps: dict[str, ScopeCap] = field(default_factory=dict)
-
-    # --- Legacy-compat boolean shim -----------------------------------
-    #
-    # capped/probing/probe_in_flight/auth_failed used to be four independent
-    # dataclass fields, mutated directly across ~10 sites in this module and
-    # read/written by sibling test files outside this task's edit scope
-    # (test_concurrency.py, test_usage_gate_exhaustive.py, test_auth_failed.py,
-    # test_probe_loop.py, test_failover_integration.py, and
-    # orchestrator/tests/test_usage_gate.py via its re-export shim).
-    #
-    # Production code (UsageGate._transition) now writes `phase` exclusively.
-    # These properties keep the old boolean attribute-access surface working
-    # for those out-of-scope callers: getter compares to the matching phase;
-    # setter(True) enters that phase, setter(False) reverts to AVAILABLE only
-    # if the flag being cleared is the account's *current* phase (clearing a
-    # non-current flag is a no-op, matching legacy behavior where the other
-    # flags were already False).
-    @property
-    def capped(self) -> bool:
-        return self.phase == AccountPhase.CAPPED
-
-    @capped.setter
-    def capped(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.CAPPED
-        elif self.phase == AccountPhase.CAPPED:
-            self.phase = AccountPhase.AVAILABLE
-
-    @property
-    def probing(self) -> bool:
-        return self.phase == AccountPhase.PROBING
-
-    @probing.setter
-    def probing(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.PROBING
-        elif self.phase == AccountPhase.PROBING:
-            self.phase = AccountPhase.AVAILABLE
-
-    @property
-    def probe_in_flight(self) -> bool:
-        return self.phase == AccountPhase.PROBE_IN_FLIGHT
-
-    @probe_in_flight.setter
-    def probe_in_flight(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.PROBE_IN_FLIGHT
-        elif self.phase == AccountPhase.PROBE_IN_FLIGHT:
-            self.phase = AccountPhase.AVAILABLE
-
-    @property
-    def auth_failed(self) -> bool:
-        return self.phase == AccountPhase.AUTH_FAILED
-
-    @auth_failed.setter
-    def auth_failed(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.AUTH_FAILED
-        elif self.phase == AccountPhase.AUTH_FAILED:
-            self.phase = AccountPhase.AVAILABLE
-
-    @property
-    def is_open(self) -> bool:
-        """Neither capped, probe-in-flight nor failing authentication: selection may take it."""
-        return self.phase in (AccountPhase.AVAILABLE, AccountPhase.PROBING)
-
-
-@dataclass(frozen=True)
-class AccountLease:
-    """Frozen snapshot of the account :meth:`UsageGate.before_invoke` selected
-    (task W4-δ, PRD §7.4).
-
-    Built IN-LOCK at selection time (after any PROBING -> PROBE_IN_FLIGHT
-    claim), so ``name`` and ``token`` always identify the SAME account —
-    closing a skew where :class:`InvokeSlot` used to re-derive
-    ``account_name`` from :attr:`UsageGate.active_account_name` independently
-    of the ``token`` ``before_invoke`` returned, which could name a
-    different account (finding 3 / boundary test B5).
-
-    ``generation`` is a snapshot of :attr:`AccountState.generation` at
-    capture time — compare it against the account's live value (see
-    :meth:`UsageGate.lease_is_current`) to detect a lease gone stale from a
-    mid-flight re-transition.
-    """
-
-    name: str
-    token: str | None
-    generation: int
-
-
 @dataclass(frozen=True)
 class _ReserveView:
     """The reserve rule as one selection pass reads it: the caller's class and the clock, read once.
@@ -540,66 +252,6 @@ class _ParkClock:
 
     started: float
     last_logged: float | None = None
-
-
-class SessionBudgetExhausted(Exception):
-    """Raised when the per-run session budget is exceeded."""
-
-    def __init__(self, cumulative_cost: float):
-        self.cumulative_cost = cumulative_cost
-        super().__init__(f'Session budget exhausted: ${cumulative_cost:.2f} spent')
-
-
-class PoolFrozen(Exception):
-    """No account became admissible within the caller's park allowance.
-
-    Raised by :meth:`UsageGate.before_invoke` once ``max_wait_secs`` is spent,
-    the allowance being zero for ``park=False`` (task 6042): every account
-    capped and/or AUTH_FAILED, or (for a scoped call) the scope exhausted on
-    every account. A nightly oneshot uses it to defer instead of hanging until
-    a reset.
-
-    Deliberately NOT an ``AllAccountsCappedException``: a pool that is frozen
-    because every account's credentials were rejected will not clear at any
-    reset, and a caller must be able to tell the two apart. The structured
-    fields say which accounts are in which state, read at the moment of the
-    raise; *scope* is the exhausted model scope, or ``None`` for the fleet.
-    *reserved_account* and *release_at* are set when the one open account is
-    the allowance reserve, refused to this caller until *release_at*
-    (plans/allowance-reserve-by-account-prd.md §6.3).
-    """
-
-    def __init__(
-        self,
-        *,
-        account_count: int,
-        capped_account_names: tuple[str, ...],
-        auth_failed_account_names: tuple[str, ...],
-        scope: str | None = None,
-        reserved_account: str | None = None,
-        release_at: datetime | None = None,
-    ):
-        self.account_count = account_count
-        self.capped_account_names = capped_account_names
-        self.auth_failed_account_names = auth_failed_account_names
-        self.scope = scope
-        self.reserved_account = reserved_account
-        self.release_at = release_at
-        if reserved_account is not None:
-            until = release_at.isoformat() if release_at is not None else 'its release'
-            what = (
-                f'Usage pool refused the reserve {reserved_account!r} until {until}: '
-                f'no other account is admissible among'
-            )
-        elif scope:
-            what = f'Usage pool frozen: model scope {scope!r} is exhausted on'
-        else:
-            what = 'Usage pool frozen: no account admissible among'
-        super().__init__(
-            f'{what} all {account_count} account(s) — '
-            f'capped: {", ".join(capped_account_names) or "none"}; '
-            f'auth-failed: {", ".join(auth_failed_account_names) or "none"}'
-        )
 
 
 def _park_deadline(park: bool, max_wait_secs: float | None) -> float | None:
@@ -859,7 +511,7 @@ class UsageGate:
     already CAPPED that then also hits an auth failure (e.g. a concurrent
     caller's 403 on a token that gets revoked while the account is capped)
     stays CAPPED rather than demoting to AUTH_FAILED — see
-    ``_handle_auth_failure`` and ``_LEGAL_TRANSITIONS`` (CAPPED's only legal
+    ``_handle_auth_failure`` and ``shared.account_state._LEGAL_TRANSITIONS`` (CAPPED's only legal
     outbound edge is PROBING; CAPPED -> AUTH_FAILED is not legal). This is a
     deliberate choice, not a defect, but it does mean the two blocked
     reasons are not independently observable while an account is CAPPED.
@@ -928,6 +580,10 @@ class UsageGate:
     # The reserve this process uses in place of the accounts file's, set only by
     # invalidate_reserve_if; read through _reserve().
     _reserve_override: Reserve | None = None
+    # The per-scope cap overlay's waiters and last-selected accounts
+    # (shared.scope_caps), created on first use through _scopes(). Declared on
+    # the class for the same `__new__` reason as the park clock above.
+    _scope_caps: ScopeCaps | None = None
 
     def __init__(
         self,
@@ -949,15 +605,6 @@ class UsageGate:
         self._project_id: str | None = None
         self._run_id: str | None = None
         self._last_account_name: str | None = None
-        # Per-scope wake Events for the S3 scope-wait (task 2857 / γ). Lazily
-        # populated by _scope_waiter on scope-is-not-None paths only, so every
-        # existing scope=None caller never allocates one (S1 / B6 byte-equiv).
-        self._scope_waiters: dict[str, asyncio.Event] = {}
-        # Per-scope last-selected-account tracker (task 2857 / γ) — independent
-        # of _last_account_name so scoped failover events carry scope without
-        # perturbing the general failover path (S1). Only touched on scope-is-
-        # not-None paths.
-        self._last_scope_account: dict[str, str] = {}
         self._background_tasks: set[asyncio.Task] = set()  # prevent GC of fire-and-forget tasks
         self._shutting_down: bool = False
         # Latched description of an infrastructure fault stopping probes from
@@ -1088,9 +735,17 @@ class UsageGate:
         per-account ``pause_started_at``/``auth_failed_at`` clearing).
         ``_total_pause_secs`` is a purely gate-level measure: only the
         gate-level ``_pause_started_at`` clock above feeds it, so a pause is
-        counted exactly once regardless of how many accounts it affects. The
-        ``resumed``/``auth_resumed`` cost events are NOT fired here — they
-        stay in the async callers that carry a probe-count label.
+        counted exactly once regardless of how many accounts it affects.
+
+        It is also the sole writer of ``acct.resets_at`` across a phase edge
+        (D11): entering CAPPED stores *resets_at* and writes the account's
+        ``cap_hit`` (:meth:`_record_cap_event`), and every edge out of CAPPED,
+        SIGHUP's forced reset included, writes its ``resumed`` dual
+        (:meth:`_record_cap_resumed`) labelled with *reason*.  A repeat cap
+        detection on a CAPPED account takes no edge and goes through
+        :meth:`_refresh_resets_at`.  ``auth_resumed`` stays in
+        ``_reprobe_account``.  The AUTH_FAILED entry carries *resets_at* as
+        event detail only.
 
         ``clear_near_cap`` defaults to True (the phase write always implies
         a fresh near-cap read for every caller except one): ``release_probe_slot``
@@ -1099,11 +754,11 @@ class UsageGate:
         warning exactly as ``confirm_account_ok``/``detect_cap_hit`` left it.
 
         Raises :class:`IllegalTransitionError` — without mutating any state
-        — if ``new_phase`` is not a legal edge from ``acct.phase`` per
-        ``_LEGAL_TRANSITIONS``, unless ``force=True`` (reserved for
+        — if ``new_phase`` is not a legal edge from ``acct.phase``
+        (``shared.account_state.is_legal_edge``), unless ``force=True`` (reserved for
         ``_on_sighup_async``'s operator-driven hard reset to AVAILABLE).
         """
-        if not force and new_phase not in _LEGAL_TRANSITIONS.get(acct.phase, frozenset()):
+        if not force and not is_legal_edge(acct.phase, new_phase):
             logger.error(
                 'Illegal phase transition for account %r: %s -> %s (reason=%r)',
                 acct.name,
@@ -1135,6 +790,7 @@ class UsageGate:
         # assertion).
         if old_phase == AccountPhase.CAPPED and new_phase != AccountPhase.CAPPED:
             acct.pause_started_at = None
+            self._record_cap_resumed(acct, reason or f'left capped for {new_phase.value}')
         if old_phase == AccountPhase.AUTH_FAILED and new_phase != AccountPhase.AUTH_FAILED:
             acct.auth_failed_at = None
         if (old_phase == AccountPhase.CAPPED and new_phase == AccountPhase.PROBING) or (
@@ -1225,19 +881,16 @@ class UsageGate:
                 acct.pause_started_at = datetime.now(UTC)
             if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
                 acct.auth_reprobe_task.cancel()
+            acct.resets_at = resets_at
             self._start_account_resume_probe(acct)
-            if self._cost_store:
-                details: dict[str, str] = {'reason': reason}
-                if resets_at is not None:
-                    details['resets_at'] = resets_at.isoformat()
-                self._fire_cost_event(acct.name, 'cap_hit', json.dumps(details))
+            self._record_cap_event(acct, reason, resets_at, None)
         elif new_phase == AccountPhase.AUTH_FAILED:
             acct.auth_failed_at = datetime.now(UTC)
             if acct.resume_task is not None and not acct.resume_task.done():
                 acct.resume_task.cancel()
             self._start_auth_reprobe(acct)
             if self._cost_store:
-                details = {'reason': reason}
+                details: dict[str, str] = {'reason': reason}
                 if resets_at is not None:
                     details['resets_at'] = resets_at.isoformat()
                 self._fire_cost_event(acct.name, 'auth_failed', json.dumps(details))
@@ -1245,6 +898,47 @@ class UsageGate:
             self._arm_probe_hold(acct)
 
         self._after_transition_for_reserve(acct, new_phase)
+
+    def _refresh_resets_at(self, acct: AccountState, resets_at: datetime | None) -> None:
+        """Overwrite a CAPPED account's reset on a repeat detection: no edge, no event.
+
+        The one writer of ``acct.resets_at`` besides :meth:`_transition`
+        (D11).  The overwrite is verbatim, as before: whether a repeat without
+        a reset should erase a known one is not this method's question.
+
+        Raises :class:`ValueError` unless *acct* is CAPPED (INV-2): any other
+        phase takes its reset only through a phase edge.  Not
+        :class:`IllegalTransitionError`: no edge is attempted here.
+        """
+        if acct.phase != AccountPhase.CAPPED:
+            raise ValueError(
+                f'resets_at of account {acct.name!r} refreshed in phase {acct.phase}: '
+                'only a CAPPED account takes a repeat reset'
+            )
+        acct.resets_at = resets_at
+
+    def _record_cap_event(
+        self, acct: AccountState, reason: str, resets_at: datetime | None, scope: str | None,
+    ) -> None:
+        """Write the one ``cap_hit`` row for a cap on *acct* (D11).
+
+        Details are the reason, the reset (ISO) when known, and the scope when
+        the cap is a per-model overlay.
+        """
+        if not self._cost_store:
+            return
+        details: dict[str, str] = {'reason': reason}
+        if resets_at is not None:
+            details['resets_at'] = resets_at.isoformat()
+        if scope is not None:
+            details['scope'] = scope
+        self._fire_cost_event(acct.name, 'cap_hit', json.dumps(details))
+
+    def _record_cap_resumed(self, acct: AccountState, label: str) -> None:
+        """Write the ``resumed`` row that answers *acct*'s account-level ``cap_hit`` (D11)."""
+        if not self._cost_store:
+            return
+        self._fire_cost_event(acct.name, 'resumed', json.dumps({'label': label}))
 
     def _after_transition_for_reserve(self, acct: AccountState, new_phase: AccountPhase) -> None:
         """The reserve's side of a phase edge (PRD §6.3 and §6.6).
@@ -1426,18 +1120,13 @@ class UsageGate:
                 else:
                     self._last_account_name = acct.name
             else:
-                scope_last = self._scope_last_account_map()
-                prev = scope_last.get(scope)
-                if prev is not None and prev != acct.name:
-                    scope_last[scope] = acct.name
-                    if self._cost_store:
-                        self._fire_cost_event(
-                            acct.name,
-                            'failover',
-                            json.dumps({'from': prev, 'to': acct.name, 'scope': scope}),
-                        )
-                else:
-                    scope_last[scope] = acct.name
+                prev = self._scopes().note_selected(scope, acct.name)
+                if prev is not None and self._cost_store:
+                    self._fire_cost_event(
+                        acct.name,
+                        'failover',
+                        json.dumps({'from': prev, 'to': acct.name, 'scope': scope}),
+                    )
             # The park (if any) is over the moment someone is served.
             self._park_started_at = None
             self._park_last_logged_at = None
@@ -2117,13 +1806,11 @@ class UsageGate:
         # truncation, Claude changes its message format, or a CLI-error
         # marker happened to co-occur with cap-like text). Kept as a direct
         # prefix scan since classify_invocation has no "breadcrumb-only" outcome.
-        # Local import (rather than a module-top binding): keeps these two
-        # names out of this module's own namespace so single-source-ownership
-        # holds (see TestSingleSourceOwnership in test_invocation_outcome.py).
-        from shared.invocation_outcome import CAP_HIT_PREFIXES, NEAR_CAP_PREFIXES
-
+        # Read through the module so the two tables stay out of this module's
+        # namespace (TestSingleSourceOwnership in test_invocation_outcome.py).
         combined_lower = f'{stderr}\n{result_text}'.lower()
-        for prefix in (*CAP_HIT_PREFIXES, *NEAR_CAP_PREFIXES):
+        prefixes = (*invocation_outcome.CAP_HIT_PREFIXES, *invocation_outcome.NEAR_CAP_PREFIXES)
+        for prefix in prefixes:
             if prefix.lower() in combined_lower:
                 logger.debug(
                     'Cap-like prefix %r seen but no confirm keyword; ignoring',
@@ -2133,182 +1820,57 @@ class UsageGate:
 
         return False
 
-    def _scope_cap_for(self, acct: AccountState, scope: str) -> ScopeCap:
-        """Lazily get-or-create the per-(account, model) cap overlay for *scope*.
+    def _scopes(self) -> ScopeCaps:
+        """The per-scope cap overlay's state, created on first use (``__new__``-safe)."""
+        if self._scope_caps is None:
+            self._scope_caps = ScopeCaps()
+        return self._scope_caps
 
-        The scope substrate (task 2855 / PRD scope): ``acct.scope_caps`` starts
-        empty and is populated on first scoped observation, so today's general
-        (unscoped) paths stay byte-identical.
-        """
-        sc = acct.scope_caps.get(scope)
-        if sc is None:
-            sc = ScopeCap()
-            acct.scope_caps[scope] = sc
-        return sc
+    def _scope_backoff(self) -> timedelta:
+        """A scope cap's fallback lifetime when its reset is unknown."""
+        return timedelta(seconds=self._config.max_probe_interval_secs)
 
     def _scope_waiter(self, scope: str) -> asyncio.Event:
-        """Get-or-create the per-scope wake ``asyncio.Event`` (S3 scope-wait).
-
-        Lazily populates ``self._scope_waiters`` through a getattr-default read
-        (mirroring the ``_probe_config_dirs`` / ``_shutting_down`` idiom) so a
-        ``__new__``-built test fixture that never ran ``__init__`` still works.
-        Only touched on scope-is-not-None paths, so every existing scope=None
-        caller never allocates a waiter (S1 / B6 byte-equivalence).
-        """
-        waiters = getattr(self, '_scope_waiters', None)
-        if waiters is None:
-            waiters = self._scope_waiters = {}
-        evt = waiters.get(scope)
-        if evt is None:
-            evt = waiters[scope] = asyncio.Event()
-        return evt
-
-    def _scope_last_account_map(self) -> dict[str, str]:
-        """Get-or-create the per-scope last-selected-account map (task 2857 / γ).
-
-        getattr-default read (mirroring ``_scope_waiter``) so a ``__new__``-built
-        test fixture that never ran ``__init__`` still works. Only touched on
-        scope-is-not-None paths, so the general failover path is byte-identical.
-        """
-        m = getattr(self, '_last_scope_account', None)
-        if m is None:
-            m = self._last_scope_account = {}
-        return m
-
-    def _scope_uncap_deadline(self, sc: ScopeCap) -> datetime | None:
-        """The instant a scope cap becomes optimistically uncappable (S6).
-
-        ``resets_at`` when the classifier parsed one, else the conservative
-        fixed backoff ``capped_at + max_probe_interval_secs`` — the single
-        deadline both the S6 sweep and the S3 wait consult (PRD open-Q2).
-        ``capped_at`` is always stamped by β's scoped ``_handle_cap_detected``,
-        so the deadline is computable whenever a scope cap is set; returns None
-        only for a malformed cap carrying neither field.
-        """
-        if sc.resets_at is not None:
-            return sc.resets_at
-        if sc.capped_at is not None:
-            return sc.capped_at + timedelta(seconds=self._config.max_probe_interval_secs)
-        return None
+        """The per-scope wake event of the S3 scope-wait (``ScopeCaps.waiter``)."""
+        return self._scopes().waiter(scope)
 
     def _scope_capped_at(self, acct: AccountState, scope: str, now: datetime) -> bool:
-        """True iff *acct* is scope-capped for *scope* with an uncap deadline
-        still in the future at *now* — the authoritative admission predicate
-        shared by ``before_invoke(scope=)`` selection and
-        ``scope_capacity_snapshot`` (invariant S8).
-
-        A scope cap that is absent, already uncapped, or past its deadline is
-        NOT capping (the optimistic-uncap contract): such an account is admitted
-        for the scope. A capped cap with no computable deadline (malformed —
-        never produced by β) fails safe as still-capped.
-        """
-        sc = acct.scope_caps.get(scope)
-        if sc is None or not sc.capped:
-            return False
-        deadline = self._scope_uncap_deadline(sc)
-        if deadline is None:
-            return True
-        return now < deadline
+        """The S8 admission predicate (``shared.scope_caps.capped_at``)."""
+        return scope_caps.capped_at(acct, scope, now, self._scope_backoff())
 
     def _refresh_scope_capped(self, scope: str) -> bool:
-        """Optimistically clear expired *scope* caps at selection time (S6).
-
-        SYNCHRONOUS by design (contains no ``await``): a no-await sweep is
-        atomic under asyncio's cooperative scheduler, so it cannot interleave
-        with a concurrent scoped ``_handle_cap_detected`` and is safe to call
-        outside ``self._lock`` — matching the module's short-critical-section
-        discipline (``scope_caps`` mutations are already not lock-protected).
-        Mirrors ``_refresh_capped_accounts`` one dimension down (per scope, not
-        per account). Wakes the per-scope waiter (S3) whenever it uncaps
-        anything so a concurrent scope-wait re-checks its select condition.
-
-        Returns True iff at least one account's scope cap was cleared.
-        """
-        now = datetime.now(UTC)
-        any_uncapped = False
-        for acct in self._accounts:
-            sc = acct.scope_caps.get(scope)
-            if sc is None or not sc.capped:
-                continue
-            deadline = self._scope_uncap_deadline(sc)
-            if deadline is not None and now >= deadline:
-                sc.capped = False
-                logger.info(
-                    f'Account {acct.name}: scope {scope!r} uncap deadline passed '
-                    f'— optimistically uncapping (S6)',
-                )
-                any_uncapped = True
-        if any_uncapped:
-            self._scope_waiter(scope).set()
-        return any_uncapped
+        """The S6 optimistic uncap sweep (``ScopeCaps.refresh``)."""
+        return self._scopes().refresh(
+            self._accounts, scope, datetime.now(UTC), self._scope_backoff(),
+        )
 
     def _soonest_scope_reset(self, scope: str) -> datetime | None:
-        """Earliest scope uncap-deadline across accounts capped for *scope*.
-
-        Mirrors ``soonest_resets_at`` for the scope dimension: the min
-        ``_scope_uncap_deadline`` across accounts whose ``scope_caps[scope]`` is
-        capped, or None when none is capped (or every capped one has no
-        computable deadline). Consulted by the S3 scope-wait to bound its sleep.
-        """
-        deadlines: list[datetime] = []
-        for acct in self._accounts:
-            sc = acct.scope_caps.get(scope)
-            if sc is None or not sc.capped:
-                continue
-            deadline = self._scope_uncap_deadline(sc)
-            if deadline is not None:
-                deadlines.append(deadline)
-        return min(deadlines) if deadlines else None
+        """The earliest scope uncap deadline (``shared.scope_caps.soonest_reset``)."""
+        return scope_caps.soonest_reset(self._accounts, scope, self._scope_backoff())
 
     def scope_capacity_snapshot(self) -> dict[str, bool]:
-        """Advisory per-scoped-model headroom snapshot (task γ, invariant S8).
+        """Advisory per-scoped-model headroom (``shared.scope_caps.capacity_snapshot``).
 
-        For each model in ``config.scoped_cap_models``, True iff AT LEAST ONE
-        account has headroom for that scope, where headroom ==
-        ``(not acct.capped and not acct.auth_failed) and not
-        _scope_capped_at(acct, m, now)`` — the SAME admission
-        ``before_invoke(scope=m)`` applies, so the resolver's advisory snapshot
-        (threaded by δ) agrees with the gate's authoritative invoke-time
-        predicate; a stale snapshot degrades to a scope-wait/failover rather
-        than a wrong decision. Empty when ``scoped_cap_models`` is empty (the
-        kill switch); each model False when no account is configured. Pure read
-        — no sweep, no mutation (a read caller is never surprised by an
-        optimistic-uncap side effect).
+        For each model in ``config.scoped_cap_models``, True iff at least one
+        account has headroom for that scope under the same admission
+        ``before_invoke(scope=m)`` applies (invariant S8).  Empty when
+        ``scoped_cap_models`` is empty (the kill switch).  Pure read.
         """
-        now = datetime.now(UTC)
-        return {
-            m: any(
-                (not acct.capped and not acct.auth_failed)
-                and not self._scope_capped_at(acct, m, now)
-                for acct in self._accounts
-            )
-            for m in self._config.scoped_cap_models
-        }
+        return scope_caps.capacity_snapshot(
+            self._accounts,
+            self._config.scoped_cap_models,
+            datetime.now(UTC),
+            self._scope_backoff(),
+        )
 
     def scope_status(self) -> dict[str, dict[str, dict]]:
-        """Per-(account × scope) serialized cap state (task γ) for a future
-        digest/dashboard panel (rendering out of scope here).
+        """Per-(account × scope) serialized cap state (``shared.scope_caps.status``).
 
-        Emits ``acct.name -> {model: {'capped', 'resets_at', 'near_cap',
-        'capped_at'}}`` for every account with a NON-EMPTY ``scope_caps``;
-        accounts that have observed no scoped cap/near-cap are skipped, so the
-        map reflects only genuinely-observed scope state (the lazy-population
-        contract). Datetimes render as ISO strings (JSON-ready); None passes
-        through as None. Pure read — no sweep, no mutation.
+        ``acct.name -> {model: {'capped', 'resets_at', 'near_cap', 'capped_at'}}``
+        for every account with a non-empty ``scope_caps``; datetimes as ISO
+        strings.  Pure read.
         """
-        return {
-            acct.name: {
-                model: {
-                    'capped': sc.capped,
-                    'resets_at': sc.resets_at.isoformat() if sc.resets_at else None,
-                    'near_cap': sc.near_cap,
-                    'capped_at': sc.capped_at.isoformat() if sc.capped_at else None,
-                }
-                for model, sc in acct.scope_caps.items()
-            }
-            for acct in self._accounts
-            if acct.scope_caps
-        }
+        return scope_caps.status(self._accounts)
 
     def _handle_cap_detected(
         self,
@@ -2339,10 +1901,9 @@ class UsageGate:
         if scope is not None:
             # Scoped (per-model) cap overlay — invariant S5: cap ONLY this
             # account's model-scope, leaving the account-level phase machine
-            # untouched. _transition is both the sole phase writer AND the
-            # account-level cap_hit event site, so the scoped path deliberately
-            # bypasses it and fires its own cap_hit event (scope detail added)
-            # to preserve observability without transitioning the account.
+            # untouched. The scoped path takes no edge, so it writes its
+            # cap_hit (scope detail added) through the same _record_cap_event
+            # the account-level edge uses.
             # Consequence (task 4096): because this branch takes NO phase
             # transition, a caller holding a PROBE_IN_FLIGHT claim owns
             # releasing it — this handler will not do it for them (see
@@ -2350,33 +1911,24 @@ class UsageGate:
             # resets_at is the value the generic classifier already parsed
             # (decision 2); an unknown (None) is stored verbatim — the
             # None-backoff policy is γ's (task 2857).
-            sc = self._scope_cap_for(acct, scope)
-            sc.capped = True
-            sc.resets_at = resets_at
-            sc.capped_at = datetime.now(UTC)
+            self._scopes().record_cap(acct, scope, resets_at, datetime.now(UTC))
             logger.warning(f'Account {acct.name} scope {scope!r} CAPPED: {reason}')
-            if self._cost_store:
-                details: dict[str, str] = {'reason': reason, 'scope': scope}
-                if resets_at is not None:
-                    details['resets_at'] = resets_at.isoformat()
-                self._fire_cost_event(acct.name, 'cap_hit', json.dumps(details))
+            self._record_cap_event(acct, reason, resets_at, scope)
             return True
 
-        # resets_at is refreshed unconditionally (even on a same-phase repeat
-        # detection) — it feeds the resume-probe backoff target and
-        # _refresh_capped_accounts, independent of whether a phase edge fires.
-        acct.resets_at = resets_at
         logger.warning(f'Account {acct.name} CAPPED: {reason}')
         self._note_reserve_drift(acct, resets_at)
         if acct.phase != AccountPhase.CAPPED:
-            # _transition owns: the phase write, near_cap clear, the
-            # centralized _open recompute, cancelling/starting the
+            # _transition owns: the phase write, the resets_at write, near_cap
+            # clear, the centralized _open recompute, cancelling/starting the
             # opposite/matching background task, the cap_hit cost event, and
-            # gate-level pause bookkeeping. A same-phase repeat call (already
-            # CAPPED) is a pure no-op here — the old inline mutations had no
-            # legality concept and would silently re-run every field write
-            # and re-fire the cost event on every repeat detection.
+            # gate-level pause bookkeeping.
             self._transition(acct, AccountPhase.CAPPED, resets_at=resets_at, reason=reason)
+        else:
+            # A repeat detection takes no edge and writes no second cap_hit,
+            # but its reset still feeds the resume-probe backoff target and
+            # _refresh_capped_accounts.
+            self._refresh_resets_at(acct, resets_at)
         return True
 
     def _note_reserve_drift(self, acct: AccountState, resets_at: datetime | None) -> None:
@@ -2425,8 +1977,7 @@ class UsageGate:
         if scope is not None:
             # Scoped near-cap overlay (invariant S5): annotate only this
             # account's model-scope; the account-level near_cap flag is left put.
-            sc = self._scope_cap_for(acct, scope)
-            sc.near_cap = True
+            self._scopes().record_near_cap(acct, scope)
             logger.warning(f'Account {acct.name} scope {scope!r} NEAR CAP: {reason}')
             if self._cost_store:
                 self._fire_cost_event(
@@ -2703,7 +2254,9 @@ class UsageGate:
             # An AUTH_FAILED account is left to _reprobe_account, which
             # un-blocks it only on a probe that ran and succeeded (task 5946).
             if acct.phase != AccountPhase.AUTH_FAILED:
-                self._transition(acct, AccountPhase.AVAILABLE, force=True)
+                self._transition(
+                    acct, AccountPhase.AVAILABLE, force=True, reason='operator reset (SIGHUP)',
+                )
         logger.info(f'SIGHUP: reloaded {len(self._accounts)} account(s); firing probes')
         await asyncio.gather(
             *(self._reprobe_account(a) for a in self._accounts),
@@ -3063,7 +2616,7 @@ class UsageGate:
                 # reset, pause-time consumption into _total_pause_secs, and the
                 # centralized _open recompute (gate: one task confirms before
                 # opening to all — PROBING, not AVAILABLE).
-                self._transition(acct, AccountPhase.PROBING)
+                self._transition(acct, AccountPhase.PROBING, reason='reset time passed')
                 any_uncapped = True
 
         return any_uncapped
@@ -3082,8 +2635,9 @@ class UsageGate:
         """Repeatedly probe an account until it uncaps.
 
         Uses exponential backoff: ``probe_interval_secs * 2^probe_count``,
-        capped at ``max_probe_interval_secs``.  The sleep duration is also
-        bounded by the time remaining until ``resets_at``.
+        capped at ``max_probe_interval_secs``.  When ``resets_at`` is known the
+        sleep is also bounded by the time remaining until it; when it is
+        unknown the loop sleeps the plain backoff.
 
         Fires a minimal Claude invocation (haiku, 1 turn) to verify the
         account actually has capacity.  Only uncaps the account on success.
@@ -3113,14 +2667,16 @@ class UsageGate:
                     '%.0fs (reset time unknown; NOT a usage cap)',
                     acct.name, sleep_for,
                 )
+            elif acct.resets_at is None:
+                # The cap's reset time is unknown: probe on the plain backoff,
+                # inventing no reset and reporting no countdown (task 9804).
+                sleep_for = interval
+                logger.info(
+                    'Account %s: reset time unknown — probe #%d in %.0fs (backoff)',
+                    acct.name, acct.probe_count + 1, sleep_for,
+                )
             else:
-                # --- unchanged cap path -------------------------------------
-                target = acct.resets_at
-                if target is None:
-                    target = datetime.now(UTC) + timedelta(hours=1)
-                    logger.warning(f'Account {acct.name}: no resets_at — defaulting to 1h')
-
-                remaining = max(0, (target - datetime.now(UTC)).total_seconds())
+                remaining = max(0, (acct.resets_at - datetime.now(UTC)).total_seconds())
                 sleep_for = min(interval, remaining) if remaining > 0 else 0
 
                 if sleep_for > 0:
@@ -3169,21 +2725,15 @@ class UsageGate:
                 # IllegalTransitionError inside this fire-and-forget task. The
                 # confirmed probe still ends the loop either way (return below).
                 if acct.phase == AccountPhase.CAPPED:
-                    # Captured before _transition resets probe_count — the event
-                    # label below reports the probe number that confirmed.
-                    confirmed_probe_num = acct.probe_count
+                    # Captured before _transition resets probe_count — the
+                    # resumed label reports the probe number that confirmed.
+                    n = acct.probe_count
                     # _transition owns: the phase write (-> PROBING, gate: let one
                     # real task confirm first), near_cap clear, probe_count reset,
-                    # pause-time consumption into _total_pause_secs, and the
-                    # centralized _open recompute.
-                    self._transition(acct, AccountPhase.PROBING)
+                    # pause-time consumption into _total_pause_secs, the
+                    # centralized _open recompute, and the resumed row.
+                    self._transition(acct, AccountPhase.PROBING, reason=f'probe #{n} confirmed')
                     logger.info(f'Account {acct.name} RESUMED (probe confirmed)')
-                    if self._cost_store:
-                        await self._write_cost_event(
-                            acct.name,
-                            'resumed',
-                            json.dumps({'label': f'probe #{confirmed_probe_num} confirmed'}),
-                        )
                 return
             else:
                 logger.info(
@@ -3192,14 +2742,12 @@ class UsageGate:
                 )
 
     async def _run_probe(self, acct: AccountState) -> bool:
-        """Fire a minimal Claude invocation to test if *acct* has capacity.
+        """Probe *acct* once (``shared.account_probe.run_probe``) and apply the verdict.
 
         Returns ``True`` only when the CLI result proves the API served the
         request — a success result, or the local budget cap after real spend —
-        and ``False`` otherwise.  The result is parsed once, by
-        ``shared.cli_result.parse_claude_cli_output``, and that one parse feeds
-        both the cap classification and the served check in
-        ``_probe_verdict``.  Uses haiku to minimise cost (~$0.001 per probe).
+        and ``False`` otherwise.  Uses haiku to minimise cost (~$0.001 per
+        probe).
 
         Raises:
             ProbeSpawnError: The probe could not be SPAWNED (task 4512) — the
@@ -3213,184 +2761,75 @@ class UsageGate:
                 enum member would silently compare unequal to those and be
                 re-read as "still capped".
         """
-        _PROBE_TIMEOUT = 30
-
         config_dir = self._config_dir_for(acct)
         config_dir.recreate_if_missing()
-
-        cmd = [
-            claude_binary_spec(),
-            '--print',
-            '--output-format',
-            'json',
-            '--model',
-            'haiku',
-            '--max-turns',
-            '1',
-            '--max-budget-usd',
-            '0.01',
-            '--permission-mode',
-            'bypassPermissions',
-            '--',
-            'Say ok',
-        ]
-
-        env = agent_subprocess_env(os.environ)
-        if acct.token is not None:
-            env['CLAUDE_CODE_OAUTH_TOKEN'] = acct.token
-        env['CLAUDE_CONFIG_DIR'] = str(config_dir.path)
-
-        # The spawn is guarded SEPARATELY from the read (task 4512), and the
-        # separation is structural rather than a matter of arm ordering.
-        # On py3.13 `issubclass(TimeoutError, OSError)` is True and
-        # `asyncio.TimeoutError is TimeoutError`, so an `except OSError` arm
-        # sharing a try with `communicate()` — at ANY position ahead of the
-        # existing `except TimeoutError` — would silently reclassify every
-        # 30-second probe timeout as a missing-binary host fault. Keeping the
-        # OSError arm on a try that cannot raise TimeoutError (no timeout is
-        # applied to the spawn) means a later edit reshuffling handlers cannot
-        # reintroduce that. It also gets a second case right for free: a
-        # mid-read BrokenPipeError/ConnectionResetError is an OSError, but the
-        # probe DID run, so it correctly keeps its `False` verdict below.
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as exc:
+            verdict = await run_probe(token=acct.token, config_dir=config_dir.path)
+        except ProbeSpawnError as exc:
             logger.error(
                 'Account %s: probe binary %r could not be spawned: %s — '
                 'INFRASTRUCTURE FAULT, not a usage cap',
-                acct.name, cmd[0], exc,
+                acct.name, exc.binary, exc.cause,
             )
-            raise ProbeSpawnError(cmd[0], exc) from exc
-        except Exception as exc:
-            # Deliberately NARROWER than the OSError arm above. Splitting the
-            # try moved the spawn out from under the read's generic handler,
-            # so this restores it — a non-OSError here is a caller-side bug or
-            # a mocking accident, not evidence about the host, and must not
-            # latch the gate unhealthy. asyncio.CancelledError is a
-            # BaseException and so still propagates past this, keeping the
-            # shutdown-drain contract intact.
-            logger.warning(f'Account {acct.name}: probe error: {exc}')
-            return False
-
-        # Capture pgid at spawn (pgid == pid under start_new_session).
-        pgid = proc.pid
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=_PROBE_TIMEOUT,
-            )
-        except TimeoutError:
-            logger.warning(f'Account {acct.name}: probe timed out')
-            if proc is not None and pgid is not None:
-                await terminate_process_group(proc, pgid, grace_secs=5.0)
-            return False
-        except asyncio.CancelledError:
-            # Shutdown path: reap the subprocess and re-raise so the probe
-            # task actually terminates. Swallowing the cancel would leave
-            # usage_gate.shutdown() blocked waiting for this task forever.
-            if proc is not None and pgid is not None:
-                await terminate_process_group(proc, pgid, grace_secs=5.0)
             raise
-        except Exception as exc:
-            logger.warning(f'Account {acct.name}: probe error: {exc}')
-            # Symmetric with the TimeoutError/CancelledError arms above (task
-            # 4512 review). We are past the split try, so the spawn SUCCEEDED
-            # and `claude` is live in its own session/process group
-            # (start_new_session=True). A mid-read failure — BrokenPipeError,
-            # ConnectionResetError, a decode error — would otherwise orphan
-            # that group with nothing left to reap it. No `is not None` guard
-            # is needed on proc/pgid: unlike before the split, both are
-            # unconditionally bound by the time control reaches here.
-            await terminate_process_group(proc, pgid, grace_secs=5.0)
-            return False
+        self._apply_probe_verdict(acct, verdict)
+        return verdict.served
 
-        stdout_text = stdout_bytes.decode(errors='replace') if stdout_bytes else ''
-        stderr_text = stderr_bytes.decode(errors='replace') if stderr_bytes else ''
-        returncode = proc.returncode if proc.returncode is not None else 1
-        result = parse_claude_cli_output(
-            stdout=stdout_text, stderr=stderr_text, returncode=returncode,
-        )
-        return self._probe_verdict(acct, returncode, result)
-
-    def _probe_verdict(self, acct: AccountState, returncode: int, result: AgentResult) -> bool:
-        """Judge one finished probe of *acct* from its parsed CLI *result*.
-
-        A cap message keeps the account blocked (demoting AUTH_FAILED to
-        CAPPED); otherwise only positive evidence the API served the call
-        returns True.
-        """
-        outcome = _classify_probe_result(result)
-        if isinstance(outcome, (CapHit, NearCap)):
-            logger.info(
-                f'Account {acct.name}: probe got cap message: {outcome.reason}',
+    def _apply_probe_verdict(self, acct: AccountState, verdict: ProbeVerdict) -> None:
+        """Log *verdict* under *acct*'s name, and demote AUTH_FAILED to CAPPED on cap text."""
+        if verdict.finding is ProbeFinding.SERVED:
+            logger.info('Account %s: %s', acct.name, verdict.reason)
+            return
+        if verdict.finding is not ProbeFinding.CAPPED:
+            logger.warning(
+                'Account %s: probe did not succeed (%s) — %s — account stays blocked',
+                acct.name, verdict.finding.value, verdict.reason,
             )
-            # Demote auth_failed → capped on cap-prefix: an auth_failed
-            # account whose reprobe shows a cap-prefix is a 429
-            # misclassification we correct in-flight via the single legal
-            # AUTH_FAILED -> CAPPED edge (see _LEGAL_TRANSITIONS) rather than
-            # leaving it on the longer-cadence auth-reprobe loop.
-            if acct.phase == AccountPhase.AUTH_FAILED:
-                resets_at = outcome.resets_at if isinstance(outcome, CapHit) else None
-                reason = outcome.reason
-                logger.warning(
-                    f'Account {acct.name}: auth-reprobe saw cap '
-                    f'message — demoting auth_failed → capped'
-                )
-                # Cancel + clear the stale auth-reprobe task now (the
-                # current call IS that task; cancel() only takes
-                # effect at its next suspension point, so the field
-                # is cleared explicitly here rather than left to
-                # settle asynchronously).
-                if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
-                    acct.auth_reprobe_task.cancel()
-                acct.auth_reprobe_task = None
-                # resets_at is persisted here (mirrors
-                # _handle_cap_detected) — _transition only threads
-                # resets_at into the cap_hit cost-event details, it
-                # does not write acct.resets_at itself.
-                acct.resets_at = resets_at
-                # _transition owns: the phase write, clearing
-                # auth_failed_at, starting the account-resume probe
-                # loop, the cap_hit cost event, and the centralized
-                # _open recompute.
-                self._transition(
-                    acct,
-                    AccountPhase.CAPPED,
-                    resets_at=resets_at,
-                    reason=reason,
-                )
-            return False
-
-        # The probe's own $0.01 budget exhaustion means the API accepted the
-        # request and consumed real tokens — the account has capacity. Cache
-        # creation on a fresh session easily pushes total_cost past $0.01, so
-        # this is a routine outcome, not a cap hit.
-        if _probe_hit_local_budget_cap(result):
-            logger.info(
-                f'Account {acct.name}: probe hit local $0.01 budget '
-                f'cap (API accepted request) — treating as success',
-            )
-            return True
-        if _probe_succeeded(returncode, result):
-            logger.info(f'Account {acct.name}: probe succeeded')
-            return True
+            return
+        logger.info('Account %s: probe got cap message: %s', acct.name, verdict.reason)
+        # Demote auth_failed → capped on cap-prefix: an auth_failed account
+        # whose reprobe shows a cap-prefix is a 429 misclassification we
+        # correct in-flight via the single legal AUTH_FAILED -> CAPPED edge
+        # (see _LEGAL_TRANSITIONS) rather than leaving it on the
+        # longer-cadence auth-reprobe loop.
+        if acct.phase != AccountPhase.AUTH_FAILED:
+            return
         logger.warning(
-            'Account %s: probe did not succeed — exit %s, subtype=%r, '
-            'api_error_status=%s, outcome=%s: %s — account stays blocked',
+            'Account %s: auth-reprobe saw cap message — demoting auth_failed → capped',
             acct.name,
-            returncode,
-            result.subtype,
-            result.api_error_status,
-            type(outcome).__name__,
-            _probe_result_snippet(result),
         )
-        return False
+        # Cancel + clear the stale auth-reprobe task now (the current call IS
+        # that task; cancel() only takes effect at its next suspension point,
+        # so the field is cleared explicitly here rather than left to settle
+        # asynchronously).
+        if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
+            acct.auth_reprobe_task.cancel()
+        acct.auth_reprobe_task = None
+        # _transition owns: the phase write, the resets_at write, clearing
+        # auth_failed_at, starting the account-resume probe loop, the cap_hit
+        # cost event, and the centralized _open recompute.
+        self._transition(
+            acct,
+            AccountPhase.CAPPED,
+            resets_at=verdict.resets_at,
+            reason=verdict.reason,
+        )
+
+    async def flush_events(self) -> None:
+        """Wait until every fire-and-forget task the gate has spawned has finished.
+
+        These are the cost-event writes (``cap_hit``, ``resumed``,
+        ``auth_failed`` …) and a SIGHUP reset.  A task scheduled while waiting
+        is waited for too, so on return every row already owed has landed.
+        Unlike :meth:`shutdown` it cancels nothing.
+
+        Only unfinished tasks are awaited: a finished one stays in the set
+        until its discard callback runs, and a gather over finished tasks
+        returns without yielding to the loop, so waiting for an empty set
+        would spin.
+        """
+        while pending := [t for t in getattr(self, '_background_tasks', ()) if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def shutdown(self) -> None:
         """Cancel all resume probe tasks and drain in-flight background cost-event tasks."""

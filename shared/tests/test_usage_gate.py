@@ -610,7 +610,7 @@ class TestUsageGateProbeProcessGroup:
         with (
             patch('shared.usage_gate.asyncio.create_subprocess_exec',
                   return_value=proc),
-            patch('shared.usage_gate.terminate_process_group',
+            patch('shared.account_probe.terminate_process_group',
                   new_callable=AsyncMock) as mock_tpg,
         ):
             result = await gate._run_probe(acct)
@@ -1978,7 +1978,9 @@ class TestTransitionSideEffectsLifecycle:
 
         assert acct.auth_failed_at is None
 
-    async def test_recovery_from_capped_does_not_fire_resumed_event(self):
+    async def test_recovery_from_capped_fires_one_labelled_resumed_event(self):
+        # D11 (task 9804): every edge out of CAPPED writes the resumed dual of
+        # its cap_hit, labelled with the edge's reason or a fallback.
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=make_mock_cost_store())
         acct = gate._accounts[0]
         acct.phase = AccountPhase.CAPPED
@@ -1987,7 +1989,9 @@ class TestTransitionSideEffectsLifecycle:
         with patch.object(gate, '_fire_cost_event') as mock_fire:
             gate._transition(acct, AccountPhase.PROBING)
 
-        mock_fire.assert_not_called()
+        mock_fire.assert_called_once_with(
+            'acct-A', 'resumed', json.dumps({'label': 'left capped for probing'}),
+        )
 
     async def test_recovery_from_auth_failed_does_not_fire_auth_resumed_event(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=make_mock_cost_store())
@@ -2338,6 +2342,8 @@ class TestUncapViaTransition:
 
         with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
             await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         mock_write.assert_awaited_once()
         account_name, event_type, details_json = mock_write.call_args[0]
