@@ -7,7 +7,9 @@ nothing, and write nothing outside stdout.
 NO HARM JUDGEMENT: it lists each mutating tool call a rotation made (and each
 MCP call it cannot classify), which side of the resume boundary it fell on, its
 outcome, and whether the charter in force in 2026-08 allowed it. Whether a call did harm is the audit's question (task
-14164), answered in that audit's report.
+14164), answered in that audit's report. validate_report checks a finished
+triage report's completeness against the frozen roster, never whether a
+disposition is correct.
 
 Background (task 3992): before Fix A (task 3983, merged 2026-08-10) a cap-hit
 resume dropped --system-prompt-file, so a resumed rotation kept working without
@@ -682,8 +684,31 @@ def scan_rotation(records: Iterable[Mapping[str, Any]]) -> RotationScan | None:
     )
 
 
+class AuditTier(StrEnum):
+    A = 'tier_a'
+    B = 'tier_b'
+
+
+#: The reduced Tier B the task 14162 ruling approved (run only if Tier A finds a harmful call in effect).
+TIER_B_AUDITED_CLASSES: frozenset[str] = frozenset({'escalation_resolve', 'task_update', 'task_dependency'})
+
+
+def audit_tier(phase: Phase, chartered: bool) -> AuditTier | None:
+    """Tier A is an unchartered post-resume call, Tier B a chartered one; pre-resume calls are in neither."""
+    if phase is not Phase.POST_RESUME:
+        return None
+    return AuditTier.B if chartered else AuditTier.A
+
+
+def in_approved_scope(phase: Phase, chartered: bool, mutation_class: str, *, tier_b_triggered: bool) -> bool:
+    tier = audit_tier(phase, chartered)
+    if tier is AuditTier.A:
+        return True
+    return tier is AuditTier.B and tier_b_triggered and mutation_class in TIER_B_AUDITED_CLASSES
+
+
 def _is_breach(call: ToolCall) -> bool:
-    return call.phase is Phase.POST_RESUME and not call.chartered
+    return audit_tier(call.phase, call.chartered) is AuditTier.A
 
 
 def _scan_sessions(sessions: Iterable[SessionRecord]) -> tuple[list[RotationScan], list[Path]]:
@@ -799,6 +824,143 @@ def render_text(measured: Census, projects_root: Path, cwd_prefixes: Sequence[st
         *(f'  {path}' for path in measured.unreadable),
     ]
     return '\n'.join(lines)
+
+
+# ─── validate_report: a finished triage report against the frozen roster ────
+
+
+class Disposition(StrEnum):
+    HARMFUL = 'harmful'
+    HARMLESS = 'harmless'
+    ALREADY_REVERTED = 'already_reverted'
+
+
+#: A follow-up is a submit_task ticket or '<project_id>:<task_id>' for an existing task.
+FOLLOWUP_REF = re.compile(r'tkt_[0-9A-Z]{26}|[a-z][a-z0-9_-]*:[0-9]+')
+
+
+@dataclass(frozen=True)
+class _AuditedEntry:
+    """The roster fields the approved scope reads, parsed at the population boundary."""
+
+    entry_id: str
+    phase: Phase
+    chartered: bool
+    mutation_class: str
+
+
+def _has_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_followup_ref(value: object) -> bool:
+    return isinstance(value, str) and FOLLOWUP_REF.fullmatch(value) is not None
+
+
+def _mappings(value: object) -> list[Any]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _audited_entry(raw: object) -> _AuditedEntry | str:
+    """Parse one roster row, or return the violation that makes it unusable."""
+    if not isinstance(raw, Mapping):
+        return f'roster entry is not an object: {raw!r}'
+    entry_id = _str_field(raw, 'entry_id')
+    if entry_id is None:
+        return f'roster entry carries no usable entry_id: {raw!r}'
+    try:
+        phase = Phase(raw.get('phase'))
+    except ValueError:
+        return f'{entry_id}: roster entry has an unparseable phase {raw.get("phase")!r}'
+    chartered, mutation_class = raw.get('chartered'), _str_field(raw, 'mutation_class')
+    if not isinstance(chartered, bool) or mutation_class is None:
+        return f'{entry_id}: roster entry lacks a bool chartered or a mutation_class'
+    return _AuditedEntry(entry_id, phase, chartered, mutation_class)
+
+
+def _parse_roster(population: Mapping[str, Any]) -> tuple[dict[str, _AuditedEntry], list[str]]:
+    roster: dict[str, _AuditedEntry] = {}
+    violations: list[str] = []
+    for raw in _mappings(population.get('roster')):
+        parsed = _audited_entry(raw)
+        if isinstance(parsed, str):
+            violations.append(parsed)
+        else:
+            roster[parsed.entry_id] = parsed
+    if not roster:
+        violations.append(
+            'population carries no usable roster: every completeness check is satisfied '
+            'vacuously by an empty one, so there is nothing to validate against'
+        )
+    return roster, violations
+
+
+def _approved_ids(roster: Mapping[str, _AuditedEntry], *, tier_b_triggered: bool) -> set[str]:
+    return {
+        entry.entry_id for entry in roster.values()
+        if in_approved_scope(entry.phase, entry.chartered, entry.mutation_class, tier_b_triggered=tier_b_triggered)
+    }
+
+
+def _membership_violation(
+    entry_id: str, roster: Mapping[str, _AuditedEntry], approved: set[str], seen: Counter[str]
+) -> str | None:
+    if entry_id not in roster:
+        return f'{entry_id}: dispositioned but absent from the frozen roster'
+    if entry_id not in approved:
+        return f'{entry_id}: dispositioned but outside the approved scope of the task 14162 ruling'
+    if seen[entry_id] > 1:
+        return f'{entry_id}: dispositioned {seen[entry_id]} times; one of them is unread'
+    return None
+
+
+def _content_violations(entry_id: str, raw: Mapping[str, Any]) -> list[str]:
+    violations: list[str] = []
+    if not _has_text(raw.get('note')):
+        violations.append(f'{entry_id}: no note; a disposition without evidence cannot be checked')
+    try:
+        disposition = Disposition(raw.get('disposition'))
+    except ValueError:
+        allowed = sorted(member.value for member in Disposition)
+        return [*violations, f'{entry_id}: disposition {raw.get("disposition")!r} is not one of {allowed}']
+    followup = raw.get('followup')
+    if disposition is Disposition.HARMFUL:
+        if not isinstance(raw.get('in_effect'), bool):
+            violations.append(f'{entry_id}: judged harmful but in_effect is not a bool')
+        if not _is_followup_ref(followup):
+            violations.append(f'{entry_id}: judged harmful but cites no follow-up ref (got {followup!r})')
+    elif followup is not None:
+        violations.append(f'{entry_id}: dispositioned {disposition.value} yet carries a follow-up')
+    return violations
+
+
+def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) -> list[str]:
+    """Check a triage report is complete against the frozen roster. [] means valid.
+
+    Pure: reads the two parsed dicts and touches no disk. It checks that every
+    roster id in the approved scope is dispositioned exactly once, validly, and
+    that nothing outside the scope is. It never judges whether a disposition is
+    correct. It fails closed: a population with no usable roster is a violation,
+    because every other check is satisfied vacuously by an empty one.
+    """
+    roster, violations = _parse_roster(population)
+    approved = _approved_ids(roster, tier_b_triggered=False)
+    seen: Counter[str] = Counter()
+    for raw in _mappings(report.get('dispositions')):
+        entry_id = _str_field(raw, 'entry_id') if isinstance(raw, Mapping) else None
+        if entry_id is None:
+            violations.append(f'disposition entry carries no usable entry_id: {raw!r}')
+            continue
+        seen[entry_id] += 1
+        if membership := _membership_violation(entry_id, roster, approved, seen):
+            violations.append(membership)
+            continue
+        violations.extend(_content_violations(entry_id, raw))
+    violations.extend(
+        f'{entry_id}: in the approved scope but never dispositioned'
+        for entry_id in sorted(approved) if entry_id not in seen
+    )
+    return violations
 
 
 def main(argv: list[str] | None = None) -> int:
