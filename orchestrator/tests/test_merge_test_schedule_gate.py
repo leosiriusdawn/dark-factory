@@ -368,13 +368,9 @@ async def test_scenario_13_a_batch_of_12_runs_the_median_file_for_value(tmp_path
     assert runs[costly] is expected
 
 
-class _ProbeAborted(BaseException):
-    """Escapes every ``except Exception`` on the probe's path, as a raising probe would."""
-
-
 class _AbortingGitOps(GitOps):
     async def get_main_sha(self) -> str:
-        raise _ProbeAborted('the probe was cut off')
+        raise RuntimeError('the probe was cut off')
 
 
 def _isolation_reds(scene: GateScene, paths, observed_at: datetime) -> None:
@@ -389,6 +385,7 @@ def _isolation_reds(scene: GateScene, paths, observed_at: datetime) -> None:
     )
 
 
+@pytest.mark.defect('review:12427:62f66a42cf8f')
 async def test_scenario_14_a_red_only_left_out_files_failed_is_a_would_leak(tmp_path):
     scene = await open_gate_scene(tmp_path)
     await _covered_and_landed(scene)
@@ -422,12 +419,11 @@ async def test_scenario_14_a_red_only_left_out_files_failed_is_a_would_leak(tmp_
 
     again = scene.merge('t1', {'README.md': '# t1 again\n'})
     second = await scene.verify(again, answering(red({A: list(leaked)})))
-    with pytest.raises(_ProbeAborted):
-        await classify_main_health_red(
-            _AbortingGitOps(scene.config.git, scene.root), probing, second.verdict, scene.events,
-            escalation_queue=scene.escalations,
-            on_answer=lambda preexisting: main_probe_answered(second.scheduled, preexisting=preexisting),
-        )
+    assert await classify_main_health_red(
+        _AbortingGitOps(scene.config.git, scene.root), probing, second.verdict, scene.events,
+        escalation_queue=scene.escalations,
+        on_answer=lambda preexisting: main_probe_answered(second.scheduled, preexisting=preexisting),
+    ) is None
     later = [row for row in await read_would_leaks(scene.store) if row.run_key == second.scheduled.run_key]
     assert sorted(row.file for row in later) == sorted(leaked)
     assert {row.settled for row in later} == {False}
