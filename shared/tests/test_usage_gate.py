@@ -8,12 +8,21 @@ import json
 import logging
 import os
 import random
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _measured_cli_results import MEASURED_ORG_DISABLED_403
+from _usage_gate_seam import (
+    RecordingCostStore,
+    SleepRecorder,
+    TaskWatch,
+    pin_inert_probe_cli,
+    reset_ahead,
+    token_for,
+)
 from _usage_gate_test_helpers import SCOPE
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
@@ -21,7 +30,7 @@ from shared.cli_invoke import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
-from shared.testing import drive_to
+from shared.testing import drive_to, snapshot_of
 from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
@@ -39,6 +48,12 @@ pytestmark = pytest.mark.medium
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _inert_probe_cli(tmp_path, monkeypatch):
+    """Pin the probe's CLI at a fake with no answers, so no probe reaches the real claude."""
+    pin_inert_probe_cli(tmp_path, monkeypatch)
+
+
 def make_gate(
     account_names: list[str],
     *,
@@ -49,14 +64,13 @@ def make_gate(
     """Create a UsageGate with the given account names and auto-generated env vars.
 
     Tokens are injected via patch.dict during construction so _init_accounts()
-    finds them.  After construction the gate's _accounts list holds AccountState
-    objects with token='fake-token-<name>'.
+    finds them: account *name* holds ``token_for(name)``.
     """
     acct_cfgs = []
     env_vars: dict[str, str] = {}
     for name in account_names:
         env_key = f'TEST_TOKEN_{name.upper().replace("-", "_")}'
-        env_vars[env_key] = f'fake-token-{name}'
+        env_vars[env_key] = token_for(name)
         acct_cfgs.append(AccountConfig(name=name, oauth_token_env=env_key))
 
     config = UsageCapConfig(
@@ -80,458 +94,214 @@ def make_mock_cost_store() -> AsyncMock:
     return store
 
 
+class HeldCostStore:
+    """A cost store whose every write waits until cancelled: each row stays in flight."""
+
+    def __init__(self) -> None:
+        self.writes_started = 0
+
+    async def save_account_event(self, **_row: object) -> None:
+        self.writes_started += 1
+        await asyncio.Event().wait()
+
+
+@contextlib.contextmanager
+def refused_task_creation(loop: asyncio.AbstractEventLoop):
+    """Make the running *loop*'s ``create_task`` raise, as a closing loop does.
+
+    Yields the coroutines it was handed, unclosed, so a test can check who
+    closes them. Wrap only a synchronous call: nothing else may need a task
+    meanwhile.
+    """
+    refused: list = []
+
+    def refuse(coro, **_kwargs):
+        refused.append(coro)
+        raise RuntimeError('event loop is closed')
+
+    with patch.object(loop, 'create_task', side_effect=refuse):
+        yield refused
+
+
 # ---------------------------------------------------------------------------
-# step-1: before_invoke race condition — _last_account_name updated before
-#         the failover cost event fires; event uses _fire_cost_event not
-#         await _write_cost_event.
+# The failover row: written as the lease changes account, naming the leases.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestBeforeInvokeRaceCondition:
-    """step-1: _last_account_name updated before failover event fires."""
+class TestFailoverRowOrdering:
+    """The failover row a lease on a new account writes, and when it is written."""
 
-    async def test_last_account_name_updated_before_fire_cost_event(self):
-        """_last_account_name must equal the NEW account name when _fire_cost_event is called.
+    async def test_the_failover_row_names_the_leases_it_falls_between(self):
+        """A lease on acct-A, a cap, a lease on acct-B, another on acct-B.
 
-        Race condition: currently _write_cost_event is awaited BEFORE
-        _last_account_name is updated, so the event fires with the stale
-        (old) account name still in self._last_account_name.
-
-        After the fix, _last_account_name is set to acct.name BEFORE
-        _fire_cost_event is called.
+        One failover row, from acct-A to acct-B: the gate's record of the last
+        account served moved to acct-B at the failover, so the next lease on
+        acct-B writes none.
         """
-        # cost_store must be set so the `if self._cost_store:` guard in before_invoke
-        # allows _fire_cost_event to be called (task-355 step-8 guard).
-        gate = make_gate(['acct-A', 'acct-B'], cost_store=make_mock_cost_store())
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A', 'acct-B'], cost_store=store)
 
-        # Simulate acct-A already used, now capped
+        first = await gate.before_invoke()
         drive_to(gate, 'acct-A', AccountPhase.CAPPED)
-        gate._last_account_name = 'acct-A'
+        second = await gate.before_invoke()
+        third = await gate.before_invoke()
+        await gate.flush_events()
 
-        captured_name_at_call: list[str | None] = []
+        assert [lease.name for lease in (first, second, third) if lease is not None] == [
+            'acct-A', 'acct-B', 'acct-B',
+        ]
+        assert [(row.account_name, row.details) for row in store.of_type('failover')] == [
+            ('acct-B', {'from': 'acct-A', 'to': 'acct-B'}),
+        ]
 
-        def capture_name(account_name: str, event_type: str, details: str) -> None:
-            # Record gate._last_account_name at the moment the event fires
-            captured_name_at_call.append(gate._last_account_name)
+    async def test_the_lease_does_not_wait_for_the_failover_row(self):
+        """before_invoke hands back the failover lease while its row is still being written."""
+        store = HeldCostStore()
+        gate = make_gate(['acct-A', 'acct-B'], cost_store=store)
+        await gate.before_invoke()
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
+        try:
+            lease = await gate.before_invoke()
 
-        with patch.object(gate, '_fire_cost_event', side_effect=capture_name):
-            token = await gate.before_invoke()
+            assert lease is not None
+            assert lease.token == token_for('acct-B')
+            await asyncio.sleep(0)  # let the row writes reach the held store
+            assert store.writes_started == 2  # the cap_hit row and the failover row
+        finally:
+            await gate.shutdown()
 
-        assert token is not None
-        assert token.token == 'fake-token-acct-B'
-        # _fire_cost_event must have been called once
-        assert len(captured_name_at_call) == 1, (
-            '_fire_cost_event was not called — before_invoke still uses _write_cost_event'
-        )
-        # At call time, _last_account_name must already reflect the new account
-        assert captured_name_at_call[0] == 'acct-B', (
-            f'Expected acct-B but got {captured_name_at_call[0]!r} — '
-            'race: _last_account_name not yet updated when event fired'
-        )
 
-    async def test_failover_uses_fire_cost_event_not_write_cost_event(self):
-        """before_invoke must use _fire_cost_event (fire-and-forget) not await _write_cost_event.
+# ---------------------------------------------------------------------------
+# A row an edge owes is tracked until it lands.
+# ---------------------------------------------------------------------------
 
-        Currently before_invoke does `await self._write_cost_event(...)` which
-        blocks the critical-path return of the OAuth token.  After the fix it
-        must call `self._fire_cost_event(...)` (non-blocking) instead.
-        """
-        # cost_store must be set so the `if self._cost_store:` guard allows the event.
-        gate = make_gate(['acct-A', 'acct-B'], cost_store=make_mock_cost_store())
+
+@pytest.mark.asyncio
+class TestCostRowWrites:
+    """The row a public edge owes lands by the time flush_events returns."""
+
+    async def test_a_row_lands_by_flush_events(self):
+        """The cap_hit row is written by a task the gate keeps: flush_events awaits it."""
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A'], cost_store=store)
 
         drive_to(gate, 'acct-A', AccountPhase.CAPPED)
-        gate._last_account_name = 'acct-A'
+        await gate.flush_events()
+
+        assert [row.account_name for row in store.of_type('cap_hit')] == ['acct-A']
+
+
+# ---------------------------------------------------------------------------
+# No row is attempted where no task can carry it.
+# ---------------------------------------------------------------------------
+
+
+class TestCostRowWithoutALoop:
+    """An edge taken with no running event loop: the row is dropped, by name."""
+
+    def test_the_dropped_row_is_named_in_a_warning(self, caplog):
+        """A cap outside an event loop attempts no row and logs which one it dropped."""
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A'], cost_store=store)
 
         with (
-            patch.object(gate, '_fire_cost_event') as mock_fire,
-            patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write,
-        ):
-            await gate.before_invoke()
-
-        mock_fire.assert_called_once()
-        mock_write.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# step-3: _fire_cost_event stores the Task to prevent GC; done-callback
-#         removes it from the set after completion.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestFireCostEventTaskStorage:
-    """step-3: _fire_cost_event stores task reference in _background_tasks."""
-
-    async def test_task_stored_immediately_after_fire(self):
-        """Task must be in gate._background_tasks right after _fire_cost_event returns.
-
-        Currently loop.create_task() result is discarded, so _background_tasks
-        either doesn't exist or is empty.
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        gate._fire_cost_event('acct-A', 'cap_hit', '{"reason": "test"}')
-
-        assert hasattr(gate, '_background_tasks'), (
-            '_background_tasks set not found — add it in __init__'
-        )
-        assert len(gate._background_tasks) == 1, (
-            f'Expected 1 task, found {len(gate._background_tasks)} — '
-            'task reference is not being stored'
-        )
-
-    async def test_task_removed_after_completion(self):
-        """After the task finishes, done_callback must remove it from _background_tasks."""
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        gate._fire_cost_event('acct-A', 'cap_hit', '{"reason": "test"}')
-
-        # Give the event loop a chance to run the coroutine to completion
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)  # two yields to ensure done-callback fires
-
-        assert len(gate._background_tasks) == 0, (
-            f'Expected empty set after completion, but {len(gate._background_tasks)} task(s) remain — '
-            'done_callback not calling discard()'
-        )
-
-
-# ---------------------------------------------------------------------------
-# step-5: RuntimeError handling in _fire_cost_event is narrowed to only
-#         the get_running_loop() call; errors from create_task() propagate.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestFireCostEventRuntimeErrorHandling:
-    """step-5: only 'no running event loop' RuntimeError is caught; create_task errors propagate."""
-
-    async def test_no_running_loop_logs_warning(self, caplog):
-        """RuntimeError from get_running_loop() must be caught and a warning logged.
-
-        Currently the broad except swallows it silently (no log). After the fix,
-        a logger.warning is emitted with the event type and account name.
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        with (
-            patch('shared.usage_gate.asyncio.get_running_loop',
-                  side_effect=RuntimeError('no running event loop')),
+            warnings.catch_warnings(record=True) as caught,
             caplog.at_level(logging.WARNING, logger='shared.usage_gate'),
         ):
-            gate._fire_cost_event('acct-A', 'cap_hit', '{}')
+            warnings.simplefilter('always')
+            drive_to(gate, 'acct-A', AccountPhase.CAPPED)
+
+        assert snapshot_of(gate, 'acct-A').phase is AccountPhase.CAPPED
+        assert store.attempts == 0
+        assert any(
+            'No running event loop for cost event cap_hit/acct-A' in record.message
+            for record in caplog.records
+        ), f'no warning named the dropped row: {[r.message for r in caplog.records]}'
+        assert not [w for w in caught if 'was never awaited' in str(w.message)]
+
+
+@pytest.mark.asyncio
+class TestCostRowRefusedByTheLoop:
+    """The running loop refuses the row's task (it is closing): telemetry, never a failure."""
+
+    async def test_a_refused_row_task_does_not_fail_the_edge(self):
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A'], cost_store=store)
+
+        with refused_task_creation(asyncio.get_running_loop()) as refused:
+            drive_to(gate, 'acct-A', AccountPhase.CAPPED)  # no exception raised
+
+        assert len(refused) == 1, 'the cap should have asked for one row task'
+        assert snapshot_of(gate, 'acct-A').phase is AccountPhase.CAPPED
+        await gate.flush_events()
+        assert store.rows == []
+
+    async def test_a_refused_row_task_is_logged_naming_the_row(self, caplog):
+        """The log names the event type, the account and the loop's error."""
+        gate = make_gate(['acct-A'], cost_store=RecordingCostStore())
+
+        with (
+            refused_task_creation(asyncio.get_running_loop()),
+            caplog.at_level(logging.WARNING, logger='shared.usage_gate'),
+        ):
+            drive_to(gate, 'acct-A', AccountPhase.CAPPED)
 
         assert any(
-            'no running event loop' in record.message.lower()
-            or 'cap_hit' in record.message
-            or 'acct-A' in record.message
+            'Failed to schedule cost event cap_hit/acct-A: event loop is closed' in record.message
             for record in caplog.records
-        ), (
-            f'Expected a warning log for missing event loop, got: {[r.message for r in caplog.records]}'
-        )
+        ), f'got: {[r.message for r in caplog.records]}'
 
-    async def test_create_task_error_is_non_fatal(self, caplog):
-        """RuntimeError from loop.create_task() must be caught, NOT propagate.
+    async def test_a_refused_row_task_leaves_no_unawaited_coroutine(self):
+        """The gate closes the row coroutine the loop would not take (no coroutine leak)."""
+        gate = make_gate(['acct-A'], cost_store=RecordingCostStore())
 
-        Post-review: _fire_cost_event is fire-and-forget telemetry on the
-        before_invoke() critical path. A RuntimeError from create_task()
-        (e.g. 'Event loop is closed' during shutdown) must never crash callers.
-        The method must return normally after logging a warning.
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
+        with refused_task_creation(asyncio.get_running_loop()) as refused:
+            drive_to(gate, 'acct-A', AccountPhase.CAPPED)
 
-        mock_loop = MagicMock()
-
-        captured_coro: list = []
-
-        def raising_create_task(coro, **kwargs):
-            # Close the coroutine to avoid ResourceWarning about unawaited coro
-            captured_coro.append(coro)
-            coro.close()
-            raise RuntimeError('scheduler is shutting down')
-
-        mock_loop.create_task.side_effect = raising_create_task
-
-        # Must NOT raise — create_task error is non-fatal
-        with (
-            patch('shared.usage_gate.asyncio.get_running_loop', return_value=mock_loop),
-            caplog.at_level(logging.WARNING, logger='shared.usage_gate'),
-        ):
-            gate._fire_cost_event('acct-A', 'cap_hit', '{}')  # no exception raised
-
-        assert len(captured_coro) == 1, 'create_task should have been called once'
-
-    async def test_create_task_error_logs_warning(self, caplog):
-        """A warning must be logged when loop.create_task() raises RuntimeError.
-
-        The log message must include the event_type, account_name, and the
-        original exception: 'Failed to schedule cost event %s/%s: %s'.
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        mock_loop = MagicMock()
-
-        def raising_create_task(coro, **kwargs):
-            coro.close()
-            raise RuntimeError('event loop is closed')
-
-        mock_loop.create_task.side_effect = raising_create_task
-
-        with (
-            patch('shared.usage_gate.asyncio.get_running_loop', return_value=mock_loop),
-            caplog.at_level(logging.WARNING, logger='shared.usage_gate'),
-        ):
-            gate._fire_cost_event('acct-A', 'cap_hit', '{}')
-
-        assert any(
-            'Failed to schedule cost event' in record.message
-            and 'cap_hit' in record.message
-            and 'acct-A' in record.message
-            for record in caplog.records
-        ), (
-            f'Expected warning with "Failed to schedule cost event cap_hit/acct-A", '
-            f'got: {[r.message for r in caplog.records]}'
-        )
-
-
-# ---------------------------------------------------------------------------
-# task-355 step-1: coroutine leak — production code must close the coro when
-#                  loop.create_task raises RuntimeError.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestFireCostEventCoroutineLeak:
-    """task-355 step-1: _fire_cost_event must close coroutine when create_task raises."""
-
-    async def test_coroutine_closed_on_create_task_failure(self):
-        """Production code must close the coroutine when loop.create_task raises RuntimeError.
-
-        Unlike test_create_task_error_is_non_fatal (which has the mock close the
-        coro before raising), this mock does NOT close the coro.  The test then
-        checks that production code has closed it by asserting coro.cr_frame is
-        None — a coroutine's frame pointer is set to None only after .close() or
-        after the coroutine runs to completion.
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        mock_loop = MagicMock()
-        captured_coro: list = []
-
-        def raising_create_task(coro, **kwargs):
-            # Do NOT close the coro here — let production code do it.
-            captured_coro.append(coro)
-            raise RuntimeError('event loop is closed')
-
-        mock_loop.create_task.side_effect = raising_create_task
-
-        with patch('shared.usage_gate.asyncio.get_running_loop', return_value=mock_loop):
-            gate._fire_cost_event('acct-A', 'cap_hit', '{}')
-
-        assert len(captured_coro) == 1, 'create_task should have been called once'
-        coro = captured_coro[0]
-        # Production code must have called coro.close(); after close(), cr_frame is None.
+        (coro,) = refused
+        # A coroutine's frame is None only once it was closed or ran to the end.
         assert coro.cr_frame is None, (
-            'coro.cr_frame is not None — production code did not call coro.close() '
-            'when loop.create_task raised RuntimeError (coroutine leak)'
+            'the refused row coroutine was left open: it will warn "was never awaited"'
         )
 
 
 # ---------------------------------------------------------------------------
-# step-7: json.dumps guard in _handle_cap_detected when cost_store is None.
+# shutdown() ends what the gate started.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestHandleCapDetectedJsonDumpsGuard:
-    """step-7: json.dumps and _fire_cost_event not called when cost_store is None."""
+class TestShutdownDrainsRows:
+    """shutdown() cancels and awaits the gate's loops and in-flight rows."""
 
-    async def test_json_dumps_not_called_without_cost_store(self):
-        """json.dumps must not be called for the cap_hit event when cost_store=None.
+    async def test_shutdown_ends_a_parked_loop_and_a_held_row(self, monkeypatch):
+        """A resume loop waiting toward its probe and a row write that never
+        returns are both ended by shutdown(), leaving nothing pending."""
+        recorder = SleepRecorder().install(monkeypatch)
+        store = HeldCostStore()
+        watch = TaskWatch()
+        gate = make_gate(['acct-A'], wait_for_reset=True, cost_store=store)
 
-        Currently line 264 unconditionally calls json.dumps({'reason': reason})
-        as an argument to _fire_cost_event, even though _fire_cost_event would
-        return immediately (cost_store is None).  After the fix, the entire
-        _fire_cost_event call is wrapped in `if self._cost_store:`.
-        """
-        gate = make_gate(['acct-A'], cost_store=None)
-        token = gate._accounts[0].token  # use valid token for _find_account_by_token
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+        await recorder.wait_parked()
+        assert store.writes_started == 1  # the cap_hit row, held
+        in_flight = watch.live()
+        assert len(in_flight) == 2  # the resume loop and the row write
 
-        with patch('shared.usage_gate.json.dumps') as mock_dumps:
-            gate._handle_cap_detected('usage limit hit', None, token)
-
-        mock_dumps.assert_not_called()
-
-    async def test_fire_cost_event_not_called_without_cost_store(self):
-        """_fire_cost_event must not be called when cost_store=None."""
-        gate = make_gate(['acct-A'], cost_store=None)
-        token = gate._accounts[0].token
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate._handle_cap_detected('usage limit hit', None, token)
-
-        mock_fire.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# step-9: json.dumps guard in _account_resume_probe_loop when cost_store is None.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestAccountResumeProbLoopJsonDumpsGuard:
-    """step-9: _write_cost_event must not be called in probe loop when cost_store=None."""
-
-    async def test_write_cost_event_not_called_without_cost_store(self):
-        """_write_cost_event must not be called when cost_store=None.
-
-        Currently line 410 calls `await self._write_cost_event(...)` with
-        json.dumps unconditionally, even when cost_store=None (_write_cost_event
-        returns early, but it's still called).  After the fix, the call is
-        wrapped in `if self._cost_store:`.
-        """
-        gate = make_gate(['acct-A'], cost_store=None)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        # resets_at in the past → sleep_for=0, probe runs immediately
-        acct.resets_at = datetime.now(UTC) - timedelta(minutes=5)
-
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await gate._account_resume_probe_loop(acct)
-
-        mock_write.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# task-355 step-3 & step-4: shutdown() must drain _background_tasks.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestShutdownBackgroundTasks:
-    """task-355 steps 3+4: shutdown() must cancel and await in-flight background tasks."""
-
-    async def test_shutdown_cancels_and_awaits_background_tasks(self):
-        """shutdown() must cancel in-flight cost-event tasks and drain _background_tasks.
-
-        Currently shutdown() only cancels per-account resume probe tasks and
-        ignores _background_tasks.  In-flight tasks remain pending after shutdown,
-        producing 'Task was destroyed but it is pending' warnings.
-
-        After the fix, shutdown() iterates _background_tasks, cancels each, and
-        awaits them (suppressing CancelledError), leaving _background_tasks empty.
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        # Make the cost-store block so tasks stay in-flight when shutdown() is called.
-        block_event = asyncio.Event()
-
-        async def blocking_save(*args, **kwargs):
-            await block_event.wait()
-
-        # gate._cost_store is CostStore | None; the fixture injects an
-        # AsyncMock.  Assert + suppress the MagicMock.side_effect attribute
-        # assignment against the bound-method type.
-        assert gate._cost_store is not None
-        gate._cost_store.save_account_event.side_effect = blocking_save  # type: ignore[attr-defined]
-
-        # Fire two events — creates two tasks in _background_tasks.
-        gate._fire_cost_event('acct-A', 'cap_hit', '{}')
-        gate._fire_cost_event('acct-A', 'cap_hit', '{}')
-
-        # Yield to the event loop so the tasks start running and block on blocking_save.
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-        assert len(gate._background_tasks) == 2, (
-            f'Expected 2 in-flight tasks, got {len(gate._background_tasks)}'
-        )
-
-        # shutdown() must cancel and drain the in-flight tasks.
         await gate.shutdown()
 
-        assert len(gate._background_tasks) == 0, (
-            f'Expected empty _background_tasks after shutdown(), '
-            f'got {len(gate._background_tasks)} remaining — '
-            'shutdown() is not draining _background_tasks'
-        )
+        assert watch.live() == set()
+        assert all(task.done() for task in in_flight)
 
-    async def test_shutdown_with_empty_background_tasks(self):
-        """shutdown() must succeed without error when _background_tasks is empty.
+    async def test_shutdown_on_a_fresh_gate_returns(self):
+        """shutdown() with nothing started is a no-op that returns."""
+        watch = TaskWatch()
+        gate = make_gate(['acct-A'], cost_store=RecordingCostStore())
 
-        Regression guard: the new draining loop must handle the empty-set case
-        gracefully (iterating over an empty set is a no-op).
-        """
-        gate = make_gate(['acct-A'], cost_store=make_mock_cost_store())
-
-        # No events fired → set is empty.
-        assert len(gate._background_tasks) == 0
-
-        # Must not raise.
         await gate.shutdown()
 
-        assert len(gate._background_tasks) == 0
-
-
-# ---------------------------------------------------------------------------
-# task-355 step-6 & step-7: before_invoke() must guard the failover event
-#                            with `if self._cost_store:`.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestBeforeInvokeGuardConsistency:
-    """task-355 steps 6+7: failover event in before_invoke() must respect cost_store guard."""
-
-    async def test_before_invoke_failover_no_json_dumps_without_cost_store(self):
-        """json.dumps and _fire_cost_event must NOT be called when cost_store=None.
-
-        Currently lines 187-191 call json.dumps({'from': ..., 'to': ...}) as an
-        argument to _fire_cost_event unconditionally, even when cost_store=None.
-        _fire_cost_event would early-return, but json.dumps is still evaluated.
-
-        After the fix, the entire block is wrapped in `if self._cost_store:`,
-        matching the pattern in _handle_cap_detected and _account_resume_probe_loop.
-        """
-        gate = make_gate(['acct-A', 'acct-B'], cost_store=None)
-
-        # Simulate acct-A already used, now capped — triggers failover to acct-B.
-        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
-        gate._last_account_name = 'acct-A'
-
-        with (
-            patch('shared.usage_gate.json.dumps') as mock_dumps,
-            patch.object(gate, '_fire_cost_event') as mock_fire,
-        ):
-            token = await gate.before_invoke()
-
-        assert token is not None
-        assert token.token == 'fake-token-acct-B'
-        mock_dumps.assert_not_called()
-        mock_fire.assert_not_called()
-
-    async def test_before_invoke_failover_fires_event_with_cost_store(self):
-        """_fire_cost_event MUST be called during failover when cost_store is set.
-
-        Positive control for the guard: when cost_store is not None, the failover
-        event must still fire.
-        """
-        gate = make_gate(['acct-A', 'acct-B'], cost_store=make_mock_cost_store())
-
-        # Simulate acct-A already used, now capped — triggers failover to acct-B.
-        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
-        gate._last_account_name = 'acct-A'
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            token = await gate.before_invoke()
-
-        assert token is not None
-        assert token.token == 'fake-token-acct-B'
-        mock_fire.assert_called_once()
-        call_args = mock_fire.call_args
-        assert call_args[0][0] == 'acct-B'   # account_name
-        assert call_args[0][1] == 'failover'  # event_type
+        assert watch.live() == set()
 
 
 # ---------------------------------------------------------------------------
