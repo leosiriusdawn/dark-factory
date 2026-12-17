@@ -563,7 +563,13 @@ class TestPreGammaDocuments:
     def test_each_later_additive_field_may_be_absent_alone(
         self, tmp_path, field
     ):
-        doc = _state().to_json()
+        # A document without the deferred streak predates the release that
+        # follows it, and a release with no streak is refused as malformed.
+        state = (
+            _state(deferral_release_at=None)
+            if field == 'consecutive_deferred_runs' else _state()
+        )
+        doc = state.to_json()
         del doc[field]
         assert isinstance(trickle_state.load_state(_write(tmp_path, doc)), Ok)
 
