@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import fnmatch
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import pytest
 
+from df_pytest_cost_class import CENSUS_ENV, MODE_ENV, VERIFY_ROLE_ENV
 from df_pytest_scratch_temp import (
     CGROUP_HEADROOM_FLOOR_BYTES,
     MEM_AVAILABLE_FLOOR_BYTES,
+    ROOT_ENV,
     SWITCH_ENV,
     TMPFS_FREE_FLOOR_BYTES,
     TMPFS_MOUNT,
@@ -271,3 +275,221 @@ def test_a_socket_in_a_tests_tmp_path_under_the_tmpfs_root_leaves_10_bytes_under
         f'{socket_path} is {socket_path_bytes} bytes, leaving {headroom} under the '
         f'{AF_UNIX_PATH_LIMIT_BYTES}-byte AF_UNIX limit; at least {SOCKET_HEADROOM_BYTES} are required'
     )
+
+
+# ---------------------------------------------------------------------------
+# arm_scratch_temp_root, through in-process inner sessions
+# ---------------------------------------------------------------------------
+
+_TEMP_ENV = ('TMPDIR', 'PYTEST_DEBUG_TEMPROOT', ROOT_ENV)
+
+
+def _clearing_host(tmp_path: Path, *, fstype: str = 'tmpfs') -> Host:
+    """A stand-in host whose mount is a tmp dir listed as *fstype*, with memory and cgroup readings that clear."""
+    (tmp_path / 'host').mkdir()
+    host = _host(
+        tmp_path / 'host', meminfo=f'MemAvailable:   {MEM_AVAILABLE_FLOOR_BYTES // 1024} kB\n', cgroup='0::/\n',
+    )
+    host.mounts_file.write_text(f'{fstype} {host.mount} {fstype} rw 0 0\n', encoding='utf-8')
+    return host
+
+
+def _arming_conftest(host: Host, *, keep_basetemp: bool = False, worker: bool = False, cost_class: bool = False) -> str:
+    lines = [
+        'from pathlib import Path',
+        '',
+        'import df_pytest_cost_class',
+        'import df_pytest_scratch_temp',
+        '',
+        'HOST = df_pytest_scratch_temp.Host(',
+        f'    mount=Path({str(host.mount)!r}),',
+        f'    mounts_file=Path({str(host.mounts_file)!r}),',
+        f'    meminfo_file=Path({str(host.meminfo_file)!r}),',
+        f'    cgroup_file=Path({str(host.cgroup_file)!r}),',
+        f'    cgroup_root=Path({str(host.cgroup_root)!r}),',
+        ')',
+        '',
+        '',
+        'def pytest_configure(config):',
+    ]
+    if not keep_basetemp:
+        lines.append('    config.option.basetemp = None  # pytester always passes one; a plain session does not')
+    if worker:
+        lines.append("    config.workerinput = {'workerid': 'gw0'}")
+    lines.append('    df_pytest_scratch_temp.arm_scratch_temp_root(config, host=HOST)')
+    if worker:
+        lines.append('    del config.workerinput')
+    if cost_class:
+        lines.append('    df_pytest_cost_class.arm_cost_class_enforcement(config)')
+    return '\n'.join(lines) + '\n'
+
+
+def _environment() -> dict[str, str | None]:
+    return {name: os.environ.get(name) for name in _TEMP_ENV}
+
+
+def _private_parent_of(host: Host) -> Path:
+    return host.mount / f'df{os.getuid()}'
+
+
+def _allocated(host: Host) -> list[Path]:
+    parent = _private_parent_of(host)
+    return sorted(parent.iterdir()) if parent.exists() else []
+
+
+class TestArming:
+    @pytest.fixture
+    def inner(self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> pytest.Pytester:
+        """Absent TMPDIR and ROOT_ENV, and a private PYTEST_DEBUG_TEMPROOT, so a disk fallback stays in tmp_path."""
+        for name in ('TMPDIR', ROOT_ENV, MODE_ENV, VERIFY_ROLE_ENV, CENSUS_ENV, SWITCH_ENV):
+            monkeypatch.delenv(name, raising=False)
+        debug_temproot = tmp_path / 'debug-temproot'
+        debug_temproot.mkdir()
+        monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(debug_temproot))
+        pytester.makeini('[pytest]\nasyncio_default_fixture_loop_scope = function\n')
+        return pytester
+
+    def test_a_session_runs_under_its_tmpfs_root(self, inner: pytest.Pytester, tmp_path: Path) -> None:
+        host = _clearing_host(tmp_path)
+        parent = _private_parent_of(host).resolve()
+        inner.makeconftest(_arming_conftest(host))
+        inner.makepyfile(test_inner=(
+            'import os\nimport tempfile\nfrom pathlib import Path\n\n'
+            'from df_pytest_scratch_temp import ROOT_ENV, scratch_temp_choice\n\n\n'
+            'def test_runs_under_the_root(tmp_path, request):\n'
+            '    root = Path(os.environ[ROOT_ENV])\n'
+            f'    assert root.parent == Path({str(parent)!r})\n'
+            '    assert tmp_path.is_relative_to(root)\n'
+            '    assert tempfile.gettempdir() == str(root)\n'
+            "    assert os.environ['TMPDIR'] == str(root)\n"
+            "    assert os.environ['PYTEST_DEBUG_TEMPROOT'] == str(root)\n"
+            '    assert scratch_temp_choice(request.config).root == root\n'
+            '    assert scratch_temp_choice(request.config).fallback is None\n'
+        ))
+        environment, tempdir = _environment(), tempfile.tempdir
+
+        result = inner.runpytest_inprocess()
+
+        result.assert_outcomes(passed=1)
+        assert _allocated(host) == []
+        assert _environment() == environment
+        assert tempfile.tempdir == tempdir
+        summary = [line for line in result.outlines if 'df-scratch-temp:' in line]
+        assert len(summary) == 1, result.outlines
+        assert fnmatch.fnmatch(summary[0], f'*df-scratch-temp: tmpfs root {parent}/* held *MiB at session end*')
+
+    def test_a_given_basetemp_allocates_nothing_and_leaves_the_environment(
+        self, inner: pytest.Pytester, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        inner.makeconftest(_arming_conftest(host, keep_basetemp=True))
+        environment, tempdir = _environment(), tempfile.gettempdir()
+        inner.makepyfile(test_inner=(
+            'import os\nimport tempfile\n\n'
+            'from df_pytest_scratch_temp import Fallback, scratch_temp_choice\n\n\n'
+            'def test_keeps_the_given_basetemp(request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            '    assert choice.fallback is Fallback.BASETEMP_GIVEN\n'
+            '    assert choice.root is None\n'
+            f'    assert {{name: os.environ.get(name) for name in {_TEMP_ENV!r}}} == {environment!r}\n'
+            f'    assert tempfile.gettempdir() == {tempdir!r}\n'
+        ))
+
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+        assert not _private_parent_of(host).exists()
+        assert _environment() == environment
+
+    def test_a_nested_session_keeps_the_root_it_inherits(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        inherited = tmp_path / 'inherited-root'
+        inherited.mkdir()
+        for name in _TEMP_ENV:
+            monkeypatch.setenv(name, str(inherited))
+        monkeypatch.setattr(tempfile, 'tempdir', str(inherited))
+        inner.makeconftest(_arming_conftest(host))
+        inner.makepyfile(test_inner=(
+            'from pathlib import Path\n\n'
+            'from df_pytest_scratch_temp import scratch_temp_choice\n\n\n'
+            'def test_inherits(tmp_path, request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            f'    assert choice.root == Path({str(inherited.resolve())!r})\n'
+            '    assert choice.fallback is None\n'
+            '    assert tmp_path.is_relative_to(choice.root)\n'
+        ))
+
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+        assert not _private_parent_of(host).exists()
+        assert inherited.is_dir()
+
+    def test_a_mount_that_is_not_tmpfs_keeps_the_session_on_disk(self, inner: pytest.Pytester, tmp_path: Path) -> None:
+        host = _clearing_host(tmp_path, fstype='ext4')
+        inner.makeconftest(_arming_conftest(host))
+        environment = _environment()
+        inner.makepyfile(test_inner=(
+            'import os\n\n'
+            'from df_pytest_scratch_temp import Fallback, scratch_temp_choice\n\n\n'
+            'def test_on_disk(request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            '    assert choice.fallback is Fallback.MOUNT_NOT_TMPFS\n'
+            '    assert choice.root is None\n'
+            f'    assert {{name: os.environ.get(name) for name in {_TEMP_ENV!r}}} == {environment!r}\n'
+        ))
+
+        result = inner.runpytest_inprocess()
+
+        result.assert_outcomes(passed=1)
+        assert not _private_parent_of(host).exists()
+        result.stdout.fnmatch_lines([f'*df-scratch-temp: disk ({Fallback.MOUNT_NOT_TMPFS.value}: *)*'])
+
+    def test_cost_class_enforcement_armed_after_it_treats_tmp_path_as_temp(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        monkeypatch.setenv(MODE_ENV, 'raise')
+        host = _clearing_host(tmp_path)
+        inner.makeconftest(_arming_conftest(host, cost_class=True))
+        inner.makepyfile(test_inner='import os\n\n\ndef test_walks_tmp_path(tmp_path):\n    os.walk(tmp_path)\n')
+
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+    def test_an_xdist_worker_reports_the_root_its_controller_allocated(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        controller_root = tmp_path / 'controller-root'
+        controller_root.mkdir()
+        monkeypatch.setenv(ROOT_ENV, str(controller_root))
+        inner.makeconftest(_arming_conftest(host, worker=True))
+        inner.makepyfile(test_inner=(
+            'from pathlib import Path\n\n'
+            'from df_pytest_scratch_temp import scratch_temp_choice\n\n\n'
+            'def test_worker(request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            f'    assert choice.root == Path({str(controller_root.resolve())!r})\n'
+            '    assert choice.fallback is None\n'
+        ))
+
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+        assert not _private_parent_of(host).exists()
+        assert controller_root.is_dir()
+
+    def test_an_xdist_worker_of_a_disk_session_allocates_nothing_and_says_so(
+        self, inner: pytest.Pytester, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        inner.makeconftest(_arming_conftest(host, worker=True))
+        inner.makepyfile(test_inner=(
+            'from df_pytest_scratch_temp import Fallback, scratch_temp_choice\n\n\n'
+            'def test_worker(request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            '    assert choice.root is None\n'
+            '    assert choice.fallback is Fallback.WORKER_OF_A_DISK_SESSION\n'
+        ))
+
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+        assert not _private_parent_of(host).exists()
