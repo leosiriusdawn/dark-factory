@@ -59,6 +59,7 @@ _GATE_AND_ABOVE = ('shared.usage_gate', 'shared.cli_invoke')
 #: Each leaf, and the modules importing it must leave unloaded.
 LEAF_FORBIDDEN: dict[str, tuple[str, ...]] = {
     'shared.account_state': (*_GATE_AND_ABOVE, 'shared.account_probe', 'shared.scope_caps'),
+    'shared.account_probe': (*_GATE_AND_ABOVE, 'shared.scope_caps'),
 }
 
 

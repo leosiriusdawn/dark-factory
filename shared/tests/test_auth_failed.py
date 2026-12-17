@@ -12,11 +12,12 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -32,6 +33,7 @@ from shared.invocation_outcome import (
     auth_failure_reason,
     classify_invocation,
 )
+from shared.testing_fake_claude import install_fake_claude_cli
 from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, InvokeSlot, UsageGate
 
 pytestmark = pytest.mark.medium
@@ -948,3 +950,47 @@ class TestRegisterSignalHandlersIdempotent:
         # Second call: must be a no-op, no exception.
         gate.register_signal_handlers()
         assert gate._sighup_handler_installed is True
+
+
+@pytest.mark.asyncio
+class TestRealProbeDemotesAuthFailedOnCapText:
+    """B11, the gate half: the probe judges, and the gate applies the verdict.
+
+    A real gate's own probe adapter spawns a fake CLI (no ``_run_probe`` stub)
+    whose result carries a cap banner.  An AUTH_FAILED account is demoted to
+    CAPPED through one ``_transition`` edge, with the banner's reset stored.
+    """
+
+    async def test_a_cap_banner_demotes_auth_failed_to_capped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path,
+    ):
+        banner = json.dumps({
+            'type': 'result',
+            'subtype': 'success',
+            'is_error': True,
+            'num_turns': 1,
+            'result': "You've hit your usage limit · resets in 2h",
+        })
+        fake = install_fake_claude_cli(tmp_path / 'fake', [banner])
+        monkeypatch.setenv('CLAUDE_BINARY', str(fake.executable))
+        monkeypatch.delenv('DF_AGENT_CPU_GOVERN', raising=False)
+
+        gate = _make_gate(_ROSTER)
+        del gate._run_probe  # the class's own adapter, not _make_gate's stub
+        try:
+            _settle_only(gate, 'acct-1', _ORG_DISABLED)
+            acct = next(a for a in gate._accounts if a.name == 'acct-1')
+            assert acct.phase == AccountPhase.AUTH_FAILED
+            generation = acct.generation
+
+            served = await gate._run_probe(acct)
+
+            assert served is False
+            assert acct.phase == AccountPhase.CAPPED
+            assert acct.resets_at is not None
+            ahead = acct.resets_at - datetime.now(UTC)
+            assert timedelta(minutes=90) < ahead < timedelta(hours=3)
+            assert acct.generation == generation + 1
+            assert acct.auth_reprobe_task is None or acct.auth_reprobe_task.done()
+        finally:
+            await gate.shutdown()

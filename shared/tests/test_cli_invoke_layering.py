@@ -72,8 +72,9 @@ LOWER_MODULES = (
     'shared.claude_argv',
     # usage_gate imports the binary spec from the argv leaf since S20 δ.
     'shared.usage_gate',
-    # S20 ε: the account vocabulary leaf, which cli_invoke imports.
+    # S20 ε: the account vocabulary and probe leaves.
     'shared.account_state',
+    'shared.account_probe',
 )
 
 #: The modules whose function bodies may not import a first-party module.
@@ -87,6 +88,7 @@ NO_FUNCTION_LOCAL_IMPORT_MODULES = (
     'shared.claude_argv',
     'shared.usage_gate',
     'shared.account_state',
+    'shared.account_probe',
 )
 
 #: (file name, imported module) pairs still imported inside a function, each
