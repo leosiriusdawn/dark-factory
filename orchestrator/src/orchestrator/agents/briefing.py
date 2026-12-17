@@ -214,9 +214,10 @@ def format_committed_work_section(committed_work: list[dict] | None) -> str:
 
     *committed_work* is HEAD-first ``[{'sha': ..., 'subject': ...}]`` as
     ``TaskWorkflow._detect_committed_branch_work`` produces it (task 3033 /
-    PRD §A1). The section teaches a planning session to pre-satisfy
-    already-implemented steps via ``mark_step_committed`` instead of leaving
-    them pending. It mirrors ``build_implementer_prompt``'s wip_section
+    PRD §A1). The section teaches a planning session, the architect's or the
+    leaf owner's, to pre-satisfy already-implemented steps via
+    ``mark_step_committed`` instead of leaving them pending, so its wording
+    names no role. It mirrors ``build_implementer_prompt``'s wip_section
     structurally (same bullet format, same corroborate-then-attribute numbered
     protocol) so both briefings teach one consistent habit; the substantive
     differences are the tool named (mark_step_committed, an authoring-time
@@ -245,15 +246,15 @@ Protocol:
    `mark_step_committed(step_id, <sha>)` with the commit that carries it,
    instead of leaving the step pending. That marks the step done and tags its
    description `[COMMITTED <sha>]` so the provenance is durable.
-4. Leave genuinely-unsatisfied steps pending, so the implementer does only the
-   remaining work.
-5. If EVERY step is pre-satisfied, the EXECUTE loop is skipped entirely and the
-   branch flows PLAN → VERIFY → REVIEW → MERGE with zero implementer turns.
+4. Leave genuinely-unsatisfied steps pending, so only the remaining work is
+   done.
+5. If EVERY step is pre-satisfied, no implementation work remains and the
+   branch flows straight on to VERIFY → REVIEW → MERGE.
 
 VERIFY is the semantic gate, not `mark_step_committed`. A falsely pre-satisfied
 step surfaces as a VERIFY failure and BLOCKS the task — so never pre-satisfy a
 step you have not actually seen pass on this branch. When in doubt, leave it
-pending: an unnecessary implementer turn is cheap, a false green is not.
+pending: redoing a step is cheap, a false green is not.
 """
 
 

@@ -1,9 +1,9 @@
 """The LEAF_OWNER briefing composes the shared blocks (task 5372).
 
 Every call passes ``context`` so no memory recall runs: the context block is
-the sentinel below, and the task block renders with no dependency facts, the
-same as ``_format_task(task, include_files=True, dependencies=None)``. These
-tests pin the composition, not the wording of any block.
+the sentinel below. The task record is checked through its own field values,
+never through the private task-block renderer. These tests pin the
+composition, not the wording of any block.
 """
 
 from __future__ import annotations
@@ -61,14 +61,19 @@ async def test_opens_with_the_context_and_the_leaf_owner_identity(briefing: Brie
     assert '`claude-task-5372-leaf_owner`' in prompt
 
 
+def _record_fields(task: dict[str, Any]) -> tuple[str, ...]:
+    """The task record's own text fields, each of which the task block renders verbatim."""
+    return (task['title'], task['description'], task['details'])
+
+
 @pytest.mark.asyncio
-async def test_renders_the_task_block_with_its_files(briefing: BriefingAssembler):
+async def test_renders_the_task_record_with_its_files(briefing: BriefingAssembler):
     task = _task()
 
     prompt = await _leaf_owner(briefing, task)
 
-    assert briefing._format_task(task, include_files=True, dependencies=None) in prompt
-    assert 'pkg/a.py' in prompt
+    for value in (*_record_fields(task), *task['metadata']['files']):
+        assert value in prompt
 
 
 @pytest.mark.asyncio
@@ -80,7 +85,6 @@ async def test_renders_the_delivered_checks_the_task_carries(briefing: BriefingA
     prompt = await _leaf_owner(briefing, task)
 
     assert _DELIVERED_CHECK_NAME in prompt
-    assert briefing._format_task(task, include_files=True, dependencies=None) in prompt
 
 
 @pytest.mark.asyncio
@@ -89,8 +93,10 @@ async def test_the_architect_still_omits_the_files_line(briefing: BriefingAssemb
 
     prompt = await _architect(briefing, task)
 
-    assert briefing._format_task(task, include_files=False, dependencies=None) in prompt
-    assert 'pkg/a.py' not in prompt
+    for value in _record_fields(task):
+        assert value in prompt
+    for path in task['metadata']['files']:
+        assert path not in prompt
 
 
 @pytest.mark.asyncio
