@@ -138,6 +138,7 @@ KNOWN_ROLE_NAMES: frozenset[str] = (
             'deep_reviewer',
             'judge',
             'simple_task',
+            'leaf_owner',
             'resettled_adjudicator',
         }
     )
@@ -946,9 +947,11 @@ class RoutingState(BaseModel):
     ``latest`` mirrors the most recent per-invocation routing resolution;
     ``history`` retains up to :data:`_ROUTING_HISTORY_MAX` of the most
     recent decisions (oldest dropped first — see :meth:`with_decision`).
-    ``routing_tier``/``simple_saturated`` are counter/flag storage stamped
-    by later tasks (μ/ν) — this task only provides the typed slice, so
-    their defaults (0 / False) are inert until then.
+    ``routing_tier`` is counter storage; ``simple_saturated`` and
+    ``leaf_owner_saturated`` are the cap-saturation flags the SIMPLE_TASK and
+    LEAF_OWNER single-session paths stamp, each sending its task to the full
+    pipeline on the next dispatch. Their defaults (0 / False) mean "never
+    stamped".
     """
 
     model_config = ConfigDict(extra='allow')
@@ -957,6 +960,7 @@ class RoutingState(BaseModel):
     history: list[RoutingDecisionMirror] = Field(default_factory=list)
     routing_tier: int = 0
     simple_saturated: bool = False
+    leaf_owner_saturated: bool = False
 
     def with_decision(
         self,
@@ -968,7 +972,7 @@ class RoutingState(BaseModel):
 
         Bounds ``history`` to the newest ``history_max`` entries (oldest
         dropped first, order preserved). ``routing_tier``, ``simple_saturated``,
-        and any ``extra`` fields are preserved unchanged (``model_copy`` update
+        ``leaf_owner_saturated`` and any ``extra`` fields are preserved unchanged (``model_copy`` update
         semantics) — this is a pure, unit-testable transform with no implicit
         trimming of unrelated state.
         """
@@ -1432,6 +1436,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'modules',
         'spawn_context',
         'complexity',
+        # the leaf-owner path declaration; its vocabulary is shared/execution_path.py
+        'execution_path',
         'force_full_path',
         'branch_base_sha',
         '_causation_id',

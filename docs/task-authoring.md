@@ -2336,7 +2336,7 @@ flows) — is exempted from the `unknown_key` scan even though these are not
 
 <!-- tier-a-blessed-keys-mirror:begin -->
 ```
-source, modules, spawn_context, complexity, force_full_path,
+source, modules, spawn_context, complexity, execution_path, force_full_path,
 branch_base_sha, _causation_id, dry_run_proposals, reblock_guard,
 agent_id, escalation_id, suggestion_hash, prd_path, prd_task_label,
 user_observable_signal, consumer_ref, substrate_confirmed,
