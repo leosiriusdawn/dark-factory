@@ -237,13 +237,14 @@ logger = logging.getLogger('orchestrator.merge_lane')
 
 
 class PatchContainment(enum.StrEnum):
-    """What ``git cherry <upstream> <head>`` says about *head*'s commits."""
+    """What ``git cherry <upstream> <head> [<limit>]`` says about *head*'s commits."""
 
     #: Output is non-empty and every line is ``-``: each commit is in upstream.
     contained = 'contained'
-    #: rc 0 and no output: *head* has no non-merge commit outside upstream.
-    #: Either it is already ON upstream, or (git cherry skips merges) every
-    #: commit it has beyond upstream is a merge.
+    #: rc 0 and no output: *head* has no non-merge commit outside upstream
+    #: (and outside *limit*, when one is given).  Either it is already ON
+    #: upstream, or (git cherry skips merges) every commit it has beyond
+    #: upstream, and the limit, is a merge.
     vacuous = 'vacuous'
     #: Some ``+`` line: at least one commit is absent from upstream.
     not_contained = 'not_contained'

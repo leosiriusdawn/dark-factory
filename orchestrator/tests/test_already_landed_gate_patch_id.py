@@ -38,6 +38,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from _landing_evidence_helpers import landing_reject_rows
 from _landing_git_scenarios import (
+    EARLY_START_BRANCH_SCENE,
     TASK_ID,
     WORK_PATH,
     LandingRepo,
@@ -53,6 +54,7 @@ from _landing_git_scenarios import (
     build_squashed_landing,
     build_sync_merge_branch,
     build_unlanded_branch,
+    landing_scene,
     merge_main_into_branch,
     numbered_lines,
 )
@@ -312,9 +314,10 @@ class TestEarlyStartBaseIsNotTheTasksWork:
     """
 
     async def test_a_branch_with_no_own_commit_dispatches_without_an_escalation(
-        self, mock_orch_config: Any, repo: LandingRepo, tmp_path: Path,
+        self, mock_orch_config: Any, tmp_path: Path,
     ) -> None:
-        sc = await build_early_start_branch(repo)
+        """The reject names the recorded base: the containment arm read the record."""
+        sc = landing_scene(tmp_path / 'repo', EARLY_START_BRANCH_SCENE)
         gate = WiredGate(mock_orch_config, sc, tmp_path)
 
         assert await gate.run() is False
@@ -325,6 +328,8 @@ class TestEarlyStartBaseIsNotTheTasksWork:
         assert (row['site'], row['reason'], row['method']) == (
             'already_landed_gate_off_main_tip', 'not_landed', 'patch_id',
         )
+        assert sc.stack_base is not None
+        assert row['stack_base'] == sc.stack_base
 
     async def test_an_own_commit_on_main_is_stamped_while_a_base_tip_is_still_queued(
         self, mock_orch_config: Any, repo: LandingRepo, tmp_path: Path,
@@ -347,14 +352,14 @@ class TestEarlyStartBaseIsNotTheTasksWork:
         assert gate.rejects() == []
 
     async def test_an_unattributable_landing_of_its_own_commit_still_escalates(
-        self, mock_orch_config: Any, repo: LandingRepo, tmp_path: Path,
+        self, mock_orch_config: Any, tmp_path: Path,
     ) -> None:
         """The own commit landed uncited, and the tip is a sync merge with no twin.
 
         The branch merged main as it stood before the replay landed, so the
         replay is still main's own for ``git cherry`` to match.
         """
-        sc = await build_early_start_branch(repo)
+        sc = landing_scene(tmp_path / 'repo', EARLY_START_BRANCH_SCENE)
         twin = add_own_commit_landed_by_rebase(sc)
         merge_main_into_branch(sc, at=f'{twin}^1')
         gate = WiredGate(mock_orch_config, sc, tmp_path)
