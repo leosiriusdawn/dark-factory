@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _briefing_helpers import (
+    _grouped_parent,
     _result,
     _search_arguments,
     answering_by_query,
@@ -24,7 +25,13 @@ from _briefing_helpers import (
 from shared.briefing_queries import TASK_HINT, TASK_SEMANTIC, BriefingScope, queries_for
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.memory_recall import MEMORY_SECTION_FAILURE_NOTICE, MemoryFailure
+from orchestrator.agents.memory_recall import (
+    MEMORY_EMPTY_NOTICE,
+    MEMORY_HINT_FAILURE_NOTICE,
+    MEMORY_OUTAGE_NOTICE,
+    MEMORY_SECTION_FAILURE_NOTICE,
+    MemoryFailure,
+)
 from orchestrator.agents.related_tasks import RELATED_TASKS_HEADING
 
 _TASK_ID = '3254'
@@ -191,13 +198,124 @@ class TestTaskScopedDispatchFiresHints:
 
         context = await _architect_context(briefing, task, transport)
 
+        # The notice names the failed hint: the section itself rendered.
+        assert MEMORY_HINT_FAILURE_NOTICE.format(
+            section=TASK_HINT.section_title, query=_HINTS[0],
+            reason=MemoryFailure.TRANSPORT.value,
+        ) in context
         assert MEMORY_SECTION_FAILURE_NOTICE.format(
             section=TASK_HINT.section_title, reason=MemoryFailure.TRANSPORT.value,
-        ) in context
+        ) not in context
         assert 'TASK CONTEXT FACT' in context
         assert _label(_HINTS[1]) in context
         assert 'SECOND HINT FACT' in context
         assert _label(_HINTS[0]) not in context
+
+    async def test_each_failed_hint_gets_its_own_notice(self, briefing: BriefingAssembler):
+        task = _task()
+        down = ConnectionRefusedError('fused-memory is down')
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            **{query: down for query in _HINTS[:3]},
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        notices = [
+            MEMORY_HINT_FAILURE_NOTICE.format(
+                section=TASK_HINT.section_title, query=query,
+                reason=MemoryFailure.TRANSPORT.value,
+            )
+            for query in _HINTS[:3]
+        ]
+        assert len(set(notices)) == 3
+        for notice in notices:
+            assert context.count(notice) == 1
+        assert _HINTS_HEADING not in context
+
+    async def test_a_child_shown_nested_is_not_repeated_as_a_later_top_level_hit(
+        self, briefing: BriefingAssembler,
+    ):
+        task = _task()
+        parent = _grouped_parent('p1', grouped={
+            'amendments': [{
+                'id': 'a1', 'content': 'NESTED AMENDMENT FACT', 'created_at': None,
+                'kind': 'amendment', 'metadata': {'project_id': 'dark_factory'},
+            }],
+        })
+        transport = answering_by_query({
+            _semantic_query(task): {'results': [parent]},
+            # The amendment rendered nested under Task Context, now a top-level hit.
+            _HINTS[0]: _results(('a1', 'NESTED AMENDMENT FACT'), ('h1', 'FIRST HINT FACT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert context.count('NESTED AMENDMENT FACT') == 1
+        assert context.index(_TASK_CONTEXT_HEADING) < context.index('NESTED AMENDMENT FACT')
+        assert 'FIRST HINT FACT' in context[context.index(_HINTS_HEADING):]
+
+    async def test_a_textless_result_does_not_hide_a_later_hint_hit(
+        self, briefing: BriefingAssembler,
+    ):
+        """Only what a bullet showed counts as shown: an entry with no text rendered nothing."""
+        task = _task()
+        textless = _result('t1', '')
+        transport = answering_by_query({
+            _semantic_query(task): {'results': [textless]},
+            _HINTS[0]: _results(('t1', 'NOW WITH TEXT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert 'NOW WITH TEXT' in context[context.index(_HINTS_HEADING):]
+
+
+@pytest.mark.asyncio
+class TestHintsCountTowardTheWholeBlock:
+    """Hint searches count toward the outage verdict and the drop note like every other search."""
+
+    async def test_every_query_failing_is_an_outage(self, briefing: BriefingAssembler):
+        task = _task()
+        transport = answering_by_query({}, default=ConnectionRefusedError('fused-memory is down'))
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert [args['query'] for args in _search_arguments(transport)][-3:] == list(_HINTS[:3])
+        assert context.startswith('# Context\n\n' + MEMORY_OUTAGE_NOTICE.format(
+            reasons=MemoryFailure.TRANSPORT.value,
+        ))
+
+    async def test_empty_hints_beside_a_failed_table_are_an_empty_answer_not_an_outage(
+        self, briefing: BriefingAssembler,
+    ):
+        """A hint that answered, even with nothing, shows the service is up."""
+        task = _task()
+        down = ConnectionRefusedError('fused-memory is down')
+        transport = answering_by_query({query: down for query in _table_queries(task)})
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert context.startswith(f'# Context\n\n{MEMORY_EMPTY_NOTICE}')
+        assert MEMORY_OUTAGE_NOTICE.split('{')[0] not in context
+
+    async def test_a_foreign_hint_result_enters_the_drop_note(self, briefing: BriefingAssembler):
+        task = _task()
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            _HINTS[0]: {'results': [
+                _result('f1', 'FOREIGN HINT FACT', metadata={'project_id': 'reify'}),
+            ]},
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert 'FOREIGN HINT FACT' not in context
+        queries = len(_table_queries(task)) + 3
+        assert (
+            f'1 memory result slot(s) across {queries} queries '
+            'were tagged to another project and filtered out'
+        ) in context
 
 
 _PLAN = {

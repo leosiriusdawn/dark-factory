@@ -403,7 +403,9 @@ class TestBriefingScopeHintQueries:
         assert with_hints.hint_queries
         assert queries_for(with_hints) == queries_for(without_hints)
 
-    def test_the_hint_spec_is_not_in_the_registry_table(self):
-        from shared.briefing_queries import QUERY_SPECS, TASK_HINT
+    def test_the_hint_spec_is_not_a_templated_registry_spec(self):
+        """A hint has no template to render and no phrasing to pin, so it is not that type."""
+        from shared.briefing_queries import QUERY_SPECS, TASK_HINT, BriefingQuerySpec
 
-        assert TASK_HINT not in QUERY_SPECS
+        assert not isinstance(TASK_HINT, BriefingQuerySpec)
+        assert all(isinstance(spec, BriefingQuerySpec) for spec in QUERY_SPECS)

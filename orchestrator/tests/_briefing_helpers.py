@@ -58,26 +58,24 @@ def answering_by_tool(
 def answering_by_query(
     searches: Mapping[str, dict | BaseException],
     default: dict | BaseException | None = None,
-    *,
-    tools: Mapping[str, dict | BaseException] | None = None,
 ) -> AsyncMock:
     """A transport answering each ``search`` by its ``arguments['query']`` text.
 
     A dict value is the search payload, put on the wire as its text block; an
     exception value is raised. A query *searches* does not name gets
     *default*, an empty ``search`` reply when none is given. Every other tool
-    is answered from *tools* exactly as :func:`answering_by_tool` answers, so
-    the briefing's task-store reads and ``get_entity`` still get benign
-    replies. Answering by query text rather than call order pins each reply to
-    the question it answers, whichever order the briefing asks in.
+    gets the benign empty reply :func:`answering_by_tool` gives by default, so
+    the briefing's task-store reads and ``get_entity`` still succeed even when
+    *default* is an exception. Answering by query text rather than call order
+    pins each reply to the question it answers, whichever order the briefing
+    asks in.
     """
     search_fallback = {'results': []} if default is None else default
-    tool_fallback: dict = {'results': []}
-    tool_replies = tools or {}
+    other_tools = answering_by_tool({})
 
     async def answer(url, method, params, **kwargs):
         if params.get('name') != 'search':
-            return _answer(tool_replies.get(params.get('name'), tool_fallback))
+            return await other_tools(url, method, params, **kwargs)
         return _answer(searches.get(params['arguments'].get('query'), search_fallback))
 
     return AsyncMock(side_effect=answer)

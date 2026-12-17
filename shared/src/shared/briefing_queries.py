@@ -256,18 +256,30 @@ task" and "what the graph records ABOUT this task" are two questions with
 two corpora, answered into one section.
 """
 
-TASK_HINT = BriefingQuerySpec(
-    slug='briefing-task-hint',
-    section_title='Task Hints',
-    text='{hint}',
-    limit=3,
-)
-"""One of the task's own ``memory_hints.queries``, fired verbatim (task 3254).
+@dataclass(frozen=True)
+class HintQuerySpec:
+    """How the briefing asks one of a task's own hint queries: everything but the text.
+
+    Not a :class:`BriefingQuerySpec`, because a hint breaks both halves of
+    that type's contract: the query is recon-authored text relayed verbatim
+    (:attr:`BriefingScope.hint_queries`), so there is no template for
+    :func:`render_query` to render, and no fixed phrasing for an E1 registry
+    slug to pin. Keeping it a separate type makes "fire every spec" or
+    "render every spec" code refuse it at type-check time rather than with a
+    ``KeyError`` at runtime.
+    """
+
+    section_title: str
+    stores: tuple[str, ...] = ()
+    categories: tuple[str, ...] = ()
+    limit: int = 5
+
+
+TASK_HINT = HintQuerySpec(section_title='Task Hints', limit=3)
+"""How each of the task's ``memory_hints.queries`` is fired (task 3254).
 
 Store-unscoped like :data:`TASK_SEMANTIC`: a hint is recon-authored free text
-about the task. ``text`` only documents the slot; the query is the hint itself
-(:attr:`BriefingScope.hint_queries`). The limit matches reconciliation's own
-per-hint budget. Deliberately absent from :data:`QUERY_SPECS`.
+about the task. The limit matches reconciliation's own per-hint budget.
 """
 
 QUERY_SPECS: tuple[BriefingQuerySpec, ...] = (
@@ -290,13 +302,14 @@ returns meta-fragments about the word "decisions" (measured 5/5 noise). A
 recency-windowed Graphiti query is future work, to be added when a consumer
 names it — not a reworded version of either string.
 
-:data:`TASK_HINT` is absent too. It relays the task's own
+:data:`TASK_HINT` is absent too, and is not even a :class:`BriefingQuerySpec`
+(see :class:`HintQuerySpec`). It relays the task's own
 ``memory_hints.queries`` verbatim rather than rendering a template, so there
 is no phrasing for the E1 registry to pin, and a template with no literal
 text is refused by
 ``fused-memory/scripts/harvest_production_queries.py::build_current_classes``.
-Memory recall fires hints after this table, so in the harvest they fall to the
-residual tail.
+Memory recall fires hints after this table; the harvest's docstring says
+where they land.
 """
 
 
