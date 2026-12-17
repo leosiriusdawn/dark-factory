@@ -34,7 +34,8 @@ from shared.cgroup_placement import (
     CgroupCapture,
     resource_column_values,
 )
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.sandbox.landlock import build_landlock_command, is_landlock_available
 from shared.testing import make_gate_mock
