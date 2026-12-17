@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from shared.account_state import AccountPhase
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_result import (
@@ -47,7 +48,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import AccountPhase, UsageGate
+from shared.usage_gate import UsageGate
 
 # The 529 "Overloaded" body the provider returns during a server-side outage.
 OVERLOADED_BODY = (

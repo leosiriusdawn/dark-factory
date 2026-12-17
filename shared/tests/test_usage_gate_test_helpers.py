@@ -21,8 +21,8 @@ from _usage_gate_test_helpers import (
     set_scope_cap,
 )
 
+from shared.account_state import ScopeCap
 from shared.cli_result import AgentResult
-from shared.usage_gate import ScopeCap
 
 
 def test_make_gate_defaults_wait_for_reset_false_and_single_account():

@@ -30,10 +30,10 @@ from pathlib import Path
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
 
+from shared.account_state import PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
-from shared.usage_gate import PoolFrozen
 
 pytestmark = pytest.mark.medium
 

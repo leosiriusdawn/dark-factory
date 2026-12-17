@@ -29,6 +29,7 @@ from _usage_gate_seam import (
     token_for,
 )
 
+from shared.account_state import AccountLease, AccountPhase, SessionBudgetExhausted
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.testing import (
@@ -40,14 +41,7 @@ from shared.testing import (
     pass_a_clock_tick,
     snapshot_of,
 )
-from shared.usage_gate import (
-    AccountLease,
-    AccountPhase,
-    AccountVerdict,
-    InvokeSlot,
-    SessionBudgetExhausted,
-    UsageGate,
-)
+from shared.usage_gate import AccountVerdict, InvokeSlot, UsageGate
 
 pytestmark = pytest.mark.medium
 

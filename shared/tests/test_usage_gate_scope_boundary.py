@@ -73,10 +73,10 @@ from _usage_gate_test_helpers import (
     set_scope_cap,
 )
 
+from shared.account_state import AccountPhase
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import AccountPhase
 
 pytestmark = pytest.mark.medium
 

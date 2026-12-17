@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.account_state import AccountPhase
+from shared.account_state import AccountPhase, SessionBudgetExhausted
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AllAccountsCappedException,
@@ -32,10 +32,7 @@ from shared.testing import drive_to
 from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import (
-    SessionBudgetExhausted,
-    UsageGate,
-)
+from shared.usage_gate import UsageGate
 
 # ---------------------------------------------------------------------------
 # Helpers

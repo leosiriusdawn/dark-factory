@@ -46,6 +46,7 @@ from _usage_gate_seam import (
     token_for,
 )
 
+from shared.account_state import AccountLease, AccountPhase, SessionBudgetExhausted
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
@@ -56,14 +57,7 @@ from shared.invocation_outcome import (
     NEAR_CAP_PREFIXES,
 )
 from shared.testing import claim_probe, drive_to
-from shared.usage_gate import (
-    AccountLease,
-    AccountPhase,
-    InvokeSlot,
-    SessionBudgetExhausted,
-    UsageGate,
-    _read_oauth_token,
-)
+from shared.usage_gate import InvokeSlot, UsageGate, _read_oauth_token
 
 pytestmark = pytest.mark.medium
 

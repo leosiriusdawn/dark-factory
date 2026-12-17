@@ -54,7 +54,7 @@ import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
 
 from shared import usage_gate as usage_gate_mod
-from shared.account_state import AccountPhase
+from shared.account_state import AccountPhase, PoolFrozen
 from shared.invocation_outcome import AuthFailed, CapHit
 from shared.testing import drive_to
 
@@ -804,7 +804,7 @@ class TestAnAbandonedParkIsNotInherited:
         interval = fast_heartbeat(0.05)
         gate = _all_capped_gate()
 
-        with pytest.raises(usage_gate_mod.PoolFrozen):
+        with pytest.raises(PoolFrozen):
             await asyncio.wait_for(
                 gate.before_invoke(max_wait_secs=interval * 2.4), _PARK_VALVE_SECS,
             )

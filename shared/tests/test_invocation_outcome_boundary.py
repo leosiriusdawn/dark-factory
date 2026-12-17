@@ -36,6 +36,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from shared.account_state import (
+    _LEGAL_TRANSITIONS,
+    AccountPhase,
+    AccountState,
+    IllegalTransitionError,
+)
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
@@ -53,13 +59,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import (
-    _LEGAL_TRANSITIONS,
-    AccountPhase,
-    AccountState,
-    IllegalTransitionError,
-    UsageGate,
-)
+from shared.usage_gate import UsageGate
 
 # ---------------------------------------------------------------------------
 # Harness primitives shared by every B-scenario below (pre-1). Pure

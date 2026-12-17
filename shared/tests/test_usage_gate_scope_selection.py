@@ -35,8 +35,8 @@ from unittest.mock import patch
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate, make_mock_cost_store, set_scope_cap
 
+from shared.account_state import AccountPhase
 from shared.testing import drive_to
-from shared.usage_gate import AccountPhase
 
 pytestmark = pytest.mark.medium
 

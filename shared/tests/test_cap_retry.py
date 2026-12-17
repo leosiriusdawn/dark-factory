@@ -21,6 +21,7 @@ from _usage_gate_test_helpers import scripted_invoke
 
 import shared.cli_invoke as cli_invoke_module
 import shared.usage_gate as usage_gate_module
+from shared.account_state import AccountLease, AccountPhase, AccountState, SessionBudgetExhausted
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import (
@@ -48,16 +49,7 @@ from shared.testing import claim_probe, drive_to, make_gate_mock
 from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import (
-    AccountLease,
-    AccountPhase,
-    AccountState,
-    AccountVerdict,
-    InvokeSlot,
-    SessionBudgetExhausted,
-    SlotAlreadySettled,
-    UsageGate,
-)
+from shared.usage_gate import AccountVerdict, InvokeSlot, SlotAlreadySettled, UsageGate
 from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium

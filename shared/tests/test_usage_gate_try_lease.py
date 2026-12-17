@@ -26,9 +26,8 @@ from __future__ import annotations
 import pytest
 from _usage_gate_test_helpers import make_gate
 
-from shared.account_state import AccountPhase
+from shared.account_state import AccountLease, AccountPhase
 from shared.testing import drive_to
-from shared.usage_gate import AccountLease
 
 
 def test_try_lease_returns_the_first_admissible_account():
