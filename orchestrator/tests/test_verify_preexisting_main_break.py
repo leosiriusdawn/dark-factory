@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -358,18 +358,16 @@ class TestVerifyFailureIsPreexistingLifecycle:
 # ---------------------------------------------------------------------------
 
 
-def _main_sha_raises(git_ops: GitOps) -> None:
-    git_ops.get_main_sha = AsyncMock(side_effect=RuntimeError('main sha unreadable'))  # type: ignore[method-assign]
+def _main_sha_raises() -> dict[str, Any]:
+    return {'get_main_sha': AsyncMock(side_effect=RuntimeError('main sha unreadable'))}
 
 
-def _main_sha_empty(git_ops: GitOps) -> None:
-    git_ops.get_main_sha = AsyncMock(return_value='')  # type: ignore[method-assign]
+def _main_sha_empty() -> dict[str, Any]:
+    return {'get_main_sha': AsyncMock(return_value='')}
 
 
-def _probe_worktree_unavailable(git_ops: GitOps) -> None:
-    git_ops.ephemeral_worktree = MagicMock(  # type: ignore[method-assign]
-        side_effect=EphemeralWorktreeError('worktree add failed'),
-    )
+def _probe_worktree_unavailable() -> dict[str, Any]:
+    return {'ephemeral_worktree': MagicMock(side_effect=EphemeralWorktreeError('worktree add failed'))}
 
 
 async def _raising_verify(*args, **kwargs) -> VerifyResult:
@@ -381,7 +379,6 @@ class TestMainProbeVerdictTellsADropFromAnAnswer:
 
     def _git_ops(self, config: OrchestratorConfig) -> GitOps:
         git_ops = GitOps(config.git, config.project_root)
-        git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
         return git_ops
 
@@ -392,8 +389,9 @@ class TestMainProbeVerdictTellsADropFromAnAnswer:
         worktree = tmp_path / 'task-wt'
         worktree.mkdir(exist_ok=True)
         git_ops = self._git_ops(config)
+        overrides: dict[str, Any] = {'get_main_sha': AsyncMock(return_value=MAIN_SHA)}
         if drop is not None:
-            drop(git_ops)
+            overrides.update(drop())
 
         async def _fake_run(cmd, **kwargs):
             return (0, '', '')
@@ -410,6 +408,7 @@ class TestMainProbeVerdictTellsADropFromAnAnswer:
                 side_effect=main_verify or AsyncMock(return_value=PASSING_RESULT),
             ),
             patch('orchestrator.git_ops._run', side_effect=_fake_run),
+            patch.multiple(git_ops, **overrides),
         ):
             return asyncio.run(ask())
 
@@ -718,7 +717,7 @@ class TestVerifyFailureProbeWarmSeed:
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        captured: dict[str, object] = {}
+        captured: dict[str, Any] = {}
 
         async def _fake_run(cmd, **kwargs):
             return (0, '', '')

@@ -108,7 +108,7 @@ from orchestrator.flake_ledger import (
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
-from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeDropped, MainProbeVerdict
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.merge_test_schedule.record import ScheduledDispatch
 from orchestrator.merge_test_schedule.wire import ScheduleReport
@@ -12449,6 +12449,10 @@ async def _verdict_with_lint_type_reds(
 ) -> tuple[bool, str]:
     """The guard's verdict on a failure with red lint or type units: test ids decide only what they explain,
     and every red lint and type unit must reproduce on main alone (task 12046)."""
+    # Imported here, not at module level: the drop never leaves main_probe_verdict, so verify
+    # must not export it (tests/test_block_disposition.py::TestBD2Completeness).
+    from orchestrator.main_probe_answer import MainProbeDropped
+
     coverage = main_probe_units.id_coverage(
         failing_result.units or (), failing_result.failing_test_ids,
         red_module_prefixes_of(failing_result) if role == 'merge' else None,
