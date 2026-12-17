@@ -138,7 +138,11 @@ from orchestrator.background_service import (
     ManagedService,
 )
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
-from orchestrator.build_cache_observer import BuildCacheObserver, bind_process_observer
+from orchestrator.build_cache_observer import (
+    BuildCacheObserver,
+    bind_process_observer,
+    unbind_process_observer,
+)
 from orchestrator.carrier_landing import CarrierLandingCloser
 from orchestrator.chain_telemetry import ChainTelemetry
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
@@ -15290,6 +15294,7 @@ class Harness:
 
     async def _stop_escalation_server(self) -> None:
         """Stop the escalation server."""
+        unbind_process_observer(self._build_cache_observer)
         if self._escalation_task is not None:
             self._escalation_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

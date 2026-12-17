@@ -20,7 +20,9 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.build_cache_observer import (
     DEGRADED_SENTINEL_PREFIX,
+    BuildCacheObserver,
     VerifyOrigin,
+    bind_process_observer,
     observe_verify,
     unbind_process_observer,
 )
@@ -68,3 +70,31 @@ async def test_a_verify_observed_after_startup_reaches_the_harness_queue_and_log
     pending = EscalationQueue(queue_dir).get_by_task(f'{DEGRADED_SENTINEL_PREFIX}laptop', status='pending')
     assert [(e.level, e.category) for e in pending] == [(1, 'infra_issue')]
     assert [(row['host'], row['task_id']) for row in observation_rows(tmp_path)] == [('laptop', '7')] * 2
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_escalation_server_unbinds_the_harness_observer(
+    mock_orch_config, tmp_path: Path,
+) -> None:
+    harness = _build_harness(mock_orch_config)
+    await create_server_kwargs(harness)
+
+    await harness._stop_escalation_server()
+    await observe_verify(FALLBACK, LAPTOP_TASK)
+
+    assert observation_rows(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_escalation_server_leaves_a_later_binding_alone(
+    mock_orch_config, tmp_path: Path,
+) -> None:
+    harness = _build_harness(mock_orch_config)
+    await create_server_kwargs(harness)
+    later = BuildCacheObserver(project_root=tmp_path / 'later', local_host='ws')
+    bind_process_observer(later)
+
+    await harness._stop_escalation_server()
+    await observe_verify(FALLBACK, LAPTOP_TASK)
+
+    assert [row['host'] for row in observation_rows(tmp_path / 'later')] == ['laptop']

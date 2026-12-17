@@ -206,8 +206,10 @@ def bind_process_observer(observer: BuildCacheObserver) -> None:
     _PROCESS.observer = observer
 
 
-def unbind_process_observer() -> None:
-    _PROCESS.observer = None
+def unbind_process_observer(observer: BuildCacheObserver | None = None) -> None:
+    """Clear the binding; given *observer*, only while it is the one bound."""
+    if observer is None or _PROCESS.observer is observer:
+        _PROCESS.observer = None
 
 
 @contextlib.contextmanager

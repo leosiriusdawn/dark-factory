@@ -279,6 +279,20 @@ class TestProcessSink:
         assert len(observation_rows(tmp_path / 'outer')) == 1
 
     @pytest.mark.asyncio
+    async def test_unbinding_a_named_observer_clears_only_its_own_binding(self, tmp_path: Path) -> None:
+        bound = BuildCacheObserver(project_root=tmp_path / 'bound', clock=lambda: NOW, local_host='ws')
+        stale = BuildCacheObserver(project_root=tmp_path / 'stale', clock=lambda: NOW, local_host='ws')
+        bind_process_observer(bound)
+
+        unbind_process_observer(stale)
+        await observe_verify(SHARED_OK, LAPTOP_TASK)
+        unbind_process_observer(bound)
+        await observe_verify(SHARED_OK, LAPTOP_TASK)
+
+        assert len(observation_rows(tmp_path / 'bound')) == 1
+        assert observation_rows(tmp_path / 'stale') == []
+
+    @pytest.mark.asyncio
     async def test_unbind_clears_a_binding(self, tmp_path: Path) -> None:
         bind_process_observer(BuildCacheObserver(project_root=tmp_path, clock=lambda: NOW, local_host='ws'))
         unbind_process_observer()
