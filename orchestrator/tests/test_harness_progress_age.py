@@ -3,20 +3,27 @@
 The detector's own behaviour is pinned in test_progress_age.py; these tests
 pin what the harness hands it: its held workflow slots, its event store and
 escalation queue as bound when a pass runs, its live config and its usage gate.
+TestARulingOnAStallRecord drives a human ruling on a filed stall record through
+resolve_issue into the harness, which acts on the record's real task (task 14098).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
 from _orch_helpers import make_mock_gate
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from escalation.server import create_server
+from fastmcp.tools.function_tool import FunctionTool
 from shared.task_claimant import is_stranded
 
 from orchestrator.background_service import BackgroundService, BackoffPolicy
@@ -141,6 +148,137 @@ class TestProgressAgePass:
         await harness._progress_age_service(BackoffPolicy(), clock=_an_hour_past_the_escalated_threshold(harness)).pass_fn()
 
         assert _pending_stalls(harness) == []
+
+
+def _stall_task_in_escalated(h: Harness, task_id: str) -> None:
+    assert h.event_store is not None
+    h.event_store.emit(EventType.phase_enter, task_id=task_id, phase='escalated', data={})
+    h.event_store.emit(EventType.invocation_end, task_id=task_id, phase='escalated', role='steward', data={})
+
+
+def _record_status_calls(h: Harness) -> None:
+    """Replace the scheduler's status surface with recording mocks of a live in-progress task."""
+    h.scheduler.get_status = AsyncMock(return_value='in-progress')
+    h.scheduler.set_task_status = AsyncMock()
+    h.scheduler.get_task = AsyncMock(return_value={'id': TID, 'status': 'in-progress', 'metadata': {}})
+    h.scheduler.update_task = AsyncMock(return_value=True)
+    h.scheduler.note_workflow_cancelled = MagicMock()
+
+
+@pytest_asyncio.fixture
+async def live_workflow(harness) -> AsyncIterator[Callable[[str], asyncio.Event]]:
+    """Registers a live workflow for a task whose slot clears once it is soft-cancelled."""
+    started: list[tuple[asyncio.Event, asyncio.Task]] = []
+
+    def start(task_id: str) -> asyncio.Event:
+        event = asyncio.Event()
+        harness._workflow_cancel_events[task_id] = event
+
+        async def _run() -> None:
+            await event.wait()
+            harness._workflow_cancel_events.pop(task_id, None)
+
+        started.append((event, asyncio.create_task(_run(), name=f'workflow-{task_id}')))
+        return event
+
+    yield start
+    for event, _ in started:
+        event.set()
+    await asyncio.gather(*(task for _, task in started))
+
+
+async def _call(h: Harness, name: str, **kwargs) -> dict:
+    assert h._escalation_queue is not None
+    server = create_server(h._escalation_queue, harness=h, startup_sweep=False)
+    tool = await server.get_tool(name)
+    assert isinstance(tool, FunctionTool)
+    result = tool.fn(**kwargs)
+    return await result if inspect.isawaitable(result) else result
+
+
+def _status_task_ids(h: Harness) -> list[str]:
+    calls = [*h.scheduler.get_status.await_args_list, *h.scheduler.set_task_status.await_args_list]
+    return [call.args[0] for call in calls]
+
+
+async def _file_stalls(h: Harness, live_tasks, *task_ids: str) -> list[Escalation]:
+    assert h._escalation_queue is not None
+    for task_id in task_ids:
+        _hold_slot(h, task_id, live_tasks(f'slot-{task_id}'), datetime.now(UTC))
+        _stall_task_in_escalated(h, task_id)
+    await h._progress_age_service(BackoffPolicy(), clock=_an_hour_past_the_escalated_threshold(h)).pass_fn()
+    return [
+        l1 for task_id in task_ids
+        for l1 in h._escalation_queue.get_by_task(f'{PROGRESS_STALL_SENTINEL_PREFIX}{task_id}', status='pending')
+    ]
+
+
+@pytest.mark.asyncio
+class TestARulingOnAStallRecord:
+    async def test_a_restart_acts_on_the_real_task(self, harness, live_tasks, live_workflow):
+        [l1] = await _file_stalls(harness, live_tasks, TID)
+        _record_status_calls(harness)
+        cancel = live_workflow(TID)
+        harness._escalation_queue.set_resolve_callback(harness._on_escalation_resolved)
+
+        result = await _call(
+            harness, 'resolve_issue',
+            escalation_id=l1.id, resolution='restart it', action='restart', ruled_by_human=True,
+        )
+        await asyncio.gather(*harness._background_tasks)
+
+        assert 'code' not in result, result
+        assert cancel.is_set()
+        harness.scheduler.set_task_status.assert_any_await(TID, 'pending')
+        assert _status_task_ids(harness)
+        assert set(_status_task_ids(harness)) == {TID}
+        archived = harness._escalation_queue.get(l1.id)
+        assert archived is not None
+        assert archived.resolution_action == 'restart'
+
+    async def test_a_restart_of_an_l2_over_two_stalls_acts_on_each_real_task(
+        self, harness, live_tasks, live_workflow,
+    ):
+        first, second = await _file_stalls(harness, live_tasks, TID, '43')
+        _record_status_calls(harness)
+        live_workflow(TID)
+        live_workflow('43')
+        harness._escalation_queue.set_resolve_callback(harness._on_escalation_resolved)
+        promoted = await _call(
+            harness, 'promote_to_l2', task_id=first.task_id, agent_role='escalation-watcher-auto',
+            member_ids=[first.id, second.id], root_cause='progress-stall:42+43',
+            evidence='two stalled slots', options=['restart'], summary='two stalls',
+        )
+
+        result = await _call(
+            harness, 'resolve_issue', escalation_id=promoted['id'], resolution='restart both', action='restart',
+            resolution_class='actionable', ruled_by_human=True,
+        )
+        await asyncio.gather(*harness._background_tasks)
+
+        assert 'code' not in result, result
+        written = [call.args[0] for call in harness.scheduler.set_task_status.await_args_list]
+        assert sorted(written) == [TID, '43']
+
+    async def test_an_untargeted_record_resolved_in_process_acts_on_nothing(self, harness, live_workflow):
+        queue = harness._escalation_queue
+        legacy = Escalation(
+            id=queue.make_id(STALL_SENTINEL), task_id=STALL_SENTINEL,
+            agent_role='orchestrator-progress-age', severity='blocking',
+            category='workflow_progress_stalled', summary=f'Task {TID} recorded no event', level=1,
+        )
+        queue.submit(legacy)
+        _record_status_calls(harness)
+        cancel = live_workflow(TID)
+        queue.set_resolve_callback(harness._on_escalation_resolved)
+
+        queue.resolve(legacy.id, 'restart it', resolution_action='restart')
+        await asyncio.gather(*harness._background_tasks)
+
+        assert not cancel.is_set()
+        harness.scheduler.get_status.assert_not_awaited()
+        harness.scheduler.set_task_status.assert_not_awaited()
+        harness.scheduler.note_workflow_cancelled.assert_not_called()
 
 
 @pytest.mark.usefixtures('code_default_config')
