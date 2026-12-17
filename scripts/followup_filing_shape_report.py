@@ -102,6 +102,15 @@ SERIES, each gated by the producer named in brackets:
   > 300), 'unmeasured' for a null lines_nontest (never read as 0), and the
   median of the measured values. An event whose band names no DeclaredScopeBand
   is counted as unrecognised, outside every row.
+- CURATOR COMBINES [γ]: this project's combine-audit rows carrying the item
+  fields (items_before; a legacy row without them is left out), with ts in the
+  window. A combine is a row whose action is 'combine' (a row with no action
+  predates the drop action and was a combine): APPLIED without a
+  refused_reason, REFUSED with one. ITEMS FOLDED is the sum of
+  len(items_after) - len(items_before) over the applied combines. Undecodable
+  audit lines are counted file-wide.
+- WITHIN-BATCH FOLDS [δ]: of those rows, the ones with batch_internal true:
+  applied within-batch combines, and within-batch drops (action 'drop').
 
 BASELINES (BASELINES below, one row per baselined project; any other project
 prints "no baseline"):
@@ -852,14 +861,76 @@ def measure_confusion(project: Project, window: Window) -> ConfusionFigures:
 
 
 @dataclass(frozen=True)
-class Placeholder:
-    """A series whose figures are not wired yet."""
+class CombineFigures:
+    applied_combines: int
+    refused_combines: int
+    items_folded: int
+    undecodable_lines: int
 
     def markdown(self) -> list[str]:
-        return ['(figures not yet measured)']
+        return markdown_table(
+            ('applied combines', 'refused combines', 'items folded', 'undecodable audit lines (file-wide)'),
+            [(self.applied_combines, self.refused_combines, self.items_folded, self.undecodable_lines)],
+        )
 
 
-Figures = BundleFigures | LandingFigures | HeldFigures | PromotionFigures | ConfusionFigures | Placeholder
+@dataclass(frozen=True)
+class BatchFoldFigures:
+    within_batch_combines: int
+    within_batch_drops: int
+
+    def markdown(self) -> list[str]:
+        return markdown_table(
+            ('within-batch combines', 'within-batch drops'),
+            [(self.within_batch_combines, self.within_batch_drops)],
+        )
+
+
+def _is_combine(row: AuditRow) -> bool:
+    """A row with no ``action`` predates the drop action and was a combine."""
+    return row.data.get('action', 'combine') == 'combine'
+
+
+def _is_applied_combine(row: AuditRow) -> bool:
+    return _is_combine(row) and row.data.get('refused_reason') is None
+
+
+def _item_count(value: object) -> int:
+    return len(value) if isinstance(value, list) else 0
+
+
+def _fold_rows(project: Project, window: Window) -> list[AuditRow]:
+    """This project's combine-audit rows carrying the item fields, with ts in the window."""
+    return [row for row in project.audit if 'items_before' in row.data and window.holds(row.at)]
+
+
+def measure_combines(project: Project, window: Window) -> CombineFigures:
+    """CURATOR COMBINES in the module docstring."""
+    rows = _fold_rows(project, window)
+    applied = [row for row in rows if _is_applied_combine(row)]
+    return CombineFigures(
+        applied_combines=len(applied),
+        refused_combines=sum(1 for row in rows if _is_combine(row) and not _is_applied_combine(row)),
+        items_folded=sum(
+            _item_count(row.data.get('items_after')) - _item_count(row.data.get('items_before')) for row in applied
+        ),
+        undecodable_lines=project.audit_undecodable,
+    )
+
+
+def measure_batch_folds(project: Project, window: Window) -> BatchFoldFigures:
+    """WITHIN-BATCH FOLDS in the module docstring."""
+    rows = [row for row in _fold_rows(project, window) if row.data.get('batch_internal') is True]
+    return BatchFoldFigures(
+        within_batch_combines=sum(1 for row in rows if _is_applied_combine(row)),
+        within_batch_drops=sum(1 for row in rows if row.data.get('action') == 'drop'),
+    )
+
+
+Figures = (
+    BundleFigures | LandingFigures | HeldFigures | PromotionFigures | ConfusionFigures | CombineFigures
+    | BatchFoldFigures
+)
 
 
 @dataclass(frozen=True)
@@ -882,10 +953,6 @@ class Series:
         return SeriesState.MEASURED if self.figures is not None else SeriesState.PRODUCER_NOT_WRITTEN
 
 
-def _placeholder(_project: Project, _window: Window) -> Figures:
-    return Placeholder()
-
-
 SERIES: Mapping[str, SeriesSpec] = {
     'bundles': SeriesSpec('Bundles filed', Producer.FOLLOWUP_ITEMS, measure_bundles),
     'landings': SeriesSpec('Landings and verifies', Producer.MERGE_FINALIZED_EVENTS, measure_landings),
@@ -894,8 +961,8 @@ SERIES: Mapping[str, SeriesSpec] = {
     'confusion': SeriesSpec(
         'Declared-scope confusion table', Producer.DECLARED_SCOPE_OUTCOME_EVENTS, measure_confusion,
     ),
-    'combines': SeriesSpec('Curator combines', Producer.COMBINE_ITEM_FIELDS, _placeholder),
-    'batch_folds': SeriesSpec('Within-batch folds', Producer.BATCH_INTERNAL_FOLDS, _placeholder),
+    'combines': SeriesSpec('Curator combines', Producer.COMBINE_ITEM_FIELDS, measure_combines),
+    'batch_folds': SeriesSpec('Within-batch folds', Producer.BATCH_INTERNAL_FOLDS, measure_batch_folds),
 }
 
 
