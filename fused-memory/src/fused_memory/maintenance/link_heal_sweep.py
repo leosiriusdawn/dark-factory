@@ -273,6 +273,7 @@ async def run_sweep(
         withheld=withheld,
         ledger_path=ledger.db_path,
         carried=_carried(ledger, acted, records),
+        apply_actions=() if applied is None else tuple(ledger.executed_actions(applied.run_id)),
     )
     json_path, report_path = report_paths(reports_dir, now, plan.run_id)
     unwritten = _write_report(view, json_path, report_path)
