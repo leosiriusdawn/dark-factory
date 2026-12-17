@@ -2,19 +2,29 @@
 
 Tests race conditions, thundering herd prevention, gate open/close semantics,
 probe slot contention, shutdown races, and rapid cap/uncap cycling.
+
+Every gate is real and moved only through its public calls:
+``shared.testing.drive_to`` / ``claim_probe``, a lease's observed result,
+``reopen_expired_caps`` standing in for the clock, and the gate's own resume
+loop bounded by a ``SleepRecorder`` and a fake probe CLI. State is read with
+``shared.testing.snapshot_of``; a closed gate is a ``before_invoke`` task still
+parked after the loop has run every other task.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _usage_gate_seam import (
+    SERVED,
+    RecordingCostStore,
     SleepRecorder,
     TaskWatch,
+    install_probe_cli,
     pass_a_clock_tick,
     pin_inert_probe_cli,
     reset_ahead,
@@ -549,24 +559,18 @@ class TestRapidCapUncapCycling:
     async def test_single_account_rapid_cycling(self):
         """uncapped -> capped -> uncapped -> capped rapidly: state consistent."""
         gate = make_gate(['acct'])
-        acct = gate._accounts[0]
+        reset = reset_ahead(timedelta(hours=1))
 
         for i in range(20):
             if i % 2 == 0:
                 # Cap
-                gate._handle_cap_detected(
-                    f'cap #{i}',
-                    datetime.now(UTC) + timedelta(hours=1),
-                    acct.token,
-                )
-                assert acct.capped is True
+                drive_to(gate, 'acct', AccountPhase.CAPPED, resets_at=reset)
+                assert snapshot_of(gate, 'acct').phase is AccountPhase.CAPPED
                 assert gate.is_paused is True
             else:
                 # Uncap
                 drive_to(gate, 'acct', AccountPhase.AVAILABLE)
-                acct.pause_started_at = None
-                gate._open.set()
-                assert acct.capped is False
+                assert snapshot_of(gate, 'acct').phase is AccountPhase.AVAILABLE
                 assert gate.is_paused is False
 
     async def test_3_accounts_rapid_cycling_is_paused_correct(self):
@@ -578,18 +582,18 @@ class TestRapidCapUncapCycling:
 
         # Distinct known resets, b's the earliest: the clock reopens each
         # account alone.
-        reset = datetime.now(UTC) + timedelta(hours=1)
+        reset = reset_ahead(timedelta(hours=1))
 
         # Cap a
-        gate._handle_cap_detected('cap', reset + timedelta(minutes=1), gate._accounts[0].token)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset + timedelta(minutes=1))
         assert not gate.is_paused  # b and c still up
 
         # Cap b
-        gate._handle_cap_detected('cap', reset, gate._accounts[1].token)
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=reset)
         assert not gate.is_paused  # c still up
 
         # Cap c
-        gate._handle_cap_detected('cap', reset + timedelta(minutes=2), gate._accounts[2].token)
+        drive_to(gate, 'c', AccountPhase.CAPPED, resets_at=reset + timedelta(minutes=2))
         assert gate.is_paused  # all capped
 
         # Uncap b
@@ -597,7 +601,7 @@ class TestRapidCapUncapCycling:
         assert not gate.is_paused
 
         # Re-cap b
-        gate._handle_cap_detected('cap', None, gate._accounts[1].token)
+        drive_to(gate, 'b', AccountPhase.CAPPED)
         assert gate.is_paused
 
         # Uncap a and c
@@ -605,23 +609,30 @@ class TestRapidCapUncapCycling:
         drive_to(gate, 'c', AccountPhase.AVAILABLE)
         assert not gate.is_paused
 
-    async def test_multiple_detect_cap_hit_idempotent_pause_started_at(self):
-        """Multiple detect_cap_hit calls on same account: pause_started_at not overwritten."""
-        gate = make_gate(['acct'])
-        acct = gate._accounts[0]
+    async def test_a_repeat_cap_does_not_restart_the_pause(self):
+        """Two turns in flight on one account both report a cap.
+
+        The second lands on an account already CAPPED: the pause the first
+        started keeps running, and the account has one cap_hit row.
+        """
+        store = RecordingCostStore()
+        gate = make_gate(['acct'], cost_store=store)
+        first, second = gate.try_lease(), gate.try_lease()
+        assert first is not None and second is not None
 
         # First cap
-        gate._handle_cap_detected('first cap', None, acct.token)
-        first_pause_start = acct.pause_started_at
-        assert first_pause_start is not None
-
-        await asyncio.sleep(0.01)
+        assert InvokeSlot(gate, first).observe(capped_turn('5h')).verdict is AccountVerdict.CAPPED
+        pass_a_clock_tick()
+        paused = gate.total_pause_secs
+        assert paused > 0
 
         # Second cap on same account (idempotent)
-        gate._handle_cap_detected('second cap', None, acct.token)
-        assert acct.pause_started_at == first_pause_start, (
-            'pause_started_at was overwritten on repeat detect_cap_hit'
-        )
+        assert InvokeSlot(gate, second).observe(capped_turn('5h')).verdict is AccountVerdict.CAPPED
+        pass_a_clock_tick()
+        assert gate.total_pause_secs > paused, 'the repeat cap restarted the pause'
+
+        await gate.flush_events()
+        assert [row.account_name for row in store.of_type('cap_hit')] == ['acct']
 
 
 # ---------------------------------------------------------------------------
@@ -640,42 +651,38 @@ class TestThunderingHerd:
         After confirm, rest proceed.
         """
         gate = make_gate(['a', 'b', 'c'])
-        reset = (datetime.now(UTC) + timedelta(hours=1)).replace(second=0, microsecond=0)
-        for i, acct in enumerate(gate._accounts):
-            drive_to(gate, acct.name, AccountPhase.CAPPED, resets_at=reset + timedelta(minutes=i))
-        gate._open.clear()
+        reset = reset_ahead(timedelta(hours=1))
+        for i, name in enumerate(gate.account_names):
+            drive_to(gate, name, AccountPhase.CAPPED, resets_at=reset + timedelta(minutes=i))
 
         # Start 10 waiting tasks
         tasks = [asyncio.create_task(gate.before_invoke()) for _ in range(10)]
-        await asyncio.sleep(0.05)
+        await let_tasks_run()
         for t in tasks:
             assert not t.done()
 
-        # Uncap account 'a' with probing=True (simulates probe success)
-        acct_a = gate._accounts[0]
-        drive_to(gate, acct_a.name, AccountPhase.PROBING)
-        gate._open.set()
+        # The clock reopens account 'a' (PROBING: one caller confirms first)
+        drive_to(gate, 'a', AccountPhase.PROBING)
 
         # Let tasks process: exactly one should claim the probe slot
-        await asyncio.sleep(0.05)
+        await let_tasks_run()
 
         # The probe claimant completes immediately.
         done = [t for t in tasks if t.done()]
         # Exactly one task should have completed (the probe claimant).
         assert len(done) == 1, f'Expected 1 done task (probe claimant), got {len(done)}'
-        assert acct_a.probe_in_flight is True
-        assert acct_a.probing is False
+        assert gate.probe_in_flight_account_names == ('a',)
 
         # Rest are blocked
         pending = [t for t in tasks if not t.done()]
         assert len(pending) == 9
 
         # Confirm OK: rest should proceed
-        gate.confirm_account_ok(acct_a.token)
+        gate.confirm_account_ok(token_for('a'))
 
-        results = await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
+        results = await asyncio.gather(*pending)
         assert len(results) == 9
-        assert all(r is not None and r.token == acct_a.token for r in results)
+        assert all(r is not None and r.token == token_for('a') for r in results)
 
     async def test_two_accounts_uncap_simultaneously(self):
         """Two accounts uncap simultaneously.
@@ -683,38 +690,36 @@ class TestThunderingHerd:
         Two probe slots claimed (one per account), rest wait until both confirmed.
         """
         gate = make_gate(['a', 'b', 'c'])
-        reset = (datetime.now(UTC) + timedelta(hours=1)).replace(second=0, microsecond=0)
-        for i, acct in enumerate(gate._accounts):
-            drive_to(gate, acct.name, AccountPhase.CAPPED, resets_at=reset + timedelta(minutes=i))
-        gate._open.clear()
+        reset = reset_ahead(timedelta(hours=1))
+        for i, name in enumerate(gate.account_names):
+            drive_to(gate, name, AccountPhase.CAPPED, resets_at=reset + timedelta(minutes=i))
 
         # Start 10 waiting tasks
         tasks = [asyncio.create_task(gate.before_invoke()) for _ in range(10)]
-        await asyncio.sleep(0.05)
+        await let_tasks_run()
 
-        # Uncap a and b with probing=True
+        # The clock reopens a and b
         drive_to(gate, 'a', AccountPhase.PROBING)
         drive_to(gate, 'b', AccountPhase.PROBING)
-        gate._open.set()
 
         # Let tasks process
-        await asyncio.sleep(0.05)
+        await let_tasks_run()
 
         done = [t for t in tasks if t.done()]
         # Two probe slots: two tasks should have completed
         assert len(done) == 2, f'Expected 2 done tasks (probe claimants), got {len(done)}'
 
         claimed_tokens = {lease.token for t in done if (lease := t.result()) is not None}
-        assert claimed_tokens == {'fake-token-a', 'fake-token-b'}
+        assert claimed_tokens == {token_for('a'), token_for('b')}
 
         # Confirm both
-        gate.confirm_account_ok('fake-token-a')
-        gate.confirm_account_ok('fake-token-b')
+        gate.confirm_account_ok(token_for('a'))
+        gate.confirm_account_ok(token_for('b'))
 
         pending = [t for t in tasks if not t.done()]
-        results = await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
+        results = await asyncio.gather(*pending)
         assert len(results) == 8
-        valid = {'fake-token-a', 'fake-token-b'}
+        valid = {token_for('a'), token_for('b')}
         for r in results:
             assert r is not None and r.token in valid
 
@@ -734,16 +739,16 @@ class TestSessionBudgetConcurrency:
         Some may succeed, but once budget is exhausted, the rest must raise.
         """
         gate = make_gate(['acct'], session_budget_usd=1.0)
-        gate._cumulative_cost = 0.99
+        gate.on_agent_complete(0.99)
 
         # First call succeeds (cost not yet over budget)
         token = await gate.before_invoke()
         assert token is not None
-        assert token.token == 'fake-token-acct'
+        assert token.token == token_for('acct')
 
         # Push over budget
         gate.on_agent_complete(0.02)
-        assert gate._cumulative_cost >= 1.0
+        assert gate.cumulative_cost >= 1.0
 
         # Subsequent calls must raise
         with pytest.raises(SessionBudgetExhausted):
@@ -752,15 +757,13 @@ class TestSessionBudgetConcurrency:
     async def test_concurrent_budget_exhaustion(self):
         """10 tasks with budget exactly at limit: no task should hang."""
         gate = make_gate(['acct'], session_budget_usd=1.0)
-        gate._cumulative_cost = 1.0
+        gate.on_agent_complete(1.0)
 
         async def call():
             return await gate.before_invoke()
 
         tasks = [asyncio.create_task(call()) for _ in range(10)]
-        results = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True), timeout=2.0,
-        )
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
         for r in results:
             assert isinstance(r, SessionBudgetExhausted)
@@ -773,15 +776,17 @@ class TestSessionBudgetConcurrency:
 
 @pytest.mark.asyncio
 class TestConcurrentCapAndBeforeInvoke:
-    """Concurrent detect_cap_hit and before_invoke calls."""
+    """A cap observed while other callers are selecting accounts."""
 
     async def test_cap_hit_while_tasks_selecting_accounts(self):
-        """detect_cap_hit fires while tasks are calling before_invoke.
+        """A turn on account 'a' reports a cap while tasks are calling before_invoke.
 
-        Tasks that already acquired a token proceed; tasks still waiting
-        must switch to remaining uncapped accounts.
+        Tasks that already acquired a lease proceed; a lease taken after the
+        cap is for one of the remaining uncapped accounts.
         """
         gate = make_gate(['a', 'b', 'c'])
+        turn_on_a = await gate.before_invoke()
+        assert turn_on_a is not None and turn_on_a.name == 'a'
         results: list[AccountLease | None] = []
 
         async def caller():
@@ -793,18 +798,18 @@ class TestConcurrentCapAndBeforeInvoke:
         await asyncio.sleep(0)
 
         # Cap account 'a' after some tasks may have already started
-        gate.detect_cap_hit(
-            "You've hit your usage limit",
-            'resets in 3h',
-            oauth_token='fake-token-a',
-        )
+        decision = InvokeSlot(gate, turn_on_a).observe(capped_turn('3h'))
+        assert decision.verdict is AccountVerdict.CAPPED
 
-        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+        await asyncio.gather(*tasks)
         assert len(results) == 5
         # All results must be valid tokens (b or c if a was capped before selection)
         valid = all_tokens(gate)
         for r in results:
             assert r is not None and r.token in valid
+
+        after_the_cap = await gate.before_invoke()
+        assert after_the_cap is not None and after_the_cap.name in {'b', 'c'}
 
 
 # ---------------------------------------------------------------------------
@@ -816,74 +821,65 @@ class TestConcurrentCapAndBeforeInvoke:
 class TestProbeLoopConcurrency:
     """Probe loop interacting with concurrent before_invoke calls."""
 
-    async def test_probe_success_wakes_waiting_tasks(self):
-        """Probe loop succeeds, sets probing=True, sets _open.
+    async def test_probe_success_wakes_waiting_tasks(self, tmp_path, monkeypatch):
+        """The resume loop's probe is served while callers are parked.
 
-        Waiting before_invoke tasks should wake up and one claims the probe slot.
+        The account reopens (PROBING): exactly one parked caller claims the
+        probe slot, and the rest proceed once that claim is confirmed.
         """
-        gate = make_gate(['acct'], wait_for_reset=True, probe_interval_secs=0)
-        acct = gate._accounts[0]
-        # The real resume loop the cap starts is the one that succeeds: its
-        # probe answers once the waiters are parked.
-        probe_may_answer = asyncio.Event()
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        recorder = SleepRecorder().install(monkeypatch)
+        store = RecordingCostStore()
+        gate = make_gate(['acct'], wait_for_reset=True, cost_store=store)
+        try:
+            # A reset an hour out: before_invoke's own clock sweep does not
+            # reopen the account, so the callers park until the probe answers.
+            drive_to(gate, 'acct', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            await recorder.wait_parked()  # the loop waits toward its probe
 
-        async def probe_answers_ok(_acct) -> bool:
-            await probe_may_answer.wait()
-            return True
+            waiting_tasks = [asyncio.create_task(gate.before_invoke()) for _ in range(5)]
+            await let_tasks_run()
 
-        gate._run_probe = AsyncMock(side_effect=probe_answers_ok)
-        # resets_at far in the future so _refresh_capped_accounts does NOT
-        # preemptively uncap this account — we want before_invoke to block on
-        # _open.wait(), not be uncapped by the refresh path.
-        reset = (datetime.now(UTC) + timedelta(hours=1)).replace(second=0, microsecond=0)
-        drive_to(gate, acct.name, AccountPhase.CAPPED, resets_at=reset)
-        assert acct.resume_task is not None
+            for t in waiting_tasks:
+                assert not t.done()
 
-        # Start waiting tasks — they will block because acct is capped
-        waiting_tasks = [asyncio.create_task(gate.before_invoke()) for _ in range(5)]
-        await asyncio.sleep(0.05)
+            # The wait ends; the probe is served and the loop reopens the account
+            recorder.release()
+            await store.wait_for('resumed')
 
-        for t in waiting_tasks:
-            assert not t.done()
+            # One waiting task claims the probe slot
+            await let_tasks_run()
+            done = [t for t in waiting_tasks if t.done()]
+            assert len(done) == 1
+            assert gate.probe_in_flight_account_names == ('acct',)
 
-        # The probe loop succeeds: it moves the account to PROBING and opens the
-        # gate. probe_interval_secs=0 means it probes without sleeping, so the
-        # task ends as soon as the probe answers; the per-test timeout bounds it.
-        probe_may_answer.set()
-        await acct.resume_task
+            # Confirm to unblock rest
+            gate.confirm_account_ok(token_for('acct'))
 
-        # One waiting task should claim the probe slot
-        await asyncio.sleep(0.05)
-        done = [t for t in waiting_tasks if t.done()]
-        assert len(done) >= 1
+            pending = [t for t in waiting_tasks if not t.done()]
+            await asyncio.gather(*pending)
+        finally:
+            await gate.shutdown()
 
-        # Confirm to unblock rest
-        gate.confirm_account_ok(acct.token)
-
-        pending = [t for t in waiting_tasks if not t.done()]
-        if pending:
-            await asyncio.wait_for(asyncio.gather(*pending), timeout=1.0)
-
-    async def test_multiple_probe_loops_dont_conflict(self):
+    async def test_multiple_probe_loops_dont_conflict(self, tmp_path, monkeypatch):
         """Two accounts have separate probe loops that don't interfere."""
-        gate = make_gate(['a', 'b'], wait_for_reset=True, probe_interval_secs=0)
-        gate._run_probe = AsyncMock(return_value=True)
+        # More answers than probes: the two loops' probes may run at once.
+        install_probe_cli(tmp_path, monkeypatch, [SERVED] * 4)
+        store = RecordingCostStore()
+        gate = make_gate(['a', 'b'], wait_for_reset=True, cost_store=store)
+        try:
+            # Each cap's reset is already reached: its loop probes without a wait
+            for name in ('a', 'b'):
+                assert observe_cap(gate, name, '0m').verdict is AccountVerdict.CAPPED
 
-        for acct in gate._accounts:
-            drive_to(gate, acct.name, AccountPhase.CAPPED)
-            acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
+            resumed = await store.wait_for('resumed', 2)
 
-        # Run both probe loops
-        p1 = asyncio.create_task(gate._account_resume_probe_loop(gate._accounts[0]))
-        p2 = asyncio.create_task(gate._account_resume_probe_loop(gate._accounts[1]))
-
-        await asyncio.wait_for(asyncio.gather(p1, p2), timeout=2.0)
-
-        # Both should be uncapped with probing=True
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[0].probing is True
-        assert gate._accounts[1].capped is False
-        assert gate._accounts[1].probing is True
+            # Both should be reopened (PROBING), each by its own loop
+            assert sorted(row.account_name for row in resumed) == ['a', 'b']
+            assert snapshot_of(gate, 'a').phase is AccountPhase.PROBING
+            assert snapshot_of(gate, 'b').phase is AccountPhase.PROBING
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -896,40 +892,36 @@ class TestStressBeforeInvoke:
     """High-contention stress tests to expose subtle races."""
 
     async def test_100_tasks_with_intermittent_caps(self):
-        """100 tasks with random-ish cap/uncap: all must complete or raise."""
+        """100 tasks interleaved with caps and uncaps: all complete with valid tokens."""
         gate = make_gate(['a', 'b'])
         valid = all_tokens(gate)
+        reset = reset_ahead(timedelta(hours=1))
         completed = 0
-        errors = 0
 
         async def worker(idx: int):
-            nonlocal completed, errors
-            try:
-                token = await asyncio.wait_for(gate.before_invoke(), timeout=2.0)
-                assert token is not None
-                assert token.token in valid
-                completed += 1
-            except (TimeoutError, RuntimeError):
-                errors += 1
+            nonlocal completed
+            for _ in range(idx % 7):  # spread the calls across the chaos steps
+                await asyncio.sleep(0)
+            token = await gate.before_invoke()
+            assert token is not None
+            assert token.token in valid
+            completed += 1
 
         async def chaos():
+            # Each cap is reopened two steps later, so one account is always open.
             for i in range(20):
-                await asyncio.sleep(0.01)
-                acct = gate._accounts[i % 2]
+                await asyncio.sleep(0)
+                name = gate.account_names[i % 2]
                 if i % 3 == 0:
-                    gate._handle_cap_detected(
-                        f'cap {i}', datetime.now(UTC) + timedelta(hours=1), acct.token,
-                    )
+                    drive_to(gate, name, AccountPhase.CAPPED, resets_at=reset)
                 else:
-                    drive_to(gate, acct.name, AccountPhase.AVAILABLE)
-                    gate._open.set()
+                    drive_to(gate, name, AccountPhase.AVAILABLE)
 
         tasks = [asyncio.create_task(worker(i)) for i in range(100)]
         tasks.append(asyncio.create_task(chaos()))
 
-        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10.0)
-        # Most tasks should complete. Some may time out during all-capped windows.
-        assert completed + errors == 100
+        await asyncio.gather(*tasks)
+        assert completed == 100
 
     async def test_repeated_lock_acquisition_no_starvation(self):
         """30 iterations: repeated before_invoke calls don't starve any task.
@@ -945,10 +937,10 @@ class TestStressBeforeInvoke:
 
         for _ in range(30):
             tasks = [asyncio.create_task(call(i)) for i in range(10)]
-            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+            results = await asyncio.gather(*tasks)
             assert len(results) == 10
             # All tasks got the token
-            assert all(r[1] is not None and r[1].token == 'fake-token-acct' for r in results)
+            assert all(r[1] is not None and r[1].token == token_for('acct') for r in results)
 
 
 # ---------------------------------------------------------------------------
@@ -961,16 +953,18 @@ class TestConfirmAccountOkEdgeCases:
     """Edge cases in confirm_account_ok."""
 
     async def test_confirm_with_no_probe_in_flight_is_noop(self):
-        """confirm_account_ok when probe_in_flight=False: no state change."""
+        """confirm_account_ok on an account holding no probe claim: no edge."""
         gate = make_gate(['acct'])
-        acct = gate._accounts[0]
-        assert acct.probe_in_flight is False
+        lease = gate.try_lease()
+        assert lease is not None
+        before = snapshot_of(gate, 'acct')
+        assert before.phase is AccountPhase.AVAILABLE
 
-        gate._open.clear()
-        gate.confirm_account_ok(acct.token)
+        gate.confirm_account_ok(lease.token)
 
-        # Gate should not be set (probe_in_flight was False → no-op)
-        assert not gate._open.is_set()
+        # No transition: the snapshot is unchanged and the lease still current
+        assert snapshot_of(gate, 'acct') == before
+        assert gate.lease_is_current(lease)
 
     async def test_confirm_with_unknown_token_is_noop(self):
         """confirm_account_ok with an unknown token: no crash, no state change."""
@@ -980,7 +974,7 @@ class TestConfirmAccountOkEdgeCases:
         gate.confirm_account_ok('unknown-token')
 
         # Probe in flight not cleared (wrong token)
-        assert gate._accounts[0].probe_in_flight is True
+        assert gate.probe_in_flight_account_names == ('acct',)
 
     async def test_confirm_with_none_token_is_noop(self):
         """confirm_account_ok with None token: no crash."""
@@ -988,23 +982,27 @@ class TestConfirmAccountOkEdgeCases:
         drive_to(gate, 'acct', AccountPhase.PROBE_IN_FLIGHT)
 
         gate.confirm_account_ok(None)
-        assert gate._accounts[0].probe_in_flight is True
+        assert gate.probe_in_flight_account_names == ('acct',)
 
     async def test_double_confirm_is_safe(self):
         """confirm_account_ok called twice: second call is a no-op."""
         gate = make_gate(['acct'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBING)
+        drive_to(gate, 'acct', AccountPhase.PROBING)
 
         # Claim probe slot
-        await gate.before_invoke()
-        assert acct.probe_in_flight is True
+        claim = await gate.before_invoke()
+        assert claim is not None
+        assert gate.probe_in_flight_account_names == ('acct',)
 
-        gate.confirm_account_ok(acct.token)
-        assert acct.probe_in_flight is False
-        assert gate._open.is_set()
+        gate.confirm_account_ok(claim.token)
+        assert gate.probe_in_flight_account_names == ()
+        assert snapshot_of(gate, 'acct').phase is AccountPhase.AVAILABLE
+        assert not gate.is_paused
+        lease = gate.try_lease()
+        assert lease is not None
 
         # Second confirm — should be safe
-        gate.confirm_account_ok(acct.token)
-        assert acct.probe_in_flight is False
-        assert gate._open.is_set()
+        gate.confirm_account_ok(claim.token)
+        assert gate.probe_in_flight_account_names == ()
+        assert snapshot_of(gate, 'acct').phase is AccountPhase.AVAILABLE
+        assert gate.lease_is_current(lease), 'the second confirm took an edge'
