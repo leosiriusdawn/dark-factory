@@ -141,7 +141,8 @@ _CITING = f'see {PREFIX} for the dead repair'
 #: rather than imported, so a silent edit to the declaration fails this pin.
 _EXPECTED_EXEMPT = frozenset({
     'delete_memory', 'delete_episode', 'delete_entity', 'update_edge',
-    'reassign_edge', 'merge_entities', 'consolidate_memories', 'scan_memory_content',
+    'reassign_edge', 'merge_entities', 'split_entity', 'consolidate_memories',
+    'scan_memory_content',
 })
 
 #: update_task's passthrough-only metadata keys as exempt paths, spelled out
