@@ -54,7 +54,7 @@ ticket is still being curated and nothing on it changed.  It carries `ticket`
 |----------|---------|
 | `wait_timeout` | The wait expired; the row was re-read and is still open |
 | `wait_interrupted` | The waiter was woken while the row was still open (e.g. a server shutdown) |
-| `store_unavailable` | The ticket store was closing; after the restart the row reads `awaiting_curation` / `curation-replay: server_restart` and is replayed, not failed |
+| `store_unavailable` | The ticket store was closing; after the restart the row reads `awaiting_curation` and is replayed, not failed.  Its reason is `curation-replay: server_restart`, or its deferral reason (`curation-deferred: …`) if it was deferred before; past the replay bound it reads `failed` / `server_restart_retries_exhausted` |
 | the parked row's own reason | `awaiting_curation`: the curator could not judge it yet (e.g. `curation-deferred: all-accounts-capped`); the ticket janitor retries it until it is created, combined or refused |
 | `curation-replay: server_restart` or `curation-replay: worker_dead` | `awaiting_curation`: its curator worker was gone (a server restart, or a dead worker) before a verdict, so the ticket janitor replays it from its stored submission.  Call `resolve_ticket` again; never re-submit |
 
@@ -129,7 +129,7 @@ handling (skip / surface / record) and move on.
 |--------|---------|
 | `unknown_ticket` | Ticket id not found — never existed, or mistyped |
 | `ticket_store not configured` | The server has no ticket store; nothing can be filed |
-| `server_restart_retries_exhausted` | The ticket's worker was gone before a verdict at every attempt: orphaned `ORPHAN_REPLAY_LIMIT` + 1 times, the last by a restart.  Likely its own candidate kills the worker or the server; do not resubmit it unchanged |
+| `server_restart_retries_exhausted` | The ticket was still `pending` at `ORPHAN_REPLAY_LIMIT` + 1 orphanings, the last by a restart.  An orphaning counts even a ticket only queued behind the batch in flight, so either its candidate is killing the worker or the server, or the server was restart-looping for an unrelated cause: check for a restart storm before treating it as poisonous.  Do not resubmit it yourself; recovery is the [`escalation-watcher-auto` `ticket_failure` rule](../escalation-watcher-auto/SKILL.md#ticket_failure) (probe for an owner, then refile at most once per finding) |
 | `worker_dead_retries_exhausted` | As above, the last orphaning by a dead curator worker |
 | `worker_dead` (legacy) | The project's curator worker died with the ticket still pending, before dead-worker tickets were replayed |
 | `curator_failed` | The curator worker crashed while handling the ticket's batch |

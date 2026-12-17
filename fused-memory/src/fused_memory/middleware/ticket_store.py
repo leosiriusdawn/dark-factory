@@ -114,7 +114,13 @@ class OrphanCause(StrEnum):
 
 
 ORPHAN_REPLAY_LIMIT: Final = 3
-"""How many times recovery replays one orphaned ticket before failing it (4 curation attempts in all)."""
+"""How many times recovery replays one orphaned ticket before failing it, so it fails at the 4th orphaning.
+
+An orphaning counts every ``pending`` row of the scope, including one only
+queued behind the in-flight batch whose curation never started, so an
+exhausted ticket is not proof its own candidate kills the worker: a restart
+storm with an unrelated cause exhausts innocent queued tickets the same way.
+"""
 
 
 class ResolveReason(StrEnum):
