@@ -389,3 +389,104 @@ def test_each_project_root_is_one_section_keyed_by_its_project_id(tmp_path, caps
     assert report['projects']['second_proj']['root'] == str(second)
     assert report['projects']['first_proj']['producers']['combine_item_fields']['producer_records'] == 0
     assert report['projects']['second_proj']['producers']['combine_item_fields']['producer_records'] == 1
+
+
+# --- markdown helpers -------------------------------------------------------------------
+
+
+def _section(text: str, project_id: str, title: str) -> str:
+    """The text of the ``### <title>...`` section under the ``## <project_id>`` heading."""
+    project = text.split(f'\n## {project_id}\n', 1)[1].split('\n## ', 1)[0]
+    return next(section for section in project.split('\n### ')[1:] if section.startswith(title))
+
+
+def _tables(section: str) -> list[list[dict[str, str]]]:
+    """Every markdown table in *section*, each a list of header -> cell rows."""
+    tables: list[list[dict[str, str]]] = []
+    lines = section.splitlines()
+    index = 0
+    while index < len(lines):
+        if lines[index].startswith('|') and index + 1 < len(lines) and lines[index + 1].startswith('|---'):
+            header = [cell.strip() for cell in lines[index].strip('|').split('|')]
+            rows = []
+            index += 2
+            while index < len(lines) and lines[index].startswith('|'):
+                rows.append(dict(zip(header, (cell.strip() for cell in lines[index].strip('|').split('|')), strict=True)))
+                index += 1
+            tables.append(rows)
+        else:
+            index += 1
+    return tables
+
+
+def _cell(rows: Sequence[Mapping[str, str]], column_part: str) -> str:
+    """The one cell of a one-row table whose header contains *column_part*."""
+    (row,) = rows
+    (value,) = [cell for header, cell in row.items() if column_part in header]
+    return value
+
+
+# --- the bundle series (β) --------------------------------------------------------------
+
+
+def _bundle_root(base: Path) -> Path:
+    return _make_root(base, tasks=[
+        _task(1, metadata={'followup_items': _items(1, origin='1')}),
+        _task(2, metadata={'followup_items': _items(1, origin='2')}),
+        _task(3, created='2026-12-08T00:00:00Z', metadata={'followup_items': _items(2, origin='3')}),
+        _task(4, metadata={'followup_items': _items(3, origin='4')}),
+        _task(5, created=UNTIL - timedelta(seconds=1), metadata={'followup_items': _items(5, origin='5')}),
+        # Filed before --since, and exactly at --until: outside the window.
+        _task(6, created=BEFORE, metadata={'followup_items': _items(4, origin='6')}),
+        _task(7, created=UNTIL, metadata={'followup_items': _items(4, origin='7')}),
+        # No filing time.
+        _task(8, created=None, metadata={'followup_items': _items(2, origin='8')}),
+        # Undecodable: not a list, and an item missing its fields.
+        _task(9, metadata={'followup_items': 'not a list'}),
+        _task(10, metadata={'followup_items': [{'key': 'k10'}]}),
+        # An empty list is no bundle; an ordinary task is none either.
+        _task(11, metadata={'followup_items': []}),
+        _task(12),
+    ])
+
+
+def test_the_bundle_series_counts_bundles_and_items_filed_in_the_window(tmp_path, capsys):
+    root = _bundle_root(tmp_path)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['bundles']
+
+    assert series['state'] == MEASURED
+    assert series['figures'] == {
+        'filed': 5,
+        'items_filed': 12,
+        'items_per_bundle_p50': 2,
+        'items_per_bundle_p90': 5,
+        'filing_time_unknown': 1,
+        'undecodable': 2,
+    }
+
+
+def test_the_bundle_series_renders_its_quantiles(tmp_path, capsys):
+    root = _bundle_root(tmp_path)
+
+    section = _section(_text(capsys, [root], tmp_path / 'combine_audit.jsonl'), 'proj', 'Bundles filed')
+
+    (table,) = _tables(section)
+    assert _cell(table, 'p50') == '2'
+    assert _cell(table, 'p90') == '5'
+
+
+def test_bundles_filed_only_before_the_window_are_a_measured_zero(tmp_path, capsys):
+    root = _every_producer_wrote_before_the_window(tmp_path)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['bundles']
+
+    assert series['state'] == MEASURED
+    assert series['figures'] == {
+        'filed': 0,
+        'items_filed': 0,
+        'items_per_bundle_p50': None,
+        'items_per_bundle_p90': None,
+        'filing_time_unknown': 0,
+        'undecodable': 0,
+    }
