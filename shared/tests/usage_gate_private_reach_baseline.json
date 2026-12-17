@@ -16,7 +16,7 @@
     "orchestrator/tests/_orch_helpers.py": 15,
     "orchestrator/tests/test_reify_multi_account.py": 22,
     "orchestrator/tests/test_scope_capacity_gate_integration.py": 2,
-    "orchestrator/tests/test_usage_gate.py": 160,
+    "orchestrator/tests/test_usage_gate.py": 72,
     "shared/tests/_usage_gate_test_helpers.py": 1,
     "shared/tests/test_cap_retry.py": 28,
     "shared/tests/test_cap_retry_attempt_verdict.py": 1,
