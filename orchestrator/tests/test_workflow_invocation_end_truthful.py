@@ -77,6 +77,9 @@ def _make_workflow(
     cfg.steward_completion_timeout = 300.0
     cfg.timeouts.working_idle_secs = _WORKING_IDLE_SECS_SENTINEL
     cfg.invocation_timeout = _INVOCATION_TIMEOUT_SENTINEL
+    # _invoke reads the absolute cap per role (task 5372); answer it from the
+    # same sentinel only for the role these tests dispatch.
+    cfg.absolute_cap_secs.side_effect = {IMPLEMENTER.name: _INVOCATION_TIMEOUT_SENTINEL}.__getitem__
     # Numeric ceilings: _invoke compares a failed run's cost/turns against
     # them (classify_cap_kill), which a MagicMock ceiling cannot support.
     cfg.budgets.implementer = _BUDGET_CEILING

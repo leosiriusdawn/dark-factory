@@ -17034,8 +17034,9 @@ class TaskWorkflow:
                     # absolute cap.  _invoke is the SHARED chokepoint for every role,
                     # so this engages uniformly; safe by construction since the
                     # extended idle bound is always >= the old per-role ceiling.
+                    # The absolute cap is per role (OrchestratorConfig.absolute_cap_secs).
                     working_idle_secs=timeouts_cfg.working_idle_secs,
-                    absolute_cap_secs=self.config.invocation_timeout,
+                    absolute_cap_secs=self.config.absolute_cap_secs(role.name),
                     # The watchdog ends a session whose required per-invocation
                     # MCP server failed to connect (task 14083); _invoke resumes it.
                     required_mcp_servers=required_session_servers(role),
