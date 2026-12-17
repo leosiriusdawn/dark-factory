@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """The weekly allowance-reserve report and the --state predicate, read-only over each project's runs.db.
 
-The contract is plans/allowance-reserve-by-account-prd.md §6.6-6.7. The script runs under the
-system interpreter with the standard library only, so it keeps its own copies of the producers'
-event names, the store path and the default calendar; scripts/tests/test_allowance_reserve_report.py
-pins every copy to its owner.
+The contract is plans/allowance-reserve-by-account-prd.md §6.6-6.7; reconciliation's reserve
+spend is counted on its own, from its served rows in the store it shares with the curator. The
+script runs under the system interpreter with the standard library only, so it keeps its own
+copies of the producers' event names, the store path, the default calendar and reconciliation's
+role; scripts/tests/test_allowance_reserve_report.py pins every copy to its owner.
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ RUNS_DB_RELPATH: Final = Path('data/orchestrator/runs.db')
 PROXY_LOG_RELPATH: Final = Path('.cli-proxy-api/auths/logs/main.log')
 WEEKLY_LIMIT_ESTIMATE_USD: Final = 2190
 ALLOWANCE_WEIGHTS: Final = {'claude-fable-5-1': 2}
-NOT_RECORDED: Final = ('reconciliation', 'the nightly census', 'evals')
+NOT_RECORDED: Final = ('the nightly census', 'evals')
+RECONCILIATION_ROLE: Final = 'reconciliation'
 AFTER_RESTART: Final = timedelta(hours=1)
 WEEKDAYS: Final = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 WEEK: Final = timedelta(days=7)
@@ -946,10 +948,16 @@ def render_spend_by_window(report: Report, week: Week) -> list[str]:
         cost=lambda row: row.cost_usd,
         counted=lambda row: row.returned,
     )
+    reconciliation = Tally()
+    for row in report.served(week):
+        if row.role == RECONCILIATION_ROLE:
+            reconciliation = reconciliation.add(row.cost_usd)
     return [
         *render_tallies(
             f'Protected window on {report.account} (reserve_served, by project / tier / kind / role):', served
         ),
+        f'Reconciliation on {report.account} in the protected window '
+        f'(reserve_served, role {RECONCILIATION_ROLE}): {reconciliation}',
         *render_tallies(f'Release window on {report.account} (invocations, by project):', released),
     ]
 
