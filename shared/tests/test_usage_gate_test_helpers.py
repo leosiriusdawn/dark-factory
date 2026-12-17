@@ -2,17 +2,21 @@
 
 Locks the runtime behaviour of the extracted usage-gate test helpers
 (``make_gate`` / ``make_mock_cost_store`` / ``set_scope_cap`` /
-``scripted_invoke`` / ``cap_result`` / ``ok_result`` / ``SCOPE``) so the
+``scripted_invoke`` / ``cap_result`` / ``cap_banner`` / ``ok_result`` /
+``SCOPE``) so the
 dedup refactor across the scope + cap-retry suites cannot silently drift
 their construction semantics. Runtime-behaviour assertions only.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+import pytest
 from _usage_gate_test_helpers import (
     SCOPE,
+    cap_banner,
     cap_result,
     make_gate,
     make_mock_cost_store,
@@ -23,6 +27,7 @@ from _usage_gate_test_helpers import (
 
 from shared.account_state import ScopeCap
 from shared.cli_result import AgentResult
+from shared.invocation_outcome import CapHit, InvocationOutcome, classify_invocation
 
 
 def test_make_gate_defaults_wait_for_reset_false_and_single_account():
@@ -75,3 +80,49 @@ def test_ok_result_shape():
     assert isinstance(r, AgentResult)
     assert r.success is True
     assert r.output == 'complete'
+
+
+# ── cap_banner: the kit's one owner of the test-side cap banner text ────────
+
+
+def _classified(stderr: str) -> InvocationOutcome:
+    """Classify *stderr* the way the gate's observe does (strict confirm)."""
+    return classify_invocation(
+        AgentResult(success=False, output='', stderr=stderr), strict_confirm=True,
+    )
+
+
+def test_cap_banner_without_a_reset_classifies_as_a_cap_with_no_reset():
+    outcome = _classified(cap_banner())
+    assert isinstance(outcome, CapHit)
+    assert outcome.resets_at is None
+
+
+def test_cap_banner_hours_out_classifies_as_a_cap_resetting_that_far_ahead():
+    resets_in = timedelta(hours=5)
+    before = datetime.now(UTC)
+    outcome = _classified(cap_banner(resets_in))
+    after = datetime.now(UTC)
+    assert isinstance(outcome, CapHit)
+    assert outcome.resets_at is not None
+    slack = timedelta(seconds=5)
+    assert before + resets_in - slack <= outcome.resets_at <= after + resets_in + slack
+
+
+def test_cap_banner_zero_classifies_as_an_already_due_cap():
+    outcome = _classified(cap_banner(timedelta(0)))
+    after = datetime.now(UTC)
+    assert isinstance(outcome, CapHit)
+    assert outcome.resets_at is not None
+    assert outcome.resets_at <= after
+
+
+@pytest.mark.parametrize(
+    'resets_in',
+    [timedelta(seconds=30), timedelta(minutes=-1)],
+    ids=['sub-minute', 'negative'],
+)
+def test_cap_banner_refuses_a_reset_no_banner_can_spell(resets_in):
+    with pytest.raises(ValueError) as raised:
+        cap_banner(resets_in)
+    assert repr(resets_in) in str(raised.value)
