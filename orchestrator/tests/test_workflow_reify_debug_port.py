@@ -57,15 +57,24 @@ async def _workflow(tmp_path: Path, **overrides) -> TaskWorkflow:
     return workflow
 
 
+def _agent_env(workflow: TaskWorkflow, role: AgentRole, *, lane_port: int | None = None) -> dict[str, str]:
+    """The env *role*'s session gets, with the lane's port set to *lane_port*.
+
+    The one place this file touches the workflow's internals.
+    """
+    if lane_port is not None:
+        workflow._reify_debug_port = lane_port
+    return workflow._build_agent_env(role) or {}
+
+
 @pytest.mark.usefixtures('code_default_config')
 class TestLaneDebugPortExport:
     @pytest.mark.parametrize('role', _ROLES, ids=_ROLE_IDS)
     @pytest.mark.asyncio
     async def test_every_role_receives_the_lane_port(self, tmp_path, role: AgentRole):
         workflow = await _workflow(tmp_path)
-        workflow._reify_debug_port = _LANE_PORT
 
-        env = workflow._build_agent_env(role) or {}
+        env = _agent_env(workflow, role, lane_port=_LANE_PORT)
 
         assert env.get('REIFY_DEBUG_PORT') == str(_LANE_PORT)
 
@@ -76,15 +85,14 @@ class TestLaneDebugPortExport:
         # to an unset variable.
         workflow = await _workflow(tmp_path)
 
-        env = workflow._build_agent_env(role) or {}
+        env = _agent_env(workflow, role)
 
         assert 'REIFY_DEBUG_PORT' not in env
 
     @pytest.mark.asyncio
     async def test_lane_port_outranks_env_overrides(self, tmp_path):
         workflow = await _workflow(tmp_path, env_overrides={'REIFY_DEBUG_PORT': '1'})
-        workflow._reify_debug_port = _LANE_PORT
 
-        env = workflow._build_agent_env(IMPLEMENTER) or {}
+        env = _agent_env(workflow, IMPLEMENTER, lane_port=_LANE_PORT)
 
         assert env.get('REIFY_DEBUG_PORT') == str(_LANE_PORT)
