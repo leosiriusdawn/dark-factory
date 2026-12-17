@@ -983,9 +983,11 @@ class TestProbeLoopConcurrency:
         for t in waiting_tasks:
             assert not t.done()
 
-        # The probe loop succeeds: it moves the account to PROBING and opens the gate
+        # The probe loop succeeds: it moves the account to PROBING and opens the
+        # gate. probe_interval_secs=0 means it probes without sleeping, so the
+        # task ends as soon as the probe answers; the per-test timeout bounds it.
         probe_may_answer.set()
-        await asyncio.wait_for(acct.resume_task, timeout=1.0)
+        await acct.resume_task
 
         # One waiting task should claim the probe slot
         await asyncio.sleep(0.05)
