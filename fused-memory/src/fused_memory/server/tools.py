@@ -10359,6 +10359,33 @@ def create_mcp_server(
             **claimant_kwargs,
         )
 
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def stamp_legacy_cancel_reason(
+        id: str,
+        project_root: str,
+        agent_id: str | None = None,
+        tag: str | None = None,
+    ) -> dict[str, Any]:
+        """Stamp a {kind: 'legacy'} cancel_reason on one cancelled task that has no reason record.
+
+        The operator's migration seam (scripts/migrate_cancel_reasons.py), not an authoring path: a cancel's reason is set by set_task_status. The server computes the record, naming the reason-ish keys the row already carries; a pre-gate free-text cancel_reason moves to x_cancel_reason in the same write.
+
+        Args:
+        - id: the task id. project_root: absolute path of the project root.
+        - agent_id: recorded as the record's stamped_by. tag: tag context (optional).
+
+        Reply: success, stamped, cancel_reason. stamped is False, and nothing is written, when the row already holds a record. Refused with legacy_cancel_reason_refused and reason_code not_cancelled or metadata_unreadable. See docs/task-authoring.md section 9.
+        """
+        if err := _reject_if_ticket_id('id', id):
+            return err
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        return await task_interceptor.stamp_legacy_cancel_reason(
+            id, _normalized, agent_id=agent_id, tag=tag,
+        )
+
     @mcp.tool(description=SUBMIT_TASK_DESCRIPTION)
     @mcp_tool_errors()
     async def submit_task(
@@ -11852,10 +11879,11 @@ def create_mcp_server(
                   adding, changing or dropping it is rejected with
                   ``error == 'done_provenance_via_update_task'``. The same
                   holds for ``declared_scope`` (refused with
-                  ``error == 'declared_scope_write_authority'``) and
-                  ``deferral`` (``error == 'deferral_write_authority'``): send
-                  each back exactly as read; every mode accepts an unchanged
-                  echo of either. It holds too for ``defects`` and
+                  ``error == 'declared_scope_write_authority'``),
+                  ``deferral`` (``error == 'deferral_write_authority'``) and
+                  ``cancel_reason`` (``error == 'cancel_reason_write_authority'``):
+                  send each back exactly as read; every mode accepts an
+                  unchanged echo of any of them. It holds too for ``defects`` and
                   ``defect_test_retirements``, refused with
                   ``error == 'defect_records_via_update_task'``:
                   after creation only ``declare_defect`` and

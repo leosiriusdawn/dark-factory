@@ -44,6 +44,7 @@ from shared.defects import (
 )
 from shared.dependency_cycle import cycle_closed_by_edge
 from shared.elision import elide_at_word
+from shared.legacy_cancel_reason import LegacyRestampRefusal, plan_legacy_stamp
 from shared.project_id import normalize_project_id
 from shared.project_layout import tasks_db
 from shared.sqlite_column_migration import add_column_if_missing
@@ -83,11 +84,13 @@ from fused_memory.backends.metadata_lookup import (
 from fused_memory.backends.task_backend_errors import (
     INVALID_TASK_ID,
     AppendUnsupportedFieldError,
+    CancelReasonWriteAuthorityError,
     DefectRecordsWriteAuthorityError,
     DeferralWriteAuthorityError,
     DependencyCycle,
     DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
+    LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
@@ -3661,8 +3664,10 @@ class SqliteTaskBackend:
         # keys, whose only writers are declare_defect / record_defect_outcome. The gate reads the RAW
         # metadata_mode because _resolve_metadata_mode can itself raise, and
         # resolving first would change which error a bad call surfaces.
-        # metadata.deferral has its own floor, _assert_deferral_unchanged,
-        # judged in-transaction against the stored row in every mode.
+        # The status-owned keys (metadata.deferral, metadata.cancel_reason;
+        # _STATUS_OWNED_REFUSALS) have their own floor,
+        # _assert_status_owned_keys_unchanged, judged in-transaction against
+        # the stored row in every mode; an unchanged echo passes.
         if status is not None:
             raise StatusWriteAuthorityError(task_id, status)
         parsed_metadata: dict | None = None
@@ -3878,7 +3883,7 @@ class SqliteTaskBackend:
                 # echoed-verbatim legacy field (e.g. a JSON-bool milestone,
                 # esc-4528-2) is tolerated rather than locking the row.
                 written_blob = coerce_task_metadata(new_metadata)
-                _assert_deferral_unchanged(
+                _assert_status_owned_keys_unchanged(
                     stored_blob, parsed_metadata, written_blob, task_id,
                 )
                 await self._validate_metadata_on_write(
@@ -4134,6 +4139,71 @@ class SqliteTaskBackend:
             'message': f'Stamped audit metadata for task {task_id}',
         }
 
+    async def stamp_legacy_cancel_reason(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        stamped_by: str | None,
+        stamped_at: datetime,
+        tag: str | None = None,
+    ) -> dict:
+        """Privileged, non-protocol restamp of a pre-gate cancelled row's legacy cancel_reason.
+
+        update_task's floor (:func:`_assert_status_owned_keys_unchanged`) refuses any
+        add, alteration or removal of ``metadata.cancel_reason``, so the migration
+        (scripts/migrate_cancel_reasons.py) stamps through this seam instead. It
+        computes the record server-side (shared.legacy_cancel_reason.plan_legacy_stamp),
+        so no caller chooses its contents, and judges the row in the same write unit
+        as the write: a row that is not cancelled, or whose metadata does not read,
+        raises :class:`LegacyCancelReasonRefusedError`; a row already holding a record
+        is answered ``stamped: False`` and nothing is written. Otherwise it merges the
+        legacy record and any free text moved aside.
+
+        Deliberately NOT declared on :class:`TaskBackendProtocol`, like
+        :meth:`stamp_audit_metadata`: reachable only from :class:`TaskInterceptor`.
+        """
+        await self.ensure_connected()
+        tag = tag or DEFAULT_TAG
+        tid = _parse_task_id(task_id)
+        async with self._write_unit(project_root) as conn:
+            cursor = await conn.execute(
+                'SELECT status, metadata FROM tasks WHERE tag = ? AND id = ?',
+                (tag, tid),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise TaskmasterError(
+                    'TASKMASTER_TOOL_ERROR',
+                    f'No tasks found for ID(s): {task_id}',
+                )
+            if row['status'] != TaskStatus.CANCELLED:
+                raise LegacyCancelReasonRefusedError(
+                    task_id, LegacyRestampRefusal.NOT_CANCELLED, row['status'],
+                )
+            stored = coerce_task_metadata(row['metadata'])
+            if stored is None:
+                raise LegacyCancelReasonRefusedError(
+                    task_id, LegacyRestampRefusal.METADATA_UNREADABLE, row['status'],
+                )
+            stamp = plan_legacy_stamp(stored)
+            if stamp is None:
+                return {'id': task_id, 'stamped': False, 'cancel_reason': stored[CANCEL_REASON_KEY]}
+            fields = stamp.fields(stamped_at=stamped_at, stamped_by=stamped_by)
+            # Merge onto the blob judged above, not the raw column: a second decode
+            # with other rules (an empty string reads as {} here but is corrupt to
+            # _merge_metadata) would answer an untyped error the refusal never names.
+            await conn.execute(
+                'UPDATE tasks SET metadata = ?, updated_at = ? WHERE tag = ? AND id = ?',
+                (json.dumps({**stored, **fields}), task_timestamp_now(), tag, tid),
+            )
+        return {
+            'id': task_id,
+            'stamped': True,
+            'cancel_reason': fields[CANCEL_REASON_KEY],
+            'moved': dict(stamp.moved),
+        }
+
     async def rewrite_audit_trail(
         self,
         task_id: str,
@@ -4153,7 +4223,8 @@ class SqliteTaskBackend:
         :func:`_assert_passthrough_only_keys` rule update_task applies, which
         carries the defect keys the same way),
         refuses any change to ``files`` (``candidate_key`` derives from them),
-        carries ``deferral`` through unchanged (:func:`_assert_deferral_unchanged`),
+        carries ``deferral`` and ``cancel_reason`` through unchanged
+        (:func:`_assert_status_owned_keys_unchanged`),
         and refuses a corrupt stored blob rather than repairing it.
 
         Deliberately NOT declared on :class:`TaskBackendProtocol`, like
@@ -4200,7 +4271,7 @@ class SqliteTaskBackend:
             _assert_passthrough_only_keys(row['metadata'], incoming, task_id)
             new_blob = carry_machine_authored_metadata(stored, incoming)
             new_metadata = json.dumps(new_blob)
-            _assert_deferral_unchanged(stored, incoming, new_blob, task_id)
+            _assert_status_owned_keys_unchanged(stored, incoming, new_blob, task_id)
             stored_files, new_files = _files_for_key(row['metadata']), _files_for_key(new_metadata)
             if stored_files != new_files:
                 raise ValueError(
@@ -4946,11 +5017,6 @@ def _assert_passthrough_only_keys(
             raise refusal(task_id)
 
 
-_STATUS_CLEARABLE_KEYS: frozenset[str] = (
-    frozenset({'deferral', CANCEL_REASON_KEY}) | GATE_EPISODE_STAMP_KEYS
-)
-
-
 def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:
     """*blob_json* with *keys* removed; returned unchanged when it is not a JSON object."""
     if not keys:
@@ -4964,32 +5030,70 @@ def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:
     return json.dumps({k: v for k, v in blob.items() if k not in keys})
 
 
-def _deferral_slice(blob: dict | None) -> object:
-    return blob.get('deferral', _ABSENT) if blob is not None else _ABSENT
+StatusOwnedRefusal = DeferralWriteAuthorityError | CancelReasonWriteAuthorityError
+"""A status-owned key's refusal; each carries ``to_error_dict`` for the wire."""
+
+_STATUS_OWNED_REFUSALS: Mapping[str, Callable[[str | None], StatusOwnedRefusal]] = MappingProxyType(
+    {
+        'deferral': DeferralWriteAuthorityError,
+        CANCEL_REASON_KEY: CancelReasonWriteAuthorityError,
+    }
+)
+"""Metadata keys only a status write adds, alters or removes, each with its refusal.
+
+set_task_status writes ``deferral`` entering ``deferred`` (plans/deferral-flip-condition-prd.md
+decision 3) and ``cancel_reason`` entering ``cancelled`` (task 14074; the task-8264 amendment of
+plans/cancel-with-children-prd.md); leaving the status clears it. Unlike
+:data:`_PASSTHROUGH_ONLY_REFUSALS`, an unchanged echo passes in every mode, so read-modify-write
+callers that carry the whole blob keep working.
+"""
+
+STATUS_OWNED_METADATA_KEYS: frozenset[str] = frozenset(_STATUS_OWNED_REFUSALS)
+"""The key names of :data:`_STATUS_OWNED_REFUSALS`, for callers outside this backend."""
+
+_STATUS_CLEARABLE_KEYS: frozenset[str] = STATUS_OWNED_METADATA_KEYS | GATE_EPISODE_STAMP_KEYS
+"""Keys a status exit may clear: every status-owned key, plus the gate episode stamps."""
 
 
-def _assert_deferral_unchanged(
+def _key_slice(blob: dict | None, key: str) -> object:
+    return blob.get(key, _ABSENT) if blob is not None else _ABSENT
+
+
+def _assert_status_owned_keys_unchanged(
     stored: dict | None, incoming: dict | None, new: dict | None, task_id: str,
 ) -> None:
-    """Refuse a metadata write that would add, alter or remove ``metadata.deferral``.
+    """Refuse a metadata write that would add, alter or remove a status-owned key.
 
-    The status choke point is the record's only writer
-    (plans/deferral-flip-condition-prd.md decision 3). Judged inside the
-    caller's transaction against the STORED row, in every metadata mode:
-    a ``deferral`` the payload carries must equal the stored value (additive's
-    OLD-wins merge would otherwise drop an alteration silently), and the blob
-    about to be written must carry exactly the stored record (a replace that
-    omits it would otherwise remove it). *stored* and *new* are the decoded
-    blobs, as for :func:`_keys_changed_by_write`. Identity is
-    :func:`_json_identical`; an unreadable or absent stored blob holds no
-    record.
+    Judged inside the caller's transaction against the STORED row, in every
+    metadata mode, per key of :data:`_STATUS_OWNED_REFUSALS`: a value the
+    payload carries must equal the stored value (additive's OLD-wins merge
+    would otherwise drop an alteration silently), and the blob about to be
+    written must carry exactly the stored value (a replace that omits it would
+    otherwise remove it). *stored* and *new* are the decoded blobs, as for
+    :func:`_keys_changed_by_write`. Identity is :func:`_json_identical`; an
+    unreadable or absent stored blob holds no value.
     """
-    stored_deferral = _deferral_slice(stored)
-    carried = incoming.get('deferral', _ABSENT) if incoming is not None else _ABSENT
-    if carried is not _ABSENT and not _json_identical(carried, stored_deferral):
-        raise DeferralWriteAuthorityError(task_id)
-    if not _json_identical(_deferral_slice(new), stored_deferral):
-        raise DeferralWriteAuthorityError(task_id)
+    for key, refusal in _STATUS_OWNED_REFUSALS.items():
+        stored_value = _key_slice(stored, key)
+        carried = _key_slice(incoming, key)
+        if carried is not _ABSENT and not _json_identical(carried, stored_value):
+            raise refusal(task_id)
+        if not _json_identical(_key_slice(new, key), stored_value):
+            raise refusal(task_id)
+
+
+def status_owned_creation_refusal(incoming: Mapping[str, Any] | None) -> StatusOwnedRefusal | None:
+    """The refusal of a new task whose metadata carries a status-owned key, or None.
+
+    A task is born without any :data:`_STATUS_OWNED_REFUSALS` key: only a later
+    status write stamps one, so submit_task refuses the first key it finds.
+    """
+    if incoming is None:
+        return None
+    for key, refusal in _STATUS_OWNED_REFUSALS.items():
+        if key in incoming:
+            return refusal(None)
+    return None
 
 
 def _merge_metadata(

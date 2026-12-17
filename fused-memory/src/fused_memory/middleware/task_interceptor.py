@@ -54,8 +54,12 @@ from fused_memory.backends.defect_records import (
 )
 from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
-from fused_memory.backends.sqlite_task_backend import task_timestamp_now
+from fused_memory.backends.sqlite_task_backend import (
+    status_owned_creation_refusal,
+    task_timestamp_now,
+)
 from fused_memory.backends.task_backend_errors import (
+    CancelReasonWriteAuthorityError,
     DeclaredScopeWriteAuthorityError,
     DefectRecordsWriteAuthorityError,
     DeferralWriteAuthorityError,
@@ -64,6 +68,7 @@ from fused_memory.backends.task_backend_errors import (
     DuplicateCandidateKeyError,
     FollowupItemsRefusedError,
     LeakedEnvelopeMarkupError,
+    LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     StatusWriteAuthorityError,
 )
@@ -2977,6 +2982,39 @@ class TaskInterceptor:
             task_id=task_id, project_root=project_root, tag=tag, **claimant_kwargs,
         )
 
+    async def stamp_legacy_cancel_reason(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        agent_id: str | None,
+        tag: str | None = None,
+    ) -> dict:
+        """Stamp a legacy cancel_reason on a pre-gate cancelled row: the migration's seam.
+
+        Thin delegate to the backend's privileged ``stamp_legacy_cancel_reason``
+        (task 14074), journalled, under the project write lock so it orders with
+        set_task_status's read-plan-write: a reopen read before the stamp cannot
+        leave a live row holding a legacy record. No backlog gate and no event:
+        the row's status does not change. A refusal returns its error dict.
+        """
+        tm = await self._ensure_taskmaster()
+        async with self._write_lock(resolve_project_id(project_root)):
+            try:
+                result = await self._journal_around(
+                    'stamp_legacy_cancel_reason',
+                    project_root,
+                    {'task_id': task_id},
+                    tm.stamp_legacy_cancel_reason(  # type: ignore[attr-defined]  # debt: task 9251
+                        task_id, project_root,
+                        stamped_by=agent_id, stamped_at=datetime.now(UTC), tag=tag,
+                    ),
+                    agent_id=agent_id,
+                )
+            except LegacyCancelReasonRefusedError as e:
+                return e.to_error_dict()
+        return {'success': True, **result}
+
     # ── Curator helpers ────────────────────────────────────────────────
 
     async def curator(self) -> TaskCurator | None:
@@ -4866,8 +4904,8 @@ class TaskInterceptor:
 
         metadata = kwargs.pop('metadata', None)
         incoming_metadata = coerce_task_metadata(metadata)
-        if 'deferral' in (incoming_metadata or {}):
-            return DeferralWriteAuthorityError(None).to_error_dict()
+        if (refusal := status_owned_creation_refusal(incoming_metadata)) is not None:
+            return refusal.to_error_dict()
         if (violation := stamp_violation({}, incoming_metadata or {}, replace=False)) is not None:
             return DeclaredScopeWriteAuthorityError(None, violation).to_error_dict()
         # Before the planning_mode split, so both creation paths refuse
@@ -6619,7 +6657,9 @@ class TaskInterceptor:
            ``{'success': False, 'error': 'status_via_update_task' | 'done_provenance_via_update_task',
            'task_id': …, …}`` shape defined in ``task_backend_errors.py`` (task C2).
            Any add, alter or removal of ``metadata.deferral`` raises
-           ``DeferralWriteAuthorityError``, returned the same way, and so does
+           ``DeferralWriteAuthorityError``, and of ``metadata.cancel_reason``
+           ``CancelReasonWriteAuthorityError`` (an unchanged echo of either
+           passes), returned the same way, and so does
            any add, change or removal of ``metadata.defects`` /
            ``metadata.defect_test_retirements`` (the same carry-verbatim rule as
            ``done_provenance``): :class:`~fused_memory.backends.task_backend_errors.DefectRecordsWriteAuthorityError`,
@@ -6852,6 +6892,7 @@ class TaskInterceptor:
                 DoneProvenanceWriteAuthorityError,
                 DefectRecordsWriteAuthorityError,
                 DeferralWriteAuthorityError,
+                CancelReasonWriteAuthorityError,
                 MetadataNotAnObjectError,
                 DependencyCycle,
             ) as e:

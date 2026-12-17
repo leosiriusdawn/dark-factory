@@ -201,6 +201,8 @@ DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES = [
     'mcp__fused-memory__clear_task_priority_override',
     'mcp__fused-memory__reorder_pin_queue',
     'mcp__fused-memory__request_park_eviction',
+    # The operator's legacy-restamp migration seam, never a reconciliation write.
+    'mcp__fused-memory__stamp_legacy_cancel_reason',
 ]
 
 # Consolidation PROPOSALS (disallowed in Stage 2 and Stage 3 — task 5239, PRD

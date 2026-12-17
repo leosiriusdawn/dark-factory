@@ -2493,7 +2493,10 @@ project's store, where a bare id names a different task.
 task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
 (`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
 enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
-the `legacy` kind on cancelled rows filed before the gate. A stored
+the `legacy` kind on cancelled rows filed before the gate through the
+`stamp_legacy_cancel_reason` seam. `update_task` and `submit_task` refuse any
+add, alter or removal with `cancel_reason_write_authority`; an unchanged echo
+of the stored value passes (task 14074). A stored
 `cancel_reason` that is not a record (pre-gate free text, or any other value,
 kept as its JSON) moves aside in the write that stamps a record, whether the
 migration's or a later cancel's: to `x_cancel_reason`, or, when that already
@@ -3343,15 +3346,18 @@ The kinds:
   `target` (a live task, not one of the ids being cancelled).
 - `wont_fix`, `false_positive`, `moot`: no `target`.
 - Every kind takes an optional `note` (at most 500 characters).
-- `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
-  at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
-  sending it is refused. A free-text `cancel_reason` on such a row moves to
+- `legacy` is written only through the `stamp_legacy_cancel_reason` seam
+  that `scripts/migrate_cancel_reasons.py` drives, on an already-cancelled
+  row with no record, pointing at the old reason keys it carries
+  (`legacy_keys`); a caller sending it is refused. A free-text `cancel_reason` on such a row moves to
   `x_cancel_reason` (or the next free `x_cancel_reason_<n>`), which
   `legacy_keys` then names (§8).
 
 A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
 `field` and `value`; a missing one, while required, is refused
-`cancel_reason_required`. Both carry `accepted_kinds` and write nothing. A
+`cancel_reason_required`. Both carry `accepted_kinds` and write nothing.
+`update_task` or `submit_task` touching the stored value is refused
+`cancel_reason_write_authority`. A
 landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
 `stamped_by`) and echoed as `cancel_reason`: no echo means none was written.
 Reopening a cancelled task clears a stamped record; a pre-gate free-text
@@ -3677,14 +3683,14 @@ were prose.
   `execution_class`). It keeps the stored `pending_since` and
   `pending_since_backfilled` whatever the blob carries, since no caller may
   write or remove them (§8).
-- Four keys are the exception: a `replace` must carry `done_provenance`,
-  `defects` and `defect_test_retirements` (§8) and `deferral` (§9
-  "Deferring a task") exactly as stored, present if stored and absent if
-  not; a stored blob that is corrupt or not a JSON object counts as
-  storing none of them. Otherwise the call is refused and nothing is
-  written. Send those keys back exactly as you read them
-  (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
-  `sqlite_task_backend.py::_assert_deferral_unchanged`).
+- Five keys are the exception: a `replace` must carry `done_provenance`,
+  `defects` and `defect_test_retirements` (§8), `deferral` (§9
+  "Deferring a task") and `cancel_reason` (§9 "Retiring a task") exactly
+  as stored, present if stored and absent if not; a stored blob that is
+  corrupt or not a JSON object counts as storing none of them. Otherwise
+  the call is refused and nothing is written. Send those keys back exactly
+  as you read them (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
+  `sqlite_task_backend.py::_assert_status_owned_keys_unchanged`).
 - `title`, `description` and `priority` are replace-only. Combining any of
   them with `append=True` is refused with `AppendUnsupportedFieldError`
   (task 4039), and nothing is written. `append=True` concatenates onto
