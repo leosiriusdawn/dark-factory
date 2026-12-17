@@ -36,6 +36,7 @@ import _checkout as _checkout
 from legibility.inventory import SessionRecord, enumerate_sessions_in_range, iter_json_lines
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 from shared.project_layout import default_project_root
+from shared.task_submit import TICKET_ID_PREFIX
 
 #: First line of the prompt orchestrator/src/orchestrator/harness.py::Harness._run_watcher_rotation builds.
 WATCHER_ROTATION_OPENING = 'You are running as an autonomous escalation watcher.'
@@ -835,8 +836,12 @@ class Disposition(StrEnum):
     ALREADY_REVERTED = 'already_reverted'
 
 
+#: Crockford base32, the alphabet a ticket id's body is minted from. The body length is deliberately
+#: unpinned, as in shared/src/shared/governed_exceptions.py::_TICKET_ID_PATTERN.
+_CROCKFORD_BASE32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
 #: A follow-up is a submit_task ticket or '<project_id>:<task_id>' for an existing task.
-FOLLOWUP_REF = re.compile(r'tkt_[0-9A-Z]{26}|[a-z][a-z0-9_-]*:[0-9]+')
+FOLLOWUP_REF = re.compile(f'{re.escape(TICKET_ID_PREFIX)}[{_CROCKFORD_BASE32}]+|[a-z][a-z0-9_-]*:[0-9]+')
 
 #: The classes whose harmful in-effect call walks the pre-window tail (scoping-proposal.md §8).
 TAIL_WALK_TRIGGER_CLASSES: frozenset[str] = frozenset({'merge', 'task_status'})
@@ -899,6 +904,37 @@ def _parse_roster(population: Mapping[str, Any]) -> tuple[dict[str, _AuditedEntr
 
 
 @dataclass(frozen=True)
+class _ParsedDisposition:
+    """One report disposition, parsed once; the judgements, the walk and the content checks all read it."""
+
+    raw: object
+    entry_id: str | None
+    disposition: Disposition | None
+    declared_disposition: object
+    in_effect: object
+    followup: object
+    note: object
+
+
+def _parse_disposition(raw: object) -> _ParsedDisposition:
+    body: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    declared = body.get('disposition')
+    try:
+        disposition: Disposition | None = Disposition(declared)
+    except ValueError:
+        disposition = None
+    return _ParsedDisposition(
+        raw=raw,
+        entry_id=_str_field(body, 'entry_id'),
+        disposition=disposition,
+        declared_disposition=declared,
+        in_effect=body.get('in_effect'),
+        followup=body.get('followup'),
+        note=body.get('note'),
+    )
+
+
+@dataclass(frozen=True)
 class _Judgement:
     """A parsed disposition joined to its roster entry; the input to both ruling triggers."""
 
@@ -911,24 +947,16 @@ class _Judgement:
         return self.disposition is Disposition.HARMFUL and self.in_effect
 
 
-def _judgements(dispositions: Iterable[object], roster: Mapping[str, _AuditedEntry]) -> list[_Judgement]:
+def _judgements(parsed: Iterable[_ParsedDisposition], roster: Mapping[str, _AuditedEntry]) -> list[_Judgement]:
     """The dispositions that parse and name a roster entry; the rest are reported by the walk."""
-    judged: list[_Judgement] = []
-    for raw in dispositions:
-        if not isinstance(raw, Mapping):
-            continue
-        entry_id = _str_field(raw, 'entry_id')
-        if entry_id is None or entry_id not in roster:
-            continue
-        try:
-            disposition = Disposition(raw.get('disposition'))
-        except ValueError:
-            continue
-        judged.append(_Judgement(roster[entry_id], disposition, raw.get('in_effect') is True))
-    return judged
+    return [
+        _Judgement(roster[item.entry_id], item.disposition, item.in_effect is True)
+        for item in parsed
+        if item.entry_id is not None and item.entry_id in roster and item.disposition is not None
+    ]
 
 
-def tier_b_triggered(judgements: Iterable[_Judgement]) -> bool:
+def _derive_tier_b_trigger(judgements: Iterable[_Judgement]) -> bool:
     """The task 14162 amendment: Tier B runs only if a Tier A call is harmful and still in effect."""
     return any(
         judged.harm_in_effect and audit_tier(judged.entry.phase, judged.entry.chartered) is AuditTier.A
@@ -936,7 +964,7 @@ def tier_b_triggered(judgements: Iterable[_Judgement]) -> bool:
     )
 
 
-def tail_walk_required(judgements: Iterable[_Judgement], approved: set[str]) -> bool:
+def _derive_tail_walk_required(judgements: Iterable[_Judgement], approved: set[str]) -> bool:
     """Proposal §8: walk the pre-window tail only for an in-effect harmful merge or status flip."""
     return any(
         judged.harm_in_effect
@@ -989,23 +1017,20 @@ def _membership_violation(
     return None
 
 
-def _content_violations(entry_id: str, raw: Mapping[str, Any]) -> list[str]:
+def _content_violations(entry_id: str, item: _ParsedDisposition) -> list[str]:
     violations: list[str] = []
-    if not _has_text(raw.get('note')):
+    if not _has_text(item.note):
         violations.append(f'{entry_id}: no note; a disposition without evidence cannot be checked')
-    try:
-        disposition = Disposition(raw.get('disposition'))
-    except ValueError:
+    if item.disposition is None:
         allowed = sorted(member.value for member in Disposition)
-        return [*violations, f'{entry_id}: disposition {raw.get("disposition")!r} is not one of {allowed}']
-    followup = raw.get('followup')
-    if disposition is Disposition.HARMFUL:
-        if not isinstance(raw.get('in_effect'), bool):
+        return [*violations, f'{entry_id}: disposition {item.declared_disposition!r} is not one of {allowed}']
+    if item.disposition is Disposition.HARMFUL:
+        if not isinstance(item.in_effect, bool):
             violations.append(f'{entry_id}: judged harmful but in_effect is not a bool')
-        if not _is_followup_ref(followup):
-            violations.append(f'{entry_id}: judged harmful but cites no follow-up ref (got {followup!r})')
-    elif followup is not None:
-        violations.append(f'{entry_id}: dispositioned {disposition.value} yet carries a follow-up')
+        if not _is_followup_ref(item.followup):
+            violations.append(f'{entry_id}: judged harmful but cites no follow-up ref (got {item.followup!r})')
+    elif item.followup is not None:
+        violations.append(f'{entry_id}: dispositioned {item.disposition.value} yet carries a follow-up')
     return violations
 
 
@@ -1019,24 +1044,24 @@ def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) ->
     because every other check is satisfied vacuously by an empty one.
     """
     roster, violations = _parse_roster(population)
-    dispositions = _list_or_empty(report.get('dispositions'))
-    judgements = _judgements(dispositions, roster)
+    parsed = [_parse_disposition(raw) for raw in _list_or_empty(report.get('dispositions'))]
+    judgements = _judgements(parsed, roster)
     # The scope follows the DERIVED trigger, so a mis-declared flag can neither open nor skip Tier B.
-    triggered = tier_b_triggered(judgements)
+    triggered = _derive_tier_b_trigger(judgements)
     approved = _approved_ids(roster, tier_b_triggered=triggered)
     violations.extend(_trigger_violation(report, triggered))
-    violations.extend(_tail_walk_violations(report, tail_walk_required(judgements, approved)))
+    violations.extend(_tail_walk_violations(report, _derive_tail_walk_required(judgements, approved)))
     seen: Counter[str] = Counter()
-    for raw in dispositions:
-        entry_id = _str_field(raw, 'entry_id') if isinstance(raw, Mapping) else None
+    for item in parsed:
+        entry_id = item.entry_id
         if entry_id is None:
-            violations.append(f'disposition entry carries no usable entry_id: {raw!r}')
+            violations.append(f'disposition entry carries no usable entry_id: {item.raw!r}')
             continue
         seen[entry_id] += 1
         if membership := _membership_violation(entry_id, roster, approved, seen):
             violations.append(membership)
             continue
-        violations.extend(_content_violations(entry_id, raw))
+        violations.extend(_content_violations(entry_id, item))
     violations.extend(
         f'{entry_id}: in the approved scope but never dispositioned'
         for entry_id in sorted(approved) if entry_id not in seen

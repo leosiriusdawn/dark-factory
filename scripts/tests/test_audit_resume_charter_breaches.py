@@ -850,7 +850,9 @@ class TestValidateReportCompleteness:
         report = _report(bare, _disposition(A_MEMORY))
         assert _violations_naming(arc.validate_report(report, _small_population()), A_MERGE)
 
-    @pytest.mark.parametrize('followup', [None, '', '  ', 'TBD', 'tkt_short', 'reify:', 'reify#5933'])
+    @pytest.mark.parametrize(
+        'followup', [None, '', '  ', 'TBD', 'tkt_short', 'tkt_', 'tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3U', 'reify:', 'reify#5933']
+    )
     def test_a_harmful_entry_without_a_followup_ref_is_a_violation(self, followup: str | None) -> None:
         harmful = _disposition(A_MEMORY, 'harmful', followup=followup)
         if followup is None:
@@ -858,7 +860,9 @@ class TestValidateReportCompleteness:
         report = _report(_disposition(A_MERGE), harmful)
         assert _violations_naming(arc.validate_report(report, _small_population()), A_MEMORY)
 
-    @pytest.mark.parametrize('followup', ['tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3A', 'reify:5933', 'dark_factory:3180'])
+    @pytest.mark.parametrize(
+        'followup', ['tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3A', 'tkt_01KQ', 'reify:5933', 'dark_factory:3180']
+    )
     def test_a_harmful_entry_citing_a_followup_ref_is_clean(self, followup: str) -> None:
         report = _report(_disposition(A_MERGE), _disposition(A_MEMORY, 'harmful', followup=followup))
         assert arc.validate_report(report, _small_population()) == []
