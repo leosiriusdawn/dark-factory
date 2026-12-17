@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 
 import orchestrator.agents.invoke as inv_mod
 from orchestrator.mcp_connect_limit import (
@@ -72,7 +73,7 @@ async def _delegate_env(tmp_path: Path, env_overrides: dict[str, str] | None) ->
             cwd=tmp_path,
             model='claude-opus-4-5',
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             allowed_tools=None,
             disallowed_tools=None,
             mcp_config=None,

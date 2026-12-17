@@ -32,10 +32,13 @@ if TYPE_CHECKING:
         connect_daemon,
     )
     from shared.claude_argv import (
+        INVOCATION_COST_FLOOR_USD,
+        InvocationBudgetBelowFloor,
         apply_spawn_env,
         build_claude_argv,
         claude_binary_spec,
         no_mcp_servers_config,
+        require_budget_at_floor,
         require_non_blank_prompt,
         resolve_claude_binary,
     )
@@ -130,10 +133,13 @@ _SYMBOL_MODULE: dict[str, str] = {
     'apply_wal_pragmas': 'async_sqlite_base',
     'connect_daemon': 'async_sqlite_base',
     # shared.claude_argv
+    'INVOCATION_COST_FLOOR_USD': 'claude_argv',
+    'InvocationBudgetBelowFloor': 'claude_argv',
     'apply_spawn_env': 'claude_argv',
     'build_claude_argv': 'claude_argv',
     'claude_binary_spec': 'claude_argv',
     'no_mcp_servers_config': 'claude_argv',
+    'require_budget_at_floor': 'claude_argv',
     'require_non_blank_prompt': 'claude_argv',
     'resolve_claude_binary': 'claude_argv',
     # shared.cli_invoke
@@ -277,6 +283,8 @@ __all__ = [
     'PromptBuilder',
     'AllAccountsCappedException',
     'TranscriptEvidence',
+    'INVOCATION_COST_FLOOR_USD',
+    'InvocationBudgetBelowFloor',
     'apply_spawn_env',
     'build_claude_argv',
     'build_failure_message',
@@ -297,6 +305,7 @@ __all__ = [
     'is_zero_output_timeout',
     'no_mcp_servers_config',
     'read_transcript_records',
+    'require_budget_at_floor',
     'require_non_blank_prompt',
     'resolve_claude_binary',
     'resumable_progress_for_session',

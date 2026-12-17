@@ -7,7 +7,7 @@ import logging
 import os
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
@@ -16,10 +16,13 @@ from shared.sysprompt_digest import SYSPROMPT_ENCODING
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'INVOCATION_COST_FLOOR_USD',
+    'InvocationBudgetBelowFloor',
     'apply_spawn_env',
     'build_claude_argv',
     'claude_binary_spec',
     'no_mcp_servers_config',
+    'require_budget_at_floor',
     'require_non_blank_prompt',
     'resolve_claude_binary',
 ]
@@ -173,6 +176,38 @@ def require_non_blank_prompt(
         raise ValueError(message)
 
 
+#: The lowest ``max_budget_usd`` any Claude CLI invocation may carry.  Basis:
+#: plans/review-all-s20-cli-invocation-and-usage-gate-prd.md, D14.  The
+#: usage-gate probe builds its own argv and is exempt by construction.
+INVOCATION_COST_FLOOR_USD: Final[float] = 0.25
+
+
+class InvocationBudgetBelowFloor(ValueError):
+    """A Claude CLI invocation was given a budget below ``INVOCATION_COST_FLOOR_USD``."""
+
+    def __init__(
+        self, budget_usd: float, model: str, floor_usd: float = INVOCATION_COST_FLOOR_USD,
+    ) -> None:
+        self.floor_usd = floor_usd
+        self.budget_usd = budget_usd
+        self.model = model
+        super().__init__(
+            f'max_budget_usd={budget_usd} for model {model!r} is below the invocation cost '
+            f'floor of {floor_usd} USD (INVOCATION_COST_FLOOR_USD): the claude CLI would end '
+            f'such a call with error_max_budget_usd before it did useful work'
+        )
+
+
+def require_budget_at_floor(budget_usd: float, *, model: str) -> None:
+    """Raise ``InvocationBudgetBelowFloor`` unless *budget_usd* is at least the floor.
+
+    The floor invariant's one definition: every enforcement point calls this
+    rather than comparing against the constant.  NaN is refused too.
+    """
+    if not (budget_usd >= INVOCATION_COST_FLOOR_USD):
+        raise InvocationBudgetBelowFloor(budget_usd, model)
+
+
 def build_claude_argv(
     *,
     model: str,
@@ -243,7 +278,11 @@ def build_claude_argv(
     On exception (e.g. a non-serializable ``mcp_config``), any temp files
     already created during this call are unlinked before the exception
     propagates — callers never need to clean up after a raised call.
+
+    A ``max_budget_usd`` below ``INVOCATION_COST_FLOOR_USD`` raises
+    ``InvocationBudgetBelowFloor`` before anything is built.
     """
+    require_budget_at_floor(max_budget_usd, model=model)
     _check_available_tools(available_tools, disallowed_tools)
     _check_setting_sources(setting_sources)
     # argv[0] is RESOLVED here rather than left for the kernel to look up
