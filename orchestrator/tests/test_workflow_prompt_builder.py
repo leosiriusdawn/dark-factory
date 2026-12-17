@@ -484,9 +484,10 @@ class TestHintQueriesAreRelayedToPlanScopedBuilders:
             _fail_verification_once(wf)
             _attach_hints(wf, queries)
 
+        site = _PLAN_RENDERING_SITES['debugger']
         calls = await _render_calls(
-            tmp_path, briefing_method='build_debugger_prompt', arrange=arrange,
-            drive=lambda wf: wf._verify_debugfix_loop(), between_builds=lambda _a: None,
+            tmp_path, briefing_method=site.briefing_method, arrange=arrange,
+            drive=site.drive, between_builds=lambda _a: None,
         )
 
         assert calls
