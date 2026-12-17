@@ -37,6 +37,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_FILES_PER_MODULE_DEFAULT,
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
+    LANE_BOUND_SHARE,
 )
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
@@ -667,6 +668,8 @@ def verify_cache_report_cmd(
     test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
     under the same key, and which fall-back places tests reach; they file nothing.
     The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
+    It starts no work after LANE_BOUND_SHARE of git.offline_lane_run_timeout_secs from its start, and running out
+    while reading the tables pass is a failure to read.
     Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
     an unreachable task server or a filing already in progress is printed and exits 0.
 
@@ -681,6 +684,7 @@ def verify_cache_report_cmd(
     from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.run_budget import RunBudget
     from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
     from orchestrator.verify_cache.stage1_report import (
         EXIT_COULD_NOT_READ,
@@ -714,17 +718,19 @@ def verify_cache_report_cmd(
     except CheckoutRootError as exc:
         say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
         sys.exit(EXIT_COULD_NOT_READ)
+    now = datetime.now(UTC)
     inputs = ReportInputs(
         tree=tree,
         store=store_of(tree),
         main_checkout=main_checkout,
         filer=functools.partial(file_rows, config.fused_memory.url),
         file_every_hours=file_every_hours,
-        now=datetime.now(UTC),
+        now=now,
         home=Path.home(),
         runs_db=runs_db(main_checkout),
         main_ref=config.git.main_branch,
         keying=KeyingLimits(key_units_per_run, landings_per_run, key_files_per_module),
+        budget=RunBudget.within(now, config.git.offline_lane_run_timeout_secs, share=LANE_BOUND_SHARE),
     )
     sys.exit(asyncio.run(run_report(inputs)))
 
