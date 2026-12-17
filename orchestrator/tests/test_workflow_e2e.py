@@ -675,10 +675,13 @@ class TestCompletionJudge:
         judge_env = stub.env_overrides_by_role.get('judge')
         assert set(judge_cfg.env_overrides).isdisjoint(judge_env or {})
 
-    async def test_implementer_receives_reify_debug_port(
+    async def test_every_invoked_role_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Implementer env includes REIFY_DEBUG_PORT when setup script is present."""
+        """Every invoked role's env includes the lane's REIFY_DEBUG_PORT when
+        the setup script is present: any session in the lane may load its
+        .mcp.json, whose reify-debug URL reify templates on that variable
+        (reify task 12230)."""
         # Commit a fake setup-worktree-debug-port.sh into the repo so
         # _provision_reify_debug_port picks it up during worktree creation.
         scripts_dir = config.project_root / 'scripts'
@@ -704,12 +707,13 @@ class TestCompletionJudge:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.DONE
-        # Implementer must receive REIFY_DEBUG_PORT in its env.
-        impl_env = stub.env_overrides_by_role.get('implementer') or {}
-        assert impl_env.get('REIFY_DEBUG_PORT') == '39411'
-        # Architect must NOT receive REIFY_DEBUG_PORT.
-        arch_env = stub.env_overrides_by_role.get('architect') or {}
-        assert 'REIFY_DEBUG_PORT' not in arch_env
+        assert 'architect' in stub.env_overrides_by_role
+        assert 'implementer' in stub.env_overrides_by_role
+        ports = {
+            role: (env or {}).get('REIFY_DEBUG_PORT')
+            for role, env in stub.env_overrides_by_role.items()
+        }
+        assert ports == dict.fromkeys(ports, '39411')
 
     async def test_judge_invocation_recorded_with_role_judge(
         self, config, git_ops, task_assignment, monkeypatch
@@ -802,10 +806,10 @@ class TestVerifyDebugfixLoop:
     async def test_debugger_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Debugger (as well as implementer) must receive REIFY_DEBUG_PORT.
-
-        Architect must NOT receive REIFY_DEBUG_PORT — only the implementer/
-        debugger pair that runs inside the provisioned worktree needs the port.
+        """Debugger (as well as implementer and architect) must receive
+        REIFY_DEBUG_PORT: every session in the lane may load its .mcp.json,
+        whose reify-debug URL reify templates on that variable (reify task
+        12230).
         """
         # Commit a fake setup-worktree-debug-port.sh so _provision_reify_debug_port
         # populates reify_debug_port during worktree creation.
@@ -853,9 +857,8 @@ class TestVerifyDebugfixLoop:
         debugger_env = stub.env_overrides_by_role.get('debugger') or {}
         assert debugger_env.get('REIFY_DEBUG_PORT') == '39411'
 
-        # Architect must NOT receive REIFY_DEBUG_PORT.
         arch_env = stub.env_overrides_by_role.get('architect') or {}
-        assert 'REIFY_DEBUG_PORT' not in arch_env
+        assert arch_env.get('REIFY_DEBUG_PORT') == '39411'
 
     @pytest.mark.large
     async def test_verify_exhaustion_blocks(
@@ -8256,24 +8259,6 @@ class TestBuildAgentEnvJobserver:
         workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
 
         assert workflow._build_agent_env(JUDGE) is None
-
-    async def test_architect_no_reify_debug_port(self, config, git_ops, task_assignment, tmp_path):
-        """ARCHITECT carries CARGO_MAKEFLAGS but NOT REIFY_DEBUG_PORT."""
-        fifo = tmp_path / 'task.fifo'
-        os.mkfifo(fifo)
-        workflow = self._make_workflow(config, git_ops, task_assignment)
-        workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
-        workflow._reify_debug_port = 39411
-
-        arch_env = workflow._build_agent_env(ARCHITECT)
-        assert arch_env is not None
-        assert 'CARGO_MAKEFLAGS' in arch_env
-        assert 'REIFY_DEBUG_PORT' not in arch_env
-
-        impl_env = workflow._build_agent_env(IMPLEMENTER)
-        assert impl_env is not None
-        assert 'CARGO_MAKEFLAGS' in impl_env
-        assert impl_env.get('REIFY_DEBUG_PORT') == '39411'
 
     async def test_fifo_absent_architect_no_cargo_makeflags(self, config, git_ops, task_assignment, tmp_path):
         """FIFO-absent → ARCHITECT env has no CARGO_MAKEFLAGS (jobserver not injected).
