@@ -34,7 +34,7 @@ from shared.run_events import EventType
 
 from df_pytest_isolation import git_ceiling_value
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 T0 = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
 SINCE = T0 - timedelta(days=1)

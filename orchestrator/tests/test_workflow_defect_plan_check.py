@@ -699,7 +699,7 @@ class TestLeafOwnerSite:
             extra_metadata={'execution_path': 'leaf_owner'},
         )
         f.wf.briefing.build_leaf_owner_prompt = AsyncMock(return_value='LEAF OWNER PROMPT')
-        f.wf._detect_committed_branch_work = AsyncMock(return_value=[])  # type: ignore[method-assign]
+        f.wf._detect_committed_branch_work = AsyncMock(return_value=[])
 
         assert await f.wf._run_single_session(ExecutionPath.LEAF_OWNER) is WorkflowOutcome.PLANNED
 

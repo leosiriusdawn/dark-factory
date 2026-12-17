@@ -222,8 +222,7 @@ def test_the_equivalence_guard_covers_both_answers():
 def test_a_selection_is_immutable():
     selection = Case('leaf', dict(_LEAF), _LEAF_PATH).select()
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        selection.path = ExecutionPath.PIPELINE  # type: ignore[misc]
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, selection, 'path', ExecutionPath.PIPELINE)
 
 
 class TestSingleSessionSpec:
@@ -246,5 +245,4 @@ class TestSingleSessionSpec:
     def test_a_spec_is_immutable(self):
         spec = single_session_spec(ExecutionPath.SIMPLE_TASK)
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            spec.role = ROLES['leaf_owner']  # type: ignore[misc]
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, spec, 'role', ROLES['leaf_owner'])

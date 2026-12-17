@@ -81,11 +81,12 @@ class TestLeafOwnerPathConfig:
         assert group.trial_arms is TrialArms.OFF
 
     def test_task_id_parity_parses(self):
-        assert LeafOwnerPathConfig(trial_arms='task_id_parity').trial_arms is TrialArms.TASK_ID_PARITY
+        group = LeafOwnerPathConfig.model_validate({'trial_arms': 'task_id_parity'})
+        assert group.trial_arms is TrialArms.TASK_ID_PARITY
 
     def test_an_unknown_arm_scheme_is_refused(self):
         with pytest.raises(ValidationError):
-            LeafOwnerPathConfig(trial_arms='parity')
+            LeafOwnerPathConfig.model_validate({'trial_arms': 'parity'})
 
     def test_an_unknown_key_is_refused(self):
         with pytest.raises(ValidationError):
