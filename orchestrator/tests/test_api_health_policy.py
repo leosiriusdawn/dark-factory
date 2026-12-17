@@ -1,0 +1,299 @@
+"""ApiHealthPolicy: the one home of PRD C4's open-state consumer rules (task 3327).
+
+Driven over a REAL ApiHealthGate on injected clocks, with a mutable config
+provider standing in for a hot-reloaded ``api_health:`` block.  Contract:
+plans/server-side-api-error-handling-prd.md C4, decisions 10 and 12.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from escalation.models import Escalation
+from shared.api_health import ApiHealthGate, ApiHealthReporter, Closed, Open, Probing
+from shared.invocation_outcome import OK, ServerError
+
+from orchestrator.api_health_config import ApiHealthConfig
+from orchestrator.api_health_policy import ApiHealthPolicy, is_api_attributed
+from orchestrator.requeue_cause import RequeueCause
+
+_WALL = datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC)
+
+
+class _FakeMonotonic:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _FakeWall:
+    def __init__(self) -> None:
+        self.now = _WALL
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, *, hours: float) -> None:
+        self.now += timedelta(hours=hours)
+
+
+class _Config:
+    """A config provider whose value the test swaps, as a hot reload would."""
+
+    def __init__(self, **leaves: object) -> None:
+        self.value = ApiHealthConfig.model_validate(leaves)
+
+    def set(self, **leaves: object) -> None:
+        self.value = self.value.model_copy(update=leaves)
+
+    def __call__(self) -> ApiHealthConfig:
+        return self.value
+
+
+def _policy(**leaves: object) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall]:
+    wall = _FakeWall()
+    gate = ApiHealthGate(monotonic_clock=_FakeMonotonic(), wall_clock=wall)
+    config = _Config(**leaves)
+    return ApiHealthPolicy(gate, config, wall_clock=wall), gate, config, wall
+
+
+async def _storm(policy: ApiHealthPolicy, n: int = 8, *, status: int = 529) -> None:
+    for i in range(n):
+        await policy.report(
+            ServerError(status=status), task_id=f't{i % 3}', account='max-a', role='implementer'
+        )
+
+
+async def _ok(policy: ApiHealthPolicy, n: int = 1) -> None:
+    for _ in range(n):
+        await policy.report(OK(), task_id='t9', account='max-a', role='implementer')
+
+
+def _l1(*, category: str = 'retry_cap_exhausted', cause: str | None) -> Escalation:
+    return Escalation(
+        id=f'esc-{category}-{cause}',
+        task_id='42',
+        agent_role='scheduler',
+        severity='blocking',
+        category=category,
+        summary='an L1',
+        level=1,
+        retry_cap_trip=(
+            None
+            if cause is None
+            else {'requeue_cause': cause, 'cap': 3, 'requeue_count': 3}
+        ),
+    )
+
+
+class TestReportFeedsTheGate:
+    def test_policy_is_an_api_health_reporter(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        assert isinstance(policy, ApiHealthReporter)
+
+    def test_policy_exposes_its_gate(self) -> None:
+        policy, gate, _config, _wall = _policy()
+        assert policy.gate is gate
+
+    async def test_throttle_follows_the_gate_through_trip_probe_and_close(self) -> None:
+        policy, gate, _config, _wall = _policy()
+        assert policy.throttles_dispatch() is False
+
+        await _storm(policy)
+        assert isinstance(gate.state(), Open)
+        assert policy.throttles_dispatch() is True
+
+        await _ok(policy)
+        assert isinstance(gate.state(), Probing)
+        assert policy.throttles_dispatch() is True, 'Probing is still degraded'
+
+        await _ok(policy)
+        assert isinstance(gate.state(), Closed)
+        assert policy.throttles_dispatch() is False
+
+    async def test_report_applies_the_call_time_thresholds(self) -> None:
+        """A hot-reloaded threshold reaches the LIVE gate (the 'reloadable in name only' trap)."""
+        policy, gate, config, _wall = _policy()
+        await _storm(policy, 4)
+        assert isinstance(gate.state(), Closed), '4 < the default min_failures of 8'
+
+        config.set(min_failures=4)
+        await _storm(policy, 1)
+
+        assert gate.min_failures == 4
+        assert isinstance(gate.state(), Open)
+
+    async def test_an_unretunable_config_still_reports(self) -> None:
+        """A config the gate refuses keeps the old thresholds; the outcome still counts."""
+        policy, gate, config, _wall = _policy()
+        config.value = ApiHealthConfig.model_construct(
+            **{**config.value.model_dump(), 'min_failures': 0}
+        )
+        await _storm(policy)
+        assert gate.min_failures == 8
+        assert isinstance(gate.state(), Open)
+
+
+class TestDisabled:
+    async def test_report_is_a_no_op(self) -> None:
+        policy, gate, _config, _wall = _policy(enabled=False)
+        await _storm(policy, 20)
+        assert isinstance(gate.state(), Closed)
+        assert gate.seconds_since_last_report() is None
+
+    async def test_every_effect_is_off_even_on_an_open_gate(self) -> None:
+        policy, gate, config, _wall = _policy()
+        await _storm(policy)
+        assert gate.is_degraded
+
+        config.set(enabled=False)
+
+        assert policy.throttles_dispatch() is False
+        assert policy.suppresses_steward(529) is False
+        assert policy.defers_watcher_rotation([_l1(cause=RequeueCause.PROVIDER_SERVER_ERROR)]) is False
+
+
+class TestStewardSuppression:
+    @pytest.mark.parametrize('status', [500, 502, 503, 529])
+    async def test_a_5xx_block_is_suppressed_while_degraded(self, status: int) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        assert policy.suppresses_steward(status) is True
+
+    @pytest.mark.parametrize('status', [None, 429, 403, 401, 0])
+    async def test_a_non_5xx_block_is_never_suppressed(self, status: int | None) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        assert policy.suppresses_steward(status) is False
+
+    async def test_a_closed_gate_suppresses_nothing(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        assert policy.suppresses_steward(529) is False
+        await _storm(policy)
+        await _ok(policy, 2)
+        assert policy.suppresses_steward(529) is False
+
+    async def test_suppression_ends_at_the_escape(self) -> None:
+        """Decision 12 / INV-4: suppression is bounded by max_open_before_l2_hours."""
+        policy, _gate, _config, wall = _policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+
+        wall.advance(hours=1.99)
+        assert policy.suppresses_steward(529) is True
+        wall.advance(hours=0.01)
+        assert policy.suppresses_steward(529) is False
+
+    async def test_the_escape_counts_from_the_original_trip_across_probes(self) -> None:
+        policy, _gate, _config, wall = _policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=1.5)
+        await _ok(policy)  # Probing; since is carried over
+        wall.advance(hours=0.6)
+        assert policy.suppresses_steward(529) is False
+
+    async def test_the_escape_reads_the_call_time_config(self) -> None:
+        policy, _gate, config, wall = _policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=1.0)
+        assert policy.suppresses_steward(529) is True
+        config.set(max_open_before_l2_hours=0.5)
+        assert policy.suppresses_steward(529) is False
+
+
+async def _yield(times: int = 20) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+class TestWaitUntilStewardAllowed:
+    async def test_returns_when_two_probes_close_the_gate(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+
+        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529))
+        await _yield()
+        assert not waiter.done(), 'the gate is still degraded'
+
+        await _ok(policy)
+        await _yield()
+        assert not waiter.done(), 'Probing is still degraded'
+
+        await _ok(policy)
+        await asyncio.wait_for(waiter, timeout=5)
+
+    async def test_stays_pending_while_the_gate_stays_degraded(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+
+        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529))
+        await _yield()
+        await _storm(policy, 3)  # more 5xx reports wake the waiter, which re-checks
+        await _yield()
+        try:
+            assert not waiter.done()
+        finally:
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+
+    async def test_returns_immediately_once_the_escape_is_reached(self) -> None:
+        policy, _gate, _config, wall = _policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=3)
+        await asyncio.wait_for(policy.wait_until_steward_allowed(529), timeout=5)
+
+    async def test_returns_immediately_for_a_non_5xx_block(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        await asyncio.wait_for(policy.wait_until_steward_allowed(None), timeout=5)
+
+    async def test_a_disable_with_no_traffic_is_seen_within_the_recheck_bound(self) -> None:
+        policy, _gate, config, _wall = _policy()
+        policy.recheck_secs = 0.01
+        await _storm(policy)
+
+        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529))
+        await _yield()
+        assert not waiter.done()
+        config.set(enabled=False)
+        await asyncio.wait_for(waiter, timeout=5)
+
+
+class TestWatcherRotationDeferral:
+    def test_api_attribution_reads_the_structured_cause(self) -> None:
+        assert is_api_attributed(_l1(cause=RequeueCause.PROVIDER_SERVER_ERROR)) is True
+        assert is_api_attributed(_l1(cause=RequeueCause.REVIEWER_TRANSIENT)) is False
+        assert is_api_attributed(_l1(category='design_concern', cause=None)) is False
+
+    async def test_deferred_while_degraded_and_every_l1_is_api_attributed(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        l1s = [
+            _l1(cause=RequeueCause.PROVIDER_SERVER_ERROR),
+            _l1(cause=RequeueCause.PROVIDER_SERVER_ERROR),
+        ]
+        assert policy.defers_watcher_rotation(l1s) is True
+
+    async def test_a_non_api_l1_lets_the_rotation_run(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        l1s = [
+            _l1(cause=RequeueCause.PROVIDER_SERVER_ERROR),
+            _l1(category='design_concern', cause=None),
+        ]
+        assert policy.defers_watcher_rotation(l1s) is False
+
+    async def test_a_closed_gate_never_defers(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        assert policy.defers_watcher_rotation(
+            [_l1(cause=RequeueCause.PROVIDER_SERVER_ERROR)]
+        ) is False
+
+    async def test_no_actionable_l1s_is_nothing_to_defer(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        assert policy.defers_watcher_rotation([]) is False
