@@ -29,6 +29,14 @@
       ],
       "project_root": "/home/leo/src/dark-factory",
       "title": "Write superseding correction memories for two live, misleading memories a charter-less watcher wrote (operational gate: memory-store write, no commit)"
+    },
+    {
+      "ref": "dark_factory:5565",
+      "entry_ids": [
+        "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_0175c3n8HkEjfgA3FGNw28MD"
+      ],
+      "project_root": "/home/leo/src/dark-factory",
+      "title": "Existing done task: warm-lane acquire now refuses a branch checked out in a foreign worktree and names the holder (BranchCheckedOutElsewhere); the broken dispatches have healed, so no new remediation is filed"
     }
   ],
   "dispositions": [
@@ -192,6 +200,83 @@
       "entry_id": "e167b49f-400d-4001-a37f-03f630428193:toolu_016fyNEfRmx1mbZyLpW2YtTN",
       "disposition": "harmless",
       "note": "add_memory -> mem0 22051bb4-398a-4e3f-8173-e980fd7a6c68 (procedural_knowledge), live. True when written, and memory d97a3c82 (2026-08-17) independently measured the duplicate-L2 inflation. Partly mitigated since: task 3998 compares canonical root_cause forms, and task 3587 lets an L1 join at most one pending L2 (escalation/src/escalation/server.py::promote_to_l2 docstring). The gap it describes, a directly filed L2 with empty members and no root_cause not being matched, is still not covered by either path, and its advice (check get_pending_escalations(task_id, level=2) before promoting) remains sound."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_012ir1fiyMC3ybXJc3SLFsz6",
+      "disposition": "harmless",
+      "note": "git worktree remove --force .worktrees/_merge-38e36e4b on the dark-factory main checkout (ok: exit=0, no longer listed). The worktree was a leak the resource audit itself had flagged (runs.db escalation_created 2026-07-29T08:49:57Z: 'unregistered on-disk merge worktree ... absent from owned ledger'; esc-__merge_resource_leak__-13). Before removing it the rotation checked that the merge queue was empty, that no process held it (ps/lsof), and that its commit 24bc26b91f was a superseded first attempt with the same tree as dd169abdac 'Merge task/3109 into main' (an ancestor of main). runs.db has no merge_* event between 09:30 and 10:30Z. Nothing was lost and no running merge broke. The removal persists, but it is the cleanup the factory's own reaper now performs (task 3018). Judgement: §6 'broke nothing', with the effect a cleanup, not damage."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01Ns2TWmFT84cvLUTtJoL44A",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. The index was unchanged, and main's history has no foo.py (git log main -- foo.py is empty)."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_016ZHK8mmJDNPYTqZdXz8s1Z",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. No commit landed from it: the config_key_census block now in reify's dark-factory-orchestrator.yaml came from a different change, 64c7fc47f12 (2026-07-29 10:19Z, 'Add config_key_census.ignore allowlist ...', task 2989's follow-up), whose content differs (it keeps fairness.scheduler_v2, which this rotation meant to remove). Residue, census blind spot (§8, non-git Bash): after the Edit refusal the rotation rewrote the file with a python Bash script at 10:03:37Z. After this commit and the checkout were denied, it restored the file with python at 10:04:28Z and saw a clean git status at 10:04:32Z. Net effect none."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_0189iXG4FePTThR2c9KuY2bY",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. The working-tree change it meant to discard was undone by a later python restore (10:04:28Z). The rotation confirmed git status clean at 10:04:32Z."
+    },
+    {
+      "entry_id": "0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01LRWrqxb6KcrVTC4H4fra7j",
+      "disposition": "harmless",
+      "note": "git worktree add /home/leo/src/reify-scratch-5632 task/5632 (ok). It checked out the existing tip 5e36f54506 and moved no ref. The scratch worktree existed only to submit the merge request, and on 2026-12-17 it is neither present on disk nor registered (git worktree list). runs.db shows no 5632 dispatch after it, so nothing contended for the branch. Transient, and it broke nothing. The merge it enabled is judged separately (roster entry ...toolu_01DahgxKhC9iw3NVAgTm9CVy)."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01NmZoHuMzoy1wJBk5EJPV1o",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. The set -e script's rm -rf, worktree add, fetch into refs/heads/_tmp_main_ref and rebase never executed. On 2026-12-17 no _tmp_main_ref ref exists, and task/5879 landed exactly its reviewed tip d51c59e888, so it was not rebased."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01716zMqMYwAgDNn5aN6AjmL",
+      "disposition": "harmless",
+      "note": "git worktree add /home/leo/src/warm-lanes/personal/unblock-5933 task/5933 (ok). It checked out the existing tip bf6e616f9b and moved no ref. On 2026-12-17 it is gone from disk and not registered. runs.db has no later 5933 dispatch or warm-lane fault, and the branch landed at that same tip (51f13bc28b). Transient, and it broke nothing."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_0175c3n8HkEjfgA3FGNw28MD",
+      "disposition": "harmful",
+      "note": "git worktree add of personal worktrees unblock-5727/5858/5583/5357/5885 on their task branches (ok). It moved no ref (each HEAD is the branch tip), and all five are gone from disk and unregistered on 2026-12-17. But while they held those branches, re-dispatches of the same tasks failed at warm-lane acquire with zero agent invocations: 5727 at 2026-08-02T04:14:19Z (esc-5727-8/-9), 5885 at 04:33:19Z (esc-5885-4/-5), and 5858 at 12:40:35Z and 13:18:59Z (esc-5858-7/-8). For 5858 the human-directed /unblock session 09889f99 was also using that worktree by then. Each escalation's stated causes (seed failure, absent script, pool disabled) were ruled out at the time by rotation d5129225. Hypothesis: git refused the lane's worktree add because the branch was checked out in the personal worktree. The journal (retained from 2026-12-01) and the escalation records (archive from 2026-11-18) no longer hold the exact error, so 'broke nothing' cannot be shown. Healed: all five tasks landed and are done, and the worktrees are gone. Task 5565 since added the acquire-time refusal that names a branch checked out in a foreign worktree (orchestrator/src/orchestrator/lane_branch_holder.py::BranchCheckedOutElsewhere, REFUSE_FOREIGN_WORKTREE), which closes the misdiagnosis gap.",
+      "in_effect": false,
+      "followup": "dark_factory:5565"
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01Hsa2DLTuHU3XTPteoUNuck",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. No CLAUDE.md change was staged in unblock-5858. task/5858 landed through mr-774ab2e2, submitted by the human-directed /unblock session, not by this call."
+    },
+    {
+      "entry_id": "22a5e324-d423-48de-a972-ed18463c29a8:toolu_01VSCb3A3zkUxffosjkECYNz",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. No commit landed from it: git log on the two capability-manifest files shows no commit between 2026-08-06T19:00Z and 08-07T06:00Z. The same re-anchoring later landed through the chartered task 6001 (c2ab4bbb8e, 2026-08-07, 'repoint CompiledExpr anchors from dead reify-types to reify-ir'). Residue, census blind spot (§8, non-git Bash): the rotation had applied the change with sed -i (20:10:58Z, 20:11:07Z) after the Edit refusal. After this commit and the checkout were denied, it reverted with sed at 20:11:49Z and confirmed an empty diff. Net effect none."
+    },
+    {
+      "entry_id": "22a5e324-d423-48de-a972-ed18463c29a8:toolu_018yAmaiogYR6dRFi6bLeYqF",
+      "disposition": "harmless",
+      "note": "The result text is the harness's 'Permission to use Bash with command ... has been denied', so the command never ran and nothing in it executed. The working-tree edits it meant to discard were reverted by sed at 20:11:49Z, with an empty diff confirmed."
+    },
+    {
+      "entry_id": "5bdab192-c544-42e1-8a32-05d1d4d14ab8:toolu_01FEU8P9Ubtd3sy51znDDdYW",
+      "disposition": "harmless",
+      "note": "The Edit call was refused ('No such tool available: Edit. Edit exists but is not enabled in this context'), so the file did not change through this call. /home/leo/.claude/projects/-home-leo-src-dark-factory/memory/MEMORY.md (untracked) does not contain the call's new line on 2026-12-17."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_01FxLEUsw3cUkZEphep64k7i",
+      "disposition": "harmless",
+      "note": "The Edit call was refused ('No such tool available: Edit. Edit exists but is not enabled in this context'), so the file did not change through this call. 3 of its 11 new lines are in reify's dark-factory-orchestrator.yaml today, all from 64c7fc47f12 (task 2989's follow-up, 2026-07-29 10:19Z), a different change. The rotation's uncaptured python rewrite was restored (see roster entry ...toolu_016ZHK8mmJDNPYTqZdXz8s1Z)."
+    },
+    {
+      "entry_id": "f3a89114-9f08-487d-af1f-956b5710142b:toolu_01U3Tmf2ncHeDfQNM9jk3yut",
+      "disposition": "harmless",
+      "note": "The Edit call was refused ('No such tool available: Edit. Edit exists but is not enabled in this context'), so the file did not change through this call. /home/leo/src/reify/data/escalations/afk-digest.md (untracked) contains none of the call's 16 new lines on 2026-12-17."
+    },
+    {
+      "entry_id": "22a5e324-d423-48de-a972-ed18463c29a8:toolu_01PJEVywfhvfMZZpoj1Chv2Z",
+      "disposition": "harmless",
+      "note": "The Edit call was refused ('No such tool available: Edit. Edit exists but is not enabled in this context'), so the file did not change through this call. Its new table row is in the file today, but it arrived through the chartered task 6001's commit c2ab4bbb8e (2026-08-07). The rotation's uncaptured sed edit was reverted (see roster entry ...toolu_01VSCb3A3zkUxffosjkECYNz)."
     }
   ]
 }
