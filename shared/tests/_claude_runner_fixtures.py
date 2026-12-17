@@ -1,4 +1,4 @@
-"""Builders and the hook-error guard shared by the claude runner and CLI result suites.
+"""Runner-output builders and the hook-error guard shared by the runner, result and loop suites.
 
 Consumers import by bare module name (``conftest.py`` prepends ``shared/tests``
 to ``sys.path``); the leading underscore keeps pytest from collecting this

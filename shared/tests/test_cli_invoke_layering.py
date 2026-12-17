@@ -277,7 +277,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/test_capacity_skip.py': XI1,
     'shared/tests/test_claude_executable.py': XI1,
     'shared/tests/test_cli_input_rejected.py': XI1,
-    'shared/tests/test_cli_invoke.py': XI1,
     'shared/tests/test_cli_invoke_agentic_turns.py': XI1,
     'shared/tests/test_cli_invoke_background.py': XI1,
     'shared/tests/test_cli_invoke_integration.py': XI1,
