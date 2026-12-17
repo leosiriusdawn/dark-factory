@@ -24,6 +24,7 @@ import pytest
 from _landed_rows import record_landing
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import make_task
+from _queued_work_rig import pin_switch
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _startup_harness import (
@@ -83,13 +84,9 @@ def _scheduler(schedulers: Schedulers, config: OrchestratorConfig, store: EventS
 def _scene(
     schedulers: Schedulers, tmp_path: Path, *, status: str = 'in-progress', switch: bool | None = None,
 ) -> _Scene:
-    """Step 1c0a's harness over a real Scheduler built from the harness's own config.
-
-    *switch*, when given, pins ``early_start.enabled``; None leaves the code default.
-    """
+    """Step 1c0a's harness over a real Scheduler built from the harness's own config, *switch* pinned by :func:`pin_switch`."""
     h = merge_lane_harness_factory(tmp_path)()
-    if switch is not None:
-        h.config.early_start.enabled = switch
+    pin_switch(h.config, switch)
     store = EventStore(tmp_path / 'runs.db', 'run-test')
     scheduler = _scheduler(schedulers, h.config, store, status=status)
     h.scheduler = scheduler
@@ -677,12 +674,11 @@ def _claim_scene(
 ) -> _ClaimScene:
     """A real Scheduler over a task store holding task _TID as *status*, and *others*, applying its writes.
 
-    *switch*, when given, pins ``early_start.enabled``; None leaves the code default.
+    *switch* is pinned by :func:`pin_switch`.
     """
     h = merge_lane_harness_factory(tmp_path)()
     h.config.psi_admission = PsiAdmissionConfig(enabled=False)
-    if switch is not None:
-        h.config.early_start.enabled = switch
+    pin_switch(h.config, switch)
     store = EventStore(tmp_path / 'runs.db', 'run-test')
     session = AppliedWritesTaskStoreSession(
         [make_task(_TID, 'medium', _FILES, status=status), *(others or [])],
@@ -961,8 +957,7 @@ class TestRow35TwoRecoveredHoldersOfOneKey:
     """
 
     async def _recover_two(self, schedulers: Schedulers, tmp_path: Path, *, switch: bool) -> _Scene:
-        scene = _scene(schedulers, tmp_path)
-        scene.harness.config.early_start.enabled = switch
+        scene = _scene(schedulers, tmp_path, switch=switch)
         for tid in ('40', '41'):
             await journal_merge_request(scene.harness, tid, task_files=list(_ROW35_FILES))
         await scene.harness._recover_pending_merges()
@@ -1082,8 +1077,7 @@ class TestAStampOwnedHoldIsAWorkingAttempt:
     async def test_the_stamp_holder_is_a_writer_to_another_requester(
         self, schedulers: Schedulers, tmp_path: Path, switch: bool,
     ) -> None:
-        scene = _scene(schedulers, tmp_path, status='pending')
-        scene.harness.config.early_start.enabled = switch
+        scene = _scene(schedulers, tmp_path, status='pending', switch=switch)
         await _holds(scene).restore_from_stamps([(_TID, _stamp(files=list(_ROW35_FILES)))])
         [key] = _keys(scene.harness, _ROW35_FILES)
 

@@ -27,7 +27,7 @@ from escalation.queue import EscalationQueue
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.attempt_register import AttemptOrigin
-from orchestrator.config import EarlyStartConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lock_table import Edge, EdgeKind
 from orchestrator.overrides import OverrideStore
@@ -92,6 +92,12 @@ def rig_config(project_root: Path, **fields: Any) -> OrchestratorConfig:
     })
 
 
+def pin_switch(config: OrchestratorConfig, switch: bool | None) -> None:
+    """Pin *config*'s ``early_start.enabled`` to *switch*; None leaves the code default."""
+    if switch is not None:
+        config.early_start.enabled = switch
+
+
 def build_rig(
     schedulers: Schedulers,
     tmp_path: Path,
@@ -107,17 +113,16 @@ def build_rig(
 ) -> Rig:
     """A started Scheduler whose status writes are mocked.
 
-    *switch*, when given, pins ``early_start.enabled``; None leaves the code
-    default.  *project_root* defaults to *tmp_path*; each id in *pinned* is
-    pinned in order; *time_source* is the monotonic clock (the real one when
-    None).  *escalations*, when given, is the escalation queue's directory,
+    *switch* goes to :func:`pin_switch`.  *project_root* defaults to
+    *tmp_path*; each id in *pinned* is pinned in order; *time_source* is the
+    monotonic clock (the real one when None).  *escalations*, when given, is the escalation queue's directory,
     wired before start-up as the harness wires it.  *config*, when given,
     replaces the one *switch* and *project_root* describe; *mcp_session*
     replaces a fresh :class:`HermeticMcpSession`.
     """
     if config is None:
-        early_start = {} if switch is None else {'early_start': EarlyStartConfig(enabled=switch)}
-        config = rig_config(project_root or tmp_path, **early_start)
+        config = rig_config(project_root or tmp_path)
+        pin_switch(config, switch)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for task_id in pinned:
         overrides.set_override(str(config.project_root), task_id, pinned=True)

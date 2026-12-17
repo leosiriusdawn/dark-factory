@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from _park_test_helpers import make_task
+from _queued_work_rig import pin_switch
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
@@ -316,11 +317,10 @@ def _dispatch_rig(
     schedulers: Schedulers,
     tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (), switch: bool | None = None,
 ) -> tuple[Scheduler, AppliedWritesTaskStoreSession, EventStore]:
-    """*switch*, when given, pins ``early_start.enabled``; None leaves the code default."""
+    """*switch* is pinned by :func:`_queued_work_rig.pin_switch`."""
     config = OrchestratorConfig(project_root=tmp_path, max_per_module=1, lock_depth=2)
     config.psi_admission = PsiAdmissionConfig(enabled=False)
-    if switch is not None:
-        config.early_start.enabled = switch
+    pin_switch(config, switch)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for tid in pinned:
         overrides.set_override(str(config.project_root), tid, pinned=True)
