@@ -2096,6 +2096,12 @@ class TaskArtifacts:
     ) -> Plan:
         """Stamp _session_id and _created_at into plan.json, and return the Plan written.
 
+        Only a confirmed plan (CONFIRMED or STAMPED) is stamped: finalization
+        is a precondition of every stamp site, never something a stamp supplies
+        (plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3).
+        An orchestrator-injected plan is confirmed first by
+        :meth:`confirm_injected_plan`.
+
         A falsy ``task_text_fp`` leaves an existing fingerprint untouched (the
         per-iteration and recovered-plan stamps rely on this); a falsy
         ``base_commit`` likewise leaves an existing ``_base_commit`` untouched.
@@ -2104,6 +2110,7 @@ class TaskArtifacts:
             ValueError: if plan.json is missing or does not contain a 'steps' list.
                 This prevents silently creating a provenance-only stub that passes
                 bool() checks but has no actual plan content.
+            PlanNotConfirmed: if the plan is PARTIAL; plan.json is left unchanged.
         """
         now = datetime.now(UTC).isoformat()
         with self.plan_mutex():
@@ -2114,15 +2121,6 @@ class TaskArtifacts:
                     '(missing or empty steps). '
                     'Ensure the architect has written a complete plan before stamping provenance.'
                 )
-            if plan.state is PlanState.PARTIAL:
-                # Transitional until beta: plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3.
-                logger.warning(
-                    'stamp_plan_provenance: confirming the %s plan of task %r as %s before stamping '
-                    '(lifecycle markers present: %s)',
-                    plan.state.value, plan.body.get('task_id'), PlanConfirmation.INJECTED.value,
-                    list(plan.lifecycle.markers_present()),
-                )
-                plan = plan.confirmed(at=now, by=PlanConfirmation.INJECTED)
             stamped = plan.stamped(
                 session_id=session_id, at=now, task_text_fp=task_text_fp, base_commit=base_commit,
             )

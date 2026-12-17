@@ -813,6 +813,7 @@ def _cell_workflow(
         briefing=briefing,
         mcp=eval_mcp_lifecycle(orch_config),
         initial_plan=initial_plan,
+        initial_plan_origin='injected',
         usage_gate=usage_gate,
         escalation_queue=writers.escalation_queue,
         steward_factory=writers.steward_factory,

@@ -11202,6 +11202,7 @@ class Harness:
                 escalation_event=esc_event,
                 usage_gate=self.usage_gate,
                 initial_plan=recovered_plan,
+                initial_plan_origin='recovered',
                 steward_factory=steward_factory,
                 merge_queue=self._merge_queue,
                 merge_worker=self._merge_worker,

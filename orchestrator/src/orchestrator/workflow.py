@@ -123,6 +123,7 @@ from orchestrator.architect_phase_verdict import (
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
     Plan,
+    PlanNotConfirmed,
     PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
@@ -1717,6 +1718,10 @@ def _routing_inputs_digest(
     return hashlib.sha256(basis).hexdigest()[:16]
 
 
+InitialPlanOrigin = Literal['injected', 'recovered']
+"""Where a workflow's ``initial_plan`` came from; ``TaskWorkflow._adopt_initial_plan`` confirms only an injected one."""
+
+
 def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
     if charter_class is None:
         return detail
@@ -1770,6 +1775,7 @@ class TaskWorkflow:
         cancel_event: asyncio.Event | None = None,
         resume_session_id: dict | None = None,
         *,
+        initial_plan_origin: InitialPlanOrigin = 'injected',
         run_id: str | None = None,
         prompt_store: PromptArtifactStore | None = None,
         resume_outcome_sink: ResumeOutcomeSink | None = None,
@@ -1835,6 +1841,11 @@ class TaskWorkflow:
         self.artifacts: TaskArtifacts | None = None
         self.plan: dict = {}
         self.initial_plan = initial_plan
+        # 'injected': the orchestrator handed the plan in (eval mode), so it is
+        # confirmed INJECTED. 'recovered': crash recovery read it off a prior
+        # dispatch's worktree, so it keeps whatever lifecycle it carries (PRD
+        # S9 D3, plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md).
+        self.initial_plan_origin: InitialPlanOrigin = initial_plan_origin
         self.metrics = WorkflowMetrics()
 
         # Per-module configs for scoped verification
@@ -3608,11 +3619,7 @@ class TaskWorkflow:
                 # SIMPLE_TASK already populated self.plan — skip the
                 # initial_plan / _plan() branch entirely.
                 pass
-            elif self.initial_plan:
-                self.artifacts.write_plan(self.initial_plan)
-                self.artifacts.stamp_plan_provenance(self.session_id)
-                self.artifacts.lock_plan(self.session_id)
-                self.plan = self.artifacts.read_plan()
+            elif self.initial_plan and self._adopt_initial_plan():
                 logger.info(
                     f'Task {self.task_id}: using provided plan '
                     f'({len(self.plan.get("steps", []))} steps)'
@@ -7236,6 +7243,24 @@ class TaskWorkflow:
         plan = self.artifacts.read_plan_model()
         return plan.lifecycle.task_text_fp if plan is not None else None
 
+    def _adopt_initial_plan(self) -> bool:
+        """Write ``initial_plan`` and adopt it when it is confirmed; False leaves it on disk for ``_plan()``.
+
+        An injected plan is confirmed INJECTED first. A recovered plan keeps
+        its own lifecycle: a PARTIAL one is never confirmed here, so it reaches
+        ``_plan()``'s completion pass (PRD S9 D3, boundary row 5b).
+        """
+        assert self.artifacts is not None and self.initial_plan is not None
+        self.artifacts.write_plan(self.initial_plan)
+        if self.initial_plan_origin == 'injected':
+            self.artifacts.confirm_injected_plan()
+        if not is_confirmed(self.artifacts.read_plan_model()):
+            return False
+        self.artifacts.stamp_plan_provenance(self.session_id)
+        self.artifacts.lock_plan(self.session_id)
+        self.plan = self.artifacts.read_plan()
+        return True
+
     async def _stamp_authored_plan(self) -> None:
         """Provenance-stamp a plan just authored against ``self.task`` and the dispatch base, and mirror its text fingerprint."""
         assert self.artifacts is not None
@@ -7608,9 +7633,14 @@ class TaskWorkflow:
             )
             return None
 
-        # Stamp provenance + acquire plan lock (same shape as _plan()).
+        # Stamp provenance + acquire plan lock (same shape as _plan()). The
+        # session never calls confirm_plan, so its plan is confirmed INJECTED
+        # here: the single-session path is the orchestrator's own (PRD S9 D3).
         try:
+            self.artifacts.confirm_injected_plan()
             await self._stamp_authored_plan()
+        except PlanNotConfirmed:
+            raise
         except ValueError as exc:
             logger.warning(
                 'Task %s: %s provenance stamp failed (%s) — '
@@ -22157,6 +22187,7 @@ def build_workflow(
     escalation_event: asyncio.Event | None = None,
     usage_gate: UsageGate | None = None,
     initial_plan: dict | None = None,
+    initial_plan_origin: InitialPlanOrigin = 'injected',
     steward_factory=None,
     merge_queue: asyncio.Queue | None = None,
     merge_worker=None,
@@ -22198,6 +22229,7 @@ def build_workflow(
         escalation_event=escalation_event,
         usage_gate=usage_gate,
         initial_plan=initial_plan,
+        initial_plan_origin=initial_plan_origin,
         steward_factory=steward_factory,
         merge_queue=merge_queue,
         merge_worker=merge_worker,
