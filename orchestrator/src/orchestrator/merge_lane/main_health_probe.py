@@ -29,6 +29,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.flake_recorder import record_flake_observation
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
+from orchestrator.main_probe_answer import MainProbeVerdict
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import _emit_merge_attempt
@@ -37,7 +38,7 @@ from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.verify import (
     FlakeObservationSink,
     VerifyResult,
-    verify_failure_is_preexisting_on_main,
+    main_probe_verdict,
 )
 from orchestrator.verify_categories import PREEXISTING_BREAK_SKIP_CATEGORIES
 
@@ -157,16 +158,17 @@ def _classification_skipped(req: MergeRequest, verify: VerifyResult) -> bool:
     )
 
 
-#: Told whether bare main fails alike, once a probe has answered; a skipped or raising probe never calls it.
+#: Told whether bare main fails alike, once a probe has answered; a skipped, raising or dropped probe
+#: never calls it.
 ProbeAnswer = Callable[[bool], Awaitable[None]]
 
 
-async def _tell_probe_answer(on_answer: ProbeAnswer | None, req: MergeRequest, is_preexisting: bool) -> None:
-    """Hand *on_answer* the probe's answer; a raising hook is logged and changes nothing."""
-    if on_answer is None:
+async def _tell_probe_answer(on_answer: ProbeAnswer | None, req: MergeRequest, verdict: MainProbeVerdict) -> None:
+    """Hand *on_answer* the probe's answer, only when it answered; a raising hook is logged and changes nothing."""
+    if on_answer is None or not verdict.answered:
         return
     try:
-        await on_answer(is_preexisting)
+        await on_answer(verdict.is_preexisting)
     except Exception:
         logger.warning('Task %s: the main-health probe answer hook raised', req.task_id, exc_info=True)
 
@@ -178,9 +180,9 @@ async def _bare_main_fails_alike(
     *,
     event_store: EventStore | None,
     escalation_queue: Any,
-) -> tuple[bool, str]:
-    """``(is_preexisting, probe_sha)``: whether bare main fails *verify*'s way, at which sha."""
-    return await verify_failure_is_preexisting_on_main(
+) -> MainProbeVerdict:
+    """Whether bare main fails *verify*'s way, at which sha, or that the probe could not answer."""
+    return await main_probe_verdict(
         req.worktree, req.config, req.module_configs, req.task_files,
         verify, git_ops, role='merge',
         flake_sink=_main_probe_flake_sink(
@@ -201,7 +203,7 @@ async def classify_main_health_red(
     """Probe whether *verify* is a pre-existing break already on bare main HEAD.
 
     *on_answer* is told whether bare main fails alike once the probe answers; never when it is
-    skipped or raises (the merge test schedule settles its would-leaks on it).
+    skipped, raises or is dropped (the merge test schedule settles its would-leaks on it).
 
     Returns a :class:`MergeOutcome` with reason starting with
     :data:`MAIN_HEALTH_RED_REASON_PREFIX` when the break is confirmed
@@ -223,15 +225,15 @@ async def classify_main_health_red(
     if _classification_skipped(req, verify):
         return None
     try:
-        is_preexisting, probe_sha = await _bare_main_fails_alike(
+        verdict = await _bare_main_fails_alike(
             git_ops, req, verify, event_store=event_store, escalation_queue=escalation_queue,
         )
     except Exception:
         return None
-    await _tell_probe_answer(on_answer, req, is_preexisting)
-    if not is_preexisting:
+    await _tell_probe_answer(on_answer, req, verdict)
+    if not verdict.is_preexisting:
         return None
-    outcome = _build_main_health_outcome(verify, probe_sha)
+    outcome = _build_main_health_outcome(verify, verdict.main_sha)
     _emit_merge_attempt(event_store, req.task_id, OutcomeKind.main_health_red)
     return outcome
 
@@ -336,7 +338,7 @@ async def _run_deferred_main_health_probe(
     main would falsely conclude main is red, and would re-introduce the
     remote-lease / orphaned-remote-build hazards task 1757's
     ``_abort_remote_verify`` teardown exists to avoid.  See
-    :func:`verify_failure_is_preexisting_on_main` for the full contract.
+    :func:`~orchestrator.verify.main_probe_verdict` for the full contract.
 
     Spawned by :func:`spawn_main_health_probe` as a DETACHED task with no
     awaiter, so every externally-visible effect must come from what this
@@ -347,7 +349,7 @@ async def _run_deferred_main_health_probe(
     already applied before spawning (:func:`_classification_skipped`;
     defense in depth for any future direct caller).
 
-    Calls :func:`verify_failure_is_preexisting_on_main` directly (rather than
+    Calls :func:`~orchestrator.verify.main_probe_verdict` directly (rather than
     :func:`classify_main_health_red`) so it can capture ``probe_sha`` for
     the staleness check below.  A raising probe is caught and logged — this
     is a detached background task with no awaiter, so a swallowed exception
@@ -394,7 +396,7 @@ async def _run_deferred_main_health_probe(
     if _classification_skipped(req, verify):
         return
     try:
-        is_preexisting, probe_sha = await _bare_main_fails_alike(
+        verdict = await _bare_main_fails_alike(
             git_ops, req, verify, event_store=event_store, escalation_queue=escalation_queue,
         )
     except Exception:
@@ -403,11 +405,11 @@ async def _run_deferred_main_health_probe(
             exc_info=True,
         )
         return
-    await _tell_probe_answer(on_answer, req, is_preexisting)
-    if not is_preexisting or not await _main_is_still_at(git_ops, req, probe_sha):
+    await _tell_probe_answer(on_answer, req, verdict)
+    if not verdict.is_preexisting or not await _main_is_still_at(git_ops, req, verdict.main_sha):
         return
 
-    outcome = _build_main_health_outcome(verify, probe_sha)
+    outcome = _build_main_health_outcome(verify, verdict.main_sha)
     _emit_merge_attempt(
         event_store, req.task_id, OutcomeKind.main_health_red,
         origin_host='local' if origin_is_local else 'remote',

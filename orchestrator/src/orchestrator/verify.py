@@ -108,6 +108,7 @@ from orchestrator.flake_ledger import (
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeDropped, MainProbeVerdict
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.merge_test_schedule.record import ScheduledDispatch
 from orchestrator.merge_test_schedule.wire import ScheduleReport
@@ -12033,7 +12034,7 @@ def _red_modules_to_probe(
     return red
 
 
-async def verify_failure_is_preexisting_on_main(
+async def main_probe_verdict(
     worktree: Path,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
@@ -12043,7 +12044,7 @@ async def verify_failure_is_preexisting_on_main(
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
-) -> tuple[bool, str]:
+) -> MainProbeVerdict:
     """Detect whether *failing_result* is inherited from the current main HEAD.
 
     The caller's *role* admits every verify this probe runs: the signature
@@ -12072,7 +12073,7 @@ async def verify_failure_is_preexisting_on_main(
     (category, normalised cause_hint) signature comparison below is
     environment-robust for genuine main breaks; a host-specific failure
     that doesn't reproduce locally correctly falls through to
-    ``(False, '')`` (task-fault, fail-safe).  Callers thread an
+    ``NOT_MAIN`` (task-fault, fail-safe).  Callers thread an
     ``origin_is_local`` signal (derived from the triggering verify's
     ``runner``) through ``_run_deferred_main_health_probe`` down to the
     ``origin_host``/``probe_host`` pair recorded on the
@@ -12081,18 +12082,23 @@ async def verify_failure_is_preexisting_on_main(
     function itself probes.
 
     Returns:
-        ``(True, main_sha)`` iff the same (category, normalised cause_hint) signature
+        A :class:`~orchestrator.main_probe_answer.MainProbeVerdict`, one of three answers.
+
+        ``PREEXISTING`` with *main_sha* iff the same (category, normalised cause_hint) signature
         reproduces on main — the break is preexisting.  The caller can reuse
         *main_sha* for fingerprint composition without a second ``get_main_sha`` call.
 
-        ``(False, '')`` (fail-safe) for any of:
+        ``DROPPED`` when the probe cannot answer, for any of:
+          - ``git_ops.get_main_sha()`` fails or returns empty.
+          - ``git worktree add --detach`` fails after retries.
+          - A probe verify raises, or any unexpected exception during probing.
+          - A red lint or type unit's probe on main cannot answer.
+
+        ``NOT_MAIN`` (the probe answered: main does not fail this way) for any of:
           - Main probe passes (break is task-own).
           - Different signature (break is task-own or different inherited break).
           - A ``no_tests_ran`` failure: a property of the diff's fallback
             scoping, never of main, so it is never probed (task 7041).
-          - ``git_ops.get_main_sha()`` fails or returns empty.
-          - ``git worktree add --detach`` fails after retries.
-          - Any unexpected exception during probing.
           - UNATTRIBUTABLE IDS (task 3226): the task-μ id-diff fast path
             found branch-failing ids absent from main's failing baseline,
             and EVERY one of them is in main's SKIPPED baseline — main never
@@ -12100,7 +12106,7 @@ async def verify_failure_is_preexisting_on_main(
             falls through to the (category, cause_hint) signature comparison
             and returns whatever THAT concludes.  One attributable id (main
             ran it green) is enough to establish task fault, so a mixed set
-            still returns ``(False, '')`` from the diff — the same partition
+            still returns ``NOT_MAIN`` from the diff — the same partition
             :func:`partition_new_failing_ids` gives the merge-queue reason.
             See the 2026-07-29 reify-allowlist incident, whose shape was a
             guard that skipped on one side of a comparison and looked
@@ -12164,43 +12170,72 @@ async def verify_failure_is_preexisting_on_main(
     """
     from orchestrator.git_ops import EphemeralWorktreeError
 
+    dropped = MainProbeVerdict(MainProbeAnswer.DROPPED)
     try:
         if failing_result.category == verify_fallback_floor.NO_TESTS_RAN_CATEGORY:
-            return False, ''
+            return MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
         # Resolve the current main SHA.
         try:
             main_sha: str = await git_ops.get_main_sha()
         except Exception:
             logger.debug('verify_failure_is_preexisting_on_main: get_main_sha failed', exc_info=True)
-            return False, ''
+            return dropped
         if not main_sha:
-            return False, ''
+            return dropped
 
         candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
         reds = main_probe_units.lint_type_reds(failing_result.units, candidates)
         if reds is not None:
-            return await _verdict_with_lint_type_reds(
+            return _answered(await _verdict_with_lint_type_reds(
                 failing_result, reds, config, module_configs, task_files, git_ops, main_sha,
                 flake_sink, role=role,
-            )
+            ))
         if role == 'merge' and failing_result.failing_test_ids is not None:
             verdict = await _id_diff_verdict(
                 failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
             )
             if verdict is not None:
-                return verdict
-        return await _signature_probe_verdict(
+                return _answered(verdict)
+        return _answered(await _signature_probe_verdict(
             failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
-        )
+        ))
     except EphemeralWorktreeError as e:
         logger.warning(
             'verify_failure_is_preexisting_on_main: %s — contagion guard '
             'disabled for this attempt', e,
         )
-        return False, ''
+        return dropped
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: unexpected error', exc_info=True)
-        return False, ''
+        return dropped
+
+
+def _answered(pair: tuple[bool, str]) -> MainProbeVerdict:
+    """An inner helper's ``(is_preexisting, main_sha)`` answer as a verdict."""
+    is_preexisting, main_sha = pair
+    return MainProbeVerdict(MainProbeAnswer.PREEXISTING if is_preexisting else MainProbeAnswer.NOT_MAIN, main_sha)
+
+
+async def verify_failure_is_preexisting_on_main(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    task_files: 'list[str] | None',
+    failing_result: VerifyResult,
+    git_ops: 'GitOps',
+    *,
+    role: CallerVerifyRole,
+    flake_sink: FlakeObservationSink | None = None,
+) -> tuple[bool, str]:
+    """``(True, main_sha)`` when *failing_result* is inherited from main HEAD, else ``(False, '')``.
+
+    A dropped probe reads as ``(False, '')``, fail-safe. The contract, and the three answers
+    a caller that must tell a drop from an answer reads, are :func:`main_probe_verdict`'s.
+    """
+    return (await main_probe_verdict(
+        worktree, config, module_configs, task_files, failing_result, git_ops,
+        role=role, flake_sink=flake_sink,
+    )).as_pair()
 
 
 
@@ -12326,21 +12361,16 @@ async def _signature_probe_verdict(
         # verify, each scoped as the full plan scopes it: module level is
         # sound per the task-4585 note above. Under breadth='full' a
         # merge-role probe runs every registered module, the gate's breadth.
-        try:
-            main_result = await run_scoped_verification(
-                tmp_path, config, module_configs,
-                task_files=task_files,
-                max_retries=0,
-                role=role,
-                only_modules=(
-                    _red_modules_to_probe(failing_result, config, module_configs) if role == 'task' else None
-                ),
-            )
-        except Exception:
-            logger.debug(
-                'verify_failure_is_preexisting_on_main: probe verify raised', exc_info=True,
-            )
-            return False, ''
+        # A raising probe verify reaches main_probe_verdict's handler as DROPPED; nothing is cached.
+        main_result = await run_scoped_verification(
+            tmp_path, config, module_configs,
+            task_files=task_files,
+            max_retries=0,
+            role=role,
+            only_modules=(
+                _red_modules_to_probe(failing_result, config, module_configs) if role == 'task' else None
+            ),
+        )
 
         if main_result.passed:
             # Main is clean — the break is task-own.
@@ -12441,6 +12471,8 @@ async def _verdict_with_lint_type_reds(
     main_units = await _probe_units_on_main(
         config, module_configs, task_files, git_ops, main_sha, frozenset(reds), role=role,
     )
+    if main_units is None:
+        raise MainProbeDropped('the unit probe on main could not answer')
     if main_probe_units.reproduced_on_main(reds, main_units):
         return True, main_sha
     return False, ''
