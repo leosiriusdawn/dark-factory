@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from _usage_gate_test_helpers import make_gate
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.testing_retry_clock import fake_retry_clock
 
 _BOUND_SECS = 2.0
 _BANNER = REAL_CLI_CAP_HIT_MESSAGES[0]
@@ -40,18 +41,19 @@ def _scripted(by_token):
 
 
 async def _run(gate, invoke_fn):
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        try:
-            return await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'lbl',
-                    invoke_fn=invoke_fn,
-                    prompt='p', system_prompt='s', cwd=Path('/tmp'),
-                ),
-                _BOUND_SECS,
-            )
-        finally:
-            await gate.shutdown()
+    fake, clock = fake_retry_clock()
+    try:
+        return await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'lbl',
+                invoke_fn=invoke_fn,
+                clock=clock,
+                prompt='p', system_prompt='s', cwd=Path('/tmp'),
+            ),
+            _BOUND_SECS,
+        )
+    finally:
+        await gate.shutdown()
 
 
 async def test_a_successful_reply_quoting_a_banner_is_returned_and_caps_nothing():

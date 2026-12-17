@@ -54,6 +54,7 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
     AccountPhase,
@@ -450,13 +451,14 @@ async def _drive_caphit_record_to_capped(record: dict) -> None:
     cap_result = agent_result_from_record(record)
     ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
 
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        result = await invoke_with_cap_retry(
-            gate, f'B3[{record["id"]}]',
-            invoke_fn=scripted_cli(cap_result, ok_result),
-            backend=backend,
-            prompt='hi',
-        )
+    fake, clock = fake_retry_clock()
+    result = await invoke_with_cap_retry(
+        gate, f'B3[{record["id"]}]',
+        invoke_fn=scripted_cli(cap_result, ok_result),
+        backend=backend,
+        prompt='hi',
+        clock=clock,
+    )
 
     assert result.success is True, f'{record["id"]}: expected the loop to end in success'
     assert capped_acct.phase == AccountPhase.CAPPED, (
@@ -536,14 +538,14 @@ class TestB3StrictFalseOnlyCapIsReturned:
             AgentResult(success=True, output='done', cost_usd=0.01),
         )
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            result = await invoke_with_cap_retry(
-                gate, f'B3[{record["id"]}]', invoke_fn=cli, prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, f'B3[{record["id"]}]', invoke_fn=cli, prompt='hi', clock=clock,
+        )
 
         assert result.success is False
         assert len(cli.calls) == 1
-        mock_sleep.assert_not_awaited()
+        assert fake.sleeps == ()
         assert gate._accounts[0].phase == AccountPhase.AVAILABLE
         assert gate.capped_account_names == ()
 
@@ -572,16 +574,17 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
             AgentResult(success=True, output='done', cost_usd=0.01),
         )
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            result = await invoke_with_cap_retry(
-                gate, f'B3[{record["id"]}]',
-                invoke_fn=cli,
-                backend=record['backend'],
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, f'B3[{record["id"]}]',
+            invoke_fn=cli,
+            backend=record['backend'],
+            prompt='hi',
+            clock=clock,
+        )
 
         assert result.success is True
-        assert mock_sleep.await_count == 1
+        assert len(fake.sleeps) == 1
         assert [c['oauth_token'] for c in cli.calls] == [None] * 2
         assert gate.capped_account_names == ()
         assert gate.active_account_name == 'acct-0'
@@ -614,14 +617,15 @@ async def _drive_non_cap_error_and_assert_bounded(result: AgentResult) -> None:
     acct = gate._accounts[0]
     cli = scripted_cli(result)
 
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        returned = await invoke_with_cap_retry(
-            gate, 'B4[non-cap-marker]',
-            invoke_fn=cli,
-            max_cap_retries=2,
-            backend='claude',
-            prompt='hi',
-        )
+    fake, clock = fake_retry_clock()
+    returned = await invoke_with_cap_retry(
+        gate, 'B4[non-cap-marker]',
+        invoke_fn=cli,
+        max_cap_retries=2,
+        backend='claude',
+        prompt='hi',
+        clock=clock,
+    )
 
     assert returned.success is False, 'expected the local-error result to be returned as-is'
     assert len(cli.calls) == 1, (
@@ -698,14 +702,15 @@ async def _assert_probe_in_flight_skew_does_not_skew_attribution(gate: UsageGate
     # sibling), not the skewed PROBE_IN_FLIGHT account.
     cost_store = RecordingCostStore()
     ok_result = AgentResult(success=True, output='done', cost_usd=0.02)
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        result = await invoke_with_cap_retry(
-            gate, 'B5[attribution]',
-            invoke_fn=scripted_cli(ok_result),
-            cost_store=cast(CostStore, cost_store),
-            backend='claude',
-            prompt='hi',
-        )
+    fake, clock = fake_retry_clock()
+    result = await invoke_with_cap_retry(
+        gate, 'B5[attribution]',
+        invoke_fn=scripted_cli(ok_result),
+        cost_store=cast(CostStore, cost_store),
+        backend='claude',
+        prompt='hi',
+        clock=clock,
+    )
 
     assert result.success is True
     assert len(cost_store.invocations) == 1
@@ -777,15 +782,14 @@ class TestB6ReportAtomicity:
         gate._transition(probing_acct, AccountPhase.CAPPED)
         gate._transition(probing_acct, AccountPhase.PROBING)
 
-        with (
-            pytest.raises(RuntimeError, match='boom'),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
+        fake, clock = fake_retry_clock()
+        with pytest.raises(RuntimeError, match='boom'):
             await invoke_with_cap_retry(
                 gate, 'B6[exception]',
                 invoke_fn=scripted_cli(RuntimeError('boom')),
                 backend='claude',
                 prompt='hi',
+                clock=clock,
             )
 
         # Consumer side: the exception propagated (not swallowed), and the
@@ -844,15 +848,16 @@ class TestB7StewardWedgeGuardInherited:
             builds += 1
             return 'rebuilt fresh prompt'
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            result = await invoke_with_cap_retry(
-                gate, 'B7[wedge-guard]',
-                invoke_fn=cli,
-                rebuild_prompt=rebuild_prompt,
-                max_cap_retries=16,
-                backend='claude',
-                prompt='original task prompt',
-            )
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'B7[wedge-guard]',
+            invoke_fn=cli,
+            rebuild_prompt=rebuild_prompt,
+            max_cap_retries=16,
+            backend='claude',
+            prompt='original task prompt',
+            clock=clock,
+        )
 
         # Consumer side: the fresh-session fallback fired exactly once, the
         # wedged session was never re-resumed, and the loop terminated

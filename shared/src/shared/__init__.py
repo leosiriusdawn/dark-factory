@@ -50,6 +50,13 @@ if TYPE_CHECKING:
         require_non_blank_prompt,
         resolve_claude_binary,
     )
+    from shared.claude_runner import (
+        ArgvWrapper,
+        CliRunner,
+        TranscriptWatch,
+        invoke_claude_agent,
+        run_cli_subprocess,
+    )
     from shared.cli_invoke import (
         BUDGET_EXHAUSTED_SUBTYPE,
         CAP_HIT_RESUME_PROMPT,
@@ -57,7 +64,6 @@ if TYPE_CHECKING:
         PROGRESS_TIMEOUT_RESUME_PROMPT,
         AllAccountsCappedException,
         PromptBuilder,
-        invoke_claude_agent,
         invoke_with_cap_retry,
     )
     from shared.cli_result import (
@@ -149,6 +155,12 @@ _SYMBOL_MODULE: dict[str, str] = {
     'require_budget_at_floor': 'claude_argv',
     'require_non_blank_prompt': 'claude_argv',
     'resolve_claude_binary': 'claude_argv',
+    # shared.claude_runner
+    'ArgvWrapper': 'claude_runner',
+    'CliRunner': 'claude_runner',
+    'TranscriptWatch': 'claude_runner',
+    'invoke_claude_agent': 'claude_runner',
+    'run_cli_subprocess': 'claude_runner',
     # shared.cli_invoke
     # The transitional alias of CliSubtype.ERROR_MAX_BUDGET_USD; ο3 (task
     # 9898) deletes it with cli_invoke's re-export block.
@@ -158,7 +170,6 @@ _SYMBOL_MODULE: dict[str, str] = {
     'PROGRESS_TIMEOUT_RESUME_PROMPT': 'cli_invoke',
     'PromptBuilder': 'cli_invoke',
     'AllAccountsCappedException': 'cli_invoke',
-    'invoke_claude_agent': 'cli_invoke',
     'invoke_with_cap_retry': 'cli_invoke',
     # shared.cli_result
     'AgentResult': 'cli_result',
@@ -299,7 +310,11 @@ __all__ = [
     'detect_resumable_progress',
     'detect_transcript_model_id',
     'ended_awaiting_background_for_session',
+    'ArgvWrapper',
+    'CliRunner',
+    'TranscriptWatch',
     'invoke_claude_agent',
+    'run_cli_subprocess',
     'invoke_with_cap_retry',
     'is_cli_invocation_rejected',
     'is_server_error_status',

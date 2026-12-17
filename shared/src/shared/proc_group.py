@@ -74,7 +74,7 @@ session and process group, making it invisible to ``killpg``.  This is
 acceptable for the current codebase because cargo/rustc do not call
 ``setsid``.  ``shared.git_async``'s children are group-killed through
 ``sigkill_process_group`` when interrupted (task 4155), and
-``shared.cli_invoke.run_cli_subprocess``'s through all three helpers, each
+``shared.claude_runner.run_cli_subprocess``'s through all three helpers, each
 through a leader pidfd held from spawn (tasks 6251, 13849).
 """
 

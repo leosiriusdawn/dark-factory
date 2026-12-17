@@ -762,7 +762,6 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_event_queue.py': 1,
     'fused-memory/tests/test_main_curator_usage_gate.py': 1,
     # shared/tests
-    'shared/tests/test_cli_invoke.py': 2,
     'shared/tests/test_uuid_prefix_guard.py': 2,
     'shared/tests/test_async_sqlite_base.py': 1,
     'shared/tests/test_auth_reprobe_opt_out.py': 1,

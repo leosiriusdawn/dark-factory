@@ -12,13 +12,11 @@ been due, would already have fired (``_watch_to_normal_exit``).
 
 Polls are counted without stand-ins for the transcript reads.  The config dir
 is an ``ObservedConfigDir`` (``_transcript_fixtures``), and every read globs it
-once, so its lookups count every read.  A spy on ``shared.cli_invoke``'s
+once, so its lookups count every read.  A spy on ``shared.claude_runner``'s
 ``read_transcript_records`` binding counts the runner's DIRECT reads (the MCP
 watch's and the normal-exit read).  ``count_transcript_turns`` reads through
 ``shared.transcript``'s own binding, which the spy does not see, so the turn
-polls are the lookups minus the direct reads.  The spy stays until a runner
-seam (θ, task 9850) can tell the two apart; ξ1 (task 9870) removes it, under
-``test_cli_invoke_layering.py::PATCH_ALLOWLIST``.
+polls are the lookups minus the direct reads.
 """
 
 from __future__ import annotations
@@ -41,7 +39,7 @@ from _transcript_fixtures import (
 )
 from _watchdog_fakes import make_watchdog_proc
 
-from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
 from shared.cli_result import SubprocessResult
 from shared.mcp_connect_status import FailedMcpServer
 from shared.transcript import read_transcript_records
@@ -109,10 +107,10 @@ async def _watch(
         config_dir = observed_config_dir(config_dir, on_lookup)
     child = proc if proc is not None else make_watchdog_proc()
     with (
-        patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
-        patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
-        patch('shared.cli_invoke.snapshot_process_group', return_value=''),
-        patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
+        patch('shared.claude_runner.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
+        patch('shared.claude_runner.terminate_process_group', AsyncMock()),
+        patch('shared.claude_runner.snapshot_process_group', return_value=''),
+        patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),
     ):
         return await run_cli_subprocess(
             ['fake'], cwd=tmp_path, env={},
@@ -203,7 +201,7 @@ async def _watch_to_normal_exit(
         polls.direct.append(session_id)
         return read_transcript_records(config_dir, session_id)
 
-    with patch('shared.cli_invoke.read_transcript_records', side_effect=direct_read):
+    with patch('shared.claude_runner.read_transcript_records', side_effect=direct_read):
         result = await _watch(
             tmp_path,
             records,
@@ -333,8 +331,8 @@ async def test_a_never_settling_transcript_stops_being_read_once_the_watch_bound
     tmp_path: Path, caplog: pytest.LogCaptureFixture, watch_secs: float, disarmed: bool,
 ) -> None:
     """No delta and no turn from this process: the watch reads until its bound, then disarms, once, loudly."""
-    caplog.set_level(logging.WARNING, logger='shared.cli_invoke')
-    with patch('shared.cli_invoke._MCP_CONNECT_WATCH_SECS', watch_secs):
+    caplog.set_level(logging.WARNING, logger='shared.claude_runner')
+    with patch('shared.claude_runner._MCP_CONNECT_WATCH_SECS', watch_secs):
         result, polls = await _watch_to_normal_exit(
             tmp_path, [user(_this_process(0))], exit_when=lambda polls: polls.turns >= 5,
         )

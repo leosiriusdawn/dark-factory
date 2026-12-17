@@ -2090,7 +2090,6 @@ _EXPECTED_WALL_CLOCK_DEBT_PATHS = frozenset({
     'fused-memory/tests/test_event_loop_lag.py',
     'fused-memory/tests/test_event_queue.py',
     'fused-memory/tests/test_main_curator_usage_gate.py',
-    'shared/tests/test_cli_invoke.py',
     'shared/tests/test_uuid_prefix_guard.py',
     'shared/tests/test_async_sqlite_base.py',
     'shared/tests/test_auth_reprobe_opt_out.py',
