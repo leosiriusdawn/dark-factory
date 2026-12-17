@@ -1044,22 +1044,34 @@ def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) ->
     return violations
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--projects-root', type=Path, default=None,
-                        help='Claude Code transcript tree (default: ~/.claude/projects)')
-    parser.add_argument('--cwd-prefix', action='append', default=None,
-                        help='session cwd to include, with its descendants; repeatable (default: the '
-                             'directory holding this factory\'s main checkout and its sibling projects)')
-    parser.add_argument('--agent-transcript-root', type=Path, action='append', default=[],
-                        help='an extra archive root to walk recursively; repeatable')
-    parser.add_argument('--since', type=date.fromisoformat, required=True,
-                        help='first session date, inclusive (YYYY-MM-DD)')
-    parser.add_argument('--until', type=date.fromisoformat, required=True,
-                        help='last session date, inclusive (YYYY-MM-DD)')
-    parser.add_argument('--json', action='store_true', help='emit the census and its roster as JSON')
-    args = parser.parse_args(argv)
+def _read_json(path: Path) -> Any:
+    """Parse one JSON file; an unreadable or malformed file raises ValueError naming the path."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'cannot read {path}: {exc}') from exc
 
+
+def _run_validate(report_path: Path, population_path: Path) -> int:
+    try:
+        report, population = _read_json(report_path), _read_json(population_path)
+    except ValueError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    if not isinstance(report, Mapping) or not isinstance(population, Mapping):
+        print(f'error: {report_path} and {population_path} must each hold a JSON object', file=sys.stderr)
+        return 2
+    violations = validate_report(report, population)
+    for violation in violations:
+        print(violation)
+    print(f'{len(violations)} violation(s) in {report_path}')
+    return 1 if violations else 0
+
+
+def _run_census(args: argparse.Namespace) -> int:
+    if args.since is None or args.until is None:
+        print('error: a census needs both --since and --until', file=sys.stderr)
+        return 2
     if args.since > args.until:
         print(f'error: --since {args.since} is after --until {args.until}', file=sys.stderr)
         return 2
@@ -1075,6 +1087,32 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(render_text(measured, projects_root, cwd_prefixes))
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument('--projects-root', type=Path, default=None,
+                        help='Claude Code transcript tree (default: ~/.claude/projects)')
+    parser.add_argument('--cwd-prefix', action='append', default=None,
+                        help='session cwd to include, with its descendants; repeatable (default: the '
+                             'directory holding this factory\'s main checkout and its sibling projects)')
+    parser.add_argument('--agent-transcript-root', type=Path, action='append', default=[],
+                        help='an extra archive root to walk recursively; repeatable')
+    parser.add_argument('--since', type=date.fromisoformat, default=None,
+                        help='first session date, inclusive (YYYY-MM-DD); required for a census')
+    parser.add_argument('--until', type=date.fromisoformat, default=None,
+                        help='last session date, inclusive (YYYY-MM-DD); required for a census')
+    parser.add_argument('--json', action='store_true', help='emit the census and its roster as JSON')
+    parser.add_argument('--validate', type=Path, metavar='REPORT', default=None,
+                        help='validate a triage report for completeness against the frozen roster')
+    parser.add_argument('--population', type=Path, metavar='POPULATION', default=None,
+                        help='the frozen roster --validate checks against (default: population.json '
+                             'beside REPORT)')
+    args = parser.parse_args(argv)
+
+    if args.validate is not None:
+        return _run_validate(args.validate, args.population or args.validate.parent / 'population.json')
+    return _run_census(args)
 
 
 if __name__ == '__main__':
