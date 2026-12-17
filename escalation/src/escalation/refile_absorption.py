@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from escalation.models import Escalation
-from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
+from escalation.scan import ScanReason, iter_all_escalation_paths, read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ def _type_fault(record: Escalation) -> str | None:
     return ', '.join(wrong) or None
 
 
-def _read(path: Path) -> tuple[Escalation | None, str]:
+def _read(path: Path) -> tuple[Escalation | None, ScanReason]:
     """``read_escalation_for_scan``, with an ill-typed record counted unparsable."""
     record, reason = read_escalation_for_scan(
         path, context=_CONTEXT, parse_errors=_LISTING_PARSE_ERRORS,

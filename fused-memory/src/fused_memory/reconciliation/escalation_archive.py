@@ -37,7 +37,7 @@ from pathlib import Path
 # rather than an ImportError at module load.  Defense in depth — both callers
 # already gate on HAS_ESCALATION before reaching this module.
 try:
-    from escalation.models import Escalation  # type: ignore[import-untyped]
+    from escalation.models import Escalation
     from escalation.scan import iter_all_escalation_paths
     HAS_ESCALATION = True
 except ImportError:

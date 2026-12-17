@@ -716,7 +716,9 @@ class EscalationQueue:
         holding no lock.  A ``FileNotFoundError`` between locate and read means
         the record moved, so ``get`` re-locates and retries the read once.
         Returns None when the id is in neither tier, is gone after the retry,
-        or does not parse (``_parse_record`` logs a WARNING).
+        or does not parse (``_parse_record`` logs a WARNING).  Any other
+        ``OSError`` from the read, or a ``UnicodeDecodeError`` decoding it,
+        propagates.
         """
         for attempt in range(2):
             path = self._locate_path(escalation_id)

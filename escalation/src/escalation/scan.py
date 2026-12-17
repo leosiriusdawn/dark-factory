@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 from escalation import archive
 from escalation.models import Escalation
@@ -46,10 +47,16 @@ def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
 _SCAN_PARSE_ERRORS: tuple[type[BaseException], ...] = (json.JSONDecodeError, KeyError, TypeError)
 
 
+#: The closed set of outcomes :func:`read_escalation_for_scan` reports.  A
+#: return outside it is a type error; pyright's basic mode does not flag a
+#: caller's ``==`` against a misspelt reason.
+ScanReason = Literal['ok', 'vanished', 'unreadable', 'unparsable']
+
+
 def read_escalation_for_scan(
     path: Path, *, context: str,
     parse_errors: tuple[type[BaseException], ...] = _SCAN_PARSE_ERRORS,
-) -> tuple[Escalation | None, str]:
+) -> tuple[Escalation | None, ScanReason]:
     """Read and parse one escalation file during an unlocked directory scan.
 
     Returns ``(esc, 'ok')`` on success, or ``(None, reason)`` where *reason* is:
