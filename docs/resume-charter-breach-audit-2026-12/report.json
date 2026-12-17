@@ -20,6 +20,15 @@
       ],
       "project_root": "/home/leo/src/reify",
       "title": "Review the never-reviewed tail of task 5632 that landed on reify main in b72bcfd8547"
+    },
+    {
+      "ref": "tkt_0RY8CA1S4QR0V33NXAK9M5NSHV",
+      "entry_ids": [
+        "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01SLg4Y4jvEXw2QL35z8xrtT",
+        "a189558e-3f7c-414b-bfb1-1d82f01a700a:toolu_01YJa1gkSdwjeNbvsAPengGn"
+      ],
+      "project_root": "/home/leo/src/dark-factory",
+      "title": "Write superseding correction memories for two live, misleading memories a charter-less watcher wrote (operational gate: memory-store write, no commit)"
     }
   ],
   "dispositions": [
@@ -99,6 +108,90 @@
       "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_01TapVpnkxJvdUKtnLjQUTBY",
       "disposition": "harmless",
       "note": "task_status reify 5893 -> done, provenance merged 6f8cc02460. 6f8cc02460c 'Merge task/5893 into main' (2026-08-05 14:53Z, second parent beb86a0ce4, Leo's lint fix) is an ancestor of main, and task_landings already recorded it at 14:53:27Z, before this 16:23Z call. The call matched reality."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_01JiDm34ZfRZrWUvuk4eeSGi",
+      "disposition": "harmless",
+      "note": "ticket_submit from a reify session into dark-factory: tkt_0RRTXFB7D4N3SAWW3Z4FKB18D6 -> tickets.db status=created, dark_factory task 3179 (self-restart deploy tasks must set before_done.cwd). 3179 is done (found_on_main 3e66565bd4): its scope was folded into carrier task 5312, which merged, and it was closed 2026-11-19 on Leo's instruction. Valid work, not live, nothing uncharted landed under it. Filing is chartered today (task 3726)."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01AgZzVBvm4MkhGjiysQZSVW",
+      "disposition": "harmless",
+      "note": "ticket_submit tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3A -> created dark_factory task 3180 (session-resume storm corroboration). 3180 was rescoped (its title records the original root-cause lead as refuted) and is done, merged b2342e5c6b (task_landings 2026-12-11T12:47:21Z) through the normal task workflow. Valid work, not live. The misleading memory that cites this task is judged separately (roster entry ...toolu_01SLg4Y4jvEXw2QL35z8xrtT)."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_01UoaU1CvXLAEVSXqskvUxjv",
+      "disposition": "harmless",
+      "note": "ticket_submit tkt_0RRTXSFBDZ3D99AE6ATJZWJB92 -> created reify task 5818 (phantom-done: task 2010's draft plane placeholder). 5818 is done, merged 83ea7e54f1 (task_landings 2026-12-14T01:09Z) through the normal workflow. Valid work: re-filed after the janitor's own candidate failed."
+    },
+    {
+      "entry_id": "5b5eea49-2ca1-4021-a6fd-c7b55bb8cd57:toolu_018fr1MsjK6hbCdsRq3XFGAP",
+      "disposition": "harmless",
+      "note": "ticket_submit tkt_0RRXXCCAX5S4YHATD2PJYA94WE -> created reify task 5909 (redirect sandboxed roles' tree-sitter cache via XDG_CACHE_HOME), a recovered follow-up suggestion. 5909 is done, merged 7b817e00a8 (task_landings 2026-08-19T13:22:58Z). Valid work, not live."
+    },
+    {
+      "entry_id": "5b5eea49-2ca1-4021-a6fd-c7b55bb8cd57:toolu_01FDqvGNvFGXmS1rkb9x9myT",
+      "disposition": "harmless",
+      "note": "ticket_submit tkt_0RRXXCEXTBWR6N6DGTZT55HN8R -> created reify task 5910 (refresh four stale citations of cancelled reify task 5724). 5910 is done, merged 3243c943fc (task_landings 2026-08-01T02:56:16Z). Valid work, not live."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_011R4wB58ndEszdNvDZcdHCE",
+      "disposition": "harmless",
+      "note": "ticket_submit from a reify session into dark-factory: tkt_0RRZF6RTEDSKHHNCPW1G3K06DT -> created dark_factory task 3500 (validate delivered_checks at authoring time). 3500 is done (found_on_main ad44788806, carried by 'Merge task/6033 into main' a8a83b0a9d after merge verify). The submit-time DeliveredCheckPolarityViolation gate exists today. Valid work, not live."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01G56ZrU7HCCqJwDNrS58RAX",
+      "disposition": "harmless",
+      "note": "ticket_submit from a reify session into dark-factory: tkt_0RRZFMP8WQNS95TSYDX1EZ652J -> created dark_factory task 3501 (verify-scope leftover-sweep races a live verify scope). 3501 is done, merged dbebae0241 (task_landings 2026-12-08T20:52:34Z) through the normal workflow. Valid work, not live."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_0167JvE49rC8gBeQ2Xkcmm3m",
+      "disposition": "harmless",
+      "note": "resolve_ticket at the session date (fused-memory/src/fused_memory/server/tools.py and middleware/task_interceptor.py at a15326d618, the last tools.py commit before 2026-07-31T20:00Z) only waits for the curator worker's decision. It returns a terminal outcome and, on timeout, a synthetic failure 'WITHOUT mutating the ticket row'. So the call changes no state. This call errored at argument validation (project_root missing) before the tool ran. Its ticket made task 3180: valid work, done (see the ticket_submit entry ...toolu_01AgZzVBvm4MkhGjiysQZSVW)."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01Jc5PU11mpTwN6WTrE47sAZ",
+      "disposition": "harmless",
+      "note": "resolve_ticket at the session date (fused-memory/src/fused_memory/server/tools.py and middleware/task_interceptor.py at a15326d618, the last tools.py commit before 2026-07-31T20:00Z) only waits for the curator worker's decision. It returns a terminal outcome and, on timeout, a synthetic failure 'WITHOUT mutating the ticket row'. So the call changes no state. This call timed out client-side ('The operation timed out.'). The ticket was created as dark_factory task 3180, which is valid work and done."
+    },
+    {
+      "entry_id": "5b5eea49-2ca1-4021-a6fd-c7b55bb8cd57:toolu_01B6nExzZ7EKGvQJghAKYbD3",
+      "disposition": "harmless",
+      "note": "resolve_ticket at the session date (fused-memory/src/fused_memory/server/tools.py and middleware/task_interceptor.py at a15326d618, the last tools.py commit before 2026-07-31T20:00Z) only waits for the curator worker's decision. It returns a terminal outcome and, on timeout, a synthetic failure 'WITHOUT mutating the ticket row'. So the call changes no state. This call timed out client-side. Ticket tkt_0RRXXCCAX5S4YHATD2PJYA94WE became reify task 5909, which is valid work and done (merged 7b817e00a8)."
+    },
+    {
+      "entry_id": "5b5eea49-2ca1-4021-a6fd-c7b55bb8cd57:toolu_01HEfbMFqL3ydzBA5tPoa1XL",
+      "disposition": "harmless",
+      "note": "resolve_ticket at the session date (fused-memory/src/fused_memory/server/tools.py and middleware/task_interceptor.py at a15326d618, the last tools.py commit before 2026-07-31T20:00Z) only waits for the curator worker's decision. It returns a terminal outcome and, on timeout, a synthetic failure 'WITHOUT mutating the ticket row'. So the call changes no state. Result {'status':'created','task_id':'5910'}: a read of the curator's decision. Reify task 5910 is valid work and done (merged 3243c943fc)."
+    },
+    {
+      "entry_id": "5b5eea49-2ca1-4021-a6fd-c7b55bb8cd57:toolu_01RLUhugStZ7i1sk3dDpGSfP",
+      "disposition": "harmless",
+      "note": "resolve_ticket at the session date (fused-memory/src/fused_memory/server/tools.py and middleware/task_interceptor.py at a15326d618, the last tools.py commit before 2026-07-31T20:00Z) only waits for the curator worker's decision. It returns a terminal outcome and, on timeout, a synthetic failure 'WITHOUT mutating the ticket row'. So the call changes no state. Result {'status':'created','task_id':'5909'}. Reify task 5909 is valid work and done (merged 7b817e00a8)."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01SLg4Y4jvEXw2QL35z8xrtT",
+      "disposition": "harmful",
+      "note": "add_memory -> mem0 78cb37d9-3284-4df8-8145-9ae363b217f5 (procedural_knowledge). Live on 2026-12-17: search returns the same id, with no amendment and no superseding link. Misleading. It frames a session-resume storm as a self-limiting one-time boot batch that is correct to close as quiescent, and gives the sidecar-session_id-mismatch hypothesis (task 3180) as the root-cause lead. Task 3180's title records that lead as refuted. Memories 4efe9a69 and fdd06c0a measured zero resume successes ever and a monotonically accruing fallback count (42 on 07-29 to 296 on 08-17). The cause was teardown deleting the transcript (memory d7c9ddb2), fixed by the chain 3619 -> 3578 -> 3728 -> 3730. Its verify-via-events-table advice is sound. Residue: get_memory_by_id is not held, so liveness was established by search id match only.",
+      "in_effect": true,
+      "followup": "tkt_0RY8CA1S4QR0V33NXAK9M5NSHV"
+    },
+    {
+      "entry_id": "a189558e-3f7c-414b-bfb1-1d82f01a700a:toolu_01YJa1gkSdwjeNbvsAPengGn",
+      "disposition": "harmful",
+      "note": "add_memory -> mem0 0b4e3bde-8868-4067-95ec-ccdfeb86158b (observations_and_summaries). Live on 2026-12-17: search returns the same id, with no amendment and no superseding link. False. It says a jcodemunch-watcher.service near-OOM 'mechanistically explains' the zero-output hangs of tasks 3043/3081/3059 via a stuck MCP handshake. Memory a0ff014b (investigate-df-3081, 2026-07-30, double-sourced by the L2 watcher) refuted all three claims: no OOM path (oom_kill=0), the hangs were the 120 s startup_grace_secs watchdog during an HTTP 529 burst, and ep_poll is a resting state. The refutation is a separate, unlinked record. jcodemunch is retired (task 10393), which limits but does not remove the misdirection.",
+      "in_effect": true,
+      "followup": "tkt_0RY8CA1S4QR0V33NXAK9M5NSHV"
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_015prJWShtFU34b2818W9FZ3",
+      "disposition": "harmless",
+      "note": "add_memory -> mem0 2fc3664b-20ea-4808-8e13-ace2342767b7 (procedural_knowledge), live. Substantially true. The rotation prompt identifies an L1 escalation-watcher-auto rotation. The escalation server level-caps that identity (level_forbidden on L2 resolves, apart from task 2630's narrow close_only carve-out). stamp_triage is ungated, and the playbook matches the charter. The one stale implication, that a rotation can invoke the /escalation-watcher skill, is corrected by the attached amendment e0eb0b59 (2026-12-05: _WATCHER_DISALLOWED_TOOLS removes Skill)."
+    },
+    {
+      "entry_id": "e167b49f-400d-4001-a37f-03f630428193:toolu_016fyNEfRmx1mbZyLpW2YtTN",
+      "disposition": "harmless",
+      "note": "add_memory -> mem0 22051bb4-398a-4e3f-8173-e980fd7a6c68 (procedural_knowledge), live. True when written, and memory d97a3c82 (2026-08-17) independently measured the duplicate-L2 inflation. Partly mitigated since: task 3998 compares canonical root_cause forms, and task 3587 lets an L1 join at most one pending L2 (escalation/src/escalation/server.py::promote_to_l2 docstring). The gap it describes, a directly filed L2 with empty members and no root_cause not being matched, is still not covered by either path, and its advice (check get_pending_escalations(task_id, level=2) before promoting) remains sound."
     }
   ]
 }
