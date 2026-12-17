@@ -478,11 +478,22 @@ stacked on it.
 ## Accepted residual risk
 
 Docstrings count as comments, although `__doc__` is visible at runtime: MCP tool
-descriptions and argparse help are built from it. A comments-only merge can
-therefore change runtime text without any runtime test in the narrow set. The
-backstops are:
+descriptions and argparse help are built from it. The modules each MCP server
+serves its tool descriptions and instructions from are registered in
+`orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`:
+fused-memory's `server/tools.py` and `server/agent_tool_descriptions.py`, and
+escalation's `server.py`, `agent_tool_descriptions.py` and
+`server_instructions.py`. A comments-only change to one therefore runs that
+server's description-budget test, both in the narrow set and at the task leg
+(task 14408). What stays residual is argparse help, and any other test that
+pins a docstring's wording: a comments-only merge can change that text without
+the test that reads it in the narrow set. The backstops are:
 
-- the task-role verify the branch already passed;
+- the task-role verify the branch already passed. It runs only the touched
+  tests, the guard family and the registered consumers, not the importers:
+  task 10001's docstring-only change to fused-memory `tools.py` passed both
+  its task-role verify and `comments_gate` while overrunning its description
+  budget, and main stayed red until task 14405 shortened it;
 - the whole-tree guard family in the narrow set;
 - the main-tip sweep;
 - the shadow's cold leg over map-less lands.
