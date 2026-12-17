@@ -45,7 +45,6 @@ from orchestrator.artifacts import (
     format_issue_section,
     iteration_entry_written_by_orchestrator,
     meta_root_for_worktree,
-    plan_task_text_fp,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
@@ -597,14 +596,34 @@ class TestPlanProvenance:
         artifacts.stamp_plan_provenance('session-abc123')
         assert PLAN_TASK_TEXT_FP_KEY not in artifacts.read_plan()
 
-    def test_plan_task_text_fp_reads_a_stamped_fingerprint(self):
-        assert plan_task_text_fp({PLAN_TASK_TEXT_FP_KEY: 'tfp:x'}) == 'tfp:x'
+    def test_confirm_injected_plan_confirms_a_partial_plan_injected(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        confirmed = artifacts.confirm_injected_plan()
+        on_disk = artifacts.read_plan()
+        assert on_disk['_confirmed_by'] == 'injected'
+        assert isinstance(on_disk['_finalized_at'], str) and on_disk['_finalized_at']
+        assert confirmed.state is PlanState.CONFIRMED
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.INJECTED
+        assert confirmed == read_model(artifacts)
 
-    @pytest.mark.parametrize('plan', [
-        {}, {PLAN_TASK_TEXT_FP_KEY: ''}, {PLAN_TASK_TEXT_FP_KEY: None}, {PLAN_TASK_TEXT_FP_KEY: 7},
-    ], ids=['absent', 'empty', 'none', 'int'])
-    def test_plan_task_text_fp_is_none_for_an_absent_or_malformed_stamp(self, plan: dict):
-        assert plan_task_text_fp(plan) is None
+    def test_confirm_injected_plan_leaves_an_architect_confirmed_plan_byte_for_byte(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, '_confirmed_by': 'architect'})
+        before = artifacts.artifact_path('plan.json').read_bytes()
+        confirmed = artifacts.confirm_injected_plan()
+        assert artifacts.artifact_path('plan.json').read_bytes() == before
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.ARCHITECT
+        assert confirmed.state is PlanState.CONFIRMED
+
+    @pytest.mark.parametrize('plan', [None, {'task_id': 'task-1', 'steps': []}], ids=['no-plan', 'stepless'])
+    def test_confirm_injected_plan_refuses_a_missing_or_stepless_plan(
+        self, artifacts: TaskArtifacts, plan: dict | None,
+    ):
+        if plan is not None:
+            artifacts.write_plan(plan)
+        with pytest.raises(ValueError, match='steps'):
+            artifacts.confirm_injected_plan()
 
     def test_validate_plan_owner_true_for_matching_session(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
