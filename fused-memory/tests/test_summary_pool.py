@@ -617,10 +617,7 @@ class TestCycleSummaryMirrorCensus:
 
     @pytest.fixture
     def service(self, build_memory_service, mock_config, mem0):
-        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=mem0)
-        svc.durable_queue = MagicMock()
-        svc.durable_queue.enqueue = AsyncMock(return_value=1)
-        return svc
+        return build_memory_service(mock_config, graphiti=MagicMock(), mem0=mem0)
 
     @pytest.mark.parametrize('remediation', [True, False], ids=['remediation', 'full-cycle'])
     @pytest.mark.parametrize(
@@ -637,7 +634,7 @@ class TestCycleSummaryMirrorCensus:
     ):
         caplog.set_level(logging.WARNING, logger='fused_memory.services.memory_metadata_census')
         report = StageReport(
-            stage=StageId.task_knowledge_sync,
+            stage=StageId(stage),
             started_at=datetime(2026, 7, 10, 11, 0, 0, tzinfo=UTC),
             completed_at=datetime(2026, 7, 10, 11, 5, 0, tzinfo=UTC),
             items_flagged=[],
