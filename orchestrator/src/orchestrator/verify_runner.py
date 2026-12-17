@@ -66,6 +66,7 @@ from shared.git_async import run_git
 from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.build_cache_facts import build_cache_from_wire
+from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -3363,6 +3364,10 @@ class VerifyRunnerPool:
             else:
                 raise
         duration_ms = round((time.monotonic() - t0) * 1000)
+        await observe_verify(getattr(result, 'build_cache', None), VerifyOrigin(
+            host=None if actual_runner.is_local else actual_runner.name,
+            role='merge', task_id=self._task_id, merge_commit=merge_sha,
+        ))
 
         # Task 3789 (ε): re-stamp the carried observation's `runner`.
         #
