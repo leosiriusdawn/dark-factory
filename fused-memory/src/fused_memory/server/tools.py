@@ -11852,10 +11852,11 @@ def create_mcp_server(
                   adding, changing or dropping it is rejected with
                   ``error == 'done_provenance_via_update_task'``. The same
                   holds for ``declared_scope`` (refused with
-                  ``error == 'declared_scope_write_authority'``) and
-                  ``deferral`` (``error == 'deferral_write_authority'``): send
-                  each back exactly as read; every mode accepts an unchanged
-                  echo of either. It holds too for ``defects`` and
+                  ``error == 'declared_scope_write_authority'``),
+                  ``deferral`` (``error == 'deferral_write_authority'``) and
+                  ``cancel_reason`` (``error == 'cancel_reason_write_authority'``):
+                  send each back exactly as read; every mode accepts an
+                  unchanged echo of any of them. It holds too for ``defects`` and
                   ``defect_test_retirements``, refused with
                   ``error == 'defect_records_via_update_task'``:
                   after creation only ``declare_defect`` and

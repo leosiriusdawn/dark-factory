@@ -41,7 +41,11 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
 
 @pytest_asyncio.fixture
 async def stack(build_stack: StackBuilder) -> Stack:
-    return await build_stack(reason_enforce=True)
+    built = await build_stack(reason_enforce=True)
+    # A landed update_task over MCP re-embeds the task in the curator's Qdrant corpus
+    # (TaskInterceptor.update_task); these rows judge the metadata floor, not the corpus.
+    built.config.curator.enabled = False
+    return built
 
 
 def _sorted_json(value: object) -> str:

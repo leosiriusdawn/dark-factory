@@ -56,6 +56,7 @@ from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFil
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import task_timestamp_now
 from fused_memory.backends.task_backend_errors import (
+    CancelReasonWriteAuthorityError,
     DeclaredScopeWriteAuthorityError,
     DefectRecordsWriteAuthorityError,
     DeferralWriteAuthorityError,
@@ -6619,7 +6620,9 @@ class TaskInterceptor:
            ``{'success': False, 'error': 'status_via_update_task' | 'done_provenance_via_update_task',
            'task_id': …, …}`` shape defined in ``task_backend_errors.py`` (task C2).
            Any add, alter or removal of ``metadata.deferral`` raises
-           ``DeferralWriteAuthorityError``, returned the same way, and so does
+           ``DeferralWriteAuthorityError``, and of ``metadata.cancel_reason``
+           ``CancelReasonWriteAuthorityError`` (an unchanged echo of either
+           passes), returned the same way, and so does
            any add, change or removal of ``metadata.defects`` /
            ``metadata.defect_test_retirements`` (the same carry-verbatim rule as
            ``done_provenance``): :class:`~fused_memory.backends.task_backend_errors.DefectRecordsWriteAuthorityError`,
@@ -6852,6 +6855,7 @@ class TaskInterceptor:
                 DoneProvenanceWriteAuthorityError,
                 DefectRecordsWriteAuthorityError,
                 DeferralWriteAuthorityError,
+                CancelReasonWriteAuthorityError,
                 MetadataNotAnObjectError,
                 DependencyCycle,
             ) as e:

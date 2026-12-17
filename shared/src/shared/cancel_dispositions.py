@@ -818,6 +818,7 @@ class CancelReasonRefusalCode(StrEnum):
 
     REQUIRED = 'cancel_reason_required'
     INVALID = 'cancel_reason_invalid'
+    WRITE_AUTHORITY = 'cancel_reason_write_authority'
 
     @property
     def error_type(self) -> str:

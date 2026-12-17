@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, ClassVar
 
+from shared.cancel_dispositions import CANCEL_REASON_KEY, CancelReasonRefusalCode
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, StampViolation
 from shared.followup_items import (
     FOLLOWUP_ITEMS_METADATA_KEY,
@@ -322,6 +323,38 @@ class DeferralWriteAuthorityError(TaskmasterError):
             'task_id': self.task_id,
             'path': self.path,
             'hint': _DEFERRAL_WRITE_AUTHORITY_HINT,
+        }
+
+
+_CANCEL_REASON_WRITE_AUTHORITY_HINT = (
+    "Only set_task_status/commit_planning entering status='cancelled' write metadata.cancel_reason, "
+    'and only leaving cancelled clears it; update_task and submit_task may not add, alter or '
+    'remove it (an unchanged echo of the stored value is accepted). A pre-gate cancelled row '
+    'gets its legacy record from scripts/migrate_cancel_reasons.py through the '
+    'stamp_legacy_cancel_reason seam. See docs/task-authoring.md §9.'
+)
+
+
+class CancelReasonWriteAuthorityError(TaskmasterError):
+    """Raised when a metadata writer would add, alter or remove ``metadata.cancel_reason``.
+
+    The status write is the record's only writer (task 14074; plans/cancel-with-children-prd.md,
+    the task-8264 amendment). Call :meth:`to_error_dict` for the wire shape.
+    """
+
+    def __init__(self, task_id: str | None) -> None:
+        self.task_id = task_id
+        super().__init__('TASKMASTER_TOOL_ERROR', _CANCEL_REASON_WRITE_AUTHORITY_HINT)
+
+    def to_error_dict(self) -> dict[str, Any]:
+        code = CancelReasonRefusalCode.WRITE_AUTHORITY
+        return {
+            'success': False,
+            'error': code.value,
+            'error_type': code.error_type,
+            'task_id': self.task_id,
+            'path': f'metadata.{CANCEL_REASON_KEY}',
+            'hint': _CANCEL_REASON_WRITE_AUTHORITY_HINT,
         }
 
 
@@ -641,6 +674,7 @@ __all__ = [
     'DoneProvenanceWriteAuthorityError',
     'DefectRecordsWriteAuthorityError',
     'DeferralWriteAuthorityError',
+    'CancelReasonWriteAuthorityError',
     'DeclaredScopeWriteAuthorityError',
     'FollowupItemsRefusedError',
     'DependencyCycle',

@@ -96,7 +96,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'unhalt_reconciliation': 1000,
         'update_edge': 2000,
         'update_memory': 4750,
-        'update_task': 3250,
+        'update_task': 3500,
     }),
     instructions=2200,
     table_home='fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET',
