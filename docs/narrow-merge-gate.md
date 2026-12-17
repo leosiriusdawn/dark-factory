@@ -480,11 +480,9 @@ stacked on it.
 Docstrings count as comments, although `__doc__` is visible at runtime: MCP tool
 descriptions and argparse help are built from it. The modules each MCP server
 serves its tool descriptions and instructions from are registered in
-`orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`:
-fused-memory's `server/tools.py` and `server/agent_tool_descriptions.py`, and
-escalation's `server.py`, `agent_tool_descriptions.py` and
-`server_instructions.py`. A comments-only change to one therefore runs that
-server's description-budget test, both in the narrow set and at the task leg
+`orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`,
+with that server's description-budget test as consumer. A comments-only change
+to one therefore runs that test, both in the narrow set and at the task leg
 (task 14408). What stays residual is argparse help, and any other test that
 pins a docstring's wording: a comments-only merge can change that text without
 the test that reads it in the narrow set. The backstops are:
