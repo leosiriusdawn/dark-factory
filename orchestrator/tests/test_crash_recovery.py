@@ -112,13 +112,14 @@ def _make_plan(
     task_id: str = 'test',
     *,
     session_id: str | None = None,
+    confirmed_at: str | None = None,
 ) -> dict:
     """Build a plan dict with the given step completion counts.
 
-    When ``session_id`` is provided, the plan is provenance-stamped (mirrors
-    artifacts.stamp_plan_provenance), which signals the recovery path that
-    the architect already produced this plan and the worktree should be
-    preserved for revalidation rather than wiped.
+    ``confirmed_at`` writes ``_finalized_at`` (the plan was confirmed) and
+    ``session_id`` writes ``_session_id`` (a session stamped it). A plan with
+    steps and both is STAMPED; with steps and neither it is PARTIAL; with no
+    steps it is a SHELL whatever it carries.
     """
     steps = []
     for i in range(steps_total):
@@ -133,9 +134,14 @@ def _make_plan(
         'title': 'Test Task',
         'steps': steps,
     }
+    if confirmed_at is not None:
+        plan['_finalized_at'] = confirmed_at
     if session_id is not None:
         plan['_session_id'] = session_id
     return plan
+
+
+_CONFIRMED_AT = '2026-12-01T00:00:00+00:00'
 
 
 def _setup_worktree(base: Path, task_id: str, plan: dict | None = None):
@@ -424,18 +430,14 @@ class TestRecoverCrashedTasks:
         harness.git_ops.cleanup_worktree.assert_called_once_with(wt, '36')  # type: ignore[attr-defined]
 
     async def test_recover_plan_no_progress_cleaned_up(self, harness: Harness):
-        """Unstamped plan with all steps pending -> cleaned up.
+        """A confirmed but unowned plan with all steps pending -> cleaned up.
 
-        The predicate is ``_session_id`` presence rather than step-count alone:
-        an unstamped plan represents a half-written architect output (the
-        stamp is applied AFTER successful create_plan), so there is nothing
-        worth preserving.
+        ``_plan`` plans such a plan afresh (only its proposals carry over),
+        so the worktree holds nothing a resumed dispatch would reuse.
         """
-        plan = _make_plan(steps_done=0, steps_total=4)
-        # Predicate-shape lock: this scenario must hit the "unstamped" branch.
-        assert '_session_id' not in plan, (
-            '_make_plan default must produce an unstamped plan'
-        )
+        plan = _make_plan(steps_done=0, steps_total=4, task_id='37', confirmed_at=_CONFIRMED_AT)
+        # Predicate-shape lock: this scenario must be CONFIRMED, not STAMPED.
+        assert Plan.from_json(plan).state is PlanState.CONFIRMED
         wt = _setup_worktree(harness.git_ops.worktree_base, '37', plan)
 
         await harness._recover_crashed_tasks()
@@ -456,7 +458,7 @@ class TestRecoverCrashedTasks:
         """
         plan = _make_plan(
             steps_done=0, steps_total=4, task_id='38',
-            session_id='38-deadbeefcafe',
+            session_id='38-deadbeefcafe', confirmed_at=_CONFIRMED_AT,
         )
         wt = _setup_worktree(harness.git_ops.worktree_base, '38', plan)
         # Seed a stale plan.lock to verify it's unlinked on preservation.
@@ -474,6 +476,39 @@ class TestRecoverCrashedTasks:
         assert '38' in harness._preserved_worktrees
         # Stale lock cleared.
         assert not lock_path.exists()
+
+    async def test_recover_partial_no_done_preserved_for_the_completion_pass(self, harness: Harness):
+        """A PARTIAL zero-done plan (steps, never confirmed, never stamped) is preserved.
+
+        Open question 1 of the S9 PRD, decided: ``_plan`` finishes a PARTIAL
+        plan with its completion pass, so wiping the worktree would cost an
+        architect re-plan.
+        """
+        plan = _make_plan(steps_done=0, steps_total=4, task_id='39')
+        assert Plan.from_json(plan).state is PlanState.PARTIAL
+        wt = _setup_worktree(harness.git_ops.worktree_base, '39', plan)
+        lock_path = wt / '.task' / 'plan.lock'
+        lock_path.write_text(json.dumps({'session_id': 'old', 'owner_pid': 1}))
+
+        await harness._recover_crashed_tasks()
+
+        harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
+        assert wt.exists()
+        assert '39' not in harness._recovered_plans
+        assert '39' in harness._preserved_worktrees
+        assert not lock_path.exists()
+
+    async def test_recover_shell_plan_carrying_a_session_is_cleaned_up(self, harness: Harness):
+        """A stepless plan is a SHELL whatever markers it carries: a bare ``_session_id`` preserves nothing."""
+        plan = _make_plan(steps_done=0, steps_total=0, task_id='40', session_id='40-deadbeefcafe')
+        assert Plan.from_json(plan).state is PlanState.SHELL
+        wt = _setup_worktree(harness.git_ops.worktree_base, '40', plan)
+
+        await harness._recover_crashed_tasks()
+
+        assert '40' not in harness._recovered_plans
+        assert '40' not in harness._preserved_worktrees
+        harness.git_ops.cleanup_worktree.assert_called_once_with(wt, '40')  # type: ignore[attr-defined]
 
     async def test_recover_corrupt_plan_cleaned_up(self, harness: Harness):
         """Invalid JSON in plan.json -> cleaned up with warning."""
@@ -752,7 +787,7 @@ class TestRecoverCrashedTasks:
         """A stamped plan path takes precedence; any sidecar is stale and cleared."""
         plan = _make_plan(
             steps_done=0, steps_total=2, task_id='66',
-            session_id='66-aaaabbbbcccc',
+            session_id='66-aaaabbbbcccc', confirmed_at=_CONFIRMED_AT,
         )
         wt = _setup_worktree(harness.git_ops.worktree_base, '66', plan)
         sidecar_path = wt / '.task' / 'agent_session.json'
@@ -779,8 +814,8 @@ class TestRecoverCrashedTasks:
         # Task with no plan — should be cleaned
         wt_noplan = _setup_worktree(base, '51')
 
-        # Task with no progress — should be cleaned
-        plan_empty = _make_plan(steps_done=0, steps_total=3)
+        # Task with no progress (a stepless SHELL plan) — should be cleaned
+        plan_empty = _make_plan(steps_done=0, steps_total=0, task_id='52')
         wt_noprog = _setup_worktree(base, '52', plan_empty)
 
         await harness._recover_crashed_tasks()
@@ -2021,7 +2056,7 @@ class TestRecoverCrashedTasksWarmLaneEdgeCases:
         base = harness.git_ops.worktree_base
         plan = _make_plan(
             steps_done=0, steps_total=4, task_id='77',
-            session_id='77-aabbccddeeff',
+            session_id='77-aabbccddeeff', confirmed_at=_CONFIRMED_AT,
         )
         lane_path = _setup_lane(base, '_lane-1', plan)
         lock_path = TaskArtifacts.task_root_for(base, '77') / 'plan.lock'
@@ -2639,6 +2674,7 @@ class TestRecordDrivenRecovery:
         base = harness.git_ops.worktree_base
         plan = _make_plan(
             steps_done=0, steps_total=4, task_id='42', session_id='sess-abc',
+            confirmed_at=_CONFIRMED_AT,
         )
         lane = _setup_lane(base, '_lane-0', plan)
         lifecycle = harness.git_ops._lane_lifecycle
@@ -2666,6 +2702,38 @@ class TestRecordDrivenRecovery:
         assert record.task_id == '42'
 
         harness.git_ops.quarantine_worktree.assert_not_called()  # type: ignore[attr-defined]
+        harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
+
+    async def test_adopt_partial_zero_completed_preserves_for_the_completion_pass(
+        self, harness: Harness,
+    ):
+        """ADOPT + a PARTIAL zero-done plan (never confirmed, never stamped) is preserved, not pre-loaded.
+
+        ``_plan`` finishes a PARTIAL plan with its completion pass, so it is
+        kept exactly as a STAMPED one is; its stale plan.lock is cleared.
+        """
+        pool = _attach_pool(harness, size=2)
+        base = harness.git_ops.worktree_base
+        plan = _make_plan(steps_done=0, steps_total=4, task_id='42')
+        assert Plan.from_json(plan).state is PlanState.PARTIAL
+        lane = _setup_lane(base, '_lane-0', plan)
+        lock_path = TaskArtifacts.task_root_for(base, '42') / 'plan.lock'
+        lock_path.write_text(json.dumps({'session_id': 'old', 'owner_pid': 1}))
+        lifecycle = harness.git_ops._lane_lifecycle
+        _seed_lane_record(lifecycle, lane, task_id='42', branch='task/42')
+
+        harness.git_ops._is_registered_worktree = AsyncMock(return_value=True)
+        harness.git_ops.lane_branch_checkouts = AsyncMock(
+            return_value={'42': lane},
+        )
+        harness.scheduler.get_status = AsyncMock(return_value=None)  # non-terminal
+
+        await harness._recover_crashed_tasks()
+
+        assert pool.assignment_for('42') == lane
+        assert '42' not in harness._recovered_plans
+        assert '42' in harness._preserved_worktrees
+        assert not lock_path.exists()
         harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
 
 
@@ -2825,6 +2893,7 @@ class TestRecoveryReadsTheTaskRoot:
         _setup_worktree(base, '38')
         task_root = _setup_task_plan(base, '38', _make_plan(
             steps_done=0, steps_total=4, task_id='38', session_id='38-deadbeefcafe',
+            confirmed_at=_CONFIRMED_AT,
         ))
         lock_path = _stale_lock(task_root)
 
