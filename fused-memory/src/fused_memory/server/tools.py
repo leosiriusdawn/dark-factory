@@ -11331,7 +11331,7 @@ def create_mcp_server(
             )
         except InvalidMetadataLookupError as e:
             return {'error': str(e), 'error_type': 'ValidationError'}
-        normalized = _normalize_project_root(project_root)
+        normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(normalized, dict):
             return normalized
         found = await task_interceptor.find_tasks_by_metadata(

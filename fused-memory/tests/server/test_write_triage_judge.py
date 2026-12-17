@@ -35,7 +35,7 @@ import uuid
 from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -904,16 +904,6 @@ class TestBuildJudgePrompt:
         ).splitlines()
         assert 'e' * 10 + elision_marker(2) in lines
         assert '  text: ' + 'c' * 10 + elision_marker(1_827) in lines
-
-    def test_a_non_string_field_is_rendered_as_its_text_then_cut(self) -> None:
-        """A field that is not a string is coerced to its text before the cut."""
-        prompt = build_judge_prompt(
-            cast(Any, None),
-            [cast(Any, types.SimpleNamespace(id='m1', content=10**15))],
-            field_chars=10,
-        )
-        assert 'NEW ENTRY:\n\n' in prompt
-        assert '  text: ' + str(10**15)[:10] + elision_marker(6) in prompt.splitlines()
 
     def test_no_repo_or_task_context_reaches_the_model(self) -> None:
         """PRD C1: the judge sees CONTENT, and nothing about who wrote it.

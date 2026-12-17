@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -58,7 +57,13 @@ FAST_EXIT_STDERR = (
 )
 
 
-def _fast_exit_subprocess(**overrides: object) -> SubprocessResult:
+def _fast_exit_subprocess(
+    *,
+    stderr: str = FAST_EXIT_STDERR,
+    duration_ms: int = 17331,
+    timed_out: bool = False,
+    transcript_turns: int | None = None,
+) -> SubprocessResult:
     """The esc-3118-1 payload as a ``SubprocessResult``.
 
     duration_ms=17331 is the measured wall clock of the observed instance --
@@ -67,16 +72,14 @@ def _fast_exit_subprocess(**overrides: object) -> SubprocessResult:
     cap hit (see TestClassifyInvocationCliInputRejectedIsNotACap for the
     sub-5s variant that does not).
     """
-    kwargs: dict[str, Any] = {
-        'stdout': '',
-        'stderr': FAST_EXIT_STDERR,
-        'returncode': 1,
-        'duration_ms': 17331,
-        'timed_out': False,
-        'transcript_turns': None,
-    }
-    kwargs.update(overrides)
-    return SubprocessResult(**kwargs)
+    return SubprocessResult(
+        stdout='',
+        stderr=stderr,
+        returncode=1,
+        duration_ms=duration_ms,
+        timed_out=timed_out,
+        transcript_turns=transcript_turns,
+    )
 
 
 class TestParseClaudeOutputMintsCliInputRejectedSubtype:
