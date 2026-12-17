@@ -10,8 +10,8 @@ are the runs.db ``invocations`` columns :data:`RESOURCE_COLUMNS` declares.
 Absence never reads as zero (INV-11): a file the child does not expose reads
 ``None``, and a child nobody joined (no CPU usage) reads ``unavailable``.
 
-Imports only the stdlib and ``shared.cgroup_stats``; nothing from the
-orchestrator, which implements :class:`CgroupPlacement` and injects it. A
+Imports only the stdlib, ``shared.cgroup_stats`` and ``shared.secret_env``
+(whose names a placement may not set); nothing from the orchestrator, which implements :class:`CgroupPlacement` and injects it. A
 direct-import submodule, not re-exported from ``shared/__init__.py``.
 """
 
@@ -35,6 +35,7 @@ from shared.cgroup_stats import (
     Unreadable,
     read_cgroup,
 )
+from shared.secret_env import AGENT_ENDPOINT_VARS, is_secret_env_name
 
 __all__ = [
     'RESOURCE_COLUMNS',
@@ -107,19 +108,37 @@ def _check_resources(record: AttemptResources) -> None:
         )
 
 
+# Identity the caller sets per attempt and a placement must never override:
+# the per-task config dir and the endpoint selection.
+_RESERVED_ENV_NAMES = frozenset({'CLAUDE_CONFIG_DIR'}) | AGENT_ENDPOINT_VARS
+
+
 def _check_env(env: Mapping[str, str]) -> Mapping[str, str]:
     for key, value in env.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise ValueError(f'env must map str to str, got {key!r}: {value!r}')
+        if is_secret_env_name(key) or key in _RESERVED_ENV_NAMES:
+            raise ValueError(
+                f'env may not set {key!r}: a placement never sets a secret, '
+                'the account token, the config dir or the endpoint'
+            )
     return MappingProxyType(dict(env))
 
 
 @dataclass(frozen=True)
 class SpawnPlacement:
-    """Where one attempt goes: its child cgroup, and env the spawn merges in."""
+    """Where one attempt goes: its child cgroup, and env the spawn merges in.
+
+    The spawn merges *env* last, over the caller's env, so construction
+    refuses every secret-named variable (``shared.secret_env``), the
+    per-task ``CLAUDE_CONFIG_DIR`` and the endpoint variables: a placement
+    can add env, never a credential or the attempt's identity. *env* is
+    left out of the hash (a read-only mapping is unhashable), so equal
+    placements still hash equal.
+    """
 
     cgroup_dir: Path
-    env: Mapping[str, str] = field(default_factory=dict)
+    env: Mapping[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         if not Path(self.cgroup_dir).is_absolute():

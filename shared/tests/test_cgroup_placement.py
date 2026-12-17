@@ -235,6 +235,27 @@ class TestSpawnPlacement:
         with pytest.raises(ValueError, match='env'):
             SpawnPlacement(cgroup_dir=tmp_path, env=env)
 
+    @pytest.mark.parametrize(
+        'name',
+        [
+            'ANTHROPIC_API_KEY',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_OAUTH_TOKEN_ALICE',
+            'CLAUDE_CONFIG_DIR',
+            'ANTHROPIC_BASE_URL',
+            'ANTHROPIC_AUTH_TOKEN',
+        ],
+    )
+    def test_env_refuses_secret_and_identity_names(self, tmp_path, name):
+        with pytest.raises(ValueError, match=name):
+            SpawnPlacement(cgroup_dir=tmp_path, env={name: 'x'})
+
+    def test_is_hashable_and_equal_placements_hash_equal(self, tmp_path):
+        first = SpawnPlacement(cgroup_dir=tmp_path, env={'A': 'b'})
+        second = SpawnPlacement(cgroup_dir=tmp_path, env={'A': 'b'})
+        assert first == second
+        assert hash(first) == hash(second)
+
 
 class TestResourceColumns:
     def test_names_are_the_nine_c5_columns_in_order(self):

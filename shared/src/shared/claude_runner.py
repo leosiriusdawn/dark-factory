@@ -729,8 +729,9 @@ async def run_cli_subprocess(
     A negative *timeout_seconds* raises ValueError before anything is
     spawned, as a negative ``TranscriptWatch`` bound does at construction.
 
-    *wrap_argv*, when set, is applied to *cmd* once, before anything else
-    happens, so a raising wrap spawns nothing.  *env* is copied, never
+    *wrap_argv*, when set, is applied to *cmd* once before the spawn, so a
+    raising wrap spawns nothing (a *placement*'s ``before_spawn`` has already
+    run by then, and its child is still read once).  *env* is copied, never
     mutated.
 
     *stdin_data*, when set, is delivered on the process's stdin.  This avoids
