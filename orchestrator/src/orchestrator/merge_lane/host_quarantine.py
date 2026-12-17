@@ -505,13 +505,15 @@ class HostQuarantine:
           of orphan entries; with no orphans (the steady state) the two agree.
         - An allocator that is not a HostAllocator reads as none
           (:meth:`_host_allocator`).
+        - ``[]`` therefore also means the allocator is not built yet: neither
+          ``SpeculativeMergeWorker.ensure_host_allocator`` (its docstring says
+          when the harness calls it) nor a dispatched merge verify has built
+          it.  Deliberately NOT a fabricated ``local`` entry — an absent
+          allocator is a distinct fact from an idle one.
         - ``task_held_by`` is the harness's task-hold reading for the host
           (``'task:<id>[,task:<id>]'``), else None.  It is independent of
           ``slot_state``: a task turn on a remote host takes no merge slot
           (task 6670, hosts are symmetric).
-        - ``[]`` therefore also means "allocator not built yet (no verify
-          dispatched)".  Deliberately NOT a fabricated ``local`` entry — an
-          absent allocator is a distinct fact from an idle one.
         """
         allocator = self._host_allocator()
         if allocator is None:
@@ -740,9 +742,11 @@ class HostQuarantine:
                 )
 
     def _warn_tracked_hosts_cannot_recover(self) -> None:
-        # Silent when nothing is tracked (the common "no verify dispatched
-        # yet" case at a 120 s cadence); loud when hosts ARE tracked, since
-        # then the missing allocator is the reason none of them can recover.
+        # Silent when nothing is tracked, at a 120 s cadence: the allocator is
+        # unbuilt only until SpeculativeMergeWorker.ensure_host_allocator (its
+        # docstring says when the harness calls it) or a first merge verify
+        # builds it.  Loud when hosts ARE tracked, since then the missing
+        # allocator is the reason none of them can recover.
         if self._runner_unavailable:
             logger.warning(
                 'reprobe: no host allocator built, but %d host(s) are tracked '
