@@ -602,6 +602,26 @@ class NodeNotFoundError(Exception):
     """Raised when a node UUID is not found in FalkorDB."""
 
 
+class EdgeEndpointChangedError(Exception):
+    """reassign_edge refused a move: the end it would move is not the node the caller expected.
+
+    Raised by ``GraphitiBackend.reassign_edge`` when ``expected_old_endpoint_uuid``
+    names a node other than the one the edge's *which_end* carries now, before
+    any write. The caller's read of the edge is stale.
+    """
+
+    def __init__(self, edge_uuid: str, which_end: str, expected_uuid: str, actual_uuid: str) -> None:
+        self.edge_uuid = edge_uuid
+        self.which_end = which_end
+        self.expected_uuid = expected_uuid
+        self.actual_uuid = actual_uuid
+        super().__init__(
+            f'reassign_edge: the {which_end} of edge {edge_uuid} is {actual_uuid}, '
+            f'not the expected {expected_uuid}; nothing was written. Re-read the '
+            f'edge with get_edge_by_uuid and choose again'
+        )
+
+
 class ActiveEdgesError(Exception):
     """Raised when an entity node still has valid active edges and force=False.
 
@@ -2309,6 +2329,7 @@ class GraphitiBackend:
         *,
         which_end: str,
         group_id: str,
+        expected_old_endpoint_uuid: str | None = None,
     ) -> dict[str, Any]:
         """Re-point one RELATES_TO edge's endpoint to a different Entity node, losslessly.
 
@@ -2342,6 +2363,10 @@ class GraphitiBackend:
             new_endpoint_uuid: UUID of the Entity node the endpoint moves onto.
             which_end: Which end to move — ``'source'`` or ``'target'``.
             group_id: Project graph to target.
+            expected_old_endpoint_uuid: Compare-and-swap guard. When given, a
+                real move happens only if the end being moved is still this
+                node. It is checked after the no-op guard, so retrying a
+                landed move still returns ``moved=False`` rather than raising.
 
         Returns:
             Audit dict with keys: ``uuid``, ``which_end``, ``old_endpoint_uuid``,
@@ -2354,6 +2379,8 @@ class GraphitiBackend:
                 that would create a self-referential RELATES_TO edge).
             EdgeNotFoundError: if no RELATES_TO edge with ``edge_uuid`` exists.
             NodeNotFoundError: if no Entity node with ``new_endpoint_uuid`` exists.
+            EdgeEndpointChangedError: if ``expected_old_endpoint_uuid`` is given,
+                the move is real, and the end being moved is another node.
             RuntimeError: if the backend is not initialized, or if more than one
                 RELATES_TO edge shares ``edge_uuid`` (a duplicate-uuid anomaly
                 the uuid-keyed move cannot disambiguate).
@@ -2414,6 +2441,16 @@ class GraphitiBackend:
         # No-op guard: nothing to move (and the operation is idempotent when
         # re-run against an already-reassigned edge).
         moved = new_endpoint_uuid != old_endpoint_uuid
+        # Compare-and-swap: refuse a real move whose end changed since the
+        # caller read it. After the no-op guard, so a retry stays idempotent.
+        if (
+            moved
+            and expected_old_endpoint_uuid is not None
+            and expected_old_endpoint_uuid != old_endpoint_uuid
+        ):
+            raise EdgeEndpointChangedError(
+                edge_uuid, which_end, expected_old_endpoint_uuid, old_endpoint_uuid,
+            )
         # Reject a move that would fold the edge into a self-loop — the moved
         # endpoint landing on the endpoint left in place. This mirrors the
         # self-loop edges redirect_node_edges explicitly deletes in its
