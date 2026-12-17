@@ -17,7 +17,7 @@ import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import Plan, PlanState, TaskArtifacts
 from orchestrator.config import SessionResumeConfig, TranscriptArchiveConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
@@ -610,6 +610,43 @@ class TestRecoverCrashedTasks:
         # Marker cleared — _plan() will reuse the worktree on its own and
         # the next reconcile sweep should not see the task as preserved.
         assert '77' not in harness._preserved_worktrees
+
+    async def test_a_recovered_partial_plan_with_a_done_step_is_handed_in_as_recovered(self, harness: Harness):
+        """Row 5b, harness half: a recovered plan reaches the workflow marked 'recovered', never confirmed here.
+
+        The plan's step-1 was pre-satisfied at authoring time and the
+        architect died before confirm_plan, so it is PARTIAL. The workflow,
+        not the harness, decides what to do with it: origin 'recovered'
+        keeps it from being confirmed INJECTED.
+        """
+        plan = _make_plan(steps_done=1, steps_total=2, task_id='77')
+        assert Plan.from_json(plan).state is PlanState.PARTIAL
+        harness._recovered_plans['77'] = plan
+
+        assignment = MagicMock()
+        assignment.task_id = '77'
+        assignment.task = {'title': 'Recovered task'}
+
+        sem = MagicMock()
+        sem.release = MagicMock()
+
+        with patch('orchestrator.harness.build_workflow') as MockWorkflow:
+            mock_wf = AsyncMock()
+            mock_wf.artifacts = None
+            mock_wf.run.return_value = MagicMock(value='done')
+            mock_wf.metrics = MagicMock(
+                total_cost_usd=0.0,
+                total_duration_ms=0,
+                agent_invocations=0,
+            )
+            MockWorkflow.return_value = mock_wf
+
+            await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))
+
+        call_kwargs = MockWorkflow.call_args.kwargs
+        assert call_kwargs['initial_plan'] is plan
+        assert call_kwargs['initial_plan_origin'] == 'recovered'
+        assert '_finalized_at' not in plan
 
     async def test_recover_plan_task_id_mismatch_cleaned_up(self, harness: Harness):
         """Plan whose task_id doesn't match the worktree dir -> cleaned up."""

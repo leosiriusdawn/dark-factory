@@ -32,6 +32,7 @@ from shared.cli_result import CliSubtype
 from orchestrator.artifacts import (
     PLAN_BASE_COMMIT_KEY,
     PLAN_TASK_TEXT_FP_KEY,
+    PlanConfirmation,
     PlanState,
     TaskArtifacts,
 )
@@ -130,7 +131,7 @@ def seed_plan(
     artifacts.write_plan(plan)
 
 
-def make_scene(tmp_path: Path) -> Scene:
+def make_scene(tmp_path: Path, **workflow_kwargs: Any) -> Scene:
     assignment = MagicMock()
     assignment.task_id = _TASK_ID
     assignment.task = {'id': _TASK_ID, 'title': 'T', 'description': 'd', 'metadata': {}}
@@ -170,6 +171,7 @@ def make_scene(tmp_path: Path) -> Scene:
     wf = TaskWorkflow(
         assignment=assignment, config=config, git_ops=git_ops, scheduler=scheduler,
         briefing=briefing, mcp=MagicMock(), escalation_queue=escalation_queue,
+        **workflow_kwargs,
     )
     worktree = tmp_path / 'wt'
     worktree.mkdir(parents=True)
@@ -457,3 +459,60 @@ class TestTheImplementerRestamp:
         assert _TASK_ID in warning.getMessage()
         self.event_store.emit.assert_not_called()
         assert read_model(scene.artifacts).state is PlanState.PARTIAL
+
+
+def scene_adopting(tmp_path: Path, origin: str, seed: Callable[[TaskArtifacts], None]) -> Scene:
+    """A workflow handed the plan *seed* leaves on disk as its ``initial_plan``, from *origin*."""
+    scratch = TaskArtifacts(tmp_path / 'handed-in')
+    scratch.init(_TASK_ID, 'T', 'd')
+    seed(scratch)
+    return make_scene(tmp_path, initial_plan=scratch.read_plan(), initial_plan_origin=origin)
+
+
+def partial_with_a_committed_step(artifacts: TaskArtifacts) -> None:
+    """An architect authored two steps, pre-satisfied step-1, and died before confirm_plan (row 5b)."""
+    create(artifacts)
+    add_step('step-1', 'test')(artifacts)
+    add_step('step-2')(artifacts)
+    assert artifacts.mark_step_committed('step-1', 'a' * 40)
+
+
+class TestAdoptingAnInitialPlan:
+    """D3: only an orchestrator-injected plan is confirmed INJECTED; a recovered plan keeps its lifecycle."""
+
+    def test_an_injected_partial_plan_is_confirmed_injected_and_stamped(self, tmp_path: Path):
+        scene = scene_adopting(tmp_path, 'injected', lambda a: seed_plan(a, confirmed=False, session=None))
+
+        assert scene.wf._adopt_initial_plan() is True
+
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.session_id == scene.wf.session_id
+        assert plan.lifecycle.confirmation is PlanConfirmation.INJECTED
+        assert scene.wf.plan == scene.artifacts.read_plan()
+
+    @pytest.mark.parametrize('session', [_PRIOR_SESSION, None], ids=['stamped', 'confirmed'])
+    def test_a_recovered_confirmed_plan_is_stamped_by_this_session_keeping_its_confirmer(
+        self, tmp_path: Path, session: str | None,
+    ):
+        scene = scene_adopting(tmp_path, 'recovered', lambda a: seed_plan(a, confirmed=True, session=session))
+
+        assert scene.wf._adopt_initial_plan() is True
+
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.session_id == scene.wf.session_id
+        assert plan.lifecycle.confirmed_at == _CONFIRMED_AT
+        assert plan.lifecycle.confirmation is PlanConfirmation.ARCHITECT
+        assert '_confirmed_by' not in scene.artifacts.read_plan()
+
+    def test_a_recovered_partial_plan_with_a_done_step_is_not_adopted_or_confirmed(self, tmp_path: Path):
+        scene = scene_adopting(tmp_path, 'recovered', partial_with_a_committed_step)
+
+        assert scene.wf._adopt_initial_plan() is False
+
+        on_disk = scene.artifacts.read_plan()
+        assert read_model(scene.artifacts).state is PlanState.PARTIAL
+        assert on_disk['steps'][0]['status'] == 'done'
+        assert '_finalized_at' not in on_disk
+        assert '_confirmed_by' not in on_disk

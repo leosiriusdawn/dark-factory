@@ -36,6 +36,7 @@ from orchestrator.artifacts import (
     LanePlanOccupant,
     PlanConfirmation,
     PlanMutexNotHeld,
+    PlanNotConfirmed,
     PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
@@ -510,19 +511,16 @@ class TestPlanProvenance:
         assert updated['_session_id'] == 'session-abc123'
         assert '_created_at' in updated
 
-    def test_stamping_an_unconfirmed_plan_confirms_it_injected_and_warns(
-        self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
-    ):
+    def test_stamping_an_unconfirmed_plan_raises_and_leaves_plan_json_unchanged(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
-        with caplog.at_level('WARNING', logger='orchestrator.artifacts'):
+        path = artifacts.artifact_path('plan.json')
+        before = path.read_bytes()
+        assert read_model(artifacts).state is PlanState.PARTIAL
+        with pytest.raises(PlanNotConfirmed) as excinfo:
             artifacts.stamp_plan_provenance('session-abc123')
-        plan = read_model(artifacts)
-        assert plan.state is PlanState.STAMPED
-        assert plan.lifecycle.confirmation is PlanConfirmation.INJECTED
-        assert artifacts.read_plan()['_confirmed_by'] == 'injected'
-        (warning,) = _artifacts_warnings(caplog)
-        assert 'task-1' in warning
-        assert 'partial' in warning
+        assert 'task-1' in str(excinfo.value)
+        assert 'partial' in str(excinfo.value)
+        assert path.read_bytes() == before
 
     def test_stamping_a_confirmed_plan_keeps_its_confirmation_silently_and_returns_the_plan(
         self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,

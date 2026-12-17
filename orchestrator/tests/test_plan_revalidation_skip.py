@@ -727,6 +727,7 @@ async def test_kwargless_stamp_keeps_the_fingerprint_so_an_amendment_still_decli
     mid-EXECUTE amendment would self-clear before the next dispatch."""
     f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
     stamped = task_text_fingerprint('d', None)
+    f.artifacts.confirm_injected_plan()
     f.artifacts.stamp_plan_provenance('prior-session-aaa', task_text_fp=stamped)
     f.wf.task['description'] = 'd, amended mid-execute'
 

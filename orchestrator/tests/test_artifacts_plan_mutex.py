@@ -94,6 +94,8 @@ def test_a_plan_rmw_method_waits_for_the_mutex_and_both_writes_survive(
     effect: Callable[[dict], Any],
     expected: Any,
 ) -> None:
+    artifacts.confirm_injected_plan()  # stamp_plan_provenance stamps only a confirmed plan
+
     outcome = race_writer_against_held_mutex(artifacts, lambda: write(artifacts))
 
     assert outcome.blocked, 'the writer did not wait for the held plan mutex'

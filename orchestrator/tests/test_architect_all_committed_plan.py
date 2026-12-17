@@ -745,6 +745,7 @@ def _write_plan(artifacts: TaskArtifacts, workflow: TaskWorkflow) -> None:
         ],
         'steps': [dict(s) for s in _PLAN_STEPS],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     workflow.plan = artifacts.read_plan()
 
@@ -866,6 +867,7 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
             'prerequisites': [],
             'steps': [dict(s) for s in _PLAN_STEPS],
         })
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
 
         (wt / 'red.py').write_text('def test_x(): assert True\n')
@@ -1179,6 +1181,7 @@ def _write_steps_plan(
         'prerequisites': [dict(p) for p in (prerequisites or [])],
         'steps': [dict(s) for s in steps],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     workflow.plan = artifacts.read_plan()
 

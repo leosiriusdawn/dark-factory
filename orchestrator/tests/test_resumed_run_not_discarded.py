@@ -68,6 +68,7 @@ async def _resumed_workflow(
         'prerequisites': [],
         'steps': [{'id': s, 'description': s, 'status': 'pending'} for s in STEP_IDS],
     })
+    workflow.artifacts.confirm_injected_plan()
     workflow.artifacts.stamp_plan_provenance(workflow.session_id)
     monkeypatch.setattr(workflow, '_check_escalations', MagicMock(return_value=[]))
     monkeypatch.setattr(workflow, '_get_head_commit', AsyncMock(return_value='abc123'))

@@ -45,6 +45,7 @@ def _dual_root_artifacts(tmp_path: Path) -> TaskArtifacts:
     artifacts = TaskArtifacts.for_task(worktree, '101')
     artifacts.init('101', 'T', 'd', base_commit='fork111')
     artifacts.write_plan(_one_step_plan())
+    artifacts.confirm_injected_plan()
     return artifacts
 
 
