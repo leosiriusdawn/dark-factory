@@ -17,25 +17,30 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
+    RetryClock,
     invoke_with_cap_retry,
     is_cli_invocation_rejected,
 )
 from shared.config_dir import TaskConfigDir
 from shared.testing import make_gate_mock
+from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
-
-_INVOKE_PATCH = 'shared.cli_invoke.invoke_claude_agent'
-_SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
+from shared.usage_gate import AccountVerdict
 
 _ORIGINAL = 'the original prompt'
 _BUILT = 'BUILT FROM LIVE STATE'
+
+
+def _clock() -> RetryClock:
+    fake = FakeClock()
+    return RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
 
 
 def _ok() -> AgentResult:
@@ -88,7 +93,9 @@ class _Trigger:
     """One retry trigger: what the first attempt returns and how the loop is set up."""
 
     first: AgentResult
-    detect_cap_hit: list[bool] = field(default_factory=lambda: [False, False])
+    verdicts: list[AccountVerdict] = field(
+        default_factory=lambda: [AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED],
+    )
     invoke_kwargs: dict[str, Any] = field(default_factory=dict)
     gated: bool = True
     transcript_session: str = ''
@@ -96,13 +103,16 @@ class _Trigger:
 
 
 _FRESH_TRIGGERS = {
-    'cap-hit-no-session': _Trigger(first=_cap_banner(), detect_cap_hit=[True, False]),
+    'cap-hit-no-session': _Trigger(
+        first=_cap_banner(), verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
+    ),
     'failed-resume': _Trigger(
         first=measured_resume_rejection('sess-caller'),
         invoke_kwargs={'resume_session_id': 'sess-caller'},
     ),
     'auth-failed': _Trigger(
         first=AgentResult(success=False, output='', api_error_status=401, cost_usd=0.0),
+        verdicts=[AccountVerdict.AUTH_FAILED, AccountVerdict.SERVED],
     ),
     'zero-output-wedge-on-resume': _Trigger(
         first=AgentResult(
@@ -117,7 +127,7 @@ _FRESH_TRIGGERS = {
 
 _RESUME_TRIGGER = _Trigger(
     first=_cap_banner(session_id='sess-capped'),
-    detect_cap_hit=[True, False],
+    verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
     transcript_session='sess-capped',
     expect_resume='sess-capped',
 )
@@ -131,20 +141,18 @@ async def _drive(
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=trigger.detect_cap_hit),
+            verdicts=trigger.verdicts,
         )
     config_dir = None
     if trigger.transcript_session:
         config_dir = TaskConfigDir('5730-builder-resume', base_dir=tmp_path)
         _write_progressed_transcript(config_dir.path, trigger.transcript_session)
-    with (
-        patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[trigger.first, _ok()]) as inv,
-        patch(_SLEEP_PATCH, new_callable=AsyncMock),
-    ):
-        result = await invoke_with_cap_retry(
-            gate, 'lbl-builder', config_dir=config_dir,
-            prompt=_ORIGINAL, rebuild_prompt=builder, **trigger.invoke_kwargs,
-        )
+    inv = AsyncMock(side_effect=[trigger.first, _ok()])
+    result = await invoke_with_cap_retry(
+        gate, 'lbl-builder', config_dir=config_dir,
+        prompt=_ORIGINAL, rebuild_prompt=builder, invoke_fn=inv, clock=_clock(),
+        **trigger.invoke_kwargs,
+    )
     return result, inv
 
 
@@ -179,19 +187,14 @@ class TestBuilderConsultedBeforeEveryRedispatch:
         gate = make_gate_mock(
             account_count=3,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b', 'tok-c']),
-            detect_cap_hit=MagicMock(side_effect=[True, True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         builder = AsyncMock(side_effect=['BUILT-1', 'BUILT-2'])
-        with (
-            patch(
-                _INVOKE_PATCH, new_callable=AsyncMock,
-                side_effect=[_cap_banner(), _cap_banner(), _ok()],
-            ) as inv,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            )
+        inv = AsyncMock(side_effect=[_cap_banner(), _cap_banner(), _ok()])
+        await invoke_with_cap_retry(
+            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            invoke_fn=inv, clock=_clock(),
+        )
 
         assert builder.await_args_list == [call(), call()]
         assert [c.kwargs['prompt'] for c in inv.call_args_list] == [
@@ -218,15 +221,12 @@ class TestBuilderConsultedBeforeEveryRedispatch:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=acquire),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=dispatch),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            )
+        await invoke_with_cap_retry(
+            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            invoke_fn=AsyncMock(side_effect=dispatch), clock=_clock(),
+        )
 
         assert order == ['acquire', 'dispatch', 'acquire', 'build', 'dispatch']
 
@@ -245,7 +245,7 @@ class TestBuilderReturningNoneCancelsTheRetry:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=acquire),
-            detect_cap_hit=MagicMock(side_effect=[True]),
+            verdicts=[AccountVerdict.CAPPED],
         )
         return gate
 
@@ -253,13 +253,11 @@ class TestBuilderReturningNoneCancelsTheRetry:
         gate = self._two_account_gate()
         capped_attempt = _cap_banner()
         builder = AsyncMock(return_value=None)
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[capped_attempt]) as inv,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            )
+        inv = AsyncMock(side_effect=[capped_attempt])
+        result = await invoke_with_cap_retry(
+            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            invoke_fn=inv, clock=_clock(),
+        )
 
         assert inv.await_count == 1
         builder.assert_awaited_once_with()
@@ -271,25 +269,24 @@ class TestBuilderReturningNoneCancelsTheRetry:
     async def test_the_cancelled_slot_is_released_not_settled(self):
         gate = self._two_account_gate()
         builder = AsyncMock(return_value=None)
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_cap_banner()]),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            )
+        await invoke_with_cap_retry(
+            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            invoke_fn=AsyncMock(side_effect=[_cap_banner()]), clock=_clock(),
+        )
 
         assert call('tok-second') not in gate.confirm_account_ok.call_args_list
-        gate.on_agent_complete.assert_not_called()
+        # Only the capped first attempt's cost is added (every observed verdict
+        # adds its cost); the cancelled second slot adds none.
+        gate.on_agent_complete.assert_called_once_with(_cap_banner().cost_usd)
         assert call('tok-second') in gate.release_probe_slot.call_args_list
 
     async def test_none_cancels_on_the_no_gate_path(self):
         builder = AsyncMock(return_value=None)
         rejected = _cli_rejected()
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[rejected]) as inv:
-            result = await invoke_with_cap_retry(
-                None, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            )
+        inv = AsyncMock(side_effect=[rejected])
+        result = await invoke_with_cap_retry(
+            None, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder, invoke_fn=inv,
+        )
 
         assert inv.await_count == 1
         assert result is rejected
