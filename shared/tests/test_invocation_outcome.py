@@ -15,6 +15,7 @@ from shared import cli_result as cli_result_module
 from shared import invocation_outcome as invocation_outcome_module
 from shared import usage_gate as usage_gate_module
 from shared.cli_invoke import AgentResult
+from shared.cli_result import parse_claude_output
 from shared.invocation_outcome import (
     OK,
     AuthFailed,
@@ -30,6 +31,7 @@ from shared.invocation_outcome import (
     auth_failure_reason,
     classify_invocation,
 )
+from shared.testing_cli_runner import canned_claude_result
 
 
 class TestInvocationOutcomeSumType:
@@ -999,6 +1001,118 @@ class TestClassifyInvocationClaudeCap:
         result = AgentResult(success=False, output="You're close to the finish line")
         outcome = classify_invocation(result, strict_confirm=True)
         assert isinstance(outcome, Failure)
+
+
+class TestClassifyInvocationStructuredUsageLimit:
+    """B20: the CLI's structured ``api_error: usage_limit_reached`` names a cap by itself.
+
+    The banner text still supplies the reset time and, when a CAP_HIT_PREFIXES
+    prefix matches, the reason; the field alone is the confirmation.
+    """
+
+    @staticmethod
+    def _parsed(**payload) -> AgentResult:
+        return parse_claude_output(
+            canned_claude_result(is_error=True, api_error_status=429, **payload)
+        )
+
+    # --- end to end: CLI result JSON -> parse_claude_output -> classify ---
+
+    @pytest.mark.parametrize('strict_confirm', [True, False])
+    def test_field_with_unrecognised_banner_is_cap_hit(self, strict_confirm):
+        result = self._parsed(
+            api_error='usage_limit_reached',
+            result='API Error: Claude usage limit reached for this account.',
+        )
+        assert result.api_error == 'usage_limit_reached'
+
+        outcome = classify_invocation(result, strict_confirm=strict_confirm)
+
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at is None
+
+    def test_field_takes_the_reset_from_the_banner(self):
+        result = self._parsed(
+            api_error='usage_limit_reached',
+            result='API Error: Claude usage limit reached. Your limit resets in 3h.',
+        )
+
+        before = datetime.now(UTC)
+        outcome = classify_invocation(result, strict_confirm=True)
+        after = datetime.now(UTC)
+
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at is not None
+        assert before + timedelta(hours=3) <= outcome.resets_at <= after + timedelta(hours=3)
+
+    @pytest.mark.parametrize(
+        'payload',
+        [
+            pytest.param({}, id='no-field'),
+            pytest.param({'api_error': 'invalid_request_error'}, id='other-api-error'),
+        ],
+    )
+    def test_without_the_usage_limit_value_unrelated_text_stays_failure(self, payload):
+        result = self._parsed(result='some unrelated text', **payload)
+        assert classify_invocation(result, strict_confirm=True) == Failure(kind='unclassified')
+
+    # --- classifier detail ---
+
+    def test_matching_banner_still_supplies_the_reason(self):
+        banner = "You're out of extra usage for this billing period."
+        result = AgentResult(success=False, output=banner, api_error='usage_limit_reached')
+
+        outcome = classify_invocation(result, strict_confirm=True)
+
+        assert outcome == CapHit(resets_at=None, reason=banner)
+
+    @pytest.mark.parametrize('strict_confirm', [True, False])
+    def test_near_cap_banner_with_the_field_is_cap_hit(self, strict_confirm):
+        result = AgentResult(
+            success=False,
+            output="You're close to reaching your plan limit.",
+            api_error='usage_limit_reached',
+        )
+
+        outcome = classify_invocation(result, strict_confirm=strict_confirm)
+
+        assert isinstance(outcome, CapHit)
+        assert not isinstance(outcome, NearCap)
+
+    def test_field_without_a_banner_names_the_field_in_the_reason(self):
+        result = AgentResult(
+            success=False, output='API Error: request rejected.', api_error='usage_limit_reached',
+        )
+
+        outcome = classify_invocation(result, strict_confirm=True)
+
+        assert isinstance(outcome, CapHit)
+        assert 'usage_limit_reached' in outcome.reason
+
+    @pytest.mark.parametrize(
+        ('overrides', 'expected'),
+        [
+            pytest.param({'success': True}, OK(), id='success-is-ok'),
+            pytest.param(
+                {'api_error_status': 401}, AuthFailed(status=401, body='API Error'), id='auth-401',
+            ),
+            pytest.param(
+                {'stderr': 'permission denied: /tmp/x'},
+                CliLocalError(marker='permission denied'),
+                id='cli-local-error',
+            ),
+        ],
+    )
+    def test_tiers_above_the_cap_arm_keep_their_place(self, overrides, expected):
+        fields = {
+            'success': False,
+            'output': 'API Error',
+            'api_error': 'usage_limit_reached',
+            **overrides,
+        }
+        result = AgentResult(**fields)
+
+        assert classify_invocation(result, strict_confirm=True) == expected
 
 
 class TestClassifyInvocationBackends:
