@@ -74,9 +74,15 @@ SERIES, each gated by the producer named in brackets:
     'task', data.outcome 'returned' and at least one data.legs[] slot_held, at
     or before the landing (S4: the admission plan is emitted for pass and fail
     alike); one MERGE VERIFY is a merge_verify for that task_id at or before it;
-  - figures: low-FU landings, also scaled to S5's 31.5-day window; bundle
-    landings and their items; mean task, merge and total verifies per low-FU
-    landing and per bundle landing, beside the baseline.
+  - figures: all landings; low-FU landings, also scaled to S5's 31.5-day
+    window; bundle landings and their items; mean task, merge and total
+    verifies per landing over all, low-FU and bundle landings, beside the
+    baseline;
+  - COVERAGE, per population: the landings with at least one counted task
+    verify, and those with at least one merge verify. A landing with no such
+    event counts 0 verifies, so where coverage falls short of the landings the
+    means are a floor on what the events record (S4 reported its zero-plan
+    share as a caveat the same way).
   S5 counted landings that landed files, read from git; this counts
   merge_finalized done, which is S4's landing rule.
 - HELD POPULATION [ε]: a HOLDER is a task carrying metadata.followup_holder.
@@ -137,9 +143,10 @@ import math
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -247,6 +254,18 @@ class Project:
     @property
     def undecodable_metadata(self) -> int:
         return sum(1 for task in self.tasks.values() if task.metadata is None)
+
+    @cached_property
+    def holds(self) -> tuple[tuple[FollowupHold, ...], int]:
+        """The decodable metadata.followup_hold records, and how many do not decode; decoded once."""
+        holds: list[FollowupHold] = []
+        undecodable = 0
+        for _task, value in self.metadata_of(FOLLOWUP_HOLD_METADATA_KEY):
+            try:
+                holds.append(FollowupHold.model_validate(value))
+            except ValidationError:
+                undecodable += 1
+        return tuple(holds), undecodable
 
 
 # --- readers -------------------------------------------------------------------
@@ -516,6 +535,14 @@ class Baseline:
     task_verifies_per_landing: float
     merge_verifies_per_landing: float
     backfill_held: int
+    total_verifies_per_landing: float = field(init=False)
+    """Task plus merge verifies per landing, derived; a field so the JSON payload carries it."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, 'total_verifies_per_landing',
+            round(self.task_verifies_per_landing + self.merge_verifies_per_landing, 2),
+        )
 
 
 S5_WINDOW_DAYS = 31.5
@@ -530,16 +557,12 @@ FOLLOWUP_SOURCE = 'agent-followup'
 
 
 @dataclass(frozen=True)
-class LandingBaseline:
-    low_fu_landings_per_s5_window: int
-    task_verifies_per_landing: float
-    merge_verifies_per_landing: float
-    total_verifies_per_landing: float
-
-
-@dataclass(frozen=True)
 class VerifyMeans:
     landings: int
+    with_task_verify: int
+    """Landings with at least one counted task verify at or before the landing."""
+    with_merge_verify: int
+    """Landings with at least one merge verify at or before the landing."""
     task_verifies: float | None
     merge_verifies: float | None
     total_verifies: float | None
@@ -547,23 +570,26 @@ class VerifyMeans:
 
 @dataclass(frozen=True)
 class LandingFigures:
+    landings: int
     low_fu_landings: int
     low_fu_landings_per_s5_window: float
     bundle_landings: int
     items_landed: int
+    all_verifies: VerifyMeans
     low_fu_verifies: VerifyMeans
     bundle_verifies: VerifyMeans
-    baseline: LandingBaseline | None
+    baseline: Baseline | None
 
     def markdown(self) -> list[str]:
         def means(name: str, row: VerifyMeans) -> tuple[object, ...]:
-            return (name, row.landings, row.task_verifies, row.merge_verifies, row.total_verifies)
+            return (name, row.landings, row.with_task_verify, row.with_merge_verify,
+                    row.task_verifies, row.merge_verifies, row.total_verifies)
 
         baseline = self.baseline
         baseline_row = (
-            ('S4 baseline', '-', baseline.task_verifies_per_landing, baseline.merge_verifies_per_landing,
-             baseline.total_verifies_per_landing)
-            if baseline is not None else ('S4 baseline', 'no baseline', '-', '-', '-')
+            ('S4 baseline', '-', '-', '-', baseline.task_verifies_per_landing,
+             baseline.merge_verifies_per_landing, baseline.total_verifies_per_landing)
+            if baseline is not None else ('S4 baseline', 'no baseline', '-', '-', '-', '-', '-')
         )
         s5 = baseline.low_fu_landings_per_s5_window if baseline is not None else 'no baseline'
         return [
@@ -572,9 +598,15 @@ class LandingFigures:
             f'Bundle landings in window: {self.bundle_landings}, carrying {self.items_landed} items.',
             '',
             *markdown_table(
-                ('landings', 'n', 'task verifies / landing', 'merge verifies / landing', 'total / landing'),
-                [means('low-FU', self.low_fu_verifies), means('bundle', self.bundle_verifies), baseline_row],
+                ('landings', 'n', 'with a task verify', 'with a merge verify',
+                 'task verifies / landing', 'merge verifies / landing', 'total / landing'),
+                [means('all', self.all_verifies), means('low-FU', self.low_fu_verifies),
+                 means('bundle', self.bundle_verifies), baseline_row],
             ),
+            '',
+            'Coverage: a landing with no verify event the rule counts adds 0 to the means. When the '
+            '"with a" columns fall short of n, the means are a floor on what the events record, '
+            'not a like-for-like comparison with S4.',
             '',
             'S5 counted landings that landed files, read from git; a landing here is the first '
             'merge_finalized done, which is S4\'s rule.',
@@ -632,6 +664,8 @@ def _verify_means(
     merges = [before(merge_verifies, task_id, landed) for task_id, landed in landings.items()]
     return VerifyMeans(
         landings=len(landings),
+        with_task_verify=sum(1 for count in tasks if count > 0),
+        with_merge_verify=sum(1 for count in merges if count > 0),
         task_verifies=_mean(tasks),
         merge_verifies=_mean(merges),
         total_verifies=_mean([task + merge for task, merge in zip(tasks, merges, strict=True)]),
@@ -653,20 +687,6 @@ def landed_items(task: TaskRecord) -> int:
     return bundle_items(task.metadata[FOLLOWUP_ITEMS_METADATA_KEY]) or 0
 
 
-def landing_baseline(project_id: str) -> LandingBaseline | None:
-    baseline = BASELINES.get(project_id)
-    if baseline is None:
-        return None
-    return LandingBaseline(
-        low_fu_landings_per_s5_window=baseline.low_fu_landings_per_s5_window,
-        task_verifies_per_landing=baseline.task_verifies_per_landing,
-        merge_verifies_per_landing=baseline.merge_verifies_per_landing,
-        total_verifies_per_landing=round(
-            baseline.task_verifies_per_landing + baseline.merge_verifies_per_landing, 2,
-        ),
-    )
-
-
 def measure_landings(project: Project, window: Window) -> LandingFigures:
     """LANDINGS AND VERIFIES in the module docstring."""
     landings = {
@@ -683,13 +703,15 @@ def measure_landings(project: Project, window: Window) -> LandingFigures:
     merge_verifies = _times_by_task(project.events[EventType.merge_verify])
     window_days = (window.until - window.since).total_seconds() / 86400
     return LandingFigures(
+        landings=len(landings),
         low_fu_landings=len(low_fu),
         low_fu_landings_per_s5_window=round(len(low_fu) * S5_WINDOW_DAYS / window_days, 1),
         bundle_landings=len(bundles),
         items_landed=sum(items[task_id] for task_id in bundles),
+        all_verifies=_verify_means(landings, task_verifies, merge_verifies),
         low_fu_verifies=_verify_means(low_fu, task_verifies, merge_verifies),
         bundle_verifies=_verify_means(bundles, task_verifies, merge_verifies),
-        baseline=landing_baseline(project.project_id),
+        baseline=BASELINES.get(project.project_id),
     )
 
 
@@ -722,18 +744,6 @@ class PromotionFigures:
         )
 
 
-def read_holds(project: Project) -> tuple[list[FollowupHold], int]:
-    """The decodable metadata.followup_hold records, and how many do not decode."""
-    holds: list[FollowupHold] = []
-    undecodable = 0
-    for _task, value in project.metadata_of(FOLLOWUP_HOLD_METADATA_KEY):
-        try:
-            holds.append(FollowupHold.model_validate(value))
-        except ValidationError:
-            undecodable += 1
-    return holds, undecodable
-
-
 def measure_held(project: Project, window: Window) -> HeldFigures:
     """HELD POPULATION in the module docstring."""
     holders = {task.task_id for task, _value in project.metadata_of(FOLLOWUP_HOLDER_METADATA_KEY)}
@@ -741,7 +751,7 @@ def measure_held(project: Project, window: Window) -> HeldFigures:
         task_id for task_id, depends_on in project.edges
         if depends_on in holders and task_id in project.tasks and project.tasks[task_id].status in ACTIVE
     }
-    holds, undecodable = read_holds(project)
+    holds, undecodable = project.holds
     baseline = BASELINES.get(project.project_id)
     return HeldFigures(
         held_now=len(held),
@@ -754,7 +764,7 @@ def measure_held(project: Project, window: Window) -> HeldFigures:
 
 def measure_promotions(project: Project, window: Window) -> PromotionFigures:
     """PROMOTIONS BY CAUSE in the module docstring."""
-    holds, _undecodable = read_holds(project)
+    holds, _undecodable = project.holds
     promoted = [hold.promoted for hold in holds if hold.promoted is not None]
     return PromotionFigures(
         all_time={cause.value: sum(1 for record in promoted if record.by is cause) for cause in PromotionCause},
@@ -1114,9 +1124,14 @@ def _fail(message: str) -> int:
     return 2
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def main(argv: Sequence[str] | None = None, *, now: Callable[[], datetime] = _utc_now) -> int:
+    """Print the report; *now* is the clock the window's default --until reads."""
     args = _parse_arguments(argv)
-    until: datetime = args.until or datetime.now(UTC)
+    until: datetime = args.until or now()
     since: datetime = args.since or until - timedelta(days=args.days)
     if since >= until:
         return _fail(f'the window is empty: --since {since.isoformat()} is not before --until {until.isoformat()}')

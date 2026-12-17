@@ -336,34 +336,55 @@ def test_a_window_bound_that_is_not_aware_iso_exits_2(tmp_path, capsys, flags):
     assert _exit_code(_argv([root], tmp_path / 'combine_audit.jsonl', *flags)) == 2
 
 
-def test_the_default_window_is_the_14_days_ending_now(tmp_path, capsys):
+NOW = datetime(2026, 12, 17, 12, 30, tzinfo=UTC)
+"""The clock main reads for a window with no --until."""
+
+
+def _window_at_now(capsys: pytest.CaptureFixture[str], root: Path, audit: Path,
+                   *flags: str) -> tuple[datetime, datetime]:
+    """The (since, until) main echoes for *flags* when its clock reads NOW."""
+    argv = ['--project-root', str(root), '--combine-audit', str(audit), '--json', *flags]
+    code = followup_filing_shape_report.main(argv, now=lambda: NOW)
+    out = capsys.readouterr().out
+    assert code == 0, out
+    report = json.loads(out)
+    return datetime.fromisoformat(report['since']), datetime.fromisoformat(report['until'])
+
+
+def test_days_and_until_each_default_the_other_bound(tmp_path, capsys):
     root = _make_root(tmp_path, tasks=[_task(1)])
-    before = datetime.now(UTC)
+    audit = tmp_path / 'combine_audit.jsonl'
 
-    report = _report(capsys, [root], tmp_path / 'combine_audit.jsonl', '--days', '14')
-    default = _report(capsys, [root], tmp_path / 'combine_audit.jsonl', '--until', _iso(datetime.now(UTC)))
-
-    for echoed in (report, default):
-        since, until = datetime.fromisoformat(echoed['since']), datetime.fromisoformat(echoed['until'])
-        assert until.utcoffset() is not None
-        assert until - since == timedelta(days=14)
-        assert before <= until <= datetime.now(UTC)
+    assert _window_at_now(capsys, root, audit, '--days', '7') == (NOW - timedelta(days=7), NOW)
+    assert _window_at_now(capsys, root, audit, '--until', _iso(UNTIL)) == (UNTIL - timedelta(days=14), UNTIL)
 
 
 def test_the_window_with_no_flags_at_all_is_the_14_days_ending_now(tmp_path, capsys):
     root = _make_root(tmp_path, tasks=[_task(1)])
-    before = datetime.now(UTC)
 
-    code = followup_filing_shape_report.main([
-        '--project-root', str(root), '--combine-audit', str(tmp_path / 'combine_audit.jsonl'), '--json',
-    ])
-    out = capsys.readouterr().out
+    assert _window_at_now(capsys, root, tmp_path / 'combine_audit.jsonl') == (NOW - timedelta(days=14), NOW)
 
-    assert code == 0, out
-    report = json.loads(out)
-    since, until = datetime.fromisoformat(report['since']), datetime.fromisoformat(report['until'])
-    assert until - since == timedelta(days=14)
-    assert before <= until <= datetime.now(UTC)
+
+@pytest.mark.parametrize('flags', [
+    ('--since', _iso(SINCE), '--until', _iso(SINCE)),
+    ('--since', _iso(UNTIL), '--until', _iso(SINCE)),
+], ids=['since-equals-until', 'since-after-until'])
+def test_an_empty_window_exits_2_naming_it(tmp_path, capsys, flags):
+    root = _make_root(tmp_path, tasks=[_task(1)])
+
+    code = _exit_code(_argv([root], tmp_path / 'combine_audit.jsonl', *flags))
+
+    assert code == 2
+    assert 'the window is empty' in capsys.readouterr().err
+
+
+def test_since_together_with_days_is_refused(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)])
+
+    code = _exit_code(_argv([root], tmp_path / 'combine_audit.jsonl', '--since', _iso(SINCE), '--days', '7'))
+
+    assert code == 2
+    assert capsys.readouterr().out == ''
 
 
 def test_the_window_bounds_are_echoed(tmp_path, capsys):
@@ -389,6 +410,25 @@ def test_each_project_root_is_one_section_keyed_by_its_project_id(tmp_path, caps
     assert report['projects']['second_proj']['root'] == str(second)
     assert report['projects']['first_proj']['producers']['combine_item_fields']['producer_records'] == 0
     assert report['projects']['second_proj']['producers']['combine_item_fields']['producer_records'] == 1
+
+
+def test_tasks_with_undecodable_metadata_are_counted_and_feed_no_producer(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[
+        _task(1, metadata={'declared_scope': _stamp()}),
+        # Not a JSON object: a list, not JSON at all, and truncated JSON naming producer keys.
+        _task(2, metadata='[1]'),
+        _task(3, metadata='not json'),
+        _task(4, metadata='{"followup_holder": {"project_id": "proj"}, "followup_items": ['),
+    ])
+
+    project = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)
+
+    assert project['undecodable_metadata'] == 3
+    assert {name: entry['producer_records'] for name, entry in project['producers'].items()} == {
+        **dict.fromkeys(PRODUCERS, 0), 'declared_scope_stamps': 1,
+    }
+    assert project['series']['bundles']['state'] == NOT_WRITTEN
+    assert project['series']['held']['state'] == NOT_WRITTEN
 
 
 # --- markdown helpers -------------------------------------------------------------------
@@ -517,6 +557,12 @@ def _merge_verify(task_id: str, at: datetime) -> dict[str, object]:
     return _event(EventType.merge_verify, at, task_id, passed=True)
 
 
+def _means(landings: int, *, with_task: int = 0, with_merge: int = 0, task: float | None = None,
+           merge: float | None = None, total: float | None = None) -> dict[str, object]:
+    return {'landings': landings, 'with_task_verify': with_task, 'with_merge_verify': with_merge,
+            'task_verifies': task, 'merge_verifies': merge, 'total_verifies': total}
+
+
 LANDED_1 = INSIDE
 LANDED_2 = INSIDE + timedelta(hours=1)
 LANDED_4 = INSIDE + timedelta(hours=3)
@@ -571,19 +617,39 @@ def test_the_landings_series_measures_low_fu_and_bundle_landings_against_the_bas
 
     assert series['state'] == MEASURED
     assert series['figures'] == {
+        'landings': 4,
         'low_fu_landings': 2,
         'low_fu_landings_per_s5_window': 4.5,
         'bundle_landings': 2,
         'items_landed': 3,
-        'low_fu_verifies': {'landings': 2, 'task_verifies': 2.0, 'merge_verifies': 2.0, 'total_verifies': 4.0},
-        'bundle_verifies': {'landings': 2, 'task_verifies': 2.5, 'merge_verifies': 1.0, 'total_verifies': 3.5},
+        # Tasks 1, 2, 4 and 5 landed; 5 has no verify event at all, 4 no merge verify.
+        'all_verifies': _means(4, with_task=3, with_merge=2, task=1.5, merge=1.0, total=2.5),
+        'low_fu_verifies': _means(2, with_task=2, with_merge=2, task=2.0, merge=2.0, total=4.0),
+        'bundle_verifies': _means(2, with_task=2, with_merge=1, task=2.5, merge=1.0, total=3.5),
         'baseline': {
             'low_fu_landings_per_s5_window': 230,
             'task_verifies_per_landing': 2.58,
             'merge_verifies_per_landing': 1.36,
+            'backfill_held': 1332,
             'total_verifies_per_landing': 3.94,
         },
     }
+
+
+def test_the_landings_table_renders_coverage_beside_the_means(tmp_path, capsys):
+    root = _make_root(tmp_path, 'dark-factory', tasks=LANDING_TASKS, events=LANDING_EVENTS)
+
+    section = _section(_text(capsys, [root], tmp_path / 'combine_audit.jsonl'), 'dark_factory', 'Landings')
+
+    (table,) = _tables(section)
+    coverage = {row['landings']: (row['n'], row['with a task verify'], row['with a merge verify']) for row in table}
+    assert coverage == {
+        'all': ('4', '3', '2'),
+        'low-FU': ('2', '2', '2'),
+        'bundle': ('2', '2', '1'),
+        'S4 baseline': ('-', '-', '-'),
+    }
+    assert 'floor' in section
 
 
 def test_a_project_with_no_baseline_reports_none_and_says_so(tmp_path, capsys):
@@ -603,14 +669,15 @@ def test_landings_only_before_the_window_are_a_measured_zero(tmp_path, capsys):
     series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['landings']
 
     assert series['state'] == MEASURED
-    empty = {'landings': 0, 'task_verifies': None, 'merge_verifies': None, 'total_verifies': None}
     assert series['figures'] == {
+        'landings': 0,
         'low_fu_landings': 0,
         'low_fu_landings_per_s5_window': 0.0,
         'bundle_landings': 0,
         'items_landed': 0,
-        'low_fu_verifies': empty,
-        'bundle_verifies': empty,
+        'all_verifies': _means(0),
+        'low_fu_verifies': _means(0),
+        'bundle_verifies': _means(0),
         'baseline': None,
     }
 
@@ -750,23 +817,33 @@ OUTCOMES = [
 ]
 
 
+OUTCOME_ROWS = [
+    _row('narrow', n=4, le_20=2, mid=1, over=1, median=20),
+    _row('moderate (3-5 files)', n=1, mid=1, median=150),
+    _row('moderate (1-2 files, text >= 6000)', n=1, over=1, median=700),
+    _row('broad', n=2, over=1, unmeasured=1, median=301),
+    _row('undeclared', n=1, le_20=1, median=13),
+    _row('unstamped', n=1, mid=1, median=50),
+]
+"""The table OUTCOMES measures."""
+
+
 def test_the_confusion_table_buckets_non_test_lines_per_declared_band(tmp_path, capsys):
     root = _make_root(tmp_path, tasks=[_task(1)], events=OUTCOMES)
 
     series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['confusion']
 
     assert series['state'] == MEASURED
-    assert series['figures'] == {
-        'rows': [
-            _row('narrow', n=4, le_20=2, mid=1, over=1, median=20),
-            _row('moderate (3-5 files)', n=1, mid=1, median=150),
-            _row('moderate (1-2 files, text >= 6000)', n=1, over=1, median=700),
-            _row('broad', n=2, over=1, unmeasured=1, median=301),
-            _row('undeclared', n=1, le_20=1, median=13),
-            _row('unstamped', n=1, mid=1, median=50),
-        ],
-        'unrecognised_band': 0,
-    }
+    assert series['figures'] == {'rows': OUTCOME_ROWS, 'unrecognised_band': 0}
+
+
+def test_an_outcome_with_a_band_outside_the_vocabulary_is_counted_outside_every_row(tmp_path, capsys):
+    events = [*OUTCOMES, _outcome(INSIDE, 'enormous', files_at_stamp=40, lines_nontest=5000)]
+    root = _make_root(tmp_path, tasks=[_task(1)], events=events)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['confusion']
+
+    assert series['figures'] == {'rows': OUTCOME_ROWS, 'unrecognised_band': 1}
 
 
 def test_the_confusion_table_renders_one_markdown_row_per_population(tmp_path, capsys):
