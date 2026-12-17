@@ -1381,7 +1381,8 @@ models:
 # reports on the newly released Opus show max burning many times the reasoning tokens
 # of xhigh for minimal improvement in results. This supersedes defaults.yaml's
 # eval-held architect max (task 2848). steward already runs Opus at high; the reviewer
-# runs xhigh from defaults.yaml (task 7972).
+# runs xhigh from defaults.yaml (task 7972). leaf_owner (task 5372) ships at max
+# fleet-wide and runs xhigh here under the same ruling.
 # The Fable merger drops max -> high, the effort the D5 merger replay actually
 # validated it at (plans/fable-evidence-package-2026-09-10/merger_replay.py); max on
 # Fable was never evaluated. Hot-reloadable (green tier).
@@ -1391,6 +1392,14 @@ effort:
   debugger: xhigh
   merger: high
   deep_reviewer: xhigh
+  leaf_owner: xhigh
+
+# The leaf-owner trial (ruling D10; pre-registration docs/leaf-owner-trial.md): a task
+# declaring execution_path=leaf_owner takes the LEAF_OWNER session when its id is even
+# and the full pipeline as the control arm when odd. Adopting flips trial_arms to 'off';
+# killing sets enabled: false.
+leaf_owner_path:
+  trial_arms: task_id_parity
 
 # Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits Fable for exactly
 # one role: the merger (via models.merger above). Since Leo's 2026-11-17 ruling the merger

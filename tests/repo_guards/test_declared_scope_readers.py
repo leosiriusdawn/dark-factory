@@ -64,6 +64,7 @@ FORBIDDEN_READERS: frozenset[str] = frozenset({
     'orchestrator/src/orchestrator/merge_lane/gates.py',
     'orchestrator/src/orchestrator/verify_evidence.py',
     'orchestrator/src/orchestrator/simple_task_gate.py',
+    'orchestrator/src/orchestrator/execution_path.py',
     'orchestrator/src/orchestrator/routing.py',
 })
 

@@ -983,6 +983,16 @@ class EventType(StrEnum):
     # C: full architect+implementer skipped via SIMPLE_TASK).
     phase_skipped = 'phase_skipped'
 
+    # Execution path selected — emitted on every dispatch by
+    # TaskWorkflow._drive once orchestrator/execution_path.py::
+    # select_execution_path has chosen the pipeline, SIMPLE_TASK or LEAF_OWNER
+    # path. payload = {path, reason, trial_arm, declared_execution_path,
+    # declared_files}. declared_files is the dispatch-time metadata.files,
+    # which the plan-boundary heal later overwrites, so this event is the
+    # durable record of the author's declared footprint
+    # (docs/leaf-owner-trial.md).
+    execution_path_selected = 'execution_path_selected'
+
     # Auto-eval — original task's branch + worktree renamed and a sibling
     # redo task dispatched on the full-architect path so the optimistic
     # path's outcome can be ground-truthed against a baseline.

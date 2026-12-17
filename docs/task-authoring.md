@@ -1489,6 +1489,44 @@ also gets `metadata.complexity = "simple"`. A filer's own `complexity` always wi
 `planning_mode` is untouched. The policy:
 `fused-memory/src/fused_memory/middleware/curator_complexity_hint.py::with_complexity_hint`.
 
+### Leaf-owner path (`metadata.execution_path`)
+
+Set `metadata.execution_path = "leaf_owner"` to give a task to one Opus
+session (role `leaf_owner`) that explores, plans, implements and self-checks
+it, in place of the architect and implementer pair. Verify, review and merge
+still run. The only meaningful value is `"leaf_owner"`, matched
+case-insensitively and whitespace-stripped; absent or any other value
+declares nothing. The vocabulary's home is
+`shared/src/shared/execution_path.py`. The key says which pipeline shape runs
+the task, and is independent of `complexity`, which says how big the change
+is.
+
+**What the role gets:** opus, a $25 budget, 200 turns and a 4 h absolute cap
+(`invocation_timeout_by_role.leaf_owner`). Its briefing is the full task
+record, `metadata.files` and `details` included. Per-task test direction goes
+in `details` (see "`test_strategy` is closed" in §1).
+
+**Precedence:** the declaration wins over `complexity="simple"`. The runtime
+vetoes still force the full pipeline: `metadata.force_full_path`,
+`metadata.auto_eval_redo`, and an open declared defect while defect tests are
+in enforce mode. The order is defined once, in
+`orchestrator/src/orchestrator/execution_path.py::select_execution_path`.
+
+**A cap retires the path:** a session that ends at its turn or budget cap
+stamps `metadata.routing.leaf_owner_saturated`, and every later dispatch of
+the task takes the full architect path.
+
+**A finished plan is resumed, not redone:** a re-dispatch whose worktree
+already holds an accepted plan with every step done (after a lock-conflict
+requeue, a resumed escalation or a timeout) runs no new session. It resumes
+that plan through the pipeline's revalidation. The same holds for
+`complexity="simple"`.
+
+**The trial:** while `leaf_owner_path.trial_arms` is `"task_id_parity"`, a
+declaring task with an even id takes the path and one with an odd id runs the
+full pipeline as the control arm. The pre-registration is
+`docs/leaf-owner-trial.md`.
+
 ### `execution_class` routes to a HUMAN — it is not "non-code work"
 
 `metadata.execution_class` answers **who executes the task at dispatch**, not
@@ -2336,7 +2374,7 @@ flows) — is exempted from the `unknown_key` scan even though these are not
 
 <!-- tier-a-blessed-keys-mirror:begin -->
 ```
-source, modules, spawn_context, complexity, force_full_path,
+source, modules, spawn_context, complexity, execution_path, force_full_path,
 branch_base_sha, _causation_id, dry_run_proposals, reblock_guard,
 agent_id, escalation_id, suggestion_hash, prd_path, prd_task_label,
 user_observable_signal, consumer_ref, substrate_confirmed,

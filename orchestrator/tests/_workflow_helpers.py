@@ -687,6 +687,12 @@ class FakeBriefing:
     ) -> str:
         return f'Simple task: {task.get("title", "")}'
 
+    async def build_leaf_owner_prompt(
+        self, task: dict, worktree=None, context: str | None = None,
+        *, committed_work: list[dict] | None = None, rulings: Sequence[Ruling] = (),
+    ) -> str:
+        return f'Leaf owner: {task.get("title", "")}'
+
 
 def lib_task_assignment(task_id: str) -> TaskAssignment:
     """A pending assignment for *task_id* that declares and locks only ``lib``."""

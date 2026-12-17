@@ -175,6 +175,7 @@ class TestShippedRoleCapabilityDeclarations:
         'merger': (frozenset({'orchestrator', 'verdict_tools'}), False),
         'judge': (frozenset({'verdict_tools'}), True),
         'simple_task': (frozenset({'orchestrator', 'plan_tools'}), True),
+        'leaf_owner': (frozenset({'orchestrator', 'plan_tools'}), True),
         'reviewer_comprehensive': (frozenset({'verdict_tools'}), True),
         'steward': (frozenset({'orchestrator'}), False),
         'deep_reviewer': (frozenset({'orchestrator'}), False),
@@ -215,7 +216,7 @@ class TestShippedRoleCapabilityDeclarations:
         sandboxed_names = {name for name, role in ROLES.items() if role.sandboxed}
 
         assert sandboxed_names == {
-            'implementer', 'debugger', 'simple_task',
+            'implementer', 'debugger', 'simple_task', 'leaf_owner',
             'architect', 'reviewer_comprehensive', 'judge',
         }
 
@@ -499,7 +500,10 @@ class TestInvokeDerivesGatingFromRole:
 
     @pytest.mark.parametrize(
         'role_name',
-        ['implementer', 'debugger', 'simple_task', 'architect', 'reviewer_comprehensive', 'judge'],
+        [
+            'implementer', 'debugger', 'simple_task', 'leaf_owner', 'architect',
+            'reviewer_comprehensive', 'judge',
+        ],
     )
     async def test_shipped_sandboxed_roles_wire_full_contract_write_set(
         self, role_name, config, git_ops, task_assignment,

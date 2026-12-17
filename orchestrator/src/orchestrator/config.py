@@ -44,6 +44,7 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
+from shared.roles import DISPATCHABLE_ROLES, RoleName, UnknownRole, config_role
 from shared.secret_env import redact_secret_env_values
 from shared.task_claimant import (
     CLAIMANT_LIVENESS,
@@ -69,6 +70,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 )
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
 from orchestrator.mcp_connect_limit import (
     MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
     MCP_TIMEOUT_ENV_VAR,
@@ -350,6 +352,7 @@ class ModelsConfig(BaseModel):
     deep_reviewer: str = Field(default='opus')
     judge: str = Field(default='sonnet', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='sonnet')
+    leaf_owner: str = Field(default='opus')
 
 
 class BudgetsConfig(BaseModel):
@@ -364,6 +367,7 @@ class BudgetsConfig(BaseModel):
     deep_reviewer: float = Field(default=15.0)
     judge: float = Field(default=0.50, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: float = Field(default=2.50)
+    leaf_owner: float = Field(default=25.0)
 
 
 class TurnsConfig(BaseModel):
@@ -378,6 +382,7 @@ class TurnsConfig(BaseModel):
     deep_reviewer: int = Field(default=100)
     judge: int = Field(default=15, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: int = Field(default=50)
+    leaf_owner: int = Field(default=200)
 
 
 class EffortConfig(BaseModel):
@@ -392,6 +397,7 @@ class EffortConfig(BaseModel):
     deep_reviewer: str = Field(default='xhigh')
     judge: str = Field(default='medium', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='high')
+    leaf_owner: str = Field(default='max')
 
 
 class TimeoutsConfig(BaseModel):
@@ -424,6 +430,9 @@ class TimeoutsConfig(BaseModel):
     # Dedicated per-role knob, deliberately decoupled from
     # OrchestratorConfig.invocation_timeout.
     simple_task: float = Field(default=7200.0)
+    # The idle-window floor only, the architect's; the leaf owner's 4 h
+    # wall-clock budget is OrchestratorConfig.invocation_timeout_by_role.
+    leaf_owner: float = Field(default=2400.0)
     # Per-invocation ceiling of the classification-only adjudicator
     # dispatched through workflow.py::TaskWorkflow._invoke.
     resettled_adjudicator: float = Field(default=1200.0)
@@ -497,6 +506,7 @@ class BackendsConfig(BaseModel):
     deep_reviewer: str = Field(default='claude')
     judge: str = Field(default='claude', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='claude')
+    leaf_owner: str = Field(default='claude')
 
 
 class SplitMatch(BaseModel):
@@ -4532,6 +4542,13 @@ class ShadowEvalConfig(BaseModel):
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
 
 
+# The code default of OrchestratorConfig.invocation_timeout_by_role, which a
+# configured mapping is merged over: the leaf owner's 4 h session (task 5372).
+DEFAULT_INVOCATION_TIMEOUT_BY_ROLE: Mapping[RoleName, float] = MappingProxyType({
+    RoleName.LEAF_OWNER: 14400.0,
+})
+
+
 def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
     """Each limit production applies to one task's work, in seconds, by config path.
 
@@ -4546,6 +4563,8 @@ def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
         limits['verify_cold_command_timeout_secs'] = config.verify_cold_command_timeout_secs
     for name, secs in config.timeouts.model_dump().items():
         limits[f'timeouts.{name}'] = secs
+    for name, secs in config.invocation_timeout_by_role.items():
+        limits[f'invocation_timeout_by_role.{name}'] = secs
     for prefix, module in config.module_configs_or_empty.items():
         for name in _MODULE_VERIFY_TIMEOUTS:
             if (secs := getattr(module, name)) is not None:
@@ -6502,8 +6521,21 @@ class OrchestratorConfig(BaseSettings):
     # progress extension (see TimeoutsConfig.working_idle_secs), regardless
     # of how much the transcript keeps advancing. Default 7200.0 matches
     # defaults.yaml, which has shipped this value since before this scalar
-    # was repurposed as the absolute cap.
+    # was repurposed as the absolute cap. It is the DEFAULT absolute cap:
+    # invocation_timeout_by_role overrides it per role (absolute_cap_secs).
     invocation_timeout: float = Field(default=7200.0)
+    invocation_timeout_by_role: dict[RoleName, float] = Field(
+        default_factory=lambda: dict(DEFAULT_INVOCATION_TIMEOUT_BY_ROLE),
+        description=(
+            'Per-role working-regime absolute cap (seconds), keyed by '
+            'dispatchable role name; a role absent here gets '
+            'invocation_timeout. Read through absolute_cap_secs. A configured '
+            'mapping is merged over the code default, which gives the leaf '
+            'owner (task 5372) 4 h, so naming other roles keeps that 4 h; '
+            'restate leaf_owner to change it. Its idle floor stays '
+            'timeouts.leaf_owner.'
+        ),
+    )
 
     # Models, budgets, turns, timeouts per role
     models: ModelsConfig = Field(default_factory=ModelsConfig)
@@ -6566,6 +6598,10 @@ class OrchestratorConfig(BaseSettings):
 
     # Defect-test gates and the verify-leg plugin injection (plans/defect-tests-prd.md).
     defect_tests: DefectTestsConfig = Field(default_factory=DefectTestsConfig)
+
+    # The leaf-owner execution path switch and its trial arms (task 5372,
+    # docs/leaf-owner-trial.md).
+    leaf_owner_path: LeafOwnerPathConfig = Field(default_factory=LeafOwnerPathConfig)
 
     # Canonical build path, host-local (plans/canonical-build-path-shared-cache-prd.md C8).
     build_canon: BuildCanonConfig = Field(default_factory=BuildCanonConfig)
@@ -6936,6 +6972,28 @@ class OrchestratorConfig(BaseSettings):
     @classmethod
     def _resolve_project_root(cls, v: Path) -> Path:
         return v.resolve()
+
+    @field_validator('invocation_timeout_by_role', mode='before')
+    @classmethod
+    def _refuse_a_non_dispatchable_role_key(cls, v: object) -> object:
+        """Name the bad key and every dispatchable role, before pydantic parses the keys into RoleName."""
+        if isinstance(v, Mapping):
+            allowed = tuple(sorted(role.value for role in DISPATCHABLE_ROLES))
+            for role_name in v:
+                if role_name not in allowed:
+                    raise UnknownRole(str(role_name), allowed=allowed)
+        return v
+
+    @field_validator('invocation_timeout_by_role', mode='after')
+    @classmethod
+    def _merge_invocation_timeout_by_role(cls, v: dict[RoleName, float]) -> dict[RoleName, float]:
+        """Refuse a non-positive cap, then merge the configured caps over the code default."""
+        for role, secs in v.items():
+            if secs <= 0:
+                raise ValueError(
+                    f'invocation_timeout_by_role.{role} must be positive; got {secs!r}'
+                )
+        return {**DEFAULT_INVOCATION_TIMEOUT_BY_ROLE, **v}
 
     @field_validator('verify_runners', mode='after')
     @classmethod
@@ -7486,6 +7544,18 @@ class OrchestratorConfig(BaseSettings):
         and therefore never reach the WARNING, the signature, or the L2.
         """
         return self._ignored_key_census or []
+
+    def absolute_cap_secs(self, role_name: str) -> float:
+        """The working-regime absolute cap for one session of *role_name*, in seconds.
+
+        ``invocation_timeout_by_role``'s entry for the role's config role (a
+        reviewer variant reads ``reviewer``), else ``invocation_timeout``.
+        """
+        try:
+            role = config_role(role_name)
+        except UnknownRole:
+            return self.invocation_timeout
+        return self.invocation_timeout_by_role.get(role, self.invocation_timeout)
 
     def for_module(self, module_path: str) -> ModuleConfig | None:
         """Return the ModuleConfig whose registered prefix is the longest (deepest) match
@@ -8163,6 +8233,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('shadow_eval', ShadowEvalConfig),
     # Defect tests: green tier, so the human gate flips mode without a restart (PRD Config).
     _submodel_leaf_paths('defect_tests', DefectTestsConfig),
+    # Leaf-owner path: green tier, read at each dispatch, so adoption flips
+    # trial_arms to 'off' without a restart (docs/leaf-owner-trial.md).
+    _submodel_leaf_paths('leaf_owner_path', LeafOwnerPathConfig),
     # Build canon: read at each leg launch and agent launch, so a reload applies to the next one.
     _submodel_leaf_paths('build_canon', BuildCanonConfig),
     {

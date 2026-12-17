@@ -126,7 +126,7 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        Rule 4 defers to this because the ceiling, not the provider, ended a
        run the API had accepted, so either kind survives an incidental 5xx
        — which keeps saturation detectable (workflow
-       ``_stamp_simple_saturated``).
+       ``_stamp_single_session_saturated``).
     7. the outcome is ``ModelNotFound`` → ``MODEL_NOT_FOUND`` (TERMINAL —
        no cross-account retry; placed ABOVE the ``api_error_status`` rule
        below because a 404 also sets ``api_error_status`` and would

@@ -127,7 +127,7 @@ class TestEscalationCapableRolesDerivation:
         valid ROLES entry.
         """
         expected = frozenset(
-            {'architect', 'implementer', 'debugger', 'merger', 'simple_task'}
+            {'architect', 'implementer', 'debugger', 'merger', 'simple_task', 'leaf_owner'}
         )
         assert expected == _ESCALATION_CAPABLE_ROLES
         assert 'steward' not in _ESCALATION_CAPABLE_ROLES, (
