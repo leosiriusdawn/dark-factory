@@ -129,8 +129,8 @@ class TestStuckLimitCoversProduction:
     def test_productions_longest_work_limit_over_the_code_defaults(self):
         config = OrchestratorConfig()
 
-        assert production_work_limit_secs(config) == 7200.0
-        assert config.invocation_timeout == config.timeouts.simple_task == 7200.0
+        assert production_work_limit_secs(config) == 14400.0
+        assert config.invocation_timeout_by_role['leaf_owner'] == 14400.0
 
     @pytest.mark.parametrize(
         'overrides, bound_by, limit',
@@ -152,7 +152,7 @@ class TestStuckLimitCoversProduction:
         assert '5.0' in message and limit in message
         assert bound_by in message
 
-    @pytest.mark.parametrize('hours', [2.0, 24.0])
+    @pytest.mark.parametrize('hours', [4.0, 24.0])
     def test_an_equal_or_longer_stuck_limit_is_accepted(self, hours):
         config = OrchestratorConfig(shadow_eval=ShadowEvalConfig(stuck_active_hours=hours))
 

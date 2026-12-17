@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
+from shared.roles import DISPATCHABLE_ROLES
 
 from orchestrator.config import (
     RELOADABLE_FIELDS,
@@ -25,7 +26,6 @@ from orchestrator.config import (
 )
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig, TrialArms
 from orchestrator.routing import RoleDefaults, RouteInputs, resolve_route
-from shared.roles import DISPATCHABLE_ROLES
 
 _SENTINEL_ROLE_DEFAULTS = RoleDefaults(
     model='role-default-sentinel', effort='role-default-sentinel',
