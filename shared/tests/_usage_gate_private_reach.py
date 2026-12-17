@@ -69,21 +69,28 @@ def _is_receiver(node: ast.expr) -> bool:
     return isinstance(node, ast.Name) and node.id == RECEIVER
 
 
+def _is_private_attribute(node: ast.AST) -> bool:
+    """``gate._x``: an attribute of the receiver with a private name."""
+    return isinstance(node, ast.Attribute) and _is_receiver(node.value) and _is_private(node.attr)
+
+
+def _is_private_name_call(node: ast.AST) -> bool:
+    """``f(gate, '_x', ...)``: a call naming a private attribute of the receiver by string."""
+    if not isinstance(node, ast.Call) or len(node.args) < 2:
+        return False
+    target, name = node.args[0], node.args[1]
+    return (
+        _is_receiver(target)
+        and isinstance(name, ast.Constant)
+        and isinstance(name.value, str)
+        and _is_private(name.value)
+    )
+
+
 def _count_tree(tree: ast.AST) -> int:
-    count = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and _is_receiver(node.value) and _is_private(node.attr):
-            count += 1
-        elif (
-            isinstance(node, ast.Call)
-            and len(node.args) >= 2
-            and _is_receiver(node.args[0])
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and _is_private(node.args[1].value)
-        ):
-            count += 1
-    return count
+    return sum(
+        1 for node in ast.walk(tree) if _is_private_attribute(node) or _is_private_name_call(node)
+    )
 
 
 def count_private_reach(source: str) -> int:
