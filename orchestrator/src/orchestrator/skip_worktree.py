@@ -1,8 +1,18 @@
 """Lifting a lane's skip-worktree flags around a git operation that moves its tree (task 14286).
 
-Reify's ``scripts/setup-worktree-debug-port.sh`` writes a per-lane port into a
-lane's ``.mcp.json`` and flags the file with ``git update-index
---skip-worktree``, so the port never shows in a diff or lands in a commit.
+Reify's ``scripts/setup-worktree-debug-port.sh``, before reify task 12230,
+wrote a per-lane port into a lane's ``.mcp.json`` and flagged the file with
+``git update-index --skip-worktree``, so the port never showed in a diff or
+landed in a commit.  From 12230 on, the committed ``.mcp.json`` templates the
+port on ``REIFY_DEBUG_PORT`` and the script sets no flag, lifting any flag an
+older run left; so once 12230 is on reify main, the flags this module meets
+are legacy ones.  The module is not reify-specific, though: it lifts EVERY
+flagged regular file, in every orchestrated project's lanes.  It can retire
+only once 12230 is on reify main and no lane of any orchestrated project
+carries a flag on any path (census, per lane:
+``git -C <lane> ls-files -v | grep '^[Ss] '``); follow-up
+tkt_0RY7P6RP9V8EFHRZCSB5BRDV5T holds that condition.
+
 While a flagged file is present, git refuses every checkout, reset, rebase and
 merge whose target changes that file's committed content ("Entry '.mcp.json'
 not uptodate. Cannot merge.", "could not detach HEAD").  One committed
@@ -13,8 +23,8 @@ back, so the operation is unobstructed.  That is enough before an acquire,
 whose tail re-runs the script.  :func:`skip_worktree_cleared` also re-flags
 afterwards, for an operation no re-provision follows.  A path whose committed
 blob the operation left unchanged gets its saved per-lane bytes back, flagged.
-A changed path keeps the new committed content, unflagged, until the lane's
-next acquire.  Re-running the script mid-task would allocate a new port, out of
+A changed path keeps the new committed content, unflagged; a script that
+predates 12230 re-flags it at the lane's next acquire.  Re-running the script mid-task would allocate a new port, out of
 step with the ``REIFY_DEBUG_PORT`` the task's agents were already handed.
 
 Failures are logged and never raised: a path that could not be cleared leaves
@@ -164,8 +174,7 @@ def _write_saved(worktree: Path, entry: ClearedPath) -> None:
 def _warn_changed(worktree: Path, entry: ClearedPath, new_blob: str | None) -> None:
     logger.warning(
         'Left %s unflagged in %s: the operation changed its committed blob %s -> %s, '
-        'so it keeps the committed content; the lane re-applies its per-lane content '
-        'at its next acquire',
+        'so it keeps the committed content',
         entry.path, worktree, entry.blob[:12], (new_blob or 'none')[:12],
     )
 
