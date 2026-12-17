@@ -308,7 +308,8 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
     pool state                            raised            clears on its own?
     ====================================  ================  ===========================
     no accounts resolved                  NoHeadroom        no — config fault
-    refused the reserve                   NoHeadroom        yes — the reserve's release
+    refused the reserve                   NoHeadroom        yes — the reserve's release,
+                                                            but not any auth-failed one
     a model scope exhausted everywhere    NoHeadroom        yes — the scope's reset
     retries spent, an account still live  NoHeadroom        no — not a cap at all
     every account auth-failed             InvocationFailed  no — operator action
@@ -317,7 +318,9 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
     ====================================  ================  ===========================
 
     Only the reserve row names its release as an instant, so only it sets
-    ``NoHeadroom.clears_at``.
+    ``NoHeadroom.clears_at``, and only when it names no rejected credentials:
+    those stay rejected after the release, so such a refusal is only partly
+    self-clearing and, like the mixed row, carries no promise.
 
     The all-auth-failed pool must NOT be a ``NoHeadroom``:
     ``coder.is_cap_deferral`` would turn a majority of those into an exit-0
@@ -342,7 +345,7 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
         if frozen.reserved_account is not None:
             return _pool_exhausted(
                 label, f"{frozen} — background work waits for the reserve until its release",
-                clears_at=frozen.release_at,
+                clears_at=None if frozen.auth_failed_account_names else frozen.release_at,
             )
         if frozen.scope is not None:
             return _scope_exhausted_error(label, frozen)

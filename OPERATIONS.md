@@ -8345,8 +8345,11 @@ exhaustions, each prefixed with the label:
   automatically once a night finishes (see "Retried nights" under "Legibility
   trickle health probe (04:30)"), so there is nothing to do. A DEFERRED night
   posts its WARNING-level info escalation only in two cases. The first is
-  when some digest's refusal named no release instant: this all-capped row,
-  and the mixed, scope, no-accounts and still-live-account rows below. The
+  when any failed digest carries no promised release: a refusal that named
+  none (this all-capped row, the mixed, scope, no-accounts and
+  still-live-account rows below, and a reserve refusal that also names
+  rejected credentials), or a failure that is not a refusal at all, such as
+  an unparseable reply riding inside the deferral. The
   second is when the deferral streak has outlived the release the pool
   promised it, and then the summary ends `, past the pool's promised release
   <iso>`. Otherwise the night is journaled at WARNING as `... ; not
@@ -8395,7 +8398,10 @@ exhaustions, each prefixed with the label:
   The night is DEFERRED and clears at the reserve's release. It is the only
   exhaustion that names its release as an instant
   (`scripts/legibility/session_runner.py::NoHeadroom`), so it files no
-  escalation unless the deferral outlives that release.
+  escalation unless the deferral outlives that release. The exception is a
+  refusal whose `auth-failed:` list is not `none`: those accounts will not
+  come back at the release, so it promises no release and posts like the
+  mixed row above, naming them.
 
 One failure is not an exhaustion. `<label>: claude CLI could not be started
 (model='haiku', cwd=...): [Errno 2] ...` means `claude` is missing from the

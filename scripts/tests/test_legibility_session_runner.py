@@ -28,16 +28,18 @@ from legibility.session_runner import (
     SessionRunner,
     StageSpec,
 )
-from shared.account_reserve import WorkKind
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_NEAR_CAP_MESSAGES
 from shared.cli_invoke import resolve_claude_binary
 from shared.config_models import UsageCapConfig
+from shared.invocation_outcome import AuthFailed
 from shared.testing import make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
     RELEASE_AT,
     RESERVE_ACCOUNT,
     ReserveClock,
+    cap_account,
     cap_all_but_reserve,
     reserve_gate,
 )
@@ -447,6 +449,45 @@ def test_a_reserve_refused_call_defers_naming_the_reserve_and_its_release(
         'the release must cross the boundary typed, never only as prose'
     )
     assert fake_claude_cli.calls() == []
+
+
+def test_a_reserve_refusal_naming_rejected_credentials_promises_no_release(
+    fake_claude_cli, sentinel_login, tmp_path,
+):
+    """The reserve's release lifts the refusal, not a rejected credential, so
+    a refusal that also names one is only partly self-clearing. Like the
+    mixed row, it must carry no promise that would keep it from posting."""
+    gate = reserve_gate(
+        tmp_path, clock=ReserveClock(PROTECTED), account_names=(_P, _Q, RESERVE_ACCOUNT),
+    )
+    cap_account(gate, _P)
+    _reject_credentials(gate, _Q)
+
+    with SessionRunner(gate, label='t') as runner:
+        invoke = runner.invoker(_CLASSIFIER_STAGE)
+        with pytest.raises(session_runner.NoHeadroom) as excinfo:
+            invoke('the prompt', 'haiku')
+
+    message = str(excinfo.value)
+    assert RESERVE_ACCOUNT in message and RELEASE_AT.isoformat() in message, (
+        f'the premise: the reserve refused this call; got {message!r}'
+    )
+    assert _Q in message, message
+    assert excinfo.value.clears_at is None, (
+        f'{_Q} stays rejected after the release, so the refusal must not be '
+        f'promised to clear by itself'
+    )
+    assert fake_claude_cli.calls() == []
+
+
+def _reject_credentials(gate, name: str) -> None:
+    """Mark *name* AUTH_FAILED as a real 401 on it would, through the gate's
+    public lease-and-report seams (cf. ``shared.testing_reserve.cap_account``)."""
+    others = [acct for acct in gate.account_names if acct != name]
+    lease = gate.try_lease(exclude=others, work_class=WorkClass(kind=WorkKind.ESSENTIAL))
+    assert lease is not None and lease.name == name, lease
+    usage_gate.InvokeSlot(gate, lease).report(AuthFailed(status=401))
+    assert name in gate.auth_failed_account_names
 
 
 def test_a_census_call_declares_background_work(fake_claude_cli, sentinel_login):
