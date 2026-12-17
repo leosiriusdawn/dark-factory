@@ -34,6 +34,7 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 # Bind `shared` to the SAME checkout as this script via a __file__-relative
@@ -108,7 +109,15 @@ class NoHeadroom(InvocationFailed):
     — is task 5947's table.
 
     Never fabricated into a verdict: a capped digest yields no record at all.
+
+    ``clears_at`` is the instant the pool promised this exhaustion lifts by
+    itself, typed, so no consumer parses it back out of the message; ``None``
+    when the pool named none.
     """
+
+    def __init__(self, message: str, *, clears_at: datetime | None = None) -> None:
+        super().__init__(message)
+        self.clears_at = clears_at
 
 
 @dataclass(frozen=True)
@@ -307,6 +316,9 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
     all capped                            NoHeadroom        yes — weekly reset
     ====================================  ================  ===========================
 
+    Only the reserve row names its release as an instant, so only it sets
+    ``NoHeadroom.clears_at``.
+
     The all-auth-failed pool must NOT be a ``NoHeadroom``:
     ``coder.is_cap_deferral`` would turn a majority of those into an exit-0
     DEFERRED night, which is reserved for weather that clears at the reset
@@ -330,6 +342,7 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
         if frozen.reserved_account is not None:
             return _pool_exhausted(
                 label, f"{frozen} — background work waits for the reserve until its release",
+                clears_at=frozen.release_at,
             )
         if frozen.scope is not None:
             return _scope_exhausted_error(label, frozen)
@@ -388,8 +401,10 @@ def _rejected_credentials(auth_failed: tuple[str, ...]) -> str:
     )
 
 
-def _pool_exhausted(label: str, reason: str) -> NoHeadroom:
-    return NoHeadroom(f"{label}: {reason}")
+def _pool_exhausted(
+    label: str, reason: str, *, clears_at: datetime | None = None,
+) -> NoHeadroom:
+    return NoHeadroom(f"{label}: {reason}", clears_at=clears_at)
 
 
 def open_pooled_runner(label: str, *, accounts_file=None, env_file=None) -> SessionRunner:
