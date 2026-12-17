@@ -21,16 +21,29 @@ from __future__ import annotations
 
 import ast
 import functools
-import importlib
-import importlib.util
-import re
-import subprocess
 import sys
-from collections.abc import Mapping
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
+from _layering_scan import (
+    EPSILON,
+    OMICRON1,
+    OMICRON2,
+    OMICRON3,
+    XI1,
+    XI2,
+    XI3,
+    XI4,
+    MovedNameUse,
+    Owner,
+    allowlist_failures,
+    function_local_first_party_imports,
+    moved_name_uses,
+    reexport_block_names,
+    resolve,
+    source_path,
+    tracked_python_files,
+)
 
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_own_time import run_on_own_time
@@ -41,22 +54,6 @@ pytestmark = [
     pytest.mark.medium,
 ]
 
-
-class Owner(NamedTuple):
-    """The leaf task that removes an allow-list entry."""
-
-    label: str
-    task_id: int
-
-
-EPSILON = Owner('ε', 9804)
-XI1 = Owner('ξ1', 9870)
-XI2 = Owner('ξ2', 9872)
-XI3 = Owner('ξ3', 9875)
-XI4 = Owner('ξ4', 9878)
-OMICRON1 = Owner('ο1', 9893)
-OMICRON2 = Owner('ο2', 9896)
-OMICRON3 = Owner('ο3', 9898)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 OLD_MODULE = 'shared.cli_invoke'
@@ -97,53 +94,6 @@ FUNCTION_LOCAL_EXCEPTIONS: dict[tuple[str, str], Owner] = {
 }
 
 
-class FunctionLocalImport(NamedTuple):
-    line: int
-    module: str
-
-
-def _imported_modules(node: ast.Import | ast.ImportFrom) -> list[str]:
-    if isinstance(node, ast.Import):
-        return [alias.name for alias in node.names]
-    if node.level:
-        # A relative import inside the shared package is first-party.
-        base = 'shared' + (f'.{node.module}' if node.module else '')
-    else:
-        base = node.module or ''
-    if base == 'shared':
-        return [f'shared.{alias.name}' for alias in node.names]
-    return [base]
-
-
-def function_local_first_party_imports(source: str) -> list[FunctionLocalImport]:
-    """Each ``shared`` import nested in a function or method body of *source*.
-
-    Module-level ``try``/``except`` and ``if TYPE_CHECKING`` blocks are not
-    function bodies, so their imports are not reported.
-    """
-    found: list[FunctionLocalImport] = []
-
-    def visit(node: ast.AST, in_function: bool) -> None:
-        for child in ast.iter_child_nodes(node):
-            if in_function and isinstance(child, (ast.Import, ast.ImportFrom)):
-                found.extend(
-                    FunctionLocalImport(child.lineno, module)
-                    for module in _imported_modules(child)
-                    if module == 'shared' or module.startswith('shared.')
-                )
-            nested = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-            visit(child, in_function or nested)
-
-    visit(ast.parse(source), in_function=False)
-    return found
-
-
-def _source_path(module: str) -> Path:
-    spec = importlib.util.find_spec(module)
-    assert spec is not None and spec.origin is not None, f'{module} does not exist'
-    return Path(spec.origin)
-
-
 # ── B3: the cycle is gone ────────────────────────────────────────────────────
 
 
@@ -178,7 +128,7 @@ def test_no_function_local_first_party_import() -> None:
     violations: list[str] = []
     seen: set[tuple[str, str]] = set()
     for module in NO_FUNCTION_LOCAL_IMPORT_MODULES:
-        path = _source_path(module)
+        path = source_path(module)
         for found in function_local_first_party_imports(path.read_text()):
             key = (path.name, found.module)
             seen.add(key)
@@ -194,44 +144,6 @@ def test_no_function_local_first_party_import() -> None:
         if (name, imported) not in seen
     ]
     assert not violations + stale, '\n'.join(violations + stale)
-
-
-class TestFunctionLocalScanner:
-    def test_function_body_import_is_found(self) -> None:
-        source = 'def f():\n    from shared.cli_invoke import AgentResult\n'
-        assert function_local_first_party_imports(source) == [
-            FunctionLocalImport(2, 'shared.cli_invoke'),
-        ]
-
-    def test_method_and_nested_block_imports_are_found(self) -> None:
-        source = (
-            'class C:\n'
-            '    def m(self):\n'
-            '        if True:\n'
-            '            import shared.usage_gate\n'
-            '            from shared import cost_store\n'
-        )
-        assert function_local_first_party_imports(source) == [
-            FunctionLocalImport(4, 'shared.usage_gate'),
-            FunctionLocalImport(5, 'shared.cost_store'),
-        ]
-
-    def test_module_level_blocks_are_not_function_local(self) -> None:
-        source = (
-            'from typing import TYPE_CHECKING\n'
-            'import shared.cli_result\n'
-            'try:\n'
-            '    from shared.vllm_bridge import VllmBridge\n'
-            'except ImportError:\n'
-            '    VllmBridge = None\n'
-            'if TYPE_CHECKING:\n'
-            '    from shared.usage_gate import UsageGate\n'
-        )
-        assert function_local_first_party_imports(source) == []
-
-    def test_third_party_import_in_a_function_is_not_reported(self) -> None:
-        source = 'def f():\n    import json\n    from pathlib import Path\n'
-        assert function_local_first_party_imports(source) == []
 
 
 # ── B17: governed transitional re-exports (D8) ──────────────────────────────
@@ -546,136 +458,10 @@ PATCH_ALLOWLIST: dict[str, Owner] = {
 }
 
 
-class MovedNameUse(NamedTuple):
-    path: str
-    line: int
-    name: str
-    home: str
-    kind: str
-    """'import' (an import or a module-alias attribute) or 'patch'."""
-
-    def describe(self) -> str:
-        verb = 'patches' if self.kind == 'patch' else 'imports'
-        return (
-            f'{self.path}:{self.line} {verb} {self.name} through shared.cli_invoke; '
-            f'use its home, {self.home}'
-        )
-
-
-_PATCH_CALLS = frozenset({'setattr', 'delattr', 'object'})
-
-
-def _dotted(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = _dotted(node.value)
-        return None if base is None else f'{base}.{node.attr}'
-    return None
-
-
-def _call_name(func: ast.expr) -> str | None:
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return None
-
-
-def moved_name_uses(
-    path: str, source: str, *, old_module: str, moved: Mapping[str, str],
-) -> list[MovedNameUse]:
-    """Each use in *source* of a *moved* name through *old_module*.
-
-    Three shapes, at any depth (function bodies and TYPE_CHECKING blocks
-    included): ``from <old_module> import <name>``; ``<alias>.<name>`` where
-    the alias is bound to *old_module* (``import a.b as m``, ``from a import
-    b [as m]``, or the bare dotted path); and a patch target, either a string
-    constant naming ``<old_module>.<name>[.attr]`` or a
-    setattr/delattr/patch.object call on an alias with *name* as a string.
-    Module-level so ε can lift it for the usage_gate guard.
-    """
-    nodes = list(ast.walk(ast.parse(source)))
-    package, _, leaf = old_module.rpartition('.')
-    aliases: set[str] = set()
-    uses: list[MovedNameUse] = []
-
-    def use(node: ast.AST, name: str, kind: str) -> None:
-        uses.append(MovedNameUse(path, getattr(node, 'lineno', 0), name, moved[name], kind))
-
-    for node in nodes:
-        if isinstance(node, ast.Import):
-            aliases.update(a.asname for a in node.names if a.name == old_module and a.asname)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            if node.module == old_module:
-                for alias in node.names:
-                    if alias.name in moved:
-                        use(node, alias.name, 'import')
-            elif node.module == package:
-                aliases.update(a.asname or a.name for a in node.names if a.name == leaf)
-
-    def is_old_module(expr: ast.expr) -> bool:
-        dotted = _dotted(expr)
-        return dotted == old_module or (isinstance(expr, ast.Name) and expr.id in aliases)
-
-    target = re.compile(
-        rf'{re.escape(old_module)}\.({"|".join(map(re.escape, sorted(moved)))})(\.[A-Za-z_]\w*)*'
-    )
-    for node in nodes:
-        if isinstance(node, ast.Attribute) and node.attr in moved and is_old_module(node.value):
-            use(node, node.attr, 'import')
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            match = target.fullmatch(node.value)
-            if match:
-                use(node, match.group(1), 'patch')
-        elif (
-            isinstance(node, ast.Call)
-            and _call_name(node.func) in _PATCH_CALLS
-            and len(node.args) >= 2
-            and is_old_module(node.args[0])
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(patched := node.args[1].value, str)
-            and patched in moved
-        ):
-            use(node, patched, 'patch')
-    return uses
-
-
-def _resolve(dotted: str) -> object:
-    parts = dotted.split('.')
-    for cut in range(len(parts), 0, -1):
-        try:
-            obj: object = importlib.import_module('.'.join(parts[:cut]))
-        except ImportError:
-            continue
-        for attr in parts[cut:]:
-            obj = getattr(obj, attr)
-        return obj
-    raise ImportError(dotted)
-
-
-def _reexport_block_names() -> set[str]:
-    """The block's names, read from cli_invoke.py's module-level statements."""
-    names: set[str] = set()
-    for node in ast.parse(_source_path(OLD_MODULE).read_text()).body:
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in HOME_MODULES:
-            names.update(a.name for a in node.names if a.asname == a.name)
-        elif isinstance(node, ast.Assign):
-            names.update(t.id for t in node.targets if isinstance(t, ast.Name) and t.id in MOVED)
-    return names
-
-
-def _tracked_python_files() -> list[str]:
-    listed = subprocess.run(
-        ['git', '-C', str(_REPO_ROOT), 'ls-files', '-z', '*.py'],
-        capture_output=True, text=True, check=True,
-    )
-    return sorted(path for path in listed.stdout.split('\0') if path)
-
-
 _EXCLUDED = frozenset({
     'shared/src/shared/cli_invoke.py',
     'shared/tests/test_cli_invoke_layering.py',  # its fixtures name moved targets
+    'shared/tests/test_layering_scan.py',  # the kit's fixtures spell cli_invoke targets
 })
 
 
@@ -684,7 +470,7 @@ def _live_uses() -> tuple[MovedNameUse, ...]:
     """Every moved-name use in the tracked tree; computed once per session."""
     leaf = OLD_MODULE.rpartition('.')[2]
     uses: list[MovedNameUse] = []
-    for path in _tracked_python_files():
+    for path in tracked_python_files(_REPO_ROOT):
         if path in _EXCLUDED:
             continue
         source = (_REPO_ROOT / path).read_text(encoding='utf-8', errors='replace')
@@ -694,44 +480,30 @@ def _live_uses() -> tuple[MovedNameUse, ...]:
     return tuple(uses)
 
 
-def _allowlist_failures(
-    uses: list[MovedNameUse], allowlist: Mapping[str, Owner], list_name: str,
-) -> list[str]:
-    offending = {u.path for u in uses}
-    new = [u.describe() for u in uses if u.path not in allowlist]
-    stale = [
-        f'{path} no longer {"patches" if list_name == "PATCH_ALLOWLIST" else "imports"} '
-        f'a moved name through shared.cli_invoke: delete its {list_name} entry '
-        f'(owner {owner.label}, task {owner.task_id})'
-        for path, owner in sorted(allowlist.items())
-        if path not in offending
-    ]
-    return new + stale
-
-
 def test_every_moved_name_is_its_homes_object() -> None:
     import shared.cli_invoke as cli_invoke
 
-    assert _reexport_block_names() == set(MOVED), (
+    block = reexport_block_names(source_path(OLD_MODULE).read_text(), HOME_MODULES, MOVED)
+    assert block == set(MOVED), (
         'the re-export block in shared/src/shared/cli_invoke.py and MOVED disagree'
     )
     not_identical = [
         f'shared.cli_invoke.{name} is not {home}'
         for name, home in MOVED.items()
-        if getattr(cli_invoke, name) is not _resolve(home)
+        if getattr(cli_invoke, name) is not resolve(home)
     ]
     assert not not_identical, '\n'.join(not_identical)
 
 
 def test_moved_name_importers_are_exactly_the_allowlist() -> None:
     uses = [u for u in _live_uses() if u.kind == 'import']
-    failures = _allowlist_failures(uses, IMPORT_ALLOWLIST, 'IMPORT_ALLOWLIST')
+    failures = allowlist_failures(uses, IMPORT_ALLOWLIST, 'IMPORT_ALLOWLIST', old_module=OLD_MODULE)
     assert not failures, '\n'.join(failures)
 
 
 def test_moved_name_patchers_are_exactly_the_allowlist() -> None:
     uses = [u for u in _live_uses() if u.kind == 'patch']
-    failures = _allowlist_failures(uses, PATCH_ALLOWLIST, 'PATCH_ALLOWLIST')
+    failures = allowlist_failures(uses, PATCH_ALLOWLIST, 'PATCH_ALLOWLIST', old_module=OLD_MODULE)
     assert not failures, '\n'.join(failures)
 
 
@@ -757,78 +529,3 @@ def test_no_path_sits_under_two_owners() -> None:
         if IMPORT_ALLOWLIST[path] != PATCH_ALLOWLIST[path]
     )
     assert not split, f'paths owned by one leaf for imports and another for patches: {split}'
-
-
-class TestMovedNameScanner:
-    """B17 fixtures: what the scanner reports, and how it names the fix."""
-
-    @staticmethod
-    def _uses(source: str) -> list[MovedNameUse]:
-        return moved_name_uses('pkg/mod.py', source, old_module=OLD_MODULE, moved=MOVED)
-
-    def test_an_importer_outside_the_allowlist_is_named_with_its_home(self) -> None:
-        source = 'from shared.cli_invoke import AgentResult, invoke_with_cap_retry\n'
-        uses = self._uses(source)
-        assert uses == [
-            MovedNameUse('pkg/mod.py', 1, 'AgentResult', 'shared.cli_result.AgentResult', 'import'),
-        ]
-        [failure] = _allowlist_failures(uses, {}, 'IMPORT_ALLOWLIST')
-        assert 'pkg/mod.py' in failure
-        assert 'AgentResult' in failure
-        assert 'shared.cli_result' in failure
-
-    def test_a_patch_string_outside_the_allowlist_is_named_with_its_home(self) -> None:
-        source = (
-            'from unittest.mock import patch\n'
-            "with patch('shared.cli_invoke.parse_claude_output'):\n"
-            '    pass\n'
-        )
-        uses = self._uses(source)
-        assert [(u.kind, u.name) for u in uses] == [('patch', 'parse_claude_output')]
-        [failure] = _allowlist_failures(uses, {}, 'PATCH_ALLOWLIST')
-        assert 'pkg/mod.py' in failure
-        assert 'parse_claude_output' in failure
-        assert 'shared.cli_result' in failure
-
-    def test_a_module_alias_attribute_is_caught(self) -> None:
-        source = 'import shared.cli_invoke as ci\n\ndef f(r):\n    return ci.classify_agent_failure(r)\n'
-        assert [(u.kind, u.name, u.home) for u in self._uses(source)] == [
-            ('import', 'classify_agent_failure', 'shared.agent_failure.classify_agent_failure'),
-        ]
-
-    def test_from_package_alias_and_bare_dotted_path_are_caught(self) -> None:
-        source = (
-            'import shared.cli_invoke\n'
-            'from shared import cli_invoke as m\n'
-            'a = m.AgentResult\n'
-            'b = shared.cli_invoke.is_zero_output_timeout\n'
-        )
-        assert sorted(u.name for u in self._uses(source)) == ['AgentResult', 'is_zero_output_timeout']
-
-    def test_function_local_and_type_checking_imports_are_caught(self) -> None:
-        source = (
-            'from typing import TYPE_CHECKING\n'
-            'if TYPE_CHECKING:\n'
-            '    from shared.cli_invoke import AgentResult\n'
-            'def f():\n'
-            '    from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE\n'
-        )
-        assert [u.name for u in self._uses(source)] == ['AgentResult', 'BUDGET_EXHAUSTED_SUBTYPE']
-
-    def test_setattr_and_patch_object_on_an_alias_are_patches(self) -> None:
-        source = (
-            'from shared import cli_invoke\n'
-            "monkeypatch.setattr(cli_invoke, 'AgentResult', object)\n"
-            "patch.object(cli_invoke, 'classify_cap_kill')\n"
-        )
-        assert [(u.kind, u.name) for u in self._uses(source)] == [
-            ('patch', 'AgentResult'), ('patch', 'classify_cap_kill'),
-        ]
-
-    def test_names_that_stayed_and_prose_are_not_reported(self) -> None:
-        source = (
-            'from shared.cli_invoke import invoke_with_cap_retry\n'
-            "patch('shared.cli_invoke.invoke_claude_agent')\n"
-            '"""shared.cli_invoke.AgentResult moved to shared.cli_result."""\n'
-        )
-        assert self._uses(source) == []
