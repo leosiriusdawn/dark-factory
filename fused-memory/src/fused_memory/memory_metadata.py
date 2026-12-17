@@ -676,6 +676,18 @@ DECLARED_LINK_KEYS: frozenset[str] = frozenset({
 #:                     ``::MemoryService.add_system_record`` and
 #:                     ``::MemoryService._execute_mem0_classify_and_add``),
 #:                     overwriting any caller value, like ``unverified_claim``.
+#: * ``record_type`` -- written only by the server's own deterministic
+#:                     cycle-summary Mem0 mirror,
+#:                     ``reconciliation/summary_pool.py::write_cycle_summary``,
+#:                     with value
+#:                     ``recon_state/recon_pool_map.py::CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP``,
+#:                     beside ``recon_pool`` on the same writes.  Read by
+#:                     ``reconciliation/summary_pool.py::enforce_summary_pool_cap``
+#:                     (eviction order: ``narrative`` before ``ledger_stamp``)
+#:                     and ``reconciliation/mem0_tombstone.py::is_protected_mirror_record``.
+#:                     Unlike ``unverified_claim``, a caller value is NOT
+#:                     discarded: listing it here only stops the census
+#:                     warning on it (task 14416).
 #: * :data:`DECLARED_LINK_KEYS` -- written only by :func:`stamp_declaration`,
 #:                     from the write's ``entities`` declaration, at
 #:                     ``services/memory_service.py::MemoryService.add_memory``
@@ -698,6 +710,7 @@ SERVER_STAMPED_KEYS: frozenset[str] = frozenset({
     'planned',
     'unverified_claim',
     CATEGORY_SOURCE_METADATA_KEY,
+    'record_type',
 }) | DECLARED_LINK_KEYS
 
 #: The five keys this PRD reserves and gives shape rules to (V1).  Every one

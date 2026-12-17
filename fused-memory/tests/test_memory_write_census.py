@@ -105,7 +105,7 @@ CENSUS: dict[CensusKey, CensusRow] = {
         1, Disposition.CODE_WRITER, 'cycle summary system-record mirror with no subject task',
         tests=(
             'test_summary_pool.py::TestWriteCycleSummaryRemediationFlag'
-            '::test_remediation_true_stamps_ledger_payload_and_mirror_metadata',
+            '::test_remediation_true_stamps_ledger_payload_not_mirror_metadata',
         ),
     ),
     ('server/tools.py', 'create_mcp_server.add_episode', 'add_episode'): CensusRow(
