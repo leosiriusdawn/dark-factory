@@ -1198,15 +1198,22 @@ class TaskSteward:
         """
         remaining = self._remaining_lifetime_budget()
         try:
-            require_budget_at_floor(remaining, model=self.config.models.steward)
+            require_budget_at_floor(remaining)
         except InvocationBudgetBelowFloor as below:
-            self._auto_escalate_to_human(
-                escalation, 'Steward lifetime budget exhausted '
+            summary = (
+                'Steward lifetime budget exhausted '
                 f'(${self.metrics.total_cost_usd:.2f} / '
-                f'${self.config.steward_lifetime_budget:.2f}) — '
-                f'${remaining:.2f} left is below the ${below.floor_usd:.2f} '
-                'invocation cost floor (INVOCATION_COST_FLOOR_USD)',
-                outcome=StewardBudgetExhausted(),
+                f'${self.config.steward_lifetime_budget:.2f})'
+            )
+            # The floor explains the give-up only when something is left: an
+            # overshooting last call leaves the remainder at or below zero.
+            if remaining > 0:
+                summary += (
+                    f' — ${remaining:.2f} left is below the ${below.floor_usd:.2f} '
+                    'invocation cost floor (INVOCATION_COST_FLOOR_USD)'
+                )
+            self._auto_escalate_to_human(
+                escalation, summary, outcome=StewardBudgetExhausted(),
             )
             self._mark_capped(escalation.id)
             return True

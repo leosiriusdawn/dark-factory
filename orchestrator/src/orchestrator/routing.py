@@ -209,7 +209,7 @@ async def probe_models(
     # Checked once, OUTSIDE the per-pair ``except Exception`` below: there a
     # sub-floor budget would surface as a uniformly wrong 'invoke_error' row
     # for every pair instead of as the operator error it is.
-    require_budget_at_floor(budget_usd, model=','.join(target_models))
+    require_budget_at_floor(budget_usd)
     resolved_cwd = cwd or _Path.cwd()
 
     report_accounts: dict[str, dict[str, str]] = {}

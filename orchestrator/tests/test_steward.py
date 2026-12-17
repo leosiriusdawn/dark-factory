@@ -1085,6 +1085,18 @@ class TestStewardLifetimeBudget:
         assert submitted.level == 1
         assert 'budget exhausted' in submitted.summary.lower()
 
+    @pytest.mark.parametrize('spent', [6.0, 5.0], ids=['overshot', 'exactly-spent'])
+    async def test_a_spent_budget_summary_names_no_floor(self, steward, mock_config, spent):
+        """With nothing left, the floor explains nothing: the summary keeps spent / lifetime."""
+        mock_config.steward_lifetime_budget = 5.0
+        steward.metrics.total_cost_usd = spent
+
+        await steward._handle_escalation(_make_escalation())
+
+        submitted = steward.escalation_queue.submit.call_args[0][0]
+        assert submitted.summary.endswith(f'(${spent:.2f} / $5.00)')
+        assert 'floor' not in submitted.summary
+
     @pytest.mark.defect('review:9793:f8e95f2872f0')
     async def test_sub_floor_remaining_budget_counts_as_exhausted(self, steward, mock_config):
         """A positive remainder below the floor cannot fund one invocation: give up."""

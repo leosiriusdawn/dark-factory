@@ -21,6 +21,7 @@ from shared.claude_argv import (
     INVOCATION_COST_FLOOR_USD,
     InvocationBudgetBelowFloor,
     build_claude_argv,
+    require_budget_at_floor,
     resolve_claude_binary,
 )
 from shared.cli_invoke import invoke_claude_agent
@@ -78,6 +79,21 @@ def test_a_sub_floor_budget_is_refused_naming_floor_budget_and_model(pinned_clau
     assert '0.25' in message
     assert '0.1' in message
     assert 'sonnet' in message
+
+
+def test_a_check_for_no_single_model_names_none() -> None:
+    # The floor is model-independent; a caller checking a budget that funds no
+    # single model (a CLI option, a multi-model probe, a remaining lifetime
+    # budget) passes no model, and the refusal does not invent one.
+    with pytest.raises(InvocationBudgetBelowFloor) as excinfo:
+        require_budget_at_floor(0.10)
+
+    exc = excinfo.value
+    assert exc.model is None
+    assert exc.budget_usd == 0.10
+    message = str(exc)
+    assert 'model' not in message
+    assert str(INVOCATION_COST_FLOOR_USD) in message
 
 
 def test_a_refused_budget_creates_no_temp_file(

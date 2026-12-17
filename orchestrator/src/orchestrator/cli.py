@@ -845,7 +845,7 @@ def _require_probe_budget_at_floor(
     from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
 
     try:
-        require_budget_at_floor(value, model='probe-models')
+        require_budget_at_floor(value)
     except InvocationBudgetBelowFloor as exc:
         raise click.BadParameter(
             f'{value} is below the invocation cost floor of {exc.floor_usd} USD '

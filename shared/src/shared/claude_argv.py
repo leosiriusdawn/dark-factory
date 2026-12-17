@@ -188,26 +188,39 @@ INVOCATION_COST_FLOOR_USD: Final[float] = 0.25
 
 
 class InvocationBudgetBelowFloor(ValueError):
-    """A Claude CLI invocation was given a budget below ``INVOCATION_COST_FLOOR_USD``."""
+    """A Claude CLI invocation was given a budget below ``INVOCATION_COST_FLOOR_USD``.
+
+    ``model`` is the one model the refused budget was for, or ``None`` when
+    the check covered no single model.
+    """
 
     def __init__(
-        self, budget_usd: float, model: str, floor_usd: float = INVOCATION_COST_FLOOR_USD,
+        self,
+        budget_usd: float,
+        model: str | None = None,
+        floor_usd: float = INVOCATION_COST_FLOOR_USD,
     ) -> None:
         self.floor_usd = floor_usd
         self.budget_usd = budget_usd
         self.model = model
+        for_model = '' if model is None else f' for model {model!r}'
         super().__init__(
-            f'max_budget_usd={budget_usd} for model {model!r} is below the invocation cost '
+            f'max_budget_usd={budget_usd}{for_model} is below the invocation cost '
             f'floor of {floor_usd} USD (INVOCATION_COST_FLOOR_USD): the claude CLI would end '
             f'such a call with error_max_budget_usd before it did useful work'
         )
 
 
-def require_budget_at_floor(budget_usd: float, *, model: str) -> None:
+def require_budget_at_floor(budget_usd: float, *, model: str | None = None) -> None:
     """Raise ``InvocationBudgetBelowFloor`` unless *budget_usd* is at least the floor.
 
     The floor invariant's one definition: every enforcement point calls this
     rather than comparing against the constant.  NaN is refused too.
+
+    The floor does not depend on the model.  Pass *model* only when the budget
+    is for exactly one model's invocation, so that the refusal can name it.
+    Leave it ``None`` when the budget funds no single model, for example a CLI
+    option, a multi-model probe or a remaining lifetime budget.
     """
     if not (budget_usd >= INVOCATION_COST_FLOOR_USD):
         raise InvocationBudgetBelowFloor(budget_usd, model)
