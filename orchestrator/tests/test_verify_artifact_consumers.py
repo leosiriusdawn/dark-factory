@@ -26,7 +26,7 @@ pytestmark = pytest.mark.medium
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-REGISTRY_PREFIXES = ['orchestrator', 'scripts', 'tests/scripts']
+REGISTRY_PREFIXES = ['orchestrator', 'scripts', 'tests/scripts', 'fused-memory', 'escalation']
 
 SPAWN_CONSUMERS = {
     'tests/scripts': {'tests/scripts/test_spawn_claude.py'},
@@ -41,6 +41,9 @@ SKILL_PROMPT_CONSUMERS = (
     'orchestrator/tests/test_harness_watcher_supervisor.py',
     'orchestrator/tests/test_skill_prompt.py',
 )
+
+FUSED_MEMORY_BUDGET_TEST = 'fused-memory/tests/test_fused_memory_tool_description_budget.py'
+ESCALATION_BUDGET_TEST = 'escalation/tests/test_escalation_tool_description_budget.py'
 
 
 class TestConsumerDemandMechanism:
@@ -194,6 +197,34 @@ class TestBehaviouralArtifactsAcceptance:
                 artifacts=('dark-factory-orchestrator.yaml',), test_files=(), full_suite=True,
             ),
         }
+
+    @pytest.mark.parametrize(
+        'artifact',
+        ['fused-memory/src/fused_memory/server/tools.py', 'fused-memory/src/fused_memory/server/agent_tool_descriptions.py'],
+    )
+    def test_fused_memory_served_descriptions_demand_its_budget_test(self, artifact: str) -> None:
+        assert consumer_demand([artifact], REGISTRY_PREFIXES) == {'fused-memory': ConsumerDemand(
+            artifacts=(artifact,), test_files=(FUSED_MEMORY_BUDGET_TEST,), full_suite=False,
+        )}
+
+    @pytest.mark.parametrize(
+        'artifact',
+        [
+            'escalation/src/escalation/server.py',
+            'escalation/src/escalation/agent_tool_descriptions.py',
+            'escalation/src/escalation/server_instructions.py',
+        ],
+    )
+    def test_escalation_served_descriptions_demand_its_budget_test(self, artifact: str) -> None:
+        assert consumer_demand([artifact], REGISTRY_PREFIXES) == {'escalation': ConsumerDemand(
+            artifacts=(artifact,), test_files=(ESCALATION_BUDGET_TEST,), full_suite=False,
+        )}
+
+    @pytest.mark.parametrize(
+        'sibling', ['fused-memory/src/fused_memory/server/main.py', 'escalation/src/escalation/queue.py'],
+    )
+    def test_a_server_sibling_serving_no_description_demands_nothing(self, sibling: str) -> None:
+        assert consumer_demand([sibling], REGISTRY_PREFIXES) == {}
 
     @pytest.mark.parametrize('prose', ['README.md', 'skills/foo.md'])
     def test_prose_demands_nothing(self, prose: str) -> None:
