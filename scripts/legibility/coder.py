@@ -58,6 +58,7 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
@@ -126,6 +127,10 @@ class CodingResult:
     reads the tally) that distinction is what separates "there was no
     headroom tonight" from "the coder is broken" — on 2026-08-24 their
     conflation turned expected weather into an ERROR-level infra page.
+
+    ``clears_at`` is the instant the pool promised a capped digest's account
+    back (``session_runner.NoHeadroom.clears_at``); ``None`` for every other
+    outcome, a banner-capped reply included.
     """
 
     ok: bool
@@ -133,6 +138,7 @@ class CodingResult:
     reason: str | None = None
     session: str | None = None
     capped: bool = False
+    clears_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +452,7 @@ def code_digest(
         # and the label is never applied.
         return CodingResult(
             ok=False, record=None, reason=str(exc), session=session, capped=True,
+            clears_at=exc.clears_at,
         )
     except session_runner.InvocationFailed as exc:
         return CodingResult(ok=False, record=None, reason=str(exc), session=session)
@@ -561,6 +568,11 @@ class RunResult:
     excludes a ``cap_exhausted:`` cell from a reported mean instead of
     scoring it 0.0. Discarding 18 records that cost real tokens because two
     digests found no headroom would be its own kind of fabrication.
+
+    ``clears_at``: when EVERY failure was a cap the pool promised to lift at a
+    known instant, the latest such instant; otherwise ``None``. One failure
+    without a promise keeps it ``None``, so a real failure riding inside a
+    deferral is never read as weather that clears by itself.
     """
 
     status: CodingStatus
@@ -570,6 +582,7 @@ class RunResult:
     succeeded: int
     failed: int
     capped: int = 0
+    clears_at: datetime | None = None
 
 
 def code_digests(
@@ -639,6 +652,7 @@ def code_digests(
     records = []
     failures = []
     capped = 0
+    releases: list[datetime | None] = []
 
     for digest_text in digests:
         try:
@@ -649,12 +663,14 @@ def code_digests(
         except Exception as exc:  # isolate: one crash can't abort the batch
             # An unexpected crash is never a cap: the cap paths are typed and
             # return a CodingResult, they do not escape as bare exceptions.
-            failure, was_capped = (None, str(exc)), False
+            failure, was_capped, clears_at = (None, str(exc)), False, None
         else:
             if result.ok:
                 records.append(result.record)
                 continue
-            failure, was_capped = (result.session, result.reason), result.capped
+            failure, was_capped, clears_at = (
+                (result.session, result.reason), result.capped, result.clears_at,
+            )
 
         # ONE append+log site for BOTH failure paths, so they cannot drift
         # apart and a later edit cannot silence one of them. The cap tally is
@@ -665,6 +681,7 @@ def code_digests(
             "legibility coder: digest failed (session=%s): %s", session, reason,
         )
         failures.append(failure)
+        releases.append(clears_at)
         if was_capped:
             capped += 1
 
@@ -676,9 +693,12 @@ def code_digests(
         else CodingStatus.OK
     )
 
+    promised = [at for at in releases if at is not None]
+
     return RunResult(
         status=status, records=records, failures=failures,
         total=total, succeeded=succeeded, failed=failed, capped=capped,
+        clears_at=max(promised) if promised and len(promised) == failed else None,
     )
 
 
