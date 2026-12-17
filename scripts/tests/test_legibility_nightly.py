@@ -6944,7 +6944,7 @@ class TestRunNightlyMergeQueueRoute:
         @contextlib.contextmanager
         def no_generation_tree(repo):
             raise queue_landing.GenerationTreeUnavailable(f'{repo} has no main branch')
-            yield  # pragma: no cover
+            yield
 
         monkeypatch.setattr(queue_landing, 'open_generation_tree', no_generation_tree)
         poster, posted = _capture_poster()

@@ -11847,7 +11847,7 @@ def test_main_on_the_queue_route_fails_loud_without_a_generation_worktree(
     @contextlib.contextmanager
     def no_generation_tree(repo):
         raise queue_landing.GenerationTreeUnavailable(f"{repo} has no main branch to generate from")
-        yield  # pragma: no cover
+        yield
 
     fake_run_census = _make_fake_main_run_census()
     posted = []
