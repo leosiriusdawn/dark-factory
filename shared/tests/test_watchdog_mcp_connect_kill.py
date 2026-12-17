@@ -107,7 +107,7 @@ async def _watch(
         config_dir = observed_config_dir(config_dir, on_lookup)
     child = proc if proc is not None else make_watchdog_proc()
     with (
-        patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
+        patch('shared.claude_runner.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
         patch('shared.claude_runner.terminate_process_group', AsyncMock()),
         patch('shared.claude_runner.snapshot_process_group', return_value=''),
         patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),

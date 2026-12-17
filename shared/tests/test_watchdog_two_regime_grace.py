@@ -131,7 +131,7 @@ async def _watch_row(
     config_dir, session_id = scf.materialize_config_dir(row, tmp_path / row['id'])
     child = proc if proc is not None else make_watchdog_proc()
     with (
-        patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
+        patch('shared.claude_runner.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
         patch('shared.claude_runner.terminate_process_group', AsyncMock()),
         patch('shared.claude_runner.snapshot_process_group', return_value=''),
     ):

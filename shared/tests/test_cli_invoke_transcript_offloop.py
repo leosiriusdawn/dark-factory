@@ -104,7 +104,7 @@ def _make_delayed_success_proc(
     """Return a proc whose communicate() sleeps *delay_secs* then succeeds once.
 
     Mirrors ``TestRunSubprocessWorkingRegimeProgressExtension._make_delayed_success_proc``
-    (in test_cli_invoke.py).  Used where a test must observe the watchdog POLL
+    (in test_claude_runner_watchdog.py).  Used where a test must observe the watchdog POLL
     reads: the run leaves the loop via ``comm_task in done`` and never enters
     the ``except TimeoutError:`` handler.
 
@@ -177,10 +177,10 @@ def _recording_config_dir(tmp_path, recorded: list[int], then=None):
 
 def _patched_spawn(proc, **module_patches):
     """The spawn and group-kill stand-ins every test here needs, plus *module_patches*
-    (cadence constants of ``shared.cli_invoke``) — an ExitStack of patches."""
+    (cadence constants of ``shared.claude_runner``) — an ExitStack of patches."""
     stack = contextlib.ExitStack()
     stack.enter_context(
-        patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=_fake_exec_returning(proc))
+        patch('shared.claude_runner.asyncio.create_subprocess_exec', side_effect=_fake_exec_returning(proc))
     )
     stack.enter_context(patch('shared.claude_runner.terminate_process_group', AsyncMock()))
     for name, value in module_patches.items():
@@ -480,7 +480,7 @@ class TestTimeoutPathRereadOffLoop:
         short-circuits: no read happens at all, so no thread hop is paid when
         there is nothing to read, and ``transcript_turns`` stays None.  Mirrors
         ``test_run_subprocess_transcript_turns_none_when_no_session_id``
-        (in test_cli_invoke.py).
+        (in test_claude_runner_watchdog.py).
         """
         recorded: list[int] = []
         cfg_dir = _recording_config_dir(tmp_path, recorded)
