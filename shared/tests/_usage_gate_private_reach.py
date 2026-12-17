@@ -12,6 +12,13 @@ keyed by its repo-relative path.
 measure with ``usage_gate_private_reach_baseline.json`` through the house
 multiset ratchet (``shared.ratchet``): a count may fall, never rise.
 
+The baseline is keyed by path, so a file that still holds reaches cannot be
+renamed or split until they are migrated: every reach that lands under a new
+path is a rise from that path's baseline of 0, and there is no verb that
+carries a count from one key to another. That is deliberate pressure: a
+heuristic-14 split of a gate suite (``shared/tests/test_usage_gate.py``, say)
+starts by moving the tests it splits onto the public seam.
+
 Lowering the baseline after moving a test onto the public seam (κ2, task 9863,
 and later tasks):
 

@@ -114,6 +114,11 @@ def test_no_test_file_reaches_further_into_the_gate_than_its_baseline() -> None:
             f'{current.enumeration.counts[path]}. Move the test onto the public seam '
             '(account_snapshot, shared.testing.drive_to / claim_probe, InvokeSlot.observe, '
             'cost rows); never raise the baseline.'
+            + (
+                ' A path with no baseline row is new: a renamed or split file counts as one, '
+                'so migrate its reaches before moving them.'
+                if path not in baseline.counts else ''
+            )
             for path in sorted(over)
         )
     )
