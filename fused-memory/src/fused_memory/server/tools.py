@@ -5846,7 +5846,7 @@ def create_mcp_server(
         means get_entity leaves this edge out. Use this before concluding
         anything about node identity from an edge's absence in get_entity.
         To move node X's end with reassign_edge, pass which_end='source' or
-        'target', whichever side has uuid X.
+        'target', whichever side has uuid X, with expected_old_endpoint_uuid=X.
 
         Args:
             edge_uuid: UUID of the edge. The server expands a prefix naming
@@ -8141,6 +8141,7 @@ def create_mcp_server(
         agent_id: str | None = None,
         session_id: str | None = None,
         metadata: dict | None = None,
+        expected_old_endpoint_uuid: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Re-point one existing edge's endpoint to a different Entity node, losslessly.
@@ -8159,6 +8160,10 @@ def create_mcp_server(
         endpoint. Re-running against an already-reassigned edge is a no-op
         (returns ``moved=False``).
 
+        Pick which_end from get_edge_by_uuid and pass that end's node as
+        expected_old_endpoint_uuid: a move whose end changed since is refused
+        (EdgeEndpointChangedError).
+
         Waits at most ``identity_lock.acquire_timeout_seconds`` for the
         project's identity lock and otherwise returns an ``IdentityLockBusy``
         refusal; it is safe to retry.
@@ -8171,6 +8176,7 @@ def create_mcp_server(
             agent_id: Which agent is calling (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
+            expected_old_endpoint_uuid: Full uuid the moved end must hold (optional)
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -8179,6 +8185,10 @@ def create_mcp_server(
         if err := validate_project_id(project_id):
             return err
         if err := _known_project_gate(project_id):
+            return err
+        if expected_old_endpoint_uuid is not None and (
+            err := validate_full_uuid(expected_old_endpoint_uuid, field_name='expected_old_endpoint_uuid')
+        ):
             return err
         if not edge_uuid or not edge_uuid.strip():
             return {
@@ -8205,6 +8215,7 @@ def create_mcp_server(
             session_id=session_id,
             causation_id=causation_id,
             _source=source,
+            expected_old_endpoint_uuid=expected_old_endpoint_uuid,
         )
 
     @mcp.tool()

@@ -281,6 +281,8 @@ class GraphMutations:
         session_id: str | None = None,
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
+        *,
+        expected_old_endpoint_uuid: str | None = None,
     ) -> dict:
         """Re-point one Graphiti edge's endpoint to a different Entity node, losslessly.
 
@@ -301,18 +303,24 @@ class GraphMutations:
             session_id: Session context (optional).
             causation_id: Reconciliation causation ID (optional).
             _source: Source label for the journal entry.
+            expected_old_endpoint_uuid: Compare-and-swap guard passed to the
+                backend: a real move whose end is another node raises
+                ``EdgeEndpointChangedError`` before any write.
 
         Returns:
             ``{'status': 'reassigned', 'store': 'graphiti', **audit}`` where
             audit is the backend's dict (uuid, which_end, old/new/unchanged
             endpoint uuids, moved, refreshed_nodes).
         """
+        params = {
+            'edge_uuid': edge_uuid,
+            'new_endpoint_uuid': new_endpoint_uuid,
+            'which_end': which_end,
+        }
+        if expected_old_endpoint_uuid is not None:
+            params['expected_old_endpoint_uuid'] = expected_old_endpoint_uuid
         async with self._journaled_op(
-            'reassign_edge', {
-                'edge_uuid': edge_uuid,
-                'new_endpoint_uuid': new_endpoint_uuid,
-                'which_end': which_end,
-            },
+            'reassign_edge', params,
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
@@ -321,6 +329,7 @@ class GraphMutations:
             ):
                 result = await self._graphiti.reassign_edge(
                     edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
+                    expected_old_endpoint_uuid=expected_old_endpoint_uuid,
                 )
             op.result_summary = result
 

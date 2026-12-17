@@ -2167,11 +2167,14 @@ class MemoryService:
         session_id: str | None = None,
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
+        *,
+        expected_old_endpoint_uuid: str | None = None,
     ) -> dict:
         return await self._graph_mutations.reassign_edge(
             edge_uuid=edge_uuid, new_endpoint_uuid=new_endpoint_uuid, which_end=which_end,
             project_id=project_id, agent_id=agent_id, session_id=session_id,
             causation_id=causation_id, _source=_source,
+            expected_old_endpoint_uuid=expected_old_endpoint_uuid,
         )
 
     async def ensure_entity_node(
