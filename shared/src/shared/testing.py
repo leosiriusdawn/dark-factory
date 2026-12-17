@@ -36,6 +36,7 @@ with ``detect_cap_hit``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -293,7 +294,23 @@ _ESSENTIAL = WorkClass(kind=WorkKind.ESSENTIAL)
 _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 _CAP_BANNER = "You've hit your usage limit"
 
-_Step = Callable[[UsageGate, str, datetime | None], None]
+
+@dataclass(frozen=True)
+class _Drive:
+    """One drive, as each of its route's steps reads it.
+
+    *resets_at* is the reset the caller asked a cap to carry. *sweep_at* is
+    the instant a clock sweep in the route reads, fixed once by
+    ``_check_reopen`` before any step runs; None is the wall clock at the sweep.
+    """
+
+    gate: UsageGate
+    name: str
+    resets_at: datetime | None
+    sweep_at: datetime | None
+
+
+_Step = Callable[[_Drive], None]
 
 
 def drive_to(
@@ -348,10 +365,10 @@ def drive_to(
     route = _ROUTES.get((current.phase, phase))
     if route is None:
         raise _refused(current, phase, _NO_ROUTE_REASONS.get(current.phase, _NO_EDGE))
-    if _reopen in route:
-        _check_reopen(gate, current, phase)
+    sweep_at = _check_reopen(gate, current, phase) if _reopen in route else None
+    drive = _Drive(gate, name, resets_at, sweep_at)
     for step in route:
-        step(gate, name, resets_at)
+        step(drive)
     reached = _snapshot(gate, name)
     if reached.phase is not phase or (resets_at is not None and reached.resets_at != resets_at):
         raise ValueError(
@@ -415,58 +432,70 @@ def _cap_banner(resets_at: datetime | None) -> str:
     )
 
 
-def _observe_cap(gate: UsageGate, name: str, resets_at: datetime | None) -> None:
-    _observe(gate, name, AgentResult(success=False, output='', stderr=_cap_banner(resets_at)))
+def _observe_cap(drive: _Drive) -> None:
+    banner = _cap_banner(drive.resets_at)
+    _observe(drive.gate, drive.name, AgentResult(success=False, output='', stderr=banner))
 
 
-def _cap_until_now(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
+def _cap_until_now(drive: _Drive) -> None:
     banner = f'{_CAP_BANNER} · resets in 0m'
-    _observe(gate, name, AgentResult(success=False, output='', stderr=banner))
+    _observe(drive.gate, drive.name, AgentResult(success=False, output='', stderr=banner))
 
 
-def _observe_auth_failure(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
-    _observe(gate, name, AgentResult(success=False, output='', api_error_status=401))
+def _observe_auth_failure(drive: _Drive) -> None:
+    result = AgentResult(success=False, output='', api_error_status=401)
+    _observe(drive.gate, drive.name, result)
 
 
-def _observe_success(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
-    _observe(gate, name, AgentResult(success=True, output=''))
+def _observe_success(drive: _Drive) -> None:
+    _observe(drive.gate, drive.name, AgentResult(success=True, output=''))
 
 
-def _claim(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
-    _lease(gate, name)
+def _claim(drive: _Drive) -> None:
+    _lease(drive.gate, drive.name)
 
 
-def _reopen_instant(reset: datetime) -> datetime:
-    return max(reset, datetime.now(UTC))
+def _reopen(drive: _Drive) -> None:
+    """Stand in for the clock reaching the instant ``_check_reopen`` fixed and vetted."""
+    drive.gate.reopen_expired_caps(now=drive.sweep_at)
 
 
-def _reopen(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
-    """Stand in for the clock passing *name*'s reset (``_check_reopen`` vetted it)."""
-    reset = _snapshot(gate, name).resets_at
-    gate.reopen_expired_caps(now=_reopen_instant(reset or datetime.now(UTC)))
+def _check_reopen(
+    gate: UsageGate, current: AccountSnapshot, phase: AccountPhase,
+) -> datetime | None:
+    """Fix the instant the route's clock sweep reads, refusing it if it reopens another cap.
 
-
-def _check_reopen(gate: UsageGate, current: AccountSnapshot, phase: AccountPhase) -> None:
-    """Refuse a clock move with no known reset, or one that would reopen another cap too.
-
-    The clock moves to the CAPPED account's own reset, or to the wall clock for
-    an account the route caps until now (an AVAILABLE account's stale reset,
-    left from an earlier cap, is overwritten by that cap and never read).
+    The one place that instant is worked out; ``_reopen`` sweeps at exactly
+    what this returns. A CAPPED account is swept at its own reset, or at the
+    wall clock now if that reset has passed. An account the route caps until
+    now is swept at None, the wall clock at the sweep: the cap's
+    ``resets in 0m`` banner is stamped with the classifier's own clock read,
+    after this check, so no instant fixed here would reach it. That wall
+    clock is later than the one checked here only by the drive's own
+    duration; a cap whose reset falls inside it has expired, and the gate's
+    own sweep at that moment would reopen it too. (An AVAILABLE account's
+    stale reset, left from an earlier cap, is overwritten by that cap and
+    never read.) Refuses a CAPPED account with no known reset, which no clock
+    reopens.
     """
-    if current.phase is AccountPhase.CAPPED and current.resets_at is None:
-        raise _refused(current, phase, 'the clock reopens only a cap with a known reset')
-    reset = current.resets_at if current.phase is AccountPhase.CAPPED else None
-    instant = _reopen_instant(reset or datetime.now(UTC))
+    if current.phase is AccountPhase.CAPPED:
+        if current.resets_at is None:
+            raise _refused(current, phase, 'the clock reopens only a cap with a known reset')
+        sweep_at: datetime | None = max(current.resets_at, datetime.now(UTC))
+    else:
+        sweep_at = None
+    bound = sweep_at or datetime.now(UTC)
     swept = [
         snap.name for snap in gate.account_snapshot()
         if snap.name != current.name and snap.phase is AccountPhase.CAPPED
-        and snap.resets_at is not None and snap.resets_at <= instant
+        and snap.resets_at is not None and snap.resets_at <= bound
     ]
     if swept:
         raise _refused(
             current, phase,
-            f'the clock reaching {instant.isoformat()} also reopens {swept}',
+            f'the clock reaching {bound.isoformat()} also reopens {swept}',
         )
+    return sweep_at
 
 
 # Each (current, target) pair the machine offers public edges for, as the steps
