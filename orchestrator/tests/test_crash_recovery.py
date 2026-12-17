@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -489,10 +489,12 @@ class TestRecoverCrashedTasks:
         wt = _setup_worktree(harness.git_ops.worktree_base, '39', plan)
         lock_path = wt / '.task' / 'plan.lock'
         lock_path.write_text(json.dumps({'session_id': 'old', 'owner_pid': 1}))
+        cleanup = AsyncMock()
+        harness.git_ops.cleanup_worktree = cleanup
 
         await harness._recover_crashed_tasks()
 
-        cast(MagicMock, harness.git_ops.cleanup_worktree).assert_not_called()
+        cleanup.assert_not_awaited()
         assert wt.exists()
         assert '39' not in harness._recovered_plans
         assert '39' in harness._preserved_worktrees
@@ -503,12 +505,14 @@ class TestRecoverCrashedTasks:
         plan = _make_plan(steps_done=0, steps_total=0, task_id='40', session_id='40-deadbeefcafe')
         assert Plan.from_json(plan).state is PlanState.SHELL
         wt = _setup_worktree(harness.git_ops.worktree_base, '40', plan)
+        cleanup = AsyncMock()
+        harness.git_ops.cleanup_worktree = cleanup
 
         await harness._recover_crashed_tasks()
 
         assert '40' not in harness._recovered_plans
         assert '40' not in harness._preserved_worktrees
-        cast(MagicMock, harness.git_ops.cleanup_worktree).assert_called_once_with(wt, '40')
+        cleanup.assert_awaited_once_with(wt, '40')
 
     async def test_recover_corrupt_plan_cleaned_up(self, harness: Harness):
         """Invalid JSON in plan.json -> cleaned up with warning."""
@@ -2727,6 +2731,8 @@ class TestRecordDrivenRecovery:
             return_value={'42': lane},
         )
         harness.scheduler.get_status = AsyncMock(return_value=None)  # non-terminal
+        cleanup = AsyncMock()
+        harness.git_ops.cleanup_worktree = cleanup
 
         await harness._recover_crashed_tasks()
 
@@ -2734,7 +2740,7 @@ class TestRecordDrivenRecovery:
         assert '42' not in harness._recovered_plans
         assert '42' in harness._preserved_worktrees
         assert not lock_path.exists()
-        cast(MagicMock, harness.git_ops.cleanup_worktree).assert_not_called()
+        cleanup.assert_not_awaited()
 
 
 # ===========================================================================
