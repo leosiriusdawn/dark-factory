@@ -366,7 +366,13 @@ def _refuse_out_of_order(seat: _Seat) -> None:
 
 
 def _landing_worktree(seat: _Seat) -> Path:
-    """The stream's landing worktree, refused unless the published PRD is there to take the stamp."""
+    """The stream's landing worktree, refused unless the published PRD is there to take the stamp.
+
+    This checks only what the lead's publish owns: a directory, not the checkout, holding the PRD.
+    Whether the path is a worktree of project_root's repository is commit_planning's to judge
+    (fused-memory/src/fused_memory/server/manifest_root.py::resolve_manifest_root), so the seat
+    can still meet ManifestRootRefused there.
+    """
     landing, program = seat.landing, seat.run.program
     if landing is None or not landing.is_dir():
         raise state.StateError(f'--landing {landing} is not a directory: the decompose seat stamps '
