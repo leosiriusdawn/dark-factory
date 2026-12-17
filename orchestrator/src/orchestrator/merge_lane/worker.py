@@ -40,7 +40,7 @@ from collections.abc import (
 )
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from escalation.models import Escalation
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
@@ -75,6 +75,20 @@ from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
 from orchestrator.merge_lane.batch_state import AloneReason, BatchState
+from orchestrator.merge_lane.cas_cursor import (
+    CasCursor,
+    CasExhausted,
+    GateSpan,
+    RebasedTip,
+    rebased_tip,
+)
+from orchestrator.merge_lane.cas_loop import (
+    CasAdvanced,
+    advance_past_lost_cas,
+    cas_exhausted_reason,
+    close_gate,
+    open_gate,
+)
 from orchestrator.merge_lane.chain_reservation import ChainReservations
 from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
 from orchestrator.merge_lane.contained_entries import (
@@ -299,6 +313,7 @@ from orchestrator.merge_lane.types import (
     VerifyInFlight,
     VerifyInFlightKind,
     VerifyWorktreeHandle,
+    carry_cas_retries,
     chain_links_vouch,
     fell_to_main,
     item_merge_wt,
@@ -1332,7 +1347,18 @@ COALESCE_EXCLUDED_NARROW_MERGE_GATE = 'narrow_merge_gate'
 _MERGE_QUEUE_RESIDENCY_BOUND = timedelta(days=7)
 
 
-class _TrainMergeHost(Protocol):
+class _GateHost(Protocol):
+    """The worker handles a rebased tip's re-verify gate runs on (:func:`_gate_rebased_tip`)."""
+
+    _git_ops: GitOps
+    _event_store: EventStore | None
+    _post_merge_verify_timeouts: dict[str, int]
+    _post_merge_verify_enospc_retries: dict[str, int]
+    MAX_POST_MERGE_VERIFY_TIMEOUTS: int
+    MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES: int
+
+
+class _TrainMergeHost(_GateHost, Protocol):
     """Narrow Protocol exposing per-worker state required by ``_do_train_merge``.
 
     The only implementer is :class:`SpeculativeMergeWorker`, which composes
@@ -1344,9 +1370,7 @@ class _TrainMergeHost(Protocol):
     the narrow statement of what the train pipeline touches.
     """
 
-    # ── Git / event / verify / clock dependencies ─────────────────────────
-    _git_ops: GitOps
-    _event_store: EventStore | None
+    # ── Task-store / verify / clock dependencies (git, events: _GateHost) ─
     _task_metadata: TaskMetadataPort
     _verifier: VerifyPort
     _clock: ClockPort
@@ -1355,8 +1379,6 @@ class _TrainMergeHost(Protocol):
     _screen: ScreenPort | None
 
     # ── Per-task counters (mutated by shared helpers) ─────────────────────
-    _post_merge_verify_timeouts: dict[str, int]
-    _post_merge_verify_enospc_retries: dict[str, int]
     # Per-task NARROWED (failed-only) classified-infra-transient retry
     # counter (task 2835) — decoupled from _post_merge_verify_enospc_retries
     # above so an unrelated prior ENOSPC event never starves a narrowed
@@ -1365,8 +1387,6 @@ class _TrainMergeHost(Protocol):
     _cas_retries: dict[str, int]
 
     # ── Class-level thresholds ────────────────────────────────────────────
-    MAX_POST_MERGE_VERIFY_TIMEOUTS: int
-    MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES: int
     MAX_POST_MERGE_VERIFY_NARROWED_RETRIES: int
     MAX_CAS_RETRIES: int
 
@@ -2927,25 +2947,184 @@ class _TrainAdvance:
                 f'advance, not {self.advance.result!r}'
             )
 
-
-class _RebasedTip(NamedTuple):
-    """The SHA fields of a ``'rebased_pending_reverify'`` advance, narrowed to ``str``."""
-
-    rebased_sha: str
-    rebased_from: str
-    """The ``expected_main`` that advance was handed, not necessarily the
-    base the tree was verified on (see :func:`_advance_train`)."""
-    rebased_onto: str
+    @classmethod
+    def exhausted(cls, exhausted: CasExhausted) -> _TrainAdvance:
+        """The loop ran out of retries: it ends as a lost CAS."""
+        return cls(AdvanceOutcome('cas_failed'), landing_base=exhausted.cursor.expected_main)
 
 
-def _rebased_tip(adv: AdvanceOutcome, task_id: str) -> _RebasedTip:
-    """Narrow the SHA fields ``advance_main`` always sets on a rebased_pending_reverify."""
-    if adv.advanced_sha is None or adv.rebased_from is None or adv.rebased_onto is None:
-        raise AssertionError(
-            f'advance_main returned rebased_pending_reverify '
-            f'without SHA fields (task {task_id})'
+async def _gate_rebased_tip(
+    host: _GateHost,
+    req: MergeRequest,
+    merge_wt: Path,
+    span: GateSpan,
+    *,
+    verify: Callable[..., Awaitable[MergeOutcome | None]],
+    dispatch_reverify: bool = False,
+    keep_worktrees: Collection[Path] | None = None,
+) -> MergeOutcome | GateClearance | ReverifyDispatch:
+    """Run ``gates.py::_reverify_rebased_tree`` over *span* on *host*'s handles.
+
+    The one call either CAS loop makes to the gate, so its anchor always
+    comes from a :class:`GateSpan` (``cas_cursor.py::CasCursor.span_to``,
+    task 6232) and the worker's handles reach it the same way from both.
+    """
+    return await _reverify_rebased_tree(
+        host._git_ops, req, merge_wt,
+        verified_merge_sha=span.verified_merge_sha,
+        rebased_from=span.rebased_from,
+        rebased_onto=span.rebased_onto,
+        merge_sha=span.merge_sha,
+        timeouts=host._post_merge_verify_timeouts,
+        enospc_retries=host._post_merge_verify_enospc_retries,
+        max_timeouts=host.MAX_POST_MERGE_VERIFY_TIMEOUTS,
+        max_enospc=host.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
+        keep_worktrees=keep_worktrees,
+        run_post_merge_verify=verify,
+        event_store=host._event_store,
+        dispatch_reverify=dispatch_reverify,
+    )
+
+
+def _log_contended_advance(subject: str, cursor: CasCursor, budget: int) -> None:
+    """Log an advance that follows a lost CAS or a rebase; the first, uncontended one is silent."""
+    if cursor.spent:
+        logger.info(
+            '%s: advancing main to %.8s from %.8s (retry %d/%d)',
+            subject, cursor.sha, cursor.expected_main, cursor.spent, budget,
         )
-    return _RebasedTip(adv.advanced_sha, adv.rebased_from, adv.rebased_onto)
+
+
+@dataclasses.dataclass(frozen=True)
+class _TrainCasPorts:
+    """``cas_loop.py::CasLoopPorts`` for one train: its write-ahead advance and its tagged rows."""
+
+    worker: _TrainMergeHost
+    req: GroupMergeRequest
+    merge_wt: Path
+    branch_tip_sha: str | None
+    started_monotonic: float
+
+    async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
+        _log_contended_advance(f'Train {self.req.train_id}', cursor, self.worker.MAX_CAS_RETRIES)
+        return await _journal_landed_then_advance(
+            getattr(self.worker, '_landed_outbox', None), self.worker._git_ops,
+            task_id=self.req.task_id,
+            branch_tip_sha=self.branch_tip_sha,
+            advanced_sha=cursor.sha,
+            merge_wt=self.merge_wt,
+            request_id=self.req.request_id,
+            branch=self.req.branch.full_name,
+            max_attempts=self.req.config.max_advance_attempts,
+            expected_main=cursor.expected_main,
+            reverify_on_rebase=True,
+        )
+
+    async def main_sha(self) -> str:
+        return await self.worker._git_ops.get_main_sha()
+
+    def record(
+        self, kind: OutcomeKind, *, attempt: int, gate_clearance: GateClearance | None = None,
+    ) -> None:
+        _emit_train_attempt(
+            self.worker._event_store, self.req, kind,
+            attempt=attempt, started_monotonic=self.started_monotonic,
+            gate_clearance=gate_clearance,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _LandingCasPorts:
+    """``cas_loop.py::CasLoopPorts`` for one single-branch landing: its write-ahead
+    advance, the merge metrics' retry count, and its ``merge_attempt`` rows."""
+
+    worker: SpeculativeMergeWorker
+    req: MergeRequest
+    merge_wt: Path
+    merged_branch_tip: str | None
+    started_monotonic: float | None
+    attribution: LandingAttribution
+
+    @classmethod
+    def for_landing(
+        cls, worker: SpeculativeMergeWorker, entry: InflightEntry, candidate: LandingCandidate,
+    ) -> _LandingCasPorts:
+        item = candidate.item
+        return cls(
+            worker, item.request, candidate.merge_wt, item.merged_branch_tip,
+            item.started_monotonic, entry.landing_attribution,
+        )
+
+    async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
+        _log_contended_advance(f'Task {self.req.task_id}', cursor, self.worker.MAX_CAS_RETRIES)
+        # Write-ahead (PRD WA-1): the LandedRow names the sha about to land,
+        # re-recorded on every pass (idempotent last-write-wins, WA-2).
+        adv = await _journal_landed_then_advance(
+            self.worker._landed_outbox, self.worker._git_ops,
+            task_id=self.req.task_id,
+            branch_tip_sha=self.merged_branch_tip,
+            advanced_sha=cursor.sha,
+            merge_wt=self.merge_wt,
+            request_id=self.req.request_id,
+            attribution=self.attribution,
+            branch=self.req.branch.full_name,
+            max_attempts=self.req.config.max_advance_attempts,
+            expected_main=cursor.expected_main,
+            reverify_on_rebase=True,
+        )
+        if adv.result in ('cas_failed', 'rebased_pending_reverify'):
+            self.worker._note_merge_retry()
+        return adv
+
+    async def main_sha(self) -> str:
+        return await self.worker._git_ops.get_main_sha()
+
+    def record(
+        self, kind: OutcomeKind, *, attempt: int, gate_clearance: GateClearance | None = None,
+    ) -> None:
+        _emit_merge_attempt(
+            self.worker._event_store, self.req.task_id, kind,
+            attempt=attempt, duration_ms=_elapsed_ms(self.started_monotonic),
+            gate_clearance=gate_clearance,
+        )
+
+
+async def _settle_train_round(
+    ports: _TrainCasPorts,
+    step: CasAdvanced | CasExhausted,
+    *,
+    train_verify: Callable[..., Awaitable[MergeOutcome | None]],
+) -> _TrainAdvance | CasCursor:
+    """How one CAS round of a train ends: the :class:`_TrainAdvance` that ends
+    its loop, or the cursor of a rebased tip its gate cleared.
+
+    A train's gate re-verifies inline, on the train's own leased verify.
+    """
+    if isinstance(step, CasExhausted):
+        return _TrainAdvance.exhausted(step)
+    if step.advance.result != 'rebased_pending_reverify':
+        return _TrainAdvance(step.advance, landing_base=step.cursor.expected_main)
+    req = ports.req
+    tip = rebased_tip(step.advance, req.task_id)
+    opened = open_gate(ports, step.cursor, tip, budget=ports.worker.MAX_CAS_RETRIES)
+    if isinstance(opened, CasExhausted):
+        return _TrainAdvance.exhausted(opened)
+    gate = await _gate_rebased_tip(
+        ports.worker, req, ports.merge_wt, opened.span, verify=train_verify,
+    )
+    assert not isinstance(gate, ReverifyDispatch), (
+        f'a train gate re-verifies inline; got a ReverifyDispatch for {req.task_id}'
+    )
+    if isinstance(gate, MergeOutcome):
+        return _TrainAdvance(
+            step.advance, landing_base=opened.cursor.verified_base, reverify_failure=gate,
+        )
+    logger.info(
+        'Train %s: rebased tip %.8s cleared the re-verify gate (%s); advancing '
+        '(retry %d/%d)',
+        req.train_id, tip.rebased_sha, gate, opened.cursor.spent, ports.worker.MAX_CAS_RETRIES,
+    )
+    return close_gate(ports, opened.cursor, tip, gate)
 
 
 async def _advance_train(
@@ -2961,92 +3140,26 @@ async def _advance_train(
 ) -> _TrainAdvance:
     """CAS-advance main to the train's verified tree, re-verifying it whenever main moved.
 
-    Every pass journals the candidate write-ahead (so the LandedRow always
-    names the sha about to land) and advances with ``reverify_on_rebase=True``,
-    so ``advance_main`` never lands a tree it rebased itself: it parks the
-    rebase in *merge_wt* and returns ``'rebased_pending_reverify'``.  The
-    rebased tip then goes through :func:`gates._reverify_rebased_tree`, the
-    gate the single-branch CAS loop uses, against the main delta since
-    ``candidate_base`` — the oldest main the candidate's verification is
-    anchored to.  A cleared gate makes the rebased tip the next candidate,
-    sitting on the main it was rebased onto; a red re-verify ends the loop.
-    A lost CAS (``'cas_failed'``) re-reads main and retries the same
-    candidate.  That retry is sound only because ``reverify_on_rebase=True``
-    keeps every rebase behind the gate.  After ``worker.MAX_CAS_RETRIES``
-    retries the loop gives up as ``'cas_failed'``.
+    The loop is ``merge_lane/cas_loop.py``'s, the one the single-branch path
+    runs, on the train's ports (:class:`_TrainCasPorts`).  Every pass
+    journals the candidate write-ahead and advances with
+    ``reverify_on_rebase=True``, so ``advance_main`` never lands a tree it
+    rebased itself.  A lost CAS retries the same candidate against a re-read
+    main; a rebased tip goes through :func:`_gate_rebased_tip`, measured from
+    the main the candidate was verified on, never from the re-read main
+    (task 5070).  A cleared gate makes the rebased tip the next candidate; a
+    red re-verify ends the loop.  Every lost CAS and every rebase spends one
+    retry of ``worker.MAX_CAS_RETRIES``, and running out ends the loop as
+    ``'cas_failed'``.
     """
-    git_ops = worker._git_ops
-    candidate = merge_commit
-    candidate_base = expected_main = main_sha
-    retries = 0
+    ports = _TrainCasPorts(worker, req, merge_wt, branch_tip_sha, started_monotonic)
+    cursor = CasCursor.start(merge_commit, verified_on=main_sha)
     while True:
-        adv = await _journal_landed_then_advance(
-            getattr(worker, '_landed_outbox', None), git_ops,
-            task_id=req.task_id,
-            branch_tip_sha=branch_tip_sha,
-            advanced_sha=candidate,
-            merge_wt=merge_wt,
-            request_id=req.request_id,
-            branch=req.branch.full_name,
-            max_attempts=req.config.max_advance_attempts,
-            expected_main=expected_main,
-            reverify_on_rebase=True,
-        )
-        if adv.result not in ('rebased_pending_reverify', 'cas_failed'):
-            return _TrainAdvance(adv, landing_base=expected_main)
-        if retries >= worker.MAX_CAS_RETRIES:
-            _emit_train_attempt(
-                worker._event_store, req, OutcomeKind.cas_exhausted,
-                attempt=retries + 1, started_monotonic=started_monotonic,
-            )
-            return _TrainAdvance(AdvanceOutcome('cas_failed'), landing_base=expected_main)
-        retries += 1
-        if adv.result == 'cas_failed':
-            # candidate and candidate_base stay put: a candidate that descends
-            # from the re-read main lands as verified, and one that main moved
-            # past is rebased by the next advance and gated against the delta
-            # since candidate_base, never since the re-read main (task 5070).
-            expected_main = await git_ops.get_main_sha()
-            logger.info(
-                'Train %s: CAS lost to a moved main; retrying against %s '
-                '(retry %d/%d)',
-                req.train_id, expected_main[:8], retries, worker.MAX_CAS_RETRIES,
-            )
-            _emit_train_attempt(
-                worker._event_store, req, OutcomeKind.cas_retry,
-                attempt=retries, started_monotonic=started_monotonic,
-            )
-            continue
-        tip = _rebased_tip(adv, req.task_id)
-        gate = await _reverify_rebased_tree(
-            git_ops, req, merge_wt,
-            verified_merge_sha=candidate,
-            rebased_from=candidate_base,
-            rebased_onto=tip.rebased_onto,
-            timeouts=worker._post_merge_verify_timeouts,
-            enospc_retries=worker._post_merge_verify_enospc_retries,
-            max_timeouts=worker.MAX_POST_MERGE_VERIFY_TIMEOUTS,
-            max_enospc=worker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
-            merge_sha=tip.rebased_sha,
-            run_post_merge_verify=train_verify,
-            event_store=worker._event_store,
-        )
-        assert not isinstance(gate, ReverifyDispatch), (
-            f'a train gate re-verifies inline; got a ReverifyDispatch for {req.task_id}'
-        )
-        if isinstance(gate, MergeOutcome):
-            return _TrainAdvance(adv, landing_base=candidate_base, reverify_failure=gate)
-        candidate = tip.rebased_sha
-        candidate_base = expected_main = tip.rebased_onto
-        logger.info(
-            'Train %s: rebased tip %s cleared the re-verify gate (%s); advancing '
-            '(retry %d/%d)',
-            req.train_id, candidate[:8], gate, retries, worker.MAX_CAS_RETRIES,
-        )
-        _emit_train_attempt(
-            worker._event_store, req, OutcomeKind.gate_retry,
-            attempt=retries, started_monotonic=started_monotonic, gate_clearance=gate,
-        )
+        step = await advance_past_lost_cas(ports, cursor, budget=worker.MAX_CAS_RETRIES)
+        settled = await _settle_train_round(ports, step, train_verify=train_verify)
+        if isinstance(settled, _TrainAdvance):
+            return settled
+        cursor = settled
 
 
 async def _run_verify_reaped(
@@ -3248,9 +3361,9 @@ async def _do_train_merge(
     despite being present in ``SpeculativeMergeWorker``'s own single-branch
     advance path:
 
-    1. Its own CAS loop (:func:`_advance_train`), sharing the gate, the
-       write-ahead advance and :func:`_rebased_tip` with the single-branch
-       one, whose weaker post-CAS-loss gate anchor is task 6232.  The train passes
+    1. The CAS loop of ``merge_lane/cas_loop.py``, the core the single-branch
+       path shares, driven by :func:`_advance_train` with the gate awaited
+       inline (:func:`_gate_rebased_tip`).  The train passes
        ``reverify_on_rebase=True``: a main that moved under the train verify
        rebases the train's merge worktree, and the rebased tip goes through
        ``gates.py::_reverify_rebased_tree``, whose footprint is the tip
@@ -5149,13 +5262,10 @@ class SpeculativeMergeWorker:
         self._running = True
         # Set by stop() so _await_host_for_parked_item returns at once.
         self._stop_requested = asyncio.Event()
+        # Handed to gates.py's _finalize_advanced_merge / _map_advance_failure,
+        # which pop it; nothing writes it since a landing's CAS retries travel
+        # on its cas_cursor.py::CasCursor (task 6269).
         self._cas_retries: dict[str, int] = {}
-        # Per-task gate-iteration counter for rebased_pending_reverify results.
-        # Separate from _cas_retries so that disjoint rebases (where no extra
-        # verify is run) do not consume the CAS-failure budget.  Bounded by
-        # MAX_CAS_RETRIES to prevent runaway gate loops on a perpetually-moving
-        # main; cleared on exhaustion or when the task leaves the queue.
-        self._gate_retries: dict[str, int] = {}
         # Per-task consecutive post-merge-verify-timeout counter.  Bumped by
         # the Verifier when a post-merge verify finishes with timed_out=True,
         # cleared on a successful CAS advance.  Keyed by task_id; lives
@@ -5597,8 +5707,7 @@ class SpeculativeMergeWorker:
         )
         # Per-request drift base: request_id → main_position (landing count) at
         # the moment the request entered the merger.  Popped on clean landing
-        # or conflict detection.  Mirrors the _cas_retries / _gate_retries
-        # per-task counter-dict lifecycle idiom (:5225-5245).
+        # or conflict detection.
         self._drift_base: dict[str, int] = {}
         # MQ-invariants eta (task 1992): request-liveness ledger.  Arms an
         # entry per dequeued request and detects a never-resolved Future
@@ -5735,16 +5844,15 @@ class SpeculativeMergeWorker:
         retired = self._live_items.pop(request_id, None)
         if retired is None:
             return
-        # A request's gate attempts leave the lane with it, whichever exit it
-        # took, so a resubmission starts its own count (task 8525). Its batch
-        # state leaves too (task 11051), and a drop (a cancelled Future) ends it
-        # whether or not the journal keeps the entry: it keeps a bare cancel's
-        # and drops an operator cancel's
+        # A request's CAS retries travel on its item and its landing's cursor,
+        # never on the worker, so a resubmission starts at zero by construction
+        # (task 8525). Its batch state leaves the lane here (task 11051), and a
+        # drop (a cancelled Future) ends it whether or not the journal keeps the
+        # entry: it keeps a bare cancel's and drops an operator cancel's
         # (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
         # Only the shutdown outcome keeps the batch state: the request comes back
         # after the restart.
         request = _request_of(retired)
-        self._gate_retries.pop(request.task_id, None)
         if not resolved_with_shutdown(request.result):
             self._batch_state.forget(request.request_id)
 
@@ -6554,7 +6662,7 @@ class SpeculativeMergeWorker:
                 emit_stale_discard=lambda task_id, reason, anchor: self._emit_speculative(
                     EventType.speculative_discard, task_id, reason=reason, **anchor.to_wire(),
                 ),
-                remerge=lambda req, started, claim: self._remerge(req, started, claim=claim),
+                remerge=lambda item, claim: self._remerge_built_item(item, claim=claim),
                 dispatch_anchor=lambda item, main: self._dispatch_anchor(item, main),
             ),
             main_tip=MainTip(
@@ -8705,8 +8813,9 @@ class SpeculativeMergeWorker:
     def _note_merge_retry(self) -> None:
         """Record a merge retry (CAS failure or gate reverify).
 
-        Called at the ``result == 'rebased_pending_reverify'`` branch and at
-        the ``result == 'cas_failed'`` retry path.
+        Called by the single-branch landing's CAS ports
+        (:class:`_LandingCasPorts`) for every ``'cas_failed'`` and
+        ``'rebased_pending_reverify'`` advance.
 
         **Retry definition**: ``retries_per_landing`` counts every incremental
         CAS or gate round: both ``cas_failed`` (transient atomic-swap loss) and
@@ -8714,10 +8823,10 @@ class SpeculativeMergeWorker:
         fresh re-verify against the new tip).  Both represent additional merge
         work driven by contention and map naturally to the operator's question
         "how often does this queue re-attempt merges?"  If you need to
-        distinguish rebase-rebounded reverifies from pure CAS races, use
-        ``retries_total`` (the raw counter) alongside the two
-        :attr:`MergeMetrics._gate_retries`/:attr:`_cas_retries` per-task dicts
-        already maintained by the worker.
+        distinguish rebase-rebounded reverifies from pure CAS races, read the
+        ``cas_retry`` and ``gate_retry`` ``merge_attempt`` rows, which number
+        one landing's attempts against its single budget
+        (``merge_lane/cas_loop.py``).
         """
         self._merge_metrics.record_retry()
 
@@ -13471,6 +13580,14 @@ class SpeculativeMergeWorker:
             raise
         return dataclasses.replace(item, remerge_base=claim.anchor, permit=claim.permit)
 
+    async def _remerge_built_item(
+        self, item: SpeculativeItem, *, claim: RemergeClaim,
+    ) -> SpeculativeItem:
+        """Re-merge *item*'s request onto *claim*; the replacement keeps the CAS retries the request spent."""
+        return carry_cas_retries(
+            await self._remerge(item.request, item.started_monotonic, claim=claim), prior=item,
+        )
+
     async def _remerge_inner(
         self,
         req: MergeRequest,
@@ -14405,7 +14522,7 @@ class SpeculativeMergeWorker:
         )
         self._record_item_commit_dead(item, DeadBaseSite.ADOPTION_VOID, doomed=doomed)
         # Re-anchor on the live frontier tip, else main: plans/merge-lane-policy-prd.md D1.
-        _remerged = await self._remerge(item.request, item.started_monotonic, claim=claim)
+        _remerged = await self._remerge_built_item(item, claim=claim)
         self._note_transition(
             req.request_id, ItemLifecycleState.MERGING,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=_remerged,
@@ -14875,7 +14992,6 @@ class SpeculativeMergeWorker:
             'finalizing as landed without a re-verify',
             req.task_id, landed_sha[:8], main_sha[:8],
         )
-        self._gate_retries.pop(req.task_id, None)
         await self._release_or_cleanup(merge_wt, spec_warm=spec_warm)
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
@@ -15385,9 +15501,7 @@ class SpeculativeMergeWorker:
                     entry, await self._main_sha_or_empty('RUNNER_UNAVAILABLE re-merge'),
                     doomed=_ru_doomed,
                 )
-                _remerged_ru = await self._remerge(
-                    entry.item.request, entry.item.started_monotonic, claim=_ru_claim,
-                )
+                _remerged_ru = await self._remerge_built_item(entry.item, claim=_ru_claim)
                 self._note_transition(
                     req.request_id, ItemLifecycleState.MERGING,
                     ItemLifecycleState.REDISPATCH_PARKED, live_obj=_remerged_ru,
@@ -15557,16 +15671,21 @@ class SpeculativeMergeWorker:
                 return False
 
             async with self._landing_worktree(entry, vr, merge_commit) as landing:
-                self._note_rebased_head_cleared(item)
-                # ── Step 5: CAS advance_main ──────────────────────────────
-                advanced = await self._advance_candidate(entry, LandingCandidate(
-                    item=item, sha=merge_commit, merge_wt=landing.merge_wt,
+                candidate = LandingCandidate(
+                    item=item,
+                    cursor=CasCursor.start(
+                        merge_commit, verified_on=item.base_sha, spent=item.cas_retries,
+                    ),
+                    merge_wt=landing.merge_wt,
                     spec_warm=landing.spec_warm, warm_results=_warm_results,
                     verified_commit=merge_commit,
                     own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
                     chain_vouch=chain_links_vouch(vr, entry.vouch),
                     typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
-                ))
+                )
+                self._note_rebased_head_cleared(entry, candidate)
+                # ── Step 5: CAS advance_main ──────────────────────────────
+                advanced = await self._advance_candidate(entry, candidate)
             return advanced
 
         finally:
@@ -15608,119 +15727,73 @@ class SpeculativeMergeWorker:
     async def _advance_candidate(
         self, entry: InflightEntry, candidate: LandingCandidate,
     ) -> bool:
-        """CAS-advance main onto *candidate*, retrying a transiently failed CAS.
+        """CAS-advance main onto *candidate*, retrying a CAS lost to a moved main.
+
+        The loop is ``merge_lane/cas_loop.py``'s, the one trains run, on this
+        landing's ports (:class:`_LandingCasPorts`): each lost CAS spends one
+        retry of the request's budget and retries against the re-read main.
 
         Returns True iff main now holds the candidate.  False with
         ``entry.gate`` set means the CAS rebased and the gate re-verify is
         parked on the entry; the next ``_finalize_inflight(entry)`` resumes
         from it with the rebased candidate.
         """
-        item = candidate.item
-        req = item.request
-        merge_wt = candidate.merge_wt
-        merge_commit = candidate.verified_commit
-        _vr_spec_warm = candidate.spec_warm
-        attribution = entry.landing_attribution
-        while True:
-            # Write-ahead (PRD WA-1): record a LandedRow into the durable
-            # outbox BEFORE advancing main — single-sourced via the shared
-            # helper (task β).  Re-recorded each loop iteration so a
-            # rebased candidate's sha stays in sync (idempotent
-            # last-write-wins, WA-2).
-            adv_outcome = await _journal_landed_then_advance(
-                self._landed_outbox, self._git_ops,
-                task_id=req.task_id,
-                branch_tip_sha=item.merged_branch_tip,
-                advanced_sha=candidate.sha,
-                merge_wt=merge_wt,
-                request_id=req.request_id,
-                attribution=attribution,
-                branch=req.branch.full_name,
-                max_attempts=req.config.max_advance_attempts,
-                expected_main=item.base_sha,
-                reverify_on_rebase=True,
+        step = await advance_past_lost_cas(
+            _LandingCasPorts.for_landing(self, entry, candidate), candidate.cursor,
+            budget=self.MAX_CAS_RETRIES,
+        )
+        if isinstance(step, CasExhausted):
+            await self._block_exhausted_landing(candidate)
+            return False
+        candidate = candidate.reanchored(step.cursor, docs_superseded=candidate.docs_superseded)
+        return await self._settle_advance(entry, candidate, step.advance)
+
+    async def _settle_advance(
+        self, entry: InflightEntry, candidate: LandingCandidate, adv_outcome: AdvanceOutcome,
+    ) -> bool:
+        """Route an advance of *candidate* that did not lose its CAS; True iff it landed."""
+        req = candidate.item.request
+        result = adv_outcome.result
+        if result == 'advanced':
+            await self._land_advanced_candidate(
+                entry, candidate, adv_outcome.advanced_sha, entry.landing_attribution,
             )
-            result = adv_outcome.result
+            return True
+        if result == 'rebased_pending_reverify':
+            return await self._land_rebased_or_park_gate(entry, candidate, adv_outcome)
+        abandoned_halt = result in _HALT_ADVANCE_RESULTS and self._request_abandoned(req)
+        await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
+        if abandoned_halt:
+            return False
+        outcome = await _map_advance_failure(
+            self._git_ops, result,
+            task_id=req.task_id,
+            merge_commit_fallback=candidate.verified_commit,
+            halt=self.halt_for_wip,
+            unhalt=self.unhalt_wip,
+            cas_retries=self._cas_retries,
+            advanced_sha=adv_outcome.advanced_sha,
+        )
+        # task 2604: route through the unified terminal chokepoint
+        # so _retire_item fires (mirrors the 'advanced' and
+        # FAIL/skip branches) — a raw set_result() left the registry
+        # entry non-terminal in _live_items forever.
+        self._resolve_or_drop_abandoned(req, outcome)
+        return False
 
-            if result == 'advanced':
-                await self._land_advanced_candidate(
-                    entry, candidate, adv_outcome.advanced_sha, attribution,
-                )
-                return True
-
-            if result == 'rebased_pending_reverify':
-                return await self._land_rebased_or_park_gate(entry, candidate, adv_outcome)
-
-            if result in _HALT_ADVANCE_RESULTS and self._request_abandoned(req):
-                await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
-                if result in (
-                    'unmerged_state', 'pop_conflict_no_advance', 'stash_failed',
-                ):
-                    self._cas_retries.pop(req.task_id, None)
-                    self._gate_retries.pop(req.task_id, None)
-                return False
-            if result != 'cas_failed':
-                self._gate_retries.pop(req.task_id, None)
-                await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
-                outcome = await _map_advance_failure(
-                    self._git_ops, result,
-                    task_id=req.task_id,
-                    merge_commit_fallback=merge_commit,
-                    halt=self.halt_for_wip,
-                    unhalt=self.unhalt_wip,
-                    cas_retries=self._cas_retries,
-                    advanced_sha=adv_outcome.advanced_sha,
-                )
-                # task 2604: route through the unified terminal chokepoint
-                # so _retire_item fires (mirrors the 'advanced' and
-                # FAIL/skip branches) — a raw set_result() left the registry
-                # entry non-terminal in _live_items forever.
-                self._resolve_or_drop_abandoned(req, outcome)
-                return False
-
-            # result == 'cas_failed' — transient, retry with limit
-            # ι=1894: count CAS retry
-            self._note_merge_retry()
-            total = self._cas_retries.get(req.task_id, 0) + 1
-            self._cas_retries[req.task_id] = total
-            if total > self.MAX_CAS_RETRIES:
-                self._cas_retries.pop(req.task_id, None)
-                self._gate_retries.pop(req.task_id, None)
-                logger.warning(
-                    f'Task {req.task_id}: CAS retry limit exhausted '
-                    f'({self.MAX_CAS_RETRIES} attempts)'
-                )
-                _emit_merge_attempt(self._event_store, req.task_id, OutcomeKind.cas_exhausted, attempt=total, duration_ms=_elapsed_ms(item.started_monotonic))
-                await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
-                # task 2604: route through the unified terminal chokepoint
-                # so _retire_item fires — a raw set_result() left the
-                # registry entry non-terminal in _live_items forever.
-                self._resolve_or_drop_abandoned(req, MergeOutcome(
-                    'blocked',
-                    reason=(
-                        f'CAS retry limit exhausted after '
-                        f'{self.MAX_CAS_RETRIES} attempts for task {req.task_id}'
-                    ),
-                ))
-                return False
-
-            # Update base_sha to current main for retry.
-            # I3 (task 1990): replace-only rebuild — see
-            # _candidate_after_gate's rebuild for rationale,
-            # including why remerge_base is cleared on re-anchor.
-            item = dataclasses.replace(
-                item,
-                base_sha=await self._git_ops.get_main_sha(),
-                remerge_base=None,
-            )
-            candidate = candidate.reanchored(
-                item, candidate.sha, docs_superseded=candidate.docs_superseded,
-            )
-            logger.info(
-                f'Task {req.task_id}: CAS failed (attempt {total}/'
-                f'{self.MAX_CAS_RETRIES}), retrying'
-            )
-            _emit_merge_attempt(self._event_store, req.task_id, OutcomeKind.cas_retry, attempt=total, duration_ms=_elapsed_ms(item.started_monotonic))
+    async def _block_exhausted_landing(self, candidate: LandingCandidate) -> None:
+        """*candidate*'s CAS retry budget ran out: release its worktree and block its request."""
+        req = candidate.item.request
+        logger.warning(
+            'Task %s: CAS retry limit exhausted (%d attempts)', req.task_id, self.MAX_CAS_RETRIES,
+        )
+        await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
+        # task 2604: route through the unified terminal chokepoint so
+        # _retire_item fires — a raw set_result() left the registry entry
+        # non-terminal in _live_items forever.
+        self._resolve_or_drop_abandoned(req, MergeOutcome(
+            'blocked', reason=cas_exhausted_reason(req.task_id, self.MAX_CAS_RETRIES),
+        ))
 
     async def _land_advanced_candidate(
         self,
@@ -15740,7 +15813,6 @@ class SpeculativeMergeWorker:
         merge_commit = candidate.verified_commit
         _vr_spec_warm = candidate.spec_warm
         _warm_results = dict(candidate.warm_results)
-        self._gate_retries.pop(req.task_id, None)
         await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
@@ -15848,9 +15920,11 @@ class SpeculativeMergeWorker:
         """The CAS rebased *candidate* onto a main that moved under it.
 
         True when a successor already carried the candidate onto main.
-        Otherwise the rebased tree's gate re-verify is launched and parked on
-        ``entry.gate``, and this returns False with no await after the park,
-        so the caller sees the gate the moment this returns.
+        Otherwise :meth:`_park_gate_or_block_exhausted` either parks the rebased
+        tree's gate re-verify on ``entry.gate`` or, when the rebase finds the
+        retry budget spent, blocks the request.  Either way this returns False
+        with no await after the park, so the caller sees the gate the moment
+        this returns.
 
         The pre-rebase commit is recorded dead before the gate runs. If the
         gate clears it as ``GateClearance.docs_delta``, the commit is released
@@ -15862,12 +15936,12 @@ class SpeculativeMergeWorker:
         """
         item = candidate.item
         req = item.request
-        current_sha = candidate.sha
-        rebased_sha, rebased_from, rebased_onto = _rebased_tip(adv_outcome, req.task_id)
-        if await self._git_ops.is_ancestor_checked(current_sha, rebased_onto) is True:
+        current_sha = candidate.cursor.sha
+        tip = rebased_tip(adv_outcome, req.task_id)
+        if await self._git_ops.is_ancestor_checked(current_sha, tip.rebased_onto) is True:
             await self._finalize_landed_by_successor(
                 item, candidate.merge_wt, spec_warm=candidate.spec_warm,
-                landed_sha=current_sha, main_sha=rebased_onto,
+                landed_sha=current_sha, main_sha=tip.rebased_onto,
                 typecheck_coverage=candidate.typecheck_coverage,
             )
             return True
@@ -15878,12 +15952,27 @@ class SpeculativeMergeWorker:
             current_sha, killer=DeadBaseKiller(DeadBaseSite.GATE_REBASED, req.task_id),
             notify_merger=False,
         )
-        self._speculation_controller.on_base_invalidated(current_sha, LiveTip(rebased_sha, req))
-        # ι=1894: count this as a merge retry — main advanced under the
-        # request, so a fresh re-verify is required.  Both cas_failed and
-        # rebased_pending_reverify are included in retries_per_landing (see
-        # _note_merge_retry docstring for the rationale).
-        self._note_merge_retry()
+        self._speculation_controller.on_base_invalidated(current_sha, LiveTip(tip.rebased_sha, req))
+        await self._park_gate_or_block_exhausted(entry, candidate, tip)
+        return False
+
+    async def _park_gate_or_block_exhausted(
+        self, entry: InflightEntry, candidate: LandingCandidate, tip: RebasedTip,
+    ) -> None:
+        """Spend a retry for the rebase to *tip*, then park its gate re-verify on ``entry.gate``.
+
+        A spent budget blocks the request instead: no gate runs and the rebased
+        commit is recorded dead.  Nothing is awaited after the park.
+        """
+        req = candidate.item.request
+        opened = open_gate(
+            _LandingCasPorts.for_landing(self, entry, candidate), candidate.cursor, tip,
+            budget=self.MAX_CAS_RETRIES,
+        )
+        if isinstance(opened, CasExhausted):
+            self._record_unlanded_rebase(tip.rebased_sha, req.task_id)
+            await self._block_exhausted_landing(candidate)
+            return
 
         self._note_transition(
             req.request_id, ItemLifecycleState.FINALIZING,
@@ -15891,44 +15980,34 @@ class SpeculativeMergeWorker:
         )
         entry.gate = PendingGate(
             task=asyncio.create_task(
-                _reverify_rebased_tree(
-                    self._git_ops, req, candidate.merge_wt,
-                    verified_merge_sha=current_sha,
-                    rebased_from=rebased_from,
-                    rebased_onto=rebased_onto,
-                    timeouts=self._post_merge_verify_timeouts,
-                    enospc_retries=self._post_merge_verify_enospc_retries,
-                    max_timeouts=self.MAX_POST_MERGE_VERIFY_TIMEOUTS,
-                    max_enospc=self.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
-                    merge_sha=rebased_sha,
+                _gate_rebased_tip(
+                    self, req, candidate.merge_wt, opened.span,
+                    verify=self._verify_dispatch.gate_inline_verify,
+                    dispatch_reverify=True,
                     # The live ledger, not a copy: dispatch keeps registering
                     # worktrees while this gate runs, and a disk-pressure prune
                     # must spare them.
                     keep_worktrees=self._owned_merge_worktrees,
-                    run_post_merge_verify=self._verify_dispatch.gate_inline_verify,
-                    event_store=self._event_store,
-                    dispatch_reverify=True,
                 ),
                 name=f'merge-gate-{req.task_id}',
             ),
-            candidate=candidate,
-            rebased_sha=rebased_sha,
-            rebased_onto=rebased_onto,
+            candidate=dataclasses.replace(candidate, cursor=opened.cursor),
+            rebased_sha=tip.rebased_sha,
+            rebased_onto=tip.rebased_onto,
             started_at=self._clock.now(),
         )
-        return False
 
     async def _candidate_after_gate(
         self, entry: InflightEntry, gate: PendingGate, cleared: MergeOutcome | GateClearance,
     ) -> LandingCandidate | None:
         """Turn a finished gate re-verify into the rebased candidate to land.
 
-        None when the request is already resolved: the gate failed, the
-        request was cancelled while it ran, or the gate-retry cap is spent.
+        None when the request is already resolved: the gate failed, or the
+        request was cancelled while it ran.  The rebase already spent its retry
+        when the gate was opened (:meth:`_park_gate_or_block_exhausted`).
         """
         candidate = gate.candidate
-        item = candidate.item
-        req = item.request
+        req = candidate.item.request
         if isinstance(cleared, MergeOutcome):
             # task 2604: route through the unified terminal
             # chokepoint so _retire_item fires (mirrors the three
@@ -15939,39 +16018,17 @@ class SpeculativeMergeWorker:
             # _finalizing_head_entry()/snapshot() whenever a rebased
             # request failed its post-rebase reverify gate. The
             # chokepoint already performs the not-done guard.
-            self._record_unlanded_rebase(gate)
+            self._record_unlanded_rebase(gate.rebased_sha, req.task_id)
             self._resolve_or_drop_abandoned(req, cleared)
             return None
-        gate_total = await self._admit_gate_attempt(gate)
-        if gate_total is None:
+        if await self._retire_if_cancelled_during_gate(gate):
             return None
-
-        # I3 (task 1990): replace-only rebuild — dataclasses.replace
-        # copies EVERY field except base_sha, so this can no longer
-        # silently drop one (the task-1928 bug class this guards
-        # against; merged_branch_tip was the field 1928 had to add
-        # back by hand).  Re-invokes __post_init__, re-validating
-        # the rebuilt REAL item.
-        #
-        # remerge_base is the ONE field deliberately not copied: this
-        # rebuild RE-ANCHORS the item onto a fresh base, so the anchor
-        # _remerge recorded no longer describes it, and a fell-to-main
-        # anchor left set would keep the §5.3 carve-out on a base it
-        # never justified.
-        item = dataclasses.replace(
-            item, base_sha=gate.rebased_onto, remerge_base=None,
-        )
         logger.info(
-            'Task %s: gate cleared (%s); '
-            'advancing with rebased SHA %s (gate attempt %d/%d)',
-            req.task_id, cleared, gate.rebased_sha[:8],
-            gate_total, self.MAX_CAS_RETRIES,
+            'Task %s: gate cleared (%s); advancing with rebased SHA %.8s (retry %d/%d)',
+            req.task_id, cleared, gate.rebased_sha, candidate.cursor.spent, self.MAX_CAS_RETRIES,
         )
-        _emit_merge_attempt(
-            self._event_store, req.task_id, OutcomeKind.gate_retry,
-            attempt=gate_total,
-            duration_ms=_elapsed_ms(item.started_monotonic),
-            gate_clearance=cleared,
+        cursor = close_gate(
+            _LandingCasPorts.for_landing(self, entry, candidate), candidate.cursor, gate.tip, cleared,
         )
         self._note_transition(
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
@@ -15980,75 +16037,42 @@ class SpeculativeMergeWorker:
         # Task 6661: only a docs-class supersession keeps a chain on the old commit
         # intact; any other clearance breaks it, so its successors keep INV-3's void.
         docs_superseded = (
-            (*candidate.docs_superseded, candidate.sha)
+            (*candidate.docs_superseded, candidate.cursor.sha)
             if cleared is GateClearance.docs_delta else ()
         )
-        return candidate.reanchored(item, gate.rebased_sha, docs_superseded=docs_superseded)
+        return candidate.reanchored(cursor, docs_superseded=docs_superseded)
 
-    def _note_rebased_head_cleared(self, item: RealMergeItem) -> None:
+    def _note_rebased_head_cleared(self, entry: InflightEntry, candidate: LandingCandidate) -> None:
         """A gate-rebased head's verify passed: record the clearance it advances on.
 
         The clearance a request advanced on is its ``merge_attempt{gate_retry}``
         row (reverify_gate_decision.py), and a dispatched re-verify is the
-        head's own verify, so its PASS writes that row before the CAS.
+        head's own verify, so its PASS writes that row before the CAS, numbered
+        by the retries the head carried across its re-dispatch.
         """
-        if item.gate_rebase_of is None:
+        if candidate.item.gate_rebase_of is None:
             return
-        _emit_merge_attempt(
-            self._event_store, item.request.task_id, OutcomeKind.gate_retry,
-            attempt=self._gate_retries.get(item.request.task_id, 0),
-            duration_ms=_elapsed_ms(item.started_monotonic),
+        _LandingCasPorts.for_landing(self, entry, candidate).record(
+            OutcomeKind.gate_retry, attempt=candidate.cursor.spent,
             gate_clearance=GateClearance.reverified,
         )
 
-    async def _admit_gate_attempt(self, gate: PendingGate) -> int | None:
-        """Count a cleared gate as one more attempt for its request, or end the request.
+    async def _retire_if_cancelled_during_gate(self, gate: PendingGate) -> bool:
+        """Retire *gate*'s request if it was cancelled while the gate ran; True when it was.
 
-        Returns the attempt number.  None when the request was cancelled while
-        the gate ran, or the gate-retry cap is spent; either way the
-        candidate's worktree is released, its rebased commit is recorded
-        dead, and the request has left the lane (which ends its count,
-        :meth:`_retire_item`).  The cap bounds a head re-landed through a CAS
-        gate and a head re-verified as a dispatch alike.
+        Main has not moved and no CAS is in flight, so the request leaves as a
+        failed gate does: the candidate's worktree is released, its rebased
+        commit is recorded dead, and the request leaves the lane.  False leaves
+        the request untouched.
         """
         candidate = gate.candidate
         req = candidate.item.request
-        if self._request_abandoned(req):
-            # Cancelled during the re-verify: main has not moved and
-            # no CAS is in flight, so it leaves as a failed gate does.
-            self._record_unlanded_rebase(gate)
-            await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
-            self._retire_item(req.request_id)
-            return None
-        gate_total = self._gate_retries.get(req.task_id, 0) + 1
-        self._gate_retries[req.task_id] = gate_total
-        if gate_total <= self.MAX_CAS_RETRIES:
-            return gate_total
-        logger.warning(
-            'Task %s: gate retry limit exhausted after gate '
-            'cleared (%d attempts)',
-            req.task_id, self.MAX_CAS_RETRIES,
-        )
-        _emit_merge_attempt(
-            self._event_store, req.task_id, OutcomeKind.cas_exhausted,
-            attempt=gate_total,
-            duration_ms=_elapsed_ms(candidate.item.started_monotonic),
-        )
-        self._record_unlanded_rebase(gate)
+        if not self._request_abandoned(req):
+            return False
+        self._record_unlanded_rebase(gate.rebased_sha, req.task_id)
         await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
-        # task 2604: route through the unified terminal chokepoint so
-        # _retire_item fires — a raw req.result.set_result() here left the
-        # registry entry non-terminal in _live_items forever (ghost entry
-        # seen by _finalizing_head_entry()/snapshot()).
-        self._resolve_or_drop_abandoned(req, MergeOutcome(
-            'blocked',
-            reason=(
-                f'Gate retry limit exhausted after '
-                f'{self.MAX_CAS_RETRIES} attempts for task '
-                f'{req.task_id}'
-            ),
-        ))
-        return None
+        self._retire_item(req.request_id)
+        return True
 
     async def _dispatch_rebased_head(self, gate: PendingGate) -> bool:
         """Hand the full re-verify *gate* decided on back to the lane as a dispatch.
@@ -16061,15 +16085,16 @@ class SpeculativeMergeWorker:
         The head's task is marked un-chained, so its re-verify covers its own
         rebased tree alone, a dispatch-time re-merge included (D3).
 
-        False when the head did not dispatch: :meth:`_admit_gate_attempt`
-        ended the request, or :meth:`_rebased_head_worktree` re-queued it.
+        False when the head did not dispatch: its request was cancelled while
+        the gate ran (:meth:`_retire_if_cancelled_during_gate`), or
+        :meth:`_rebased_head_worktree` re-queued it.
         The merge-ahead cap permit is taken after the last await, so no
         cancellation strands it, and no await sits between the last park and
         the return.
         """
         candidate = gate.candidate
         req = candidate.item.request
-        if await self._admit_gate_attempt(gate) is None:
+        if await self._retire_if_cancelled_during_gate(gate):
             return False
         merge_wt = await self._rebased_head_worktree(gate)
         if merge_wt is None:
@@ -16108,7 +16133,7 @@ class SpeculativeMergeWorker:
                 req.task_id, gate.rebased_sha[:8], exc_info=True,
             )
             await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
-            self._record_unlanded_rebase(gate)
+            self._record_unlanded_rebase(gate.rebased_sha, req.task_id)
             self._requeue_request(req)
             return None
         self._register_owned_merge_worktree(merge_wt)
@@ -16150,16 +16175,15 @@ class SpeculativeMergeWorker:
             return entry.merge_wt, entry.spec_warm
         return vr.merge_wt, vr.spec_warm
 
-    def _record_unlanded_rebase(self, gate: PendingGate) -> None:
-        """A gated head leaves the lane without landing *gate*'s rebased commit: it is dead.
+    def _record_unlanded_rebase(self, rebased_sha: str, task_id: str) -> None:
+        """Task *task_id*'s gated head leaves the lane without landing *rebased_sha*: it is dead.
 
         :meth:`_land_rebased_or_park_gate` pointed the merger at that commit
         (D2), so the merger is told, rather than left stacking on a commit
         that will never reach main.
         """
         self._record_dead_base(
-            gate.rebased_sha,
-            killer=DeadBaseKiller(DeadBaseSite.GATE_UNLANDED, gate.candidate.item.request.task_id),
+            rebased_sha, killer=DeadBaseKiller(DeadBaseSite.GATE_UNLANDED, task_id),
         )
 
     @staticmethod
@@ -16281,9 +16305,7 @@ class SpeculativeMergeWorker:
             self._note_transition(rid, from_state, ItemLifecycleState.MERGING, live_obj=entry)
         # Re-anchor on the live frontier tip, else main: plans/merge-lane-policy-prd.md D1.
         claim = self._claim_with_entry_permit(entry, await self._main_sha_or_empty(reader))
-        remerged = await self._remerge(
-            entry.item.request, entry.item.started_monotonic, claim=claim,
-        )
+        remerged = await self._remerge_built_item(entry.item, claim=claim)
         if from_state is not None:
             self._note_transition(
                 rid, ItemLifecycleState.MERGING,

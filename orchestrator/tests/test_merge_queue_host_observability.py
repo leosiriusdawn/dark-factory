@@ -47,6 +47,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     InflightStatus,
@@ -1121,7 +1122,8 @@ def _parked_gate(req: MergeRequest, task: asyncio.Task[Any], git_repo: Path) -> 
     return PendingGate(
         task=task,
         candidate=LandingCandidate(
-            item=item, sha='c0ffee', merge_wt=git_repo, spec_warm=False,
+            item=item, cursor=CasCursor.start('c0ffee', verified_on=item.base_sha),
+            merge_wt=git_repo, spec_warm=False,
             warm_results={}, verified_commit='c0ffee',
         ),
         rebased_sha='beef',

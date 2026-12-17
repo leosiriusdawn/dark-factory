@@ -27,6 +27,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane import DiscardingEscalations
+from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.finalize_head_liveness import (
     PhantomHeadEvidence,
     PhantomHeadMonitor,
@@ -267,7 +268,8 @@ def _gate(
         speculative=False,
     )
     candidate = LandingCandidate(
-        item=item, sha='def456', merge_wt=merge_wt, spec_warm=False,
+        item=item, cursor=CasCursor.start('def456', verified_on=item.base_sha),
+        merge_wt=merge_wt, spec_warm=False,
         warm_results={}, verified_commit='def456',
     )
     return PendingGate(
