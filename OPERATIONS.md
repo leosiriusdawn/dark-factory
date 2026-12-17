@@ -6954,22 +6954,31 @@ hold, so you triage its cause rather than resuming blind.
 The shared accounts file names one account, `max-h`, as a reserve (design:
 `plans/allowance-reserve-by-account-prd.md`; rulings Leo 2026-11-16, amended
 2026-11-17). Until 36 hours before its Monday 21:00 UTC reset, `max-h` serves
-only `pinned`, `critical` and `high` tasks and essential calls. From then
-until the reset it serves everyone, and is tried first. `max-b` stays listed
-too (ruling 2026-10-06: never disabled or commented out).
+only `pinned`, `critical` and `high` tasks, essential calls and reconciliation.
+From then until the reset it serves everyone, and is tried first. `max-b` stays
+listed too (ruling 2026-10-06: never disabled or commented out).
 
 - **It takes effect per process.** The accounts file is read only at process
-  start, so each orchestrator, the memory service's curator and the nightly
-  jobs pick the block up at their next restart. Until the next redeploy
+  start, so each orchestrator, the memory service (its curator and its
+  reconciliation) and the nightly jobs pick the block up at their next
+  restart. Until the next redeploy
   ([§8](#8-fleet-redeploy--watchdog)) the fleet is mixed.
 - **Turning it off.** Remove the `reserve:` block from the accounts file and
   restart. `max-h` stays listed and returns to being an ordinary last-in-order
   account. To stop admitting pinned work only, remove `pinned` from
-  `admit_tiers`.
+  `admit_tiers`. To stop admitting reconciliation only, remove `reconciliation`
+  from `admit_background_roles` and restart fused-memory: reconciliation then
+  steps aside again while the reserve refuses it (PRD D13).
 - **What is admitted.** A task with an operator pin and, once task 9939 lands,
   the unfinished prerequisites of one. A pin set by the starvation watchdog
   does not admit a task, because that pin is dropped the moment the task
-  starts; such a task is judged by its own tier.
+  starts; such a task is judged by its own tier. Reconciliation, through
+  `admit_background_roles: [reconciliation]` (Leo's ruling 2026-12-17, task
+  14415): all its stages (`memory_consolidator` and `task_knowledge_sync`
+  included), its judge and its verifier. Like any admitted caller it reaches
+  `max-h` only once every other account is capped. Other background work
+  (evals, the nightly jobs, a caller that declares no class) and `medium` and
+  `low` tasks are still held.
 - **A held task** keeps its fairness parks. A held pinned task loses its pin
   reservation.
 - **Report** (delivered by task 10433).
@@ -6977,7 +6986,11 @@ too (ruling 2026-10-06: never disabled or commented out).
   reserve week (reset to reset). `--state --since TIME` prints only the state
   each store's process last reported, and exits non-zero if any store has no
   `active` row newer than `--since`: use it to see which processes have picked
-  the block up.
+  the block up. Reconciliation's reserve spend is the week's
+  `Reconciliation on max-h in the protected window` line. Its gate records to
+  the memory service's store, so pass
+  `--store /home/leo/src/dark-factory/data/reconciliation/curator_events.db`;
+  without it the line reads `not read`, never a count.
 - **Events.** In each caller's `account_events`: `reserve_config` (`active` or
   `invalid`, with the next reset and release), `reserve_wait_started` and
   `reserve_wait_ended`, `reserve_served`, `reserve_schedule_drift` and

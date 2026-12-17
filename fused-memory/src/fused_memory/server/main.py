@@ -852,7 +852,9 @@ async def run_server():
         memory_service.set_event_buffer(event_buffer)
 
         # Built here because TargetedReconciler is constructed before the harness and both share it.
-        recon_usage_gate = build_reconciliation_usage_gate(config.reconciliation)
+        recon_usage_gate = build_reconciliation_usage_gate(
+            config.reconciliation, cost_store=invocations_store,
+        )
 
         # Targeted reconciler (needs memory_service + taskmaster + journal)
         targeted = None
@@ -1601,9 +1603,8 @@ def _dedup_outage_detector_config(
     return config.curator.janitor.dedup_outage
 
 
-def _mint_curator_run_id() -> str:
-    """A readable per-process curator run id: a fused-memory restart is a run boundary."""
-    return f'fused-memory-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{os.getpid()}'
+#: The curator gate's run ids start with this (fused_memory/utils/gate_recording.py::mint_process_run_id).
+CURATOR_RUN_PREFIX = 'fused-memory'
 
 
 async def _setup_curator_usage_gate(
@@ -1620,9 +1621,9 @@ async def _setup_curator_usage_gate(
     run key the gate's account events and the curator's invocations share.
 
     Otherwise the CostStore is opened first (persistent aiosqlite connection).
-    The gate is built without it, stamped, and only then given the store through
-    ``UsageGate.attach_cost_store``, so the ``reserve_config`` row that attaching
-    records carries the run key. If ``UsageGate.__init__``, the attach or the
+    The gate is built without it, then stamped and given the store by
+    ``fused_memory/utils/gate_recording.py::attach_recording_store``, so the
+    ``reserve_config`` row that attaching records carries the run key. If ``UsageGate.__init__``, the attach or the
     success-path log subsequently raises for any reason, both the gate (if
     constructed) and the open store are cleaned up before re-raising — preventing a file-handle / WAL thread leak that would
     occur if the caller's ``finally:`` block never ran.
@@ -1644,6 +1645,8 @@ async def _setup_curator_usage_gate(
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
 
+    from fused_memory.utils.gate_recording import attach_recording_store, mint_process_run_id
+
     db_path = _resolve_curator_cost_store_path(config)
     invocations_store = CostStore(db_path)
     await invocations_store.open()
@@ -1652,8 +1655,9 @@ async def _setup_curator_usage_gate(
     curator_usage_gate: UsageGate | None = None
     try:
         curator_usage_gate = UsageGate(config.usage_cap)
-        curator_usage_gate.run_id = run_id or _mint_curator_run_id()
-        curator_usage_gate.attach_cost_store(invocations_store)
+        attach_recording_store(
+            curator_usage_gate, invocations_store, run_id or mint_process_run_id(CURATOR_RUN_PREFIX),
+        )
         logger.info(
             f'  Curator usage gate: {curator_usage_gate.account_count} account(s) '
             f'from {config.usage_cap.accounts_file or "inline"}',

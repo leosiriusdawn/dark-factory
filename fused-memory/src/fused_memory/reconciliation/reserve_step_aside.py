@@ -1,9 +1,12 @@
 """Whether reconciliation steps aside now, because the allowance reserve refuses its work.
 
-Reconciliation is background work (plans/allowance-reserve-by-account-prd.md D13), so while the
-reserve is the only open account in its protected window, a drain site asks first (§6.4) and
-defers instead of spending a cycle waiting in the gate. This module holds that policy: the
-question, the edge on which a refusal ends, and a deferral log quiet enough to run every tick.
+Reconciliation is background work (plans/allowance-reserve-by-account-prd.md D13). The reserve
+admits it in its protected window when the reserve block lists its role (D16, Leo's ruling of
+2026-12-17; OPERATIONS.md §"The allowance reserve"), and then nothing here refuses. When the block
+does not list it, and the reserve is the only open account in its protected window, a drain site
+asks first (§6.4) and defers instead of spending a cycle waiting in the gate. This module holds
+that policy: the question, the edge on which a refusal ends, and a deferral log quiet enough to
+run every tick.
 
 A refusal ends only once an account is open again. A reserve that caps inside its own window
 leaves nothing open, so the reserve no longer refuses, but the judges the refusal held back
@@ -28,7 +31,8 @@ logger = logging.getLogger(__name__)
 
 DEFERRAL_LOG_INTERVAL_SECS = 600.0
 
-# Every recon CLI call is background work (plans/allowance-reserve-by-account-prd.md §6.1, D13).
+# Every recon CLI call is background work (plans/allowance-reserve-by-account-prd.md §6.1, D13),
+# admitted to the reserve while the reserve block's admit_background_roles lists this role (D16).
 RECONCILIATION_WORK_CLASS: WorkClass = WorkClass(kind=WorkKind.BACKGROUND, role='reconciliation')
 
 
