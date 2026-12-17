@@ -815,7 +815,7 @@ def _scratch_durability():
     """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
 
     SCRATCH also skips Python-level fsync through ``shared.durability.durable_fsync``. A
-    ``production_durability`` test sees FULL. Guard: test_scratch_sqlite_durability.py. The selection
+    ``production_durability`` test sees FULL. Guard: test_scratch_durability.py. The selection
     lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
     """
     with use_durability(Durability.SCRATCH):
