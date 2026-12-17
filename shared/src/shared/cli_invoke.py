@@ -338,16 +338,6 @@ def _agentic_turns_or_warn(
     return agentic_turns
 
 
-def _should_retry_cli_input_rejected(result: AgentResult, retries_used: int) -> bool:
-    """The SINGLE definition of the pre-turn-rejection retry policy.
-
-    Called by both ``invoke_with_cap_retry`` dispatch sites — the gated
-    ``while True`` loop and the ``usage_gate is None`` fast path — so the
-    ceiling can never drift between them.
-    """
-    return is_cli_invocation_rejected(result) and retries_used < _MAX_CLI_INPUT_REJECTED_RETRIES
-
-
 def _backend_window_wait_secs(resets_at: datetime | None, hits: int, now: datetime) -> float:
     """Seconds to wait out a non-pool backend's cap window: the cooldown
     doubling per consecutive hit, or until *resets_at* when that is later. The
@@ -501,74 +491,6 @@ class CliRunner(Protocol):
         wrap_argv: ArgvWrapper | None = None,
         transcript: TranscriptWatch | None = None,
     ) -> SubprocessResult: ...
-
-
-@dataclass(frozen=True, kw_only=True)
-class _DispatchedAttempt:
-    """What one dispatched attempt's invocations row records about it.
-
-    Each dispatched attempt gets one frozen record and exactly one row, and
-    the row describes that attempt alone, so no field can outlive its attempt:
-    even the ceilings it is classified against are the ones it ran under.
-    """
-
-    started_at: str
-    completed_at: str
-    account_name: str
-    budget_usd: float | None
-    max_turns: int | None
-    account_capped: bool = False
-    resumed: bool = False
-    sysprompt_sha: str | None = None
-
-
-async def _save_attempt_row(
-    cost_store: CostStore,
-    *,
-    result: AgentResult,
-    attempt: _DispatchedAttempt,
-    run_id: str,
-    task_id: str,
-    project_id: str,
-    model: str,
-    role: str,
-    backend: str,
-) -> None:
-    """Write *attempt*'s invocations row; a store failure is logged, never raised."""
-    # 'account' outranks a ceiling reason: a usage cap ends the run before any
-    # configured ceiling could have been reached.  `model` stays
-    # the caller's lineage alias so existing GROUP BY model consumers
-    # (dashboard/src/dashboard/data/model_role.py, orchestrator digest) are
-    # unaffected; the exact served version goes in `model_id` beside it.
-    ceiling_reason = classify_cap_kill(
-        result, budget_usd=attempt.budget_usd, max_turns=attempt.max_turns, backend=backend,
-    )
-    capped_reason = CapReason.ACCOUNT if attempt.account_capped else ceiling_reason
-    try:
-        await cost_store.save_invocation(
-            run_id=run_id,
-            task_id=task_id or None,
-            project_id=project_id,
-            account_name=attempt.account_name,
-            model=model,
-            role=role,
-            cost_usd=result.cost_usd,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
-            cache_read_tokens=result.cache_read_tokens,
-            cache_create_tokens=result.cache_create_tokens,
-            duration_ms=result.duration_ms,
-            capped=capped_reason is not None,
-            capped_reason=capped_reason,
-            model_id=result.model_id,
-            started_at=attempt.started_at,
-            completed_at=attempt.completed_at,
-            resumed=attempt.resumed,
-            session_id=result.session_id,
-            sysprompt_sha=attempt.sysprompt_sha,
-        )
-    except Exception:
-        logger.warning('Failed to save invocation cost', exc_info=True)
 
 
 # ── The retry decision table (S20 C7) ───────────────────────────────────────
@@ -1009,6 +931,15 @@ async def invoke_with_cap_retry(
     ``usage_cap.session_budget_usd``: the gate's budget check runs before
     each of its dispatches, and its cost joins the gate's tally.
 
+    With no *usage_gate* (the gate-less fused-memory callers: reconciliation,
+    judge, curator) the same executor runs with no slot: each attempt is
+    dispatched with no ``oauth_token``, classified once here
+    (``strict_confirm=True``) and given the verdict ``NOT_ACCOUNT``. With no
+    pool to fail over to, nothing waits: a cap, an auth failure and a near-cap
+    failure are returned. The pre-turn-rejection retry, the wedged-resume and
+    rejected-resume fresh retries and the per-attempt rows apply exactly as
+    on the gated path.
+
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
     function returning one, forwarded to ``usage_gate.invoke_slot`` only when
@@ -1238,58 +1169,6 @@ async def invoke_with_cap_retry(
     # The last dispatched attempt's own facts, stamped onto the returned result.
     last_resumed = False
     last_sysprompt_sha: str | None = None
-    # True from a dispatch until its row is written: before a cap cooldown,
-    # before the next dispatch, or in the `finally` that every exit, raising
-    # or not, passes through.
-    row_owed = False
-
-    def _record_dispatch(started_at: str, dispatched: AgentResult) -> _DispatchedAttempt:
-        """The attempt dispatched at *started_at*; its row is owed from now.
-
-        The backend's own ``sysprompt_sha`` names the bytes it wrote, after any
-        composition such as ``claude_md_in_system_prompt``; the caller's
-        prompt is digested only for a backend that does not stamp one.
-        """
-        nonlocal row_owed
-        row_owed = True
-        return _DispatchedAttempt(
-            started_at=started_at,
-            completed_at=datetime.now(UTC).isoformat(),
-            account_name=account_name,
-            budget_usd=invoke_kwargs.get('max_budget_usd'),
-            max_turns=invoke_kwargs.get('max_turns'),
-            resumed=bool(invoke_kwargs.get('resume_session_id')),
-            sysprompt_sha=dispatched.sysprompt_sha or (
-                sysprompt_sha(sp) if isinstance(sp := invoke_kwargs.get('system_prompt'), str)
-                else None
-            ),
-        )
-
-    async def _write_owed_row() -> None:
-        """Write the last dispatched attempt's row, once."""
-        nonlocal row_owed
-        if not row_owed:
-            return
-        row_owed = False
-        if cost_store:
-            await _save_attempt_row(
-                cost_store,
-                result=result,
-                attempt=attempt,
-                run_id=run_id,
-                task_id=task_id,
-                project_id=project_id,
-                model=model,
-                role=role,
-                backend=backend,
-            )
-
-    async def _cool_down(secs: float) -> None:
-        """Wait out a cap, a limit wait, with the capped attempt's spend already in the store."""
-        await _write_owed_row()
-        with waiting(SpanKind.LIMIT_WAIT):
-            await asyncio.sleep(secs)
-
     # Default to Claude-specific invocation when no invoke_fn was provided
     invoke: Callable[..., Awaitable[AgentResult]] = invoke_fn or invoke_claude_agent
 
@@ -1307,257 +1186,214 @@ async def invoke_with_cap_retry(
         # silently clobbered.
         invoke_kwargs.setdefault('backend', backend)
 
-    # Fast path: no usage gate → no cap retry (there is no account pool to fail
-    # over to), but the pre-turn-rejection retry below still applies: it is not
-    # an account failure, and this path is taken by the gate-less fused-memory
-    # callers (reconciliation, judge, curator) that would otherwise keep eating
-    # the failure silently.  Bounded by the SAME
-    # _should_retry_cli_input_rejected policy the gated loop uses, so the
-    # ceiling can never drift between the two dispatch sites.
-    #
-    # NOTE: if `resume_session_id` was set by the caller (crash-recovery path),
-    # this fast path will attempt the resume but cannot fall back to a fresh
-    # invocation on a rejected resume — the resume-rejection branch in the
-    # while-loop below only runs when usage_gate is provided.  In practice the
-    # orchestrator always supplies a gate, but callers without one should be
-    # aware that a rejected resume returns the failure result directly.
-    # A pre-turn REJECTION is the one exception, and it is not really an
-    # exception to that rule: the CLI exited before contacting the API, so
-    # there is no session to preserve and _reset_for_fresh_retry's switch to a
-    # fresh invocation discards nothing.
-    try:
-        if not usage_gate:
-            while True:
-                if (
-                    dispatches
-                    and rebuild_prompt is not None
-                    and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
-                ):
-                    retry_aborted = True
-                    break
-                if config_dir:
-                    config_dir.recreate_if_missing()
-                await _write_owed_row()
-                _announce_session_start(on_session_start, invoke_kwargs)
-                started_at = datetime.now(UTC).isoformat()
-                result = await invoke(
-                    **invoke_kwargs,
-                    config_dir=config_dir.path if config_dir else None,
+    # One executor for gated and ungated calls (S20 C7). Ungated, there is no
+    # pool to fail over to: the attempt is classified here, its verdict is
+    # NOT_ACCOUNT, and decide's gated-only rows (1, 5, 6) cannot match, so a
+    # cap is returned; the pre-turn-rejection and rejected-resume retries
+    # still apply.
+    leases_account = _spends_leased_account(backend, invoke_kwargs)
+    slot_kwargs = {} if work_class is None else {'work_class': work_class}
+    while True:
+        # An exit stack rather than `async with invoke_slot(...) as slot`,
+        # so the handler below covers slot ENTRY only.
+        async with contextlib.AsyncExitStack() as slot_exit:
+            try:
+                slot = None if usage_gate is None else await slot_exit.enter_async_context(
+                    usage_gate.invoke_slot(
+                        model=model,
+                        backend=backend,
+                        leases_account=leases_account,
+                        park=park_on_frozen_pool,
+                        max_wait_secs=(
+                            None if cap_wait_deadline is None
+                            else max(0.0, cap_wait_deadline - clock.monotonic())
+                        ),
+                        **slot_kwargs,
+                    ),
                 )
-                dispatches += 1
-                attempt = _record_dispatch(started_at, result)
-                last_resumed, last_sysprompt_sha = attempt.resumed, attempt.sysprompt_sha
-                if not _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
-                    break
+            except PoolFrozen as frozen:
+                if not park_on_frozen_pool:
+                    raise
+                elapsed = clock.monotonic() - retry_start
+                why = (
+                    f'patience spent after {elapsed:.1f}s parked: {frozen}'
+                    if frozen.reserved_account is not None
+                    else f'cap-wait sanity bound ({cap_wait_sanity_secs}s) spent parked '
+                    f'after {elapsed:.1f}s: {frozen}'
+                )
+                raise _cap_patience_spent(
+                    why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
+                ) from frozen
+            # Consulted inside the acquired slot, after any cooldown or
+            # park: a declined retry leaves the slot un-observed, so
+            # __aexit__ releases its claim and accumulates nothing.
+            if (
+                dispatches
+                and rebuild_prompt is not None
+                and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
+            ):
+                retry_aborted = True
+                break
+            # slot.account_name derives from slot.lease, the SAME
+            # account slot.token came from (task W4-δ, PRD §7.4). An
+            # ungated dispatch presents no token at all.
+            account_name = '' if slot is None else slot.account_name
+            token_kwargs: dict[str, Any] = {} if slot is None else {'oauth_token': slot.token}
+            if config_dir:
+                config_dir.recreate_if_missing()
+            logger.info(f'{label}: dispatching on account {account_name!r}')
+            _announce_session_start(on_session_start, invoke_kwargs)
+            armed_session_id = invoke_kwargs.get('resume_session_id')
+            started_at = datetime.now(UTC).isoformat()
+            result = await invoke(
+                **invoke_kwargs,
+                **token_kwargs,
+                config_dir=config_dir.path if config_dir else None,
+            )
+            completed = datetime.now(UTC)
+            completed_at = completed.isoformat()
+            dispatches += 1
+            last_resumed = bool(armed_session_id)
+            last_sysprompt_sha = _attempt_sysprompt_sha(result, invoke_kwargs)
+            if (
+                cap_rearmed_session_id is not None
+                and armed_session_id == cap_rearmed_session_id
+            ):
+                cap_hit_resume_session_ids.append(cap_rearmed_session_id)
+                cap_rearmed_session_id = None
+            decision = (
+                _ungated_decision(result, backend) if slot is None
+                else slot.observe(result)
+            )
+
+        now = clock.monotonic()
+        facts = AttemptFacts(
+            result=result,
+            backend=backend,
+            gated=usage_gate is not None,
+            leases_account=leases_account,
+            armed=last_resumed,
+            cli_rejections_used=cli_input_rejected_retries,
+            cap_hits=consecutive_cap_hits,
+            elapsed_secs=now - retry_start,
+            observed_at=completed,
+        )
+        step = decide(decision, facts, policy)
+        # This attempt's row is written NOW, before any wait, so a
+        # capped attempt's spend is in the store during its cooldown.
+        if cost_store:
+            await _write_attempt_row(
+                cost_store,
+                result=result,
+                capped_reason=_capped_reason(
+                    decision, result,
+                    budget_usd=invoke_kwargs.get('max_budget_usd'),
+                    max_turns=invoke_kwargs.get('max_turns'),
+                    backend=backend,
+                ),
+                invocation_id=invocation_id,
+                attempt=dispatches,
+                returned=isinstance(step, Return),
+                account_name=account_name,
+                started_at=started_at,
+                completed_at=completed_at,
+                resumed=last_resumed,
+                sysprompt_sha=last_sysprompt_sha,
+                run_id=run_id,
+                task_id=task_id,
+                project_id=project_id,
+                model=model,
+                role=role,
+            )
+
+        if isinstance(step, Return):
+            note = _return_note(decision, facts)
+            if note is not None:
+                logger.warning(f'{label}: on account {account_name!r}: {note}')
+            break
+        if isinstance(step, GiveUp):
+            raise _cap_patience_spent(step.why, step.cap_hits, step.elapsed_secs)
+        if isinstance(step, RetryFresh):
+            if step.reason is FreshReason.AUTH_FAILOVER:
+                logger.warning(
+                    f'{label}: account {account_name} auth-failed '
+                    f'(HTTP {result.api_error_status}) — failing over',
+                )
+            elif step.reason is FreshReason.CLI_REJECTION:
                 cli_input_rejected_retries += 1
                 logger.warning(
                     f'{label}: CLI rejected the invocation before any model turn '
-                    f'(no prompt reached the CLI) — retrying fresh '
+                    f'(no prompt reached the CLI) on account {account_name} — '
+                    f'retrying fresh '
                     f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
                     f'Cause: {cli_input_rejection_cause(result.stderr)}',
                 )
-                _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-        else:
-            leases_account = _spends_leased_account(backend, invoke_kwargs)
-            slot_kwargs = {} if work_class is None else {'work_class': work_class}
-            while True:
-                # An exit stack rather than `async with invoke_slot(...) as slot`,
-                # so the handler below covers slot ENTRY only.
-                async with contextlib.AsyncExitStack() as slot_exit:
-                    park_allowance = (
-                        None if cap_wait_deadline is None
-                        else max(0.0, cap_wait_deadline - clock.monotonic())
-                    )
-                    try:
-                        slot = await slot_exit.enter_async_context(
-                            usage_gate.invoke_slot(
-                                model=model,
-                                backend=backend,
-                                leases_account=leases_account,
-                                park=park_on_frozen_pool,
-                                max_wait_secs=park_allowance,
-                                **slot_kwargs,
-                            ),
-                        )
-                    except PoolFrozen as frozen:
-                        if not park_on_frozen_pool:
-                            raise
-                        elapsed = clock.monotonic() - retry_start
-                        why = (
-                            f'patience spent after {elapsed:.1f}s parked: {frozen}'
-                            if frozen.reserved_account is not None
-                            else f'cap-wait sanity bound ({cap_wait_sanity_secs}s) spent parked '
-                            f'after {elapsed:.1f}s: {frozen}'
-                        )
-                        raise _cap_patience_spent(
-                            why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
-                        ) from frozen
-                    # Consulted inside the acquired slot, after any cooldown or
-                    # park: a declined retry leaves the slot un-observed, so
-                    # __aexit__ releases its claim and accumulates nothing.
-                    if (
-                        dispatches
-                        and rebuild_prompt is not None
-                        and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
-                    ):
-                        retry_aborted = True
-                        break
-                    # slot.account_name derives from slot.lease, the SAME
-                    # account slot.token came from (task W4-δ, PRD §7.4).
-                    account_name = slot.account_name
-                    if config_dir:
-                        config_dir.recreate_if_missing()
-                    logger.info(f'{label}: dispatching on account {account_name!r}')
-                    _announce_session_start(on_session_start, invoke_kwargs)
-                    armed_session_id = invoke_kwargs.get('resume_session_id')
-                    started_at = datetime.now(UTC).isoformat()
-                    result = await invoke(
-                        **invoke_kwargs,
-                        oauth_token=slot.token,
-                        config_dir=config_dir.path if config_dir else None,
-                    )
-                    completed_at = datetime.now(UTC).isoformat()
-                    dispatches += 1
-                    last_resumed = bool(armed_session_id)
-                    last_sysprompt_sha = _attempt_sysprompt_sha(result, invoke_kwargs)
-                    if (
-                        cap_rearmed_session_id is not None
-                        and armed_session_id == cap_rearmed_session_id
-                    ):
-                        cap_hit_resume_session_ids.append(cap_rearmed_session_id)
-                        cap_rearmed_session_id = None
-                    decision = slot.observe(result)
-
-                now = clock.monotonic()
-                facts = AttemptFacts(
-                    result=result,
-                    backend=backend,
-                    gated=True,
-                    leases_account=leases_account,
-                    armed=last_resumed,
-                    cli_rejections_used=cli_input_rejected_retries,
-                    cap_hits=consecutive_cap_hits,
-                    elapsed_secs=now - retry_start,
-                    observed_at=datetime.now(UTC),
+            elif step.reason is FreshReason.WEDGED_RESUME:
+                logger.warning(
+                    f'{label}: zero-output timed-out invocation '
+                    f'(duration_ms={result.duration_ms}) — clearing wedged '
+                    f'resume_session_id={armed_session_id} before retry',
                 )
-                step = decide(decision, facts, policy)
-                # This attempt's row is written NOW, before any wait, so a
-                # capped attempt's spend is in the store during its cooldown.
-                if cost_store:
-                    await _write_attempt_row(
-                        cost_store,
-                        result=result,
-                        capped_reason=_capped_reason(
-                            decision, result,
-                            budget_usd=invoke_kwargs.get('max_budget_usd'),
-                            max_turns=invoke_kwargs.get('max_turns'),
-                            backend=backend,
-                        ),
-                        invocation_id=invocation_id,
-                        attempt=dispatches,
-                        returned=isinstance(step, Return),
-                        account_name=account_name,
-                        started_at=started_at,
-                        completed_at=completed_at,
-                        resumed=last_resumed,
-                        sysprompt_sha=last_sysprompt_sha,
-                        run_id=run_id,
-                        task_id=task_id,
-                        project_id=project_id,
-                        model=model,
-                        role=role,
-                    )
+            else:
+                resume_fallbacks += 1
+                resume_fallback_session_ids.append(str(armed_session_id))
+                logger.warning(
+                    f'{label}: resume rejected by the CLI before any model turn '
+                    f'(session_id={armed_session_id}) — retrying fresh. '
+                    f'Cause: {resume_rejection_cause(result.stderr)}',
+                )
+            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+            continue
 
-                if isinstance(step, Return):
-                    note = _return_note(decision, facts)
-                    if note is not None:
-                        logger.warning(f'{label}: on account {account_name!r}: {note}')
-                    break
-                if isinstance(step, GiveUp):
-                    raise _cap_patience_spent(step.why, step.cap_hits, step.elapsed_secs)
-                if isinstance(step, RetryFresh):
-                    if step.reason is FreshReason.AUTH_FAILOVER:
-                        logger.warning(
-                            f'{label}: account {account_name} auth-failed '
-                            f'(HTTP {result.api_error_status}) — failing over',
-                        )
-                    elif step.reason is FreshReason.CLI_REJECTION:
-                        cli_input_rejected_retries += 1
-                        logger.warning(
-                            f'{label}: CLI rejected the invocation before any model turn '
-                            f'(no prompt reached the CLI) on account {account_name} — '
-                            f'retrying fresh '
-                            f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
-                            f'Cause: {cli_input_rejection_cause(result.stderr)}',
-                        )
-                    elif step.reason is FreshReason.WEDGED_RESUME:
-                        logger.warning(
-                            f'{label}: zero-output timed-out invocation '
-                            f'(duration_ms={result.duration_ms}) — clearing wedged '
-                            f'resume_session_id={armed_session_id} before retry',
-                        )
-                    else:
-                        resume_fallbacks += 1
-                        resume_fallback_session_ids.append(str(armed_session_id))
-                        logger.warning(
-                            f'{label}: resume rejected by the CLI before any model turn '
-                            f'(session_id={armed_session_id}) — retrying fresh. '
-                            f'Cause: {resume_rejection_cause(result.stderr)}',
-                        )
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    continue
-
-                # Wait: a cap. Carry the hit count, arm the re-dispatch, sleep.
-                consecutive_cap_hits = step.cap_hits
-                if step.then is Then.FRESH:
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    outcome = decision.outcome
-                    resets_at = outcome.resets_at if isinstance(outcome, CapHit) else None
-                    logger.warning(
-                        f'{label}: {backend} cap hit (resets_at={resets_at}) is not the '
-                        f"leased Claude account's cap — sleeping {step.seconds:.0f}s then "
-                        f'retrying fresh on account {account_name}',
-                    )
+        # Wait: a cap. Carry the hit count, arm the re-dispatch, sleep.
+        consecutive_cap_hits = step.cap_hits
+        if step.then is Then.FRESH:
+            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+            outcome = decision.outcome
+            resets_at = outcome.resets_at if isinstance(outcome, CapHit) else None
+            logger.warning(
+                f'{label}: {backend} cap hit (resets_at={resets_at}) is not the '
+                f"leased Claude account's cap — sleeping {step.seconds:.0f}s then "
+                f'retrying fresh on account {account_name}',
+            )
+        else:
+            # Cross-account resume is measured safe: plans/cross-account-resume-measurement.md.
+            resume, resume_or_fresh = _cap_resume_plan(
+                result, config_dir, resume_on_cap_hit,
+            )
+            if resume:
+                prior = next_resume_prior(
+                    armed_session_id=invoke_kwargs.get('resume_session_id'),
+                    armed_prior_usd=invoke_kwargs.get('resume_prior_total_cost_usd'),
+                    result_session_id=result.session_id,
+                    result_reported_total_usd=result.reported_total_cost_usd,
+                )
+                if prior is None:
+                    invoke_kwargs.pop('resume_prior_total_cost_usd', None)
                 else:
-                    # Cross-account resume is measured safe: plans/cross-account-resume-measurement.md.
-                    resume, resume_or_fresh = _cap_resume_plan(
-                        result, config_dir, resume_on_cap_hit,
-                    )
-                    if resume:
-                        prior = next_resume_prior(
-                            armed_session_id=invoke_kwargs.get('resume_session_id'),
-                            armed_prior_usd=invoke_kwargs.get('resume_prior_total_cost_usd'),
-                            result_session_id=result.session_id,
-                            result_reported_total_usd=result.reported_total_cost_usd,
-                        )
-                        if prior is None:
-                            invoke_kwargs.pop('resume_prior_total_cost_usd', None)
-                        else:
-                            invoke_kwargs['resume_prior_total_cost_usd'] = prior
-                        invoke_kwargs['resume_session_id'] = result.session_id
-                        cap_rearmed_session_id = result.session_id
-                        invoke_kwargs['prompt'] = CAP_HIT_RESUME_PROMPT
-                    else:
-                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    acct_name = usage_gate.active_account_name
-                    if acct_name:
-                        logger.warning(
-                            f'{label}: cap hit ({consecutive_cap_hits} consecutive), '
-                            f'sleeping {step.seconds:.0f}s then {resume_or_fresh} on account {acct_name}',
-                        )
-                    else:
-                        logger.warning(
-                            f'{label}: cap hit on all accounts ({consecutive_cap_hits} consecutive), '
-                            f'sleeping {step.seconds:.0f}s then waiting for reset ({resume_or_fresh})',
-                        )
-                _log_cap_wait(now, facts.elapsed_secs, step.seconds)
-                with waiting(SpanKind.LIMIT_WAIT):
-                    await clock.sleep(step.seconds)
-    finally:
-        if retry_aborted:
-            result.retry_aborted = True
-            result.success = False
-        await _write_owed_row()
+                    invoke_kwargs['resume_prior_total_cost_usd'] = prior
+                invoke_kwargs['resume_session_id'] = result.session_id
+                cap_rearmed_session_id = result.session_id
+                invoke_kwargs['prompt'] = CAP_HIT_RESUME_PROMPT
+            else:
+                _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+            acct_name = usage_gate.active_account_name if usage_gate else None
+            if acct_name:
+                logger.warning(
+                    f'{label}: cap hit ({consecutive_cap_hits} consecutive), '
+                    f'sleeping {step.seconds:.0f}s then {resume_or_fresh} on account {acct_name}',
+                )
+            else:
+                logger.warning(
+                    f'{label}: cap hit on all accounts ({consecutive_cap_hits} consecutive), '
+                    f'sleeping {step.seconds:.0f}s then waiting for reset ({resume_or_fresh})',
+                )
+        _log_cap_wait(now, facts.elapsed_secs, step.seconds)
+        with waiting(SpanKind.LIMIT_WAIT):
+            await clock.sleep(step.seconds)
+    if retry_aborted:
+        result.retry_aborted = True
+        result.success = False
 
     result.account_name = account_name
     result.resume_fallbacks = resume_fallbacks
