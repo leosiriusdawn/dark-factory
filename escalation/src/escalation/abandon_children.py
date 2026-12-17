@@ -38,7 +38,9 @@ from shared.cancel_dispositions import (
 from shared.eval_lane import eval_lane_provenance
 from shared.task_statuses import TERMINAL
 
+from escalation.action_effects import WORKFLOW_ABANDON
 from escalation.models import Escalation, EvidenceEntry, cascade_resolved_by
+from escalation.ruling_target import ruling_target
 
 __all__ = [
     'ABANDON_ACTION',
@@ -376,17 +378,18 @@ class TaskCancelArgs:
 
 
 def cascade_task_ids(head: Escalation, members: Iterable[Escalation | None]) -> list[str]:
-    """The tasks an abandoned L2 cancels: its own, then each member's that is still open or that its cascade closed; an eval-lane record, head or member, names a production task it must not touch."""
+    """The tasks an abandoned L2's records' abandon acts on: its own, then each member's that is still open or that its cascade closed; an eval-lane record, head or member, names a production task it must not touch."""
     if eval_lane_provenance(head.task_id, head.worktree) is not None:
         return []
     closed_by_head = cascade_resolved_by(head.id)
-    member_tasks = [
-        member.task_id for member in members
+    records = [head, *(
+        member for member in members
         if member is not None
         and (member.status == 'pending' or member.resolved_by == closed_by_head)
         and eval_lane_provenance(member.task_id, member.worktree) is None
-    ]
-    return list(dict.fromkeys([head.task_id, *member_tasks]))
+    )]
+    tasks = [ruling_target(record, WORKFLOW_ABANDON) for record in records]
+    return list(dict.fromkeys(task for task in tasks if task is not None))
 
 
 def _cascade_children(
