@@ -1,5 +1,6 @@
 """The reconciliation subsystem's single usage gate, built from its config (task 11783)."""
 
+import asyncio
 import contextlib
 import json
 import sqlite3
@@ -62,6 +63,15 @@ def _account_events(db_path) -> list[tuple[str, str | None, dict]]:
     return [(event_type, run_id, json.loads(details)) for event_type, run_id, details in rows]
 
 
+async def _landed_account_events(db_path) -> list[tuple[str, str | None, dict]]:
+    """The account events once the gate's fire-and-forget write has landed: gate shutdown
+    cancels a pending write, so a test must wait for it first. The per-test timeout is the only
+    hang backstop."""
+    while not (events := _account_events(db_path)):
+        await asyncio.sleep(0)
+    return events
+
+
 @pytest.mark.asyncio
 async def test_given_a_store_the_gate_records_its_reserve_config_under_its_own_run(
     tmp_path, monkeypatch,
@@ -73,11 +83,13 @@ async def test_given_a_store_the_gate_records_its_reserve_config_under_its_own_r
     try:
         gate = build_reconciliation_usage_gate(config, cost_store=store)
         assert gate is not None
-        await gate.shutdown()
+        try:
+            [(event_type, run_id, details)] = await _landed_account_events(db_path)
+        finally:
+            await gate.shutdown()
     finally:
         await store.close()
 
-    [(event_type, run_id, details)] = _account_events(db_path)
     assert event_type == 'reserve_config'
     assert details['state'] == 'active'
     assert details['admit_background_roles'] == ['reconciliation']

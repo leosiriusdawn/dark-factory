@@ -852,7 +852,9 @@ async def run_server():
         memory_service.set_event_buffer(event_buffer)
 
         # Built here because TargetedReconciler is constructed before the harness and both share it.
-        recon_usage_gate = build_reconciliation_usage_gate(config.reconciliation)
+        recon_usage_gate = build_reconciliation_usage_gate(
+            config.reconciliation, cost_store=invocations_store,
+        )
 
         # Targeted reconciler (needs memory_service + taskmaster + journal)
         targeted = None
