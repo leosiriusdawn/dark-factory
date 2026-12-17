@@ -106,13 +106,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
         "callers handle None as 'no proposal'; narrow fix deferred to follow-up",
     ),
     (
-        "orchestrator/src/orchestrator/cargo_scope.py",
-        "discover_workspace_crates",
-        "4c97c2dcc30c",
-        "debug-logged fail-safe: cargo workspace TOML parse failure returns "
-        "empty crate set (non-fatal, workspace scoping is best-effort)",
-    ),
-    (
         "orchestrator/src/orchestrator/dry_run_unblock.py",
         "_capture_worktree_shas._rev_parse",
         "92b98f5b67f9",
@@ -148,9 +141,9 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
         "None; watchdog handles None as 'no elapsed time' (marked noqa:BLE001 in source)",
     ),
     (
-        "shared/src/shared/cli_invoke.py",
-        "_resolve_transcript_path",
-        "c13b0ae5dbc0",
+        "shared/src/shared/transcript.py",
+        "transcript_path",
+        "a8d1e062d1a7",
         "debug-logged fail-safe: glob error returns None; caller treats None "
         "as missing transcript (non-fatal optional lookup)",
     ),

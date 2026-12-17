@@ -13,8 +13,9 @@ All four prerequisite legs are LANDED and BEHAVIOUR-FROZEN for this batch:
       never emit per-item outcomes.  Unit coverage: test_merge_queue_build_chain.py.
   γ (3185) — deep-tip verify dispatch (``_deep_chain_placement``,
       ``chain_items`` telemetry).  Its halving depth policy was replaced by
-      ζ (8528): ``merge_lane/chain_policy.py``'s depth table.  Unit coverage:
-      test_merge_queue_deep_dispatch.py, test_merge_lane_chain_policy.py.
+      ζ (8528)'s depth table, and that by the batch rule (task 11055,
+      ``plans/merge-pool-batches-prd.md`` 6.5).  Unit coverage:
+      test_merge_queue_deep_dispatch.py, test_merge_lane_batch_rule.py.
   δ (3186) — prefix landing on tip pass: the in-order CAS walk, head-verify
       cancellation with a clean lease release, stale-CAS abort, and
       ``landed_via_chain``.  Unit coverage: test_merge_queue_deep_landing.py.
@@ -179,7 +180,7 @@ elsewhere, or original to this file:
                                  |   ``VerifyPort`` (task 5028); deep_landing's
                                  |   builds a fake-verified lane by design.
   _finalized_rows                | the original sqlite reader; deep_landing's
-                                 |   delegates to its own ``_event_rows``.
+                                 |   delegates to the scene's ``_event_rows``.
   -------------------------------+-------------------------------------------
   _assert_two_way_quiescent      | the six-surface worker half is a port of
      (six-surface half)          |   the deep_landing and invariant-gate
@@ -286,12 +287,18 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import pytest
+import pytest_asyncio
+from _git_fixtures import seed_repo
 from _merge_deep_scene import (
+    DEEP_SCENE_SEED,
+    StackedFrontier,
     _abort_hook_at,
+    _add_recording_seed_to_repo,
     _canary_predicate_items_per,
     _create_branch_editing,
     _drain_residue,
@@ -312,6 +319,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _StubRemoteAllocator,
+    create_editing_branches,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import lanes_by_task, queued_in_lane
@@ -327,22 +335,27 @@ from _orch_helpers import (
     count_git_spawns,
     spawn_budget_violation,
 )
+from _shared_scenes import SHARED_SCENES, frozen_record
 from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import worker as merge_queue
+from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.types import (
     CapPermit,
     InflightEntry,
     MergeResult,
     RealMergeItem,
     SpecPermit,
-    VerifyWorktreeHandle,
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis
+
+pytestmark = pytest.mark.medium
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Sequence
@@ -356,19 +369,34 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 # ── worker / verifier helpers ────────────────────────────────────────────────
 
 
+def _rule_depth(settings: MergeEvidenceConfig, queue_len: int) -> int:
+    """The items the batch rule puts in a batch of new requests, at *settings*' start rates.
+
+    *queue_len* counts the dispatching request and the new ones waiting
+    behind it; scanning is off in these scenes.
+    """
+    plan = plan_batch(
+        Kind.NEW, [Kind.NEW] * (queue_len - 1), start_rates(settings),
+        caps=Caps.of(settings), scanning=False,
+    )
+    return plan.new + plan.cleared
+
+
 def _make_worker(
     git_ops: GitOps, *, verifier: VerifyPort = merge_queue.PRODUCTION_VERIFIER,
-    queue: asyncio.Queue | None = None,
+    queue: asyncio.Queue | None = None, merge_evidence: MergeEvidenceConfig | None = None,
 ) -> SpeculativeMergeWorker:
     """Build a bare SpeculativeMergeWorker for unit tests (no harness wiring).
 
     *verifier* is the lane's injected ``VerifyPort``.  It defaults to the
     production one, so a caller that states no verdict of its own is
     byte-identical to before the parameter existed.  *queue* is the worker's
-    outer queue, fresh when omitted.
+    outer queue, fresh when omitted.  *merge_evidence* sizes its batches; a
+    scene's ``_make_config`` pins it at the chain cap.
     """
     return SpeculativeMergeWorker(
         git_ops, asyncio.Queue() if queue is None else queue, verifier=verifier,
+        merge_evidence=merge_evidence,
     )
 
 
@@ -545,7 +573,7 @@ def _capture_verify_timeouts(monkeypatch) -> list[float]:
         (:func:`_scene_verifier`), not here.  The conftest autouse
         ``_mock_merge_queue_verification`` replaces the module-level name with
         a passed=True stub for every test in the suite, and that stub sits
-        ABOVE ``run_verification`` — i.e. above ``_resolve_verify_timeout``.
+        ABOVE ``run_verification`` — i.e. above ``verify_budget.resolve_verify_timeout``.
         Without the injection the recorder is never called at all and the
         assertion passes on an empty list.  (Hence the ``assert captured``
         vacuity guard every caller carries.)
@@ -1024,7 +1052,7 @@ def _assert_two_way_quiescent(
       (c) ``worktree_ledger_violations() == []`` — I6, the on-disk
           ``_merge-*`` worktree ledger.  Silent when not ``_running`` (guarded
           above), and additionally exempts trees younger than
-          ``RESOURCE_AUDIT_WORKTREE_GRACE_SECS`` by design.
+          ``LaneTimingBudgets.worktree_grace_secs`` by design.
       (d) the request-liveness ledger is empty AFTER sweeping resolved
           entries.  Resolution is detected PASSIVELY — RequestLedger has no
           on-resolve hook, so a resolved request stays armed until
@@ -1692,9 +1720,10 @@ class _GateScene:
                          <- I2 ... Ik (links, built on I1's merge commit)
 
         The head is appended through the real ``_inflight_append`` chokepoint
-        after a real ``_note_transition``, so it is genuinely registered at
-        VERIFYING and genuinely visible to ``_finalizing_head_entry`` /
-        ``_inflight[0]`` — which is what ``_adopt_head_on_tip_authority``
+        after a real ``_note_transition``, with its tested tree published
+        (:class:`StackedFrontier`), so it is genuinely registered at VERIFYING,
+        genuinely visible to ``_finalizing_head_entry`` / ``_inflight[0]``, and
+        contained in the tip's tree — which is what ``_adopt_contained_entries``
         reads.  Stuffing the deque directly would leave the ItemLifecycle
         registry disagreeing with it, and the conservation oracle would then be
         auditing a state production never produces.
@@ -1711,8 +1740,6 @@ class _GateScene:
         by construction when its task is cancelled, while a remote one SIGKILLs
         and must clear the holder-pgid rendezvous explicitly.
         """
-        from orchestrator.merge_lane.types import ItemLifecycleState
-
         assert self.head_entry is None, (
             'a scene has ONE slot-1 head; attaching a second would leave the '
             'first unfinalized in the deque and every ordering claim below it '
@@ -1738,25 +1765,18 @@ class _GateScene:
             base_sha=main_sha,      # slot 1 CASes against REAL main
             speculative=speculative,    # the trust anchor (chains only when alone, PRD D5)
         )
-        entry = InflightEntry(
-            item=head_item,
+        # The frontier seeds the head's VerifyWorktreeHandle with its own
+        # ephemeral, as `VerifyDispatcher.dispatch` does, so a head running the
+        # REAL `_run_inflight_verify` has somewhere for a warm swap to publish.
+        entry = StackedFrontier(worker, main_sha).append(
+            head_item,
             lease=lease if lease is not None else _local_lease(),
             verify_task=(
                 task_factory(self.git_ops) if task_factory is not None
                 else _gate_head_verify_task()
-            ),  # type: ignore[arg-type]
-            merge_wt=wt,
-            was_speculative=speculative,
-            # Mirrors `VerifyDispatcher.dispatch`: the box is built alongside the entry and
-            # seeded with the item's own ephemeral, so a head running the REAL
-            # `_run_inflight_verify` has somewhere for a warm swap to publish.
-            verify_wt=VerifyWorktreeHandle(merge_wt=wt),
-        )
-        worker._note_transition(
-            popped.request_id, ItemLifecycleState.MERGING,
-            ItemLifecycleState.DISPATCHING, live_obj=head_item,
-        )
-        worker._inflight_append(entry)
+            ),
+        ).entry
+        assert entry is not None
         self.head_entry = entry
         self.head_mc = head_mc
         return entry
@@ -1787,6 +1807,8 @@ class _GateScene:
         ``'head_advanced'`` and ``'head_entry'``, so the composition rows read
         one uniform ``scene.rounds`` regardless of which driver produced it.
         """
+        from orchestrator.merge_lane.types import ItemLifecycleState
+
         assert self.head_entry is not None, (
             'adopting_round_ requires attach_head() first — without a slot-1 '
             'entry there is nothing to adopt and this is just round_'
@@ -1823,19 +1845,25 @@ class _GateScene:
             base_sha=self.head_mc,  # stacked on the head's merge commit
             speculative=True,       # slot 2 — chains whatever the frontier holds (PRD D5)
         )
+        # The real `_verifier_loop` moves the item to DISPATCHING before the
+        # dispatch and appends the entry behind the head right after it, before
+        # its verify runs: adoption reads the entries ahead of it there.
+        worker._note_transition(
+            popped.request_id, ItemLifecycleState.MERGING,
+            ItemLifecycleState.DISPATCHING, live_obj=item,
+        )
         entry = await worker.verify_dispatch.dispatch(item)
         assert entry is not None, 'dispatch must not decline: a host is free'
         assert entry.verify_task is not None
+        worker._inflight_append(entry)
         await entry.verify_task
         # `_finalize_inflight` does NOT pop — the real `_verifier_loop` calls
         # `_inflight_popleft()` and hands it the entry it took.  Mirror that,
         # or the head stays in `_inflight` forever and `frozen_prefix()` keeps
         # reporting a landed item against a base main has long since passed.
-        # Conditional because the ADOPTING arm may already have removed it:
-        # a head that was still verifying is torn down and retired by the
-        # adoption itself, and popping again would take the wrong entry.
-        if worker._inflight and worker._inflight[0] is head_entry:
-            assert worker._inflight_popleft() is head_entry
+        for taken in (head_entry, entry):
+            if worker._inflight and worker._inflight[0] is taken:
+                assert worker._inflight_popleft() is taken
         head_advanced = await asyncio.wait_for(
             worker._finalize_inflight(head_entry), timeout=60,
         )
@@ -1883,8 +1911,9 @@ class _GateScene:
     # ── the hot-reload seam (step-14): row 10 ───────────────────────────────
 
     def reload_cap(self, chain_cap: int) -> dict:
-        """Flip ``merge_deep.chain_cap``, and the one-row depth table
-        ``[(0.0, chain_cap)]`` with it, through the REAL ``config.apply_reload``.
+        """Flip ``merge_deep.chain_cap``, and the batch size pinned at
+        *chain_cap* (``pinned_batch_size``) with it, through the REAL
+        ``config.apply_reload``.
 
         Returns the reload disposition dict verbatim, so the caller asserts on
         ``reloaded`` / ``applied`` / ``restart_required`` rather than on this
@@ -1966,7 +1995,7 @@ def _scene_verifier(verdict, real_local: bool, log: list[dict]) -> VerifyPort:
     the caller's content-keyed callable, recording every call on *log*
     (which becomes ``scene.verdicts``); ``real_local=`` injects the REAL
     ``verify.run_scoped_verification`` so the whole stack beneath it — down to
-    ``verify._resolve_verify_timeout``, which is the only reason that arm
+    ``verify_budget.resolve_verify_timeout``, which is the only reason that arm
     exists — genuinely runs.
 
     Every other seam leaves the production port in place, which is what keeps
@@ -2025,7 +2054,7 @@ async def _make_gate_scene(
         the real ``run_post_merge_verify``, its real ``LocalRunner``, and —
         through the INJECTED port (:func:`_scene_verifier`) — the real
         ``run_scoped_verification`` → ``run_verification``.  The ONLY seam that
-        reaches ``verify._resolve_verify_timeout``, so the only one a BUDGET
+        reaches ``verify_budget.resolve_verify_timeout``, so the only one a BUDGET
         claim can be made at.  The caller supplies the recorder
         (:func:`_capture_verify_timeouts`); *script* is ignored on this arm
         (the verdict is whatever the real stack produces — a pass, since the
@@ -2077,9 +2106,10 @@ async def _make_gate_scene(
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap)
     content = branch_content or {}
-    for tid in (*heads, *followers):
-        filename, body = content.get(tid, (f'f{tid}.txt', f'edit-{tid}\n'))
-        await _create_branch_editing(repo, f'task/{tid}', filename, body)
+    await create_editing_branches(repo, [
+        (f'task/{tid}', *content.get(tid, (f'f{tid}.txt', f'edit-{tid}\n')))
+        for tid in (*heads, *followers)
+    ])
     db_path = tmp_path / db_name
     store = EventStore(db_path, f'run-{db_name}')
     # The scoped verdict is stated through the INJECTED port, so the seam has
@@ -2090,6 +2120,7 @@ async def _make_gate_scene(
     worker = _make_worker(
         git_ops, verifier=_scene_verifier(verdict, real_local, verdict_log),
         queue=queue,
+        merge_evidence=config.merge_evidence,
     )
     worker._event_store = store
     scene = _GateScene(git_ops, config, worker, repo, store, db_path, queue)
@@ -2120,15 +2151,18 @@ async def _make_gate_scene(
 
     real_build = merge_queue.build_chain
 
-    async def _recording_build(git_ops_, queue_snapshot, head_merge_commit, **kw):
+    async def _recording_build(git_ops_, members, head_merge_commit, **kw):
         record = {
-            'queue_snapshot': tuple(queue_snapshot),
+            'members': tuple(members),
             'head_merge_commit': head_merge_commit, **kw,
         }
         scene.built.append(record)
-        record['result'] = await real_build(
-            git_ops_, queue_snapshot, head_merge_commit, **kw,
-        )
+        with pytest.MonkeyPatch.context() as build_mp:
+            spawned = count_git_spawns(build_mp)
+            record['result'] = await real_build(
+                git_ops_, members, head_merge_commit, **kw,
+            )
+            record['spawns'] = spawned()
         return record['result']
 
     monkeypatch.setattr(merge_queue, 'build_chain', _recording_build)
@@ -2154,17 +2188,93 @@ async def _make_gate_scene(
             'script has nowhere to be consumed on this arm'
         )
     elif not remote:
+        from orchestrator.verify import VerifyResult
+
         verdicts = list(script or [])
+        whole_tree_pass = VerifyResult(
+            passed=True, test_output='ok', lint_output='', type_output='',
+            summary='ok', category='',
+        )
 
         async def _oracle(_git_ops, _req, merge_wt, **kwargs):
             scene.posted.append({'merge_wt': merge_wt, **kwargs})
             passed = verdicts.pop(0) if verdicts else True
-            return None if passed else _fail_verify_result()
+            if not passed:
+                return _fail_verify_result()
+            if kwargs.get('on_result') is not None:
+                kwargs['on_result'](whole_tree_pass)
+            return None
 
         monkeypatch.setattr(
             'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', _oracle,
         )
     return scene
+
+
+_DEEP16_REMOTE_ROUND = pytest.mark.xdist_group('deep16-remote-round')
+
+#: build_chain's git spawns per link: the depth-16 remote build measured 78 for
+#: 15 links (5.2 each), so 10 lets a linear build pass and a quadratic one fail.
+_CHAIN_BUILD_SPAWNS_PER_LINK = 10
+
+
+@dataclasses.dataclass(frozen=True)
+class _Deep16RemoteRound:
+    """What one cap-32, 15-follower remote round on head 101 did, read at build time."""
+
+    links: tuple[tuple[str, str], ...]
+    truncated_at: str | None
+    truncated_reason: str | None
+    tip: str
+    lane_name: str | None
+    lane_warm: bool | None
+    build_ms: int | None
+    head_mc: str
+    built_members: tuple[tuple[str, ...], ...]
+    build_spawns: int
+    tip_descends_from_head_rc: int
+    lane_acquires: tuple[tuple, ...]
+    lane_releases: tuple[tuple, ...]
+    verify_rows: tuple[Mapping[str, Any], ...]
+    chain_build_timeout_secs: float
+
+
+async def _deep16_remote_round(scratch: Path, mp: pytest.MonkeyPatch) -> _Deep16RemoteRound:
+    """The depth-16 remote round TestDeepScaleBuild and TestRow11TimeoutMargin read."""
+    repo = seed_repo(scratch / 'repo', DEEP_SCENE_SEED)
+    await _add_recording_seed_to_repo(repo)
+    scene = await _make_gate_scene(
+        repo, scratch, mp,
+        chain_cap=32, n_followers=15, db_name='gate-deep16-remote.db', remote=True,
+    )
+    rec = await scene.round_(tag='scale', head_tid='101')
+    chain = rec['chain']
+    assert chain is not None, 'cap=32 with 16 queued items must chain'
+    rc, _o, _e = await _run(
+        ['git', 'merge-base', '--is-ancestor', rec['head_mc'], chain.tip], cwd=repo,
+    )
+    return _Deep16RemoteRound(
+        links=tuple(chain.links),
+        truncated_at=chain.truncated_at,
+        truncated_reason=chain.truncated_reason,
+        tip=chain.tip,
+        lane_name=None if chain.lane is None else chain.lane.name,
+        lane_warm=chain.lane_warm,
+        build_ms=chain.build_ms,
+        head_mc=rec['head_mc'],
+        built_members=tuple(tuple(r.task_id for r in b['members']) for b in scene.built),
+        build_spawns=sum(b['spawns'] for b in scene.built),
+        tip_descends_from_head_rc=rc,
+        lane_acquires=tuple(scene.lane_acquires),
+        lane_releases=tuple(scene.lane_releases),
+        verify_rows=tuple(frozen_record(row) for row in _verify_rows(scene.db_path)),
+        chain_build_timeout_secs=scene.config.merge_deep.chain_build_timeout_secs,
+    )
+
+
+@pytest_asyncio.fixture
+async def deep16_remote_round(tmp_path_factory: pytest.TempPathFactory) -> _Deep16RemoteRound:
+    return (await SHARED_SCENES.get(_deep16_remote_round, tmp_path_factory)).outcome
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2181,90 +2291,71 @@ async def _make_gate_scene(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@_DEEP16_REMOTE_ROUND
 class TestDeepScaleBuild:
     """A real 16-item chain at ``chain_cap=32`` — the PRD's stated maximum."""
 
     async def test_sixteen_queued_items_build_one_fifteen_link_chain(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
         """16 queued items at cap=32 → ONE chain of 15 links in ONE spec lane.
 
-        Every number here is a unit statement, and the units are the whole
-        hazard.  ``chain_items`` counts ITEMS IN THE TREE with the dispatching
-        item as #1, while ``build_chain`` counts ADDITIONAL LINKS BEYOND the
-        base it is handed — and the base IS the dispatching item's merge
-        commit.  ``_deep_chain_placement`` converts between them with
-        ``cap - 1`` / ``d - 1``, so a 16-item tree is a 15-link build driven by
-        ``cap=31, target_depth=15``.  Pinning the converted kwargs (rather than
-        only the resulting length) is what would catch a conversion that
-        silently landed on 16 links / 17 items — an off-by-one the PRD's
-        ``depth`` field already suffered once.
+        ``chain_items`` counts ITEMS IN THE TREE with the dispatching item as
+        #1, while ``build_chain`` is handed the members BEYOND the base — and
+        the base IS the dispatching item's merge commit.  So a 16-item tree is
+        a build handed exactly the 15 followers.  Pinning the members handed
+        over (rather than only the resulting length) is what would catch an
+        off-by-one that silently landed on 16 links / 17 items.
 
-        ``truncated_at is None`` is the other unit claim: a chain that stopped
-        because it reached its TARGET DEPTH is complete, not truncated;
-        ``truncated_at`` is reserved for the item that did not chain.
+        ``truncated_at is None``: a build that merged every member it was
+        given is complete, not truncated; ``truncated_at`` is reserved for the
+        member that did not chain.
         """
-        scene = await _make_gate_scene(
-            git_repo, tmp_path, monkeypatch,
-            chain_cap=32, n_followers=15, db_name='gate-scale-16.db',
-            remote=True,
-        )
-        rec = await scene.round_(tag='scale', head_tid='101')
-
-        chain = rec['chain']
-        assert chain is not None, 'cap=32 with 16 queued items must chain'
-        assert len(chain.links) == 15, (
+        round_ = deep16_remote_round
+        assert len(round_.links) == 15, (
             f'expected a 15-LINK chain (16 items incl. the head), got '
-            f'{len(chain.links)}: {[t for t, _ in chain.links]!r}'
+            f'{len(round_.links)}: {[t for t, _ in round_.links]!r}'
         )
-        assert chain.truncated_at is None, (
-            f'a DEPTH stop is not a truncation, but truncated_at is '
-            f'{chain.truncated_at!r} (reason {chain.truncated_reason!r})'
+        assert round_.truncated_at is None, (
+            f'every member merged, so nothing truncated, but truncated_at is '
+            f'{round_.truncated_at!r} (reason {round_.truncated_reason!r})'
         )
 
-        # ── the unit conversion, pinned at the build_chain boundary ──────────
-        assert len(scene.built) == 1, (
-            f'exactly one build for the round, got {len(scene.built)}'
+        # ── the members, pinned at the build_chain boundary ─────────────────
+        assert len(round_.built_members) == 1, (
+            f'exactly one build for the round, got {len(round_.built_members)}'
         )
-        assert scene.built[0]['cap'] == 15, (
-            f'the build is bounded by the chosen depth in LINK units (16 - 1), '
-            f'not by chain_cap; got {scene.built[0]["cap"]!r}'
-        )
-        assert scene.built[0]['target_depth'] == 15, (
-            f'target_depth must be converted to LINK units (16 - 1), got '
-            f'{scene.built[0]["target_depth"]!r}'
+        assert len(round_.built_members[0]) == 15, (
+            f'the build is handed the 15 members beyond the head; got '
+            f'{list(round_.built_members[0])!r}'
         )
 
         # ── the tip is a real descendant of the head's merge commit ──────────
-        assert chain.tip != rec['head_mc'], (
+        assert round_.tip != round_.head_mc, (
             'a 15-link chain whose tip equals its base built nothing'
         )
-        rc, _o, _e = await _run(
-            ['git', 'merge-base', '--is-ancestor', rec['head_mc'], chain.tip],
-            cwd=git_repo,
-        )
-        assert rc == 0, (
-            f'the chain tip {chain.tip[:8]} must descend from the head merge '
-            f'commit {rec["head_mc"][:8]}'
+        assert round_.tip_descends_from_head_rc == 0, (
+            f'the chain tip {round_.tip[:8]} must descend from the head merge '
+            f'commit {round_.head_mc[:8]}'
         )
 
         # ── ONE scratch lane for the whole build (PRD decision #1) ───────────
         # A remote lease's tip never reads a local target/, so the build takes
         # a plain ephemeral and no pooled _spec- lane (task 7721).
-        assert chain.lane is not None and chain.lane.name.startswith('_merge-'), (
-            f'a remote-lease build must use an ephemeral _merge- lane, got {chain.lane!r}'
+        assert round_.lane_name is not None and round_.lane_name.startswith('_merge-'), (
+            f'a remote-lease build must use an ephemeral _merge- lane, got {round_.lane_name!r}'
         )
-        assert chain.lane_warm is False
-        assert scene.lane_acquires == [], (
-            f'a remote-lease build claims no _spec- lane; got {scene.lane_acquires!r}'
+        assert round_.lane_warm is False
+        assert round_.lane_acquires == (), (
+            f'a remote-lease build claims no _spec- lane; got {list(round_.lane_acquires)!r}'
         )
-        assert len(scene.lane_releases) == 1, (
+        assert len(round_.lane_releases) == 1, (
             f'the chain lane is released EXACTLY once per build; got '
-            f'{scene.lane_releases!r}'
+            f'{list(round_.lane_releases)!r}'
         )
 
         # ── η1's reader sees a 16-item deep verify ───────────────────────────
-        verify_rows = _verify_rows(scene.db_path)
+        verify_rows = round_.verify_rows
         assert len(verify_rows) == 1, (
             f'ONE merge_verify paid for the whole 16-item tree, got '
             f'{len(verify_rows)}'
@@ -2291,8 +2382,9 @@ class TestDeepScaleBuild:
 #       verify are handed the SAME merge-verify cold budget; deep chaining
 #       does not silently reprice the verify in either direction.
 #   (b) MARGIN  — the build that produces that tree finishes inside its own
-#       (much smaller) deadline with orders of magnitude to spare, and stamps
-#       what it cost where η1's build-time reader can find it.
+#       (much smaller) deadline, pinned by its git spawns per link rather
+#       than by wall clock, and stamps what it cost where η1's build-time
+#       reader can find it.
 #   (c) CLEAN TIMEOUT — when a deep tip verify DOES time out, it degrades
 #       through the EXISTING timeout path and no new one: the loop-breaker
 #       counter advances, nothing lands, no blocked outcome is rendered for
@@ -2318,7 +2410,7 @@ class TestRow11TimeoutMargin:
         """(a) Every command in a 16-item tip verify gets the 7200 s cold budget.
 
         The resolution being pinned is
-        ``verify._resolve_verify_timeout``'s cascade **step 0**: with
+        ``verify_budget.resolve_verify_timeout``'s cascade **step 0**: with
         ``is_merge_verify=True`` (which ``run_scoped_verification`` also forces
         ``is_cold=True`` for, merge worktrees having no warm cargo cache and no
         ``.task/`` marker to detect one by) the merge-specific knob wins BEFORE
@@ -2391,7 +2483,7 @@ class TestRow11TimeoutMargin:
         fall back to the general cold budget) would be invisible to a test that
         only ever measured one depth.
 
-        Same scene, same config, one queued item — ``choose_depth`` sizes a
+        Same scene, same config, one queued item — the batch rule sizes a
         one-item queue at depth 1, so this is the ALWAYS-ON arm.
         """
         captured = _capture_verify_timeouts(monkeypatch)
@@ -2412,50 +2504,47 @@ class TestRow11TimeoutMargin:
             f'{sorted(set(captured))!r}'
         )
 
+    @_DEEP16_REMOTE_ROUND
     async def test_the_sixteen_item_build_finishes_far_inside_its_deadline(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
-        """(b) A real 15-link build costs milliseconds against the 1800 s deadline.
+        """(b) A real 15-link build does work linear in its depth, far inside the 1800 s deadline.
 
         ``merge_deep.chain_build_timeout_secs`` bounds the WHOLE build, and the build is a
         synchronous stall on the dispatch path — no other item can dispatch
-        while it runs — so the margin is the claim, not the wall clock.  The
-        assertion is deliberately an ORDER-OF-MAGNITUDE one (30 s against a
-        1800 s deadline, for a build the replay study measured at ~1–2 s per
-        6-chain): a tight bound here would be a flake generator on a loaded
-        box, while a loose one still catches the regression that matters — a
-        build that went superlinear in depth and started eating the deadline.
+        while it runs — so the margin is the claim.  The regression that eats
+        it is a build that went superlinear in depth, and that is pinned by
+        COUNTING the build's git spawns per link rather than by timing it:
+        wall clock on a loaded box measures the box, not the build.
 
         ``build_ms`` is stamped by the builder itself, so this is also the
         assertion that the stamp EXISTS on a real deep build rather than being
         dropped somewhere between the build and the ChainResult.
         """
-        scene = await _make_gate_scene(
-            git_repo, tmp_path, monkeypatch,
-            chain_cap=32, n_followers=15, db_name='gate-row11-margin.db',
-            remote=True,
+        round_ = deep16_remote_round
+        assert len(round_.links) == 15, (
+            f'expected a 15-link build, got {len(round_.links)}'
         )
-        rec = await scene.round_(tag='margin', head_tid='101')
-
-        chain = rec['chain']
-        assert chain is not None and len(chain.links) == 15, (
-            f'expected a 15-link build, got '
-            f'{None if chain is None else len(chain.links)}'
-        )
-        deadline = scene.config.merge_deep.chain_build_timeout_secs
+        deadline = round_.chain_build_timeout_secs
         assert deadline == 1800.0, f'the build deadline moved: {deadline!r}'
-        assert isinstance(chain.build_ms, int) and chain.build_ms > 0, (
+        assert isinstance(round_.build_ms, int) and round_.build_ms > 0, (
             f'a real build must stamp a positive integer build_ms, got '
-            f'{chain.build_ms!r}'
+            f'{round_.build_ms!r}'
         )
-        assert chain.build_ms < 30_000, (
-            f'a 15-link build took {chain.build_ms} ms against a '
-            f'{deadline} s deadline — the margin '
-            f'this row asserts is gone'
+        assert round_.build_spawns > 0, (
+            'the 15-link build counted NO git spawns, so the per-link bound below '
+            'checks nothing: the counting seam around build_chain has gone blind'
+        )
+        bound = len(round_.links) * _CHAIN_BUILD_SPAWNS_PER_LINK
+        assert round_.build_spawns <= bound, (
+            f'a 15-link build made {round_.build_spawns} git spawns: its per-link '
+            f'cost rose above {_CHAIN_BUILD_SPAWNS_PER_LINK} (bound {bound}). '
+            f'Re-measure it; superlinear growth in depth is the regression this guards'
         )
 
+    @_DEEP16_REMOTE_ROUND
     async def test_chain_build_ms_is_stamped_on_the_deep_row(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
         """(b) A deep verify stamps the stall it paid for, with the chain's own ms.
 
@@ -2473,13 +2562,7 @@ class TestRow11TimeoutMargin:
         the arms cannot coexist in one round (a round either chained or it did
         not) and because a failure should name WHICH half broke.
         """
-        deep = await _make_gate_scene(
-            git_repo, tmp_path, monkeypatch,
-            chain_cap=32, n_followers=15, db_name='gate-row11-stampd.db',
-            remote=True,
-        )
-        await deep.round_(tag='stamp16', head_tid='101')
-        deep_rows = _verify_rows(deep.db_path)
+        deep_rows = deep16_remote_round.verify_rows
         assert len(deep_rows) == 1, f'one row per verify, got {len(deep_rows)}'
         assert deep_rows[0]['chain_items'] == 16, (
             f'expected a 16-item row, got {deep_rows[0]["chain_items"]!r}'
@@ -2488,10 +2571,10 @@ class TestRow11TimeoutMargin:
             'a deep verify paid for a build and must stamp what it cost; row '
             f'is {deep_rows[0]!r}'
         )
-        assert deep_rows[0]['chain_build_ms'] == deep.rounds[0]['chain'].build_ms, (
+        assert deep_rows[0]['chain_build_ms'] == deep16_remote_round.build_ms, (
             f'the emitted stall stamp must be the ChainResult\'s own, not a '
             f're-derivation: row {deep_rows[0]["chain_build_ms"]!r} vs chain '
-            f'{deep.rounds[0]["chain"].build_ms!r}'
+            f'{deep16_remote_round.build_ms!r}'
         )
 
     async def test_a_one_item_verify_stamps_no_build_cost(
@@ -2638,12 +2721,12 @@ class TestRow11TimeoutMargin:
 # So the verdict here is CONTENT-KEYED: red iff the tree that actually ran
 # contains item 3's file.  Every number below is then a CONSEQUENCE of that
 # one fact plus the shipped policy, and the row's assertions cross-check each
-# sized round against ``chain_policy.choose_depth`` evaluated on the live queue
-# and on the window ``chain_policy.on_tip_result`` replays — so a walk that
-# happened to produce the right list for the wrong reason still fails.
+# sized round against the batch rule (``batch_rule.plan_batch``) evaluated on
+# the live queue at the scene's pinned rates — so a walk that happened to
+# produce the right list for the wrong reason still fails.
 #
 # THE MEASURED WALK (8 items, item 3 = task 103 genuinely red, cap=6 with the
-# one-row table [(0.0, 6)]).  A red
+# batch size pinned at six, B2).  A red
 # tip sends its owner and every link to an un-chained verify of its own tree
 # before any of them may be chained again (task 10617), and the pipeline
 # re-dispatches the requeued head first:
@@ -2671,7 +2754,12 @@ class TestRow11TimeoutMargin:
 # RED for the absence of ``_verdict_from_tree`` (step-08).
 # ═══════════════════════════════════════════════════════════════════════════
 
-_ROW3_BAD_TASK = '103'
+# The culprit is the red chain's LAST member: the links verify alone before
+# the requeued owner, in order, so 106 is the last of the red set to verify
+# alone and its block releases nobody. A culprit earlier in the set would make
+# the members after it new requests again (the release rule,
+# merge_lane/batch_state.py), and they would batch again (task 11051).
+_ROW3_BAD_TASK = '106'
 _ROW3_BAD_FILE = f'f{_ROW3_BAD_TASK}.txt'
 _ROW3_CAP = 6
 _ROW3_FOLLOWERS = 7
@@ -2722,7 +2810,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         """Drive the queue to rest, re-dispatching the head until it resolves.
 
         Returns the scene, the per-round 1-indexed queue length observed AT
-        DISPATCH (the input ``choose_depth`` was actually evaluated on),
+        DISPATCH (the input the batch rule was actually evaluated on),
         and the at-rest permit census taken before the first round.
 
         *after_round*, when given, is called with each round's record the
@@ -2788,28 +2876,24 @@ class TestRow3RedChainIsolatesTheBadItem:
 
           1. DEPTHS.  A member of a red chain that has not yet verified alone
              dispatches un-chained and is offered to no chain as a link; every
-             other round's depth is exactly
-             ``choose_depth(window_before, queue_len_at_dispatch, table)``.
-             Cross-checking against the pure policy — rather than against a
-             list of literals alone — is what distinguishes the mechanism from
-             "the fixture happened to produce these numbers".
+             other round's depth is exactly the batch rule's
+             (``batch_rule.plan_batch``) over the requests waiting at dispatch,
+             at the scene's pinned rates.  Cross-checking against the pure rule
+             — rather than against a list of literals alone — is what
+             distinguishes the mechanism from "the fixture happened to produce
+             these numbers".
           2. REASONS.  A marked member's round records no depth reason, and
-             every other round records exactly ``choose_depth``'s, over the
-             window ``on_tip_result`` folds from the sized rounds alone.
-          3. THE CLEAN MEMBERS LAND ALONE.  Items 1, 2, 4, 5 and 6 each land on
+             every other round records the rule's ``cost_rule`` reason; under
+             the B2 pin a red batch does not move it.
+          3. THE CLEAN MEMBERS LAND ALONE.  Items 1 to 5 each land on
              their own un-chained round, in order, one main commit each, and
              none carries ``landed_via_chain``.
-          4. THE CULPRIT BLOCKS, THEN DEEP RESUMES.  Item 3 fails its OWN
+          4. THE CULPRIT BLOCKS, THEN DEEP RESUMES.  Item 6 fails its OWN
              un-chained verify and blocks through the ordinary path; the two
              items the red chain never held then chain together and land.
         """
-        from orchestrator.merge_lane.chain_policy import (
-            ChainPolicyState,
-            TipVerdict,
-            choose_depth,
-            on_tip_result,
-        )
         from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_verify_facts import ChainDepthReason
 
         scene, queue_lens, _permits = await self._walk(
             git_repo, tmp_path, monkeypatch, db_name='gate-row3-walk.db',
@@ -2827,8 +2911,8 @@ class TestRow3RedChainIsolatesTheBadItem:
         assert depths == [6, None, None, None, None, None, None, 2], (
             f'the walk moved: {depths!r}'
         )
-        table = scene.config.merge_deep.depth_table
-        window = ChainPolicyState()
+        settings = scene.config.merge_evidence
+        rates = start_rates(settings)
         not_yet_alone: set[str] = set()
         predicted, predicted_reasons = [], []
         for rec, qlen in zip(rounds, queue_lens, strict=True):
@@ -2842,11 +2926,11 @@ class TestRow3RedChainIsolatesTheBadItem:
                 predicted.append(None)
                 predicted_reasons.append(None)
             else:
-                k, reason = choose_depth(window, qlen, table)
+                k = _rule_depth(settings, qlen)
                 predicted.append(None if k < 2 else k)
-                predicted_reasons.append(reason)
-                passed = rec['outcome'] is not None and rec['outcome'].status == 'done'
-                window = on_tip_result(window, 1 + len(links), passed)
+                predicted_reasons.append(
+                    ChainDepthReason.cost_rule(pass_estimate=1 - rates.defect_rate, queue_depth=qlen),
+                )
             not_yet_alone.discard(head)
             if rec['result'].status is InflightStatus.REQUEUED:
                 not_yet_alone |= {head, *links}
@@ -2864,17 +2948,13 @@ class TestRow3RedChainIsolatesTheBadItem:
         assert [r is not None for r in reasons] == [
             True, False, False, False, False, False, False, True,
         ], f'the sized rounds moved: {reasons!r}'
-        assert window.recent == (TipVerdict(6, False), TipVerdict(2, True)), (
-            "no member's solo verdict fed the pass estimate"
-        )
-        assert reasons[-1].basis is ChainDepthBasis.PASS_ESTIMATE
-        assert reasons[-1].pass_estimate == 0.0, 'the red six-item tip alone'
+        assert reasons[-1].pass_estimate == 1.0, 'the B2 pin: a red batch does not move the rates'
 
         # ── 3. the clean members land alone, unchained ──────────────────────
         alone_landings = [
             r for r in rounds if r['advanced'] and r['chain'] is None
         ]
-        clean_members = ['101', '102', '104', '105', '106']
+        clean_members = ['101', '102', '103', '104', '105']
         assert [r['req'].task_id for r in alone_landings] == clean_members, (
             f'expected the clean members to land on their own rounds; got '
             f'{[(r["req"].task_id, r["round"]) for r in alone_landings]!r}'
@@ -2902,11 +2982,11 @@ class TestRow3RedChainIsolatesTheBadItem:
             )
 
         # ── 4. the culprit blocks, then deep resumes ─────────────────────────
-        blocking = rounds[3]
+        blocking = rounds[6]
         assert blocking['req'].task_id == _ROW3_BAD_TASK
         assert blocking['chain'] is None, (
             'the culprit must be isolated by its OWN un-chained verify, but '
-            f'round 4 dispatched a chain of {1 + len(blocking["chain"].links)} items'
+            f'round 7 dispatched a chain of {1 + len(blocking["chain"].links)} items'
         )
         assert blocking['outcome'] is not None
         assert blocking['outcome'].status == 'blocked', (
@@ -2955,7 +3035,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         residue at all, so the whole-registry surfaces the mid-run checkpoints
         cannot assert are asserted here exactly once.
         """
-        innocents = ('104', '105', '106')
+        innocents = ('103', '104', '105')
         streams: list[dict[str, list[str]]] = []
 
         def _snapshot(scene: _GateScene, _rec: dict) -> None:
@@ -2974,7 +3054,7 @@ class TestRow3RedChainIsolatesTheBadItem:
             for tid, _sha in rec['chain'].links
         }
         assert set(innocents) <= chained_at_least_once, (
-            f'the claim is vacuous unless 104-106 were really chained behind '
+            f'the claim is vacuous unless 103-105 were really chained with '
             f'the red item; chains held {sorted(chained_at_least_once)!r}'
         )
 
@@ -3030,7 +3110,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         produces a plausible-looking walk too.  Keyed on an absent file
         the very first round must chain all six items, pass, and land the whole
         prefix, so the redness in the row above is demonstrably caused by
-        item 3's content and by nothing else in the fixture.
+        item 6's content and by nothing else in the fixture.
         """
         scene = await _make_gate_scene(
             git_repo, tmp_path, monkeypatch,
@@ -3152,12 +3232,6 @@ class TestRow8DeepFailsNeverFeedTheThrashLadder:
         the depths really were deep, no outcome was rendered, no durable row
         was written, no future resolved, and no request moved in its lane.
         """
-        from orchestrator.merge_lane.chain_policy import (
-            ChainPolicyState,
-            choose_depth,
-            on_tip_result,
-        )
-
         scene = await self._pair(
             git_repo, tmp_path, monkeypatch, db_name='gate-row8-pair.db',
         )
@@ -3169,15 +3243,12 @@ class TestRow8DeepFailsNeverFeedTheThrashLadder:
         assert set(first_links).isdisjoint(second_links), (
             f'round 2 chained a member of round 1\'s red chain: {second_links!r}'
         )
-        table = scene.config.merge_deep.depth_table
-        first, _ = choose_depth(ChainPolicyState(), 1 + _ROW8_FOLLOWERS, table)
-        second, _ = choose_depth(
-            on_tip_result(ChainPolicyState(), first, False),
-            1 + _ROW8_FOLLOWERS - len(first_links), table,
-        )
+        settings = scene.config.merge_evidence
+        first = _rule_depth(settings, 1 + _ROW8_FOLLOWERS)
+        second = _rule_depth(settings, 1 + _ROW8_FOLLOWERS - len(first_links))
         expected = [first, second]
         assert scene.depths == expected, (
-            f'the pair must chain at the policy-selected depths {expected!r}; '
+            f'the pair must chain at the rule-selected depths {expected!r}; '
             f'got {scene.depths!r}'
         )
         assert all(d is not None and d >= 4 for d in scene.depths), (
@@ -3588,6 +3659,12 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # (task 5411), which the live yaml turns on.  Its decision records a
 # ``merge_gate_resolution`` row the pre-PRD golden predates, so the row turns
 # the gate OFF too.
+#
+# One row the golden carries that is NOT about the deep path either:
+# ``merge_observation`` (task 11049, plans/merge-pool-batches-prd.md §6.2), the
+# one row every verdict of a dispatched entry writes, on every path and with no
+# switch.  It sits after ``merge_verify`` in each round on both arms, so it
+# moves nothing the kill switch is asserted by.
 # ═══════════════════════════════════════════════════════════════════════════
 
 _ROW7_FOLLOWERS = 7
@@ -3612,7 +3689,8 @@ _ROW7_GOLDEN: list[dict] = [
         'chain_build_ms': None,          # ...and none was costed for the reader
         'chain_items': 1,                # η1 sees a ONE-item verify
         'events': [
-            'merge_queued', 'merge_verify', 'merge_attempt', 'merge_finalized',
+            'merge_queued', 'merge_verify', 'merge_observation', 'merge_attempt',
+            'merge_finalized',
         ],
         'chain_depth_reason': None,      # the policy was never asked
         'landed_via_chain': None,        # landed by advance_main, not by a walk
@@ -3638,7 +3716,7 @@ _ROW7_GOLDEN: list[dict] = [
         'chain': None,
         'chain_build_ms': None,
         'chain_items': 1,
-        'events': ['merge_queued', 'merge_verify', 'merge_finalized'],
+        'events': ['merge_queued', 'merge_verify', 'merge_observation', 'merge_finalized'],
         'chain_depth_reason': None,      # THE round the policy would size, if deep
         'landed_via_chain': None,
         'main_moved': False,
@@ -3658,7 +3736,8 @@ _ROW7_GOLDEN: list[dict] = [
         'chain_build_ms': None,
         'chain_items': 1,
         'events': [
-            'merge_queued', 'merge_verify', 'merge_attempt', 'merge_finalized',
+            'merge_queued', 'merge_verify', 'merge_observation', 'merge_attempt',
+            'merge_finalized',
         ],
         'chain_depth_reason': None,      # the red round left NOTHING behind
         'landed_via_chain': None,
@@ -3832,10 +3911,9 @@ class TestRow7KillSwitchByteIdentity:
             f'{transcript[1]["events"]!r}'
         )
         reason = transcript[1]['chain_depth_reason']
-        assert reason is not None and reason['basis'] == 'pass_estimate', (
-            f'the policy must have sized the red deep round off the window '
-            f'round 1 fed (this is exactly what the golden proves cap=0 never '
-            f'does); got {reason!r}'
+        assert reason is not None and reason['basis'] == 'cost_rule', (
+            f'the batch rule must have sized the red deep round (this is '
+            f'exactly what the golden proves cap=0 never does); got {reason!r}'
         )
 
 
@@ -4104,8 +4182,8 @@ class TestBoundaryRowsComposed:
         assert resumed['chain'] is not None
         assert [tid for tid, _mc in resumed['chain'].links] == never_chained[1:]
         reason = resumed['dispatch_facts'].chain_depth_reason
-        assert (reason.basis, reason.pass_estimate) == (ChainDepthBasis.PASS_ESTIMATE, 0.0), (
-            'the window holds the red four-item tip alone'
+        assert (reason.basis, reason.pass_estimate) == (ChainDepthBasis.COST_RULE, 1.0), (
+            'under the B2 pin a red batch does not move the size'
         )
         for tid in never_chained:
             assert scene.reqs[tid].result.result().landed_via_chain == 1
@@ -4129,9 +4207,10 @@ class TestBoundaryRowsComposed:
         Composed rather than cloned: this runs the head through a REAL
         ``_finalize_inflight`` inside a scene that also has a queue, a permit
         census and a lane pool — the upstream owner stops at
-        ``_run_inflight_verify`` — and it pins the head's landing as an
-        ORDINARY advance (``landed_via_chain`` absent), which is what keeps the
-        canary's ratio honest.
+        ``_run_inflight_verify`` — and it pins the head's landing as part of
+        the tip verify's yield: stamped ``landed_via_chain`` and naming the
+        tip's verdict, because the tip's verify is the only one it landed on
+        (task 7810).
         """
         from orchestrator.merge_lane.types import InflightVerifyResult, MergeOutcome
 
@@ -4188,13 +4267,19 @@ class TestBoundaryRowsComposed:
             f'{len(scene.posted)}'
         )
 
-        # ── the head landed by the ORDINARY advance, not by the walk ────────
+        # ── the head landed on the tip's verdict, so it is the tip's yield ──
         by_branch = {row['branch']: row for row in _finalized_rows(scene.db_path)}
-        assert by_branch['100']['landed_via_chain'] is None, (
-            f'the head carries no chain of its own — stamping it would inflate '
-            f"the canary's ratio by one every deep round; got "
-            f'{by_branch["100"]["landed_via_chain"]!r}'
+        tips_vouch = (scene.reqs['101'].request_id, chain.tip, rec['lease_name'])
+        head_row = by_branch['100']
+        assert head_row['landed_via_chain'] == 1, (
+            f'the adopted head landed on the tip\'s deep verify, its own verdict '
+            f'declined, so it counts toward that verify\'s yield; got '
+            f'{head_row["landed_via_chain"]!r}'
         )
+        assert (
+            head_row['vouching_request_id'], head_row['vouching_merge_sha'],
+            head_row['vouching_host'],
+        ) == tips_vouch, f'the head must name the tip\'s verdict; got {head_row!r}'
         for tid in ('101', *[t for t, _mc in chain.links]):
             assert by_branch[tid]['landed_via_chain'] == 1
 
@@ -4206,7 +4291,7 @@ class TestBoundaryRowsComposed:
         # arrived.  There is no in-flight verify to cancel, no lease to
         # reclaim early, and no worktree to re-publish — the entry's lease and
         # worktree stay on ``_finalize_inflight``'s ORDINARY release path.
-        # What still happens is the part the row is about: ``chain_adopted``
+        # What still happens is the part the row is about: ``vouch``
         # is set BEFORE that branch, so the red verdict is DECLINED either way.
         #
         # The other arm — a head still verifying when the tip passes, which
@@ -4216,7 +4301,7 @@ class TestBoundaryRowsComposed:
         # them is not a convenience: one scene has ONE head, so a single test
         # cannot state both, and asserting the live-head chokepoint here would
         # be asserting a branch this scene provably does not enter.
-        assert head_entry.chain_adopted is True, (
+        assert head_entry.lands_on_vouch is True, (
             'the tip must DECLINE the head\'s red verdict — that flag is set '
             'before the done/not-done split, so it holds on both arms'
         )
@@ -4569,8 +4654,8 @@ class TestRow4ConflictTruncatesSilently:
         as a permit or lane violation).  And the round's ``chain_depth_reason``
         is still the policy's own: it sized the chain, the build truncated it.
         """
-        from orchestrator.merge_lane.chain_policy import ChainPolicyState, choose_depth
         from orchestrator.merge_lane.types import ItemLifecycleState
+        from orchestrator.merge_verify_facts import ChainDepthReason
 
         followers = list(_gate_followers(3))
         scene = await _make_gate_scene(
@@ -4614,25 +4699,23 @@ class TestRow4ConflictTruncatesSilently:
         )
 
         # ── NO SKIP-AHEAD: the clean items were offered and refused ─────────
-        assert [r.task_id for r in built['queue_snapshot']] == followers, (
-            f'the build must be offered the whole snapshot, or "it did not '
+        assert [r.task_id for r in built['members']] == followers, (
+            f'the build must be offered every follower, or "it did not '
             f'skip ahead" is unfalsifiable; got '
-            f'{[r.task_id for r in built["queue_snapshot"]]!r}'
+            f'{[r.task_id for r in built["members"]]!r}'
         )
-        target, reason = choose_depth(
-            ChainPolicyState(), 1 + len(followers), scene.config.merge_deep.depth_table,
-        )
+        settings = scene.config.merge_evidence
+        rates = start_rates(settings)
+        target = _rule_depth(settings, 1 + len(followers))
         assert target >= 2, (
-            'the policy must want a chain here, or the truncation below is '
+            'the rule must want a chain here, or the truncation below is '
             'not what declined the round'
         )
-        assert rec['dispatch_facts'].chain_depth_reason == reason, (
-            'the declined round still records why the policy sized it'
-        )
-        assert (built['cap'], built['target_depth']) == (target - 1, target - 1), (
-            f'the build is bounded by the policy function\'s own depth, '
-            f'converted from ITEMS to LINKS-BEYOND-THE-BASE; got '
-            f'{(built["cap"], built["target_depth"])!r}'
+        assert rec['dispatch_facts'].chain_depth_reason == ChainDepthReason.cost_rule(
+            pass_estimate=1 - rates.defect_rate, queue_depth=1 + len(followers),
+        ), 'the declined round still records why the rule sized it'
+        assert len(built['members']) == target - 1, (
+            'the build is handed the members the rule batched behind item 1'
         )
 
         # ── item 1 lands by the ORDINARY adjacent path ──────────────────────
@@ -4968,18 +5051,20 @@ class TestDeepGateCapstone:
         )
         _conserved(r9)
 
-        # ── R10: hot-reload the table 6 -> 32, then a twelve-item chain that
-        #    truncates ────────────────────────────────────────────────────────
+        # ── R10: hot-reload the cap and batch size 6 -> 32, then a twelve-item
+        #    chain that truncates ───────────────────────────────────────────────
         reload_result = scene.reload_cap(_CAPSTONE_RELOADED_CAP)
         assert reload_result['reloaded'] is True, f'apply_reload refused: {reload_result!r}'
         assert 'merge_deep.chain_cap' in reload_result['applied'], (
             f'chain_cap must be a GREEN-tier leaf; got {reload_result!r}'
         )
-        assert 'merge_deep.depth_table' in reload_result['applied'], (
-            f'the deeper chain below comes from the table, not from the cap, so '
-            f'depth_table must be a GREEN-tier leaf too; got {reload_result!r}'
+        assert {'merge_evidence.max_fresh', 'merge_evidence.max_total'} <= set(
+            reload_result['applied'],
+        ), (
+            f'the deeper chain below comes from the batch caps, not from the '
+            f'cap, so they must be GREEN-tier leaves too; got {reload_result!r}'
         )
-        assert scene.config.merge_deep.depth_table == [(0.0, _CAPSTONE_RELOADED_CAP)]
+        assert scene.config.merge_evidence.max_fresh == _CAPSTONE_RELOADED_CAP
         assert reload_result['restart_required'] == {}, (
             f'no restart may be required for a green-tier leaf; got '
             f'{reload_result!r}'

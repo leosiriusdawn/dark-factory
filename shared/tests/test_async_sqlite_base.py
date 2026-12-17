@@ -6,7 +6,13 @@ import asyncio
 import sqlite3
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    closing,
+    contextmanager,
+    suppress,
+)
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,6 +28,9 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+from shared.durability import Durability, use_durability
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Step-1: apply_wal_pragmas
@@ -123,37 +132,48 @@ class TestApplyWalPragmas:
 # ---------------------------------------------------------------------------
 
 
+_HELPER_PRAGMAS = ('journal_mode', 'busy_timeout', 'synchronous', 'wal_autocheckpoint', 'journal_size_limit')
+
+_FULL_READBACK = {
+    'journal_mode': 'wal',
+    'busy_timeout': 12345,
+    'synchronous': 2,  # FULL
+    'wal_autocheckpoint': 100,
+    'journal_size_limit': 67108864,
+}
+
+
+async def _configured_readback(db_path: Path) -> dict[str, object]:
+    """Every pragma the helper sets, read back from the one connection it configured.
+
+    busy_timeout_ms=12345 tells the configured value from any SQLite default
+    (5000 is a plausible default; 12345 is not).
+    """
+    readback: dict[str, object] = {}
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await apply_full_durability_pragmas(conn, busy_timeout_ms=12345)
+        for name in _HELPER_PRAGMAS:
+            async with conn.execute(f'PRAGMA {name}') as cur:
+                row = await cur.fetchone()
+            assert row is not None
+            readback[name] = row[0]
+    return readback
+
+
 @pytest.mark.asyncio
 class TestApplyFullDurabilityPragmas:
     """apply_full_durability_pragmas delegates to apply_wal_pragmas and adds the
     synchronous/wal_autocheckpoint/journal_size_limit triad."""
 
     async def test_applies_full_pragma_triad(self, tmp_path: Path):
-        """A single call sets journal_mode, busy_timeout, synchronous, wal_autocheckpoint,
-        and journal_size_limit — all five PRAGMAs in one connection open.
+        assert await _configured_readback(tmp_path / 'test.db') == _FULL_READBACK
 
-        Uses busy_timeout_ms=12345 so we can distinguish the configured value
-        from any SQLite default (5000 is a plausible default; 12345 is not).
-        """
+    async def test_applies_the_scratch_triad_when_scratch_is_selected(self, tmp_path: Path):
+        """Under SCRATCH only synchronous changes (0 == OFF), and the selection ends with its block."""
         db_path = tmp_path / 'test.db'
-        async with aiosqlite.connect(str(db_path)) as conn:
-            await apply_full_durability_pragmas(conn, busy_timeout_ms=12345)
-            async with conn.execute('PRAGMA journal_mode') as cur:
-                journal_row = await cur.fetchone()
-            async with conn.execute('PRAGMA busy_timeout') as cur:
-                timeout_row = await cur.fetchone()
-            async with conn.execute('PRAGMA synchronous') as cur:
-                sync_row = await cur.fetchone()
-            async with conn.execute('PRAGMA wal_autocheckpoint') as cur:
-                checkpoint_row = await cur.fetchone()
-            async with conn.execute('PRAGMA journal_size_limit') as cur:
-                size_row = await cur.fetchone()
-
-        assert journal_row is not None and journal_row[0] == 'wal'
-        assert timeout_row is not None and timeout_row[0] == 12345
-        assert sync_row is not None and sync_row[0] == 2  # 2 == FULL
-        assert checkpoint_row is not None and checkpoint_row[0] == 100
-        assert size_row is not None and size_row[0] == 67108864
+        with use_durability(Durability.SCRATCH):
+            assert await _configured_readback(db_path) == {**_FULL_READBACK, 'synchronous': 0}
+        assert await _configured_readback(db_path) == _FULL_READBACK
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +192,11 @@ class _SimpleStore(AsyncSqliteBase):
     @property
     def _schema(self) -> str:
         return _SIMPLE_SCHEMA
+
+
+class _StatementStore(_SimpleStore):
+    async def insert_without_commit(self, name: str) -> None:
+        await self._require_conn().execute('INSERT INTO items (name) VALUES (?)', (name,))
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +230,32 @@ class TestAsyncSqliteBaseInit:
         """AsyncSqliteBase is abstract; instantiating without _schema raises TypeError."""
         with pytest.raises(TypeError):
             AsyncSqliteBase(tmp_path / 'store.db')  # type: ignore[abstract]
+
+
+@pytest.mark.asyncio
+class TestAutocommitMode:
+    """autocommit=True commits every statement by itself; the default mode holds it."""
+
+    async def test_an_autocommit_store_commits_each_statement_by_itself(
+        self, tmp_path: Path
+    ) -> None:
+        db = tmp_path / 'store.db'
+        async with _StatementStore(db, autocommit=True) as store:
+            await store.insert_without_commit('x')
+            with closing(sqlite3.connect(db, timeout=0)) as other:
+                assert other.execute('SELECT name FROM items').fetchall() == [('x',)]
+                other.execute("INSERT INTO items (name) VALUES ('y')")
+                other.commit()
+                assert other.execute('SELECT COUNT(*) FROM items').fetchone() == (2,)
+
+    async def test_the_default_store_holds_a_statement_until_commit(
+        self, tmp_path: Path
+    ) -> None:
+        db = tmp_path / 'store.db'
+        async with _StatementStore(db) as store:
+            await store.insert_without_commit('x')
+            with closing(sqlite3.connect(db, timeout=0)) as other:
+                assert other.execute('SELECT COUNT(*) FROM items').fetchone() == (0,)
 
 
 # ---------------------------------------------------------------------------

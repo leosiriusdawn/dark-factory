@@ -11,7 +11,7 @@ import dataclasses
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
     from shared.usage_gate import UsageGate
 
+    from orchestrator.workflow import FailedInvocation
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
@@ -42,7 +44,7 @@ _EVAL_HARNESS_PROJECT = 'dark_factory'
 """The eval harness is dark-factory's instrument, so its LLM calls are
 dark-factory sessions whichever repository's fixture they grade. It names the
 same project as dark-factory-orchestrator.yaml's ``fused_memory.project_id``,
-which nothing derives:
+derived from the operational project_root's basename:
 orchestrator/tests/test_eval_spawn_identity.py::test_eval_calls_file_under_the_operational_project_id
 checks it."""
 
@@ -55,6 +57,9 @@ class MeasurementStage(StrEnum):
     ASSESSOR = 'assessor'
     SYNTHESIZER = 'synthesizer'
     LABEL_PROPOSER = 'label_proposer'
+    WORKFLOW = 'workflow'
+    LANDED_TEST_ADAPTER = 'landed_test_adapter'
+    LANDED_TEST_AUDITOR = 'landed_test_auditor'
 
 
 def _eval_role(stage: MeasurementStage) -> str:
@@ -209,6 +214,21 @@ def classify_unmeasured(
     return Unmeasured(
         stage, cause, reason, cost_usd=coerce_cost_usd(result.cost_usd),
     )
+
+
+def workflow_invocation_errors(
+    failures: Iterable[FailedInvocation],
+) -> list[UnmeasuredRecord]:
+    """One record per failed workflow invocation the transport layer refused, in
+    dispatch order; an ordinary content failure yields none."""
+    records: list[UnmeasuredRecord] = []
+    for f in failures:
+        u = classify_unmeasured(f.result, stage=MeasurementStage.WORKFLOW, backend=f.backend)
+        if u is not None:
+            records.append(
+                dataclasses.replace(u, reason=clip_reason(f'{f.role}: {u.reason}')).to_record()
+            )
+    return records
 
 
 def _transport_refusal(

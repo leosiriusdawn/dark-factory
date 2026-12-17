@@ -75,7 +75,8 @@ from shared.scheduler_state import RequeueCooldown
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import RequeueRecord, TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -174,6 +175,7 @@ class Phase2Ledger:
     status_writes: Mapping[str, tuple[str, ...]]
     final_status: Mapping[str, str]
     escalations_by_task: Mapping[str, tuple[Escalation, ...]]
+    escalations_dir: Path
 
     def dispatches_of(self, task_id: str) -> tuple[Phase2Dispatch, ...]:
         return tuple(d for d in self.dispatches if d.task_id == task_id)
@@ -439,4 +441,5 @@ class _Simulation:
             status_writes=self.store.writes(),
             final_status=self.store.statuses(),
             escalations_by_task={tid: tuple(self.queue.get_by_task(tid)) for tid in self.cast.all_ids},
+            escalations_dir=self.queue.queue_dir,
         )

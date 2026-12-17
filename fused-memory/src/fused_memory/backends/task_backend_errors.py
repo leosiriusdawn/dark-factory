@@ -6,7 +6,8 @@ exception type without depending on the legacy Taskmaster MCP wrapper.
 
 The two adapter-level codes are kept here so callers and tests that
 ``raise TaskmasterError(TASKMASTER_TOOL_ERROR, ...)`` keep their wire
-contract intact across the cutover.
+contract intact across the cutover. ``INVALID_TASK_ID`` is the backend code
+for a malformed task id, recognised by :func:`is_invalid_task_id`.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, ClassVar
 
+from shared.cancel_dispositions import CANCEL_REASON_KEY, CancelReasonRefusalCode
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, StampViolation
 from shared.followup_items import (
     FOLLOWUP_ITEMS_METADATA_KEY,
@@ -21,10 +23,12 @@ from shared.followup_items import (
     MAX_FOLLOWUP_ITEMS,
     FollowupBundleInvalid,
 )
+from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.task_deferral import DeferralRefusalCode
 
 TASKMASTER_TOOL_ERROR: str = 'TASKMASTER_TOOL_ERROR'
 TASKMASTER_UNAVAILABLE: str = 'TASKMASTER_UNAVAILABLE'
+INVALID_TASK_ID: str = 'INVALID_TASK_ID'
 
 
 class TaskmasterError(Exception):
@@ -42,6 +46,11 @@ class TaskmasterError(Exception):
         self.code = code
         self.message = message
         self.raw = raw
+
+
+def is_invalid_task_id(exc: BaseException) -> bool:
+    """Return True when *exc* rejects a malformed task id (code ``INVALID_TASK_ID``)."""
+    return isinstance(exc, TaskmasterError) and exc.code == INVALID_TASK_ID
 
 
 class DuplicateCandidateKeyError(TaskmasterError):
@@ -315,6 +324,71 @@ class DeferralWriteAuthorityError(TaskmasterError):
             'task_id': self.task_id,
             'path': self.path,
             'hint': _DEFERRAL_WRITE_AUTHORITY_HINT,
+        }
+
+
+_CANCEL_REASON_WRITE_AUTHORITY_HINT = (
+    "Only set_task_status/commit_planning entering status='cancelled' write metadata.cancel_reason, "
+    'and only leaving cancelled clears it; update_task and submit_task may not add, alter or '
+    'remove it (an unchanged echo of the stored value is accepted). A pre-gate cancelled row '
+    'gets its legacy record from scripts/migrate_cancel_reasons.py through the '
+    'stamp_legacy_cancel_reason seam. See docs/task-authoring.md §9.'
+)
+
+
+class CancelReasonWriteAuthorityError(TaskmasterError):
+    """Raised when a metadata writer would add, alter or remove ``metadata.cancel_reason``.
+
+    The status write is the record's only writer (task 14074; plans/cancel-with-children-prd.md,
+    the task-8264 amendment). Call :meth:`to_error_dict` for the wire shape.
+    """
+
+    def __init__(self, task_id: str | None) -> None:
+        self.task_id = task_id
+        super().__init__('TASKMASTER_TOOL_ERROR', _CANCEL_REASON_WRITE_AUTHORITY_HINT)
+
+    def to_error_dict(self) -> dict[str, Any]:
+        code = CancelReasonRefusalCode.WRITE_AUTHORITY
+        return {
+            'success': False,
+            'error': code.value,
+            'error_type': code.error_type,
+            'task_id': self.task_id,
+            'path': f'metadata.{CANCEL_REASON_KEY}',
+            'hint': _CANCEL_REASON_WRITE_AUTHORITY_HINT,
+        }
+
+
+_LEGACY_CANCEL_REASON_REFUSED_HINT = (
+    'Nothing was written: stamp_legacy_cancel_reason stamps a legacy record only on a '
+    'cancelled row with readable metadata and no reason record. See docs/task-authoring.md §9.'
+)
+
+
+class LegacyCancelReasonRefusedError(TaskmasterError):
+    """Raised when the legacy cancel_reason restamp seam refuses a row.
+
+    ``reason`` names why; ``status`` is the row's status when it is not cancelled. Call
+    :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
+    """
+
+    ERROR: ClassVar[str] = 'legacy_cancel_reason_refused'
+
+    def __init__(self, task_id: str, reason: LegacyRestampRefusal, status: str | None = None) -> None:
+        self.task_id = task_id
+        self.reason = reason
+        self.status = status
+        super().__init__('TASKMASTER_TOOL_ERROR', f'{self.ERROR} {reason.value}: task {task_id}')
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            'success': False,
+            'error': self.ERROR,
+            'error_type': type(self).__name__,
+            'task_id': self.task_id,
+            'reason_code': self.reason.value,
+            'status': self.status,
+            'hint': _LEGACY_CANCEL_REASON_REFUSED_HINT,
         }
 
 
@@ -625,6 +699,7 @@ class NoFieldsToUpdateError(TaskmasterError):
 __all__ = [
     'TASKMASTER_TOOL_ERROR',
     'TASKMASTER_UNAVAILABLE',
+    'INVALID_TASK_ID',
     'DuplicateCandidateKeyError',
     'LeakedEnvelopeMarkupError',
     'TaskmasterError',
@@ -633,6 +708,8 @@ __all__ = [
     'DoneProvenanceWriteAuthorityError',
     'DefectRecordsWriteAuthorityError',
     'DeferralWriteAuthorityError',
+    'CancelReasonWriteAuthorityError',
+    'LegacyCancelReasonRefusedError',
     'DeclaredScopeWriteAuthorityError',
     'FollowupItemsRefusedError',
     'DependencyCycle',
@@ -643,4 +720,5 @@ __all__ = [
     'status_via_update_task_error',
     'done_provenance_via_update_task_error',
     'metadata_not_an_object_error',
+    'is_invalid_task_id',
 ]

@@ -28,36 +28,6 @@ from orchestrator.fm_retry import fm_retry_backoffs, is_fm_null_sentinel
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# MCP startup-timeout constant and helper (bounded drop-on-fail)
-# ---------------------------------------------------------------------------
-
-# Generous for the prebuilt pinned stdio launcher (starts in <1s) and
-# already-running HTTP MCPs (connect near-instantly), yet ~40x faster than
-# the 1200s SIGTERM wall for a hung/incompatible server.
-# The Claude Code CLI drops any MCP server that doesn't become ready within
-# MCP_TIMEOUT ms; the agent still reaches turn 1 with that server absent.
-MCP_STARTUP_TIMEOUT_MS: str = '30000'
-
-
-def apply_mcp_startup_env(
-    env_overrides: dict[str, str] | None,
-) -> dict[str, str]:
-    """Return a copy of *env_overrides* with MCP_TIMEOUT set as a default.
-
-    Injects the Claude Code CLI MCP-server startup-timeout env var so that a
-    slow, hung, or incompatible stdio MCP is dropped within a bounded time and
-    the agent still reaches turn 1 — instead of hanging to the 1200s SIGTERM
-    wall (the 0-turn MCP-startup wedge, reify esc-4415-232).
-
-    Uses ``setdefault`` so an explicit caller value wins (e.g. a test or
-    per-invocation override that passes ``{'MCP_TIMEOUT': '5000'}``).
-    """
-    merged: dict[str, str] = dict(env_overrides or {})
-    merged.setdefault('MCP_TIMEOUT', MCP_STARTUP_TIMEOUT_MS)
-    return merged
-
-
-# ---------------------------------------------------------------------------
 # plan-tools stdio MCP launch contract (single source of truth)
 # ---------------------------------------------------------------------------
 
@@ -192,6 +162,7 @@ def plan_tools_mcp_server(
     task_root: Path | None = None,
     granted_tools: Iterable[str] = (),
     caller_role: str | None = None,
+    markup_outbox: bool = False,
 ) -> dict:
     """Return a stdio MCP server config dict for the plan-tools server.
 
@@ -221,8 +192,9 @@ def plan_tools_mcp_server(
     The fallback preserves task 1775's ``TestPlanToolsLaunchFastStart``
     regression tests and serves any caller that cannot supply an interpreter.
 
-    Task 1771's ``MCP_TIMEOUT`` backstop (``apply_mcp_startup_env``) is
-    retained as defense-in-depth for both paths.
+    Task 1771's ``MCP_TIMEOUT`` backstop
+    (``orchestrator/src/orchestrator/mcp_connect_limit.py::apply_mcp_startup_env``)
+    is retained as defense-in-depth for both paths.
 
     Implementation note (task 2482 amendment): delegates to the shared
     ``_stdio_mcp_server`` helper — also used by ``verdict_tools_mcp_server``
@@ -252,6 +224,10 @@ def plan_tools_mcp_server(
         caller_role: The role the launched server serves, emitted as
             ``--caller-role <role>`` after the grants. Attribution on markup
             records only (task 5055); ``None`` (default) emits no flag.
+        markup_outbox: Emit ``--markup-outbox`` after the caller role, so the
+            server spools its markup escalation records under the task root
+            rather than filing them. For a sandboxed invocation, whose server
+            cannot write the main checkout's escalation queue (task 7927).
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
@@ -263,6 +239,7 @@ def plan_tools_mcp_server(
             '--grants-enforced',
             *(token for name in sorted(set(granted_tools)) for token in ('--grant', name)),
             *(() if caller_role is None else ('--caller-role', caller_role)),
+            *(('--markup-outbox',) if markup_outbox else ()),
         ),
     )
 
@@ -274,6 +251,7 @@ def verdict_tools_mcp_server(
     python_executable: str | None = None,
     meta_root: Path | None = None,
     task_root: Path | None = None,
+    markup_outbox: bool = False,
 ) -> dict:
     """Return a stdio MCP server config dict for the verdict-tools server.
 
@@ -297,8 +275,9 @@ def verdict_tools_mcp_server(
     ``plan_tools_mcp_server`` — suppressing FastMCP 3.x's startup banner and
     its synchronous PyPI update-check so the stdio server makes no network
     call before serving (task 2942).  ``MCP_TIMEOUT`` is still injected
-    process-wide for every claude subprocess by ``apply_mcp_startup_env``
-    (invoke.py) and inherited by all stdio MCP servers it spawns; the CLI
+    process-wide for every claude subprocess by
+    ``orchestrator/src/orchestrator/mcp_connect_limit.py::apply_mcp_startup_env``
+    (called from invoke.py) and inherited by all stdio MCP servers it spawns; the CLI
     merges (does not replace) this per-server ``env`` into that inherited
     environment, so both coexist.
 
@@ -329,6 +308,10 @@ def verdict_tools_mcp_server(
             the same relocated artifacts root as the orchestrator. When
             ``None`` (default), no ``--meta-root`` flag is emitted.
         task_root: Optional task-lifetime root passed as ``--task-root``.
+        markup_outbox: Emit ``--markup-outbox`` after the verdict role, so the
+            server spools its markup escalation records under the task root
+            rather than filing them. For a sandboxed invocation, whose server
+            cannot write the main checkout's escalation queue (task 3262).
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
@@ -336,7 +319,10 @@ def verdict_tools_mcp_server(
     return _stdio_mcp_server(
         'orchestrator.mcp.verdict_tools', orch_project_dir, worktree,
         python_executable=python_executable, meta_root=meta_root, task_root=task_root,
-        extra_args=('--verdict-role', role),
+        extra_args=(
+            '--verdict-role', role,
+            *(('--markup-outbox',) if markup_outbox else ()),
+        ),
     )
 
 

@@ -42,9 +42,8 @@ from shared.task_metadata import (
     script_root_kind_conflict,
     validate_model_overrides,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 def _assert_only_test_owned_registry_keys(added: set[str]) -> None:
@@ -858,6 +857,7 @@ class TestRoutingState:
         assert s.history == []
         assert s.routing_tier == 0
         assert s.simple_saturated is False
+        assert s.leaf_owner_saturated is False
 
     def test_routing_state_coerces_nested_latest_and_history_dicts(self):
         s = RoutingState(
@@ -916,6 +916,27 @@ class TestRoutingStateTransforms:
         assert updated.simple_saturated is True
         assert updated.model_dump()['x_extra'] == 'keep'
 
+    def test_with_decision_preserves_leaf_owner_saturated(self):
+        s = RoutingState(leaf_owner_saturated=True)
+        updated = s.with_decision(self._decision())
+        assert updated.leaf_owner_saturated is True
+
+    def test_from_metadata_reads_leaf_owner_saturated(self):
+        state = RoutingState.from_metadata({'routing': {'leaf_owner_saturated': True}})
+        assert state.leaf_owner_saturated is True
+
+    @pytest.mark.parametrize(
+        ('simple', 'leaf_owner'),
+        [(True, False), (False, True)],
+        ids=['simple-only', 'leaf-owner-only'],
+    )
+    def test_the_two_single_session_saturation_flags_are_independent(self, simple, leaf_owner):
+        state = RoutingState.from_metadata(
+            {'routing': {'simple_saturated': simple, 'leaf_owner_saturated': leaf_owner}}
+        )
+        assert state.simple_saturated is simple
+        assert state.leaf_owner_saturated is leaf_owner
+
     def test_from_metadata_none_returns_default(self):
         assert RoutingState.from_metadata(None) == RoutingState()
 
@@ -956,6 +977,15 @@ class TestModelOverridesShapeAuthority:
         with pytest.raises(ValueError, match='bogus_role'):
             validate_model_overrides({'bogus_role': 'haiku'})
 
+    def test_retired_triage_role_is_rejected(self):
+        with pytest.raises(ValueError, match='triage'):
+            validate_model_overrides({'triage': 'haiku'})
+
+    def test_retired_module_tagger_pin_still_validates(self):
+        """Old pins are re-carried by metadata amendments
+        (plans/module-tagger-retirement-prd.md decision 5)."""
+        assert validate_model_overrides({'module_tagger': 'haiku'}) is None
+
     def test_non_string_value_raises(self):
         with pytest.raises(ValueError):
             validate_model_overrides({'implementer': 123})
@@ -975,6 +1005,13 @@ class TestModelOverridesShapeAuthority:
             'simple_task',
         ):
             assert role in KNOWN_ROLE_NAMES
+
+    def test_resettled_adjudicator_model_is_pinnable(self):
+        assert validate_model_overrides({'resettled_adjudicator': 'sonnet'}) is None
+
+    def test_leaf_owner_model_is_pinnable(self):
+        assert 'leaf_owner' in KNOWN_ROLE_NAMES
+        assert validate_model_overrides({'leaf_owner': 'opus'}) is None
 
 
 class TestModelOverridesField:
@@ -2059,15 +2096,28 @@ class TestParseMetadataFailurePolicy:
         unknown_key_fields = {w.field for w in warnings if w.code == 'unknown_key'}
         assert blessed_key not in unknown_key_fields
 
+    def test_execution_path_metadata_key_is_blessed(self):
+        """The leaf-owner path declaration must not census-warn (task 5372).
+
+        Its vocabulary lives in shared/execution_path.py; the unblessed
+        control key shows the scan is live for this blob.
+        """
+        _, warnings = parse_metadata(
+            {'execution_path': 'leaf_owner', 'mystery_zzz': 1}, direction='read'
+        )
+        unknown_key_fields = {w.field for w in warnings if w.code == 'unknown_key'}
+        assert 'execution_path' not in unknown_key_fields
+        assert 'mystery_zzz' in unknown_key_fields
+
     def test_files_tagged_at_metadata_key_is_blessed(self):
         """The module tagger's tagged-at sentinel must not census-warn (task 2561).
 
-        files_tagged_at is a new *_at timestamp sentinel (alongside
-        gate_escalated_at / before_done_ran_at / combined_at) written by
-        Harness._tag_task_modules on every tagging pass, including
-        empty-prediction and omitted-task writes. Unblessed, every real
-        tagger write would emit a code=unknown_key census line. RED until
-        'files_tagged_at' is added to _BLESSED_METADATA_KEYS.
+        files_tagged_at is a *_at timestamp sentinel (alongside
+        gate_escalated_at / before_done_ran_at / combined_at). Its writer,
+        the module tagger, was deleted by task 4523, so the key stays
+        blessed for historical records only: hundreds of existing task
+        records carry it, and unblessed, every read of one would emit a
+        code=unknown_key census line.
         """
         _, warnings = parse_metadata(
             {'files_tagged_at': '2026-07-16T00:00:00+00:00'}, direction='read'
@@ -2421,6 +2471,35 @@ class TestParseMetadataFailurePolicy:
         _, warnings = parse_metadata({'subsumed_by': [8032]}, direction='read')
 
         assert 'subsumed_by' in {w.field for w in warnings if w.code == 'unknown_key'}
+
+    @pytest.mark.parametrize(
+        'record',
+        [
+            pytest.param(
+                {'kind': 'duplicate_of', 'target': 7, 'stamped_at': '2026-12-15T05:00:00+00:00',
+                 'stamped_by': 'claude-x'},
+                id='stamped',
+            ),
+            pytest.param(
+                {'kind': 'legacy', 'legacy_keys': ['x_cancel_reason'],
+                 'stamped_at': '2026-12-15T05:00:00+00:00', 'stamped_by': 'migrate-cancel-reasons'},
+                id='legacy',
+            ),
+        ],
+    )
+    def test_a_stored_cancel_reason_record_is_known(self, record):
+        """`cancel_reason` is the registered record of a cancel's own reason (task 8264)."""
+        _, warnings = parse_metadata({'cancel_reason': record}, direction='read')
+
+        assert warnings == []
+
+    def test_a_cancel_reason_with_an_unknown_kind_warns_on_its_key(self):
+        record = {'kind': 'nope', 'stamped_at': '2026-12-15T05:00:00+00:00'}
+
+        _, warnings = parse_metadata({'cancel_reason': record}, direction='read')
+
+        assert [w.field for w in warnings] == ['cancel_reason']
+        assert all(w.code != 'unknown_key' for w in warnings)
 
     def test_execution_class_metadata_key_is_blessed(self):
         """The recon-stage execution-class discriminator must not census-warn (task 3780).
@@ -3086,57 +3165,14 @@ class TestRegistryKeyOwnershipGuard:
         )
 
 
-class TestFilesTaggedEmptyBlessed:
-    """Task 3122: the module tagger's affirmative "no local file" verdict.
+class TestFilesTaggedEmptyUnblessed:
+    """The tagger's ``files_tagged_empty`` left with it; ``files_tagged_at`` stays blessed."""
 
-    Written unconditionally as a bool on every tagged task by
-    ``Harness._tag_task_modules``, in the SAME payload and by the same line
-    of code as its already-blessed ``files_tagged_at`` sibling.
-
-    That write path is INERT today — ``harness._MODULE_TAGGER_ENABLED`` is
-    False (task 4523) — so this pins the blessing, not live traffic. The
-    blessing lands per plans/module-tagger-retirement-prd.md decision 4's
-    ratified ordering (3122 first, then 4523 deletes the write path); see
-    the comment beside the key in ``shared/src/shared/task_metadata.py``.
-    """
-
-    def _unknown_key_fields(self, blob: dict) -> set[str]:
-        _, warnings = parse_metadata(blob, direction='write')
-        return {w.field for w in warnings if w.code == 'unknown_key'}
-
-    def test_no_unknown_key_warning_for_the_pair(self):
-        fields = self._unknown_key_fields({
-            'files_tagged_empty': True,
-            'files_tagged_at': '2026-07-26T14:59:34',
-        })
-        assert 'files_tagged_empty' not in fields
-        # Control: the already-blessed sibling stays clean too.
-        assert 'files_tagged_at' not in fields
-
-    @pytest.mark.parametrize('value', [True, False])
-    def test_both_bool_values_are_accepted(self, value):
-        """False is the COMMON case — the key is written unconditionally."""
-        assert 'files_tagged_empty' not in self._unknown_key_fields(
-            {'files_tagged_empty': value},
-        )
-
-    @pytest.mark.parametrize('value', [True, False])
-    def test_round_trips_through_the_model(self, value):
-        """Invariant I1: a blessed key survives parse -> dump unchanged."""
-        model, _ = parse_metadata(
-            {'files_tagged_empty': value,
-             'files_tagged_at': '2026-07-26T14:59:34'},
+    def test_files_tagged_empty_is_an_unknown_key(self):
+        _, warnings = parse_metadata(
+            {'files_tagged_empty': True, 'files_tagged_at': '2026-07-26T14:59:34'},
             direction='write',
         )
-        dumped = model.model_dump()
-        assert dumped['files_tagged_empty'] is value
-        assert dumped['files_tagged_at'] == '2026-07-26T14:59:34'
-
-    def test_an_adjacent_unblessed_key_still_warns(self):
-        """Negative control: the parser is not vacuously permissive."""
-        fields = self._unknown_key_fields({
-            'files_tagged_empty': True,
-            'files_tagged_nonsense': True,
-        })
-        assert 'files_tagged_nonsense' in fields
-        assert 'files_tagged_empty' not in fields
+        fields = {w.field for w in warnings if w.code == 'unknown_key'}
+        assert 'files_tagged_empty' in fields
+        assert 'files_tagged_at' not in fields

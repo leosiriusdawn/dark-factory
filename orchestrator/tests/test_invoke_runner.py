@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,7 @@ from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
 from shared.cli_invoke import SubprocessResult, TranscriptWatch, run_cli_subprocess
 from shared.process_cost import ProcessCostBasis
+from shared.sandbox import landlock
 from shared.testing_cli_runner import (
     CANNED_CLAUDE_OUTPUT,
     CANNED_CLAUDE_SESSION,
@@ -29,12 +31,15 @@ from shared.testing_cli_runner import (
     canned_claude_result,
     pin_claude_binary,
 )
+from shared.testing_sandbox import fake_sandbox_probes
 
+from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.mimo_backend import SESSION_READ_TIMEOUT_SECS
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
+from orchestrator.build_canon import session_bind_prefix
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 MIMO_BASE_URL = 'https://token-plan-ams.xiaomimimo.com/anthropic'
 FAKE_STDERR = 'fake-stderr'
@@ -221,11 +226,15 @@ class TestNonClaudeTimeouts:
         [spawn] = spy.spawns
         assert spawn.result == SubprocessResult(
             stdout='',
-            stderr='Process killed after 0.5s timeout (SIGTERM+SIGKILL)',
+            stderr=spawn.result.stderr,
             returncode=1,
             duration_ms=spawn.result.duration_ms,
             timed_out=True,
         )
+        assert re.fullmatch(
+            r'Process killed after \d+\.\ds: role_ceiling timeout \(bound=0\.5s\) \(SIGTERM\+SIGKILL\)',
+            spawn.result.stderr,
+        ), spawn.result.stderr
         assert agent.timed_out is True
         assert agent.success is False
 
@@ -268,7 +277,15 @@ async def test_the_agent_result_is_the_parsers_reading_of_the_runner_result(
 
 
 SANDBOX_PREFIX = ['SANDBOX', '--']
-CLAUDE_TRANSCRIPT = dict(startup_grace_secs=7.0, working_idle_secs=60.0, absolute_cap_secs=600.0)
+class _ClaudeTranscriptBounds(TypedDict):
+    startup_grace_secs: float
+    working_idle_secs: float
+    absolute_cap_secs: float
+
+
+CLAUDE_TRANSCRIPT = _ClaudeTranscriptBounds(
+    startup_grace_secs=7.0, working_idle_secs=60.0, absolute_cap_secs=600.0,
+)
 
 
 @pytest.fixture
@@ -279,17 +296,20 @@ def pinned_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 
 @pytest.fixture
 def sandboxed():
+    canon_roots: list[str] = []
+
     def wrap_command(
         cmd: list[str], cwd: Path, sandbox_modules: list[str],
-        writable_extras: list[str] | None = None,
+        writable_extras: list[str] | None = None, *, canon_root: str = '',
     ) -> list[str]:
+        canon_roots.append(canon_root)
         return [*SANDBOX_PREFIX, *cmd]
 
     with (
         patch('orchestrator.agents.sandbox_dispatch.resolve_active_backend', return_value='bwrap'),
         patch('orchestrator.agents.sandbox_dispatch.wrap_command', side_effect=wrap_command),
     ):
-        yield
+        yield canon_roots
 
 
 async def _invoke_claude(worktree: Path, runner: Any, **overrides: Any):
@@ -363,3 +383,77 @@ class TestClaudeSpawnsThroughTheRunner:
         assert agent.cost_usd == pytest.approx(2.0)
         assert agent.cost_basis is ProcessCostBasis.SESSION_DELTA
         assert agent.reported_total_cost_usd == pytest.approx(3.0)
+
+
+CANON = '/opt/reify-canon/ws'
+
+
+@pytest.fixture
+def landlock_resolves(monkeypatch: pytest.MonkeyPatch):
+    """The real sandbox wrap, with the probes faked so landlock resolves."""
+    fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+    saved = sandbox_dispatch.get_backend()
+    sandbox_dispatch.set_backend('landlock')
+    yield
+    sandbox_dispatch.set_backend(saved)
+
+
+class TestCanonSessionBind:
+    """Task 10785 (PRD C8): a sandboxed agent session is started with the lane bound at CANON."""
+
+    @pytest.mark.usefixtures('landlock_resolves')
+    async def test_a_sandboxed_claude_session_binds_the_lane_before_the_landlock_helper(
+        self, worktree: Path, tmp_path: Path, pinned_claude: str,
+    ) -> None:
+        rec = RecordingRunner(canned_claude_result())
+
+        await _invoke_claude(
+            worktree, rec, sandbox_modules=['shared'], config_dir=tmp_path, canon_root=CANON,
+        )
+
+        [spawn] = rec.calls
+        bind = session_bind_prefix(CANON, worktree)
+        assert spawn.wrapped_cmd() == [
+            *bind, *landlock.build_landlock_command(spawn.cmd, worktree, ['shared'], writable_extras=[]),
+        ]
+        assert spawn.cmd[0] == pinned_claude
+
+    @pytest.mark.usefixtures('landlock_resolves')
+    async def test_an_unsandboxed_claude_session_gets_no_bind(
+        self, worktree: Path, tmp_path: Path, pinned_claude: str,
+    ) -> None:
+        rec = RecordingRunner(canned_claude_result())
+
+        await _invoke_claude(worktree, rec, sandbox_modules=None, config_dir=tmp_path, canon_root=CANON)
+
+        [spawn] = rec.calls
+        assert spawn.kw['wrap_argv'] is None
+        assert not any('bwrap' in token for token in spawn.cmd)
+
+    @pytest.mark.usefixtures('landlock_resolves')
+    async def test_a_sandboxed_codex_session_spawns_behind_the_bind(self, worktree: Path) -> None:
+        spawned: list[list[str]] = []
+
+        async def canned(cmd: list[str], cwd: Path, env: dict[str, str], **kw: Any) -> SubprocessResult:
+            spawned.append(list(cmd))
+            return SubprocessResult(stdout=_CODEX_TURN, stderr='', returncode=0, duration_ms=100)
+
+        await _invoke('codex', worktree, canned, sandbox_modules=['shared'], canon_root=CANON)
+
+        [cmd] = spawned
+        bind = session_bind_prefix(CANON, worktree)
+        assert cmd[:len(bind)] == bind
+        assert cmd[len(bind)] != '/usr/bin/bwrap'
+
+    async def test_invoke_agent_forwards_canon_root_to_the_sandbox_wrap(
+        self, worktree: Path, tmp_path: Path, pinned_claude: str, sandboxed: list[str],
+    ) -> None:
+        rec = RecordingRunner(canned_claude_result())
+
+        await _invoke_claude(
+            worktree, rec, sandbox_modules=['shared'], config_dir=tmp_path, canon_root=CANON,
+        )
+
+        [spawn] = rec.calls
+        spawn.wrapped_cmd()
+        assert sandboxed == [CANON]

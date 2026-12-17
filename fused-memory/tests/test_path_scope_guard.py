@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 from _filer_first_layout import FILER_PROJECT, TASK_27_FILES, stale_snapshot_registry
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.path_scope_guard import (
@@ -32,7 +31,7 @@ from fused_memory.middleware.path_scope_guard import (
 )
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 def _mkproj(parent: Path, name: str, dirs: list[str]) -> Path:
@@ -1445,6 +1444,24 @@ class TestVerdictErrorDict:
         assert d['suggested_project'] is None
         # Error message should hint at manual routing.
         assert 'manually' in d['error'] or 'manual' in d['error']
+
+    @pytest.mark.parametrize('suggested_project', ['dark_factory', None])
+    def test_rejection_names_the_override_and_the_non_bypassing_alternative(
+        self, suggested_project
+    ):
+        v = PathGuardVerdict(
+            outcome='rejection',
+            project_id='reify',
+            matched_paths=('fused-memory/',),
+            suggested_project=suggested_project,
+        )
+
+        hint = v.to_error_dict()['hint']
+
+        assert 'routing_override_reason' in hint
+        assert 'top-level' in hint.lower()
+        assert 'escalation' in hint.lower()
+        assert 'metadata.files' in hint
 
 
 # ---------------------------------------------------------------------------

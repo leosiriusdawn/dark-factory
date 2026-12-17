@@ -1192,7 +1192,7 @@ async def test_degraded_hint_search_is_distinguishable_from_a_genuine_miss(
     a healthy search that genuinely found nothing — a wrong answer in the field
     leaf eta reads first, rather than a missing one.
     """
-    from fused_memory.services.memory_service import SearchResults
+    from fused_memory.services.memory_reads import SearchResults
 
     mock_taskmaster.get_task = AsyncMock(return_value=_hint_task('only hint'))
     mock_memory.search = AsyncMock(
@@ -1491,7 +1491,7 @@ class TestLiveTaskFactsBlock:
 
         [line] = [ln for ln in _block(payload, event).splitlines() if '(done)' in ln]
         assert f'{done} "Ship the fix" (done)' in line
-        assert line in format_context_items(payload.context_items)[0]
+        assert line in format_context_items(payload.context_items)
 
     @pytest.mark.asyncio
     async def test_results_naming_no_task_add_no_block(self, task_store):

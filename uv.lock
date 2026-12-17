@@ -2890,6 +2890,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "complexipy" },
+    { name = "jsonschema" },
     { name = "lizard" },
     { name = "mutmut" },
     { name = "pyright" },
@@ -2916,6 +2917,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "complexipy", specifier = ">=6.2,<7" },
+    { name = "jsonschema", specifier = ">=4.20" },
     { name = "lizard", specifier = ">=1.26,<1.27" },
     { name = "mutmut", specifier = ">=3.7,<3.8" },
     { name = "pyright", specifier = ">=1.1.404" },

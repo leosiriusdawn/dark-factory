@@ -56,7 +56,6 @@ import pytest
 from orchestrator_projects import scan_units
 from shared.cgroup_slice import DAEMON_SUBGROUP, project_slice_name
 from shared.project_id import project_id_for_root
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # Shared with tests/scripts/test_know_live_installed_unit_parity.py, which had
 # hand-copied the ExecStart parsers from this module and drifted; task 3773
@@ -82,7 +81,7 @@ from systemd_unit_invariants import (
     parse_sections,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 DF_SERVICE = REPO_ROOT / "scripts" / "orchestrator-dark-factory.service"

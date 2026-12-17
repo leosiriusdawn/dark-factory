@@ -37,11 +37,13 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.verify import VerifyResult
@@ -314,7 +316,7 @@ def build_outage_harness(
 async def dispatch(harness: Harness, assignment: TaskAssignment) -> TaskReport:
     """One dispatch: the task goes in-progress, then the real ``_run_slot`` runs it on a fresh lease."""
     task_id = assignment.task_id
-    await harness.scheduler.set_task_status(task_id, 'in-progress')
+    await harness.scheduler.set_task_status(task_id, TaskStatus.IN_PROGRESS)
     slot = asyncio.Semaphore(1)
     await slot.acquire()
     report = await harness._run_slot(assignment, SlotLease(task_id, harness.scheduler, slot))

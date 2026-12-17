@@ -12,11 +12,15 @@ Row groups:
 
 * A, ``TestLaptopCli``: the laptop CLI and its transport, rows 1, 2, 3, 4, 19, 24.
 * B, ``TestHarnessDispatcher``: the harness dispatcher with no merge worker,
-  rows 5, 8, 11, 15, 18, 21, 23, 25, 34.
+  rows 5, 8, 11, 15, 18, 21, 23, 25, 34, plus
+  ``plans/per-consumer-resource-recording-prd.md`` §7 "Remote carry" (task 10459).
 * C, ``TestHostHealthWithTheMergeWorker``: host health with the real merge
   worker, rows 6, 7, 9, 12, 14, 20, 28, 32, 48.
 * D, ``TestThroughTheTaskWorkflow``: through a real TaskWorkflow, rows 10, 13,
   16, 17, 22, 26, 30, 31.
+* ``TestTaskVerifyLanes``: lane facts and the degraded-lane alarm across the
+  laptop CLI, the dispatcher and the harness; its row numbers are
+  ``plans/task-verify-lanes-prd.md``'s, not the above.
 
 Rows 8a, 27, 29, 33, 35-47 and 49-51 are the dispatcher's own race and stay
 with ``test_task_verify_host_race.py``.
@@ -42,11 +46,13 @@ import logging
 import os
 import shlex
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _escalation_server_capture import create_server_kwargs
 from _host_health_helpers import transport_down
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from _task_verify_integration_rig import (
@@ -75,9 +81,11 @@ from _workflow_helpers import (
 )
 from _xdist_crash_fixtures import XDIST_WORKER_CRASH_OUTPUT
 
+from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason, cold_fallback_sentinel
 from orchestrator.config import load_config
 from orchestrator.event_store import EventType
 from orchestrator.remote_gate import local_gate_identity
+from orchestrator.task_verify_lane import LANE_ROOT_MARKER
 from orchestrator.task_verify_run import prepare_task_verify_worktree
 from orchestrator.task_verify_spec import (
     build_task_verify_spec,
@@ -100,6 +108,7 @@ from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, Workflo
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.usefixtures('code_default_config', _derive_meta_root_like_production.__name__),
+    pytest.mark.medium,
 ]
 
 _CLI_TIMEOUT = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
@@ -352,10 +361,61 @@ class TestHarnessDispatcher:
             assert all(
                 Path(path).is_relative_to(scene.archive_root) for path in result.archive_log_paths
             )
+            module_summary = f'attempt-1.remote-{LAPTOP}.{MODULE}.summary-*.json'
             assert _matches(
                 scene.archived_files(),
-                'attempt-1.dispatch-*.json', f'attempt-1.remote-{LAPTOP}.pass-summary-*.json',
+                'attempt-1.dispatch-*.json', f'attempt-1.remote-{LAPTOP}.pass-summary-*.json', module_summary,
             ), scene.archived_files()
+            (record_name,) = fnmatch.filter(scene.archived_files(), module_summary)
+            record = json.loads((scene.archive_root / scene.task_id / record_name).read_text())
+            assert record['role'] == 'task'
+            (test_command,) = (c for c in record['commands'] if c['label'] == 'test')
+            assert test_command['rc'] == 0
+            assert isinstance(test_command['duration_secs'], int | float)
+            assert scene.unwound(), scene.turns()
+
+    @_CLI_TIMEOUT
+    async def test_remote_carry_a_laptop_verify_leaves_one_event_per_command_it_ran(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``plans/per-consumer-resource-recording-prd.md`` §7 row "Remote carry" (task 10459)."""
+        async with open_scene(tmp_path, monkeypatch, **_REMOTE_MINE) as scene:
+            result = await scene.call([scene.module(MODULE)])
+
+            assert result.passed, result.summary
+            assert scene.legs.spawned_at('laptop')
+            rows = scene.events(EventType.verify_command_resources)
+            records = [row['data']['record'] for row in rows]
+            assert len(rows) == 3, rows
+            assert {record['leg'] for record in records} == {'test', 'lint', 'type'}
+            assert all(row['data']['runner'] == LAPTOP for row in rows), rows
+            assert all(row['task_id'] == scene.task_id for row in rows), rows
+            assert all(record['task_id'] == scene.task_id for record in records), records
+            assert all(row['data']['request_id'] for row in rows), rows
+            assert all(row['data']['merge_sha'] is None for row in rows), rows
+            (name,) = fnmatch.filter(scene.archived_files(), f'attempt-1.remote-{LAPTOP}.pass-summary-*.json')
+            pass_summary = json.loads((scene.archive_root / scene.task_id / name).read_text())
+            assert pass_summary['command_resources'] == records
+            assert scene.unwound(), scene.turns()
+
+    async def test_remote_carry_counterpart_a_local_verify_leaves_one_local_event_per_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Row 8's ineligible ('other_module') verify, recorded on the dispatcher's own host (task 10459)."""
+        policy = {'verify_task_host_policy': 'remote_modules', 'verify_task_remote_modules': [SECOND_MODULE]}
+        async with open_scene(tmp_path, monkeypatch, **policy) as scene:
+            result = await scene.call([scene.module(MODULE)])
+
+            assert result.passed, result.summary
+            assert scene.laptop.calls == []
+            rows = scene.events(EventType.verify_command_resources)
+            assert len(rows) == 3, rows
+            assert {row['data']['record']['leg'] for row in rows} == {'test', 'lint', 'type'}
+            assert {
+                (row['task_id'], row['data']['runner'], row['data']['task_id'],
+                 row['data']['request_id'], row['data']['merge_sha'])
+                for row in rows
+            } == {(scene.task_id, 'local', scene.task_id, None, None)}
             assert scene.unwound(), scene.turns()
 
     @pytest.mark.parametrize('ineligible', ['other_module', 'force_workspace'])
@@ -649,8 +709,7 @@ class TestHostHealthWithTheMergeWorker:
             since_recovery = len(scene.laptop.calls)
             scene.laptop.publish_connect_fails = False
             scene.laptop.ensure = Ensure()
-            if not skew:
-                scene.laptop.healthy = True
+            scene.laptop.healthy = True
             await scene.until(
                 lambda: not scene.laptop_row()['quarantined'], what='the sweep to readmit the laptop',
             )
@@ -1128,3 +1187,83 @@ async def _stage_the_race(flow: WorkflowScene, stage: str) -> tuple[dict[str, Tu
     await flow.until(lambda: flow.merge_base.paused.is_set(), what='the scope re-derive to pause')
     assert scene.pool.holders() == {LAPTOP: f'task:{WORKFLOW_TASK_ID}'}
     return {}, {'local-holder': local_holder}
+
+
+# ---------------------------------------------------------------------------
+# Task-verify lanes (plans/task-verify-lanes-prd.md)
+# ---------------------------------------------------------------------------
+
+
+def _one_lane_under(lane_root: Path) -> dict[str, Any]:
+    """The laptop yaml's git keys for one task-verify lane under *lane_root*."""
+    return {'task_verify_lanes': 1, 'task_verify_lane_root': str(lane_root)}
+
+
+def _lane_facts(sidecar: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        sidecar['remote_runner'], sidecar['host_lane'], sidecar['host_lane_kept'],
+        sidecar['host_lane_note'],
+    )
+
+
+class TestTaskVerifyLanes:
+    """The laptop's lane facts on the workstation's dispatch record, and the alarm they feed."""
+
+    @_CLI_TIMEOUT
+    async def test_lanes_row21_the_second_dispatch_into_a_lane_reports_its_build_directory_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane_root = tmp_path / 'lanes'
+        async with open_scene(
+            tmp_path, monkeypatch, laptop_git=_one_lane_under(lane_root), **_REMOTE_MINE,
+        ) as scene:
+            lane_root.mkdir()
+            (lane_root / LANE_ROOT_MARKER).write_text(str(scene.repo.resolve()))
+            keeps_a_build_dir = scene.module(
+                MODULE, test='top=$(git rev-parse --show-toplevel) && mkdir -p "$top/target"',
+            )
+
+            first = await scene.call([keeps_a_build_dir], attempt_id=1)
+            second = await scene.call([keeps_a_build_dir], attempt_id=2)
+
+            assert first.passed, first.summary
+            assert second.passed, second.summary
+            assert _lane_facts(scene.sidecar(1)) == (LAPTOP, '_task-verify-0', False, '')
+            assert _lane_facts(scene.sidecar(2)) == (LAPTOP, '_task-verify-0', True, '')
+            for attempt_id in (1, 2):
+                sidecar = scene.sidecar(attempt_id)
+                assert sidecar['decision'] == 'remote'
+                datetime.fromisoformat(sidecar['recorded_at'])
+
+    @_CLI_TIMEOUT
+    async def test_lanes_a_lane_root_without_its_marker_files_one_l1_at_the_first_dispatch_and_the_second_appends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane_root = tmp_path / 'lanes'
+        async with open_scene(
+            tmp_path, monkeypatch, laptop_git=_one_lane_under(lane_root), **_REMOTE_MINE,
+        ) as scene:
+            lane_root.mkdir()
+            await create_server_kwargs(scene.harness)
+
+            first = await scene.call([scene.module(MODULE)], attempt_id=1)
+
+            assert first.passed, first.summary
+            [alarm] = scene.escalations('cold_build_fallback')
+            assert alarm.task_id == cold_fallback_sentinel(
+                ColdFallbackSite.TASK_VERIFY_LANE, ShortfallReason.LANE_ROOT_UNAVAILABLE,
+            )
+            assert alarm.level == 1
+            assert LAPTOP in alarm.detail
+
+            second = await scene.call([scene.module(MODULE)], attempt_id=2)
+
+            assert second.passed, second.summary
+            for attempt_id in (1, 2):
+                assert _lane_facts(scene.sidecar(attempt_id)) == (
+                    LAPTOP, '', False, 'lane_root_unavailable',
+                )
+            [appended] = scene.escalations('cold_build_fallback')
+            assert (appended.id, appended.dedupe_count) == (alarm.id, 1)
+            assert scene.escalations('infra_issue') == []
+            assert len(scene.events(EventType.cold_build_fallback)) == 2

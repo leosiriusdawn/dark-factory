@@ -8,18 +8,20 @@ import functools
 import hashlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 
 from shared.git_async import run_git
 
-from orchestrator import deployed_sha, verify_evidence
+from orchestrator import deployed_sha, verify_evidence, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig
-from orchestrator.verify_cache import keys, policy, toolchain, tree_objects
+from orchestrator.verify_cache import keys, per_test, policy, toolchain, tree_objects
+from orchestrator.verify_cache.decisions import UnitDecision, settled_outcome
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
+from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import CacheDecision, Decision, LegResult, Unavailable
 from orchestrator.verify_cache.recorder import CacheRecord, LegRun, RecordedUnit
 from orchestrator.verify_cache.registry import (
@@ -31,14 +33,15 @@ from orchestrator.verify_cache.registry import (
 )
 from orchestrator.verify_cache.remote_view import ShippedView
 from orchestrator.verify_evidence import (
-    COMMAND_FIELD_BY_LEG,
     GREEN_OUTCOMES,
     Leg,
+    UnitFailure,
     UnitOutcome,
     UnitTier,
     VerifyUnit,
     module_leg_name,
     module_unit_ids,
+    without_legs,
 )
 from orchestrator.verify_plan import VerifyPlan
 from orchestrator.verify_spec_shared import canonical_json
@@ -133,21 +136,16 @@ def executed_spec_hash(plan: Mapping | None, executed: Sequence[ExecutedModule])
 
 
 @dataclass(frozen=True)
-class UnitDecision:
-    """One unit's key (None when it has none) and its decision."""
-
-    key: UnitKey | None
-    decision: CacheDecision
-
-
-@dataclass(frozen=True)
 class ReplayPlan:
-    """The cache decision for each unit a verify will run, by unit id, and for its whole tree."""
+    """The cache decision for each unit a verify will run, by unit id, and for its
+    whole tree; and for each module whose tests are decided one by one, their
+    decisions, by module prefix."""
 
     role: VerifyRole
     modes: VerifyCacheConfig
     tree: UnitDecision
     modules: Mapping[str, UnitDecision]
+    tests: Mapping[str, PerTestDecisions] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def tree_hit(self) -> bool:
@@ -176,15 +174,14 @@ class ReplayPlan:
                 hits[leg] = (unit_id, decided.decision.entry)
         return hits
 
+    def tests_for(self, prefix: str | None) -> PerTestDecisions | None:
+        """The per-test decisions of module *prefix*, when its tests are decided one by one."""
+        return None if prefix is None else self.tests.get(prefix)
+
     def without_replayed(self, mc: ModuleConfig) -> ModuleConfig | None:
-        """*mc* minus its replayed legs; None when nothing is left to run."""
+        """*mc* minus its replayed legs; None when replaying left nothing to run."""
         replayed = self.replayed_legs(mc.prefix)
-        if not replayed:
-            return mc
-        remaining = dataclasses.replace(mc, **{COMMAND_FIELD_BY_LEG[leg]: None for leg in replayed})
-        if not any(getattr(remaining, attr) for attr in COMMAND_FIELD_BY_LEG.values()):
-            return None
-        return remaining
+        return without_legs(mc, replayed) if replayed else mc
 
     def settle(
         self, ran_units: Sequence[VerifyUnit], legs: Sequence[LegRun],
@@ -192,12 +189,26 @@ class ReplayPlan:
         """The verify's units settled against these decisions, the tree unit last, and what it leaves
         for recording. A replayed unit did not run, so it is settled from its decision alone."""
         ran = {unit.unit: unit for unit in ran_units}
-        leg_of = {leg_run.unit_id: leg_run.leg for leg_run in legs}
-        settled = [
-            _settled(unit_id, UnitTier.MODULE, decided, _outcome_of(ran.get(unit_id)), leg_of.get(unit_id))
-            for unit_id, decided in self.modules.items()
-            if unit_id in ran or decided.decision.decision is Decision.HIT
-        ]
+        leg_runs = {leg_run.unit_id: leg_run for leg_run in legs}
+        leg_of = {unit_id: leg_run.leg for unit_id, leg_run in leg_runs.items()}
+        tests_by_unit = self._tests_by_unit()
+        settled: list[RecordedUnit] = []
+        tests: list[RecordedUnit] = []
+        for unit_id, decided in self.modules.items():
+            if unit_id not in ran and decided.decision.decision is not Decision.HIT:
+                continue
+            ran_unit = ran.get(unit_id)
+            module = _settled(
+                unit_id, UnitTier.MODULE, decided, _outcome_of(ran_unit), leg_of.get(unit_id),
+                failure=None if ran_unit is None else ran_unit.failure,
+            )
+            decisions = tests_by_unit.get(unit_id)
+            if decisions is not None:
+                leg_run = leg_runs.get(unit_id)
+                verdict = None if leg_run is None else leg_run.tests
+                module, module_tests = per_test.settle_module_tests(decisions, verdict, module)
+                tests += module_tests
+            settled.append(module)
         settled += [
             RecordedUnit(dataclasses.replace(unit, reason='not keyed: not in the replay plan'), None, leg_of.get(unit_id), None)
             for unit_id, unit in ran.items() if unit_id not in self.modules
@@ -205,32 +216,26 @@ class ReplayPlan:
         tree_green = all(recorded.unit.outcome in GREEN_OUTCOMES for recorded in settled)
         tree_ran = None if self.tree_hit else UnitOutcome.RAN_GREEN if tree_green else UnitOutcome.RAN_RED
         tree = _settled(keys.TREE_UNIT_ID, UnitTier.TREE, self.tree, tree_ran, None)
-        record = CacheRecord(role=self.role, modes=self.modes, legs=tuple(legs), units=tuple(settled), tree=tree)
+        record = CacheRecord(
+            role=self.role, modes=self.modes, legs=tuple(legs), units=(*settled, *tests), tree=tree,
+        )
         return (*(r.unit for r in settled), tree.unit), record
+
+    def _tests_by_unit(self) -> dict[str, PerTestDecisions]:
+        return {module_leg_name(prefix, Leg.TEST): decisions for prefix, decisions in self.tests.items()}
 
 
 def _settled(
     unit_id: str, tier: UnitTier, decided: UnitDecision, ran: UnitOutcome | None, leg: LegResult | None,
+    *, failure: UnitFailure | None = None,
 ) -> RecordedUnit:
-    outcome, evidence = _settled_outcome(decided.decision, ran)
+    outcome, evidence = settled_outcome(decided.decision, ran)
     unit = VerifyUnit(
         unit=unit_id, tier=tier, key=None if decided.key is None else decided.key.key,
         outcome=outcome, evidence_event_id=evidence, reason=decided.decision.reason,
+        failure=failure if outcome is UnitOutcome.RAN_RED else None,
     )
     return RecordedUnit(unit, decided.key, leg, decided.decision.entry)
-
-
-def _settled_outcome(decision: CacheDecision, ran: UnitOutcome | None) -> tuple[UnitOutcome, int | None]:
-    """A unit's outcome from its decision and how it ran (None: it did not run, so it replayed)."""
-    evidence = None if decision.entry is None else decision.entry.evidence_event_id
-    if ran is None:
-        return UnitOutcome.CACHE_HIT, evidence
-    green = ran in GREEN_OUTCOMES
-    if decision.decision is Decision.WOULD_HIT:
-        return (UnitOutcome.WOULD_HIT if green else UnitOutcome.RAN_RED), evidence
-    if decision.decision in (Decision.UNAVAILABLE, Decision.DISABLED):
-        return (UnitOutcome.UNAVAILABLE if green else UnitOutcome.RAN_RED), None
-    return (UnitOutcome.RAN_GREEN if green else UnitOutcome.RAN_RED), None
 
 
 def _outcome_of(unit: VerifyUnit | None) -> UnitOutcome | None:
@@ -298,14 +303,24 @@ async def _decide_all(
     plan_dict = None if plan is None else plan.to_dict()
     tree_key = keys.tree_unit_key(tree, executed_spec_hash(plan_dict, modules), base)
     module_keys = await _module_keys(worktree, tree, plan, executed, base, leg_env)
+    now = access.clock()
     source = access.registry if access.registry is not None else access.shipped
     view = await policy.consult(source, [tree_key, *module_keys.values()])
     never = {mc.prefix for mc in executed if mc is not None and mc.verify_cache == 'never'}
-    decide = functools.partial(policy.decide, modes, role, view=view, now=access.clock())
+    decide = functools.partial(policy.decide, modes, role, view=view, now=now)
     tree_decision = UnitDecision(tree_key, decide(tree_key, never_cache=bool(never)))
+    module_decisions = _module_decisions(modules, module_keys, tree_decision, never, decide)
+    one_by_one = [
+        mc for mc in executed
+        if mc is not None and mc.verify_cache != 'never'
+        and _tests_decided_one_by_one(module_decisions.get(module_leg_name(mc.prefix, Leg.TEST)))
+    ]
+    tests = await _test_decisions(
+        access.registry, worktree, tree, plan, one_by_one, base, leg_env, modes=modes, role=role, now=now,
+    )
     return ReplayPlan(
-        role=role, modes=modes, tree=tree_decision,
-        modules=MappingProxyType(_module_decisions(modules, module_keys, tree_decision, never, decide)),
+        role=role, modes=modes, tree=tree_decision, modules=MappingProxyType(module_decisions),
+        tests=MappingProxyType(tests),
     )
 
 
@@ -349,9 +364,55 @@ async def _module_keys(
         runs = () if mc is None else tuple(run for run in plan.runs if run.module_prefix == mc.prefix)
         if mc is None or not runs:
             continue
-        fingerprint = dataclasses.replace(base, verify_env=tuple(leg_env(mc).items()))
+        fingerprint = _module_fingerprint(base, leg_env, mc)
         found.update((key.unit_id, key) for key in keys.module_unit_keys(inputs, VerifyPlan(runs=runs), fingerprint))
     return found
+
+
+def _module_fingerprint(
+    base: toolchain.ToolchainFingerprint, leg_env: LegEnv, mc: ModuleConfig,
+) -> toolchain.ToolchainFingerprint:
+    """*base* under the env module *mc*'s own legs run with."""
+    return dataclasses.replace(base, verify_env=tuple(leg_env(mc).items()))
+
+
+async def _test_decisions(
+    registry: Registry | None,
+    worktree: Path,
+    tree: str,
+    plan: VerifyPlan | None,
+    one_by_one: Sequence[ModuleConfig],
+    base: toolchain.ToolchainFingerprint,
+    leg_env: LegEnv,
+    *,
+    modes: VerifyCacheConfig,
+    role: VerifyRole,
+    now: datetime,
+) -> dict[str, PerTestDecisions]:
+    """The recorded tests of each module of *one_by_one*, keyed under that module's own
+    leg env and decided against one batched read of every key, by module prefix.
+    Keying costs grow with a module's recordings, so only a module whose test leg
+    runs with every test at stake pays them. Only a dispatcher holds recordings (A5.3)."""
+    if registry is None or plan is None or not one_by_one:
+        return {}
+    keyed = await asyncio.gather(*(
+        per_test.key_module_tests(registry, worktree, tree, mc.prefix, run, _module_fingerprint(base, leg_env, mc), now)
+        for mc in one_by_one
+        for run in plan.runs
+        if run.module_prefix == mc.prefix and run.cmd is not None and verify_plan.planned_run_leg(run) is Leg.TEST
+    ))
+    view = await policy.consult(registry, [key for module in keyed for key in module.keys.values()])
+    return {module.module: per_test.decide_module_tests(module, modes, role, view, now) for module in keyed}
+
+
+def _tests_decided_one_by_one(module_test: UnitDecision | None) -> bool:
+    """Whether a module whose test unit decided *module_test* runs its keyed test leg
+    with every test of it at stake: a HIT replays the leg, and DISABLED or
+    UNAVAILABLE already run every test."""
+    return (
+        module_test is not None and module_test.key is not None
+        and module_test.decision.decision in (Decision.MISS, Decision.WOULD_HIT)
+    )
 
 
 def _module_decisions(

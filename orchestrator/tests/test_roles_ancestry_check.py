@@ -36,7 +36,7 @@ legitimately get rewritten.
 
 The rc=1 arm's replacement remedy points the steward at
 `mcp__escalation__merge_status`. Every role passes its own `allowed_tools`
-to the SDK as an allowlist (`steward.py` for STEWARD/TRIAGE, `workflow.py`'s
+to the SDK as an allowlist (`steward.py` for STEWARD, `workflow.py`'s
 `_invoke` for the rest), so a prompt that prescribes a tool the role does
 not hold leaves that role with a permission denial and no path at all --
 for STEWARD's rc=1 arm, with the fetch fallback already forbidden. That
@@ -61,6 +61,8 @@ import pytest
 from _roles_helpers import tool_is_granted
 
 from orchestrator.agents.roles import ROLES
+
+pytestmark = pytest.mark.medium
 
 _MCP_TOOL_RE = re.compile(r'mcp__[a-z0-9-]+__[a-z0-9_]+')
 

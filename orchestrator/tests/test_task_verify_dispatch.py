@@ -21,10 +21,13 @@ import subprocess
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
+from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import wait_responsive
@@ -40,8 +43,11 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
+from shared.project_layout import verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
+from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import (
     GitConfig,
     MergeScreenConfig,
@@ -52,6 +58,7 @@ from orchestrator.config import (
 )
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.task_verify_dispatch import (
     CrossCheck,
@@ -60,6 +67,7 @@ from orchestrator.task_verify_dispatch import (
     TaskVerifyPolicy,
     eligible,
 )
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
     TaskVerifySpec,
     apply_task_verify_spec,
@@ -76,6 +84,7 @@ from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
+from orchestrator.verify_outcome_store import NodeExecution, Outcome, run_identity
 from orchestrator.verify_plan import (
     ScopeKind,
     derive_verify_plan,
@@ -88,15 +97,33 @@ from orchestrator.verify_runner import (
     RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     result_to_json,
 )
 from orchestrator.verify_spec_shared import VerifyCommand
 
+pytestmark = pytest.mark.medium
+
 _SIDECAR_KEYS = {
     'decision', 'runner', 'reason', 'tip_sha', 'base_sha',
     'remote_wall_secs', 'lease_held_secs', 'cross_check', 'red_confirmed_locally',
-    'remote_wait_secs',
+    'remote_wait_secs', 'recorded_at', 'remote_runner', 'host_lane', 'host_lane_kept',
+    'host_lane_note',
 }
+_RECORDED_AT = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
+
+
+class _NoOffset(tzinfo):
+    """A tzinfo that knows no offset, so a datetime carrying it is still naive."""
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> None:
+        return None
 
 
 def _decision(reason, **overrides) -> DispatchDecision:
@@ -110,6 +137,7 @@ def _decision(reason, **overrides) -> DispatchDecision:
         'cross_check': None,
         'red_confirmed_locally': None,
         'remote_wait_secs': None,
+        'recorded_at': _RECORDED_AT,
     }
     fields.update(overrides)
     return DispatchDecision(**fields)
@@ -225,6 +253,8 @@ class TestDispatchDecision:
     def test_to_dict_has_exactly_the_sidecar_keys(self) -> None:
         rendered = _decision(
             'remote', runner='laptop', remote_wall_secs=1.5, remote_wait_secs=0.25,
+            remote_runner='laptop', host_lane='_task-verify-0', host_lane_kept=True,
+            host_lane_note='lane_recreated',
         ).to_dict()
 
         assert set(rendered) == _SIDECAR_KEYS
@@ -237,6 +267,46 @@ class TestDispatchDecision:
         assert rendered['remote_wait_secs'] == 0.25
         assert rendered['cross_check'] is None
         assert rendered['red_confirmed_locally'] is None
+        assert rendered['remote_runner'] == 'laptop'
+        assert rendered['host_lane'] == '_task-verify-0'
+        assert rendered['host_lane_kept'] is True
+        assert rendered['host_lane_note'] == 'lane_recreated'
+        assert rendered['recorded_at'] == _RECORDED_AT.isoformat()
+        parsed = datetime.fromisoformat(rendered['recorded_at'])
+        assert parsed.tzinfo is not None
+        assert parsed == _RECORDED_AT
+
+    def test_a_decision_with_no_remote_result_renders_the_lane_defaults(self) -> None:
+        rendered = _decision('not_eligible').to_dict()
+
+        assert rendered['remote_runner'] is None
+        assert rendered['host_lane'] == ''
+        assert rendered['host_lane_kept'] is False
+        assert rendered['host_lane_note'] == ''
+
+    @pytest.mark.parametrize(('fact', 'value'), [
+        ('host_lane', '_task-verify-0'),
+        ('host_lane_kept', True),
+        ('host_lane_note', 'no_free_lane'),
+    ])
+    def test_lane_facts_without_a_remote_runner_are_refused(self, fact: str, value: object) -> None:
+        with pytest.raises(ValueError, match=fact) as excinfo:
+            _decision('not_eligible', **{fact: value})
+
+        assert repr(value) in str(excinfo.value)
+
+    @pytest.mark.parametrize('recorded_at', [
+        pytest.param(datetime(2026, 12, 1, 9, 30), id='naive'),
+        pytest.param(datetime(2026, 12, 1, 9, 30, tzinfo=_NoOffset()), id='tzinfo-without-offset'),
+        pytest.param(
+            datetime(2026, 12, 1, 9, 30, tzinfo=timezone(timedelta(hours=2))), id='not-utc',
+        ),
+    ])
+    def test_a_recorded_at_that_is_not_utc_is_refused(self, recorded_at: datetime) -> None:
+        with pytest.raises(ValueError, match='recorded_at') as excinfo:
+            _decision('not_eligible', recorded_at=recorded_at)
+
+        assert repr(recorded_at) in str(excinfo.value)
 
     def test_a_local_decision_renders_no_remote_wait(self) -> None:
         assert _decision('local_granted_first').to_dict()['remote_wait_secs'] is None
@@ -391,11 +461,15 @@ class _Hooks:
         return [(name, exc.kind) for name, exc in self.unavailable]
 
 
+_NOT_HANDED = object()
+"""What ``_LocalRun.reasons`` holds for a call handed no ``dispatch_reason``."""
+
+
 class _LocalRun:
     """A recording stand-in for run_scoped_verification; *body*, when set, is
     awaited with the call's admission plan before the verdict. Each call's
-    ``verify_cache`` and ``admission_plan`` are kept apart in *caches* and
-    *plans*, so *calls* compares as before."""
+    ``verify_cache``, ``admission_plan`` and ``dispatch_reason`` are kept apart
+    in *caches*, *plans* and *reasons*, so *calls* compares as before."""
 
     def __init__(self, observe: Callable[[], object]) -> None:
         self.result = _result(True, summary='local verdict')
@@ -405,10 +479,12 @@ class _LocalRun:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.caches: list[CacheAccess | None] = []
         self.plans: list[AdmissionPlan | None] = []
+        self.reasons: list[object] = []
         self.observed: list[object] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.caches.append(kwargs.pop('verify_cache', None))
+        self.reasons.append(kwargs.pop('dispatch_reason', _NOT_HANDED))
         plan = kwargs.pop('admission_plan', None)
         self.plans.append(plan)
         self.calls.append((args, kwargs))
@@ -500,6 +576,7 @@ def _harness(
     config: OrchestratorConfig | None = None,
     verify_cache: CacheAccess | None = None,
     extra_seed: tuple[tuple[str, str], ...] = (),
+    lane_alarm: DegradedLaneAlarm | None = None,
 ) -> _Harness:
     repo = seed_repo(tmp_path / 'repo', RepoSeed(files=(*_SEED.files, *extra_seed), message=_SEED.message))
     base = _git(repo, 'rev-parse', 'HEAD')
@@ -545,7 +622,7 @@ def _harness(
     harness.dispatcher = task_verify_dispatch.TaskVerifyDispatcher(
         pool, GitOps(GitConfig(main_branch='main'), repo),
         policy_of=lambda _config: harness.policy, run_local=harness.local,
-        verify_cache=verify_cache, priority_wiring=wiring,
+        verify_cache=verify_cache, priority_wiring=wiring, lane_alarm=lane_alarm,
     )
     return harness
 
@@ -598,6 +675,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         [cache] = h.local.caches
         assert cache is access
 
@@ -619,6 +697,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         assert h.local.caches == [None]
 
     async def test_a_dispatcher_given_no_access_verifies_outside_the_cache(self, tmp_path: Path) -> None:
@@ -908,6 +987,21 @@ class TestRemoteLeg:
         assert spec.attempt_id == 1
         assert spec.tip_sha == h.tip
 
+    async def test_a_remote_run_records_the_scopes_base_and_the_remote_reason(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        passing = NodeExecution('orchestrator/tests/test_a.py::test_passes', Outcome.PASS, 0.25)
+        verdict = dataclasses.replace(_result(True), leg_outcomes=(LegOutcomes.of('orchestrator', None, [passing]),))
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(verdict)), runner_kwargs={'outcomes_db': db},
+        )
+
+        result = await h.call()
+
+        assert result.run_key is not None
+        run = run_identity(db, result.run_key)
+        assert run is not None
+        assert (run.runner, run.sha, run.base_sha, run.dispatch_reason) == ('laptop', h.tip, h.base, 'remote')
+
     async def test_each_turn_runs_on_a_fresh_runner(self, tmp_path: Path) -> None:
         h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
 
@@ -980,6 +1074,7 @@ class TestRemoteLeg:
         assert result is h.local.result
         h.only_local_call_with_a_plan()
         assert h.only_sidecar()['reason'] == 'runner_unavailable'
+        assert h.local.reasons == ['runner_unavailable']
         assert h.hooks.unavailable_kinds() == [('laptop', 'transport')]
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
@@ -1307,7 +1402,7 @@ class TestHostSymmetry:
 
         assert await merge_runner.cancel_verify() == 0
         merge_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await merging
         await allocator.release(lease)
         assert not call.done()
@@ -1681,6 +1776,211 @@ class TestParity:
 
 
 # ---------------------------------------------------------------------------
+# Lane facts on the dispatch record (PRD plans/task-verify-lanes-prd.md C8)
+# ---------------------------------------------------------------------------
+
+
+def _with_lane(
+    result: VerifyResult, *, lane: str = '', kept: bool = False, note: str = '',
+) -> VerifyResult:
+    return dataclasses.replace(result, host_lane=lane, host_lane_kept=kept, host_lane_note=note)
+
+
+def _lane_facts(sidecar: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        sidecar['remote_runner'], sidecar['host_lane'], sidecar['host_lane_kept'],
+        sidecar['host_lane_note'],
+    )
+
+
+def _sidecar_path(h: _Harness, attempt_id: int = 1) -> Path:
+    [path] = (h.archive_root / '7').glob(f'attempt-{attempt_id}.dispatch-*.json')
+    return path
+
+
+def _recorded_at(sidecar: dict[str, Any]) -> datetime:
+    recorded_at = datetime.fromisoformat(sidecar['recorded_at'])
+    assert recorded_at.tzinfo is not None
+    return recorded_at
+
+
+@pytest.mark.asyncio
+class TestLaneFactsOnTheRecord:
+    async def test_row18_a_remote_verdict_records_its_lane_facts_and_time(
+        self, tmp_path: Path,
+    ) -> None:
+        remote = _with_lane(_result(True), lane='_task-verify-0', note='lane_recreated')
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(remote)))
+
+        before = datetime.now(UTC)
+        await h.call()
+        after = datetime.now(UTC)
+
+        sidecar = h.only_sidecar()
+        assert (sidecar['decision'], sidecar['runner']) == ('remote', 'laptop')
+        assert _lane_facts(sidecar) == ('laptop', '_task-verify-0', False, 'lane_recreated')
+        recorded_at = _recorded_at(sidecar)
+        assert before <= recorded_at <= after
+        assert _sidecar_path(h).name == (
+            f"attempt-1.dispatch-{recorded_at.strftime('%Y%m%dT%H%M%S_%fZ')}.json"
+        )
+
+    @pytest.mark.parametrize(('knobs', 'remote', 'reason'), [
+        pytest.param(
+            {'cross_check_every_n': 1},
+            _with_lane(_result(True), lane='_task-verify-0', kept=True),
+            'cross_check', id='cross_check',
+        ),
+        pytest.param(
+            {'red_confirms_locally': True},
+            _with_lane(_result(False, category='test_failure'), note='no_free_lane'),
+            'red_confirm', id='red_confirm',
+        ),
+    ])
+    async def test_row19_a_local_rerun_keeps_the_remote_results_lane_facts(
+        self, tmp_path: Path, knobs: dict[str, Any], remote: VerifyResult, reason: str,
+    ) -> None:
+        policy = dataclasses.replace(_ORCH_ONLY, **knobs)
+        h = _harness(tmp_path, policy, transport=_Transport(verify=_answers(remote)))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        sidecar = h.only_sidecar()
+        assert (sidecar['runner'], sidecar['reason']) == ('local', reason)
+        assert _lane_facts(sidecar) == (
+            'laptop', remote.host_lane, remote.host_lane_kept, remote.host_lane_note,
+        )
+        _recorded_at(sidecar)
+
+    @pytest.mark.parametrize(('policy', 'touch', 'verify', 'reason'), [
+        pytest.param(
+            TaskVerifyPolicy(host_policy='remote_modules', remote_modules=('fused_memory',)),
+            _A_PY, _never_called, 'not_eligible', id='not-eligible',
+        ),
+        pytest.param(_ORCH_ONLY, _A_PY, _exits(255), 'runner_unavailable', id='unavailable'),
+        pytest.param(
+            _ORCH_ONLY, _A_PY,
+            _answers(_with_lane(
+                _result(False, category=sorted(INFRA_TRANSIENT_CATEGORIES)[0]),
+                lane='_task-verify-0',
+            )),
+            'infra_transient', id='infra-transient',
+        ),
+    ])
+    async def test_a_dispatch_with_no_remote_result_records_the_lane_defaults(
+        self, tmp_path: Path, policy: TaskVerifyPolicy, touch: str, verify: VerifyAnswer,
+        reason: str,
+    ) -> None:
+        h = _harness(tmp_path, policy, touch=touch, transport=_Transport(verify=verify))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        sidecar = h.only_sidecar()
+        assert sidecar['reason'] == reason
+        assert _lane_facts(sidecar) == (None, '', False, '')
+        _recorded_at(sidecar)
+
+
+def _bound_lane_alarm(tmp_path: Path) -> tuple[DegradedLaneAlarm, ReportedStores]:
+    stores = bound_reporter(tmp_path / 'cold-fallbacks')
+    return DegradedLaneAlarm(stores.reporter), stores
+
+
+def _pending_lane_alarms(stores: ReportedStores) -> list[Any]:
+    return stores.pending(ColdFallbackSite.TASK_VERIFY_LANE, ShortfallReason.NO_FREE_LANE)
+
+
+@pytest.mark.asyncio
+class TestDegradedLaneAlarmFromTheDispatcher:
+    async def test_the_first_degraded_remote_verdict_files_one_l1_and_the_next_appends(
+        self, tmp_path: Path,
+    ) -> None:
+        alarm, stores = _bound_lane_alarm(tmp_path)
+        degraded = _with_lane(_result(True), note='no_free_lane')
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(degraded)),
+            lane_alarm=alarm,
+        )
+
+        first = await h.call(attempt_id=1)
+
+        assert first.passed is True
+        assert h.local.calls == []
+        assert h.hooks.unavailable == []
+        assert 'laptop' not in h.quarantine
+        [record] = _pending_lane_alarms(stores)
+        assert record.level == 1
+        assert 'laptop' in record.detail
+        assert h.tip in record.detail
+
+        await h.call(attempt_id=2)
+
+        [appended] = _pending_lane_alarms(stores)
+        assert (appended.id, appended.dedupe_count) == (record.id, 1)
+
+    async def test_a_kept_verdict_files_nothing_and_resolves_nothing(self, tmp_path: Path) -> None:
+        alarm, stores = _bound_lane_alarm(tmp_path)
+        degraded = _with_lane(_result(True), note='no_free_lane')
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(degraded)),
+            lane_alarm=alarm,
+        )
+        await h.call(attempt_id=1)
+        [record] = _pending_lane_alarms(stores)
+
+        h.transport.verify = _answers(
+            _with_lane(_result(True), lane='_task-verify-0', kept=True),
+        )
+        await h.call(attempt_id=2)
+
+        assert stores.all_pending() == [record]
+        assert len(stores.events()) == 1
+
+    @pytest.mark.parametrize(('knobs', 'remote'), [
+        pytest.param({'cross_check_every_n': 1}, _result(True), id='cross_check'),
+        pytest.param(
+            {'red_confirms_locally': True}, _result(False, category='test_failure'),
+            id='red_confirm',
+        ),
+    ])
+    async def test_a_remote_verdict_rerun_locally_still_files(
+        self, tmp_path: Path, knobs: dict[str, Any], remote: VerifyResult,
+    ) -> None:
+        alarm, stores = _bound_lane_alarm(tmp_path)
+        degraded = _with_lane(remote, note='no_free_lane')
+        h = _harness(
+            tmp_path, dataclasses.replace(_ORCH_ONLY, **knobs),
+            transport=_Transport(verify=_answers(degraded)), lane_alarm=alarm,
+        )
+
+        await h.call(attempt_id=1)
+
+        assert h.only_sidecar(attempt_id=1)['runner'] == 'local'
+        [record] = _pending_lane_alarms(stores)
+        assert record.level == 1
+
+    async def test_an_unavailable_remote_leg_reports_nothing(self, tmp_path: Path) -> None:
+        alarm, stores = _bound_lane_alarm(tmp_path)
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_exits(255)), lane_alarm=alarm)
+
+        await h.call(attempt_id=1)
+
+        assert h.only_sidecar(attempt_id=1)['reason'] == 'runner_unavailable'
+        assert stores.all_pending() == []
+        assert stores.events() == []
+        h.quarantine.discard('laptop')
+
+        h.transport.verify = _answers(_with_lane(_result(True), note='no_free_lane'))
+        await h.call(attempt_id=2)
+
+        assert h.only_sidecar(attempt_id=2)['reason'] == 'remote'
+        [record] = _pending_lane_alarms(stores)
+        assert record.level == 1
+
+
+# ---------------------------------------------------------------------------
 # The harness's seams: the policy read from config, and the green's runner
 # ---------------------------------------------------------------------------
 
@@ -1792,6 +2092,7 @@ class TestStaleDecisionAfterRollback:
 
         assert result is h.local.result
         assert h.local.calls == [h.expected_call(), h.expected_call()]
+        assert h.local.reasons == ['no_host', _NOT_HANDED]
         assert len(h.sidecars()) == 1
         assert h.dispatcher.decision_for('7', 1) is None
 
@@ -1830,3 +2131,59 @@ class TestRemotePriorityPick:
         assert result.passed is True
         assert h.only_sidecar()['reason'] == 'remote'
         assert h.picks == []
+
+
+# ---------------------------------------------------------------------------
+# Task 10786 (PRD canonical-build-path C10): every task verify that returns
+# reports its build_cache facts to the process observer
+# ---------------------------------------------------------------------------
+
+
+def _with_build_cache(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(result, build_cache=SHARED_OK)
+
+
+@pytest.mark.asyncio
+class TestBuildCacheObservations:
+    async def test_a_local_verdict_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy())
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        [row] = observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('ws', 'task', '7')
+        assert row['build_cache'] == SHARED_OK.to_wire()
+
+    async def test_a_remote_verdict_is_observed_on_its_runner(self, tmp_path: Path) -> None:
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, _ORCH_ONLY, transport=transport)
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            result = await h.call()
+
+        assert h.local.calls == []
+        assert result.build_cache == SHARED_OK
+        [row] = observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('laptop', 'task', '7')
+
+    async def test_a_cross_check_observes_the_remote_then_the_local_run(self, tmp_path: Path) -> None:
+        policy = dataclasses.replace(_ORCH_ONLY, cross_check_every_n=1)
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, policy, transport=transport)
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert h.only_sidecar()['reason'] == 'cross_check'
+        assert [row['host'] for row in observation_rows(tmp_path / 'obs')] == ['laptop', 'ws']
+
+    async def test_a_verdict_without_facts_writes_no_row(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert observation_rows(tmp_path / 'obs') == []

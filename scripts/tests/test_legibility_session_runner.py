@@ -28,23 +28,25 @@ from legibility.session_runner import (
     SessionRunner,
     StageSpec,
 )
-from shared.account_reserve import WorkKind
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_NEAR_CAP_MESSAGES
 from shared.cli_invoke import resolve_claude_binary
 from shared.config_models import UsageCapConfig
+from shared.invocation_outcome import AuthFailed
 from shared.testing import make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
     RELEASE_AT,
     RESERVE_ACCOUNT,
     ReserveClock,
+    cap_account,
     cap_all_but_reserve,
     reserve_gate,
 )
 
 from shared import usage_gate
 
-pytestmark = pytest.mark.timeout(60)
+pytestmark = [pytest.mark.timeout(60), pytest.mark.medium]
 
 
 _CLASSIFIER_STAGE = StageSpec(
@@ -253,6 +255,7 @@ def test_a_pool_whose_every_account_is_capped_defers(
 
     assert isinstance(exc, session_runner.NoHeadroom), exc
     assert 'all 2 pool accounts capped' in str(exc)
+    assert exc.clears_at is None, 'the pool named no instant this lifts at'
 
 
 def test_a_partly_auth_failed_pool_defers_without_claiming_every_account_is_capped(
@@ -267,6 +270,7 @@ def test_a_partly_auth_failed_pool_defers_without_claiming_every_account_is_capp
     assert 'will not clear' in message, (
         f'the auth-failed account must not be promised back at the reset; got {message!r}'
     )
+    assert exc.clears_at is None, 'the pool named no instant this lifts at'
 
 
 def test_a_model_scope_exhausted_everywhere_defers_until_the_scope_resets(
@@ -294,17 +298,25 @@ def test_a_model_scope_exhausted_everywhere_defers_until_the_scope_resets(
 def test_a_near_cap_pool_never_claims_a_cap_that_did_not_happen(
     fake_claude_cli, pool_roster, sentinel_login,
 ):
-    """A near-cap verdict takes no phase transition, so the bounded retry runs
-    out while the gate still considers an account live. That is not a cap and
-    will not clear at a reset, and the reason must not say otherwise."""
+    """A near-cap failure is the attempt's own failure, not a cap (S20 η, D5).
+
+    The slot annotates the account near-cap and takes no phase transition, and
+    the cap-retry loop returns the failure after its one dispatch, so the call
+    fails as an ordinary invocation failure naming the account: nothing was
+    capped, nothing fails over, and nothing waits for a reset.
+    """
     [exc], gate = _run(
         fake_claude_cli, pool_roster, {_P: _NEAR_CAP, _Q: _NEAR_CAP}, _P, _Q,
     )
 
-    assert isinstance(exc, session_runner.NoHeadroom), exc
+    assert isinstance(exc, session_runner.InvocationFailed), exc
+    assert not isinstance(exc, session_runner.NoHeadroom), exc
+    assert len(fake_claude_cli.calls()) == 1, 'a near-cap failure does not fail over'
+    assert gate.capped_account_names == ()
+    assert gate.auth_failed_account_names == ()
+    assert gate.active_account_name == _P
     message = str(exc)
-    assert gate.active_account_name is not None
-    assert gate.active_account_name in message, message
+    assert _P in message, message
     assert 'capped' not in message.lower(), message
 
 
@@ -377,8 +389,7 @@ def test_a_missing_claude_binary_is_a_loud_failure_naming_the_cwd(
 def test_a_call_that_outlives_its_stage_timeout_fails_naming_the_timeout(
     fake_claude_cli, pool_roster, sentinel_login,
 ):
-    """6s, not less: a failure under 5s with no cost reads to the shared
-    runner's heuristic net as an unrecognised cap."""
+    """A call killed at its stage timeout fails naming the timeout."""
     stage = dataclasses.replace(_CLASSIFIER_STAGE, timeout_secs=6)
     [exc], _gate = _run(
         fake_claude_cli, pool_roster, {_P: {'sleep_secs': 30}}, _P, stage=stage,
@@ -441,7 +452,49 @@ def test_a_reserve_refused_call_defers_naming_the_reserve_and_its_release(
     assert RESERVE_ACCOUNT in message, message
     assert RELEASE_AT.isoformat() in message, message
     assert 'pool accounts capped' not in message, message
+    assert excinfo.value.clears_at == RELEASE_AT, (
+        'the release must cross the boundary typed, never only as prose'
+    )
     assert fake_claude_cli.calls() == []
+
+
+def test_a_reserve_refusal_naming_rejected_credentials_promises_no_release(
+    fake_claude_cli, sentinel_login, tmp_path,
+):
+    """The reserve's release lifts the refusal, not a rejected credential, so
+    a refusal that also names one is only partly self-clearing. Like the
+    mixed row, it must carry no promise that would keep it from posting."""
+    gate = reserve_gate(
+        tmp_path, clock=ReserveClock(PROTECTED), account_names=(_P, _Q, RESERVE_ACCOUNT),
+    )
+    cap_account(gate, _P)
+    _reject_credentials(gate, _Q)
+
+    with SessionRunner(gate, label='t') as runner:
+        invoke = runner.invoker(_CLASSIFIER_STAGE)
+        with pytest.raises(session_runner.NoHeadroom) as excinfo:
+            invoke('the prompt', 'haiku')
+
+    message = str(excinfo.value)
+    assert RESERVE_ACCOUNT in message and RELEASE_AT.isoformat() in message, (
+        f'the premise: the reserve refused this call; got {message!r}'
+    )
+    assert _Q in message, message
+    assert excinfo.value.clears_at is None, (
+        f'{_Q} stays rejected after the release, so the refusal must not be '
+        f'promised to clear by itself'
+    )
+    assert fake_claude_cli.calls() == []
+
+
+def _reject_credentials(gate, name: str) -> None:
+    """Mark *name* AUTH_FAILED as a real 401 on it would, through the gate's
+    public lease-and-report seams (cf. ``shared.testing_reserve.cap_account``)."""
+    others = [acct for acct in gate.account_names if acct != name]
+    lease = gate.try_lease(exclude=others, work_class=WorkClass(kind=WorkKind.ESSENTIAL))
+    assert lease is not None and lease.name == name, lease
+    usage_gate.InvokeSlot(gate, lease).report(AuthFailed(status=401))
+    assert name in gate.auth_failed_account_names
 
 
 def test_a_census_call_declares_background_work(fake_claude_cli, sentinel_login):

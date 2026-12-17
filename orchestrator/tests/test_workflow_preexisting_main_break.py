@@ -15,17 +15,20 @@ the real VERIFY-branch call site through ``_execute_verify_review_loop``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from escalation.queue import EscalationQueue
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.triage_text import SUMMARY_CHARS, clip_cause
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
     TaskWorkflow,
@@ -127,6 +130,7 @@ def _make_workflow_with_queue(tmp_path: Path) -> tuple[TaskWorkflow, EscalationQ
 
 def _block_at_the_verify_call_site(
     workflow: TaskWorkflow, *also: AbstractContextManager,
+    verify_result: VerifyResult = COMPILE_ERROR_RESULT,
 ) -> WorkflowOutcome:
     """Run the execute/verify/review loop past a stubbed EXECUTE into an inherited verify break."""
 
@@ -138,7 +142,7 @@ def _block_at_the_verify_call_site(
             ))
             stack.enter_context(patch(
                 'orchestrator.workflow.run_scoped_verification',
-                new=AsyncMock(return_value=COMPILE_ERROR_RESULT),
+                new=AsyncMock(return_value=verify_result),
             ))
             stack.enter_context(patch(
                 'orchestrator.workflow.verify_failure_is_preexisting_on_main',
@@ -364,6 +368,56 @@ class TestInheritedBreakEscalationFiling:
             'compile_error', COMPILE_ERROR_RESULT.cause_hint, MAIN_SHA,
         )
         assert esc.suggested_action == MainHealthNextAction.STEWARD_RERUN_IN_ISOLATION
+
+    def test_inherited_break_l0_carries_the_red_verifys_identity(self, tmp_path: Path) -> None:
+        workflow, queue = _make_workflow_with_queue(tmp_path)
+
+        _block_at_the_verify_call_site(workflow)
+
+        [esc] = queue.get_by_task(workflow.task_id, level=0)
+        assert esc.verify_failure == {
+            'category': COMPILE_ERROR_RESULT.category,
+            'cause_hint': COMPILE_ERROR_RESULT.cause_hint,
+        }
+
+
+
+def _compile_leg(i: int) -> str:
+    return (
+        f'error TS2769: src/widgets/panel_{i}.tsx:12 No overload matches this call; '
+        'argument of type string is not assignable to type Colour'
+    )
+
+
+def _with_cause_hint(cause_hint: str) -> VerifyResult:
+    return dataclasses.replace(COMPILE_ERROR_RESULT, cause_hint=cause_hint)
+
+
+class TestInheritedBreakL0SummaryIsElidedNotSliced:
+    """The L0's summary quotes the inherited cause whole when it fits, and says so when it is cut."""
+
+    def test_a_three_leg_cause_hint_appears_whole_in_the_l0_summary(self, tmp_path: Path) -> None:
+        cause_hint = ' | '.join(_compile_leg(i) for i in range(3))
+        assert 120 < len(cause_hint) < SUMMARY_CHARS - 100
+        workflow, queue = _make_workflow_with_queue(tmp_path)
+
+        _block_at_the_verify_call_site(workflow, verify_result=_with_cause_hint(cause_hint))
+
+        [esc] = queue.get_by_task(workflow.task_id, level=0)
+        assert cause_hint in esc.summary
+
+    def test_an_oversized_cause_hint_leaves_a_capped_l0_summary_ending_in_the_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        cause_hint = ' | '.join(_compile_leg(i) for i in range(24))
+        assert len(cause_hint) > 2_500
+        workflow, queue = _make_workflow_with_queue(tmp_path)
+
+        _block_at_the_verify_call_site(workflow, verify_result=_with_cause_hint(cause_hint))
+
+        [esc] = queue.get_by_task(workflow.task_id, level=0)
+        assert len(esc.summary) <= SUMMARY_CHARS
+        assert ends_in_elided(esc.summary, clip_cause(cause_hint))
 
 
 class TestCrossTaskInheritedBreakDedup:

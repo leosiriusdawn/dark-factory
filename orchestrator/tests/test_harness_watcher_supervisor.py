@@ -20,14 +20,21 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
+from escalation import watcher
+from escalation.actionable_l1 import actionable_l1s
 from escalation.models import RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
+from escalation.triage_ack import TRIAGE_ACK_STALENESS
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
@@ -46,6 +53,8 @@ from orchestrator.harness import (
 )
 from orchestrator.pause_policy import PAUSE_POLICY, PauseClass
 from orchestrator.scheduler import Scheduler
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-3: Config field presence and defaults
@@ -2385,7 +2394,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     # Mock all startup side-effect methods not under call-order observation.
     h._start_escalation_server = AsyncMock()
     h._start_merge_worker = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()
@@ -2423,6 +2431,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     return h, parent
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestWatcherSupervisorRunWiring:
     """Behavioral run()-lifecycle test replacing the brittle source-guard meta-tests.
 
@@ -3146,10 +3155,14 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
 
 # ---------------------------------------------------------------------------
 # Tools SKILL.md depends on are granted and not disallowed (tasks 1501, 2629,
-# 3176, 3726, 3999, 4081, 10426)
+# 3176, 3726, 3999, 4081, 5255, 10426)
 # ---------------------------------------------------------------------------
 
 _FILING_PAIR = ('mcp__fused-memory__submit_task', 'mcp__fused-memory__resolve_ticket')
+_TICKET_FAILURE_PROBE_READS = (
+    'mcp__fused-memory__get_ticket',
+    'mcp__fused-memory__find_tasks_by_metadata',
+)
 _RECORD_AND_MERGE_STATE_READS = (
     'mcp__escalation__get_escalation',
     'mcp__escalation__get_task_escalation_history',
@@ -3178,6 +3191,11 @@ _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
     ('mcp__fused-memory__search_tasks',
      "SKILL.md's existence checks call it, so a refused lookup would read as "
      "'no matching task' (task 10426)"),
+    *((tool, "the ticket_failure rule reads the failed ticket's durable "
+             'candidate_json payload with get_ticket and probes for the finding '
+             'by exact metadata with find_tasks_by_metadata before refiling; '
+             'ticket status cannot tell a lost finding from a landed one (task 5255)')
+      for tool in _TICKET_FAILURE_PROBE_READS),
 )
 
 
@@ -3401,6 +3419,7 @@ class TestWatcherSkillDrainProtocol:
 
 _READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
     *_RECORD_AND_MERGE_STATE_READS,
+    *_TICKET_FAILURE_PROBE_READS,
     'mcp__escalation__get_pending_escalations',
     'mcp__escalation__get_task_escalations',
     'mcp__fused-memory__get_task',
@@ -3676,6 +3695,131 @@ class TestWatcherNoParkingSites:
 
 
 # ---------------------------------------------------------------------------
+# task 5255: ticket_failure probes before it refiles, and refiles at most once
+# ---------------------------------------------------------------------------
+
+_TICKET_FAILURE_HEADING = '#### `ticket_failure`'
+_MCP_TOOL_TOKEN = r'mcp__[a-z-]+__[a-z0-9_]+'
+_SOURCE_LITERAL = r'["\']source["\']\s*:\s*["\']([^"\']+)["\']'
+
+
+def _ticket_failure_code_blocks() -> list[str]:
+    return _fenced_code_blocks(_skill_section(_watcher_skill_text(), _TICKET_FAILURE_HEADING))
+
+
+def _ticket_failure_submit_code() -> str:
+    code = '\n'.join(block for block in _ticket_failure_code_blocks() if 'submit_task(' in block)
+    assert code, 'the ticket_failure section has no submit_task( code block'
+    return code
+
+
+class TestWatcherTicketFailureRule:
+    """A ticket_failure record is probed by payload, never trusted by status.
+
+    Pins only call shapes and structured tokens of the section: tool names,
+    call order, the refile's source key, resolve_ticket status literals, the
+    server-stamped metadata keys the refile drops and its submit error branch.
+    """
+
+    def test_the_rule_calls_the_probe_reads_and_the_filing_pair(self) -> None:
+        code = '\n'.join(_ticket_failure_code_blocks())
+        called = set(re.findall(_MCP_TOOL_TOKEN, code))
+        required = {*_TICKET_FAILURE_PROBE_READS, 'mcp__fused-memory__search_tasks', *_FILING_PAIR}
+        missing = sorted(required - called)
+        assert not missing, (
+            'the ticket_failure rule must read the payload, probe exactly and '
+            'semantically, then file through the two-phase API; '
+            f'missing from its code blocks: {missing}'
+        )
+
+    def test_the_rule_reads_the_payload_and_probes_before_it_files(self) -> None:
+        code = '\n'.join(_ticket_failure_code_blocks())
+        submit_at = code.find('submit_task(')
+        assert submit_at != -1, 'the ticket_failure section has no submit_task( call'
+        late = [
+            call
+            for call in ('get_ticket(', 'find_tasks_by_metadata(', 'search_tasks(')
+            if not 0 <= code.find(call) < submit_at
+        ]
+        assert not late, (
+            'probe, do not trust status: the rule must read the payload and '
+            f'probe for an owner before it files; absent or after submit_task: {late}'
+        )
+        searches = re.findall(r'search_tasks\([^)]*\)', code, re.S)
+        assert any('score_threshold=' in call for call in searches), (
+            'the semantic probe must pass score_threshold=, so a paraphrased '
+            f'owner is not filtered out by the default; search_tasks calls: {searches}'
+        )
+
+    def test_the_refile_source_is_the_loop_breakers_key(self) -> None:
+        blocks = _ticket_failure_code_blocks()
+        submit_sources = [
+            source
+            for block in blocks
+            if 'submit_task(' in block
+            for source in re.findall(_SOURCE_LITERAL, block)
+        ]
+        assert len(submit_sources) == 1, (
+            'the refile submit_task metadata must carry exactly one "source" '
+            f'literal, the loop-breaker key; found {submit_sources}'
+        )
+        source = submit_sources[0]
+        checks = [block for block in blocks if 'submit_task(' not in block and source in block]
+        assert checks, (
+            f'the refile source {source!r} must also appear in a non-filing code '
+            "block, the loop-breaker check on the failed ticket's candidate "
+            'metadata; a renamed source would otherwise silently disarm it'
+        )
+
+    def test_the_refile_drops_the_submit_stamped_metadata_keys(self) -> None:
+        submit_code = _ticket_failure_submit_code()
+        undropped = [
+            key
+            for key in (DECLARED_SCOPE_METADATA_KEY, '_causation_id')
+            if not re.search(rf'["\']{key}["\']', submit_code)
+        ]
+        assert not undropped, (
+            "get_ticket's candidate metadata is the post-stamp value: a resubmitted "
+            'declared_scope is refused by shared/src/shared/declared_scope.py::stamp_violation, '
+            "and a carried _causation_id misattributes the refile's creation-journal row "
+            f'to the original run; the refile code names no drop of: {undropped}'
+        )
+
+    def test_a_refused_refile_submission_is_promoted_not_indexed(self) -> None:
+        assert re.search(r'["\']error_type["\']', _ticket_failure_submit_code()), (
+            'a submit_task answer with no "ticket" key filed nothing and must be '
+            'promoted with its error; the refile code has no "error_type" branch'
+        )
+
+    def test_resolve_ticket_branches_on_every_status_and_closes_benign_or_converted(self) -> None:
+        blocks = _ticket_failure_code_blocks()
+        resolve_code = '\n'.join(block for block in blocks if 'resolve_ticket(' in block)
+        assert resolve_code, 'the ticket_failure section has no resolve_ticket( code block'
+        missing = [
+            status
+            for status in ('created', 'combined', 'refused', 'failed', 'pending', 'awaiting_curation')
+            if not re.search(rf'["\']{status}["\']', resolve_code)
+        ]
+        assert not missing, (
+            'the refile must branch on every resolve_ticket status as a quoted literal '
+            '(fused-memory/src/fused_memory/server/tools.py::resolve_ticket); '
+            f'missing: {missing}'
+        )
+        class_lines = [
+            line
+            for block in blocks
+            if 'mcp__escalation__resolve_issue(' in block
+            for line in re.findall(r'resolution_class\s*=.*', block)
+        ]
+        classes = {cls for line in class_lines for cls in re.findall(r'["\']([a-z-]+)["\']', line)}
+        assert classes == {'benign', 'converted'}, (
+            "a ticket_failure close is 'converted' when a ticket was refiled, "
+            f"else 'benign'; found {sorted(classes)} on {class_lines}"
+        )
+        assert classes <= RESOLUTION_CLASSES
+
+
+# ---------------------------------------------------------------------------
 # task 3726: every per-category routing handler ends in a terminal disposition
 # ---------------------------------------------------------------------------
 
@@ -3767,25 +3911,51 @@ def _submit_sample_l2(
     return esc.id
 
 
+def _submit_triaged_l1(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    triaged_at: str,
+    updated_at: str | None = None,
+    category: str = 'infra_issue',
+) -> str:
+    """Submit a pending L1 carrying an explicit triage stamp and return its id."""
+    from escalation.models import Escalation
+    esc = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role='test-agent',
+        severity='blocking',
+        category=category,
+        summary='sample triaged L1 for actionable-L1 precheck test',
+        level=1,
+        triaged_at=triaged_at,
+        triage_note='left pending on purpose',
+        updated_at=updated_at,
+    )
+    queue.submit(esc)
+    return esc.id
+
+
+def _stamped_triaged_at(queue: EscalationQueue, escalation_id: str) -> datetime:
+    stamped = queue.get(escalation_id)
+    assert stamped is not None and stamped.triaged_at
+    return datetime.fromisoformat(stamped.triaged_at)
+
+
+_TRIAGED_AT = datetime(2026, 12, 2, 10, 4, 40, tzinfo=UTC)
+
+
 class TestWatcherHasActionableL1:
     """Harness._watcher_has_actionable_l1() — pre-boot empty-queue precheck.
 
-    "Actionable L1" = at least one pending level-1 escalation whose id is
-    NOT already a member of a pending level-2 cluster.  Fails OPEN (returns
-    True) whenever the escalation queue is unset or unreadable — a precheck
-    bug must never silently drop L1 handling.
+    The rule it applies is escalation/src/escalation/actionable_l1.py::actionable_l1s;
+    TestLaunchCheckAndWaitAgree pins it scenario by scenario.  These tests pin
+    what the precheck adds around the rule: it fails OPEN (returns True)
+    whenever the escalation queue is unset or unreadable, or the precheck
+    itself fails — a precheck bug must never silently drop L1 handling — and
+    it logs the L1s it launched for.
     """
-
-    def test_empty_queue_returns_false(self, tmp_path: Path) -> None:
-        """No escalations at all — nothing actionable, skip the launch."""
-        h, _queue = _make_harness_with_queue(tmp_path)
-        assert h._watcher_has_actionable_l1() is False
-
-    def test_one_pending_l1_no_l2_returns_true(self, tmp_path: Path) -> None:
-        """A single pending L1 with no L2 clusters at all — actionable."""
-        h, queue = _make_harness_with_queue(tmp_path)
-        _submit_sample_l1(queue)
-        assert h._watcher_has_actionable_l1() is True
 
     def test_queue_none_fails_open_true(self, tmp_path: Path) -> None:
         """_escalation_queue is None (unset) — fail open, launch anyway."""
@@ -3799,90 +3969,233 @@ class TestWatcherHasActionableL1:
         with patch.object(queue, 'get_pending', side_effect=RuntimeError('boom')):
             assert h._watcher_has_actionable_l1() is True
 
-    def test_only_l1_is_promoted_member_returns_false(self, tmp_path: Path) -> None:
-        """The only pending L1 is already a member of a pending L2 — not actionable.
-
-        Promoted member L1s remain status==pending at level 1 (SKILL.md), so a
-        naive level==1-and-pending check would relaunch every poll interval
-        while any L2 cluster has unresolved members.
-        """
+    def test_wall_clock_raising_fails_open_true(self, tmp_path: Path) -> None:
+        """A failing clock must not hide the only L1 — fail open, launch anyway."""
         h, queue = _make_harness_with_queue(tmp_path)
-        l1_id = _submit_sample_l1(queue, 'task-promoted')
-        _submit_sample_l2(queue, 'task-promoted-cluster', members=[l1_id])
-        assert h._watcher_has_actionable_l1() is False
+        _submit_triaged_l1(queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat())
 
-    def test_one_promoted_one_not_returns_true(self, tmp_path: Path) -> None:
-        """Two pending L1s, one promoted into an L2 and one not — actionable."""
-        h, queue = _make_harness_with_queue(tmp_path)
-        promoted_id = _submit_sample_l1(queue, 'task-promoted')
-        _submit_sample_l1(queue, 'task-unpromoted')
-        _submit_sample_l2(queue, 'task-promoted-cluster', members=[promoted_id])
-        assert h._watcher_has_actionable_l1() is True
+        def broken_clock() -> datetime:
+            raise RuntimeError('clock unavailable')
 
-    def test_member_missed_by_a_dispositioned_l2_cascade_returns_true(
-        self, tmp_path: Path,
+        assert h._watcher_has_actionable_l1(wall_clock=broken_clock) is True
+
+    def test_actionable_launch_logs_the_l1_ids(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A pending L1 whose resolved L2's cascade missed it — actionable.
-
-        The rotation's drain closes such a stranded member (SKILL.md
-        "Draining pending escalations"), so launching for it is how it leaves
-        the queue. Excluding archived L2s' members here would strand it.
-        """
+        """Each launch names the L1s it was launched for, and only those."""
         h, queue = _make_harness_with_queue(tmp_path)
-        l1_id = _submit_sample_l1(queue, 'task-stranded')
-        l2_id = _submit_sample_l2(queue, 'task-stranded', members=[l1_id])
-        resolve = EscalationQueue.resolve
-
-        def resolve_missing_the_member(
-            self: EscalationQueue, escalation_id: str, *args, **kwargs,
-        ):
-            if escalation_id == l1_id:
-                raise OSError('simulated cascade failure')
-            return resolve(self, escalation_id, *args, **kwargs)
-
-        with patch.object(EscalationQueue, 'resolve', resolve_missing_the_member):
-            queue.resolve(l2_id, 'human answered the cluster', resolution_class='actionable')
-
-        l2, l1 = queue.get(l2_id), queue.get(l1_id)
-        assert l2 is not None and l2.status == 'resolved'
-        assert l1 is not None and l1.status == 'pending'
-        assert h._watcher_has_actionable_l1() is True
-
-    def test_only_l0_returns_false(self, tmp_path: Path) -> None:
-        """Only a pending level-0 escalation — not actionable at L1.
-
-        L0->L1 promotion is owned by the separate _reap_orphan_l0_escalations
-        loop, so an L0-only queue must not trigger a rotation launch.
-        """
-        from escalation.models import Escalation
-        h, queue = _make_harness_with_queue(tmp_path)
-        esc = Escalation(
-            id=queue.make_id('task-l0'),
-            task_id='task-l0',
-            agent_role='test-agent',
-            severity='blocking',
-            category='infra_issue',
-            summary='sample L0 for actionable-L1 precheck test',
-            level=0,
+        acked_id = _submit_triaged_l1(
+            queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat(),
         )
-        queue.submit(esc)
-        assert h._watcher_has_actionable_l1() is False
+        fresh_id = _submit_sample_l1(queue, 'task-fresh-l1')
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+            assert h._watcher_has_actionable_l1(
+                wall_clock=lambda: _TRIAGED_AT + timedelta(hours=1),
+            ) is True
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(fresh_id in m for m in messages), messages
+        assert not any(acked_id in m for m in messages), messages
 
-    def test_only_pending_l2_no_l1_returns_false(self, tmp_path: Path) -> None:
-        """Only a pending L2 cluster, no standalone pending L1 at all — not actionable.
 
-        Complements test_only_l0_returns_false: that test reaches the
-        `if not l1_ids: return False` guard via an L0-only queue. This test
-        reaches the same guard directly via a pure-L2 queue — the common
-        steady state this precheck exists to handle, where an L2 cluster has
-        unresolved members but the queue holds no pending level-1 escalation
-        of its own (e.g. its members were resolved individually and archived).
-        """
+class _NeverRead:
+    """An event source a timeout=0 watch() must never read: it returns after its scan."""
+
+    def read(self, timeout: int | None = None) -> list:
+        raise AssertionError(f'watch() read its event source (timeout={timeout!r})')
+
+
+def _scene_empty(queue: EscalationQueue) -> datetime:
+    return _TRIAGED_AT
+
+
+def _scene_one_untriaged_l1(queue: EscalationQueue) -> datetime:
+    _submit_sample_l1(queue)
+    return _TRIAGED_AT
+
+
+def _scene_only_promoted_l1(queue: EscalationQueue) -> datetime:
+    """Promoted member L1s stay pending at level 1 (SKILL.md), so a naive
+    level-and-status check would relaunch while any L2 has unresolved members."""
+    l1_id = _submit_sample_l1(queue, 'task-promoted')
+    _submit_sample_l2(queue, 'task-promoted-cluster', members=[l1_id])
+    return _TRIAGED_AT
+
+
+def _scene_promoted_and_unpromoted(queue: EscalationQueue) -> datetime:
+    promoted_id = _submit_sample_l1(queue, 'task-promoted')
+    _submit_sample_l1(queue, 'task-unpromoted')
+    _submit_sample_l2(queue, 'task-promoted-cluster', members=[promoted_id])
+    return _TRIAGED_AT
+
+
+def _scene_member_missed_by_resolved_l2_cascade(queue: EscalationQueue) -> datetime:
+    """The rotation's drain closes such a stranded member (SKILL.md "Draining
+    pending escalations"), so launching for it is how it leaves the queue."""
+    l1_id = _submit_sample_l1(queue, 'task-stranded')
+    l2_id = _submit_sample_l2(queue, 'task-stranded', members=[l1_id])
+    resolve = EscalationQueue.resolve
+
+    def resolve_missing_the_member(
+        self: EscalationQueue, escalation_id: str, *args, **kwargs,
+    ):
+        if escalation_id == l1_id:
+            raise OSError('simulated cascade failure')
+        return resolve(self, escalation_id, *args, **kwargs)
+
+    with patch.object(EscalationQueue, 'resolve', resolve_missing_the_member):
+        queue.resolve(l2_id, 'human answered the cluster', resolution_class='actionable')
+
+    l2, l1 = queue.get(l2_id), queue.get(l1_id)
+    assert l2 is not None and l2.status == 'resolved'
+    assert l1 is not None and l1.status == 'pending'
+    return _TRIAGED_AT
+
+
+def _scene_only_l0(queue: EscalationQueue) -> datetime:
+    """L0->L1 promotion is owned by _reap_orphan_l0_escalations, not a rotation."""
+    from escalation.models import Escalation
+    queue.submit(Escalation(
+        id=queue.make_id('task-l0'),
+        task_id='task-l0',
+        agent_role='test-agent',
+        severity='blocking',
+        category='infra_issue',
+        summary='sample L0 for actionable-L1 precheck test',
+        level=0,
+    ))
+    return _TRIAGED_AT
+
+
+def _scene_only_pending_l2(queue: EscalationQueue) -> datetime:
+    """The steady state the precheck exists for: an L2 whose members were
+    resolved individually, and no pending L1 of its own."""
+    _submit_sample_l2(queue, 'task-l2-only-cluster', members=['task-already-resolved-1'])
+    return _TRIAGED_AT
+
+
+def _scene_triaged_unchanged(queue: EscalationQueue) -> datetime:
+    """A rotation stamped the L1 and left it pending; nothing changed since."""
+    l1_id = _submit_sample_l1(queue, 'task-acked')
+    queue.stamp_triage(l1_id, triage_note='held by another record')
+    return _stamped_triaged_at(queue, l1_id)
+
+
+def _scene_veto_streak_sentinel_beside_unrelated_l2(queue: EscalationQueue) -> datetime:
+    """The 2026-12-02 scoping-intake shape: the stamped veto-streak alarm is
+    held by an L2 whose members name a different L1."""
+    covered_id = _submit_sample_l1(queue, '1130')
+    _submit_sample_l2(queue, '1130', members=[covered_id])
+    _submit_triaged_l1(
+        queue,
+        '__recovery_veto_streak__1130',
+        triaged_at=_TRIAGED_AT.isoformat(),
+        category='risk_identified',
+    )
+    return _TRIAGED_AT
+
+
+def _scene_triaged_then_amended(queue: EscalationQueue) -> datetime:
+    l1_id = _submit_sample_l1(queue, 'task-reframed')
+    queue.stamp_triage(l1_id, triage_note='left pending on purpose')
+    triaged = _stamped_triaged_at(queue, l1_id)
+    queue.amend(l1_id, summary='reframed')
+    amended = queue.get(l1_id)
+    assert amended is not None and amended.updated_at
+    assert datetime.fromisoformat(amended.updated_at) > triaged
+    return triaged
+
+
+def _scene_triaged_stamp_stale(queue: EscalationQueue) -> datetime:
+    _submit_triaged_l1(queue, 'task-stale-ack', triaged_at=_TRIAGED_AT.isoformat())
+    return _TRIAGED_AT
+
+
+def _scene_untriaged_beside_triaged(queue: EscalationQueue) -> datetime:
+    _submit_triaged_l1(queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat())
+    _submit_sample_l1(queue, 'task-fresh-l1')
+    return _TRIAGED_AT
+
+
+class TestLaunchCheckAndWaitAgree:
+    """The launch check and the rotation's --level 1 wait apply one rule.
+
+    Each scene is built on a real EscalationQueue, then both readers judge it
+    at the same virtual wall-clock instant: Harness._watcher_has_actionable_l1
+    (via queue.get_pending) and escalation.watcher.watch(level=1) (off the
+    queue dir on disk).  When the wait fires, it must fire on a record the
+    launch check counts, not a covered or stamped one beside it.  With
+    timeout=0 the wait returns right after its initial scan, so no event
+    source is read.
+    """
+
+    @pytest.mark.parametrize(
+        ('scene', 'offset', 'expected'),
+        [
+            pytest.param(_scene_empty, timedelta(hours=1), False, id='empty-queue'),
+            pytest.param(_scene_one_untriaged_l1, timedelta(hours=1), True, id='one-untriaged-l1'),
+            pytest.param(_scene_only_promoted_l1, timedelta(hours=1), False, id='only-promoted-l1'),
+            pytest.param(
+                _scene_promoted_and_unpromoted, timedelta(hours=1), True,
+                id='promoted-plus-unpromoted',
+            ),
+            pytest.param(
+                _scene_member_missed_by_resolved_l2_cascade, timedelta(hours=1), True,
+                id='member-missed-by-resolved-l2-cascade',
+            ),
+            pytest.param(_scene_only_l0, timedelta(hours=1), False, id='only-l0'),
+            pytest.param(_scene_only_pending_l2, timedelta(hours=1), False, id='only-pending-l2'),
+            pytest.param(
+                _scene_triaged_unchanged, timedelta(hours=1), False,
+                id='triaged-unchanged-fresh',
+            ),
+            pytest.param(
+                _scene_veto_streak_sentinel_beside_unrelated_l2, timedelta(hours=1), False,
+                id='veto-streak-sentinel-beside-unrelated-l2',
+            ),
+            pytest.param(
+                _scene_triaged_then_amended, timedelta(minutes=1), True,
+                id='triaged-then-amended',
+            ),
+            pytest.param(
+                _scene_triaged_stamp_stale, TRIAGE_ACK_STALENESS + timedelta(seconds=1), True,
+                id='triaged-stamp-stale',
+            ),
+            pytest.param(
+                _scene_untriaged_beside_triaged, timedelta(hours=1), True,
+                id='untriaged-beside-triaged',
+            ),
+        ],
+    )
+    def test_both_readers_reach_the_expected_verdict(
+        self,
+        tmp_path: Path,
+        scene: Callable[[EscalationQueue], datetime],
+        offset: timedelta,
+        expected: bool,
+    ) -> None:
         h, queue = _make_harness_with_queue(tmp_path)
-        _submit_sample_l2(
-            queue, 'task-l2-only-cluster', members=['task-already-resolved-1']
+        anchor = scene(queue)
+
+        def clock() -> datetime:
+            return anchor + offset
+
+        launch = h._watcher_has_actionable_l1(wall_clock=clock)
+        fired = watcher.watch(
+            queue.queue_dir,
+            _NeverRead(),
+            task_id=None,
+            level=1,
+            timeout=0,
+            current_excludes=lambda: frozenset(),
+            clock=time.monotonic,
+            wall_clock=clock,
         )
-        assert h._watcher_has_actionable_l1() is False
+
+        actionable_ids = {esc.id for esc in actionable_l1s(queue.get_pending(), now=clock())}
+
+        assert launch is expected
+        assert (fired is not None) is expected
+        assert fired is None or fired.id in actionable_ids
 
 
 # ---------------------------------------------------------------------------
@@ -3974,6 +4287,23 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         resolved = queue.get(l2_id)
         assert resolved is not None
         assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_QUEUE
+
+    @pytest.mark.asyncio
+    async def test_skip_when_only_l1_is_triaged_and_unchanged(self, tmp_path: Path) -> None:
+        """The only pending L1 carries a fresh, unchanged triage stamp ->
+        no rotation launch; the loop takes the empty-queue poll sleep.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        l1_id = _submit_sample_l1(queue, 'task-acked')
+        queue.stamp_triage(l1_id, triage_note='left pending on purpose')
+
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
+            f'Expected exactly one recorded sleep of watcher_empty_queue_poll_secs '
+            f'({h.config.watcher_empty_queue_poll_secs}); got {sleep_durations}'
+        )
 
     @pytest.mark.asyncio
     async def test_launch_when_actionable_l1_present(self, tmp_path: Path) -> None:
@@ -4137,7 +4467,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         h.scheduler.pause('cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING)
         h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
         l2_id = _pending_outage_l2_id(h, queue)
-        h.scheduler.resume()
+        h.scheduler.resume(PauseClass.COST_CEILING)
 
         rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
 

@@ -23,9 +23,9 @@ from typing import TypeGuard
 
 import pytest
 from _ast_guard import parse_python_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 OPERATOR_SCRIPT_ROOTS = (REPO_ROOT / 'fused-memory' / 'scripts', REPO_ROOT / 'scripts')

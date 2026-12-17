@@ -73,6 +73,11 @@ def reset_gate_description(subject: str = SPECIMEN_TASK_ID) -> str:
     )
 
 
+def reset_gate_prompt(subject: str = SPECIMEN_TASK_ID) -> str:
+    """Task 5080's wording as a prompt-only submission would carry it."""
+    return f'{reset_gate_title(subject)}\n\n{reset_gate_description(subject)}'
+
+
 def reset_gate_metadata(subject: str = SPECIMEN_TASK_ID) -> dict[str, Any]:
     """Task 5080's real routing shape plus a declared subject.
 

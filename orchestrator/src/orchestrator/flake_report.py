@@ -9,7 +9,8 @@ renders them as text.
 BINDING CONTRACT — READ ONLY.  Nothing in this module opens debt, files a task,
 resolves anything, or escalates.  All ledger DATA comes from α's public READ API
 (``list_open_debt`` / ``read_occurrences`` / ``read_debt_many`` / ``summarize_due`` /
-``read_call_sites_written``);
+``read_call_sites_written``) and from
+``orchestrator/src/orchestrator/flake_debt_acceptance.py::acceptances_covering``;
 the only SQL of its
 own is :func:`probe_ledger`'s single ``sqlite_master`` SELECT, which mutates strictly
 less than those readers do (no DDL, no journal-mode pragma).  The only read outside the
@@ -32,11 +33,12 @@ exists to prevent, one layer down.  :func:`probe_ledger` classifies the file fir
 :func:`render_report` says loudly when the counters are not a measurement.
 
 THRESHOLDS ARE PARAMETERS, not hardcoded comparisons.  The ``DEFAULT_*`` constants below
-mirror PRD §10's defaults, and every counter function takes them as keyword arguments.
-Task θ's ``FlakeLedgerConfig`` (§10) can then pass its configured values into these same
-functions instead of re-deriving any counter at a second site — INV-5
-(no-lockstep-duplication) is the failure mode this PRD exists to fix, and two sites
-computing one rate slightly differently is exactly how it recurs.
+are read off ``FlakeLedgerConfig``'s code defaults (PRD §10), and every counter function
+takes them as keyword arguments.  :func:`build_configured_report` passes a configured
+``FlakeLedgerConfig`` into these same functions for both the CLI and the health sweep,
+instead of re-deriving any counter at a second site — INV-5 (no-lockstep-duplication) is
+the failure mode this PRD exists to fix, and two sites computing one rate slightly
+differently is exactly how it recurs.
 
 LAYERING.  Aggregation and rendering are not storage, so they do not live in α's module.
 :func:`render_report` returns a string and imports no ``click``; the CLI command only
@@ -48,14 +50,17 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
 from shared.task_statuses import OwnerLiveness, owner_liveness
 
+from orchestrator.config import FlakeLedgerConfig
+from orchestrator.flake_debt_acceptance import DebtAcceptance, acceptances_covering
 from orchestrator.flake_ledger import (
     DUE_ITEM_STALE_AFTER,
     DUE_ITEM_STALE_MINUTES,
@@ -74,35 +79,35 @@ from orchestrator.flake_ledger import (
 
 # --- PRD §10 defaults --------------------------------------------------------
 #
-# Mirrored here as module constants so ι has no dependency on task θ's config model
-# (which does not exist yet, and whose dependency edge runs θ → η, i.e. DOWNSTREAM of
-# this task).  Every one is a keyword parameter at the function that uses it.
+# Their one home is orchestrator.config.FlakeLedgerConfig; read off its code defaults.
+_CODE_DEFAULTS = FlakeLedgerConfig()
 
 # §5.6 class 2 BACKSTOP: an open debt row older than this is over age.
-DEFAULT_DEBT_AGE_ESCALATE_DAYS = 3
+DEFAULT_DEBT_AGE_ESCALATE_DAYS = _CODE_DEFAULTS.debt_age_escalate_days
 
 # §5.6 class 1: unconfirmable / (unconfirmable + confirmed) above this rate is
-# "the gate has gone blind".
-DEFAULT_GATE_BLIND_RATE_THRESHOLD = 0.25
+# "the gate has gone blind" ...
+DEFAULT_GATE_BLIND_RATE_THRESHOLD = _CODE_DEFAULTS.gate_blind_rate_threshold
 
 # ... but only once the window carries at least this many observations, so the class
 # cannot fire on 1-of-2.
-DEFAULT_GATE_BLIND_MIN_OBSERVATIONS = 8
+DEFAULT_GATE_BLIND_MIN_OBSERVATIONS = _CODE_DEFAULTS.gate_blind_min_observations
 
-# The window the class-1 rate is computed over (7 days).
-DEFAULT_GATE_BLIND_WINDOW_HOURS = 168
+# The window the class-1 rate is computed over.
+DEFAULT_GATE_BLIND_WINDOW_HOURS = _CODE_DEFAULTS.gate_blind_window_hours
 
 # §5.6 class 3: this many DISTINCT tests suppressed inside one window is systemic
 # host pressure, not N independent flaky tests.
-DEFAULT_SYSTEMIC_DISTINCT_TESTS = 4
-DEFAULT_SYSTEMIC_WINDOW_MINUTES = 60
+DEFAULT_SYSTEMIC_DISTINCT_TESTS = _CODE_DEFAULTS.systemic_distinct_tests
+DEFAULT_SYSTEMIC_WINDOW_MINUTES = _CODE_DEFAULTS.systemic_window_minutes
 
 # The occurrence read is bounded (``flake_occurrence`` is append-only and unpruned by
 # design — α's module docstring, §11 Q1).  A read that fills this limit is surfaced as
 # truncated rather than silently yielding a rate over an unknown window.
 DEFAULT_OCCURRENCE_READ_LIMIT = 20000
 
-# An interactive report must not ride out fused-memory's ~120s restart retry window.
+# An interactive owner read, this report's or `orchestrator flake-ledger-accept`'s, must
+# not ride out fused-memory's ~120s restart retry window.
 DEFAULT_OWNER_READ_BUDGET_SECS = 15.0
 
 
@@ -215,20 +220,64 @@ def format_age(delta: timedelta | None) -> str:
     return f'{total_hours // 24}d {total_hours % 24}h'
 
 
-def _is_over_age(age: timedelta | None, age_days: int) -> bool:
+def is_over_age(age: timedelta | None, age_days: int) -> bool:
     """The §5.6 class-2 age BACKSTOP predicate — the ONE site this comparison is spelled.
 
     Both the ``over_age=N`` summary and the per-row ``OVER-AGE`` marker on the same page
-    come from here.  They previously compared independently, which is INV-5's failure
-    mode in miniature: they agreed only by coincidence, and a single later change (an
-    inclusive bound, a per-test threshold from θ's config) would have desynchronised a
-    row's marker from the count of marked rows in the same render.
+    come from here, and so does the health sweep's class-2 backstop.  The summary and the
+    marker previously compared independently, which is INV-5's failure mode in
+    miniature: they agreed only by coincidence, and a single later change (an inclusive
+    bound, a per-test threshold) would have desynchronised a row's marker from the count
+    of marked rows in the same render.
 
     Strictly greater: a row opened exactly *age_days* ago has not yet EXCEEDED the bound.
     An unknown age is NOT over age — see :func:`_parse_stamp` on why degrading to unknown
     beats degrading to a number.
     """
     return age is not None and age > timedelta(days=age_days)
+
+
+class BackstopAnchor(StrEnum):
+    """The ``flake_debt`` column a row's backstop age is measured from."""
+
+    OWNER_ASSIGNED_AT = 'owner_assigned_at'
+    OPENED_AT = 'opened_at'
+
+
+@dataclass(frozen=True)
+class BackstopSince:
+    """Where a row's backstop age starts: the column, and the stamp it holds."""
+
+    anchor: BackstopAnchor
+    stamp: str
+
+
+def backstop_since(debt: DebtRow) -> BackstopSince:
+    """The stamp the §5.6 class-2 age of *debt* is measured from.
+
+    ``owner_assigned_at`` when the ledger recorded the claim, else the cycle's
+    ``opened_at`` (an unowned row, or an owner claimed before the column existed).  A
+    replacement owner in an old cycle is therefore judged on its own tenure, not the
+    cycle's: plans/flake-ledger-prd.md §5.9.
+    """
+    if debt.owner_assigned_at is None:
+        return BackstopSince(BackstopAnchor.OPENED_AT, debt.opened_at)
+    return BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, debt.owner_assigned_at)
+
+
+_AGE_STAMP = (
+    f'{BackstopAnchor.OWNER_ASSIGNED_AT}, or {BackstopAnchor.OPENED_AT} when no owner '
+    'assignment is recorded'
+)
+
+
+def backstop_age(debt: DebtRow, now: datetime) -> timedelta | None:
+    """How long *debt*'s CURRENT owner has held the row, from :func:`backstop_since`.
+
+    ``None`` when that stamp will not parse (:func:`_parse_stamp`).
+    """
+    since = _parse_stamp(backstop_since(debt).stamp)
+    return None if since is None else now - since
 
 
 # --- §5.6 class 1: the gate has gone blind ----------------------------------
@@ -342,9 +391,11 @@ class NonConvergenceCounter:
     # stamps from remote hosts, so skew between such a host and the dispatcher lands
     # here.  Counted separately because the two have different fixes.
     future_dated: int = 0
-    # Owned rows whose owner reads DONE / cancelled-or-gone; None = owners not read.
+    # Owned rows whose owner reads DONE / cancelled-or-gone, and rows whose won't-fix
+    # acceptance holds (left out of the age and owner counts); None = owners not read.
     owner_done_tests: int | None = None
     owner_closed_tests: int | None = None
+    accepted_tests: int | None = None
 
 
 def _terminal_owner_counts(
@@ -368,6 +419,7 @@ def compute_non_convergence(
     *,
     age_days: int = DEFAULT_DEBT_AGE_ESCALATE_DAYS,
     owner_statuses: OwnerStatuses | None = None,
+    accepted: Collection[str] = (),
 ) -> NonConvergenceCounter:
     """Summarise open debt against §5.6's class-2 triggers.
 
@@ -387,10 +439,19 @@ def compute_non_convergence(
     counted separately (``owner_done_tests`` / ``owner_closed_tests``) because the
     remedies differ.
 
-    An unparseable ``opened_at`` is counted in its own bucket and contributes to neither
-    ``over_age_tests`` nor ``oldest_age``, so a row whose clock cannot be read is
-    visibly unknown rather than silently brand-new.
+    Every age here is :func:`backstop_age`.  A row whose backstop stamp will not parse is
+    counted in its own bucket (``unparseable_opened_at``, named for the stamp it read
+    before task 13188) and contributes to neither ``over_age_tests`` nor ``oldest_age``,
+    so a row whose clock cannot be read is visibly unknown rather than silently
+    brand-new.
+
+    *accepted* names the rows whose won't-fix acceptance holds (:func:`is_accepted`).
+    They count as ``accepted_tests`` and stay in the open, recurrent and unowned counts,
+    but are left out of every age figure and owner count.  They are honoured only with
+    *owner_statuses*, the live read an acceptance holds against.
     """
+    retired = frozenset(accepted) if owner_statuses is not None else frozenset()
+    counted = [row for row in open_debt_rows if row.test_id not in retired]
     recurrent = 0
     over_age = 0
     unowned = 0
@@ -402,20 +463,20 @@ def compute_non_convergence(
             recurrent += 1
         if row.owner_task_id is None:
             unowned += 1
-        opened = _parse_stamp(row.opened_at)
-        if opened is None:
+    for row in counted:
+        age = backstop_age(row, now)
+        if age is None:
             unparseable += 1
             continue
-        age = now - opened
         if age < timedelta(0):
             future_dated += 1
         # Shared with the renderer's per-row marker, so the count and the marked rows
-        # can never disagree — see :func:`_is_over_age`.
-        if _is_over_age(age, age_days):
+        # can never disagree — see :func:`is_over_age`.
+        if is_over_age(age, age_days):
             over_age += 1
         if oldest is None or age > oldest:
             oldest = age
-    owner_done, owner_closed = _terminal_owner_counts(open_debt_rows, owner_statuses)
+    owner_done, owner_closed = _terminal_owner_counts(counted, owner_statuses)
     return NonConvergenceCounter(
         open_tests=len(open_debt_rows),
         recurrent_tests=recurrent,
@@ -427,6 +488,7 @@ def compute_non_convergence(
         future_dated=future_dated,
         owner_done_tests=owner_done,
         owner_closed_tests=owner_closed,
+        accepted_tests=None if owner_statuses is None else len(open_debt_rows) - len(counted),
     )
 
 
@@ -561,7 +623,7 @@ def _chain_universe(
 
     :func:`build_chains` iterates it and :func:`build_report` pre-fetches debt for it,
     and those two sets must not merely happen to agree.  INV-5 (no-lockstep-duplication)
-    is the failure this module's docstrings already name twice, and :func:`_is_over_age`
+    is the failure this module's docstrings already name twice, and :func:`is_over_age`
     was extracted here for exactly this reason after a count and a per-row marker
     "agreed only by coincidence".  Spelled twice, a later change to the universe — say,
     including tests named only by a RESOLVED debt row — would desynchronise the
@@ -594,7 +656,7 @@ def build_chains(
     trigger reads them).
 
     Including tests that have occurrences but NO debt row is also what makes task κ's
-    signal real: κ's acceptance check is that a ``CHRONIC-FLAKY`` marker with no JSONL
+    signal real: κ's acceptance check is that a reify chronic-flaky WARNING line with no JSONL
     present produces an occurrence that appears in THIS REPORT and no second de-flake
     task, which requires the report to show occurrences carrying no debt.
 
@@ -651,13 +713,28 @@ def build_chains(
 
 @dataclass(frozen=True)
 class DebtReportRow:
-    """One open debt row plus its computed age (``None`` when ``opened_at`` won't parse),
-    and, when its test has items on the due list, the oldest item's ``enqueued_at``: the
-    owner filing is pending, not missing."""
+    """One open debt row plus its :func:`backstop_age` (``None`` when its stamp won't
+    parse), and, when its test has items on the due list, the oldest item's
+    ``enqueued_at``: the owner filing is pending, not missing.  *acceptance* is the
+    won't-fix acceptance recorded for this cycle and owner, if any; :func:`is_accepted`
+    says whether it holds."""
 
     debt: DebtRow
     age: timedelta | None
     pending_since: str | None = None
+    acceptance: DebtAcceptance | None = None
+
+
+def is_accepted(row: DebtReportRow, owner_read: OwnerStatuses | OwnerReadFailed | None) -> bool:
+    """*row*'s won't-fix acceptance holds against a live read of its owner.  Without a
+    successful read no acceptance is honoured, so the row alarms as before."""
+    owner = row.debt.owner_task_id
+    return (
+        row.acceptance is not None
+        and isinstance(owner_read, OwnerStatuses)
+        and owner is not None
+        and row.acceptance.holds_for(row.debt, owner_read.liveness(owner))
+    )
 
 
 @dataclass(frozen=True)
@@ -820,11 +897,9 @@ def build_report(
 ) -> FlakeLedgerReport:
     """Read the ledger at *db_path* and aggregate it into a :class:`FlakeLedgerReport`.
 
-    All ledger DATA comes from α's public read API — ``list_open_debt`` /
-    ``read_occurrences`` / ``read_debt_many`` / ``summarize_due`` /
-    ``read_call_sites_written``; the only SQL of this module's own is
-    :func:`probe_ledger`'s ``sqlite_master`` SELECT, which decides whether those readers
-    are safe to call at all.  *now* defaults to the wall clock and is injectable so the
+    All ledger DATA comes from the public readers the module docstring's BINDING CONTRACT
+    names; the only SQL of this module's own is :func:`probe_ledger`'s ``sqlite_master``
+    SELECT, which decides whether those readers are safe to call at all.  *now* defaults to the wall clock and is injectable so the
     whole report is deterministic under test.
 
     The occurrence read is bounded on BOTH axes: ``since`` (so the counters divide by a
@@ -887,6 +962,8 @@ def build_report(
 
     since = (now - timedelta(hours=window_hours)).isoformat()
     open_rows = list_open_debt(db_path)
+    # A failed read honours no acceptance, so every accepted row alarms as before.
+    acceptance_of = acceptances_covering(db_path, open_rows) or {}
     due = summarize_due(db_path, stale_before=now - DUE_ITEM_STALE_AFTER)
     pending_since = {} if due is None else due.pending_since
     occurrences = read_occurrences(db_path, since=since, limit=occurrence_limit)
@@ -930,8 +1007,9 @@ def build_report(
     open_debt = [
         DebtReportRow(
             debt=row,
-            age=(now - opened) if (opened := _parse_stamp(row.opened_at)) is not None else None,
+            age=backstop_age(row, now),
             pending_since=pending_since.get(row.test_id),
+            acceptance=acceptance_of.get(row.test_id),
         )
         for row in open_rows
     ]
@@ -948,6 +1026,32 @@ def build_report(
         systemic_by_call_site=systemic,
         due=due,
         call_sites_written=read_call_sites_written(db_path),
+    )
+
+
+def build_configured_report(
+    db_path: Path,
+    cfg: FlakeLedgerConfig,
+    *,
+    now: datetime | None = None,
+    window_hours: int | None = None,
+) -> FlakeLedgerReport:
+    """:func:`build_report` against *cfg*'s thresholds — the ONE mapping from config
+    leaves to its keywords.
+
+    The CLI and the health sweep both build their report here, so the operator report
+    and the sweep agree on what "over threshold" means.  *window_hours* overrides
+    ``cfg.gate_blind_window_hours`` as the bound of the occurrence read.
+    """
+    return build_report(
+        db_path,
+        now=now,
+        window_hours=cfg.gate_blind_window_hours if window_hours is None else window_hours,
+        age_days=cfg.debt_age_escalate_days,
+        gate_blind_threshold=cfg.gate_blind_rate_threshold,
+        gate_blind_min_observations=cfg.gate_blind_min_observations,
+        systemic_distinct_tests=cfg.systemic_distinct_tests,
+        systemic_window_minutes=cfg.systemic_window_minutes,
     )
 
 
@@ -1008,6 +1112,7 @@ async def corroborate_owners(
             report.generated_at,
             age_days=report.non_convergence.age_threshold_days,
             owner_statuses=read if isinstance(read, OwnerStatuses) else None,
+            accepted={row.debt.test_id for row in report.open_debt if is_accepted(row, read)},
         ),
     )
 
@@ -1057,11 +1162,15 @@ def _owner_cell(row: DebtReportRow, owner_read: OwnerStatuses | OwnerReadFailed 
         if row.pending_since is not None:
             return f'filing pending since {row.pending_since}'
         return '*** NO OWNER (invariant breach) ***'
-    suffix = (
-        _OWNER_LIVENESS_SUFFIX[owner_read.liveness(d.owner_task_id)]
-        if isinstance(owner_read, OwnerStatuses) else ''
-    )
-    return f'owner={d.owner_task_id}{suffix}'
+    if not isinstance(owner_read, OwnerStatuses):
+        return f'owner={d.owner_task_id}'
+    if (acceptance := row.acceptance) is not None and is_accepted(row, owner_read):
+        status = owner_read.statuses.get(d.owner_task_id) or 'gone'
+        return (
+            f"owner={d.owner_task_id} ({status}) ACCEPTED won't-fix: {acceptance.ruling} "
+            f'(accepted {acceptance.accepted_at})'
+        )
+    return f'owner={d.owner_task_id}{_OWNER_LIVENESS_SUFFIX[owner_read.liveness(d.owner_task_id)]}'
 
 
 def _count_or_na(count: int | None) -> str:
@@ -1202,9 +1311,10 @@ def render_report(report: FlakeLedgerReport) -> str:
     for row in report.open_debt:
         d = row.debt
         owner = _owner_cell(row, report.owner_read)
-        # Same predicate the `over_age=N` summary below counts with — never a second
+        # Same predicates the `over_age=N` summary below counts with — never a second
         # spelling of the comparison (INV-5).
-        over = ' OVER-AGE' if _is_over_age(row.age, nc.age_threshold_days) else ''
+        over_age = is_over_age(row.age, nc.age_threshold_days)
+        over = ' OVER-AGE' if over_age and not is_accepted(row, report.owner_read) else ''
         lines.append(
             f'  {d.test_id}  age={format_age(row.age)}  {owner}  '
             f'open_count={d.open_count}{over}'
@@ -1246,19 +1356,21 @@ def render_report(report: FlakeLedgerReport) -> str:
         f'over_age={nc.over_age_tests}  unowned={nc.unowned_tests}  '
         f'owner_done={_count_or_na(nc.owner_done_tests)}  '
         f'owner_closed={_count_or_na(nc.owner_closed_tests)}  '
-        f'oldest={format_age(nc.oldest_age)}'
+        f'oldest={format_age(nc.oldest_age)}  '
+        f'accepted={_count_or_na(nc.accepted_tests)}'
     )
     if nc.unparseable_opened_at:
         lines.append(
-            f'      WARNING: {nc.unparseable_opened_at} row(s) have an unreadable '
-            'opened_at and are excluded from the age figures above'
+            f'      WARNING: {nc.unparseable_opened_at} row(s) have an unreadable age '
+            f'stamp ({_AGE_STAMP}) and are excluded from the age figures above'
         )
     if nc.future_dated:
         # Not cosmetic: a future-dated row can never trip the age backstop, so its debt
         # is invisible to the one trigger that would otherwise catch it eventually.
         lines.append(
-            f'      WARNING: {nc.future_dated} row(s) are FUTURE-DATED (opened_at is '
-            'ahead of now — clock skew) and can never reach the age backstop'
+            f'      WARNING: {nc.future_dated} row(s) are FUTURE-DATED (their age stamp, '
+            f'{_AGE_STAMP}, is ahead of now — clock skew) and can never reach the age '
+            'backstop'
         )
     lines += _owner_liveness_lines(report)
 

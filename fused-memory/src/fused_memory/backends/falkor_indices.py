@@ -56,7 +56,7 @@ want opposite defaults:
   this PRD's own failure mode recurring.  Must be loud.
 * An ACTUAL index the normal form cannot represent is not a surprise and not drift
   to repair.  The PRD defines ``index_type in {RANGE, FULLTEXT}``, VECTOR indices
-  legitimately exist on real graphs (``reindex.py`` drops them), and the PRD says
+  legitimately exist on real graphs (graphiti creates them), and the PRD says
   ``unexpected`` is reported but never acted on.  Raising there would turn the
   detector into a false-alarm generator on every real graph.
 
@@ -621,8 +621,8 @@ def vector_index_properties(record) -> list[str]:
 
     Shape validation and the ``field``-driven fan-out are shared with
     :func:`normalize_index_record` via :func:`_iter_record_properties`; only the
-    per-property predicate differs.  See
-    :meth:`GraphitiBackend.drop_vector_indices` for the defect this replaced.
+    per-property predicate differs.  It replaced task 3769's defect, a record-level
+    ``type == 'VECTOR'`` compare against the ``types`` dict that never matched.
 
     Args:
         record: A mapping with ``label``, ``entity_type``, ``field`` and ``type``
@@ -661,17 +661,16 @@ class IndexCatalogUnsettledError(RuntimeError):
     """The FalkorDB index catalog did not settle within a caller's budget.
 
     Raised by :func:`await_index_catalog_settled` when a record is still not
-    ``OPERATIONAL`` once its settle budget expires, on behalf of
-    :meth:`GraphitiBackend.drop_vector_indices` (before anything has been
-    dropped) and the scratch seed.  Failing closed is the point: an
-    under-construction read can UNDER-report vector indices, and dropping
-    against an index state that was never determined would leave stale
-    fixed-dimension indices behind while the operator believes the rebuild was
-    clean — the silent-fail-soft class ``ensure_indices`` likewise refuses for
-    provisioning (INV-4).
+    ``OPERATIONAL`` once its settle budget expires, on behalf of its callers:
+    the scratch seed (``scripts/seed_scratch_reference_graph.py``), which
+    catches it, and ``scripts/falkordb_soak_shapes.py``.  Failing closed is the
+    point: an under-construction read misreports which indices a graph carries,
+    and acting on an index state that was never determined is the
+    silent-fail-soft class ``ensure_indices`` likewise refuses for provisioning
+    (INV-4).
 
     A DISTINCT type, mirroring the ``IndexHeaderError``-vs-timeout split
-    ``tests/_fm_falkor_live`` makes: "the catalog never settled" and "a DROP
+    ``tests/_fm_falkor_live`` makes: "the catalog never settled" and "an index
     statement was rejected" call for different operator actions.  NOT a
     :class:`TimeoutError`, which is an :class:`OSError` subclass on py3.11+ and
     would be swept up by network/driver error handlers.  NOT a
@@ -685,19 +684,24 @@ def unsettled_index_statuses(records) -> list[tuple[object, object]]:
     """Return the ``(label, status)`` of every record that is not yet OPERATIONAL.
 
     The pure predicate behind the settle barrier
-    :func:`await_index_catalog_settled`, which
-    :meth:`GraphitiBackend.drop_vector_indices` puts in front of its catalog
-    read.  That method's docstring is the account of the rebuild window this
-    exists to detect: a stale ``OPERATIONAL`` row beside its ``'[Indexing] N/M:
-    UNDER CONSTRUCTION'`` replacement.  An empty result means the catalog is
-    SETTLED and safe to act on.
+    :func:`await_index_catalog_settled`, which the scratch seed and the soak
+    shapes script put in front of a catalog read; the soak census and the index
+    activation probe also read it directly.  The window it detects (task 4777,
+    MEASURED against FalkorDB module v41800): an index statement on a label
+    whose merged index carries other fields makes FalkorDB build a
+    REPLACEMENT index, and until that build finishes one ``CALL db.indexes()``
+    returns the new row at ``'[Indexing] N/M: UNDER CONSTRUCTION'`` beside the
+    stale row at ``'OPERATIONAL'``.  After a ``DROP VECTOR INDEX`` the stale row
+    still advertised the dropped property, for ~4 ms on a 1-node graph and
+    0.21-0.75 s at 50k nodes.  An empty result means the catalog is SETTLED and
+    safe to act on.
 
     An EMPTY catalog counts as SETTLED.  This diverges DELIBERATELY from
     ``tests/_fm_falkor_live.await_index_operational``, which treats an empty
     ``result_set`` as NOT ready.  That is correct for its callers — a fixture
     that just issued CREATE and sees nothing is looking at a create that has not
     registered — and wrong here, because an index-free graph is a legitimate
-    production steady state, and a drop on one must return immediately rather
+    production steady state, and a barrier on one must return immediately rather
     than block the full budget and then raise :class:`IndexCatalogUnsettledError`
     about a graph that was never in trouble.  That divergence is why the two do
     not share a predicate.
@@ -781,10 +785,10 @@ async def await_index_catalog_settled(
     BEFORE each sleep, so a settled catalog costs one read and no wait.  An
     empty catalog counts as settled (see :func:`unsettled_index_statuses`).
 
-    *read_catalog* is injected rather than a graph so that
-    ``GraphitiBackend.drop_vector_indices`` keeps reading through its own
-    ``list_indices``; the scratch seed passes :func:`read_index_records` bound
-    to its graph.  *graph_name* only names the graph in the timeout message.
+    *read_catalog* is injected rather than a graph, so a caller chooses its
+    catalog reader; the scratch seed and the soak shapes script pass
+    :func:`read_index_records` bound to their graph.  *graph_name* only names
+    the graph in the timeout message.
 
     There is no ``try``/``except``: a driver error, an absent graph (measured:
     ``Invalid graph operation on empty key``) or a shape error propagates
@@ -928,65 +932,6 @@ def range_create_statement(spec: IndexSpec) -> str:
         f'expected one of {sorted(_VALID_ENTITY_TYPES)}. Refusing to guess the '
         'statement shape: a wrong guess creates an index on the wrong thing, '
         'which the diff then reports as permanently missing.'
-    )
-
-
-def vector_drop_statement(label: str, prop: str, *, entity_type: str) -> str:
-    """Build the per-property VECTOR DROP statement for one indexed property.
-
-    MEASURED 2026-08-16 on throwaway graph ``_impl3769_probe`` (seeded, probed,
-    then ``GRAPH.DELETE``'d):
-
-    * ``DROP VECTOR INDEX FOR (n:Entity) ON (n.emb)`` returns
-      ``Indices deleted: 1``.
-    * ``DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)`` also
-      returns ``Indices deleted: 1``, while the NODE form against that same
-      relationship index fails with ``no such index``.  Graphiti indexes
-      ``fact_embedding`` on RELATES_TO edges and ``name_embedding`` on Entity
-      nodes, so both branches are live in production.
-    * ``DROP INDEX ON :Entity(emb)`` — the old-style form
-      ``GraphitiBackend.drop_index()`` issues — FAILS against a live VECTOR index
-      with ``ERR Unable to drop index on :Entity(emb): no such index.``  That form
-      targets RANGE only, which is why VECTOR needs its own builder rather than
-      reusing ``drop_index``.  See :meth:`GraphitiBackend.drop_vector_indices`
-      for the full defect history (task 3769).
-
-    ``falkordb``'s own client builds the identical statements
-    (``falkordb/asyncio/graph.py``, ``drop_node_vector_index`` /
-    ``drop_edge_vector_index``), independently corroborating the form — but it
-    speaks ``NODE``/``EDGE`` where this module's normal form speaks
-    ``NODE``/``RELATIONSHIP``, which is why the statement is synthesized here
-    rather than delegated: routing through the client would leave the emitted
-    statement unpinnable and leak the vocabulary mismatch into the backend.
-
-    Args:
-        label: The node label or relationship type carrying the index.
-        prop: A SINGLE property name.  Single-property by construction, matching
-            :func:`range_create_statement` and the per-property fan-out
-            :func:`vector_index_properties` produces.
-        entity_type: ``'NODE'`` or ``'RELATIONSHIP'``.  KEYWORD-ONLY, and
-            deliberately so: it and *prop* are both plain ``str``, so a positional
-            swap would type-check and only ONE direction of it raises.  The same
-            ordering holds on :meth:`GraphitiBackend.drop_vector_index`, which
-            wraps this — ``(label, field)`` positional, ``entity_type`` by keyword
-            — so no call site has to re-order arguments to reach the other.
-
-    Returns:
-        The measured-working DROP statement.
-
-    Raises:
-        ValueError: *entity_type* is not ``'NODE'``/``'RELATIONSHIP'``.
-    """
-    if entity_type == 'NODE':
-        return f'DROP VECTOR INDEX FOR (n:{label}) ON (n.{prop})'
-    if entity_type == 'RELATIONSHIP':
-        return f'DROP VECTOR INDEX FOR ()-[e:{label}]-() ON (e.{prop})'
-    raise ValueError(
-        f'vector_drop_statement() got entity_type {entity_type!r} for '
-        f'{label!r}.{prop!r}, expected one of {sorted(_VALID_ENTITY_TYPES)}. '
-        'Refusing to guess the statement shape: a wrong guess drops NOTHING '
-        '(measured: the node form against a relationship vector index fails with '
-        '"no such index") while the caller reports a successful drop.'
     )
 
 

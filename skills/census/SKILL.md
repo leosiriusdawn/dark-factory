@@ -108,7 +108,7 @@ Watch for the final line:
    - **Dispositions:** earlier tickets carried forward to their task outcomes. A done task triggers re-verification (`fixed` or re-filed), and a cancelled task with a reason makes its entry `accepted`.
    - **Cost.**
    The report has no per-stratum coverage section.
-2. **Resolve the tickets.** The `## Filed Tasks` table names the `task_id` of every finding whose task is already known. Call `resolve_ticket` for each row that has only a ticket (its disposition reads `open … pending`; it resolves on the next run); for cross-project tickets, use the project root the report names. Triage or re-prioritise what landed: a ticket's priority is set from its cluster's severity (`scripts/legibility/census_filing.py`), so check that the severity fits.
+2. **Resolve the tickets.** The `## Filed Tasks` table names the `task_id` of every finding whose task is already known. Call `resolve_ticket` with `timeout_seconds=0` for each row that has only a ticket (its disposition reads `open … pending`): a ticket still being curated answers at once as open and is carried to the next run, where it resolves, instead of costing a full wait per row. For cross-project tickets, use the project root the report names. Triage or re-prioritise what landed: a ticket's priority is set from its cluster's severity (`scripts/legibility/census_filing.py`), so check that the severity fits.
 3. **Check `docs/legibility/census-state.json` advanced:**
    - `last_census_at` is this run's **date**, `YYYY-MM-DD` (date-only, not a timestamp).
    - `last_census_report` names the new report, repo-relative (e.g. `plans/confusion-census-2026-11-07.md`).

@@ -34,7 +34,11 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-from shared.cancel_dispositions import CancelDispositionEntry
+from shared.cancel_dispositions import (
+    CANCEL_REASON_KEY,
+    CancelDispositionEntry,
+    CancelReasonRecord,
+)
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
@@ -46,6 +50,8 @@ from shared.followup_hold_records import (
     FollowupHold,
     FollowupHolder,
 )
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
@@ -58,6 +64,7 @@ __all__ = [
     'HUMAN_CURATOR_GATE_KEY',
     'KNOWN_ROLE_NAMES',
     'RECHECK_SECS_MIN',
+    'RETIRED_ROLE_NAMES',
     'TASK_METADATA_CAPABILITIES',
     'TRIGGER_CHAIN_KEY',
     'BeforeDone',
@@ -92,40 +99,50 @@ __all__ = [
 # orchestrator (layering: shared is the base package both depend on), but
 # the fused-memory submit_task/update_task guard must still shape-validate
 # metadata.model_overrides role-name keys — so this frozenset is the single
-# hand-maintained authority both sides read. It is a superset of both
+# hand-maintained authority both sides read. It is a superset of
 # orchestrator.agents.roles.ROLES (full dispatch role_name keys, e.g.
-# 'reviewer_comprehensive') and config.ModelsConfig's collapsed keys (e.g.
-# 'reviewer'), so every actually-dispatchable role is always pinnable.
+# 'reviewer_comprehensive'), of the dispatch identities outside ROLES (today
+# orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR)
+# and of config.ModelsConfig's collapsed keys (e.g. 'reviewer'), so every
+# actually-dispatchable role is always pinnable.
 # orchestrator/tests carries a drift-guard test asserting
 # set(ROLES) <= KNOWN_ROLE_NAMES (and set(ModelsConfig.model_fields) <=
 # KNOWN_ROLE_NAMES) so this mirror can't silently diverge from either real
 # authority.
 #
-# CAVEAT -- collapsed ModelsConfig-only keys are accepted-but-INERT as a
-# model_overrides key: resolve_route's layer-1 metadata_override reader
-# keys strictly on `inputs.role_name`, which is always the full dispatch
-# identity from ROLES (e.g. 'reviewer_comprehensive'), never the collapsed
-# config key ('reviewer', 'triage', 'module_tagger' — present here only
-# because they are ModelsConfig fields). An override authored under one of
-# those three collapsed keys passes this shape guard but will silently
-# never match at resolve time. Authors pinning a model override MUST use
-# the full role_name (see orchestrator.agents.roles.ROLES), not the
-# collapsed config key.
-KNOWN_ROLE_NAMES: frozenset[str] = frozenset(
-    {
-        'architect',
-        'implementer',
-        'debugger',
-        'reviewer',
-        'reviewer_comprehensive',
-        'merger',
-        'steward',
-        'triage',
-        'module_tagger',
-        'deep_reviewer',
-        'judge',
-        'simple_task',
-    }
+# CAVEAT -- two kinds of name are accepted-but-INERT as a model_overrides
+# key: resolve_route's layer-1 metadata_override reader keys strictly on
+# `inputs.role_name`, which is always the full dispatch identity from ROLES
+# (e.g. 'reviewer_comprehensive'), so an override under either passes this
+# shape guard but silently never matches at resolve time:
+# * 'reviewer', the only collapsed ModelsConfig key (present here only
+#   because it is a ModelsConfig field) -- authors pinning a model override
+#   MUST use the full role_name (see orchestrator.agents.roles.ROLES);
+# * RETIRED_ROLE_NAMES below, which no dispatch site uses any more.
+
+# Retired 2026-08 -- historical records only, no live writer. Still accepted
+# so metadata amendments that re-carry an old model_overrides pin validate
+# (plans/module-tagger-retirement-prd.md decision 5).
+RETIRED_ROLE_NAMES: frozenset[str] = frozenset({'module_tagger'})
+
+KNOWN_ROLE_NAMES: frozenset[str] = (
+    frozenset(
+        {
+            'architect',
+            'implementer',
+            'debugger',
+            'reviewer',
+            'reviewer_comprehensive',
+            'merger',
+            'steward',
+            'deep_reviewer',
+            'judge',
+            'simple_task',
+            'leaf_owner',
+            'resettled_adjudicator',
+        }
+    )
+    | RETIRED_ROLE_NAMES
 )
 
 
@@ -319,11 +336,16 @@ class _KindRules:
     ``required`` and ``write_required`` pair a field with the remedy text a
     caller sees when it is missing; ``evidence`` names the kind-specific
     fields a done write records beyond ``kind``, ``commit`` and ``note``.
+    ``exempt_from_declared_files_check`` marks a kind whose close vouches for
+    something other than landed files, so a done write of it skips the
+    declared ``metadata.files`` check with no commit (see
+    :meth:`DoneProvenance.vouches_for_declared_files`).
     """
 
     required: tuple[tuple[str, str], ...] = ()
     write_required: tuple[tuple[str, str], ...] = ()
     evidence: tuple[str, ...] = ()
+    exempt_from_declared_files_check: bool = False
 
 
 _DONE_PROVENANCE_RULES: Mapping[str, _KindRules] = MappingProxyType(
@@ -366,6 +388,7 @@ _DONE_PROVENANCE_RULES: Mapping[str, _KindRules] = MappingProxyType(
                 ),
             ),
             evidence=('escalation_id',),
+            exempt_from_declared_files_check=True,
         ),
         'deterministic-deploy': _KindRules(evidence=('unit', 'pid', 'active_enter_timestamp')),
         'deterministic-deploy-scheduled': _KindRules(
@@ -400,7 +423,8 @@ class DoneProvenance(BaseModel):
     in ``fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._apply_status_transition``
     and ``fused-memory/src/fused_memory/middleware/task_interceptor.py::_check_reopen_freshness``
     read it that way. A kind that requires a commit meaning anything else must
-    split that set first.
+    split that set first. :meth:`vouches_for_declared_files` is the whole
+    phantom-done skip rule.
 
     ``stamped_at`` (task 3576) is the dedicated stamp-*write* timestamp
     (ISO-8601 UTC) for ``kind='found_on_main'``. It is written SERVER-SIDE
@@ -456,6 +480,25 @@ class DoneProvenance(BaseModel):
     def parse_for_write(cls, raw: object) -> DoneProvenance:
         """Validate ``raw`` as a done write, enforcing every rule's ``write_required``."""
         return cls.model_validate(raw, context={_WRITE_CHOKEPOINT: True})
+
+    @classmethod
+    def vouches_for_declared_files(cls, resolved: object) -> bool:
+        """Whether a resolved done provenance stands in for the declared ``metadata.files`` check.
+
+        A kind in ``COMMIT_REQUIRED_KINDS`` vouches through its ancestor-checked
+        commit; a kind marked ``exempt_from_declared_files_check`` vouches
+        through what it cites, a resolved gate escalation for
+        ``deterministic-gate``.
+        """
+        if not isinstance(resolved, Mapping):
+            return False
+        kind = resolved.get('kind')
+        rules = _DONE_PROVENANCE_RULES.get(kind) if isinstance(kind, str) else None
+        if rules is None:
+            return False
+        if rules.exempt_from_declared_files_check:
+            return True
+        return kind in cls.COMMIT_REQUIRED_KINDS and resolved.get('commit') is not None
 
     def recorded_evidence(self) -> dict[str, Any]:
         """The fields a done write records for this kind, absent ones omitted."""
@@ -904,9 +947,11 @@ class RoutingState(BaseModel):
     ``latest`` mirrors the most recent per-invocation routing resolution;
     ``history`` retains up to :data:`_ROUTING_HISTORY_MAX` of the most
     recent decisions (oldest dropped first — see :meth:`with_decision`).
-    ``routing_tier``/``simple_saturated`` are counter/flag storage stamped
-    by later tasks (μ/ν) — this task only provides the typed slice, so
-    their defaults (0 / False) are inert until then.
+    ``routing_tier`` is counter storage; ``simple_saturated`` and
+    ``leaf_owner_saturated`` are the cap-saturation flags the SIMPLE_TASK and
+    LEAF_OWNER single-session paths stamp, each sending its task to the full
+    pipeline on the next dispatch. Their defaults (0 / False) mean "never
+    stamped".
     """
 
     model_config = ConfigDict(extra='allow')
@@ -915,6 +960,7 @@ class RoutingState(BaseModel):
     history: list[RoutingDecisionMirror] = Field(default_factory=list)
     routing_tier: int = 0
     simple_saturated: bool = False
+    leaf_owner_saturated: bool = False
 
     def with_decision(
         self,
@@ -926,7 +972,7 @@ class RoutingState(BaseModel):
 
         Bounds ``history`` to the newest ``history_max`` entries (oldest
         dropped first, order preserved). ``routing_tier``, ``simple_saturated``,
-        and any ``extra`` fields are preserved unchanged (``model_copy`` update
+        ``leaf_owner_saturated`` and any ``extra`` fields are preserved unchanged (``model_copy`` update
         semantics) — this is a pure, unit-testable transform with no implicit
         trimming of unrelated state.
         """
@@ -1203,6 +1249,9 @@ register_metadata_submodel('routing', RoutingState, cardinality='dict')
 # None-noise on every task).
 register_metadata_submodel('merge_retry_pending', MergeRetryPending, cardinality='dict')
 
+# merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
+register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')
+
 # recurrence (PRD docs/prds/recurring-deterministic-tasks.md R-D4, task
 # 4676): registered at import time like milestone/routing/merge_retry_pending
 # so the slice is typed and validated before any of parse_metadata's
@@ -1217,6 +1266,9 @@ register_metadata_submodel('deferral', DeferralRecord, cardinality='dict')
 
 # cancel_dispositions: plans/cancel-with-children-prd.md §4.8.
 register_metadata_submodel('cancel_dispositions', CancelDispositionEntry, cardinality='list')
+
+# cancel_reason: plans/cancel-with-children-prd.md, the task-8264 amendment.
+register_metadata_submodel(CANCEL_REASON_KEY, CancelReasonRecord, cardinality='dict')
 
 # strand_converted: shared/src/shared/strand_conversion.py.
 register_metadata_submodel(STRAND_CONVERTED_METADATA_KEY, StrandConverted, cardinality='dict')
@@ -1349,9 +1401,9 @@ _WHOLE_METADATA_FIELD = '<metadata>'
 # disjoint from TaskMetadata.model_fields and _SUBMODEL_REGISTRY — a typed
 # field or a registered submodel already suppresses unknown_key via
 # known_fields, so blessing it too would be redundant. 'recurrence',
-# 'cancel_dispositions' and 'trigger_chain' are the three deliberate overlaps:
-# task 4676 / PRD docs/prds/recurring-deterministic-tasks.md R-D4,
-# plans/cancel-with-children-prd.md §4.8 and
+# 'cancel_dispositions', 'cancel_reason' and 'trigger_chain' are the four
+# deliberate overlaps: task 4676 / PRD docs/prds/recurring-deterministic-tasks.md
+# R-D4, plans/cancel-with-children-prd.md §4.8 and its task-8264 amendment, and
 # plans/completion-driven-triggers-prd.md C2 each specify both, so the key
 # stays suppressed if its registration is ever moved or made lazy, and so
 # migrate_task_metadata_to_x_namespace.py refuses to x_-namespace it, which
@@ -1384,6 +1436,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'modules',
         'spawn_context',
         'complexity',
+        # the leaf-owner path declaration; its vocabulary is shared/execution_path.py
+        'execution_path',
         'force_full_path',
         'branch_base_sha',
         '_causation_id',
@@ -1415,34 +1469,9 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'before_done_ran_at',
         'before_done_verified_at',
         'before_done_verified_pid',
+        # Retired 2026-08 -- historical records only, no live writer (the
+        # module tagger, deleted by task 4523).
         'files_tagged_at',
-        # The module tagger's affirmative "no local file predicted" verdict,
-        # written unconditionally as a bool in the SAME payload and by the
-        # same line of code as the files_tagged_at sentinel above (task 3122).
-        # Tier-A rather than parked in the x_ forward-compat namespace for
-        # the same reason as that sibling: it is machine-written by an
-        # orchestrator stage, not an ad-hoc one-off.
-        #
-        # THE WRITE PATH IS INERT ON ARRIVAL. `_MODULE_TAGGER_ENABLED` is
-        # False (task 4523, commit bdcd9f5eff), guarding every production
-        # call site of `Harness._tag_task_modules`, so nothing writes this
-        # key: a fleet-wide census on 2026-08-28 found 0 records carrying it
-        # in any of the 9 project stores, against 325 dark_factory / 269
-        # reify carrying `files_tagged_at`. It is blessed, and lands, because
-        # plans/module-tagger-retirement-prd.md decision 4 (Leo, 2026-08-20)
-        # ratified this ordering -- 3122 lands the persistence, then task
-        # 4523 (pending, blocked on 3122) deletes the write path along with
-        # the tagger and re-annotates this entry historical beside
-        # `files_tagged_at` (PRD decision 5). Blessing it here leaves 4523's
-        # deletion diff unchanged and keeps the key from warning as
-        # `unknown_key` on any record written should the constant be flipped
-        # back before 4523 lands.
-        #
-        # There is no code READER either, and task 3121 is not one: it landed
-        # with deliberately no leg for the soft-signal marker -- see
-        # `orchestrator/src/orchestrator/cross_repo_gate.py::
-        # classify_cross_repo`.
-        'files_tagged_empty',
         # Finding-provenance family (esc-3796-1, 2026-08-17). `source_finding_id`
         # is the CANONICAL key naming the finding a task was spawned from;
         # `stage1_finding_id` is a distinct canonical key naming a Stage-1
@@ -1615,7 +1644,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'merge_first_enqueued_at',
         'merge_phase_liveness',
         # recurrence (task 4676, PRD docs/prds/recurring-deterministic-tasks.md
-        # R-D4), trigger_chain (below) and cancel_dispositions (below) are the
+        # R-D4), trigger_chain, cancel_dispositions and cancel_reason (below) are the
         # blessed keys that are also registered submodels — see the header note
         # above on why the overlap is deliberate.
         'recurrence',
@@ -1754,22 +1783,44 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # fused-memory's amendment advisory (task 4034).
         'plan_text_fp',
         'plan_authored_at',
+        # The plan-time premise corrections written back to the task text (task
+        # 4560): written by orchestrator TaskWorkflow._write_back_premise_corrections
+        # through Scheduler.amend_task_text; read back by
+        # orchestrator/src/orchestrator/premise_correction.py::amendment_for as its
+        # idempotency record.
+        'premise_correction',
         # The sha-independent main-break signature a fix-main task owns (task 5471):
         # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
         # also reads it back through find_tasks_by_metadata as its dedupe key.
         'main_health_signature',
+        # The PTODO findings a healing task carries (task 5796): written by
+        # orchestrator/src/orchestrator/ptodo_liveness_sweep.py, which also reads it
+        # back through find_tasks_by_metadata as its dedupe key.
+        'ptodo_fingerprints',
         # The cancelled parent's superseders (plans/cancel-with-children-prd.md
         # §4.8). Writer: the cancel gate, task β; validated there by
         # shared/src/shared/cancel_dispositions.py::parse_superseded_by. Readers:
         # the residue backstop, get_cancel_children and /review phase 3.
         'superseded_by',
         # Each child's per-parent disposition record; also a registered list
-        # submodel (one of the three deliberate overlaps, header note above). Writer:
+        # submodel (one of the four deliberate overlaps, header note above). Writer:
         # the cancel gate, task β. Readers: the residue backstop,
         # get_cancel_children (existing_disposition) and /review phase 3.
         'cancel_dispositions',
+        # A cancel's own reason, a registered submodel and a deliberate overlap
+        # (plans/cancel-with-children-prd.md, task-8264 amendment). Writers: the
+        # status write and scripts/migrate_cancel_reasons.py, which also skips a row
+        # already carrying one.
+        CANCEL_REASON_KEY,
         # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
         FILED_FROM_PROJECT_KEY,
+        # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.
+        'review_suggestions_not_filed',
+        # A hand-parked carrier's hold (task 13019): an operator or skill parking a
+        # carrier writes it through update_task. Readers:
+        # orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task,
+        # and Scheduler.mark_done, which resets it to False at the done write.
+        MERGE_CARRIER_HOLD_KEY,
     }
 )
 

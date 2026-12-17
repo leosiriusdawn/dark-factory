@@ -18,14 +18,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from orchestrator.config import ModuleConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_PREFIX = 'tests/repo_guards'
@@ -218,6 +218,7 @@ def test_the_module_is_registered_and_never_cached(
     )
 
 
+@pytest.mark.large
 def test_every_moved_guard_is_collected_from_the_module() -> None:
     collected = _collected_node_ids()
     missing = [

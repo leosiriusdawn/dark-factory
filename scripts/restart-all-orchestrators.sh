@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restart EVERY running orchestrator-*.service user unit and verify a fresh
-# ActiveEnterTimestampMonotonic for each.
+# Restart every running orchestrator-*.service user unit, or the one named by
+# --only, and verify a fresh ActiveEnterTimestampMonotonic for each.
 #
 # All orchestrator units run the same orchestrator package from this repo, so
 # a change to orchestrator/src must be deployed by restarting all of them —
-# not only orchestrator-dark-factory (see restart-orchestrator.sh for the
-# single-unit variant this generalizes).
+# not only orchestrator-dark-factory. restart-orchestrator.sh restarts one unit
+# with no merge drain; for a drained single-unit restart use
+# `--drain --only UNIT` here.
 #
 # INTENDED CALLER: an operator shell, or a task_kind='deterministic' deploy
 # task's `before_done.script` with target_unit='orchestrator-dark-factory.service'.
@@ -26,7 +27,18 @@ set -euo pipefail
 # unit, every other orchestrator still gets restarted before the caller dies.
 #
 # Usage:
-#   restart-all-orchestrators.sh [--drain]
+#   restart-all-orchestrators.sh [--drain] [--only UNIT]
+#
+# Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
+# 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
+# 2 = --only usage error.
+#
+# --only UNIT restricts the sweep to that one running unit; how it is gated
+# (--drain), restarted and verified is unchanged. It still takes the in-flight
+# lease, so it never overlaps a fleet sweep, but does not stamp the
+# fleet-deploy clock, which means the whole fleet redeployed. A UNIT that is
+# not a running orchestrator-*.service, or a malformed --only, exits 2 having
+# restarted nothing.
 #
 # --drain enables the per-unit merge-drain gate (task 2397, γ of the
 # orchestrator fleet-redeploy PRD): before restarting each unit, its
@@ -209,7 +221,7 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # (task 3799). Read that test before changing this value.
 FLEET_DIR="${ORCH_FLEET_DIR:-/home/leo/src/dark-factory/data/fleet}"
 # Shared fleet-deploy clock (task 2396, fleet-redeploy β): this script is the
-# SOLE on-disk writer, stamped only once every unit has verified fresh below.
+# SOLE on-disk writer, stamped by a full sweep only, after it verifies fresh.
 # Mirrors the coordinator's {ts, iso} state_path schema (service_restart.py
 # FLEET_DEPLOY_CLOCK_RELPATH / _persist_last_fire_wall) so both the
 # coordinator and scripts/orchestrator-watchdog.py read what this writes.
@@ -425,13 +437,25 @@ release_sweep_state() {
 }
 
 DRAIN_ENABLED=0
-for arg in "$@"; do
-    case "$arg" in
+ONLY_UNIT=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --drain)
             DRAIN_ENABLED=1
+            shift
+            ;;
+        --only)
+            if [[ $# -ge 2 && -n "$2" && -z "$ONLY_UNIT" ]]; then
+                ONLY_UNIT="$2"
+                shift 2
+            else
+                echo "ERROR: --only takes exactly one UNIT, once" >&2
+                echo "usage: restart-all-orchestrators.sh [--drain] [--only UNIT]" >&2
+                exit 2
+            fi
             ;;
         *)
-            echo "ERROR: unexpected argument: $arg" >&2
+            echo "ERROR: unexpected argument: $1" >&2
             exit 1
             ;;
     esac
@@ -452,8 +476,8 @@ done
 trap release_sweep_state EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-# Unconditional, not only under --drain: a non-drain sweep is still a fleet
-# restart that the other tiers must not stack on top of.
+# Unconditional, not only under --drain: a non-drain sweep, or an --only run,
+# is still a fleet restart that the other tiers must not stack on top of.
 lease_acquire
 
 monotonic_secs() {
@@ -813,8 +837,8 @@ stamp_fleet_deploy_clock() {
     # coordinator's _persist_last_fire_wall, so float(raw['ts']) reads it
     # identically from either writer. Called ONLY from the
     # all-units-verified-fresh exit-0 path below -- never on a failed/partial
-    # verify or the early no-running-units exit -- so a failed fleet restart
-    # can never silence the watchdog backstop (I2).
+    # verify, the early no-running-units exit or an --only run -- so a failed
+    # fleet restart can never silence the watchdog backstop (I2).
     #
     # `source` and `pytest_session` are ADDITIVE (task 4823) and inert to
     # every reader -- all three extract `ts` and nothing else. They mirror
@@ -853,6 +877,21 @@ stamp_fleet_deploy_clock() {
     mv -f "$tmp_file" "$CLOCK_FILE"
 }
 
+require_running_orchestrator_unit() {
+    # $1 = the --only UNIT. Returns if it is one of running_units; otherwise
+    # exits 2, which the EXIT trap turns into a lease release with nothing
+    # restarted. A plain loop, not a `grep -q` pipeline, which pipefail could
+    # turn into a 141.
+    local unit
+    for unit in "${running_units[@]}"; do
+        if [[ "$unit" == "$1" ]]; then
+            return 0
+        fi
+    done
+    echo "ERROR: --only ${1} is not a running orchestrator-*.service unit; running: ${running_units[*]:-none}" >&2
+    exit 2
+}
+
 # Enumerate running orchestrator units at run time (robust to which projects
 # are enabled on this host), deferring SELF_UNIT to the end.
 mapfile -t running_units < <(
@@ -860,22 +899,25 @@ mapfile -t running_units < <(
         --state=running --no-legend --plain 2>/dev/null | awk '{print $1}'
 )
 
-if [[ ${#running_units[@]} -eq 0 ]]; then
+ordered_units=()
+if [[ -n "$ONLY_UNIT" ]]; then
+    require_running_orchestrator_unit "$ONLY_UNIT"
+    ordered_units=("$ONLY_UNIT")
+elif [[ ${#running_units[@]} -eq 0 ]]; then
     echo "No running orchestrator-*.service units found; nothing to restart."
     exit 0
-fi
-
-ordered_units=()
-self_present=0
-for unit in "${running_units[@]}"; do
-    if [[ "$unit" == "$SELF_UNIT" ]]; then
-        self_present=1
-    else
-        ordered_units+=("$unit")
+else
+    self_present=0
+    for unit in "${running_units[@]}"; do
+        if [[ "$unit" == "$SELF_UNIT" ]]; then
+            self_present=1
+        else
+            ordered_units+=("$unit")
+        fi
+    done
+    if [[ $self_present -eq 1 ]]; then
+        ordered_units+=("$SELF_UNIT")
     fi
-done
-if [[ $self_present -eq 1 ]]; then
-    ordered_units+=("$SELF_UNIT")
 fi
 
 echo "Restarting ${#ordered_units[@]} orchestrator unit(s): ${ordered_units[*]}"
@@ -903,6 +945,14 @@ done
 if [[ ${#failures[@]} -gt 0 ]]; then
     echo "ERROR: restart did not verify fresh for: ${failures[*]}" >&2
     exit 1
+fi
+
+# The stamp records a full-fleet redeploy, which an --only run is not:
+# stamping after one unit would postpone every other unit's next redeploy by
+# up to the 72h window while they run old code.
+if [[ -n "$ONLY_UNIT" ]]; then
+    echo "${ONLY_UNIT} restarted and verified fresh; fleet-deploy clock left unstamped (--only)."
+    exit 0
 fi
 
 # Clock first, lease second -- automatic, but easy to misread as unordered.

@@ -276,8 +276,10 @@ export function buildDashboardWindow({ readSource = readServedSource, beforeScri
 // through data.js's own applyKey with the spec its endpoint's row declares and
 // that endpoint's receipt, so a datum-kinded key is validated and stamped as a
 // poll's would be. applyKey fills PROJECTS and AGENTS in place (shell.jsx
-// captured those arrays at load) and marks the key __loaded. Call it after the
-// load, because data.js creates DF_DATA itself.
+// captured those arrays at load) and marks the key __loaded. A patch value is
+// already in the shape DF_DATA holds (wire_fixtures.mjs builds that shape), so
+// a spec's wire `decode` is not run over it. Call it after the load, because
+// data.js creates DF_DATA itself.
 export function seedDashboardData(window, patch) {
   const { __receipt: receipts = {}, ...keys } = patch;
   const loader = window.DF_DATA_LOADER;
@@ -288,6 +290,7 @@ export function seedDashboardData(window, patch) {
     if (!receipt) {
       throw new Error(`a poll that lands ${key} records a receipt for ${stateKey}: seed one with wire_fixtures.mjs::receiptsFor`);
     }
-    loader.applyKey(key, value, spec, receipt);
+    const { decode: _wireDecode, ...heldSpec } = spec;
+    loader.applyKey(key, value, heldSpec, receipt);
   }
 }

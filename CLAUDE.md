@@ -273,31 +273,64 @@ scratch tree. So inspect a checkout you do not own through `git -C` or
 absolute paths rather than `cd`-ing into it. The full rule's single home is
 `orchestrator/src/orchestrator/agents/bash_cwd_guidance.py::DELETED_CWD_GUIDANCE`.
 
+### Probing a model or a data file
+
+A field name or a nesting you have not read is a guess, and a wrong guess costs
+a failed run. Measured forms: `AttributeError: 'DeliveredCheck' object has no
+attribute 'name'`; a `KeyError` on a key that a `LIKE` matched deeper in the
+JSON; `json.loads` on a value that is already a dict. Ask the structure before
+writing the probe.
+
+<!-- model-shape-lookup:begin
+     EXECUTED by tests/scripts/test_describe_shape_convention.py. Degrade it
+     into a hand-written `python -c` probe and that guard goes red. -->
+- **Model shape**: `python scripts/describe_shape.py model shared.capability_manifest:DeliveredCheck`
+<!-- model-shape-lookup:end -->
+
+<!-- data-shape-lookup:begin
+     EXECUTED by tests/scripts/test_describe_shape_convention.py. Degrade it
+     into a hand-written `python -c` probe and that guard goes red. -->
+- **Data shape**: `python scripts/describe_shape.py data <file>`
+<!-- data-shape-lookup:end -->
+
+`model` takes `<module>:<Name>` and imports it, so it needs an interpreter that
+has the workspace installed (the checkout's `.venv/bin/python`, see "Locating
+installed code"). It lists the fields of a pydantic model (with its `extra=`
+policy), dataclass, NamedTuple or TypedDict. `data` needs only the standard
+library. It reads one JSON document, JSONL, or `-` for stdin (so sqlite rows
+can be piped in), and gives each path's value types and `present K/N` for each
+key. `--depth` (default 1) and `--path` drill in, and each elided subtree names
+the `--path` that expands it.
+
 ## Memory Usage
 
 ### When to read memory
 - **Session start** — build the briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`): the conventions of the area you will work in, and the context of your task.
 - **Encountering unfamiliar entities** — `get_entity` to understand relationships
 - **Before architectural decisions** — search for prior decisions and rationale
-- **Tasks with memory_hints** — only if you can actually see them. `metadata.memory_hints`
-  is currently a **reconciliation-internal** channel: the sole consumer is recon Stage 1's
-  context assembler, and no orchestrator-dispatched task role holds `get_task`, so a
-  dispatched agent cannot read its own hints. An interactive session (which does hold
-  `get_task`) can read and execute them. Dispatched agents get their memory context from
-  the briefing's `# Context` block instead. Task **3254** decides whether to wire hints
-  through to agents or retire the channel; until it lands, don't plan around them.
+- **Tasks with memory_hints** — reconciliation attaches `metadata.memory_hints` to some
+  tasks. Most dispatched briefings run the first `HINT_QUERIES_EXECUTED` queries
+  (`shared/src/shared/memory_hints.py`) and show the results not already in the
+  `# Context` block under `## Task Hints`: every task-scoped role (architect, simple_task,
+  leaf_owner, reviewers, steward, resume) plus the implementer and debugger. The amender,
+  completion judge and scope-drift follow-up get none, so such a session that needs a
+  hint runs it with `search`. The `entities` half is never delivered. An interactive
+  session reads the hints with `get_task` and runs the queries with `search`.
 
 ### When to write memory
 - **Decisions made** — immediately, don't wait until session end
 - **Conventions discovered** — coding patterns, naming rules, project norms
 - **Session end** — reflect and write observations, summaries of what was accomplished
+- **What to record** — what happened, with its date, and the task it is about, declared in `entities`. Leave a task's status to the task store: status words go stale. A write reply that names or declares a task carries `task_facts`, that task's live facts; read it. Full text: `/memory` (`.claude/commands/memory.md`).
 - **Tagging a write** — `add_memory` takes an optional `metadata` dict with five reserved keys: `topic`, `canonical`, `kind`, `parent_id`, `supersedes`. A small blessed set of conventional keys (`task_id`, `source`, `transition`, `stage` and a few more) is already known and does not warn — use those spellings rather than an `x_` variant; any key outside that set warns to a census line unless you prefix it `x_`. `fused-memory/src/fused_memory/memory_metadata.py` is the single normative source for their shapes and rules (contract: `docs/prds/memory-metadata-vocabulary.md` V1) — read it there rather than from a summary.
 - **Before writing a gotcha-class `procedural_knowledge` or `preferences_and_norms` entry** — `search()` first for existing coverage; if a near-duplicate already exists, consolidate into/update it instead of writing a new one. (`fused-memory/scripts/audit_duplicate_memories.py` is the automated backstop sweep for whatever slips through.) `add_memory` now ENFORCES this at write time with two guards of different scope: (1) a deterministic topic-cluster guard covering BOTH categories, which soft-blocks content matching a known-contradictory topic cluster (error_type `ProceduralKnowledgeKnownTopicClusterWriteRejected`); and (2) a cosine near-duplicate guard that remains `procedural_knowledge`-only, which soft-blocks content matching an existing entry at high similarity. Both guards fire only on an explicit `category=` argument — a `category=None` write that auto-classifies to `procedural_knowledge` is covered by neither. Override either with `metadata={'allow_near_duplicate': True}` only for genuinely distinct content. Full statement: `fused-memory/src/fused_memory/server/tools.py::add_memory` docstring.
 
 ### Write operations
 
-Prefer `add_memory` (0-3 LLM calls) over `add_episode` (5-15); category
-routing is in the fused-memory server instructions.
+Prefer `add_memory` over `add_episode` (5-15 LLM calls); category routing is
+in the fused-memory server instructions. Only a Mem0-primary category is cheap
+(0-3 LLM calls): a Graphiti-primary category, or `dual_write=True`, runs
+Graphiti's full entity and edge extraction on the content, as `add_episode` does.
 
 ```
 add_memory(content="Task 3127 moved retries into the caller because they hid latency",
@@ -310,7 +343,7 @@ add_memory(content="Task 3127 moved retries into the caller because they hid lat
 Always pass these parameters on write operations:
 - **`project_id`**: `"dark_factory"`
 - **`agent_id`**: descriptive identifier, e.g. `"claude-interactive"`, `"claude-task-7"`, `"reconciliation-stage-1"`
-- **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected.
+- **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected. A task entry may add a `relation` word and a note may declare the files it describes; when to use each is in `/memory` (`.claude/commands/memory.md`).
 
 ## Task Routing
 
@@ -324,8 +357,13 @@ trigger targeted reconciliation automatically.
 **When filing a task with dependencies, wire them under
 `planning_mode=True` → `add_dependency` → `commit_planning`** — a plain
 `submit_task` followed by `add_dependency` races the scheduler. Verify a
-filed batch with `get_task` (not `search_tasks`, whose corpus excludes
-`deferred`/uncommitted tasks).
+filed batch with `get_task`, not `search_tasks`. The search corpus holds
+every task `submit_task` filed outside planning mode, whatever its status
+since (`deferred` included), but it gains a planning-mode batch only at a
+`commit_planning` that targets `pending`, never at a `deferred` or
+`cancelled` one
+(`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks`),
+and its hits are ranked by similarity rather than looked up by id.
 
 The full task-authoring reference — field shapes, validation rules, and
 dispatch policies for cross-project `"project_id:task_id"` external deps,
@@ -374,7 +412,7 @@ serves them all, in that server's reconciliation data dir:
 `/home/leo/src/dark-factory/data/reconciliation/tickets.db`. `data/` is
 untracked, so no worktree has one, and `fused-memory/data/tickets.db` is a
 0-byte decoy. The location's one home is
-`fused-memory/src/fused_memory/server/main.py::resolve_data_dir`
+`fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`
 (`reconciliation.data_dir` in `fused-memory/config/config.yaml`, overridable by
 `RECONCILIATION_DATA_DIR`). WHAT SHAPE it is: its key is not a task store's
 `id`, and the same tool answers with `--db`.
@@ -406,10 +444,10 @@ the task-author pin is in `docs/task-authoring.md`.
 ### Starting a session
 1. Build the context briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`). Its query phrasing has one home, `shared/src/shared/briefing_queries.py`; this file does not restate it. There is no project-overview search: for orientation read the documents that section's "Two queries are absent on purpose" paragraph names.
 2. Read task state narrowly, as item 3 of that section says. Never call `get_tasks` without `statuses` and `fields`.
-3. If working on a specific task, read it with `get_task` — and if it carries
-   `memory_hints`, execute the hint queries. This works in an **interactive** session;
-   an orchestrator-dispatched task agent holds no `get_task` and cannot do it (see
-   "When to read memory" above, and task 3254).
+3. If working on a specific task in an interactive session, read it with `get_task`,
+   and if it carries `memory_hints`, run its hint queries with `search`. Most dispatched
+   briefings have already done this; "When to read memory" above names the ones that
+   have not.
 
 ### During a session
 - Write decisions and discoveries immediately via `add_memory` — don't batch until the end
@@ -467,9 +505,17 @@ The `project_root` checkout (`/home/leo/src/dark-factory`) is **machine-operated
 — the merge worker, the startup reconciler, and git hooks all act on it
 directly, not just interactive agents.
 
-- For a direct-to-main commit under contention, use `git commit --only <path>`
-  (not a bare `git commit`) so you don't sweep up unrelated staged/dirty state
-  from a concurrent process.
+- **Docs reach main through the merge queue**, from a branch in a worktree,
+  never written in the main checkout: a session lands them with
+  `/merge-queue`, a script with
+  `scripts/_merge_queue_landing.py::land_files`. The queue puts a docs-only
+  request in the docs lane by itself; a caller never asks for it. Config
+  files (`dark-factory-orchestrator.yaml`, `fused-memory/config/config.yaml`)
+  keep their own deploy route. A direct commit to main is for a **red-main
+  fix only**, and the next four bullets are its guidance.
+- A red-main fix commits with `git commit --only <path>` (not a bare
+  `git commit`), hooks running, so it does not sweep up unrelated
+  staged/dirty state from a concurrent process.
 - `pre-commit` runs the merge gate's module checks **only for modules with
   staged `.py` changes**, plus `root:type` for a staged repo-root `.py`
   (`hooks/project-checks` via
@@ -478,19 +524,22 @@ directly, not just interactive agents.
   `scripts/merge_screen.yaml` screen instead (about 10 s warm) when it stages
   anything under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
   outside a workspace package, root-level docs such as this file included;
-  other docs-only commits skip the merge-gate checks. When a commit does stage
-  Python, pass `timeout: 300000` (or higher) to `Bash`, or run detached via
-  `setsid` and poll, rather than letting the default timeout kill it mid-hook.
+  other docs-only commits skip the merge-gate checks. A staged file that
+  `scripts/hook_file_readers.yaml` maps also runs the tests that read it
+  (`reader:` units; about a minute for `dark-factory-orchestrator.yaml`).
+  When a commit stages Python or such a file, pass `timeout: 300000` (or
+  higher) to `Bash`, or run detached via `setsid` and poll, rather than
+  letting the default timeout kill it mid-hook.
 - `git commit --only` holds `.git/index.lock` for that **entire** hook run,
   and under a held lock `git stash create` fails silently (rc=1, empty
   stdout *and* stderr). The merge worker therefore **stands off** for up to
   `git.merge_park_lock_grace_seconds` (default 300s, matching the pre-commit
   budget above) whenever `project_root` has main checked out and the index
-  lock is held: a docs-direct-commit-on-main now merely *delays* a merge
+  lock is held: a red-main fix committed on main merely *delays* a merge
   instead of halting the queue, and no operator rescue is needed for this
   case. If the grace still expires, that one merge is blocked per-task (see
   `park_lock_contended` in `OPERATIONS.md`) — the queue keeps running.
-- A direct-to-main commit may land while a merge verify is in flight; it
+- A red-main fix committed on main may land while a merge verify is in flight; it
   costs that merge one full re-verify, about what the same change would pay
   going through the merge queue (INV-1 runs the full gate on a docs-only
   merge). However disjoint the files, the re-verify is forced:
@@ -499,7 +548,7 @@ directly, not just interactive agents.
   `merge_verify_breadth: "full"` (a whole-tree gate), and drift the queue did
   not itself land green (commit `fa95988c8e`). A train pays the same price:
   it re-verifies its rebased tip, then lands (task 5070), so a moved main no
-  longer derails a train. Batch direct commits rather than landing a burst:
+  longer derails a train. Batch red-main fixes rather than landing a burst:
   each one restarts the in-flight merge's re-verify, and more than
   `MAX_CAS_RETRIES` (5) in one flight blocks that merge. What the lane must
   never do is jam tasks in a hard-to-notice way; one extra verify is

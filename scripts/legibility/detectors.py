@@ -201,13 +201,26 @@ def _strip_decoy_lines(text: str) -> str:
     return '\n'.join(lines)
 
 
-def _line_context(text: str, pos: int) -> str:
-    """Return the newline-delimited line of *text* containing offset *pos*."""
+def _line_context(text: str, pos: int) -> tuple[str, int]:
+    """Return the stripped newline-delimited line of *text* containing offset
+    *pos*, and *pos*'s offset within that stripped line."""
     start = text.rfind('\n', 0, pos) + 1  # rfind returns -1 when absent -> 0
     end = text.find('\n', pos)
     if end == -1:
         end = len(text)
-    return text[start:end].strip()
+    raw = text[start:end]
+    leading = len(raw) - len(raw.lstrip())
+    return raw.strip(), pos - start - leading
+
+
+def _offset_preserving_lower(text: str) -> str:
+    """*text* lowercased so that every offset still names the same character.
+    str.lower() can lengthen text (U+0130 becomes two code points), so where
+    it does, each character whose lowercase is not one code point is kept."""
+    lowered = text.lower()
+    if len(lowered) == len(text):
+        return lowered
+    return ''.join(char.lower() if len(char.lower()) == 1 else char for char in text)
 
 
 SELF_CORRECTION_PATTERNS: tuple[str, ...] = (
@@ -231,20 +244,32 @@ NOT_FOUND_PATTERNS: tuple[str, ...] = (
 """Matched case-insensitively against tool_result content only."""
 
 DF_GUARD_PATTERNS: tuple[str, ...] = (
-    'blocked:',
+    '<tool_use_error>blocked:',
     'darkfactorypathscopeviolation',
     'done_gate_missing_files',
     'known-false premise about recon internals',
+    '"error":"recon-stage write blocked:',
 )
-"""Real dark-factory guard TRIP literals -- never the bare, lowercase
-category-name mention (e.g. ``category="scope_violation"``). Grounded in
-the actual enforcement code: PathGuardVerdict's ``DarkFactoryPathScopeViolation``
-error_type (fused_memory/middleware/path_scope_guard.py), the phantom-done
-gate's ``done_gate_missing_files`` error code
+"""Guard TRIP literals: a guard's own refusal text, never a bare mention of
+it. ``<tool_use_error>blocked:`` is Claude Code's tool-call refusal prefix,
+which its anti-polling sleep guard writes into an is_error tool_result as
+'<tool_use_error>Blocked: sleep N followed by: ...'. The others come from
+dark-factory's enforcement code: PathGuardVerdict's
+``DarkFactoryPathScopeViolation`` error_type
+(fused_memory/middleware/path_scope_guard.py), the phantom-done gate's
+``done_gate_missing_files`` error code
 (fused_memory/middleware/task_interceptor.py, orchestrator/scheduler.py),
-and premise_lint_guard's fixed error-message prefix. ``scope_violation`` and
-``phantom-done`` alone are common bare mentions (category labels, design-intent
-prose/docstrings) and are deliberately NOT matched."""
+premise_lint_guard's fixed error-message prefix, and recon_write_policy's
+refusal (fused_memory/middleware/recon_write_policy.py::check, error_types
+``ReconTerminalWriteRejected`` / ``ReconLiveWorkflowWriteRejected`` /
+``ReconStaleSnapshotRejected``). ``"error":"recon-stage write blocked:``
+includes the JSON error key because that refusal reaches the transcript as a
+compact-JSON MCP reply with no is_error flag, while its bare prefix also
+appears in that module's source and in escaped quotes of the refusal. A bare ``blocked:``,
+``recon-stage write blocked:``, ``scope_violation`` or ``phantom-done`` is
+common in source, diffs, enum members, logs and prose
+(``mark_blocked: AsyncMock``, ``category="scope_violation"``), so none is
+matched."""
 
 INTERRUPT_PATTERN = 'request interrupted by user'
 """The literal Claude-Code-injected marker for a user-interrupted tool call
@@ -527,11 +552,22 @@ def error_hits(record: Mapping[str, Any]) -> tuple[ErrorHit, ...]:
 @dataclass(frozen=True)
 class PatternHit:
     """One text-pattern match: the lowercase *pattern*, the kind of carrier
-    it was found in, and the stripped line holding its first occurrence."""
+    it was found in, the stripped line holding its first occurrence, and
+    *column*, that occurrence's offset within *line*, so a renderer can
+    excerpt around the match without searching for it again."""
 
     pattern: str
     carrier: CarrierKind
     line: str
+    column: int
+
+    def __post_init__(self) -> None:
+        at_column = self.line[self.column:self.column + len(self.pattern)]
+        if self.column < 0 or at_column.lower() != self.pattern:
+            raise ValueError(
+                f'PatternHit.column must index pattern {self.pattern!r} in its line; '
+                f'column {self.column} holds {at_column!r}'
+            )
 
 
 @dataclass(frozen=True)
@@ -560,14 +596,15 @@ def record_hits(record: Mapping[str, Any]) -> RecordHits:
         if is_non_dialogue_carrier(record, text):
             continue
         stripped = _strip_decoy_lines(text)
-        lowered = stripped.lower()
+        lowered = _offset_preserving_lower(stripped)
         for signal, table in TEXT_SIGNALS.items():
             if carrier not in table.carriers:
                 continue
             for pattern in table.patterns:
                 pos = lowered.find(pattern)
                 if pos != -1:
-                    found[signal].append(PatternHit(pattern, carrier, _line_context(stripped, pos)))
+                    line, column = _line_context(stripped, pos)
+                    found[signal].append(PatternHit(pattern, carrier, line, column))
     return RecordHits(
         patterns={signal: tuple(hits) for signal, hits in found.items()},
         errors=error_hits(record),
@@ -628,8 +665,9 @@ AGENT_CLASS_MARKERS: tuple[AgentMarker, ...] = (
     # skills/recon-escalation-watcher slash command.
     AgentMarker(AgentClass.WATCHER, ('escalation-watcher-auto', 'recon-escalation-watcher')),
     # fused_memory/middleware/task_curator.py's system prompt, the code-module
-    # classifier in orchestrator/src/orchestrator/harness.py, and
-    # orchestrator/src/orchestrator/agents/triage.py::TRIAGE_SYSTEM_PROMPT.
+    # classifier in orchestrator/src/orchestrator/harness.py, and the system
+    # prompt of the retired review-suggestion triage role, kept so archived
+    # transcripts still classify.
     AgentMarker(AgentClass.CURATOR_CLASSIFIER, (
         'task curator for the dark-factory orchestrator', 'code module classifier',
         'review suggestion classifier',

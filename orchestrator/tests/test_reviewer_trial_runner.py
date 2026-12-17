@@ -69,6 +69,8 @@ from orchestrator.evals.reviewer_trial.variants import (
 from orchestrator.review_inputs import gather_review_subject
 from orchestrator.review_payload import Verdict, normalize_review
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def source(tmp_path: Path) -> _Source:
@@ -166,6 +168,7 @@ def _make_result(
         cost_usd=cost_usd,
         duration_ms=5000,
         turns=5,
+        agentic_turns=5,
         session_id='mock-session',
         structured_output=structured,
         subtype=subtype if subtype is not None else ('success' if success else 'error'),
@@ -683,7 +686,7 @@ class TestRunPanel:
             reviewers=[ReviewerSpec(name='r1', model='opus', specialization='S.', budget=3.0, backend=backend)],
         )
         inconclusive = _make_result(success=False, subtype='error', cost_usd=cost_usd)
-        assert inconclusive.turns == 5
+        assert inconclusive.agentic_turns == 5
 
         with patch('orchestrator.evals.reviewer_trial.runner.invoke_agent', new=AsyncMock(return_value=inconclusive)):
             result = await run_panel(variant, _diff_in(source), stagger_secs=0, max_turns=max_turns)

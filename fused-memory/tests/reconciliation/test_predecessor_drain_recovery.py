@@ -30,8 +30,8 @@ from fused_memory.models.reconciliation import (
     RunStatus,
     RunType,
 )
-from fused_memory.reconciliation.event_buffer import DrainedRun, EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.event_buffer import DrainedRun, EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.predecessor_drain_recovery import (
     RecoveredDrain,
     recover_predecessor_drains,
@@ -45,6 +45,8 @@ from reconciliation.harness_fixtures import (
     open_journal,
 )
 from reconciliation.legacy_drains import drain_unattributed
+
+pytestmark = pytest.mark.medium
 
 PROJECT_P = 'project-p'
 PROJECT_Q = 'project-q'

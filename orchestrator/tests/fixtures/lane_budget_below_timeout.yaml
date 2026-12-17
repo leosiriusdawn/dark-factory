@@ -1,0 +1,7 @@
+# INV-16 lane-budgets-exceed-verify-timeouts seeded negative: the no-progress
+# pin (9000) sits below the merge-verify authorised budget (10800), so
+# load_config must refuse it. Read by test_config_merge_verify_progress.py.
+verify_command_timeout_secs: 7200
+merge_verify_cold_command_timeout_secs: 10800
+merge_verify_progress:
+  no_progress_budget_secs: 9000

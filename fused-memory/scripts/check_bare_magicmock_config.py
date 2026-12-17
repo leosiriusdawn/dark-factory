@@ -305,6 +305,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from _lint_cli import (
+        DebtAudit,
         DebtBaseline,
         DebtEntry,
         Violation,
@@ -314,6 +315,7 @@ try:
         run_cli,
     )
     from _timing_dependence import (
+        TIMING_DEPENDENCE_AUDIT,
         TIMING_DEPENDENCE_BUDGETS,
         TimingFact,
         timing_facts,
@@ -684,8 +686,8 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_queue_request_liveness.py': 10,
     'orchestrator/tests/test_offline_lane.py': 10,
     'orchestrator/tests/test_live_merge_worker.py': 6,
-    'orchestrator/tests/test_merge_queue.py': 6,
-    'orchestrator/tests/test_verify_admission_integration_gate.py': 5,
+    'orchestrator/tests/test_merge_queue.py': 1,
+    'orchestrator/tests/test_verify_admission_integration_gate.py': 3,
     'orchestrator/tests/test_background_service.py': 4,
     'orchestrator/tests/test_harness_lifecycle_registry.py': 4,
     'orchestrator/tests/test_merge_queue_deep_dispatch.py': 4,
@@ -713,7 +715,6 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_done_phase_wedge.py': 1,
     'orchestrator/tests/test_harness_force_release_wedged_slot.py': 1,
     'orchestrator/tests/test_harness_offline_lane.py': 1,
-    'orchestrator/tests/test_harness_resume_scheduler.py': 1,
     'orchestrator/tests/test_lane_lock_leak_guard.py': 1,
     'orchestrator/tests/test_merge_lane_parked_custody.py': 1,
     'orchestrator/tests/test_merge_queue_lifecycle_registry.py': 1,
@@ -761,10 +762,8 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_event_queue.py': 1,
     'fused-memory/tests/test_main_curator_usage_gate.py': 1,
     # shared/tests
-    'shared/tests/test_cli_invoke.py': 2,
     'shared/tests/test_uuid_prefix_guard.py': 2,
     'shared/tests/test_async_sqlite_base.py': 1,
-    'shared/tests/test_auth_failed.py': 1,
     'shared/tests/test_auth_reprobe_opt_out.py': 1,
     'shared/tests/test_cli_invoke_transcript_offloop.py': 1,
     'shared/tests/test_failover_integration.py': 1,
@@ -802,20 +801,28 @@ def _wall_clock_overrun_msg(entry: DebtEntry, found: int) -> str:
     )
 
 
+def _wall_clock_debt_key(entry: DebtEntry) -> str:
+    return f"_WALL_CLOCK_DEADLINE_DEBT['{entry.key}']"
+
+
+def _wall_clock_deletion_edit(entry: DebtEntry) -> str:
+    return (
+        f'delete {_wall_clock_debt_key(entry)} in'
+        ' fused-memory/scripts/check_bare_magicmock_config.py AND its line in'
+        ' _EXPECTED_WALL_CLOCK_DEBT_PATHS in'
+        ' fused-memory/tests/test_check_bare_magicmock_config.py.'
+    )
+
+
 def _wall_clock_slack_msg(entry: DebtEntry, found: int) -> str:
     """Build the message for a Rule C debt file carrying fewer violations than its budget.
 
     Names the one edit that fixes it, quoting the baseline's own key.  No per-site
     suppression can fix slack and no migration remedy applies, so neither is offered.
     """
-    key = f"_WALL_CLOCK_DEADLINE_DEBT['{entry.key}']"
+    key = _wall_clock_debt_key(entry)
     if found == 0:
-        edit = (
-            f'This file is fully migrated: delete {key} in'
-            ' fused-memory/scripts/check_bare_magicmock_config.py AND its line in'
-            ' _EXPECTED_WALL_CLOCK_DEBT_PATHS in'
-            ' fused-memory/tests/test_check_bare_magicmock_config.py.'
-        )
+        edit = f'This file is fully migrated: {_wall_clock_deletion_edit(entry)}'
     else:
         edit = (
             f'Fix: lower {key} from {entry.budget} to {found} in'
@@ -828,6 +835,21 @@ def _wall_clock_slack_msg(entry: DebtEntry, found: int) -> str:
         ' land here silently, so the recorded number must be lowered in the same'
         f' change that removes a wait. {edit}'
     )
+
+
+def _wall_clock_stale_msg(entry: DebtEntry) -> str:
+    """Build the message for a Rule C row naming no file its directory's scan read."""
+    return (
+        'this path is on the SHRINK-ONLY wall-clock-deadline debt baseline with a'
+        f' recorded budget of {entry.budget} violation(s), but this scan read no file'
+        ' at it: the file was deleted or renamed, or is not one the lint scans. A row'
+        f' for a missing path would grandfather {entry.budget} wall-clock waits in a NEW'
+        f' file created there. Fix: {_wall_clock_deletion_edit(entry)} If the file was'
+        ' renamed, its waits now report under the new path, each with its own remedy.'
+    )
+
+
+WALL_CLOCK_DEADLINE_AUDIT = DebtAudit(_WALL_CLOCK_DEADLINE_BUDGETS, _REPO_ROOT, _wall_clock_stale_msg)
 
 # ---------------------------------------------------------------------------
 # Rule C — wall-clock-deadline
@@ -1695,6 +1717,9 @@ def discover_scan_targets(directory: Path) -> list[Path]:
     return discover_files(directory, _DISCOVERY_GLOBS)
 
 
+DEBT_AUDITS: tuple[DebtAudit, ...] = (WALL_CLOCK_DEADLINE_AUDIT, TIMING_DEPENDENCE_AUDIT)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point.  Accepts file paths and/or directories.
 
@@ -1716,6 +1741,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         discover=discover_scan_targets,
         find_violations=find_violations,
+        debt_audits=DEBT_AUDITS,
     )
 
 

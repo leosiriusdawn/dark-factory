@@ -23,6 +23,8 @@ from _submit_stack import stack as stack
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.task_statuses import TaskStatus
 
+from fused_memory.backends.edge_drop import EdgeDrop
+from fused_memory.backends.task_backend_types import UpdateTaskResult
 from fused_memory.middleware.followup_hold import (
     FollowupHolders,
     PromotionDeferral,
@@ -436,3 +438,83 @@ async def test_every_other_cause_still_promotes_a_held_finding_set_member(store:
     assert store.holder not in await store.dependencies(held)
     assert (await store.record(held))['promoted']['by'] == by
     assert store.events(EventType.followup_promotion_deferred) == []
+
+
+@dataclass
+class _BackendCalls:
+    """The task ids of each update_task call and of each drop_edges_with_metadata batch, in call order."""
+
+    updated: list[str] = field(default_factory=list)
+    batches: list[list[int]] = field(default_factory=list)
+
+
+@pytest.fixture
+def backend_calls(store: _Store, monkeypatch: pytest.MonkeyPatch) -> _BackendCalls:
+    calls = _BackendCalls()
+    write = store.stack.backend.update_task
+    drop = store.stack.backend.drop_edges_with_metadata
+
+    async def update_task(task_id: str, project_root: str, *args: Any, **kwargs: Any) -> UpdateTaskResult:
+        calls.updated.append(str(task_id))
+        return await write(task_id, project_root, *args, **kwargs)
+
+    async def drop_edges_with_metadata(
+        project_root: str, drops: Sequence[EdgeDrop], *, tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        calls.batches.append([edge_drop.task_id for edge_drop in drops])
+        return await drop(project_root, drops, tag=tag)
+
+    monkeypatch.setattr(store.stack.backend, 'update_task', update_task)
+    monkeypatch.setattr(store.stack.backend, 'drop_edges_with_metadata', drop_edges_with_metadata)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_release_writes_every_held_task_in_one_backend_batch(
+    store: _Store, backend_calls: _BackendCalls,
+) -> None:
+    held = [await store.held(f'Follow-up {n}') for n in range(5)]
+    cancelled = await store.held('Cancelled follow-up', status='cancelled')
+
+    promoted = await release_held(store.stack.backend, store.stack.root, store.holder, emit=store.emit)
+
+    assert sorted(promoted) == sorted(held)
+    assert backend_calls.batches == [sorted(held)]
+    assert backend_calls.updated == []
+    for task_id in held:
+        record = await store.record(task_id)
+        assert (record['promoted']['by'], record['promoted']['ref']) == ('human', 'release_holder'), task_id
+        assert store.holder not in await store.dependencies(task_id), task_id
+    assert sorted(int(event['task_id']) for event in store.events(EventType.followup_promoted)) == sorted(held)
+    await _assert_held(store, cancelled)
+
+
+@pytest.mark.asyncio
+async def test_a_closure_writes_one_backend_batch_per_level(store: _Store, backend_calls: _BackendCalls) -> None:
+    deepest = await store.held('The clock source drifts')
+    middle = await store.held('The cache key ignores the tenant', dependencies=[deepest])
+    top = await store.held('The tenant leaks into the log', dependencies=[middle])
+
+    promoted = await promote(store.stack.backend, store.stack.root, top, by='citation', ref='fk-1', emit=store.emit)
+
+    assert promoted == (top, middle, deepest)
+    assert backend_calls.batches == [[top], [middle], [deepest]]
+    assert backend_calls.updated == []
+    middle_record, deepest_record = await store.record(middle), await store.record(deepest)
+    assert (middle_record['promoted']['by'], middle_record['promoted']['ref']) == ('dependent', str(top))
+    assert (deepest_record['promoted']['by'], deepest_record['promoted']['ref']) == ('dependent', str(middle))
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_task_is_left_out_of_its_level_batch(
+    store: _Store, guard: _StubGuard, backend_calls: _BackendCalls,
+) -> None:
+    first, second, third = [await store.held(f'Follow-up {n}') for n in range(3)]
+    guard.deferred.add(second)
+
+    promoted = await release_held(store.stack.backend, store.stack.root, store.holder, emit=store.emit)
+
+    assert sorted(promoted) == sorted([first, third])
+    assert backend_calls.batches == [sorted([first, third])]
+    await _assert_held(store, second)
+    assert [event['task_id'] for event in store.events(EventType.followup_promotion_deferred)] == [str(second)]

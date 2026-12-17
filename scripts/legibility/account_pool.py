@@ -49,11 +49,14 @@ def default_accounts_file() -> Path:
     ``usage_cap.accounts_file`` at it). Resolved ``__file__``-relatively and
     never as a hardcoded absolute, so a copy of this script running from a
     worktree reads its own roster — same reasoning as coder.py's ``shared``
-    bootstrap (tasks 2881/2882/3329). ABSOLUTE by construction, which
-    matters: ``UsageCapConfig``'s validator ``.resolve()``s a relative path
-    against the CWD, and the trickle's CWD is the systemd unit's.
+    bootstrap (tasks 2881/2882/3329). ABSOLUTE by construction:
+    ``UsageCapConfig`` anchors a relative path at the checkout ``shared`` was
+    imported from, which the bootstrap above makes this one unless ``shared``
+    was imported first; an absolute path removes that dependency.
     """
-    return _REPO_ROOT / "config" / "usage-accounts.yaml"
+    from shared.project_layout import usage_accounts_file
+
+    return usage_accounts_file(_REPO_ROOT)
 
 
 def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
@@ -88,14 +91,16 @@ def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
     naming this exact condition). What must never happen is the quiet
     version.
     """
+    from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV
+
     load_dotenv(env_file if env_file is not None else _REPO_ROOT / ".env")
     os.environ.pop("ANTHROPIC_API_KEY", None)
 
-    resolved = accounts_file or os.environ.get("USAGE_ACCOUNTS_FILE") or str(
-        default_accounts_file()
+    resolved = str(
+        accounts_file or os.environ.get(USAGE_ACCOUNTS_FILE_ENV) or default_accounts_file()
     )
     try:
-        config = _pool_config(accounts_file=str(Path(resolved).resolve()))
+        config = _pool_config(accounts_file=resolved)
         gate = UsageGate(config)
     except Exception as exc:  # a bad roster defers the night, never crashes it
         logger.warning(
@@ -116,7 +121,7 @@ def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
             "(configured: %s) — every invocation will defer for want of an "
             "account; there is no ~/.claude fallback. Check the unit's "
             "EnvironmentFile supplies those CLAUDE_OAUTH_TOKEN_* vars.",
-            resolved, ", ".join(configured) or "<none>",
+            config.accounts_file, ", ".join(configured) or "<none>",
         )
     else:
         logger.info(

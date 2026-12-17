@@ -73,8 +73,8 @@ Fixed on BOTH layers (task 3484, steward decision at iteration 1), because
 either alone leaves a hole — raising the ceiling does not help an API error or
 a timeout, and a void class alone still burns a window on an avoidable abort:
 
-1. ``max_budget_usd`` is $0.05, ~6x the observed worst case (see the comment on
-   ``_INVOKE_DEFAULTS`` below).
+1. ``max_budget_usd`` is ``INVOCATION_COST_FLOOR_USD`` (since S20 δ), far
+   above the observed worst case.
 2. ``format_run_evidence`` scores ANY non-cap ``r2.success is False`` as
    ``verdict='void_error'`` and records ``r2_subtype``.  ``not_preserved`` now
    requires r2 to have SUCCEEDED and still not recalled the codeword — which is
@@ -127,6 +127,7 @@ from _cross_account_evidence import (
 )
 from _oauth_accounts import available_tokens
 
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.cli_invoke import (
     invoke_claude_agent,
     read_transcript_records,
@@ -257,16 +258,8 @@ _INVOKE_DEFAULTS: dict[str, Any] = {
     'spawn_env': {'CLAUDE_SPAWN_ROLE': 'cli_invoke_integration', 'CLAUDE_SPAWN_PROJECT': 'dark_factory'},
     'model': 'haiku',
     'max_turns': 1,
-    # RAISED from $0.01 (task 3484, steward decision at iteration 1).  MEASURED
-    # 2026-08-05 on a healthy account with this exact prompt/model/turns: one run
-    # aborted at the $0.01 ceiling (success=False, subtype='error_max_budget_usd',
-    # EMPTY output) and another passed having spent $0.0083674 — 84% of it.  The
-    # ceiling was close enough to realized cost to trip intermittently, and a
-    # budget abort is scored as a VOID run, not a measurement.  $0.05 clears the
-    # observed worst case ~6x while keeping a full run in the same cents-per-run
-    # range as the 2026-08-01 (task 3454) round it is compared against; the
-    # ceiling is a runaway backstop here, not a cost control.
-    'max_budget_usd': 0.05,
+    # A ceiling, not a cost: the lowest one build_claude_argv accepts (INVOCATION_COST_FLOOR_USD).
+    'max_budget_usd': INVOCATION_COST_FLOOR_USD,
     'allowed_tools': [],
     'effort': 'low',
 }
@@ -489,7 +482,7 @@ class TestConfigDirCredentials:
             oauth_token=token,
             **_INVOKE_DEFAULTS,
         )
-        # Budget may be exceeded (cost > $0.01) but the CLI must authenticate
+        # Budget may be exceeded but the CLI must authenticate
         assert 'invalid api key' not in result.output.lower(), (
             f'Token rejected as invalid: {result.output!r}'
         )

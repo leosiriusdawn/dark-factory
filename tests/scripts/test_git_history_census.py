@@ -5,6 +5,7 @@ Every source here is text parsed in memory or written to disk; no git process ru
 from __future__ import annotations
 
 import ast
+import gc
 import posixpath
 import subprocess
 import sys
@@ -32,6 +33,8 @@ from git_history_census import (
     text_source,
     unaccounted_reader_failure,
 )
+
+pytestmark = pytest.mark.medium
 
 _GIT_PROGRAM = 'git'
 
@@ -181,6 +184,59 @@ def test_importers_are_resolved_only_for_a_module_that_makes_a_history_call() ->
         synthetic.importing_test_files(synthetic.by_path()['pkg/tests/_plain.py'])
 
 
+# ─── The sweep pauses the cyclic collector ──────────────────────────────────
+
+
+def _recording_source(rel_path: str, text: str, enabled_at_each_read: list[bool]) -> SweepSource:
+    def read() -> str:
+        enabled_at_each_read.append(gc.isenabled())
+        return text
+
+    return SweepSource(rel_path=rel_path, root=_SYNTHETIC_ROOT, read=read)
+
+
+def test_the_sweep_pauses_the_cyclic_collector_while_it_reads() -> None:
+    enabled_at_each_read: list[bool] = []
+    gc.enable()
+    try:
+        sweep_sources(frozenset({_SYNTHETIC_ROOT}), [
+            _recording_source('pkg/tests/_history.py', _HISTORY_HELPER_SOURCE, enabled_at_each_read),
+            _recording_source(
+                'pkg/tests/test_reads.py', 'from _history import base\n', enabled_at_each_read,
+            ),
+        ])
+        assert gc.isenabled()
+    finally:
+        gc.enable()
+
+    assert enabled_at_each_read
+    assert not any(enabled_at_each_read)
+
+
+def test_a_sweep_started_with_the_collector_disabled_leaves_it_disabled() -> None:
+    gc.disable()
+    try:
+        _swept(text_source('pkg/tests/_history.py', _SYNTHETIC_ROOT, _HISTORY_HELPER_SOURCE))
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_a_sweep_that_fails_on_an_unreadable_file_still_restores_the_collector() -> None:
+    def unreadable() -> str:
+        raise OSError('the file vanished mid-sweep')
+
+    gc.enable()
+    try:
+        with pytest.raises(UnreadableGateFile):
+            sweep_sources(frozenset({_SYNTHETIC_ROOT}), [
+                SweepSource(rel_path='pkg/tests/_reads.py', root=_SYNTHETIC_ROOT, read=unreadable),
+            ])
+        assert gc.isenabled()
+    finally:
+        gc.enable()
+
+
 # ─── The prefilter must not blind the census ────────────────────────────────
 
 _SPELLINGS_OF_A_HISTORY_CALL = [
@@ -208,6 +264,16 @@ _SPELLINGS_OF_A_HISTORY_CALL = [
     pytest.param("run(f'g' f'it log {x}')", 'log', id='shelled-across-adjacent-f-strings'),
     pytest.param("run('g\\\nit log -1')", 'log', id='shelled-across-a-line-continuation'),
     pytest.param("run(r'g' 'it log')", 'log', id='raw-prefixed-adjacent-literal'),
+    pytest.param(
+        "subprocess.run(['g\\\nit', 'log'])", 'log', id='argv-program-across-a-line-continuation',
+    ),
+    pytest.param(
+        "subprocess.run(['gi\\\n' 't', 'log'])", 'log',
+        id='argv-program-across-a-continuation-and-adjacent-literals',
+    ),
+    pytest.param(
+        "x = run_git\\\n(root, 'log')\n", 'log', id='helper-callee-before-a-line-continuation',
+    ),
 ]
 
 
@@ -303,6 +369,16 @@ def test_a_file_with_no_git_in_it_yields_no_call_and_is_not_parsed(tmp_path: Pat
     assert not swept.carries_marker
 
 
+def test_a_file_naming_git_only_inside_longer_names_is_not_parsed(tmp_path: Path) -> None:
+    (tmp_path / 'pkg/tests').mkdir(parents=True)
+    (tmp_path / 'pkg/tests/test_never_parsed.py').write_text('def broken(:\n    git_ops.run()\n')
+
+    (swept,) = sweep(frozenset({_SYNTHETIC_ROOT}), repo_root=tmp_path).files
+
+    assert swept.calls == ()
+    assert not swept.carries_marker
+
+
 def test_an_unparseable_file_that_may_hold_a_history_call_fails_the_sweep(tmp_path: Path) -> None:
     (tmp_path / 'pkg/tests').mkdir(parents=True)
     (tmp_path / 'pkg/tests/_reads.py').write_text("def broken(:\n    _git(root, 'log')\n")
@@ -329,6 +405,25 @@ def test_an_unparseable_test_file_naming_a_history_helper_fails_the_sweep(tmp_pa
         pytest.param(r"print('\x1b[0m \u2014 \n')" + '\n', id='escapes-spelling-no-letter-of-git'),
         pytest.param('a = "msg"\nb = "item"\n', id='strings-on-separate-statements'),
         pytest.param('import pytest\npytestmark = pytest.mark.slow\n', id='another-marker'),
+        pytest.param('ops = git_ops.merge_base(a, b)\n', id='git-starting-a-longer-name'),
+        pytest.param("URL = 'https://github.com/owner/repo'\n", id='git-starting-a-longer-word'),
+        pytest.param('digits = 10\n', id='git-ending-inside-a-word'),
+        pytest.param(
+            'total = first + \\\n    second\n', id='a-line-continuation-splitting-no-git',
+        ),
+        pytest.param(
+            "PAIR = ('g'" + "  # ' '\n" * 40 + "    , 'h')\n",
+            id='a-literal-g-before-a-run-of-comments-holding-quotes',
+            marks=pytest.mark.defect('followup:14178:census-comment-run-backtracking'),
+        ),
+        pytest.param(
+            "PAIR = ('g'" + " ''" * 40 + ", 'h')\n",
+            id='a-literal-g-before-a-run-of-adjacent-empty-literals',
+        ),
+        pytest.param(
+            "PAIR = ('g'" + " '' \\\n" * 40 + "    , 'h')\n",
+            id='a-literal-g-before-a-run-of-empty-literals-and-continuations',
+        ),
     ],
 )
 def test_a_source_that_cannot_spell_git_is_not_admitted(source: str) -> None:

@@ -20,6 +20,7 @@ import pytest
 from shared.proc_group import scan_process_groups_under_path
 from test_offline_lane import _child_writing, _make_config, _make_git_ops, _make_worker
 
+from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_records import (
@@ -37,6 +38,7 @@ from orchestrator.offline_lane_records import (
     RunRecord,
     RunRecordStore,
     StoredPass,
+    WindowPressure,
     classify_exit,
     command_key,
     is_well_formed,
@@ -50,6 +52,8 @@ from orchestrator.offline_lane_runs import (
     launch,
     require_current_pass,
 )
+
+pytestmark = pytest.mark.medium
 
 T0 = datetime(2026, 10, 1, 12, 30, 5, tzinfo=UTC)
 HEAD = 'abcdef0123456789'
@@ -232,6 +236,59 @@ class TestRunRecordJson:
 
     def test_first_line_cap_is_the_documented_constant(self) -> None:
         assert FIRST_LINE_MAX_CHARS == 300
+
+
+_STARVED_WINDOW = WindowPressure(cpu_some_percent=57.1, io_some_percent=30.2)
+
+
+class TestRunRecordPressure:
+    def test_a_window_reading_round_trips_through_json(self) -> None:
+        record = dataclasses.replace(_record(), pressure=_STARVED_WINDOW)
+        assert RunRecord.from_json(json.loads(json.dumps(record.to_json()))) == record
+
+    def test_a_window_reading_round_trips_through_the_store(self, store: RunRecordStore) -> None:
+        lane_pass = store.allocate_pass('unit', Leg.GENERIC, HEAD)
+        record = dataclasses.replace(_record(), pressure=_STARVED_WINDOW)
+
+        store.write_run(lane_pass, record)
+
+        loaded = store.load_pass('unit', lane_pass.pass_id)
+        assert loaded is not None
+        assert loaded.detect is not None
+        assert loaded.detect.pressure == _STARVED_WINDOW
+        assert store.last_record('unit', Phase.DETECT) == record
+
+    def test_a_record_written_before_the_reading_existed_reads_none(self) -> None:
+        payload = dataclasses.replace(_record(), pressure=_STARVED_WINDOW).to_json()
+        del payload['pressure']
+        assert RunRecord.from_json(payload).pressure is None
+
+    def test_a_null_reading_reads_none(self) -> None:
+        payload = _record().to_json()
+        payload['pressure'] = None
+        assert RunRecord.from_json(payload).pressure is None
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            'busy',
+            [57.1, 30.2],
+            {'cpu_some_percent': 57.1},
+            {'io_some_percent': 30.2},
+            {'cpu_some_percent': True, 'io_some_percent': 30.2},
+            {'cpu_some_percent': 57.1, 'io_some_percent': '30.2'},
+            {'cpu_some_percent': -0.1, 'io_some_percent': 30.2},
+            {'cpu_some_percent': 57.1, 'io_some_percent': -1},
+        ],
+    )
+    def test_a_malformed_reading_is_a_value_error_naming_pressure(self, value: Any) -> None:
+        payload = _record().to_json()
+        payload['pressure'] = value
+        with pytest.raises(ValueError, match='pressure'):
+            RunRecord.from_json(payload)
+
+    def test_a_record_built_without_a_reading_has_none(self) -> None:
+        assert _record().pressure is None
 
 
 class TestAllocatePass:
@@ -1346,6 +1403,8 @@ class TestLaneRunBound:
             phase=Phase.DETECT,
             output_format=OutputFormat.OPAQUE,
             timeout_secs=600.0,
+            launcher=UNPREFIXED,
+            nice=(),
         ))
 
         await asyncio.wait({ready, run}, return_when=asyncio.FIRST_COMPLETED)

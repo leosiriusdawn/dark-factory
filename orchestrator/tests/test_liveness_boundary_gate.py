@@ -360,7 +360,7 @@ class TestB2PreTurn1Wedge:
         measured at 0.1s — correct behaviour reported red by scheduling noise
         outside the code under test.
         """
-        caplog.set_level(logging.WARNING, logger='shared.cli_invoke')
+        caplog.set_level(logging.WARNING, logger='shared.claude_runner')
         sid = str(uuid.uuid4())
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
@@ -379,7 +379,7 @@ class TestB2PreTurn1Wedge:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -687,7 +687,7 @@ class TestB6LongSyncToolSurvives:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             t0 = time.monotonic()
             result = await run_cli_subprocess(
@@ -777,7 +777,7 @@ class TestB7UnreadableTranscriptConservative:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             t0 = time.monotonic()
             result = await run_cli_subprocess(

@@ -19,10 +19,11 @@ from __future__ import annotations
 import types
 from unittest.mock import AsyncMock, MagicMock
 
+from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.schema import ProceduralTopicCluster
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.services.memory_service import RRF_K
+from fused_memory.services.memory_reads import RRF_K
 
 _CANONICAL_CONTENT = (
     'Do not use git stash in any dark-factory worktree — refs/stash is shared '
@@ -183,10 +184,12 @@ def topic_cluster(
     phrases: tuple[str, ...] = ('plan-tools', 'create_plan'),
     min_phrase_hits: int = 2,
     hint: str = '',
+    gate: QualifiedTaskRef | None = None,
 ) -> ProceduralTopicCluster:
     return ProceduralTopicCluster(
         topic_id=topic_id,
         phrases=list(phrases),
         min_phrase_hits=min_phrase_hits,
         hint=hint,
+        gate=gate,
     )

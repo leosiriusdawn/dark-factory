@@ -91,6 +91,7 @@ _NON_STEWARD_ESCALATING_ROLES = (
     'debugger',
     'merger',
     'simple_task',
+    'leaf_owner',
 )
 
 # The roles granted `escalate_info` but not `escalate_blocker` (task 6010).

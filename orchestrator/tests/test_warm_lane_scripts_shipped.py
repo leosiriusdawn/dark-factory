@@ -25,6 +25,9 @@ ship five scripts that cannot execute:
   degrade reclaim back to the ``FREE ≈ flock-free`` approximation γ removed.
   Task 7859 added a THIRD, ``$SCRIPT_DIR/lib_lane_seed.sh`` (the Pass-1
   skip-unchanged predicate, dark-factory-native), behind the same guard.
+  Both gc scripts now also source ``$SCRIPT_DIR/lib_warm_lane_worktrees.sh``
+  (reify task 8635's worktrees-dir env contract) behind the same exit-2 guard
+  (task 14277).
 * ``warm-lane-audit.sh`` sources TWO: ``$SCRIPT_DIR/lib_portable.sh``, and —
   since dark-factory task 3074 (leaf β) — ``$SCRIPT_DIR/lib_lane_state.sh``.
   Both now sit behind the same ``exit 2`` guard shape copied from
@@ -59,6 +62,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.medium
 
 # Resolved from THIS FILE (orchestrator/tests/ -> orchestrator/), never from the
 # process CWD: the merge-verify harness runs pytest from the ``orchestrator/``
@@ -102,6 +107,9 @@ SOURCED_LIBS = (
     # dark-factory-native, like lib_lane_state.sh: warm-lane-gc.sh's Pass-1
     # skip-unchanged predicate (task 7859, README "Delta 14").
     'lib_lane_seed.sh',
+    # A reify relocation (task 8635's worktrees-dir input contract), sourced by
+    # warm-lane-gc.sh and warm-lane-gc-sweep.sh (task 14277, README "Delta 21").
+    'lib_warm_lane_worktrees.sh',
 )
 
 ALL_SHIPPED = RELOCATED_SCRIPTS + SOURCED_LIBS
@@ -183,6 +191,8 @@ class TestSiblingLibsTravelledWithTheScripts:
         'lib_task_citation.sh not found next to',
         # warm-lane-gc.sh's third sibling (task 7859), the same template again.
         'lib_lane_seed.sh not found next to',
+        # Both gc scripts' worktrees-dir contract lib (task 14277), same template.
+        'lib_warm_lane_worktrees.sh not found next to',
     )
 
     @pytest.mark.parametrize(

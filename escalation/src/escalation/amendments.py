@@ -1,8 +1,9 @@
-"""Size-bounded framing amendments: the caps, and the one append-and-trim
-policy every writer of ``Escalation.amendments`` goes through.
+"""The size-bounded additions a record accrues after filing, and the policies
+that decide and bound them: framing amendments (``Escalation.amendments``) and
+late resolutions (``Escalation.late_resolutions``).
 
-A leaf importing only ``escalation.models``, which is what lets
-``escalation.queue`` import it downward.
+Imports ``escalation.models`` and ``escalation.classify``, never queue or
+server, so ``escalation.queue`` imports it downward.
 """
 
 from __future__ import annotations
@@ -11,7 +12,15 @@ import logging
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from escalation.models import Amendment, Escalation
+from escalation.classify import classify_resolver_tier, default_resolution_class_for_resolver
+from escalation.models import (
+    Amendment,
+    Escalation,
+    LateResolution,
+    ResolutionClassRequired,
+    note_to_file_class_conflict,
+    resolution_class_missing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +63,15 @@ MAX_AMENDMENTS = 20
 MAX_AMENDMENT_LINE_CHARS = 300
 MAX_AMENDMENT_DETAIL_CHARS = 1200
 MAX_AMENDMENT_OPTIONS = 6
+
+# Hard cap on the NUMBER of Escalation.late_resolutions entries, enforced by
+# append_late_resolution_capped; past it the OLDEST are shed and each drop is
+# counted in `late_resolutions_truncated`.
+MAX_LATE_RESOLUTIONS = 8
+
+# Per-ENTRY character cap on a captured late `resolution`, elided in-band; the
+# dropped characters are counted in `late_resolutions_chars_elided`.
+MAX_LATE_RESOLUTION_CHARS = MAX_AMENDMENT_DETAIL_CHARS
 
 
 def elide(text: str, limit: int, what: str = 'amendment field') -> tuple[str, int]:
@@ -285,11 +303,11 @@ def append_amendment_capped(
     its unchanged statement stays a repeat whatever other roles wrote in
     between (task 3587).
 
-    Mutates *esc* in memory only.  The caller holds
-    ``escalation/src/escalation/queue.py::escalation_id_lock``, owns the single
-    ``escalation/src/escalation/queue.py::EscalationQueue._rewrite``, and decides
-    whether to bump ``updated_at``, so the append stays atomic with whatever
-    else that caller writes.  The timestamp is stamped HERE, so the write
+    Mutates *esc* in memory only.  The caller runs it inside the mutate of
+    ``escalation/src/escalation/queue.py::EscalationQueue._mutate_pending``,
+    whose single locked write carries it, and decides whether to bump
+    ``updated_at``, so the append stays atomic with whatever else that caller
+    writes.  The timestamp is stamped HERE, so the write
     chokepoint owns the clock and no caller can backdate an entry.  *caller*
     only prefixes the WARNING lines.
 
@@ -337,3 +355,99 @@ def append_amendment_capped(
 def amendment_room(esc: Escalation) -> int:
     """How many more amendments *esc* takes before the cap sheds its oldest one."""
     return max(0, MAX_AMENDMENTS - len(esc.amendments))
+
+
+def stamped_resolution_class(
+    escalation: Escalation, resolution_class: str | None, resolved_by: str | None,
+) -> str | None:
+    """The class a terminal write stamps: *resolution_class*, else the resolver default.
+
+    ``ResolutionClassRequired`` when *escalation*'s level requires a class and
+    neither supplies one (``models.resolution_class_missing``); ``ValueError``
+    with ``models.note_to_file_class_conflict``'s message when *escalation*
+    cannot carry that class.
+    """
+    stamped = (
+        resolution_class if resolution_class is not None
+        else default_resolution_class_for_resolver(resolved_by)
+    )
+    missing = resolution_class_missing(escalation, stamped)
+    if missing is not None:
+        raise ResolutionClassRequired(missing, resolved_by=resolved_by)
+    conflict = note_to_file_class_conflict(escalation, stamped)
+    if conflict is not None:
+        raise ValueError(conflict)
+    return stamped
+
+
+def is_late_resolution_worth_capturing(
+    esc: Escalation, resolution: str, resolved_by: str | None,
+) -> bool:
+    """Should an already-terminal ``resolve()`` preserve its incoming text?
+
+    True only when all four hold:
+
+    - the stored status is ``'dismissed'`` (a stored resolve has its own finding);
+    - the stored resolver's tier is ``'reaper-sweep'`` (an automated close);
+    - the incoming resolver's tier is not ``'reaper-sweep'`` (no sweep re-close);
+    - the incoming text is non-empty and differs from the stored resolution.
+
+    An incoming ``'cascade'`` resolver is not excluded: it forwards an L2's
+    own resolution, which can be a substantive finding.  Both tier tests go
+    through ``escalation.classify.classify_resolver_tier`` (INV-5).  Pure.
+    """
+    if esc.status != 'dismissed':
+        return False
+    if classify_resolver_tier(esc.resolved_by) != 'reaper-sweep':
+        return False
+    if classify_resolver_tier(resolved_by) == 'reaper-sweep':
+        return False
+    return bool(resolution) and resolution != esc.resolution
+
+
+def build_late_resolution(
+    *, resolution: str, resolved_by: str | None, dismiss: bool,
+    prior_resolution_class: str | None, ruled_by_human: bool | None, timestamp: str,
+) -> tuple[LateResolution, int]:
+    """Build one :class:`~escalation.models.LateResolution`, size-bounded.
+
+    The single site that maps ``resolve()``'s arguments onto the entry's keys
+    and applies ``MAX_LATE_RESOLUTION_CHARS``, marking any elision in-band.
+    *timestamp* is passed in so the queue's write chokepoint owns the clock.
+
+    Returns ``(entry, chars_elided)``.
+    """
+    kept, lost = elide(resolution, MAX_LATE_RESOLUTION_CHARS, 'late-resolution')
+    entry: LateResolution = {
+        'timestamp': timestamp,
+        'resolution': kept,
+        'resolved_by': resolved_by,
+        'dismiss': dismiss,
+        'prior_resolution_class': prior_resolution_class,
+        'ruled_by_human': ruled_by_human,
+    }
+    return entry, lost
+
+
+def append_late_resolution_capped(
+    esc: Escalation, entry: LateResolution, *, chars_elided: int,
+) -> int:
+    """Append one late resolution to *esc*, capped; return how many oldest it shed.
+
+    THE single home of the ``late_resolutions`` append-and-trim policy: count
+    *chars_elided* (what :func:`build_late_resolution` cut from *entry*) in
+    ``late_resolutions_chars_elided``, and shed the OLDEST entries past
+    ``MAX_LATE_RESOLUTIONS`` into ``late_resolutions_truncated``.  The trim is
+    applied with the append, so no over-cap list is ever durable.
+
+    Mutates *esc* in memory only: the caller runs it inside the mutate of
+    ``escalation/src/escalation/queue.py::EscalationQueue._mutate_terminal``,
+    whose locked write carries it, and logs the losses once that write lands.
+    """
+    esc.late_resolutions.append(entry)
+    esc.late_resolutions_chars_elided += chars_elided
+    dropped = max(0, len(esc.late_resolutions) - MAX_LATE_RESOLUTIONS)
+    if dropped:
+        del esc.late_resolutions[:dropped]
+        esc.late_resolutions_truncated += dropped
+    return dropped

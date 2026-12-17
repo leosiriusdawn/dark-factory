@@ -33,6 +33,8 @@ from fused_memory.server.write_triage_judge import (
 )
 from fused_memory.utils.clip_disclosure import elision_marker
 
+pytestmark = pytest.mark.medium
+
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 
 #: A candidate line of the rendered user prompt, capturing its id.
@@ -884,6 +886,15 @@ class TestThePublishCommand:
             self._publish(published, tmp_path, population_out=tmp_path / 'absent' / 'p.json')
         assert not (tmp_path / 'pairs.jsonl').exists()
         assert list(tmp_path.glob('*.tmp')) == []
+
+    def test_an_operators_sibling_tmp_file_survives_a_publish(
+        self, published: _Published, tmp_path: Path,
+    ) -> None:
+        scratch = tmp_path / 'pairs.jsonl.tmp'
+        scratch.write_text('operator scratch\n', encoding='utf-8')
+        published.write_arm_files()
+        assert self._publish(published, tmp_path) == 0
+        assert scratch.read_bytes() == b'operator scratch\n'
 
 
 class TestTheSpend:

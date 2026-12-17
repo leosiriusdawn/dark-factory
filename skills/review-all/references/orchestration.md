@@ -4,7 +4,7 @@ The Workflow-tool script for phases 3–4 of `/review-all`, in the house pattern
 
 ## Design notes
 
-- Keys are minted in the lead's Phase 5 digest by importing the one key implementation — `shared/src/shared/finding_key.py` once it lands, until then `skills/hotspot-survey/scripts/findings_artefact.py` (`finding_key`, `normalise_anchor`) — never by a second implementation; the digest must agree with that module's test fixture. Inside the script the join identity is the contract §2 `canonical` string, whose normalisation mirrors that module's, so no hashing is needed. Same identity, two representations.
+- Keys are minted in the lead's Phase 5 digest by importing the one key implementation — `shared/src/shared/finding_key.py` (`finding_key`, `normalise_anchor`) — never by a second implementation; the digest must agree with that module's test fixture. Inside the script the join identity is the contract §2 `canonical` string, whose normalisation mirrors that module's, so no hashing is needed. Same identity, two representations.
 - The large static inputs live on disk, not in `args`: one brief file per seat (§The slice brief) and one JSON file holding every prior open finding in full. `args` carries identities, paths and counts only, so the lead can emit it as a tool-call value (failure mode 11).
 - The synthesis and the critic refer to findings by short ids the script assigns (`f<n>` for this run's findings, `p<n>` for priors, one id per canonical), and the script maps them back to canonicals before returning. Canonicals are long and the synthesis abbreviates them when asked to repeat them (failure mode 13); an id has nothing to abbreviate.
 - A prior finding re-observed through `prior_canonical` is recorded under the prior's canonical; when the new anchor differs, the new finding carries `supersedes_canonical` (contract §2 anchor-moved rule) and the digest fills `supersedes` with the prior key. Every prior open finding assigned to a slice comes back with a verdict or is listed under `observation.unchecked`.
@@ -61,7 +61,7 @@ const ARGS_SCHEMA = {
       full_path: { type: 'string', description: 'JSON file under scratch holding every prior open finding in full — contract §1 fields plus canonical, source_run, sub_area, disposition — the synthesis reads it; the script derives the open set from slices[].prior_open and never carries a second copy' },
       standing: { type: 'array', items: { type: 'object', required: ['canonical', 'key', 'area', 'statement', 'disposition'] } } } },
     routing: { type: 'object', required: ['area', 'skeptic', 'cross', 'synthesis', 'critic'],
-      additionalProperties: { type: 'object', required: ['model', 'effort'], properties: { model: { type: 'string' }, effort: { type: 'string' } } } },
+      additionalProperties: { type: 'object', required: ['model', 'effort'], properties: { model: { type: 'string' }, effort: { enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'one of the /team seat-type efforts, since seatRoute() spawns the seat as team-<effort> (skills/team/agents/)' } } } },
     ceilings: { type: 'object', required: ['soft_lines', 'alarm_lines', 'max_findings_per_seat'], description: "soft_lines and alarm_lines come from the snapshot's params (h14_soft_ceiling_lines, h14_alarm_lines)",
       properties: { soft_lines: { type: 'integer' }, alarm_lines: { type: 'integer' }, max_findings_per_seat: { type: 'integer' } } },
   },
@@ -363,8 +363,12 @@ function blind(findings) {
   return findings.map(f => ({ display_id: f.display_id, area: f.area, anchor: f.anchor, tags: f.tags, evidence_source: f.evidence_source, statement: f.statement, measurements: f.measurements, next_change: f.next_change }))
 }
 
+// Every seat spawns as its /team seat type, effort and type from one route: skills/team/SKILL.md §3 Dispatch.
+// Not named `seat`: freshVerdict's `seat` parameter would shadow it.
+const seatRoute = (route) => ({ model: route.model, effort: route.effort, agentType: `team-${route.effort}` })
+
 async function reviewSeat(s) {
-  const opts = { label: `review:${s.seat}`, phase: 'Area review', model: A.routing.area.model, effort: A.routing.area.effort, schema: AREA_SCHEMA }
+  const opts = { label: `review:${s.seat}`, phase: 'Area review', ...seatRoute(A.routing.area), schema: AREA_SCHEMA }
   let raw = await agent(areaPrompt(s), opts)
   let r = cleanSeat(raw, s.seat)
   if (degenerateSeat(r, raw)) {
@@ -384,7 +388,7 @@ async function verifySeat(r, label) {
   if (!r) return null
   const gone = (r.prior_verdicts || []).filter(v => v.status === 'gone')
   if (!r.findings.length && !gone.length) return { ...r, verdicts: [] }
-  const v = await agent(skepticPrompt(label, blind(r.findings), gone), { label: `verify:${label}`, phase: 'Verify', model: A.routing.skeptic.model, effort: A.routing.skeptic.effort, schema: SKEPTIC_SCHEMA })
+  const v = await agent(skepticPrompt(label, blind(r.findings), gone), { label: `verify:${label}`, phase: 'Verify', ...seatRoute(A.routing.skeptic), schema: SKEPTIC_SCHEMA })
   return { ...r, verdicts: (v && v.verdicts) || [] }
 }
 
@@ -500,7 +504,7 @@ function spreadPick(list, k) {
   return Array.from({ length: k }, (_, i) => list[Math.floor(i * list.length / k)])
 }
 async function freshVerdict(f, seat, phaseTitle, label) {
-  const v = await agent(skepticPrompt(seat, blind([f]), []), { label, phase: phaseTitle, model: A.routing.skeptic.model, effort: A.routing.skeptic.effort, schema: SKEPTIC_SCHEMA })
+  const v = await agent(skepticPrompt(seat, blind([f]), []), { label, phase: phaseTitle, ...seatRoute(A.routing.skeptic), schema: SKEPTIC_SCHEMA })
   const vs = (v && v.verdicts) || []
   const got = vs.find(x => x.display_id === f.display_id) || vs[0]
   return got ? falsificationGate(got) : null
@@ -566,7 +570,7 @@ function degenerateCross(r) {
 const crossSeats = (await pipeline(
   crossLenses,
   (l) => seatWithRetry(`cross:${l.lens}`,
-    (note) => agent(crossPrompt(l) + note, { label: `cross:${l.lens}${note ? ':retry' : ''}`, phase: 'Cross-area', model: A.routing.cross.model, effort: A.routing.cross.effort, schema: CROSS_SCHEMA }),
+    (note) => agent(crossPrompt(l) + note, { label: `cross:${l.lens}${note ? ':retry' : ''}`, phase: 'Cross-area', ...seatRoute(A.routing.cross), schema: CROSS_SCHEMA }),
     degenerateCross),
   async (r, l) => {
     if (!r) return null
@@ -576,7 +580,7 @@ const crossSeats = (await pipeline(
       if (known.has(f.canonical)) { r.re_observations.push({ canonical: f.canonical, added_evidence: f.statement }); log(`cross:${l.lens}: ${f.display_id} re-observes ${f.canonical}`) }
       else fresh.push(f)
     }
-    const v = fresh.length ? await agent(skepticPrompt(`cross:${l.lens}`, blind(fresh), []), { label: `verify:cross:${l.lens}`, phase: 'Verify', model: A.routing.skeptic.model, effort: A.routing.skeptic.effort, schema: SKEPTIC_SCHEMA }) : { verdicts: [] }
+    const v = fresh.length ? await agent(skepticPrompt(`cross:${l.lens}`, blind(fresh), []), { label: `verify:cross:${l.lens}`, phase: 'Verify', ...seatRoute(A.routing.skeptic), schema: SKEPTIC_SCHEMA }) : { verdicts: [] }
     return applyVerdicts({ ...r, seat: `cross:${l.lens}`, area: null, findings: fresh, prior_verdicts: [], verdicts: (v && v.verdicts) || [] })
   },
 )).filter(Boolean)
@@ -672,7 +676,7 @@ ${JSON.stringify(digest, null, 1)}`
 phase('Synthesize')
 const degenerateSynthesis = (s) => !s || (s.method || '').length < 50 || (known.size > 0 && !(s.matrix || []).length)
 const degenerateCritic = (c) => !c || !['accept', 'revise'].includes(c.verdict) || (c.verdict === 'revise' && !(c.join_errors || []).length)
-const synthOpts = (label) => ({ label, phase: 'Synthesize', model: A.routing.synthesis.model, effort: A.routing.synthesis.effort, schema: SYNTHESIS_SCHEMA })
+const synthOpts = (label) => ({ label, phase: 'Synthesize', ...seatRoute(A.routing.synthesis), schema: SYNTHESIS_SCHEMA })
 let synthesis = await seatWithRetry('synthesize', (note) => agent(synthesisPrompt(null, null) + note, synthOpts(note ? 'synthesize:retry' : 'synthesize')), degenerateSynthesis)
 
 // Set-membership joins checked by the script, not the critic (failure mode 21): a key in two streams, a key
@@ -752,7 +756,7 @@ if (!synthesis) {
   log('synthesis lost — critic skipped; the lead synthesises from the digest by hand and the report says so')
 } else {
   critic = await seatWithRetry('critic',
-    (note) => agent(criticPrompt(firstJoinErrors) + note, { label: note ? 'critic:retry' : 'critic', phase: 'Critique', model: A.routing.critic.model, effort: A.routing.critic.effort, schema: CRITIC_SCHEMA }),
+    (note) => agent(criticPrompt(firstJoinErrors) + note, { label: note ? 'critic:retry' : 'critic', phase: 'Critique', ...seatRoute(A.routing.critic), schema: CRITIC_SCHEMA }),
     degenerateCritic)
   if (critic && critic.verdict === 'revise') {
     log(`critic: ${critic.join_errors.length} join errors — one revision of the synthesis`)
@@ -761,7 +765,7 @@ if (!synthesis) {
       synthesis = revisedSynthesis
       revised = true
       const route = A.routing.recheck || { model: 'sonnet', effort: 'medium' }
-      criticRecheck = await agent(recheckPrompt(critic.join_errors, synthesis.critic_responses || [], synthesis), { label: 'critic:recheck', phase: 'Critique', model: route.model, effort: route.effort, schema: RECHECK_SCHEMA })
+      criticRecheck = await agent(recheckPrompt(critic.join_errors, synthesis.critic_responses || [], synthesis), { label: 'critic:recheck', phase: 'Critique', ...seatRoute(route), schema: RECHECK_SCHEMA })
       if (!criticRecheck) log('critic re-check lost — the revision is returned unchecked')
     } else log('revision lost — the unrevised synthesis is returned with the critic errors attached')
   }
@@ -793,7 +797,7 @@ return {
 
 ## Model / effort routing
 
-Set in `args.routing` by the lead, explicit on every `agent()`; the session model is never inherited.
+Set in `args.routing` by the lead, explicit on every `agent()`; the session model is never inherited. Each call spreads `seatRoute(route)`, which adds `agentType: 'team-<effort>'`, so the seat runs under its /team definition and that definition's tool denies (`skills/team/agents/`). Every effort in this table, and the xhigh fallback, has a seat type.
 
 | Seat | Model | Effort | Why this tier |
 |---|---|---|---|

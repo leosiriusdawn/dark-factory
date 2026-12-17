@@ -22,6 +22,7 @@ import json
 import logging
 import subprocess
 import sys
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
@@ -42,9 +43,8 @@ from quality_doc_texts import code_quality, definition_body, heuristic_headlines
 # census preflight (task 3645), and deriving from the one home means a CLI
 # rewording the markers stop covering turns THIS suite red too.
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_CAP_MESSAGES
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LIVE_CODEBOOK_PATH = _REPO_ROOT / "docs" / "legibility" / "confusion-codebook.yaml"
@@ -912,6 +912,135 @@ def test_code_digests_announces_each_cap_through_the_existing_funnel(caplog):
             f"the announcement must NAME the cap, or the journal reads like "
             f"three anonymous failures; got {line!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# task 14287: the pool's promised release crosses the coder typed
+#
+# A reserve refusal is a NoHeadroom whose clears_at names the instant the pool
+# promised it lifts. The night is self-clearing only when EVERY failure was
+# such a cap; one failure without a release keeps the night loud, so the
+# deferral branch never becomes a place for real failures to hide.
+# ---------------------------------------------------------------------------
+
+_RELEASE = datetime(2026, 7, 15, 9, 0, tzinfo=UTC)
+_LATER_RELEASE = datetime(2026, 7, 22, 9, 0, tzinfo=UTC)
+
+
+def _no_headroom(*, clears_at=None):
+    return session_runner.NoHeadroom(
+        "t: Usage pool refused the reserve 'max-h' until <iso> — background "
+        "work waits for the reserve until its release",
+        clears_at=clears_at,
+    )
+
+
+def _raising(exc):
+    def fake_invoke(prompt, model):
+        raise exc
+    return fake_invoke
+
+
+def _outcome_batch_invoke(outcomes):
+    """An *invoke* for a batch where digest *i* meets ``outcomes[i]``:
+
+    - a ``datetime``: a NoHeadroom whose ``clears_at`` is that instant;
+    - ``"no-release"``: a NoHeadroom naming no instant;
+    - ``"invocation-failed"``: a plain InvocationFailed;
+    - ``"banner"``: an exit-0 reply that is a cap banner, not a verdict;
+    - ``"crash"``: an unexpected exception the batch's isolating arm catches;
+    - ``"ok"``: an empty, schema-valid judgment.
+
+    Dispatch matches the quoted session, as ``_mixed_batch_invoke`` does.
+    """
+    def fake_invoke(prompt, model):
+        for i, outcome in enumerate(outcomes):
+            if f'"batch-sess-{i}"' not in prompt:
+                continue
+            if isinstance(outcome, datetime):
+                raise _no_headroom(clears_at=outcome)
+            if outcome == "no-release":
+                raise _no_headroom()
+            if outcome == "invocation-failed":
+                raise session_runner.InvocationFailed("t: claude CLI failed")
+            if outcome == "banner":
+                return REAL_CLI_CAP_MESSAGES[0]
+            if outcome == "crash":
+                raise RuntimeError("an unexpected crash")
+            break
+        return json.dumps({"matches": [], "candidates": []})
+    return fake_invoke
+
+
+def _run_outcomes(outcomes):
+    return mod.code_digests(
+        _batch_digests(len(outcomes)), _tiny_codebook(), project="dark_factory",
+        model="haiku", invoke=_outcome_batch_invoke(outcomes), invariant_slugs=_NO_SLUGS,
+    )
+
+
+def test_code_digest_carries_the_pools_release_onto_the_capped_result():
+    result = mod.code_digest(
+        _hand_digest(_SESSION_ID, "a confusing correction happened here"),
+        _tiny_codebook(), project="dark_factory", model="haiku",
+        invoke=_raising(_no_headroom(clears_at=_RELEASE)),
+        invariant_slugs=_NO_SLUGS,
+    )
+
+    assert result.capped is True
+    assert result.ok is False and result.record is None
+    assert result.clears_at == _RELEASE
+
+
+def test_a_capped_digest_naming_no_release_carries_none():
+    result = mod.code_digest(
+        _hand_digest(_SESSION_ID, "a confusing correction happened here"),
+        _tiny_codebook(), project="dark_factory", model="haiku",
+        invoke=_raising(_no_headroom()),
+        invariant_slugs=_NO_SLUGS,
+    )
+
+    assert result.capped is True
+    assert result.clears_at is None
+
+
+def test_a_batch_every_digest_of_which_the_pool_promised_back_carries_the_release():
+    result = _run_outcomes([_RELEASE] * 4)
+
+    assert mod.is_cap_deferral(result)
+    assert result.clears_at == _RELEASE
+
+
+def test_a_batch_promised_back_at_different_instants_clears_at_the_latest():
+    result = _run_outcomes([_RELEASE, _LATER_RELEASE, _RELEASE])
+
+    assert mod.is_cap_deferral(result)
+    assert result.clears_at == _LATER_RELEASE, (
+        "the night is not clear until its last digest's account is back"
+    )
+
+
+@pytest.mark.parametrize(
+    "unpromised",
+    ["no-release", "invocation-failed", "banner", "crash"],
+)
+def test_one_failure_without_a_release_leaves_the_batch_without_one(unpromised):
+    """A deferral that still holds (a majority of caps) but carries one
+    failure the pool promised nothing about is not self-clearing."""
+    result = _run_outcomes([_RELEASE, _RELEASE, _RELEASE, unpromised])
+
+    assert result.failed == 4
+    assert mod.is_cap_deferral(result), "the premise: the night still defers"
+    assert result.clears_at is None, (
+        f"a {unpromised!r} failure names no release, so the night must stay loud"
+    )
+
+
+def test_an_all_success_batch_carries_no_release():
+    result = _run_outcomes(["ok"] * 3)
+
+    assert result.failed == 0
+    assert result.clears_at is None
 
 
 def test_run_result_failures_stay_two_tuples():

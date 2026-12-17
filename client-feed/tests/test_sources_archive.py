@@ -22,6 +22,7 @@ from _archive_files import (
     write_plan,
     write_summary,
 )
+from shared import project_layout
 
 from client_feed.contract import (
     FEED_VERSION,
@@ -102,6 +103,20 @@ def test_legs_are_the_summary_commands_under_the_run_category(tmp_path: Path) ->
     assert SECRET_CMD not in repr(run)
     assert SECRET_HINT not in repr(run)
     assert '/home/' not in repr(run)
+
+
+def test_the_run_is_read_from_the_layout_verify_logs_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+    write_summary(tmp_path, at(5), category='test_failure')
+    write_junit(tmp_path, at(5), junit_xml(passed('test_x')))
+
+    run = read(tmp_path, at(60))
+
+    assert run.legs != NOT_RECORDED
+    assert {leg.category for leg in run.legs} == {'test_failure'}
+    assert case_ids(run) == {'tests.test_a::test_x'}
 
 
 def test_the_run_is_bounded_by_its_plan_and_its_end(tmp_path: Path) -> None:

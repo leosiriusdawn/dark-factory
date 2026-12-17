@@ -20,6 +20,7 @@ from _spec_lane_scene import s_behind_held_head, spec_lane_scene
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
 from orchestrator.merge_lane.types import (
     ChainResult,
@@ -33,6 +34,8 @@ from orchestrator.merge_lane.types import (
     VerifyWorktreeHandle,
 )
 from orchestrator.warm_lane_pool import WarmLanePool
+
+pytestmark = pytest.mark.medium
 
 _OWN_MERGE_WT = Path('/fake/_merge-own')
 
@@ -114,8 +117,10 @@ def _named_by_chain(config: OrchestratorConfig, lane: Path) -> InflightEntry:
 
 def _named_by_gate(config: OrchestratorConfig, lane: Path) -> InflightEntry:
     entry = _entry(config)
+    item = _item(config)
     candidate = LandingCandidate(
-        item=_item(config), sha='sha-s', merge_wt=lane, spec_warm=True,
+        item=item, cursor=CasCursor.start('sha-s', verified_on=item.base_sha),
+        merge_wt=lane, spec_warm=True,
         warm_results={}, verified_commit='sha-s',
     )
     entry.gate = PendingGate(

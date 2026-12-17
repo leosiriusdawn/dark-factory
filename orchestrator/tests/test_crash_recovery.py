@@ -36,6 +36,8 @@ from orchestrator.verify_cancel import (
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 from orchestrator.worktree_identity import read_worktree_title
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def harness(tmp_path: Path, mock_orch_config):
@@ -347,6 +349,7 @@ async def _drive_session_slot(
 
     with patch('orchestrator.harness.build_workflow') as MockWorkflow:
         mock_wf = AsyncMock()
+        mock_wf.artifacts = None
         mock_wf.run.return_value = MagicMock(value='done')
         mock_wf.metrics = MagicMock(
             total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,
@@ -535,6 +538,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -563,6 +567,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -591,6 +596,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -687,6 +693,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -885,6 +892,7 @@ class TestAdoptNonDictSidecar:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,
@@ -4163,7 +4171,7 @@ class TestSessionResumeStorm:
 
     async def test_by_design_restore_constant_classifies_every_producible_outcome(self):
         """``_BY_DESIGN_RESTORE_OUTCOMES`` classifies EXACTLY the restore
-        vocabulary ``TaskWorkflow._invoke``'s arm block can produce (ε/3733).
+        vocabulary ``TaskWorkflow._invoke_session``'s arm block can produce (ε/3733).
 
         The sibling of the row above, one seam downstream. β's constant covers
         the ELIGIBILITY predicate, evaluated before dispatch on a sidecar; this
@@ -4192,7 +4200,7 @@ class TestSessionResumeStorm:
         from orchestrator.workflow import TaskWorkflow
 
         fn = ast.parse(
-            textwrap.dedent(inspect.getsource(TaskWorkflow._invoke))
+            textwrap.dedent(inspect.getsource(TaskWorkflow._invoke_session))
         ).body[0]
 
         producible: set[str] = set()
@@ -4223,7 +4231,7 @@ class TestSessionResumeStorm:
                         producible |= set(resolved)
 
         assert producible == {'disabled', 'miss', 'fault', 'published'}, (
-            'the restore outcomes assigned in TaskWorkflow._invoke no longer '
+            'the restore outcomes assigned in TaskWorkflow._invoke_session no longer '
             'match the known vocabulary. If you added an OUTCOME, classify it '
             'in harness.py::_BY_DESIGN_RESTORE_OUTCOMES (or deliberately leave '
             'it out, making it a genuine storm feeder) and extend this '

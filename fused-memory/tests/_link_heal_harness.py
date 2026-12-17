@@ -64,7 +64,8 @@ from fused_memory.server.grouped_read import (
     PARENT_ID_KEY,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 ALL_LINK_HEAL_PREFIXES = ['recon-stage-', 'curator-', 'link-heal-']
@@ -332,7 +333,11 @@ def _mock_graphiti() -> MagicMock:
 
 
 async def build_harness(
-    mock_config: Any, tmp_path: Path, *, metadata_patch_prefixes: list[str],
+    build_memory_service: Any,
+    mock_config: Any,
+    tmp_path: Path,
+    *,
+    metadata_patch_prefixes: list[str],
 ) -> LinkHealHarness:
     """A real MemoryService and MCP server over a fresh :class:`FakeMem0`.
 
@@ -341,19 +346,18 @@ async def build_harness(
     mock_config.mem0_update = Mem0UpdateConfig(
         enabled=True, metadata_patch_allowed_agent_prefixes=list(metadata_patch_prefixes),
     )
-    service = MemoryService(mock_config)
     mem0 = FakeMem0()
-    service.mem0 = mem0  # type: ignore[assignment]
-    service.graphiti = _mock_graphiti()
+    journal_dir = tmp_path / 'journal'
+    journal = WriteJournal(journal_dir)
+    await journal.initialize()
+    service = build_memory_service(
+        mock_config, graphiti=_mock_graphiti(), mem0=mem0, write_journal=journal,
+    )
 
     async def search(query: str, project_id: str, limit: int = 10, **_ignored: Any):
         return mem0.search_results(query, project_id, limit)
 
     service.search = search  # type: ignore[method-assign]
-    journal_dir = tmp_path / 'journal'
-    journal = WriteJournal(journal_dir)
-    await journal.initialize()
-    service.set_write_journal(journal)
     return LinkHealHarness(
         service=service,
         mem0=mem0,
@@ -420,14 +424,16 @@ async def run_corpus_apply(
     limits: RunLimits = DEFAULT_LIMITS,
     filer: EscapeFiler | None = None,
     approved_plan_sha256: str | None = None,
+    projects: Sequence[str] = PROJECTS,
 ) -> RunReport:
-    """``run_apply`` of the corpus-planned heals over the harness's store."""
+    """``run_apply`` of the corpus-planned heals in *projects* over the harness's store."""
     return await run_apply(
         store=harness.store(),
         ledger=ledger,
         limits=limits,
         filer=filer or RecordingFiler(),
         source=RunSource.CORPUS,
+        projects=projects,
         approved_plan_sha256=approved_plan_sha256,
     )
 
@@ -438,14 +444,17 @@ async def run_deterministic_apply(
     *,
     filer: EscapeFiler | None = None,
     approved_plan_sha256: str | None = None,
+    projects: Sequence[str] = PROJECTS,
 ) -> RunReport:
-    """``run_apply`` of the deterministically planned heals over the harness's store."""
+    """``run_apply`` of the deterministically planned heals in *projects* over the
+    harness's store."""
     return await run_apply(
         store=harness.store(),
         ledger=ledger,
         limits=DEFAULT_LIMITS,
         filer=filer or RecordingFiler(),
         source=RunSource.DETERMINISTIC,
+        projects=projects,
         approved_plan_sha256=approved_plan_sha256,
     )
 

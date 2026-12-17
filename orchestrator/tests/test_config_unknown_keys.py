@@ -14,7 +14,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _shipped_config import REPO_ROOT
 from click.testing import CliRunner
+from shared.task_metadata import RETIRED_ROLE_NAMES
 
 import orchestrator.config
 from orchestrator.cli import main
@@ -26,6 +28,7 @@ from orchestrator.config import (
     ConfigKeyCensusConfig,
     ConfigUnknownKey,
     OrchestratorConfig,
+    apply_reload,
     census_config_keys,
     census_unknown_config_keys,
     config_unknown_keys_signature,
@@ -38,6 +41,20 @@ def _write_yaml(tmp_path: Path, data, name: str = 'orchestrator.yaml') -> Path:
     p = tmp_path / name
     p.write_text(yaml.dump(data))
     return p
+
+
+# --- retired sections (task 12326) -------------------------------------------
+
+
+def test_a_fairness_block_is_an_unknown_key(tmp_path):
+    """The retired fairness section is reported, so an operator deletes it."""
+    p = _write_yaml(tmp_path, {'fairness': {'skip_threshold': 3}})
+    assert 'fairness' in [uk.path for uk in census_unknown_config_keys(p)]
+
+
+def test_the_shipped_config_has_no_unknown_keys():
+    """dark-factory-orchestrator.yaml carries no retired or misspelled key."""
+    assert census_unknown_config_keys(REPO_ROOT / 'dark-factory-orchestrator.yaml') == []
 
 
 # --- (a) clean config → empty census -----------------------------------------
@@ -95,6 +112,15 @@ def test_unknown_nested_key_under_git(tmp_path):
     # bogus_nested exists nowhere in the model tree → no shadow hint.
     hint = next(uk.shadow_hint for uk in census if uk.path == 'git.bogus_nested')
     assert hint is None
+
+
+def test_inert_timeouts_deep_reviewer_is_reported_unknown(tmp_path):
+    """timeouts.deep_reviewer was a knob no dispatch site read (task 7382);
+    retired, a yaml still setting it is reported rather than silently inert."""
+    p = _write_yaml(tmp_path, {'timeouts': {'deep_reviewer': 2400, 'steward': 1800}})
+    paths = {uk.path for uk in census_unknown_config_keys(p)}
+    assert 'timeouts.deep_reviewer' in paths
+    assert 'timeouts.steward' not in paths
 
 
 # --- (e) dict-data fields carry arbitrary keys → never flagged ----------------
@@ -161,6 +187,120 @@ def test_load_config_stashes_census_for_dirty_config(tmp_path, monkeypatch):
     assert 'spare_warm_lanes' in by_path
     hint = by_path['spare_warm_lanes'].shadow_hint
     assert hint is not None and 'git.spare_warm_lanes' in hint
+
+
+_RETIRED_TRIAGE_KEYS = {
+    'suggestion_triage_threshold': 10,
+    'models': {'triage': 'sonnet'},
+    'budgets': {'triage': 2.0},
+    'max_turns': {'triage': 25},
+    'effort': {'triage': 'medium'},
+    'timeouts': {'triage': 300},
+    'backends': {'triage': 'claude'},
+}
+
+_RETIRED_TAGGER_KEYS = {
+    'models': {'module_tagger': 'haiku'},
+    'budgets': {'module_tagger': 2.0},
+    'max_turns': {'module_tagger': 30},
+    'effort': {'module_tagger': 'medium'},
+    'timeouts': {'module_tagger': 300},
+    'backends': {'module_tagger': 'claude'},
+}
+
+# Retired role -> (its stale YAML knobs, the census paths they must report).
+_RETIRED_ROLE_KNOBS = {
+    'triage': (
+        _RETIRED_TRIAGE_KEYS,
+        {
+            'suggestion_triage_threshold',
+            'models.triage',
+            'budgets.triage',
+            'max_turns.triage',
+            'effort.triage',
+            'timeouts.triage',
+            'backends.triage',
+        },
+    ),
+    'module_tagger': (
+        _RETIRED_TAGGER_KEYS,
+        {
+            'models.module_tagger',
+            'budgets.module_tagger',
+            'max_turns.module_tagger',
+            'effort.module_tagger',
+            'timeouts.module_tagger',
+            'backends.module_tagger',
+        },
+    ),
+}
+_RETIRED_ROLES = list(_RETIRED_ROLE_KNOBS)
+_RETIRED_KEYS = [keys for keys, _ in _RETIRED_ROLE_KNOBS.values()]
+
+
+def _write_stale_yaml(tmp_path: Path, retired_keys: dict) -> Path:
+    return _write_yaml(
+        tmp_path,
+        {'project_root': str(tmp_path), **retired_keys},
+        name='config.yaml',
+    )
+
+
+@pytest.mark.parametrize(
+    ('retired_keys', 'expected_unknown_paths'),
+    list(_RETIRED_ROLE_KNOBS.values()),
+    ids=_RETIRED_ROLES,
+)
+def test_retired_role_knobs_are_unknown_keys(tmp_path, retired_keys, expected_unknown_paths):
+    p = _write_stale_yaml(tmp_path, retired_keys)
+    assert {uk.path for uk in census_config_keys(p).unknown} == expected_unknown_paths
+
+
+@pytest.mark.parametrize('retired_keys', _RETIRED_KEYS, ids=_RETIRED_ROLES)
+def test_a_stale_retired_role_knob_never_fails_a_load(tmp_path, monkeypatch, retired_keys):
+    p = _write_stale_yaml(tmp_path, retired_keys)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(p))
+    config = load_config(p)
+    assert config.project_root == tmp_path
+
+
+@pytest.mark.parametrize('retired_keys', _RETIRED_KEYS, ids=_RETIRED_ROLES)
+def test_a_stale_retired_role_knob_never_fails_a_reload(tmp_path, monkeypatch, retired_keys):
+    clean = _write_yaml(tmp_path, {'project_root': str(tmp_path)}, name='clean.yaml')
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(clean))
+    live = load_config(clean)
+    stale = _write_stale_yaml(tmp_path, retired_keys)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(stale))
+    candidate = load_config(stale)
+
+    report = apply_reload(live, candidate)
+
+    assert report['reloaded'] is True
+    assert report['error'] is None
+
+
+def _role_env_override_warnings(caplog, role_name: str) -> list[str]:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+        config = OrchestratorConfig(
+            role_env_overrides={role_name: {'ANTHROPIC_BASE_URL': 'https://example.invalid'}}
+        )
+    assert role_name in config.role_env_overrides
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.usefixtures("code_default_config")
+@pytest.mark.parametrize('retired_role', sorted(RETIRED_ROLE_NAMES))
+def test_a_stale_retired_role_env_override_warns_as_retired(caplog, retired_role):
+    warnings = _role_env_override_warnings(caplog, retired_role)
+    assert any(repr(retired_role) in w and 'retired' in w for w in warnings), warnings
+
+
+@pytest.mark.usefixtures("code_default_config")
+def test_the_unrecognized_role_warning_lists_only_live_roles(caplog):
+    warnings = _role_env_override_warnings(caplog, 'judg')
+    typo_warnings = [w for w in warnings if "'judg'" in w]
+    assert typo_warnings, warnings
+    assert not any(name in w for w in typo_warnings for name in RETIRED_ROLE_NAMES)
 
 
 def test_load_config_clean_config_empty_census(tmp_path, monkeypatch):
@@ -269,22 +409,24 @@ def test_reserved_prefix_applies_at_nested_depth(tmp_path):
     assert 'git.remote' not in {ik.path for ik in census.ignored}
 
 
-# --- (b) operator allowlist (the real reify shape) ----------------------------
+# --- (b) operator allowlist (modelled on reify's shape) -----------------------
 
 
 def _reify_shape(extra: dict | None = None) -> dict:
-    """The measured reify mixed-consumer shape: reify-owned knobs living in the
-    SAME yaml blocks as real OrchestratorConfig fields."""
+    """Modelled on reify's measured mixed-consumer shape (cpu_governance):
+    reify-owned knobs living in the SAME yaml blocks as real OrchestratorConfig
+    fields. ``starvation_watchdog.reify_knob`` is a synthetic sibling of a real
+    field; reify has no such key."""
     data = {
-        'config_key_census': {'ignore': ['cpu_governance.*', 'fairness.scheduler_v2']},
+        'config_key_census': {'ignore': ['cpu_governance.*', 'starvation_watchdog.reify_knob']},
         'cpu_governance': {
             'enabled': True,                 # real CpuGovernConfig field
             'weights': {'task': 100},        # reify-owned
             'agent_admit': {'enabled': True},  # reify-owned
         },
-        'fairness': {
-            'skip_threshold': 3,   # real FairnessConfig field
-            'scheduler_v2': True,  # reify-owned
+        'starvation_watchdog': {
+            'skip_threshold': 3,   # real StarvationWatchdogConfig field
+            'reify_knob': True,    # synthetic, stands in for a reify-owned knob
         },
     }
     if extra:
@@ -299,10 +441,10 @@ def test_allowlist_opts_out_mixed_consumer_namespace(tmp_path):
     ignored = {ik.path: ik.reason for ik in census.ignored}
     assert ignored.get('cpu_governance.weights') == 'allowlist'
     assert ignored.get('cpu_governance.agent_admit') == 'allowlist'
-    assert ignored.get('fairness.scheduler_v2') == 'allowlist'
+    assert ignored.get('starvation_watchdog.reify_knob') == 'allowlist'
     # Sibling REAL model keys are never flagged by either list.
     assert 'cpu_governance.enabled' not in ignored
-    assert 'fairness.skip_threshold' not in ignored
+    assert 'starvation_watchdog.skip_threshold' not in ignored
 
 
 # --- (c) self-flag regression guard -------------------------------------------
@@ -351,14 +493,14 @@ def test_exact_path_allowlist_entry_matches(tmp_path):
     p = _write_yaml(
         tmp_path,
         {
-            'config_key_census': {'ignore': ['fairness.scheduler_v2']},
-            'fairness': {'scheduler_v2': True, 'other_bogus': 1},
+            'config_key_census': {'ignore': ['starvation_watchdog.reify_knob']},
+            'starvation_watchdog': {'reify_knob': True, 'other_bogus': 1},
         },
     )
     census = census_config_keys(p)
-    assert ConfigIgnoredKey('fairness.scheduler_v2', 'allowlist') in census.ignored
+    assert ConfigIgnoredKey('starvation_watchdog.reify_knob', 'allowlist') in census.ignored
     # An exact entry opts out ONLY that path — its sibling stays unknown.
-    assert [uk.path for uk in census.unknown] == ['fairness.other_bogus']
+    assert [uk.path for uk in census.unknown] == ['starvation_watchdog.other_bogus']
 
 
 def test_glob_does_not_match_bare_parent_key(tmp_path):
@@ -1022,10 +1164,10 @@ def test_check_config_prints_reason_and_debt_marker(tmp_path):
             'config_key_census': {'ignore': [
                 {'path': 'cpu_governance.weights',
                  'reason': 'read verbatim by scripts/cpu-governed-exec.sh'},
-                'fairness.scheduler_v2',
+                'starvation_watchdog.reify_knob',
             ]},
             'cpu_governance': {'weights': {'task': 100}},
-            'fairness': {'scheduler_v2': True},
+            'starvation_watchdog': {'reify_knob': True},
         },
         name='config.yaml',
     )

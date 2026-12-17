@@ -22,6 +22,7 @@ from typing import Any, ClassVar
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
@@ -50,9 +51,10 @@ from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
     run_post_merge_verify,
 )
-from orchestrator.merge_lane.remerge_base import RemergeClaim, entry_successor_base
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
+    AnchorPending,
     ChainPlan,
     ChainResult,
     DecidedItem,
@@ -62,9 +64,11 @@ from orchestrator.merge_lane.types import (
     InflightStatus,
     InflightVerifyResult,
     ItemLifecycleState,
+    LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
     NoHost,
+    ParkedDispatch,
     RealMergeItem,
     RemergeBase,
     SpeculativeItem,
@@ -76,6 +80,7 @@ from orchestrator.merge_pool_facts import with_chain_members
 from orchestrator.merge_verify_facts import (
     BaseRelation,
     MergeVerifyDispatchFacts,
+    RemergeReason,
     RunnerReason,
     classify_base_relation,
 )
@@ -132,6 +137,7 @@ class _Placement:
     depth: int
     probe_base: str | None
     plan: ChainPlan | None
+    rule_plan: RulePlan | None
     divergence: VerifyBaseDivergence | None
     base_on_main: bool
 
@@ -159,6 +165,17 @@ def _link_members(chain: ChainResult | None) -> tuple[TreeMember, ...]:
     )
 
 
+def _build_decision(plan: ChainPlan | None) -> asyncio.Future[None] | None:
+    """The undone decision a planned build resolves (task 12569); None with no plan."""
+    return None if plan is None else asyncio.get_running_loop().create_future()
+
+
+def _decide(decided: asyncio.Future[None] | None) -> None:
+    """Mark a planned build decided, once; a no-op with no plan or once done."""
+    if decided is not None and not decided.done():
+        decided.set_result(None)
+
+
 def _passthrough(
     item: DecidedItem, was_speculative: bool, started_at: float | None = None,
 ) -> InflightEntry:
@@ -167,6 +184,14 @@ def _passthrough(
         was_speculative=was_speculative, passthrough_outcome=item.immediate_outcome,
         started_at=started_at, permit=item.permit,
     )
+
+
+def _anchor_reason(item: RealMergeItem, remerged: bool, stacking: DispatchAnchor) -> RemergeReason:
+    """The base decision *item*'s verify runs under: its re-merge claim's
+    anchor when this dispatch re-merged it, else the base policy's answer."""
+    if remerged and item.remerge_base is not None:
+        return item.remerge_base.reason
+    return stacking.anchor.reason
 
 
 def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry:
@@ -179,33 +204,15 @@ def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry
 class VerifyDispatcher:
     """Runs the lane's verifies and owns their tuning and counts.
 
-    The tuning is class-level with per-instance overrides read live, so a
-    test sets a small value on the instance the worker exposes as
-    ``verify_dispatch``.
+    The no-progress budget and probe interval come from the lane's
+    :class:`LaneTimingBudgets`, fixed at construction. The rest of the tuning
+    is class-level with per-instance overrides read live, so a test sets a
+    small value on the instance the worker exposes as ``verify_dispatch``.
     """
 
     VERIFY_ABANDON_POLL_SECS: float = 10.0
     """How often an in-flight verify, and the verifier loop's waits, re-check
     for an abandoned waiter or an operator halt; negligible over a verify."""
-
-    INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS: float = 5400.0
-    """No-progress budget before an in-flight verify is aborted (task 2420).
-
-    Progress is a live remote dispatch, CPU in the verify's process tree, or a
-    newer content mtime under the worktree, on both lease kinds (tasks 2566,
-    5290). INVARIANT: this exceeds the longest per-command verify timeout a
-    target can authorise (3600s on dark-factory), since a command inside its
-    own sanctioned runtime is healthy by definition and the CPU signal can be
-    absent; raise it if any per-command budget passes 5400s (incident: task
-    4659, 2e58a8fc28). A genuinely hung verify holds its host
-    budget x MAX_INFLIGHT_DEAD_VERIFY_ABORTS = 4.5h before resolving blocked.
-    """
-
-    INFLIGHT_VERIFY_PROGRESS_PROBE_SECS: float = 60.0
-    """Throttle on the progress probes, independent of the abort-poll cadence.
-    A probe reads the tree's CPU fingerprint and walks the worktree for its
-    newest content mtime only while that is silent, so the default assumes
-    thousands, not millions, of entries outside ``.git``."""
 
     MAX_INFLIGHT_DEAD_VERIFY_ABORTS: int = 3
     """Consecutive no-progress aborts of one task before it resolves 'blocked'
@@ -256,6 +263,7 @@ class VerifyDispatcher:
         merger: MergerAnchor,
         worktrees: DispatchWorktrees,
         contention: LeaseContention,
+        timing: LaneTimingBudgets,
     ) -> None:
         self._git_ops = git_ops
         self._host_allocator = host_allocator
@@ -273,12 +281,14 @@ class VerifyDispatcher:
         self._merger = merger
         self._worktrees = worktrees
         self._chain_invalidated = False
+        self._announced_parks: dict[str, str | None] = {}
         self._counters = InflightVerifyCounters()
         self._inflight_lane = InflightVerifyLane(
             git_ops=git_ops,
             clock=clock,
             halt=halt,
             tuning=self,
+            timing=timing,
             counters=self._counters,
             custody=custody,
             chain_planning=chain_planning,
@@ -375,17 +385,21 @@ class VerifyDispatcher:
             dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
         )
 
-    async def dispatch(self, item: SpeculativeItem) -> InflightEntry | NoHost:
+    async def dispatch(self, item: SpeculativeItem) -> InflightEntry | ParkedDispatch:
         """Dispatch *item* to a verify host.
 
         An :class:`InflightEntry` for the caller's frontier, which is a
         passthrough with no lease for an abandoned, halted or decided item, or
-        :class:`NoHost` when no slot is free, holding the item this dispatch
-        produced (a dispatch-time re-merge's replacement when there was one)
-        for the redispatch park. No return carries a cap permit.
+        a :class:`ParkedDispatch` for the redispatch park: :class:`NoHost`
+        when no slot is free, holding the item this dispatch produced (a
+        dispatch-time re-merge's replacement when there was one), or
+        :class:`AnchorPending` when its live anchor is still building its
+        chain, holding the item untouched (task 12569). No return carries a
+        cap permit.
         """
         item = self._release_cap_permit(item)
         req = item.request
+        announced_tip = self._announced_parks.pop(req.request_id, None)
         if self._custody.request_abandoned(req):
             return await self._abandon_predispatch(item)
         halted = self._halt.is_operator_halted or self._custody.admission_halted()
@@ -397,7 +411,7 @@ class VerifyDispatcher:
         allocator = self._host_allocator(req.config)
         if allocator.free_host_count() == 0:
             return NoHost(item)
-        return await self._dispatch_on_free_host(item, allocator)
+        return await self._dispatch_on_free_host(item, allocator, announced_tip)
 
     def _release_cap_permit(self, item: SpeculativeItem) -> SpeculativeItem:
         """Mechanism 1: hand the merger-ahead cap back on drain, before any branching."""
@@ -426,17 +440,23 @@ class VerifyDispatcher:
         return _predispatch(item, InflightStatus.REQUEUED_PREDISPATCH)
 
     async def _dispatch_on_free_host(
-        self, item: RealMergeItem, allocator: HostAllocator,
-    ) -> InflightEntry | NoHost:
+        self, item: RealMergeItem, allocator: HostAllocator, announced_tip: str | None,
+    ) -> InflightEntry | ParkedDispatch:
         """Re-merge a stale or dead-based item first, then verify what is current.
 
-        The entry keeps the ORIGINAL speculative flag; the permit follows the
-        item, so a replacement carries the permit its claim decided.
+        An item whose live anchor is still provisional parks before any
+        re-merge cause is weighed, so it takes no lease, discards nothing and
+        keeps its permit (task 12569). The entry keeps the ORIGINAL
+        speculative flag; the permit follows the item, so a replacement
+        carries the permit its claim decided.
         """
         was_speculative = item.speculative
         in_verify = self._frontier.has_inflight_verify()
         main_sha = await self._dispatch_main_sha(item, in_verify)
-        cause = self._remerge_cause(item, main_sha, in_verify)
+        stacking = self._remerge.dispatch_anchor(item, main_sha)
+        if stacking.tip_pending:
+            return self._park_for_the_build(item, stacking.anchor.tip, announced_tip)
+        cause = self._remerge_cause(item, main_sha, in_verify, stacking)
         if cause is not None:
             replacement = await self._remerge_stale(item, main_sha, cause)
             if isinstance(replacement, DecidedItem):
@@ -444,12 +464,29 @@ class VerifyDispatcher:
                 return _passthrough(replacement, was_speculative, self._clock.now())
             item = replacement
         self._chain_invalidated = cause is not None
+        anchor_reason = _anchor_reason(item, cause is not None, stacking)
         try:
-            return await self._launch(item, allocator, was_speculative)
+            return await self._launch(item, allocator, was_speculative, anchor_reason)
         except BaseException:
             if cause is not None:
                 await self._discard_unlaunched_replacement(item)
             raise
+
+    def _park_for_the_build(
+        self, item: RealMergeItem, tip: str | None, announced_tip: str | None,
+    ) -> AnchorPending:
+        """*item* waits for its anchor's owner to decide its successor base
+        (task 12569).  The park is logged at INFO once per request and
+        provisional *tip*; the poll's repeat parks behind the tip
+        *announced_tip* already named log at DEBUG."""
+        self._announced_parks[item.request.request_id] = tip
+        logger.log(
+            logging.DEBUG if tip == announced_tip else logging.INFO,
+            'Task %s: live tip %s is provisional while its owner builds its chain; '
+            'parked until the build decides',
+            item.request.task_id, tip,
+        )
+        return AnchorPending(item)
 
     async def _dispatch_main_sha(self, item: RealMergeItem, in_verify: bool) -> str:
         """Main, read only when a consumer needs it; '' fails the checks open.
@@ -467,24 +504,38 @@ class VerifyDispatcher:
         return await self._main_tip.main_sha_or_empty('dispatch chain check')
 
     def _remerge_cause(
-        self, item: RealMergeItem, main_sha: str, in_verify: bool,
+        self, item: RealMergeItem, main_sha: str, in_verify: bool, stacking: DispatchAnchor,
     ) -> _DeadBase | _StaleMerge | None:
         """Why *item* must be re-merged before it is verified, if it must.
 
-        INV-3 (plans/merge-verdict-integrity-prd.md §3.3) is checked
-        regardless of in-flight verifies: a straggler built on a commit
-        already re-merged away would burn a whole verify (the 5260 gap).
-        Mechanism 2 waits for an empty verify frontier, since a speculative
-        item stacked on an in-flight predecessor is the head-failure
-        cascade's to re-merge.
+        A dead base or a restack comes first. Mechanism 2 waits for an empty
+        verify frontier, since a speculative item stacked on an in-flight
+        predecessor is the head-failure cascade's to re-merge.
         """
-        dead_link = self._dead_bases.chain_dead_link(item, main_sha) if main_sha else None
-        if dead_link is not None:
-            return _DeadBase(dead_link, self._dead_bases)
-        if in_verify:
-            return None
+        cause = self._dead_base_or_restack_cause(item, main_sha, stacking)
+        if cause is not None or in_verify:
+            return cause
         reason = self._stale_merge_reason(item, main_sha)
         return None if reason is None else _StaleMerge(reason, self._remerge)
+
+    def _dead_base_or_restack_cause(
+        self, item: RealMergeItem, main_sha: str, stacking: DispatchAnchor,
+    ) -> _DeadBase | _StaleMerge | None:
+        """INV-3, then the stacking rule: the causes a re-merge's replacement is re-checked against.
+
+        INV-3 (plans/merge-verdict-integrity-prd.md §3.3) is checked
+        regardless of in-flight verifies, and even when main could not be
+        read: a straggler built on a commit already re-merged away would burn
+        a whole verify (the 5260 gap).  Then the stacking rule: an item whose
+        tree lacks the base policy's live tip is re-merged onto it
+        (plans/merge-lane-policy-prd.md D1 as amended by task 11002).
+        """
+        dead_link = self._dead_bases.chain_dead_link(item, main_sha)
+        if dead_link is not None:
+            return _DeadBase(dead_link, self._dead_bases)
+        if stacking.restack:
+            return _StaleMerge('not_on_live_tip', self._remerge)
+        return None
 
     def _stale_merge_reason(self, item: RealMergeItem, main_sha: str) -> str | None:
         """Mechanism 2's reason, or None.
@@ -508,39 +559,66 @@ class VerifyDispatcher:
         """Discard *item*'s build and re-merge it onto its claimed base.
 
         The registry holds the request at MERGING for the re-merge window.
-        The discarded build's own commit is recorded dead, so a straggler
-        stacked on it is caught by this same dispatch-time check.
+        The replacement's base can die, or its anchor move, while the
+        re-merge runs, so it is re-checked once against INV-3 and the
+        stacking rule before the window closes (task 12567).  A merger
+        holding *item*'s commit (D2) is re-pointed only at the final
+        replacement, so it never stacks on an intermediate one that the
+        re-check discards.
         """
         req = item.request
         self._custody.note_transition(
             req.request_id, ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING, req,
         )
-        await self._worktrees.cleanup_owned(item.merge_wt)
-        claim = self._remerge.claim_remerge_base(item, main_sha, item.permit)
-        cause.announce(item, claim.anchor)
-        self._dead_bases.record_item_commit_dead(item, cause.site, False)
-        replacement = await self._remerge_at_dispatch(item, claim)
+        replacement = await self._recheck_replacement(
+            await self._remerge_once(item, main_sha, cause, held_by_merger=item), main_sha,
+            held_by_merger=item,
+        )
+        self._merger.reanchor_merger_on(item, replacement)
         self._custody.note_transition(
             req.request_id, ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING,
             replacement,
         )
         return replacement
 
-    async def _remerge_at_dispatch(
-        self, item: RealMergeItem, claim: RemergeClaim,
+    async def _recheck_replacement(
+        self, replacement: SpeculativeItem, main_sha: str, *, held_by_merger: RealMergeItem,
     ) -> SpeculativeItem:
-        """Re-merge *item* onto *claim* and tell the merger, which may hold
-        *item*'s commit (D2): it re-points at the replacement, or at the live
-        tip when the re-merge raises."""
+        """Re-merge *replacement* once more when its base died or its tree lost
+        the live tip while it was re-merged; what that returns is final."""
+        if not isinstance(replacement, RealMergeItem):
+            return replacement
+        stacking = self._remerge.dispatch_anchor(replacement, main_sha)
+        cause = self._dead_base_or_restack_cause(replacement, main_sha, stacking)
+        if cause is None:
+            return replacement
+        return await self._remerge_once(replacement, main_sha, cause, held_by_merger=held_by_merger)
+
+    async def _remerge_once(
+        self, item: RealMergeItem, main_sha: str, cause: _DeadBase | _StaleMerge, *,
+        held_by_merger: RealMergeItem,
+    ) -> SpeculativeItem:
+        """Free *item*'s build, claim its base, announce *cause* and re-merge it.
+
+        The discarded build's own commit is recorded dead, so a straggler
+        stacked on it is caught by this same dispatch-time check.
+        """
+        await self._worktrees.cleanup_owned(item.merge_wt)
+        claim = self._remerge.claim_remerge_base(item, main_sha, item.permit)
+        cause.announce(item, claim.anchor)
+        self._dead_bases.record_item_commit_dead(item, cause.site, False)
+        return await self._remerge_at_dispatch(item, claim, held_by_merger)
+
+    async def _remerge_at_dispatch(
+        self, item: RealMergeItem, claim: RemergeClaim, held_by_merger: RealMergeItem,
+    ) -> SpeculativeItem:
+        """Re-merge *item* onto *claim*; when that raises, a merger holding
+        *held_by_merger*'s commit (D2) re-points at the live tip."""
         try:
-            replacement = await self._remerge.remerge(
-                item.request, item.started_monotonic, claim,
-            )
+            return await self._remerge.remerge(item, claim)
         except BaseException:
-            self._merger.notify_merger_of_dead((item.merge_result.merge_commit or '',))
+            self._merger.notify_merger_of_dead((held_by_merger.merge_result.merge_commit or '',))
             raise
-        self._merger.reanchor_merger_on(item, replacement)
-        return replacement
 
     async def _discard_unlaunched_replacement(self, replacement: RealMergeItem) -> None:
         """Free the permit and worktree of a re-merge's replacement no entry
@@ -554,6 +632,7 @@ class VerifyDispatcher:
 
     async def _launch(
         self, item: RealMergeItem, allocator: HostAllocator, was_speculative: bool,
+        anchor_reason: RemergeReason,
     ) -> InflightEntry | NoHost:
         """Acquire a host for *item* and launch its verify; :class:`NoHost` when
         the slot seen free was taken meanwhile (the drift check takes slots too).
@@ -576,7 +655,7 @@ class VerifyDispatcher:
         if lease is None:
             return NoHost(item)
         try:
-            placement = await self._place(item, lease)
+            placement = await self._place(item, lease, anchor_reason)
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._chain_planning.end_chain_reservation(item.request.request_id)
@@ -593,7 +672,9 @@ class VerifyDispatcher:
         in-flight verify warm-swaps its worktree."""
         return lambda: placeholder_local_runner(item.merge_wt, item.request, self._verifier)
 
-    async def _place(self, item: RealMergeItem, lease: HostLease) -> _Placement:
+    async def _place(
+        self, item: RealMergeItem, lease: HostLease, anchor_reason: RemergeReason,
+    ) -> _Placement:
         """Decide this held-lease dispatch's facts, depth label and deep chain plan.
 
         A firing probe relabels only the depth and attributed base, never the
@@ -615,10 +696,11 @@ class VerifyDispatcher:
         depth = probe.depth if probe is not None else self._frontier.frontier_depth()
         deep = self._chain_planning.deep_chain_placement(item, depth, lease.is_local)
         return _Placement(
-            facts=facts.with_chain_depth_reason(deep.depth_reason),
+            facts=facts.with_chain_depth_reason(deep.depth_reason).with_anchor_reason(anchor_reason),
             depth=depth,
             probe_base=probe.base if probe is not None else None,
             plan=deep.plan,
+            rule_plan=deep.rule_plan,
             divergence=divergence,
             base_on_main=base_on_main,
         )
@@ -673,13 +755,17 @@ class VerifyDispatcher:
         the deep-verify discriminator). The entry's ``merge_wt`` is the item's
         own ephemeral even on the chain arm, where the verify disposes of it.
         The tested tree's base is resolved here, at dispatch; a planned chain's
-        tree is published by its verify task when the build returns.
+        tree is published by its verify task when the build returns. A planned
+        entry's successor base stays undecided until then, or until the verify
+        task ends first (task 12569).
         """
         verify_wt = VerifyWorktreeHandle(merge_wt=item.merge_wt, spec_warm=False)
         entry_slot = InflightEntrySlot()
         base_tree = self._resolve_base_tree(item, placement.base_on_main)
+        decided = _build_decision(placement.plan)
         planned_build = None if placement.plan is None else PlannedChainBuild(
-            placement.plan, functools.partial(self._publish_build, entry_slot, base_tree),
+            placement.plan,
+            functools.partial(self._publish_build, entry_slot, base_tree, decided),
         )
         verify_task = asyncio.ensure_future(
             self._custody.release_at_verdict(
@@ -692,6 +778,8 @@ class VerifyDispatcher:
                 entry_slot,
             ),
         )
+        if decided is not None:
+            verify_task.add_done_callback(lambda _task: _decide(decided))
         entry = InflightEntry(
             item=item,
             lease=lease,
@@ -703,6 +791,8 @@ class VerifyDispatcher:
             verify_wt=verify_wt,
             verify_base_divergence=placement.divergence,
             chain_plan=placement.plan,
+            rule_plan=placement.rule_plan,
+            successor_base_decided=decided,
         )
         entry_slot.entry = entry
         if placement.plan is None:
@@ -711,17 +801,23 @@ class VerifyDispatcher:
 
     def _publish_build(
         self, entry_slot: InflightEntrySlot, base_tree: TestedTree | None,
-        chain: ChainResult | None,
+        decided: asyncio.Future[None] | None, chain: ChainResult | None,
     ) -> None:
-        """Publish what a planned build produced, then decide the merger's hold on it.
+        """Publish what a planned build produced, decide the merger's hold on
+        it, then mark the build *decided*.
 
         The chain, then the tree, go on the entry first, so a successor the
         merger stacks on the chain tip finds that tree among the live trees.
+        *decided* is set last, in a ``finally``, so a dispatch it wakes finds
+        both on the entry, and a raising decision still wakes it (task 12569).
         """
-        if chain is not None:
-            self._publish_chain(entry_slot, chain)
-        self._publish_tree(entry_slot, base_tree, chain)
-        self._chain_planning.decide_successor_base(entry_slot)
+        try:
+            if chain is not None:
+                self._publish_chain(entry_slot, chain)
+            self._publish_tree(entry_slot, base_tree, chain)
+            self._chain_planning.decide_successor_base(entry_slot)
+        finally:
+            _decide(decided)
 
     def _publish_chain(self, entry_slot: InflightEntrySlot, chain: ChainResult) -> None:
         """Publish *chain* on the entry, once; never raises, as :meth:`_publish_tree`

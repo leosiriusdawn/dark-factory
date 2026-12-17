@@ -171,16 +171,15 @@ def test_orchestrators_payload_is_stamped_and_carries_no_task_summary(client):
 def _snapshot(*, health='ok', done=0):
     """A ``TaskSnapshot`` in the state *health* names, as the collector emits one.
 
-    Built through the real ``Datum``/``build_census`` types rather than a mock,
+    Built through the real ``Datum``/``census_from_counts`` types rather than a mock,
     because the handler validates every emitted datum against the payload's own
     ``served_at`` — a mock would sail past exactly the contract these tests are
     about. Stamped at the live clock so a FRESH half is inside its own
     freshness bound at the instant the handler serves it.
     """
     from datetime import UTC, datetime, timedelta
-    from types import MappingProxyType
 
-    from dashboard.data.census import build_census
+    from dashboard.data.census import census_from_counts
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.task_snapshot import (
         FRESHNESS_BOUND_SECONDS,
@@ -192,10 +191,9 @@ def _snapshot(*, health='ok', done=0):
     if health == 'ok':
         return measured_unit(done=done, as_of=as_of)
     stale_age = timedelta(seconds=60)
-    status_map = {task_id: 'done' for task_id in range(1, done + 1)}
     fresh_rows = Datum([], as_of, DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS)
     stale_census = Datum(
-        build_census(status_map), as_of - stale_age, DatumState.STALE,
+        census_from_counts({'done': done} if done else {}), as_of - stale_age, DatumState.STALE,
         f'canned {health} root', FRESHNESS_BOUND_SECONDS,
     )
     unknown = Datum(
@@ -217,7 +215,7 @@ def _snapshot(*, health='ok', done=0):
         in_progress_live=None if rows is unknown else 0,
         in_progress_stranded=None if rows is unknown else 0,
         skew_seconds=skew_seconds,
-        status_map=MappingProxyType(status_map), failure=failure,
+        referenced_statuses=None if rows is unknown else {}, failure=failure,
     )
 
 
@@ -327,6 +325,8 @@ def test_tasks_default_render_issues_no_terminal_fetch(client):
 
     async def _mcp(http_client, url, tool, args, **_kw):
         calls.append({'tool': tool, 'args': dict(args)})
+        if tool == 'get_status_counts':
+            return {'counts': {}, 'total': 0}
         if tool == 'get_statuses':
             return {'statuses': {}}
         return {'tasks': []}
@@ -557,9 +557,10 @@ _TASK_ROW_KEYS = frozenset({
     'loops', 'attempts', 'lane', 'phase', 'lane_state', 'runtime_offline',
     'runtime_status', 'claimant_run_id', 'heartbeat_at', 'stranded',
     'created_at', 'created_at_source',
-    'meta_files', 'train', 'external_deps', 'prd', 'started', 'deps',
+    'train', 'external_deps', 'prd', 'started', 'deps', 'queued_work',
 })
-"""One active ``TaskRow``'s keys: ``_build_task_row``'s plus ``started`` and ``deps``.
+"""One active wire ``TaskRow``'s keys: ``_build_task_row``'s, less the in-process-only
+``meta_files``, plus ``started`` and ``deps``.
 
 A literal rather than a derivation, so that adding a field to the wire is a
 deliberate edit here.
@@ -595,7 +596,7 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
     planning = record_to_json(PlanningDeferral(deferred_at=stamped, stamped_at=stamped))
     canned = CannedMCP(
         rows=[
-            _raw_row(task_id, status, metadata={
+            _raw_row(task_id, status, dependencies=['2'] if task_id == 1 else [], metadata={
                 'files': ['a.py'], 'prd': 'plans/x.md', 'deferral': planning,
             })
             for task_id, status in pairs
@@ -614,6 +615,10 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
         keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
         assert set(row) == keys, sorted(set(row) ^ keys)
         assert not set(row) & _RAW_ONLY_KEYS
+    wire_deps = [dep for row in wire_rows for dep in row['deps']]
+    assert wire_deps, 'no canned row carried a dependency, so the dep shape went unchecked'
+    for dep in wire_deps:
+        assert set(dep) == {'id', 'done'}, dep
 
 
 def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):

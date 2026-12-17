@@ -3,7 +3,8 @@
 This script targets the 19 zombie edges identified in Task 111
 ('Delete 19 confirmed FalkorDB zombie Graphiti edges') whose deletion was
 marked done but never confirmed. Run in dry-run mode first to verify which
-edges still exist, then re-run without --dry-run to delete them.
+edges still exist, then re-run without --dry-run to delete them. The delete is
+MemoryService.remove_edges, one journaled ``remove_edges`` row per run.
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 
-from fused_memory.maintenance._utils import maintenance_service
+from fused_memory.maintenance._utils import MaintenanceStores, maintenance_stores
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +50,16 @@ class ZombieEdgeVerifier:
     """Verifies and optionally deletes zombie Graphiti edges by UUID.
 
     Args:
-        backend: A GraphitiBackend instance (must be initialized before use).
+        stores: The opened stores of one operator run. Its graph backend is
+            read to verify which edges exist, and its service, built over
+            that same backend, deletes the found ones through its journaled
+            remove_edges.
     """
 
-    def __init__(self, backend, group_id: str = 'dark_factory') -> None:
-        self.backend = backend
+    def __init__(self, stores: MaintenanceStores, group_id: str = 'dark_factory') -> None:
+        self.backend = stores.graphiti
         self.group_id = group_id
+        self.memory_service = stores.service
 
     async def verify(self, uuids: list[str]) -> VerifyResult:
         """Check which UUIDs exist as edges in FalkorDB (read-only).
@@ -65,7 +70,8 @@ class ZombieEdgeVerifier:
         Returns:
             VerifyResult with found/missing UUID lists and deleted=0.
         """
-        found = await self.backend.check_edges_by_uuid(uuids)
+        edges = await self.backend.get_edges_by_uuids(uuids, group_id=self.group_id)
+        found = [edge['uuid'] for edge in edges]
         found_set = set(found)
         missing = [u for u in uuids if u not in found_set]
         logger.info(
@@ -104,12 +110,15 @@ class ZombieEdgeVerifier:
             logger.info('No zombie edges found in FalkorDB; nothing to delete.')
             return result
 
-        deleted = await self.backend.bulk_remove_edges(result.found, group_id=self.group_id)
+        removal = await self.memory_service.remove_edges(
+            result.found, project_id=self.group_id, reason='verify_zombie_edges',
+        )
+        deleted = removal.removed
         result.deleted = deleted
         logger.info('Deleted %d zombie edge(s)', deleted)
         if deleted < len(result.found):
             logger.warning(
-                '%d edge(s) were found by verify but could not be deleted by bulk_remove_edges '
+                '%d edge(s) were found by verify but could not be deleted by remove_edges '
                 '— possible edge type mismatch or concurrent removal',
                 len(result.found) - deleted,
             )
@@ -125,8 +134,8 @@ async def run_verify_zombie_edges(
 
     This is the CLI-callable entrypoint. It:
     1. Loads FusedMemoryConfig (honouring CONFIG_PATH env var or config_path arg).
-    2. Creates and initialises a MemoryService (which owns GraphitiBackend).
-    3. Creates a ZombieEdgeVerifier and runs cleanup().
+    2. Opens the stores through maintenance_stores.
+    3. Creates a ZombieEdgeVerifier over the stores and runs cleanup().
     4. Closes all resources in a finally block.
 
     Args:
@@ -147,8 +156,8 @@ async def run_verify_zombie_edges(
             'were never confirmed. Provide them via --uuids <uuid1> <uuid2> ...'
         )
 
-    async with maintenance_service(config_path) as (config, service):
-        verifier = ZombieEdgeVerifier(backend=service.graphiti)
+    async with maintenance_stores(config_path) as stores:
+        verifier = ZombieEdgeVerifier(stores)
         result = await verifier.cleanup(uuids=uuids, dry_run=dry_run)
         logger.info(
             'run_verify_zombie_edges complete: found=%d, missing=%d, deleted=%d, dry_run=%s',

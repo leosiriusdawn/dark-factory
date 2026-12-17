@@ -1,22 +1,25 @@
 """The shadow coordinator's storm escape (plans/live-shadow-eval-prd.md decision 10, INV-4).
 
-Part 1 covers the pure storm policy. Part 2 drives the coordinator's escape
-(row 11) on real stores: a tripped guard pauses durably, files exactly one
-escalation, survives a restart, and a resume restarts every window.
+Drives the coordinator's escape (row 11) on real stores: a tripped guard
+pauses durably, files exactly one escalation, survives a restart, and a resume
+restarts every window. The pure storm policy is pinned in
+test_shadow_storm_policy.py.
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
+import functools
 import logging
 import sqlite3
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
+from _shadow_all_in_seed import RULES, SHEET
+from _shadow_budget_seed import RoleSpend, write_roles_result
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -27,32 +30,18 @@ from _shadow_coordinator_doubles import (
     build_coordinator,
     completed,
     make_task,
+    restarted,
     shadow_config,
 )
 from shared.cost_store import CostStore
 
-from orchestrator.event_store import EventType, ShadowSkipReason
+from orchestrator.evals import configs
+from orchestrator.evals.price_sheet import PriceSheet
+from orchestrator.evals.shadow_budget_pricing import NoPlanBasis, price_window
+from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery, ShadowStormRecord
-from orchestrator.shadow_eval import (
-    COST_UNREADABLE_PAUSE,
-    PRODUCTION_COST_BASIS,
-    TRAILING_WINDOW,
-    CostPair,
-    CostRatioVerdict,
-    HostVerdict,
-    OpenInputs,
-    RatioSkip,
-    RunEndedCell,
-    StormFacts,
-    StormState,
-    StormTrip,
-    budget_exhausted,
-    cost_ratio_verdict,
-    decide_open,
-    evaluate_storm,
-    failure_streak_tripped,
-    storm_window_start,
-)
+from orchestrator.shadow_budget import BudgetPricer
+from orchestrator.shadow_storm_policy import COST_UNREADABLE_PAUSE, StormState, StormTrip
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
@@ -64,231 +53,6 @@ from orchestrator.shadow_types import (
 from orchestrator.workflow_types import WorkflowState
 
 _S = ShadowCellState
-_M = CostBasis.METERED
-_SUB = CostBasis.SUBSCRIPTION
-
-
-class TestFailureStreak:
-    def test_the_newest_threshold_cells_all_failed_or_expired_trip(self):
-        states = [_S.FAILED, _S.EXPIRED, _S.FAILED, _S.FAILED, _S.EXPIRED, _S.SETTLED]
-        assert failure_streak_tripped(states, 5) is True
-
-    @pytest.mark.parametrize('success', [_S.AWAITING_REFERENCE, _S.SETTLED])
-    def test_a_successful_run_inside_the_window_breaks_the_streak(self, success):
-        states = [_S.FAILED, _S.FAILED, success, _S.FAILED, _S.FAILED, _S.FAILED]
-        assert failure_streak_tripped(states, 5) is False
-
-    def test_fewer_than_threshold_cells_never_trip(self):
-        assert failure_streak_tripped([_S.FAILED] * 4, 5) is False
-
-
-def _pair(cell: float, cell_basis: CostBasis, production: float) -> CostPair:
-    return CostPair(
-        cell_cost_usd=cell,
-        cell_basis=cell_basis,
-        production_cost_usd=production,
-        production_basis=PRODUCTION_COST_BASIS,
-    )
-
-
-class TestCostRatioVerdict:
-    def test_production_is_token_metered(self):
-        assert PRODUCTION_COST_BASIS is CostBasis.METERED
-
-    def test_metered_pairs_give_a_measured_ratio(self):
-        verdict = cost_ratio_verdict([_pair(3.0, _M, 1.0), _pair(1.0, _M, 1.0)], ceiling=3.0)
-
-        assert verdict.ratio == 2.0
-        assert verdict.skipped is None
-        assert verdict.tripped is False
-
-    def test_a_ratio_over_the_ceiling_trips(self):
-        verdict = cost_ratio_verdict([_pair(7.0, _M, 2.0)], ceiling=3.0)
-
-        assert verdict.ratio == 3.5
-        assert verdict.tripped is True
-
-    def test_a_ratio_at_the_ceiling_does_not_trip(self):
-        assert cost_ratio_verdict([_pair(6.0, _M, 2.0)], ceiling=3.0).tripped is False
-
-    def test_a_subscription_arm_is_a_named_skip_never_a_zero_ratio(self):
-        verdict = cost_ratio_verdict([_pair(0.0001, _SUB, 1.0)], ceiling=3.0)
-
-        assert verdict.skipped is RatioSkip.COST_BASIS_MISMATCH
-        assert verdict.ratio is None
-        assert verdict.tripped is False
-
-    def test_mixed_bases_compare_only_the_matching_pairs(self):
-        verdict = cost_ratio_verdict(
-            [_pair(8.0, _M, 2.0), _pair(0.0001, _SUB, 100.0)], ceiling=3.0,
-        )
-
-        assert verdict.ratio == 4.0
-        assert verdict.tripped is True
-
-    def test_no_pairs_is_a_named_skip(self):
-        verdict = cost_ratio_verdict([], ceiling=3.0)
-
-        assert (verdict.ratio, verdict.skipped) == (None, RatioSkip.NO_PAIRS)
-
-    def test_a_zero_production_sum_is_a_named_skip(self):
-        verdict = cost_ratio_verdict([_pair(1.0, _M, 0.0)], ceiling=3.0)
-
-        assert (verdict.ratio, verdict.skipped) == (None, RatioSkip.NO_PRODUCTION_COST)
-
-    @pytest.mark.parametrize(
-        'ratio,skipped',
-        [(None, None), (1.0, RatioSkip.NO_PAIRS)],
-        ids=['neither', 'both'],
-    )
-    def test_exactly_one_of_ratio_and_skip_is_set(self, ratio, skipped):
-        with pytest.raises(ValueError, match='ratio'):
-            CostRatioVerdict(ratio=ratio, skipped=skipped, ceiling=3.0)
-
-
-def _ended(cell_id: str, state: ShadowCellState) -> RunEndedCell:
-    return RunEndedCell(cell_id=cell_id, state=state)
-
-
-_CALM = StormFacts(
-    spent_usd=0.5,
-    daily_budget_usd=1.0,
-    run_ends_newest_first=(_ended('c1', _S.SETTLED),),
-    failure_streak_pause=3,
-    ratios={'glm-5.3-endpoint': cost_ratio_verdict([_pair(1.0, _SUB, 1.0)], ceiling=3.0)},
-    cost_unreadable_streak=0,
-)
-_OVER_BUDGET = {'spent_usd': 1.2}
-_STREAK = {
-    'run_ends_newest_first': (
-        _ended('c9', _S.FAILED),
-        _ended('c8', _S.EXPIRED),
-        _ended('c7', _S.FAILED),
-    ),
-}
-_RATIO = {'ratios': {'minimax-m3.1-flash-endpoint': cost_ratio_verdict([_pair(9.0, _M, 2.0)], ceiling=3.0)}}
-
-
-class TestEvaluateStorm:
-    def test_calm_facts_trip_nothing(self):
-        assert evaluate_storm(_CALM) is None
-
-    def test_the_budget_trip_names_spend_and_cap(self):
-        trip = evaluate_storm(dataclasses.replace(_CALM, **_OVER_BUDGET))
-
-        assert isinstance(trip, StormTrip)
-        assert trip.cause is ShadowStormCause.DAILY_BUDGET
-        assert '1.20' in trip.detail
-        assert '1.00' in trip.detail
-
-    def test_the_streak_trip_names_its_cells(self):
-        trip = evaluate_storm(dataclasses.replace(_CALM, **_STREAK))
-
-        assert trip is not None
-        assert trip.cause is ShadowStormCause.FAILURE_STREAK
-        assert all(cell_id in trip.detail for cell_id in ('c9', 'c8', 'c7'))
-
-    def test_the_ratio_trip_names_candidate_ratio_and_ceiling(self):
-        trip = evaluate_storm(dataclasses.replace(_CALM, **_RATIO))
-
-        assert trip is not None
-        assert trip.cause is ShadowStormCause.COST_RATIO
-        assert 'minimax-m3.1-flash-endpoint' in trip.detail
-        assert '4.50' in trip.detail
-        assert '3.00' in trip.detail
-
-    def test_a_cost_read_failing_too_often_trips_naming_the_count(self):
-        trip = evaluate_storm(
-            dataclasses.replace(_CALM, ratios={}, cost_unreadable_streak=COST_UNREADABLE_PAUSE),
-        )
-
-        assert trip is not None
-        assert trip.cause is ShadowStormCause.COST_UNREADABLE
-        assert str(COST_UNREADABLE_PAUSE) in trip.detail
-
-    def test_fewer_failed_cost_reads_trip_nothing(self):
-        facts = dataclasses.replace(
-            _CALM, ratios={}, cost_unreadable_streak=COST_UNREADABLE_PAUSE - 1,
-        )
-
-        assert evaluate_storm(facts) is None
-
-    def test_the_streak_outranks_an_unreadable_cost_store(self):
-        facts = dataclasses.replace(
-            _CALM, **_STREAK, ratios={}, cost_unreadable_streak=COST_UNREADABLE_PAUSE,
-        )
-
-        trip = evaluate_storm(facts)
-
-        assert trip is not None
-        assert trip.cause is ShadowStormCause.FAILURE_STREAK
-
-    def test_budget_outranks_streak_outranks_ratio(self):
-        everything = dataclasses.replace(_CALM, **_OVER_BUDGET, **_STREAK, **_RATIO)
-        streak_and_ratio = dataclasses.replace(_CALM, **_STREAK, **_RATIO)
-
-        causes = [evaluate_storm(facts) for facts in (everything, streak_and_ratio)]
-
-        assert [trip and trip.cause for trip in causes] == [
-            ShadowStormCause.DAILY_BUDGET,
-            ShadowStormCause.FAILURE_STREAK,
-        ]
-
-
-def _inputs_with_budget(spent: float, cap: float) -> OpenInputs:
-    return OpenInputs(
-        task_id='5387',
-        shape=ShadowShape.IMPLEMENTER,
-        candidate='c',
-        stratum=('df', 'feature', 'full'),
-        base_sha='a' * 40,
-        seed=0,
-        sample_rate=1.0,
-        enabled=True,
-        enabled_shapes=frozenset({ShadowShape.IMPLEMENTER}),
-        end_to_end_candidates=frozenset(),
-        paused=False,
-        already_open=False,
-        has_credentials=True,
-        isolation_available=True,
-        credits_exhausted_recently=False,
-        spent_usd=spent,
-        daily_budget_usd=cap,
-        held_cells=0,
-        max_concurrent=1,
-        host=HostVerdict.CLEAR,
-    )
-
-
-@pytest.mark.parametrize('spent,cap', [(0.0, 0.0), (0.99, 1.0), (1.0, 1.0), (1.01, 1.0), (5.0, 50.0)])
-def test_the_open_gate_and_the_storm_share_one_budget_rule(spent, cap):
-    expected = budget_exhausted(spent, cap)
-    storm = evaluate_storm(dataclasses.replace(_CALM, spent_usd=spent, daily_budget_usd=cap))
-    decision = decide_open(_inputs_with_budget(spent, cap))
-
-    assert (storm is not None and storm.cause is ShadowStormCause.DAILY_BUDGET) is expected
-    assert (decision.reason is ShadowSkipReason.BUDGET_EXHAUSTED) is expected
-
-
-_NOW = datetime(2026, 10, 27, 12, 0, tzinfo=UTC)
-
-
-class TestStormWindow:
-    def test_the_window_is_the_trailing_day(self):
-        assert timedelta(hours=24) == TRAILING_WINDOW
-        assert storm_window_start(_NOW, None) == _NOW - TRAILING_WINDOW
-
-    def test_a_recent_resume_restarts_the_window(self):
-        resumed = _NOW - timedelta(hours=2)
-        assert storm_window_start(_NOW, resumed) == resumed
-
-    def test_an_old_resume_leaves_the_trailing_day(self):
-        assert storm_window_start(_NOW, _NOW - timedelta(days=3)) == _NOW - TRAILING_WINDOW
-
-
-# --------------------------------------------------------------------------- #
-# Part 2: the coordinator's storm escape (row 11)                              #
-# --------------------------------------------------------------------------- #
 
 _METERED_CANDIDATE = 'claude-sonnet-max'
 _SUBSCRIPTION_CANDIDATE = 'glm-5.3-endpoint'
@@ -305,13 +69,6 @@ async def costs(tmp_path):
 
 def _storm_rig(tmp_path, costs, **config) -> CoordinatorRig:
     return build_coordinator(tmp_path, costs, config=shadow_config(**config))
-
-
-def _restarted(tmp_path, costs, rig: CoordinatorRig) -> CoordinatorRig:
-    """A fresh coordinator on the same runs.db, as after the fleet redeploy."""
-    return build_coordinator(
-        tmp_path, costs, config=rig.config, clock=rig.clock, run_id='run-after-restart',
-    )
 
 
 def _cells(rig: CoordinatorRig) -> list[ShadowCell]:
@@ -351,7 +108,12 @@ async def _tripped_streak(tmp_path, costs) -> CoordinatorRig:
 
 
 def _seed(
-    rig: CoordinatorRig, state: ShadowCellState, *, task_id: str, cost_usd: float = 0.0,
+    rig: CoordinatorRig,
+    state: ShadowCellState,
+    *,
+    task_id: str,
+    cost_usd: float = 0.0,
+    reason: str | None = None,
 ) -> ShadowCell:
     """Store a cell already in *state*, opened now; the clock then moves on a minute."""
     now = rig.clock.now()
@@ -368,7 +130,7 @@ def _seed(
         cost_basis=CostBasis.METERED,
         configured_model='sonnet',
         plan_source=PlanSource.PRODUCTION,
-        reason=_SEEDED_REASONS.get(state),
+        reason=reason or _SEEDED_REASONS.get(state),
         reference_kind=ReferenceKind.NONE if state is _S.SETTLED else None,
         cost_usd=cost_usd,
         run_id=RUN_ID,
@@ -379,6 +141,47 @@ def _seed(
     rig.store.insert_shadow_cell(cell)
     rig.clock.advance(timedelta(minutes=1))
     return cell
+
+
+_NO_SHEET = NoPlanBasis('no eval price sheet at /nowhere/eval-price-sheet.yaml')
+
+
+def _priced_on(sheet: PriceSheet | NoPlanBasis) -> BudgetPricer:
+    return functools.partial(price_window, sheet=sheet, rules=RULES)
+
+
+def _budget_rig(tmp_path, costs, candidate: str, pricer: BudgetPricer) -> CoordinatorRig:
+    return build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(candidates=[candidate], daily_budget_usd=1.0),
+        budget_spend=pricer,
+    )
+
+
+_SEAT_ROLES: dict[str, RoleSpend] = {
+    'implementer': ('sonnet', 0.3, 'cli'), 'reviewer': ('opus', 0.2, 'cli'),
+    'judge': ('sonnet', 0.1, 'cli'),
+}
+"""0.6 list dollars, every role on the Claude seat: 0.072 on the fixture sheet."""
+
+_GLM_ROLES: dict[str, RoleSpend] = {
+    'implementer': (configs.GLM_MODEL, 0.2, 'price_table'),
+    'debugger': (configs.GLM_MODEL, 0.1, 'price_table'),
+    'reviewer': ('opus', 0.1, 'cli'), 'judge': ('sonnet', 0.1, 'cli'),
+}
+"""GLM implementer and debugger on the row's credits, an opus reviewer and the judge on the seat."""
+
+
+def _runs_record(
+    rig: CoordinatorRig, tmp_path, candidate: str, roles: dict[str, RoleSpend], **outcome,
+) -> None:
+    """Each *candidate* run completes, writing a real result under its own cell that records *roles*."""
+    rig.runner.script(
+        ShadowShape.IMPLEMENTER, candidate,
+        outcome_for=lambda request: completed(
+            result_path=write_roles_result(tmp_path / 'results', request.cell, roles), **outcome,
+        ),
+    )
 
 
 async def _seed_production_cost(costs: CostStore, task_id: str, cost_usd: float) -> None:
@@ -425,15 +228,15 @@ class TestFailureStreakEscape:
     @pytest.mark.asyncio
     async def test_the_pause_survives_a_restart_without_a_second_escalation(self, tmp_path, costs):
         rig = await _tripped_streak(tmp_path, costs)
-        restarted = _restarted(tmp_path, costs, rig)
+        after = restarted(rig, tmp_path, costs, run_id='run-after-restart')
 
-        await restarted.coordinator.reconcile_on_start()
+        await after.coordinator.reconcile_on_start()
 
-        state = restarted.coordinator.storm_state()
+        state = after.coordinator.storm_state()
         assert (state.paused, state.cause) == (True, ShadowStormCause.FAILURE_STREAK)
-        assert restarted.escalator.trips == []
+        assert after.escalator.trips == []
         assert len(rig.escalator.trips) == 1
-        assert await restarted.coordinator.on_phase(
+        assert await after.coordinator.on_phase(
             make_task('after-restart'), WorkflowState.PLAN, entering=False,
         ) == []
 
@@ -484,28 +287,93 @@ class TestFailureStreakEscape:
         assert rig.coordinator.storm_state().paused is bool(expected)
 
 
-class TestCostGuardsEscape:
-    @pytest.mark.parametrize(
-        'candidate,basis,expected',
-        [
-            (_METERED_CANDIDATE, CostBasis.METERED, [ShadowStormCause.DAILY_BUDGET]),
-            (_SUBSCRIPTION_CANDIDATE, CostBasis.SUBSCRIPTION, []),
-        ],
-        ids=['metered', 'subscription'],
-    )
+class TestLostToRestartsIsOutsideTheStreak:
+    """A cell lost to restarts says nothing about its candidate (task 11773)."""
+
+    @staticmethod
+    def _real_then_lost(tmp_path, costs) -> CoordinatorRig:
+        rig = _storm_rig(tmp_path, costs, failure_streak_pause=2)
+        _seed(rig, _S.FAILED, task_id='real-1')
+        _seed(rig, _S.FAILED, task_id='lost-1', reason='lost_to_restarts')
+        return rig
+
     @pytest.mark.asyncio
-    async def test_the_daily_budget_counts_only_metered_dollars(
-        self, tmp_path, costs, candidate, basis, expected,
-    ):
-        rig = _storm_rig(tmp_path, costs, candidates=[candidate], daily_budget_usd=1.0)
-        rig.runner.default = completed(cost_usd=0.6)
+    async def test_a_lost_cell_does_not_extend_a_failure_streak(self, tmp_path, costs):
+        rig = self._real_then_lost(tmp_path, costs)
+
+        await rig.coordinator.expire(rig.clock.now())
+
+        assert _causes(rig) == []
+        assert rig.coordinator.storm_state().paused is False
+
+    @pytest.mark.asyncio
+    async def test_a_lost_cell_does_not_break_a_failure_streak(self, tmp_path, costs):
+        rig = self._real_then_lost(tmp_path, costs)
+        _seed(rig, _S.FAILED, task_id='real-2')
+
+        await rig.coordinator.expire(rig.clock.now())
+
+        assert _causes(rig) == [ShadowStormCause.FAILURE_STREAK]
+        [trip] = rig.escalator.trips
+        assert 'seed-real-1' in trip.detail
+        assert 'seed-real-2' in trip.detail
+        assert 'seed-lost-1' not in trip.detail
+
+
+class TestCostGuardsEscape:
+    @pytest.mark.asyncio
+    async def test_seat_cells_count_their_plan_basis_dollars_under_the_cap(self, tmp_path, costs):
+        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(SHEET))
+        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         opened = await _open_and_finish(rig, 'budget-a', 'budget-b')
 
         assert len(opened) == 2
-        assert [(cell.cost_usd, cell.cost_basis) for cell in _cells(rig)] == [(0.6, basis)] * 2
-        assert _causes(rig) == expected
-        assert rig.coordinator.storm_state().paused is bool(expected)
+        assert [cell.cost_usd for cell in _cells(rig)] == [0.6, 0.6]
+        assert _causes(rig) == []
+        assert rig.coordinator.storm_state().paused is False
+
+    @pytest.mark.asyncio
+    async def test_without_a_sheet_the_same_cells_trip_at_list_dollars_naming_why(self, tmp_path, costs):
+        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(_NO_SHEET))
+        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
+
+        await _open_and_finish(rig, 'budget-a', 'budget-b')
+
+        assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
+        [trip] = rig.escalator.trips
+        assert '1.20 USD at list dollars over 2 cells' in trip.detail
+        assert _NO_SHEET.reason in trip.detail
+        assert rig.coordinator.storm_state().paused is True
+
+    @pytest.mark.asyncio
+    async def test_credit_plan_cells_count_their_credits_and_trip(self, tmp_path, costs):
+        rig = _budget_rig(tmp_path, costs, _SUBSCRIPTION_CANDIDATE, _priced_on(SHEET))
+        _runs_record(
+            rig, tmp_path, _SUBSCRIPTION_CANDIDATE, _GLM_ROLES, cost_usd=0.4, cost_credits=60.0,
+        )
+
+        await _open_and_finish(rig, 'budget-a', 'budget-b')
+
+        assert [(cell.cost_basis, cell.cost_credits) for cell in _cells(rig)] == [
+            (CostBasis.SUBSCRIPTION, 60.0),
+        ] * 2
+        assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
+        assert rig.coordinator.storm_state().paused is True
+
+    @pytest.mark.asyncio
+    async def test_a_pricer_that_raises_still_trips_at_list_dollars(self, tmp_path, costs):
+        def broken(cells):
+            raise RuntimeError('pricer broke')
+
+        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, broken)
+        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
+
+        await _open_and_finish(rig, 'budget-a', 'budget-b')
+
+        assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
+        [trip] = rig.escalator.trips
+        assert 'RuntimeError' in trip.detail and 'pricer broke' in trip.detail
 
     @pytest.mark.parametrize(
         'candidate,expected',
@@ -763,8 +631,8 @@ async def test_a_failing_escalation_leaves_the_pause_standing(tmp_path, costs, c
         for record in caplog.records
     )
 
-    restarted = _restarted(tmp_path, costs, rig)
-    await restarted.coordinator.reconcile_on_start()
+    after = restarted(rig, tmp_path, costs, run_id='run-after-restart')
+    await after.coordinator.reconcile_on_start()
 
-    assert restarted.escalator.trips == []
-    assert restarted.coordinator.storm_state().paused is True
+    assert after.escalator.trips == []
+    assert after.coordinator.storm_state().paused is True

@@ -37,7 +37,6 @@ from shared.uuid_prefix_guard import (
     ResolverUnavailable,
     UuidPrefixGuardMiddleware,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.server import markup_guard
@@ -46,10 +45,10 @@ from fused_memory.server.main import _install_tool_dispatch_guards
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server, per_use_prefix_resolver
 from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
-from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import validate_full_uuid
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROJECT_ID = 'dark_factory'
 _PROJECT_ROOT = '/project'
@@ -142,7 +141,8 @@ _CITING = f'see {PREFIX} for the dead repair'
 #: rather than imported, so a silent edit to the declaration fails this pin.
 _EXPECTED_EXEMPT = frozenset({
     'delete_memory', 'delete_episode', 'delete_entity', 'update_edge',
-    'reassign_edge', 'merge_entities', 'consolidate_memories', 'scan_memory_content',
+    'reassign_edge', 'merge_entities', 'split_entity', 'consolidate_memories',
+    'scan_memory_content',
 })
 
 #: update_task's passthrough-only metadata keys as exempt paths, spelled out
@@ -152,6 +152,8 @@ _EXPECTED_EXEMPT_PATHS = {
         ('metadata', 'done_provenance'),
         ('metadata', 'defects'),
         ('metadata', 'defect_test_retirements'),
+        ('metadata', 'deferral'),
+        ('metadata', 'cancel_reason'),
     }),
 }
 
@@ -345,6 +347,64 @@ class TestAStoredPassthroughValueIsNeverRepaired:
             ]
 
 
+_STORED_CANCEL_REASON = {
+    'kind': 'moot',
+    'note': f'per Mem0 observation {_OBSERVATION}',
+    'stamped_at': '2026-12-15T00:00:00Z',
+    'stamped_by': 'claude-x',
+}
+
+
+class TestAStoredStatusOwnedValueIsNeverRepaired:
+    """A verbatim cancel_reason echo survives the guard (task 14074).
+
+    The stored note cites a bare prefix that resolves uniquely. Expanding it
+    would make the echo differ from the stored row, and update_task would
+    refuse the whole write as cancel_reason_write_authority.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_echo_lands_and_new_text_is_still_repaired(self, tmp_path):
+        root = str(tmp_path)
+        async with hermetic_task_stack(tmp_path) as (server, interceptor):
+            install_boundary_guards(
+                server,
+                known_projects={'scratch': root},
+                prefix_resolver=RecordingResolver(
+                    Resolution('unique', (Candidate('mem0', _OBSERVATION_FULL, ''),))
+                ),
+            )
+            backend = interceptor.taskmaster
+            assert isinstance(backend, SqliteTaskBackend)
+            created = await backend.add_task(
+                project_root=root, title='x', status='cancelled',
+                metadata=json.dumps({'cancel_reason': _STORED_CANCEL_REASON}),
+            )
+            task_id = str(created['id'])
+            seeded = (await backend.get_task(task_id, root))['metadata']
+            seeded = json.loads(seeded) if isinstance(seeded, str) else seeded
+            payload = {
+                'cancel_reason': dict(_STORED_CANCEL_REASON),
+                'x_audit_note': f'nested by task 7135; see {_OBSERVATION}',
+            }
+
+            result = await _wire(server, 'update_task', {
+                'id': task_id,
+                'project_root': root,
+                'metadata_mode': 'merge',
+                'metadata': payload,
+            })
+
+            assert 'error' not in _text_json(result), _text_json(result)
+            stored = (await backend.get_task(task_id, root))['metadata']
+            stored = json.loads(stored) if isinstance(stored, str) else stored
+            assert stored['cancel_reason'] == seeded['cancel_reason'] == _STORED_CANCEL_REASON
+            assert stored['x_audit_note'] == f'nested by task 7135; see {_OBSERVATION_FULL}'
+            assert [record['path'] for record in _repair(result)['substitutions']] == [
+                ['metadata', 'x_audit_note']
+            ]
+
+
 class TestTheUuidPrefixMemberSitsInsideTheMarkupGuard:
     @pytest.mark.asyncio
     async def test_a_markup_leak_citing_a_prefix_is_refused_before_any_resolution(self):
@@ -530,6 +590,7 @@ class TestMainInstallsTheUuidMember:
             known_projects=_KNOWN_PROJECTS,
             prefix_resolver=resolver,
             residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+            write_journal=AsyncMock(spec=WriteJournal),
         )
         result = await _wire(server, 'add_memory', _add_memory_citing())
 
@@ -547,6 +608,7 @@ class TestMainInstallsTheUuidMember:
             known_projects=_KNOWN_PROJECTS,
             prefix_resolver=RecordingResolver(UNIQUE),
             residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+            write_journal=AsyncMock(spec=WriteJournal),
         )
         result = await server._tool_manager.call_tool(
             'add_memory', _add_memory_citing('a note citing nothing')
@@ -556,13 +618,11 @@ class TestMainInstallsTheUuidMember:
 
     @pytest.mark.asyncio
     async def test_the_production_resolver_reads_the_services_config_at_each_use(
-        self, mock_config, monkeypatch,
+        self, mock_config, monkeypatch, build_memory_service,
     ):
         """run_server's resolver is built per use, so a hot-reloaded collection prefix applies next call."""
         mem0 = FakeMem0({FULL: {'data': 'the dead repair', 'user_id': 'reify'}})
-        service = MemoryService(mock_config)
-        monkeypatch.setattr(service, 'mem0', mem0)
-        monkeypatch.setattr(service, 'graphiti', FakeGraphiti())
+        service = build_memory_service(mock_config, graphiti=FakeGraphiti(), mem0=mem0)
         monkeypatch.setattr(service, 'find_mem0_deletion_tombstones', RecordingTombstones())
         resolve = per_use_prefix_resolver(service)
         loaded_prefix = mock_config.mem0.collection_prefix

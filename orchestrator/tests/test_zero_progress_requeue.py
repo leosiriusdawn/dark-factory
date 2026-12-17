@@ -1128,7 +1128,7 @@ def _report(
     counts_against_requeue_cap: bool = False,
     task_id: str = '3068',
 ):
-    from orchestrator.harness import TaskReport
+    from orchestrator.run_reports import TaskReport
 
     if outcome is None:
         outcome = WorkflowOutcome.REQUEUED

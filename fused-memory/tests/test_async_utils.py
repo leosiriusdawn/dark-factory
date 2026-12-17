@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import logging
+import threading
 
 import pytest
+from _fm_helpers import LoopFreedomProbe
 
 from fused_memory.utils.async_utils import (
+    ThreadStartError,
     gather_collect,
     gather_or_raise,
     propagate_cancellations,
+    run_to_completion_in_thread,
 )
+
+_WAIT_SECONDS = 30.0
+_HELD_CANCELLATION_WINDOW_SECONDS = 0.2
 
 
 async def _ok(v):
@@ -217,3 +226,162 @@ class TestGatherOrRaise:
             f'Pass 1 must short-circuit before any Pass-2 logging; '
             f'got {len(warning_records)}: {[r.message for r in warning_records]}'
         )
+
+
+class TestRunToCompletionInThread:
+    """run_to_completion_in_thread runs a blocking callable on its own thread.
+
+    A cancellation of the awaiter is held until the call finishes, then
+    re-raised, which is what separates it from asyncio.to_thread.
+    """
+
+    @pytest.mark.asyncio
+    async def test_returns_the_callables_result(self) -> None:
+        def _add(a, *, b):
+            return a + b
+
+        assert await run_to_completion_in_thread(_add, 1, b=2) == 3
+
+    @pytest.mark.asyncio
+    async def test_reraises_the_callables_exception_unchanged(self) -> None:
+        err = ValueError('boom')
+
+        def _raise():
+            raise err
+
+        with pytest.raises(ValueError) as exc_info:
+            await run_to_completion_in_thread(_raise)
+        assert exc_info.value is err
+
+    @pytest.mark.asyncio
+    async def test_the_callable_runs_in_a_copy_of_the_awaiters_context(self) -> None:
+        seen = contextvars.ContextVar('seen', default='unset')
+        seen.set('set by the awaiter')
+
+        def _read_and_overwrite():
+            observed = seen.get()
+            seen.set('set by the callable')
+            return observed
+
+        assert await run_to_completion_in_thread(_read_and_overwrite) == 'set by the awaiter'
+        assert seen.get() == 'set by the awaiter'
+
+    @pytest.mark.asyncio
+    async def test_a_thread_that_cannot_start_raises_thread_start_error(self, monkeypatch) -> None:
+        refusal = RuntimeError("can't start new thread")
+        called: list[bool] = []
+
+        def _refuse(_thread):
+            raise refusal
+
+        monkeypatch.setattr(threading.Thread, 'start', _refuse)
+        with pytest.raises(ThreadStartError) as exc_info:
+            await run_to_completion_in_thread(called.append, True)
+        assert exc_info.value.__cause__ is refusal
+        assert called == []
+
+    @pytest.mark.asyncio
+    async def test_runs_on_a_non_daemon_thread_and_leaves_the_loop_free(self) -> None:
+        probe = LoopFreedomProbe()
+        loop_thread = threading.get_ident()
+
+        def _work():
+            probe.block()
+            return threading.get_ident(), threading.current_thread().daemon
+
+        ran_on, daemon = await run_to_completion_in_thread(_work)
+        assert ran_on != loop_thread
+        assert daemon is False
+        probe.assert_loop_stayed_free()
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_waits_for_the_call_then_propagates(self) -> None:
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def _work():
+            started.set()
+            release.wait(_WAIT_SECONDS)
+            finished.set()
+
+        task = asyncio.create_task(run_to_completion_in_thread(_work))
+        try:
+            assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
+            task.cancel()
+            await asyncio.wait({task}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
+            assert not task.done()
+            assert not finished.is_set()
+            task.cancel()
+            await asyncio.wait({task}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_already_pending_does_not_prevent_the_call(self) -> None:
+        finished = threading.Event()
+
+        async def _cancelled_then_awaits():
+            this_task = asyncio.current_task()
+            assert this_task is not None
+            this_task.cancel()
+            await run_to_completion_in_thread(finished.set)
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(_cancelled_then_awaits())
+        assert finished.is_set()
+
+    @pytest.mark.asyncio
+    async def test_an_exception_raised_while_a_cancellation_is_held_is_logged(self, caplog) -> None:
+        started, release = threading.Event(), threading.Event()
+
+        def _work():
+            started.set()
+            release.wait(_WAIT_SECONDS)
+            raise ValueError('raised while a cancellation was held')
+
+        with caplog.at_level(logging.ERROR, logger='fused_memory.utils.async_utils'):
+            task = asyncio.create_task(run_to_completion_in_thread(_work))
+            try:
+                assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
+                task.cancel()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        logged = [r for r in caplog.records if r.exc_info]
+        assert len(logged) == 1
+        assert logged[0].levelno == logging.ERROR
+        assert isinstance(logged[0].exc_info[1], ValueError)
+
+    def test_asyncio_run_returns_only_after_a_cancelled_call_has_finished(self) -> None:
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        in_flight: list[asyncio.Task] = []
+        finished_when_run_returned: list[bool] = []
+
+        def _work():
+            started.set()
+            release.wait(_WAIT_SECONDS)
+            finished.set()
+
+        async def _main():
+            in_flight.append(asyncio.create_task(run_to_completion_in_thread(_work)))
+            await asyncio.to_thread(started.wait, _WAIT_SECONDS)
+
+        def _run():
+            asyncio.run(_main())
+            finished_when_run_returned.append(finished.is_set())
+
+        runner = threading.Thread(target=_run, daemon=True)
+        runner.start()
+        try:
+            assert started.wait(_WAIT_SECONDS)
+            runner.join(0.5)
+            assert runner.is_alive()
+        finally:
+            release.set()
+        runner.join(_WAIT_SECONDS)
+        assert finished_when_run_returned == [True]

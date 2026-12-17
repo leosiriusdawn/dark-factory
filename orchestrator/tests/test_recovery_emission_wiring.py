@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _landing_evidence_helpers import stub_landing_commit_check
 from _null_task_escalation import submit_null_task_escalation
 from _orch_helpers import (
     wire_clear_claim_then_set_status,
@@ -35,6 +36,7 @@ from _orch_helpers import (
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.deploy_state import DeployPhase
+from shared.task_claimant import compose_claimant_run_id
 from shared.task_statuses import TaskStatus
 
 from orchestrator.config import RecoveryEmissionConfig
@@ -53,7 +55,6 @@ from orchestrator.task_ground_truth import (
     BranchState,
     BranchStateKind,
     Claimant,
-    ClaimantSource,
     EscalationRef,
     RecoveryAction,
     TruthReport,
@@ -168,8 +169,7 @@ def _pinned_hold(
 
 def _live_claimant() -> Claimant:
     return Claimant(
-        run_id='run-live', heartbeat_at=_iso(secs_ago=5.0),
-        source=ClaimantSource.IN_MEMORY,
+        run_id=compose_claimant_run_id('run-live', 'sess', 1), heartbeat_at=_iso(secs_ago=5.0),
     )
 
 
@@ -266,7 +266,7 @@ def harness(tmp_path: Path, mock_orch_config):
     h.git_ops.find_merge_marker = AsyncMock(return_value=None)
     h.git_ops.find_task_citation_commit = AsyncMock(return_value='b' * 40)
     h.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
-    h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    stub_landing_commit_check(h.git_ops, merge=False)
     h._branch_is_degenerate = AsyncMock(return_value=False)
 
     # Real collaborators — the emission path writes to both.
@@ -637,7 +637,7 @@ class TestZeroDispositionChange:
         harness._delivered_checks_block = AsyncMock(return_value=None)
 
         with patch(
-            'orchestrator.harness.validate_landing_evidence',
+            'orchestrator.harness.validate_attributed_landing',
             AsyncMock(return_value=MagicMock(accepted=True)),
         ):
             result = await harness._reconcile_stranded_in_progress(mid_run=False)

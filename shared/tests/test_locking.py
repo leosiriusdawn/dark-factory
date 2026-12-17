@@ -15,9 +15,8 @@ from shared.locking import (
     normalize_lock,
     strip_directory_locks,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # ---------------------------------------------------------------------------
 # Drift guard — pins shared.locking.FILE_EXTENSIONS to the canonical vector.
@@ -39,7 +38,7 @@ _CANONICAL_EXTENSIONS = [
     'lock', 'log',
     'manifest', 'md', 'mjs', 'mts',
     'npmrc', 'png', 'py', 'python-version',
-    'ri', 'rs', 'scss', 'service', 'sh', 'stderr', 'step', 'stl', 'svg',
+    'ri', 'rs', 'scss', 'service', 'sh', 'sql', 'stderr', 'step', 'stl', 'svg',
     'template', 'timer', 'tombstones', 'toml', 'ts', 'tsv', 'tsx', 'txt', 'typed',
     'yaml', 'yml',
 ]
@@ -144,6 +143,8 @@ _ACCEPT_PATHS = [
     'tests/infra/affected-crates-direct-sets.tsv',  # reify
     # reify #10618 (α-first): trybuild expected output for reify #10554's must_not_compile cases.
     'crates/reify-eval-core/tests/must_not_compile/await_inside_section.stderr',  # reify
+    # reify task 8712: the first tracked reify `.sql` (lock-charter widening, reify esc-8712-4).
+    'crates/reify-audit/tests/fixtures/tasks_db_schema.sql',  # reify
 ]
 
 # REJECT corpus (α/γ shared vector — all must return False).  Verbatim duplicate

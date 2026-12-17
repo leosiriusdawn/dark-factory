@@ -28,12 +28,15 @@ the orchestrator process.  Hoisting either to module level would convert that
 degradation into an import-time crash.  ``shared.*`` imports are intra-workspace
 and unconstrained.
 
-**Which producer decides.**  Both live-ref arms (:attr:`GitAuthorityArm.ancestor`
-and :attr:`GitAuthorityArm.patch_id`) are decided by the non-decaying
-``branch_work_landed``; the deleted-ref :attr:`GitAuthorityArm.marker` arm keeps
-``validate_landing_evidence``'s effect-present CANDIDATE policy (task 4648).
+**Which producer decides.**  All three arms are decided by non-decaying
+producers: both live-ref arms (:attr:`GitAuthorityArm.ancestor` and
+:attr:`GitAuthorityArm.patch_id`) by ``branch_work_landed`` (task 4648), the
+:attr:`GitAuthorityArm.marker` arm (a deleted ref, or a live ref outside the
+task namespace whose marker brought its tip onto main; task 7657) by
+``validate_attributed_landing`` (task 12742), and one rendering maps every
+verdict onto an outcome.
 ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7
-records why each landing-detection site keeps the policy it has.
+records the policy each landing-detection site has.
 
 **On the three non-landing outcomes.**  This module reports WHAT git
 established — :attr:`GitAuthorityOutcome.landed_unconfirmed`,
@@ -50,8 +53,11 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
-from shared.declared_checks import declared_checks
+from shared.branch_names import (
+    bare_queued_branch_id,
+    queued_branch_ref_candidates,
+    resolve_queued_ref,
+)
 from shared.merge_state import MergeState
 from shared.task_read import TaskAbsent, TaskFound
 
@@ -69,9 +75,8 @@ class GitAuthorityOutcome(enum.StrEnum):
     ``landed_unconfirmed``, ``no_signal`` and ``probe_failed`` are DIFFERENT
     PROPOSITIONS and that is the whole reason all three exist: the first
     means git positively established a landing (the branch is an ancestor of
-    main, a merge marker was found, or every branch commit is
-    patch-equivalent on main) but attribution or effect-survival could not
-    be confirmed; the second means the probe ran and established
+    main, or every branch commit is patch-equivalent on main) but
+    attribution could not be confirmed; the second means the probe ran and established
     nothing; the third means the probe raised, so nothing could be
     established either way.
 
@@ -106,16 +111,19 @@ class GitAuthorityArm(enum.StrEnum):
       (``GitOps.advance_main``'s rebased path retains the ref at its
       pre-rebase tip);
     - ``marker`` — the ref is gone and a merge marker for it was found on
-      main.
+      main, or the ref is live, outside the task namespace, and its merge
+      marker brought its current tip onto main (task 7657).
 
     Both live-ref shapes are decided by
     ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_work_landed``
     (patch-id containment plus attribution, behind its degeneracy and
     empty-net-diff guards; task 4648).  ``marker`` is decided by
-    ``validate_landing_evidence`` CANDIDATE mode, the effect-present policy,
-    because a deleted ref has no tip to judge.  The arms carry different
-    evidence and different guards, which is why the verdict names the one it
-    came from.
+    ``validate_attributed_landing``, which judges the marker commit itself
+    (a non-empty change, in main's history; task 12742), because a deleted
+    ref has no tip to judge, and because no commit can cite a branch outside
+    the task namespace, so its own marker is its only attribution.  All three are non-decaying, but they carry
+    different evidence and different guards, which is why the verdict names
+    the one it came from.
     """
 
     ancestor = 'ancestor'
@@ -127,14 +135,15 @@ def found_on_main_response(request_id: str | None, merge_sha: str) -> dict[str, 
     """Build the git-authority Tier-3.5 done/found_on_main response.
 
     ``merge_sha`` is a commit ON MAIN on all three resolution paths, with one
-    explicit exception — Exception 1 below (task 3103); Exception 2
-    weakens a different guarantee and leaves this one intact:
+    explicit exception below (task 3103):
 
     - **Live-branch path** (``is_ancestor`` hit): ``branch_work_landed``'s
       ``evidence_sha``, the most recent commit on main whose subject cites
       the task by the project's ``git.commit_citation_pattern``.
     - **Deleted-branch path** (``find_merge_marker`` hit): the
-      merge-commit SHA found on main via ``git log``.
+      merge-commit SHA found on main via ``git log``.  A live ref outside
+      the task namespace whose marker brought its tip onto main takes this
+      path too, ``merge_sha`` the merge commit (task 7657).
     - **Patch-id path** (a live branch that is NOT an ancestor of main,
       every commit patch-equivalent on main — the worker-rebased landing):
       ``branch_work_landed``'s ``evidence_sha``, the most recent commit on
@@ -142,22 +151,22 @@ def found_on_main_response(request_id: str | None, merge_sha: str) -> dict[str, 
       ``git.commit_citation_pattern`` (none on a ``''`` opt-out), else the
       branch tip's patch-id twin on main.
 
-    Only the deleted-branch path is effect-present-checked against current
-    main HEAD before being returned.  Both live-branch paths are checked by
-    patch-id containment plus attribution instead, by
-    ``docs/prds/landed-not-done-recovery.md`` D1's non-decay contract (task
-    4648), so later churn on main does not unland them.  So ``merge_sha`` is
-    safe to record as provenance as-is on every path — EXCEPT in the two
-    cases below, which :attr:`GitAuthorityVerdict.merge_sha_fully_guarded`
-    answers as one question.  Neither exception applies to the patch-id
-    path: it never consults the delivered checks, and on a ``''`` opt-out its
-    sha is still a commit on main carrying the tip's diff.  (Before task 3103
+    Every path is checked by ``docs/prds/landed-not-done-recovery.md`` D1's
+    non-decay contract, so later churn on main does not unland it: both
+    live-branch paths by patch-id containment plus attribution (task 4648),
+    the deleted-branch path by the marker's own change being non-empty and
+    the marker being in main's history (task 12742).  That makes every path
+    revert-blind, D1's accepted residual.  So ``merge_sha`` is safe to record
+    as provenance as-is on every path — EXCEPT in the case below, which
+    :attr:`GitAuthorityVerdict.merge_sha_fully_guarded` answers.  It does not
+    apply to the patch-id path: on a ``''`` opt-out its sha is still a commit
+    on main carrying the tip's diff.  (Before task 3103
     the live-branch path returned the *branch tip*, which for a ``--no-ff``
     merge is a distinct commit that is not on main's first-parent chain —
     callers were told to prefer the deleted-branch path's value.  That caveat
     no longer applies.)
 
-    **Exception 1 — ``git.commit_citation_pattern == ''``.**  That
+    **Exception — ``git.commit_citation_pattern == ''``.**  That
     is the documented per-project opt-out for projects with no citation
     convention (config.py; ``find_task_citation_commit`` honours it by
     returning None for everything, and an ancestor tip has no patch-id twin
@@ -174,28 +183,6 @@ def found_on_main_response(request_id: str | None, merge_sha: str) -> dict[str, 
     than by inspecting config.  The opt-out is ``''`` only; ``None`` means
     "use the built-in default pattern" and keeps the full guarantee.
     Both SKILL.md runbooks carry the same exception.
-
-    **Exception 2 — a delivered-checks rescue, deleted-branch path only.**
-    ``merge_sha`` is still a commit ON MAIN here (this exception does NOT
-    reach the where-the-sha-came-from paragraphs above), but the
-    EFFECT-PRESENT guarantee is gone: ``validate_landing_evidence``'s second
-    accept path
-    (``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_landing_evidence``)
-    sits INSIDE the ``commit_effect_present_in_main(...) is False`` branch
-    and accepts anyway when the three-leg delivered-checks differential
-    confirms.  So ``merge_sha`` may name a landing whose effect main no
-    longer carries — the shape FIX 1' exists to catch.  Only the
-    deleted-branch path calls ``validate_landing_evidence``, so only it can
-    be rescued.  It is NARROW: it requires (i) the task to declare a non-empty
-    ``metadata.delivered_checks``, (ii) the fleet-wide
-    ``delivered_checks.enabled`` config to be on, and (iii) the
-    differential to actually confirm.  A task declaring no checks passes
-    ``[]``, which is falsy, so the path stays unreachable and its
-    behaviour is unchanged.  A caller detects the case from
-    :attr:`GitAuthorityVerdict.merge_sha_fully_guarded` — preferred, it
-    covers both exceptions — or from
-    :attr:`GitAuthorityVerdict.rescued_by_delivered_checks` for this one
-    specifically, rather than by inspecting task metadata or config.
     """
     return {
         'state': MergeState.done,
@@ -309,15 +296,71 @@ async def task_metadata(harness: Any, tid: str, *, site: str) -> TaskMetadataRes
 
 
 @dataclass(frozen=True)
+class _RefIdentity:
+    """What a resolved ref says about its task: the one place both facts are derived.
+
+    ``tid`` is the ref's ``bare_queued_branch_id`` and ``in_task_namespace``
+    whether the ref lies under the branch prefix.  A ref outside it
+    (``prd/foo``, ``docs/x``) is named by no task.
+    """
+
+    tid: str
+    in_task_namespace: bool
+
+    @classmethod
+    def of(cls, ref: str, branch_prefix: str) -> _RefIdentity:
+        return cls(
+            tid=bare_queued_branch_id(ref, branch_prefix),
+            in_task_namespace=ref.startswith(branch_prefix),
+        )
+
+
+def _no_naming_task() -> TaskMetadataResult:
+    """The metadata of a ref no task names: empty, and a fact rather than a fault (as for :class:`TaskAbsent`)."""
+    return TaskMetadataResult(metadata={})
+
+
+async def _ref_task_metadata(
+    harness: Any, ref: _RefIdentity, *, site: str,
+) -> TaskMetadataResult:
+    """Task metadata for the task *ref* names, or :func:`_no_naming_task` for a ref outside the task namespace.
+
+    Reading the store with a branch name would be meaningless, and a bare
+    foreign ref colliding with a task id would borrow that task's
+    ``branch_base_sha``.
+    """
+    if not ref.in_task_namespace:
+        return _no_naming_task()
+    return await task_metadata(harness, ref.tid, site=site)
+
+
+async def _marker_over_candidates(
+    git_ops: Any, key: str, branch_prefix: str,
+) -> tuple[str, str] | None:
+    """Return ``(ref, marker)`` for the first candidate ref of *key* with a merge marker on main.
+
+    Tries ``shared/src/shared/branch_names.py::queued_branch_ref_candidates``
+    in order, the same order
+    ``orchestrator/src/orchestrator/merge_lane/worker.py::_classify_branch_presence``
+    uses, because a deleted ``prd/foo`` left ``Merge prd/foo into main``, not
+    the canonical name's marker.
+    """
+    for candidate in queued_branch_ref_candidates(key, branch_prefix):
+        marker = await git_ops.find_merge_marker(candidate)
+        if marker is not None:
+            return candidate, marker
+    return None
+
+
+@dataclass(frozen=True)
 class GitAuthorityVerdict:
     """What git authority established about one branch, and on what evidence.
 
     ``landed_unconfirmed`` and ``no_signal`` are the whole reason this is a
     verdict rather than a boolean.  ``landed_unconfirmed`` means git
     POSITIVELY ESTABLISHED that this branch's work is on main — the branch
-    is an ancestor of main, a merge marker for it was found, or every
-    branch commit is patch-equivalent on main — and only ATTRIBUTION or
-    EFFECT-SURVIVAL could not be confirmed.  ``no_signal``
+    is an ancestor of main, or every branch commit is patch-equivalent on
+    main — and only ATTRIBUTION could not be confirmed.  ``no_signal``
     means no landing was established at all.  A caller that cannot tell them
     apart cannot tell "we found the landing but could not verify it" from
     "we found nothing".
@@ -328,28 +371,20 @@ class GitAuthorityVerdict:
     is that tool's INPUT, and leaf η's (task 4651).
 
     ``merge_sha`` is populated on ``found_on_main`` ONLY — it is the sha a
-    caller may stamp as provenance, WITH TWO EXCEPTIONS that this dataclass
-    carries structurally rather than leaving to prose.  They are
-    INDEPENDENT, and they differ in KIND:
-
-    - ``citation_gate_skipped`` — the project opted out of citation checking
-      (``git.commit_citation_pattern == ''``) and ``merge_sha`` is the raw
-      BRANCH TIP of an ``ancestor``-arm landing: not a commit discovered on
-      main, and not checked by the landing producer.
-    - ``rescued_by_delivered_checks`` — ``merge_sha`` IS a genuine commit on
-      main, but its EFFECT is absent at main HEAD and the accept came from
-      the delivered-checks differential instead; i.e. the shape the FIX 1'
-      effect-present guard exists to catch.  Only the ``marker`` arm can set
-      it: the live-ref arms never consult the delivered checks.
+    caller may stamp as provenance, WITH ONE EXCEPTION that this dataclass
+    carries structurally rather than leaving to prose:
+    ``citation_gate_skipped`` — the project opted out of citation checking
+    (``git.commit_citation_pattern == ''``) and ``merge_sha`` is the raw
+    BRANCH TIP of an ``ancestor``-arm landing: not a commit discovered on
+    main, and not checked by the landing producer.
 
     A provenance writer should ask :attr:`merge_sha_fully_guarded` rather
-    than enumerate these flags, so a third weakening does not silently
-    break it.  Do NOT infer either case from ``evidence_sha`` being None,
-    which is a coincidence of one path and not a documented signal.
-    :func:`found_on_main_response` states both caveats once.
+    than read that flag, so a second weakening does not silently break it.
+    Do NOT infer the case from ``evidence_sha`` being None, which is a
+    coincidence of one path and not a documented signal.
+    :func:`found_on_main_response` states the caveat once.
 
-    ``evidence_sha`` is the weaker thing: the commit the probe was reasoning
-    ABOUT, and it is present on rejects too.
+    ``evidence_sha`` is the commit a ``found_on_main`` landing was found on.
 
     ``reason`` stays a plain ``str | None`` carrying the landing verdict's
     own spelling rather than
@@ -366,7 +401,6 @@ class GitAuthorityVerdict:
     evidence_sha: str | None = None
     metadata_unavailable: bool = False
     citation_gate_skipped: bool = False
-    rescued_by_delivered_checks: bool = False
 
     @property
     def merge_sha_fully_guarded(self) -> bool:
@@ -381,116 +415,43 @@ class GitAuthorityVerdict:
         because there is no sha to stamp at all; that is NOT a claim that the
         branch did not land.
 
-        An ``ancestor``- or ``patch_id``-arm ``found_on_main`` decided by
-        ``branch_work_landed`` is fully guarded: those paths are checked by
-        containment rather than effect survival, which is
+        A ``found_on_main`` from any arm is otherwise fully guarded: every
+        arm is checked by containment rather than effect survival, which is
         ``docs/prds/landed-not-done-recovery.md`` D1's contract and not a
         weakening.
         """
         return (
             self.outcome is GitAuthorityOutcome.found_on_main
             and not self.citation_gate_skipped
-            and not self.rescued_by_delivered_checks
         )
 
 
-async def _evidence_verdict(
+async def _marker_verdict(
     git_ops: Any,
     tid: str,
     full_branch: str,
     fetch: TaskMetadataResult,
     *,
-    candidate_sha: str,
-    checks_enabled: bool,
+    marker: str,
+    site: str,
 ) -> GitAuthorityVerdict:
-    """Judge a merge marker through ``validate_landing_evidence`` and render its verdict.
+    """Judge a merge marker through ``validate_attributed_landing`` and render its verdict.
 
-    The marker arm's CANDIDATE call: the marker's subject match already
-    establishes attribution, so only the FIX 1' effect-present guard remains.
-    The marker arm is the one arm this tier still decides by that legacy
-    policy, because a deleted ref has no live tip for ``branch_work_landed``
-    to judge; ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md``
-    §7 records which policy each landing-detection site keeps.  It never
-    escalates on reject: ``merge_status`` is a read-only probe with no write
-    side.
-
-    ``delivered_checks`` is THREE-STATE (task 4498): ``None`` means "this
-    call site is unwired", ``[]`` means "wired, and this task declares no
-    checks".  This site IS wired, so ``or []`` never degrades to ``None`` —
-    the capstone (task 4500) reads ``probe['delivered_checks_state']`` to
-    find sites that regressed to the default.  ``[]`` is also the fail-safe
-    direction: the checks are consulted ONLY on the ``effect_absent`` reject
-    path and can only ever UPGRADE a rejection to an acceptance, so an empty
-    list simply leaves that second accept path unreachable, and a failed
-    metadata fetch (which yields ``{}``, hence ``[]``) cannot fabricate a
-    confident ``done``.  For a task that DOES declare checks that second
-    accept path is LIVE here, and an accept may carry an effect that is
-    ABSENT at main HEAD; :attr:`GitAuthorityVerdict.rescued_by_delivered_checks`
-    is what reports it.  The awkward cell — a
-    FAILED fetch reported as 'none_declared' rather than as genuinely-empty
-    — is resolved OUT OF BAND by :attr:`TaskMetadataResult.unavailable`, not
-    by abusing the third state: the parameter has no fourth value, and
-    sending ``None`` here would trade a mild probe-label inaccuracy for a
-    false "unwired" claim in operator-facing prose.
-
-    ``fetch`` is taken whole rather than as a bare ``metadata`` dict so the
-    "``{}`` is not proof" invariant travels with the data, and so the
-    unavailability flag reaches the verdict without a second parameter.
-
-    *checks_enabled* is the project's ``delivered_checks.enabled`` leaf, read
-    from :func:`probe_landing`'s ``orch_config``, because a real
-    ``GitOps.config`` is the ``git`` sub-config and cannot supply it.
-
-    The runtime-only reverse import is made here rather than threaded in
-    from :func:`probe_landing` — see the module docstring for why it must
-    stay inside a function body.  Resolving it per call is also what lets
-    ``escalation/tests/test_merge_status_git_authority.py`` observe the call
-    contract by patching ``orchestrator.merge_lane.landing_evidence``, the DEFINING
-    module, rather than this one.
+    The marker's subject match attributes it; the patch-id commit check
+    judges the marker commit itself (task 12742).  It never escalates on
+    reject: ``merge_status`` is a read-only probe with no write side.  The
+    runtime-only reverse import is made here rather than threaded in from
+    :func:`probe_landing` — see the module docstring for why it must stay
+    inside a function body.  Resolving it per call is also what lets the
+    tests observe the call by patching
+    ``orchestrator.merge_lane.landing_evidence``, the DEFINING module.
     """
-    from orchestrator.merge_lane.landing_evidence import (
-        validate_landing_evidence,
+    from orchestrator.merge_lane.landing_evidence import validate_attributed_landing
+    verdict = await validate_attributed_landing(
+        git_ops, tid, full_branch, landing_sha=marker, branch_tip_sha=None,
     )
-    verdict = await validate_landing_evidence(
-        git_ops, tid, full_branch,
-        branch_tip_sha=None,
-        candidate_sha=candidate_sha,
-        delivered_checks=list(declared_checks(fetch.metadata).checks),
-        checks_enabled=checks_enabled,
-    )
-    # Plain `str`, never LandingReason — see GitAuthorityVerdict.reason.
-    reason = None if verdict.reason is None else str(verdict.reason)
-    # `accepted` implies a non-None evidence_sha (see LandingEvidenceVerdict),
-    # but assert it explicitly: found_on_main_response's merge_sha is a hard
-    # `str`, and a contract violation must degrade to landed_unconfirmed
-    # rather than emit a `done` with a null sha.
-    if verdict.accepted and verdict.evidence_sha is not None:
-        # EQUALITY, never truthiness: 'confirmed' is the only accept-path
-        # spelling that means "the effect-present guard REJECTED and the
-        # three-leg differential rescued it".  On a fully-guarded accept the
-        # key is ABSENT, and 'no_signal'/'disabled'/the error case all return
-        # False from the differential and therefore reach _reject, never here
-        # — so a truthiness test would read 'no_signal' as a rescue.  See
-        # orchestrator/src/orchestrator/landing_evidence.py::_delivered_checks_differential.
-        return GitAuthorityVerdict(
-            outcome=GitAuthorityOutcome.found_on_main,
-            merge_sha=verdict.evidence_sha, arm=GitAuthorityArm.marker, reason=reason,
-            evidence_sha=verdict.evidence_sha,
-            metadata_unavailable=fetch.unavailable,
-            rescued_by_delivered_checks=(
-                (verdict.probe or {}).get('delivered_checks_outcome') == 'confirmed'
-            ),
-        )
-    # NOT no_signal.  git POSITIVELY established this branch's work is on
-    # main — a marker survived the predates-this-incarnation veto — and only
-    # effect-survival failed.  evidence_sha comes from probe['citation']
-    # because a REJECTED verdict carries evidence_sha is None STRUCTURALLY
-    # — landing_evidence.py::_reject_verdict, "a rejected verdict carrying
-    # a sha is an invalid state".
-    return GitAuthorityVerdict(
-        outcome=GitAuthorityOutcome.landed_unconfirmed, arm=GitAuthorityArm.marker,
-        reason=reason, evidence_sha=(verdict.probe or {}).get('citation'),
-        metadata_unavailable=fetch.unavailable,
+    return _rendered_verdict(
+        verdict, arm=GitAuthorityArm.marker, fetch=fetch, site=site, full_branch=full_branch,
     )
 
 
@@ -501,15 +462,15 @@ async def _marker_arm(
     fetch: TaskMetadataResult,
     *,
     marker: str,
-    checks_enabled: bool,
+    site: str,
 ) -> GitAuthorityVerdict:
     """Judge a merge marker found on main for a deleted branch ref.
 
     Predates-this-incarnation veto (task 3103, mirroring the harness marker
     arm): when the branch was deleted and recreated under the SAME task id, a
     marker older than this incarnation's ``branch_base_sha`` is a previous
-    run's merge, so it establishes nothing about this one.  Otherwise the
-    marker is the candidate :func:`_evidence_verdict` checks.
+    run's merge, so it establishes nothing about this one.  Otherwise
+    :func:`_marker_verdict` judges the marker.
     """
     from orchestrator.merge_lane.landing_evidence import is_valid_sha_40
     branch_base_sha = fetch.metadata.get('branch_base_sha')
@@ -521,9 +482,35 @@ async def _marker_arm(
         return GitAuthorityVerdict(
             outcome=GitAuthorityOutcome.no_signal, metadata_unavailable=fetch.unavailable,
         )
-    return await _evidence_verdict(
-        git_ops, tid, full_branch, fetch,
-        candidate_sha=marker, checks_enabled=checks_enabled,
+    return await _marker_verdict(git_ops, tid, full_branch, fetch, marker=marker, site=site)
+
+
+async def _foreign_marker_arm(
+    git_ops: Any,
+    tid: str,
+    ref: str,
+    *,
+    tip: str,
+    site: str,
+) -> GitAuthorityVerdict | None:
+    """Judge a live ref outside the task namespace by the merge marker that landed its tip.
+
+    No commit can cite such a ref (the citation pattern's merge-subject slot
+    renders the ``task/`` name), so ``branch_work_landed`` would find an
+    ancestor tip unattributed.  Its own ``Merge <ref> into main`` marker
+    attributes it instead, accepted only when
+    ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_tip_landed``
+    says that marker brought THIS tip onto main: the incarnation tie that
+    stands in for the ``branch_base_sha`` veto a foreign ref cannot have.
+    ``None`` means the marker does not decide, and the caller falls through
+    to the live-ref arms (a rebased landing, or a tip moved past its marker).
+    """
+    from orchestrator.merge_lane.landing_evidence import branch_tip_landed
+    marker = await git_ops.find_merge_marker(ref, gate_on_existing_ref=False)
+    if marker is None or not await branch_tip_landed(git_ops, ref, tip, landing_sha=marker):
+        return None
+    return await _marker_verdict(
+        git_ops, tid, ref, _no_naming_task(), marker=marker, site=site,
     )
 
 
@@ -553,7 +540,7 @@ async def _ancestor_arm(
     an ancestor tip has no patch-id twin on main to fall back on, so every
     landing here would read as unattributed.  The opt-out instead returns the
     raw BRANCH TIP with ``citation_gate_skipped`` set (see
-    :func:`found_on_main_response`, Exception 1).  ``None`` means "use the
+    :func:`found_on_main_response`'s Exception).  ``None`` means "use the
     built-in default pattern" and is NOT the opt-out.
 
     Past both, the decision is :func:`_branch_work_landed_arm`'s, the same one
@@ -595,21 +582,37 @@ async def _branch_work_landed_arm(
     Both live-branch arms end here, and *arm* labels which git shape was
     observed.  The producer owns the whole decision and its normative guard order
     (``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_work_landed``);
-    this only maps its ``LandingReason`` onto a :class:`GitAuthorityOutcome`:
-    ``no_attribution`` (containment proven, nothing attributable) is
-    ``landed_unconfirmed``; ``git_error`` (the detector could not look) is
-    ``probe_failed``, never a negative; every other reject establishes no
-    landing.  The mapping stays inside the function because a module-level
-    table keyed by ``LandingReason`` would hoist the reverse import, which is
-    runtime-only for the same reason as :func:`_evidence_verdict`'s.  No
+    :func:`_rendered_verdict` maps it onto a :class:`GitAuthorityOutcome`.  No
     escalation queue is passed: ``None`` is the producer's documented
     supported shape, and this tier is a read-only probe.
     """
-    from orchestrator.merge_lane.landing_evidence import LandingReason, branch_work_landed
+    from orchestrator.merge_lane.landing_evidence import branch_work_landed
     verdict = await branch_work_landed(
         git_ops, tid, full_branch, branch_tip_sha=branch_tip_sha, metadata=fetch.metadata,
         pattern_template=pattern,
     )
+    return _rendered_verdict(verdict, arm=arm, fetch=fetch, site=site, full_branch=full_branch)
+
+
+def _rendered_verdict(
+    verdict: Any,
+    *,
+    arm: GitAuthorityArm,
+    fetch: TaskMetadataResult,
+    site: str,
+    full_branch: str,
+) -> GitAuthorityVerdict:
+    """Map a landing producer's verdict onto a :class:`GitAuthorityOutcome`, for every arm.
+
+    An accept carrying an ``evidence_sha`` is ``found_on_main``;
+    ``no_attribution`` (containment proven, nothing attributable) is
+    ``landed_unconfirmed``; ``git_error`` (the detector could not look) is
+    ``probe_failed``, never a negative; every other reject establishes no
+    landing.  The mapping stays inside a function because a module-level
+    table keyed by ``LandingReason`` would hoist the reverse import, which is
+    runtime-only (see the module docstring).
+    """
+    from orchestrator.merge_lane.landing_evidence import LandingReason
     reason = str(verdict.reason)
     if verdict.accepted and verdict.evidence_sha is not None:
         return GitAuthorityVerdict(
@@ -643,9 +646,14 @@ async def probe_landing(
 ) -> GitAuthorityVerdict:
     """Ask git whether *key*'s branch landed on main, and how confidently.
 
-    *key* is a branch name or a bare task id; the ref is derived through
-    ``canonical_queued_branch_name`` and the task id through
-    ``bare_queued_branch_id``.  Returns a VERDICT, not an MCP
+    *key* is a branch name or a bare task id, resolved against the live refs
+    through ``shared/src/shared/branch_names.py::resolve_queued_ref`` (the
+    prefixed name first, then the name as-is), the probe order the merge lane
+    uses.  When no candidate ref exists, the merge marker is searched under
+    each candidate in that order.  The task id and whether the resolved ref
+    lies in the branch-prefix namespace are both derived by
+    :class:`_RefIdentity`; a ref outside that namespace reads no task
+    metadata (:func:`_ref_task_metadata`).  Returns a VERDICT, not an MCP
     response — which is what lets a periodic writer (PRD leaf η, task 4651)
     reuse the fully-guarded decision ``merge_status`` computes and throws
     away.  It is also why ``request_id`` is not a parameter: it was only
@@ -653,7 +661,9 @@ async def probe_landing(
     :func:`found_on_main_response` removed it from this body entirely.
 
     Three arms, one per :class:`GitAuthorityArm`: a gone ref goes to the
-    marker search (:func:`_marker_arm`); a live ref not at main's tip goes to
+    marker search (:func:`_marker_arm`); a live ref not at main's tip that
+    lies outside the task namespace is first offered to
+    :func:`_foreign_marker_arm`; otherwise a live ref goes to
     :func:`_ancestor_arm` when its tip is an ancestor of main, and otherwise
     straight to :func:`_branch_work_landed_arm`.  Both live-ref arms are
     decided by
@@ -691,29 +701,37 @@ async def probe_landing(
 
     try:
         git_config = orch_config.git
-        checks_enabled = orch_config.delivered_checks.enabled
-        full_branch = canonical_queued_branch_name(key, git_config.branch_prefix)
-        tip = await git_ops.resolve_branch_sha(full_branch)
+        prefix = git_config.branch_prefix
+        found = await resolve_queued_ref(key, prefix, git_ops.resolve_branch_sha)
+        full_branch, tip = found.ref, found.sha
         main_tip = await git_ops.resolve_branch_sha(git_config.main_branch)
-        tid = bare_queued_branch_id(key, git_config.branch_prefix)
         if tip is None:
             # Branch ref gone — the canonical 4352 deleted-branch shape.
             # find_merge_marker gates on branch existence internally.
-            marker = await git_ops.find_merge_marker(full_branch)
-            if marker is None:
+            hit = await _marker_over_candidates(git_ops, key, prefix)
+            if hit is None:
                 return _verdict(GitAuthorityOutcome.no_signal)
-            fetch = await task_metadata(harness, tid, site=site)
+            full_branch, marker = hit
+            ident = _RefIdentity.of(full_branch, prefix)
+            fetch = await _ref_task_metadata(harness, ident, site=site)
             metadata_unavailable = fetch.unavailable
             return await _marker_arm(
-                git_ops, tid, full_branch, fetch,
-                marker=marker, checks_enabled=checks_enabled,
+                git_ops, ident.tid, full_branch, fetch, marker=marker, site=site,
             )
         if tip == main_tip:
             # A commit is its own ancestor, so a branch at exactly main's HEAD
             # passes is_ancestor while nothing has been merged.
             return _verdict(GitAuthorityOutcome.no_signal)
+        ident = _RefIdentity.of(full_branch, prefix)
+        tid = ident.tid
+        if not ident.in_task_namespace:
+            by_marker = await _foreign_marker_arm(
+                git_ops, tid, full_branch, tip=tip, site=site,
+            )
+            if by_marker is not None:
+                return by_marker
         tip_is_ancestor = await git_ops.is_ancestor(tip, git_config.main_branch)
-        fetch = await task_metadata(harness, tid, site=site)
+        fetch = await _ref_task_metadata(harness, ident, site=site)
         metadata_unavailable = fetch.unavailable
         if tip_is_ancestor:
             return await _ancestor_arm(

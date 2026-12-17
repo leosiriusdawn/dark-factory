@@ -30,7 +30,6 @@ from _link_heal_harness import (
     RecordingFiler,
     build_harness,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.maintenance.link_heal import HealAction, Verdict
 from fused_memory.maintenance.link_heal_executor import RunLimits
@@ -42,7 +41,7 @@ from fused_memory.maintenance.link_heal_metrics import (
 )
 from fused_memory.maintenance.link_heal_sweep import SweepSettings, run_sweep
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 GATE_SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'check_write_triage_readiness_gate.py'
 #: Gate θ's three summary bounds, copied verbatim from task 6191's metadata.before_done.args
@@ -58,9 +57,9 @@ NON_BACKLOG_BOUND = 's:would_escape_non_backlog_7d <= 0'
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
+async def harness(build_memory_service, mock_config, tmp_path):
     built = await build_harness(
-        mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
     )
     yield built
     await built.journal.close()

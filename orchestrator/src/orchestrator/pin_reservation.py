@@ -30,9 +30,7 @@ it borrows through a fairness park.
 
 A pin reservation lives only while its owner may hold parks: pending, with no
 dependency known to be unsatisfied (esc-6040-7 D1/D2).  Park GC expires it on
-the tick the owner leaves that state, with an owner-state reason.  When the pin
-phase releases one, the owner completes the fairness parks its skips earned
-only if it is still a dispatch candidate.
+the tick the owner leaves that state, with an owner-state reason.
 
 This module holds the vocabulary and policy only — rank, source, blocker
 naming, release reasons, the ``pin_blocked`` cadence — and imports nothing
@@ -117,7 +115,7 @@ def priority_payload(
 
 
 class ReservationSource(StrEnum):
-    """Why a park exists: an operator pin, or the automatic fairness machinery.
+    """Why a park exists: an operator pin, or a tier-ranked park (reserve_now and the like).
 
     Carried as ``data.source`` on every ``reservation_*`` event.  It is DERIVED
     from the park's rank, never stored beside it, so it cannot disagree with
@@ -152,10 +150,20 @@ def rank_payload(rank: int) -> dict[str, str | int]:
 
 
 class BlockerKind(StrEnum):
-    """How a module refuses a requester: a live holder, or an active park."""
+    """How a module refuses a requester: a writer holding it, a sealed holder, or an active park.
+
+    HELD is a key held by a writer.  SEALED is a key held by a sealed attempt
+    the requester is not built on (plans/start-on-queued-work-prd.md section 5.1).
+    """
 
     HELD = 'held'
+    SEALED = 'sealed'
     PARKED = 'parked'
+
+    @property
+    def holds(self) -> bool:
+        """Whether the blocker's owner holds the key, rather than reserving it by a park."""
+        return self is not BlockerKind.PARKED
 
 
 @dataclass(frozen=True, order=True)

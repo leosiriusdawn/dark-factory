@@ -72,6 +72,15 @@ class DrainRequest:
         """What makes two reads the same request: one sweep, one request time."""
         return (self.requested_ts, self.sweep_pid)
 
+    @property
+    def holder(self) -> str:
+        """Who holds the admission halt this request asks for: the sweep's pid
+        and the incarnation it targets (task 6451). Display text; nothing parses it."""
+        return (
+            f'restart sweep pid {self.sweep_pid} '
+            f'(unit {self.unit}, invocation {self.invocation_id})'
+        )
+
 
 @dataclass(frozen=True)
 class MalformedDrainRequest:
@@ -351,10 +360,11 @@ class AdmissionPort(Protocol):
 
     ``snapshot()`` must carry ``depth`` and the lane's ``restart_drain`` view
     (``admission_halted``, ``verifies_in_flight``); a key it lacks reads as
-    not halted, nothing in flight.
+    not halted, nothing in flight. ``halt_admission`` takes the halt's
+    *holder* as display text, so the lane can say who holds it.
     """
 
-    def halt_admission(self, reason: str) -> None: ...
+    def halt_admission(self, reason: str, *, holder: str | None = None) -> None: ...
 
     def resume_admission(self) -> None: ...
 
@@ -443,7 +453,9 @@ def _steer(
     claims a halt the lane does not hold.
     """
     if honoured is not None:
-        lane.halt_admission(f'fleet restart drain requested_ts={honoured.requested_ts}')
+        lane.halt_admission(
+            f'fleet restart drain requested_ts={honoured.requested_ts}', holder=honoured.holder,
+        )
     else:
         lane.resume_admission()
     snapshot = lane.snapshot()

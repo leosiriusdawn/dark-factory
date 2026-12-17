@@ -32,11 +32,15 @@ from pathlib import Path
 
 import pytest
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
+
+pytestmark = pytest.mark.medium
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TwoProjectMcpSession
@@ -212,7 +216,7 @@ _KNOWN_PROJECTS = {'dep_proj', _UPSTREAM_PROJECT}
 # Fixtures and helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def build_harness(tmp_path: Path) -> tuple[Harness, TwoProjectMcpSession]:
+def build_harness(schedulers: Schedulers, tmp_path: Path) -> tuple[Harness, TwoProjectMcpSession]:
     """Build a Harness wired with a real EscalationQueue and a TwoProjectMcpSession.
 
     Injection points:
@@ -222,6 +226,7 @@ def build_harness(tmp_path: Path) -> tuple[Harness, TwoProjectMcpSession]:
     config = OrchestratorConfig(project_root=tmp_path)
     session = TwoProjectMcpSession(known_projects=_KNOWN_PROJECTS)
     harness = Harness(config)
+    schedulers.own(harness.scheduler)
     # Inject our in-process session into the scheduler dispatch seam.
     harness.scheduler._mcp_session = session
     # Wire a real EscalationQueue so escalations can be filed and read back.
@@ -389,7 +394,7 @@ class TestHeadlineSequencing:
 
     @pytest.mark.asyncio
     async def test_dependent_dispatched_only_tick_after_upstream_done(
-        self, tmp_path: Path
+        self, schedulers: Schedulers, tmp_path: Path
     ) -> None:
         """Dependent task T dispatches only on the tick AFTER upstream N → done.
 
@@ -397,7 +402,7 @@ class TestHeadlineSequencing:
         set N='done'.
         Tick B: acquire_next returns a TaskAssignment with task_id == T.
         """
-        harness, session = build_harness(tmp_path)
+        harness, session = build_harness(schedulers, tmp_path)
         upstream_task_id = '5'
         dep_string = f'{_UPSTREAM_PROJECT}:{upstream_task_id}'
 
@@ -444,10 +449,10 @@ class TestCancelledUpstreamEscalation:
 
     @pytest.mark.asyncio
     async def test_cancelled_upstream_escalates_not_dispatched(
-        self, tmp_path: Path
+        self, schedulers: Schedulers, tmp_path: Path
     ) -> None:
         """Cancelled external dep → T not dispatched, L1 filed, task blocked."""
-        harness, session = build_harness(tmp_path)
+        harness, session = build_harness(schedulers, tmp_path)
         upstream_task_id = '7'
         dep_string = f'{_UPSTREAM_PROJECT}:{upstream_task_id}'
 
@@ -508,10 +513,10 @@ class TestUnknownDepGraceThenEscalate:
         ('unknown_task',    f'{_UPSTREAM_PROJECT}:999999'),
     ])
     async def test_unknown_dep_grace_then_escalate(
-        self, tmp_path: Path, scenario: str, dep_string: str
+        self, schedulers: Schedulers, tmp_path: Path, scenario: str, dep_string: str
     ) -> None:
         """Grace ticks elapse silently; escalation fires on tick == threshold."""
-        harness, session = build_harness(tmp_path)
+        harness, session = build_harness(schedulers, tmp_path)
         threshold = harness.config.max_external_dep_unresolved_cycles
 
         register_pending_dependent_task(session, 'T', external_deps=[dep_string])
@@ -562,10 +567,10 @@ class TestOneExternalCallPerTick:
 
     @pytest.mark.asyncio
     async def test_one_external_call_per_tick_regardless_of_fanout(
-        self, tmp_path: Path
+        self, schedulers: Schedulers, tmp_path: Path
     ) -> None:
         """One get_external_statuses call covers all five distinct deps in one tick."""
-        harness, session = build_harness(tmp_path)
+        harness, session = build_harness(schedulers, tmp_path)
 
         # Set up upstream statuses: 3 real, 1 pending, 1 unknown (absent).
         set_upstream_status(session, '1', 'done')
@@ -645,10 +650,10 @@ class TestTransientResolverError:
 
     @pytest.mark.asyncio
     async def test_transient_resolver_error_waits_no_counter_then_retries(
-        self, tmp_path: Path
+        self, schedulers: Schedulers, tmp_path: Path
     ) -> None:
         """Transient resolver error: no dispatch, no counter, no escalation; retry dispatches."""
-        harness, session = build_harness(tmp_path)
+        harness, session = build_harness(schedulers, tmp_path)
         upstream_task_id = '42'
         dep_string = f'{_UPSTREAM_PROJECT}:{upstream_task_id}'
 
@@ -716,12 +721,12 @@ class TestMalformedExternalResult:
 
     @pytest.mark.asyncio
     async def test_malformed_resolver_fails_safe_and_recovers(
-        self, tmp_path: Path, caplog
+        self, schedulers: Schedulers, tmp_path: Path, caplog
     ) -> None:
         """Non-dict resolver: fail-safe wait + WARNING + escalation-blocked + recovery dispatch."""
         import logging
 
-        harness, session = build_harness(tmp_path)
+        harness, session = build_harness(schedulers, tmp_path)
         # Inject a recording event store so we can assert ABSENCE of gate_held events.
         rec = _RecordingEventStore()
         harness.scheduler.event_store = rec  # type: ignore[assignment]

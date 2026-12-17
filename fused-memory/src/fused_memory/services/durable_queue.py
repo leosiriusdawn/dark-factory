@@ -7,6 +7,14 @@ A failure an injected :class:`ParkPolicy` names (one that clears only when a
 human acts, such as exhausted provider credits) PARKS its write instead of
 dead-lettering it: the row waits at status ``parked`` and is re-probed, and the
 first parked write that lands releases every other.
+
+A due write of a group another process holds is DEFERRED instead: left
+unclaimed, or returned to the queue when it loses the race at the identity
+lock, holding no slot and spending no attempt (services/foreign_hold_deferrals.py).
+
+start() stamps the folder's ``queue_meta`` table with the process that serves
+it (services/queue_served_stamp.py), which :meth:`DurableWriteQueue.served`
+reads back.
 """
 
 from __future__ import annotations
@@ -21,7 +29,7 @@ import time
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -35,6 +43,10 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 from shared.write_queue_statuses import CLAIMABLE
 
+from fused_memory.attempt_budget import AttemptBudgetOverrun, AttemptBudgetPolicy
+from fused_memory.backends.identity_lock import ForeignHoldDeferred
+from fused_memory.services.foreign_hold_deferrals import ForeignHoldDeferrals, ForeignHoldGate
+from fused_memory.services.queue_served_stamp import SERVED_BY_KEY, ServedStamp
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueueDecodeError,
@@ -51,6 +63,9 @@ logger = logging.getLogger(__name__)
 # keeping this well below 999 leaves headroom for the trailing group_id
 # placeholder and ensures correctness across all SQLite versions.
 _DELETE_DEAD_BATCH_SIZE = 500
+
+#: Every worker task's asyncio name starts with this, then its group id.
+WORKER_TASK_NAME_PREFIX = 'dq-worker-'
 
 # Exception class names (matched by walking type(exc).__mro__, so subclasses
 # match too) treated as transient and granted the extended
@@ -99,6 +114,9 @@ _DELETE_DEAD_BATCH_SIZE = 500
 # SDK's APITimeoutError once its bounded attempts run out, rather than as
 # await_within's TimeoutError. Its MRO matches no other name here, so this
 # entry is what keeps that stall class's extended budget.
+#
+# 'EmbedderWidthUnverified' (task 6800, PRD D11): a Graphiti write refused
+# while the width guard's probe is unverified is retried, not dead-lettered.
 DEFAULT_TRANSIENT_ERROR_NAMES = frozenset({
     'TimeoutError',
     'ConnectionError',
@@ -106,6 +124,7 @@ DEFAULT_TRANSIENT_ERROR_NAMES = frozenset({
     'ServerDisconnectedError',
     'OperationalError',
     'APITimeoutError',
+    'EmbedderWidthUnverified',
 })
 
 # -- Schema ------------------------------------------------------------------
@@ -125,10 +144,13 @@ CREATE TABLE IF NOT EXISTS write_queue (
     completed_at REAL,
     error       TEXT,
     -- executed (task 4116): did a backend write for this item land, in any
-    -- attempt; domain on DurableWriteQueue.get_dead_items. Bare NULLable and
-    -- LAST on purpose: ALTER can only append (see QueueItem), and a DEFAULT
-    -- would backfill legacy rows with a false "never landed".
-    executed    INTEGER
+    -- attempt; domain on DurableWriteQueue.get_dead_items. Bare NULLable on
+    -- purpose: a DEFAULT would backfill legacy rows with a false "never
+    -- landed". New columns go LAST: ALTER can only append (see QueueItem).
+    executed    INTEGER,
+    -- budget_overruns (task 12974): how many attempts the queue's own budget
+    -- cancelled; each doubles the next attempt's budget.
+    budget_overruns INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -136,6 +158,8 @@ _CREATE_INDEX = """\
 CREATE INDEX IF NOT EXISTS idx_wq_status_group
     ON write_queue (status, group_id, next_retry_at);
 """
+
+_CREATE_META = 'CREATE TABLE IF NOT EXISTS queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
 
 
 # -- Data class ---------------------------------------------------------------
@@ -149,7 +173,7 @@ class QueueItem:
     __slots__ = (
         'id', 'group_id', 'operation', 'payload', 'callback_type',
         'status', 'attempts', 'max_attempts', 'next_retry_at',
-        'created_at', 'completed_at', 'error', 'executed',
+        'created_at', 'completed_at', 'error', 'executed', 'budget_overruns',
     )
 
     def __init__(self, row: aiosqlite.Row | tuple):
@@ -157,7 +181,7 @@ class QueueItem:
             self.id, self.group_id, self.operation, self.payload,
             self.callback_type, self.status, self.attempts, self.max_attempts,
             self.next_retry_at, self.created_at, self.completed_at, self.error,
-            self.executed,
+            self.executed, self.budget_overruns,
         ) = row
 
 
@@ -183,13 +207,46 @@ CallbackFn = Callable[[QueuedWrite, Any], Coroutine[Any, Any, None]]
 TerminalHookFn = Callable[[str, str, str | None], Coroutine[Any, Any, None]]
 
 
+# Prefix applied to the reported error when an item dead-letters after a
+# backend write for it LANDED, in this attempt or an earlier one — i.e. the
+# registered callback (or the completion commit) is what kept failing, not the
+# backend write. 'dead' alone means only "the queue exhausted its attempts"; it
+# does NOT imply the write never happened, and blind-replaying such an item
+# DUPLICATES it. Reported so the two cases are separable in whatever the hook
+# writes them to. The fact itself is the row's `executed` column, reported by
+# DurableWriteQueue.get_dead_items.
+POST_EXECUTE_DEAD_PREFIX = (
+    'post-execute failure (the backend write LANDED; do not blind-replay): '
+)
+
+
+@dataclass(frozen=True)
+class WriteFailure:
+    """One failed attempt's exception, and the one home of the queue's error
+    text: consumers read ``error_class`` rather than parsing the text back."""
+
+    error_class: str
+    message: str
+
+    @classmethod
+    def from_exception(cls, exc: BaseException) -> WriteFailure:
+        return cls(type(exc).__name__, str(exc))
+
+    @property
+    def text(self) -> str:
+        return f'{self.error_class}: {self.message}'
+
+    def reported(self, *, post_execute: bool) -> str:
+        return f'{POST_EXECUTE_DEAD_PREFIX}{self.text}' if post_execute else self.text
+
+
 @dataclass(frozen=True)
 class DeadLetterEvent:
     """Everything an operator alarm needs about one permanently-abandoned write.
 
-    A frozen dataclass rather than positional hook arguments: the event has
-    eight fields with no natural order, and a consumer that had to remember
-    which position held ``operation`` versus ``group_id`` would be a meaningful
+    A frozen dataclass rather than positional hook arguments: the event's
+    fields have no natural order, and a consumer that had to remember which
+    position held ``operation`` versus ``group_id`` would be a meaningful
     string in disguise (structured data, not positional convention). Frozen
     because the hook runs after the item's state is already committed — there
     is nothing a consumer could usefully mutate, and a mutation would only
@@ -201,9 +258,11 @@ class DeadLetterEvent:
 
     ``post_execute`` is the structured form of ``POST_EXECUTE_DEAD_PREFIX``:
     True means the backend write LANDED and only the post-execute work kept
-    failing, so a blind replay DUPLICATES it. The prefix is still applied to
-    ``error`` — nothing about the journal contract changes — but a consumer
-    branching on remediation should read this flag rather than re-parse it.
+    failing, so a blind replay DUPLICATES it. ``failure.error_class`` is the
+    structured exception class. ``error`` is derived from the two: the
+    reported text, prefix included, exactly as the journal records it. A
+    consumer branching on remediation or class reads the structured fields
+    rather than parsing ``error``.
 
     ``operation`` is the row's raw string, which an undecodable row may not
     hold as a ``QueueOperation``. ``value`` is the decoded write, or ``None``
@@ -215,11 +274,15 @@ class DeadLetterEvent:
     group_id: str
     operation: str
     attempts: int
-    error: str | None
+    failure: WriteFailure
     write_op_id: str | None
     value: QueuedWrite | None
     raw_payload: str
     post_execute: bool
+
+    @property
+    def error(self) -> str:
+        return self.failure.reported(post_execute=self.post_execute)
 
 
 # (event) -> None. Invoked once per item that reaches 'dead', and never on
@@ -269,18 +332,6 @@ class ParkPolicy(Protocol):
     async def on_cleared(self) -> None: ...
 
 
-# Prefix applied to the reported error when an item dead-letters after a
-# backend write for it LANDED, in this attempt or an earlier one — i.e. the
-# registered callback (or the completion commit) is what kept failing, not the
-# backend write. 'dead' alone means only "the queue exhausted its attempts"; it
-# does NOT imply the write never happened, and blind-replaying such an item
-# DUPLICATES it. Reported so the two cases are separable in whatever the hook
-# writes them to. The fact itself is the row's `executed` column, reported by
-# DurableWriteQueue.get_dead_items.
-POST_EXECUTE_DEAD_PREFIX = (
-    'post-execute failure (the backend write LANDED; do not blind-replay): '
-)
-
 _CLAIMABLE_SQL = 'status IN ({})'.format(', '.join(f"'{s}'" for s in CLAIMABLE))
 
 @dataclass(frozen=True)
@@ -320,6 +371,20 @@ def release_attempt_budget() -> None:
     attempt.timeout.reschedule(None)
 
 
+class _NoClaim(Enum):
+    """Why a worker's claim took no row."""
+
+    NOTHING_DUE = 'nothing_due'
+    FOREIGN_HELD = 'foreign_held'
+
+
+class _Processed(Enum):
+    """Whether a claimed write was deferred at the identity lock by another process's hold."""
+
+    DEFERRED = 'deferred'
+    NOT_DEFERRED = 'not_deferred'
+
+
 class DurableWriteQueue:
     """SQLite WAL-backed write queue with per-group workers and global semaphore.
 
@@ -337,15 +402,18 @@ class DurableWriteQueue:
         retry_base_seconds: float = 5.0,
         retry_max_delay_seconds: float = 300.0,
         write_timeout_seconds: float = 120.0,
+        write_timeout_max_seconds: float | None = None,
         transient_max_attempts: int | None = None,
         transient_error_names: Iterable[str] | None = None,
         on_terminal: TerminalHookFn | None = None,
         on_dead_letter: DeadLetterHookFn | None = None,
         park_policy: ParkPolicy | None = None,
+        foreign_hold_gate: ForeignHoldGate | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self._data_dir = Path(data_dir)
         self._clock = clock
+        self._deferrals = ForeignHoldDeferrals(foreign_hold_gate, clock=clock)
         self._execute_write = execute_write
         self._on_terminal = on_terminal
         self._on_dead_letter = on_dead_letter
@@ -354,7 +422,13 @@ class DurableWriteQueue:
         self._max_attempts = max_attempts
         self._retry_base_seconds = retry_base_seconds
         self._retry_max_delay_seconds = retry_max_delay_seconds
-        self._write_timeout_seconds = write_timeout_seconds
+        self._attempt_budget = AttemptBudgetPolicy(
+            base_s=write_timeout_seconds,
+            max_s=(
+                write_timeout_max_seconds if write_timeout_max_seconds is not None
+                else write_timeout_seconds
+            ),
+        )
         self._transient_max_attempts = (
             transient_max_attempts if transient_max_attempts is not None
             else max(max_attempts, 12)
@@ -372,12 +446,14 @@ class DurableWriteQueue:
         self._worker_tasks: dict[str, list[asyncio.Task]] = {}
         # item id -> (group_id, instant the item was handed to execute_write)
         self._executing_started_at: dict[int, tuple[str, datetime]] = {}
+        self._started = False
+        self._start_lock = asyncio.Lock()
         self._closed = False
 
     # -- lifecycle ------------------------------------------------------------
 
     async def initialize(self) -> None:
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self._data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self._data_dir / 'write_queue.db'
         conn = await connect_daemon(str(db_path))
         conn.row_factory = aiosqlite.Row
@@ -388,14 +464,56 @@ class DurableWriteQueue:
         # that might reference it.
         async with self._access.write() as db:
             await db.execute(_CREATE_TABLE)
+            await db.execute(_CREATE_META)
         await self._migrate()
         async with self._access.write() as db:
             await db.execute(_CREATE_INDEX)
-        # Recover any items left in_flight from a previous crash
-        await self._recover_in_flight()
-        # Spin up workers for groups that have pending work
-        await self._start_workers_for_pending_groups()
         logger.info('DurableWriteQueue initialized at %s', db_path)
+
+    async def start(self) -> None:
+        """Write the served stamp, then recover in_flight rows to pending and start workers; idempotent.
+
+        Only the first, real start stamps: the stamp names this process, the
+        folder's realpath and the clock's instant, and a failure to capture it
+        raises.  It is the one call that flips in_flight rows to pending (INV-6: a row's status
+        matches its liveness, so it is reset only under the process that will
+        run it) and starts workers.  Before it, enqueue, enqueue_batch and
+        replay_dead only persist and return ids.  Concurrent calls serialize,
+        so recovery never runs after a worker has claimed a row.
+        """
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError('DurableWriteQueue.start() after close()')
+            if self._access is None:
+                raise RuntimeError(
+                    'DurableWriteQueue.start() requires initialize(): the queue store is not open'
+                )
+            if self._started:
+                return
+            stamp = await asyncio.to_thread(
+                ServedStamp.capture, self._data_dir,
+                served_at=datetime.fromtimestamp(self._clock(), UTC),
+            )
+            async with self._require_access().write() as db:
+                await db.execute(
+                    'INSERT INTO queue_meta (key, value) VALUES (?, ?) '
+                    'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+                    (SERVED_BY_KEY, stamp.to_json()),
+                )
+            await self._recover_in_flight()
+            self._started = True
+            await self._start_workers_for_pending_groups()
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    async def served(self) -> ServedStamp | None:
+        """The stamp of the last process that started this folder's queue, or None; needs initialize(), not start()."""
+        row = await self._require_access().read_one(
+            'SELECT value FROM queue_meta WHERE key = ?', (SERVED_BY_KEY,),
+        )
+        return None if row is None else ServedStamp.from_json(row[0])
 
     async def _migrate(self) -> None:
         """Add columns that post-date a DB's creation.
@@ -405,8 +523,13 @@ class DurableWriteQueue:
         """
         async with self._require_access().write() as db:
             added = await add_column_if_missing(db, 'write_queue', 'executed', 'INTEGER')
+            overruns_added = await add_column_if_missing(
+                db, 'write_queue', 'budget_overruns', 'INTEGER NOT NULL DEFAULT 0',
+            )
         if added:
             logger.info('DurableWriteQueue: migrated write_queue — added executed column')
+        if overruns_added:
+            logger.info('DurableWriteQueue: migrated write_queue — added budget_overruns column')
 
     async def close(self) -> None:
         self._closed = True
@@ -421,7 +544,7 @@ class DurableWriteQueue:
         self._worker_tasks.clear()
         # Workers first: one cancelled inside a write unit rolls that unit
         # back, so a half-claimed item stays pending, and one cancelled
-        # mid-execute leaves its item in_flight for _recover_in_flight.
+        # mid-execute leaves its item in_flight for the next start().
         if self._access is not None:
             await self._access.close()
             self._access = None
@@ -504,7 +627,7 @@ class DurableWriteQueue:
 
     def _ensure_workers(self, group_id: str) -> None:
         """Spawn workers for group_id if not already running."""
-        if self._closed:
+        if self._closed or not self._started:
             return
         if group_id not in self._group_events:
             self._group_events[group_id] = asyncio.Event()
@@ -516,7 +639,7 @@ class DurableWriteQueue:
         needed = self._workers_per_group - len(alive)
         for _ in range(needed):
             task = asyncio.create_task(
-                self._worker_loop(group_id), name=f'dq-worker-{group_id}'
+                self._worker_loop(group_id), name=f'{WORKER_TASK_NAME_PREFIX}{group_id}'
             )
             alive.append(task)
         self._worker_tasks[group_id] = alive
@@ -527,21 +650,35 @@ class DurableWriteQueue:
             ev.set()
 
     async def _worker_loop(self, group_id: str) -> None:
+        """Claim and process the group's due writes until the queue closes.
+
+        A foreign-hold deferral ends only once a claimed write of the group is
+        processed without being deferred at the identity lock.  A write that is
+        deferred there is not due for a window, so nothing-due leaves it open.
+        """
         event = self._group_events[group_id]
         while not self._closed:
-            item = await self._claim_next(group_id)
-            if item is None:
+            claimed = await self._claim_next(group_id)
+            if claimed is _NoClaim.FOREIGN_HELD:
+                # Holding no slot and spending no attempt (PRD γ D3).
+                await self._deferrals.held(group_id)
+                await asyncio.sleep(self._deferrals.poll_seconds)
+            elif claimed is _NoClaim.NOTHING_DUE:
                 event.clear()
                 # Short poll interval so retries with backoff are picked up promptly
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(event.wait(), timeout=0.5)
-                continue
-            await self._process_item(item)
+            elif await self._process_item(claimed) is _Processed.DEFERRED:
+                await self._deferrals.deferred_at_lock(group_id)
+            else:
+                self._deferrals.released(group_id)
 
-    async def _claim_next(self, group_id: str) -> QueueItem | None:
-        """Claim the next pending/retry item for this group.
+    async def _claim_next(self, group_id: str) -> QueueItem | _NoClaim:
+        """Claim the next due pending/retry/parked item for this group.
 
-        Uses a per-group asyncio.Lock so only one worker claims at a time.
+        Uses a per-group asyncio.Lock so only one worker claims at a time.  A
+        due item of a group another process holds stays unclaimed: the gate is
+        asked only once a row is due, so an idle group is never deferred.
         """
         lock = self._group_locks[group_id]
         async with lock:
@@ -555,7 +692,9 @@ class DurableWriteQueue:
                     (group_id, now),
                 ))
                 if not rows:
-                    return None
+                    return _NoClaim.NOTHING_DUE
+                if self._deferrals.claim_blocked(group_id):
+                    return _NoClaim.FOREIGN_HELD
                 item = QueueItem(tuple(rows[0]))
                 await db.execute(
                     "UPDATE write_queue SET status = 'in_flight' WHERE id = ?",
@@ -563,11 +702,13 @@ class DurableWriteQueue:
                 )
             return item
 
-    async def _process_item(self, item: QueueItem) -> None:
-        """Execute the write, handle success/failure.
+    async def _process_item(self, item: QueueItem) -> _Processed:
+        """Execute the write, handle success/failure, and say whether it was deferred.
 
-        The write budget bounds the attempt until its backend write lands
-        (``release_attempt_budget``), never the post-landing tail.
+        The attempt budget bounds the attempt until its backend write lands
+        (``release_attempt_budget``), never the post-landing tail. It doubles
+        with each earlier overrun of the item, up to the queue's cap
+        (``_execute_within_budget``).
 
         Callbacks run *before* marking completed so that a callback
         failure triggers retry instead of being silently lost.
@@ -580,8 +721,13 @@ class DurableWriteQueue:
         lands reaches ``_release_parked``, which frees every other parked
         row. All of them share the same discipline: none can send a settled
         item back through ``_handle_failure``.
+
+        A write deferred at the identity lock (``ForeignHoldDeferred``) is
+        neither: ``_defer`` returns it to the queue, no hook runs, and the
+        result is ``_Processed.DEFERRED``.
         """
-        terminal: tuple[str, str | None] | None = None
+        completed = False
+        failure: WriteFailure | None = None
         parked: ParkedWriteEvent | None = None
         landed_after_park = False
         value: QueuedWrite | None = None
@@ -603,14 +749,7 @@ class DurableWriteQueue:
                     item.callback_type, value, row_id=item.id, raw_payload=item.payload,
                 )
                 with self._executing(item):
-                    async with asyncio.timeout(self._write_timeout_seconds) as budget:
-                        token = _ATTEMPT_BUDGET.set(
-                            _AttemptBudget(owner=asyncio.current_task(), timeout=budget)
-                        )
-                        try:
-                            result = await self._execute_write(value)
-                        finally:
-                            _ATTEMPT_BUDGET.reset(token)
+                    result = await self._execute_within_budget(item, value)
                 # The backend write LANDED. Anything that fails below is a
                 # post-execute failure, which is a materially different fact
                 # for anyone deciding whether a dead item is safe to replay.
@@ -622,12 +761,15 @@ class DurableWriteQueue:
                 if callback is not None and callback in self._callbacks:
                     await self._callbacks[callback](value, result)
                 await self._mark_completed(item)
-                terminal = ('completed', None)
+                completed = True
                 landed_after_park = item.status == 'parked'
+            except ForeignHoldDeferred as exc:
+                await self._defer(item, exc)
+                return _Processed.DEFERRED
             except Exception as exc:
                 decision = self._park_decision(exc, executed=executed)
                 if decision is None:
-                    terminal = await self._handle_failure(item, exc, executed=executed)
+                    failure = await self._handle_failure(item, exc, executed=executed)
                 else:
                     parked = await self._park(item, exc, decision)
 
@@ -635,18 +777,43 @@ class DurableWriteQueue:
             await self._notify_parked(parked)
         if landed_after_park:
             await self._release_parked(item)
-        if terminal is not None:
-            status, error = terminal
-            if status == 'dead' and executed:
-                error = f'{POST_EXECUTE_DEAD_PREFIX}{error}'
-            await self._notify_terminal(item.id, write_op_id, status, error)
-            if status == 'dead':
-                # AFTER the journal write-back, deliberately: the durable audit
-                # trail must land before the best-effort alarm gets a chance to
-                # misbehave.
-                await self._notify_dead_letter(
-                    item, value, write_op_id, error, post_execute=executed
+        if completed:
+            await self._notify_terminal(item.id, write_op_id, 'completed', None)
+        elif failure is not None:
+            await self._notify_terminal(
+                item.id, write_op_id, 'dead', failure.reported(post_execute=executed)
+            )
+            # AFTER the journal write-back, deliberately: the durable audit
+            # trail must land before the best-effort alarm gets a chance to
+            # misbehave.
+            await self._notify_dead_letter(
+                item, value, write_op_id, failure, post_execute=executed
+            )
+        return _Processed.NOT_DEFERRED
+
+    async def _execute_within_budget(self, item: QueueItem, value: QueuedWrite) -> Any:
+        """Run the write under this attempt's budget; its expiry is an AttemptBudgetOverrun.
+
+        A TimeoutError the write raises itself, such as a backend's own
+        budget, is passed through unchanged: only the queue's budget overruns.
+        """
+        budget_s = self._attempt_budget.budget_for(item.budget_overruns)
+        try:
+            async with asyncio.timeout(budget_s) as budget:
+                token = _ATTEMPT_BUDGET.set(
+                    _AttemptBudget(owner=asyncio.current_task(), timeout=budget)
                 )
+                try:
+                    return await self._execute_write(value)
+                finally:
+                    _ATTEMPT_BUDGET.reset(token)
+        except TimeoutError as exc:
+            if not budget.expired():
+                raise
+            raise AttemptBudgetOverrun(
+                item_id=item.id, operation=item.operation,
+                group_id=item.group_id, budget_s=budget_s,
+            ) from exc
 
     @contextlib.contextmanager
     def _executing(self, item: QueueItem) -> Iterator[None]:
@@ -689,9 +856,10 @@ class DurableWriteQueue:
         in a pool shared across every group.
 
         A raising hook is logged and swallowed. A value with no
-        ``write_op_id`` (``replay_from_store``, ``mem0_classify_and_add``) or a
-        row that could not be decoded is skipped silently: there is nothing to
-        join back to.
+        ``write_op_id`` (``replay_from_store``, or a ``mem0_classify_and_add``
+        row enqueued before each extracted fact carried its own id) or a row
+        that could not be decoded is skipped silently: there is nothing to join
+        back to.
         """
         if self._on_terminal is None or not write_op_id:
             return
@@ -735,7 +903,7 @@ class DurableWriteQueue:
         item: QueueItem,
         value: QueuedWrite | None,
         write_op_id: str | None,
-        error: str | None,
+        failure: WriteFailure,
         *,
         post_execute: bool,
     ) -> None:
@@ -750,9 +918,10 @@ class DurableWriteQueue:
         That guard is right for the journal write-back, which has nothing to
         join an outcome back to without a key. It is wrong for an alarm, which
         needs no join key at all — and inheriting it would silently exempt
-        every ``mem0_classify_and_add`` (one per extracted fact per episode)
-        and every ``replay_from_store`` from the only push signal they have.
-        Those deaths currently reach nothing but a WARNING log.
+        every ``replay_from_store`` and every legacy ``mem0_classify_and_add``
+        row (one enqueued before each extracted fact carried its own
+        ``_write_op_id``) from the only push signal they have, leaving their
+        deaths to a WARNING log.
 
         A raising hook is logged and swallowed. Unlike the journal write-back,
         a raise here would not merely lose one record: it escapes
@@ -768,11 +937,10 @@ class DurableWriteQueue:
             operation=item.operation,
             # The committed count: _handle_failure wrote item.attempts + 1.
             attempts=item.attempts + 1,
-            error=error,
+            failure=failure,
             write_op_id=write_op_id,
             value=value,
             raw_payload=item.payload,
-            # Structured, so the consumer never re-parses POST_EXECUTE_DEAD_PREFIX.
             post_execute=post_execute,
         )
         try:
@@ -860,6 +1028,21 @@ class DurableWriteQueue:
                 (self._clock(), item.id),
             )
 
+    async def _defer(self, item: QueueItem, exc: ForeignHoldDeferred) -> None:
+        """Return *item* to the status it was claimed from, claimable again after
+        the deferral's window; attempts, error, executed and budget_overruns
+        are left as they were, since the write was not attempted."""
+        async with self._require_access().write() as db:
+            await db.execute(
+                'UPDATE write_queue SET status = ?, next_retry_at = ? WHERE id = ?',
+                (item.status, self._clock() + exc.window_s, item.id),
+            )
+        logger.info(
+            'Item %d (%s, group_id=%s) deferred: another process holds the group; '
+            're-claim in %.3fs, attempts unchanged at %d',
+            item.id, item.operation, item.group_id, exc.window_s, item.attempts,
+        )
+
     def _is_transient(self, exc: BaseException) -> bool:
         """Whether *exc* (or any class in its MRO) is a known-transient error
         that should receive the extended ``transient_max_attempts`` retry
@@ -907,7 +1090,7 @@ class DurableWriteQueue:
         rows parked for different reasons pull each other onto the latest
         park's horizon, because a row does not record which reason parked it."""
         reason = decision.reason
-        error_msg = f'parked ({reason}): {type(exc).__name__}: {exc}'
+        error_msg = f'parked ({reason}): {WriteFailure.from_exception(exc).text}'
         now = self._clock()
         if decision.retry_at is not None:
             horizon = max(decision.retry_at, now)
@@ -937,12 +1120,12 @@ class DurableWriteQueue:
 
     async def _handle_failure(
         self, item: QueueItem, exc: Exception, *, executed: bool
-    ) -> tuple[str, str | None] | None:
+    ) -> WriteFailure | None:
         """Dead-letter or schedule a retry.
 
-        Returns ``('dead', error_msg)`` when the item reached its terminal
-        dead state, or ``None`` when it was merely rescheduled — the caller
-        uses that to decide whether to fire the terminal hook.
+        Returns the ``WriteFailure`` when the item reached its terminal dead
+        state, or ``None`` when it was merely rescheduled — the caller uses
+        that to decide whether to fire the terminal hooks.
 
         *executed* (a backend write for this item has landed) is recorded in
         the same commit, because ``_mark_executed`` is best-effort. The CASE
@@ -950,15 +1133,17 @@ class DurableWriteQueue:
         column as it was, so a legacy NULL stays unknown.
         """
         new_attempts = item.attempts + 1
-        error_msg = f'{type(exc).__name__}: {exc}'
+        overran = isinstance(exc, AttemptBudgetOverrun)
+        failure = WriteFailure.from_exception(exc)
         classification, limit = self._classify_failure(item, exc)
         died = new_attempts >= limit
         async with self._require_access().write() as db:
             if died:
                 await db.execute(
                     "UPDATE write_queue SET status = 'dead', attempts = ?, error = ?, "
-                    "executed = CASE WHEN ? THEN 1 ELSE executed END WHERE id = ?",
-                    (new_attempts, error_msg, executed, item.id),
+                    "executed = CASE WHEN ? THEN 1 ELSE executed END, "
+                    "budget_overruns = budget_overruns + ? WHERE id = ?",
+                    (new_attempts, failure.text, executed, int(overran), item.id),
                 )
                 # operation / group_id / classification are what a triager needs
                 # first, and the log line is all that survives once the queue row is
@@ -967,7 +1152,7 @@ class DurableWriteQueue:
                 logger.warning(
                     'Item %d (%s, group_id=%s) dead-lettered after %d attempts [%s]: %s',
                     item.id, item.operation, item.group_id, new_attempts,
-                    classification, error_msg,
+                    classification, failure.text,
                 )
             else:
                 delay = min(
@@ -979,8 +1164,9 @@ class DurableWriteQueue:
                 await db.execute(
                     "UPDATE write_queue SET status = 'retry', attempts = ?, "
                     "next_retry_at = ?, error = ?, "
-                    "executed = CASE WHEN ? THEN 1 ELSE executed END WHERE id = ?",
-                    (new_attempts, next_retry, error_msg, executed, item.id),
+                    "executed = CASE WHEN ? THEN 1 ELSE executed END, "
+                    "budget_overruns = budget_overruns + ? WHERE id = ?",
+                    (new_attempts, next_retry, failure.text, executed, int(overran), item.id),
                 )
                 # Kept symmetrical with the dead-letter line above so a retry storm
                 # is attributable to an operation and a project without a second
@@ -988,9 +1174,9 @@ class DurableWriteQueue:
                 logger.info(
                     'Item %d (%s, group_id=%s) retry %d/%d in %.1fs [%s]: %s',
                     item.id, item.operation, item.group_id, new_attempts, limit,
-                    delay, classification, error_msg,
+                    delay, classification, failure.text,
                 )
-        return ('dead', error_msg) if died else None
+        return failure if died else None
 
     # -- recovery -------------------------------------------------------------
 
@@ -1024,6 +1210,8 @@ class DurableWriteQueue:
         point" does not stop being true because an operator pressed replay —
         and it is exactly the fact that makes a SECOND blind replay dangerous.
         Read it before replaying; the rule per value is on get_dead_items.
+        Nor does it clear ``budget_overruns``: a replayed item resumes at the
+        attempt budget it already showed it needs.
         """
         async with self._require_access().write() as db:
             if group_id:
@@ -1065,6 +1253,11 @@ class DurableWriteQueue:
         it returns to zero once :mcp-tool:`delete_dead_letters` sweeps the rows.
         ``counts['dead']`` is the same population without the attribution, so
         the two always sum consistently.
+
+        A scoped call carries ``foreign_hold``, ``{pid, state, since}`` while
+        the worker defers the group because another process holds its identity
+        hold and None otherwise; an unscoped call carries ``foreign_holds``,
+        that record keyed by group.
 
         Args:
             group_id: When given, restrict counts, oldest-pending age and the
@@ -1129,11 +1322,16 @@ class DurableWriteQueue:
             for row in rows
         }
 
-        return {
+        result: dict[str, Any] = {
             'counts': counts,
             'oldest_pending_age_seconds': oldest_pending_age,
             'dead_by_operation': dead_by_operation,
         }
+        if group_id is not None:
+            result['foreign_hold'] = await self._deferrals.view(group_id)
+        else:
+            result['foreign_holds'] = await self._deferrals.views()
+        return result
 
     async def delete_dead(
         self,

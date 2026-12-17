@@ -38,9 +38,8 @@ from setup_host_sections import (
     usage_error_checker,
     write_checker,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 CHECKER_PATH = REPO_ROOT / "scripts" / "check_dashboard_unit_parity.py"
@@ -4198,7 +4197,8 @@ def test_every_parity_call_site_refuses_a_status_the_checker_did_not_produce(
             block,
             repo_root=repo,
             unit_dir=work / "installed",
-            # Set upstream in the real script; only the section-8 slice reads it.
+            # Set upstream in the real script; the section-8 slice and the
+            # fused-memory gate read it.
             env_extra={"UV_PATH": "/usr/bin/uv"},
         )
         out = result.stdout + result.stderr

@@ -20,7 +20,7 @@ from _gated_call_sites import make_review_checkpoint, watcher_rotation_harness
 from _run_loop_board import build_board_harness, fleet_dir_env
 from _steward_helpers import _make_escalation
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
-from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
+from shared.account_reserve import ReserveConfig, WorkClass, WorkKind, resolve_work_class
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
 from shared.testing import make_gate_mock
@@ -35,15 +35,17 @@ from shared.usage_gate import UsageGate
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, SandboxConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.overrides import OverrideStore
-from orchestrator.reserve_work_class import task_work_class
+from orchestrator.reserve_work_class import admit_tiers_problem, task_work_class
 from orchestrator.review_checkpoint import ReviewOutcome
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.steward import TaskSteward
 from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
+
+pytestmark = pytest.mark.medium
 
 PROJECT = 'p'
 
@@ -169,6 +171,51 @@ class TestPins:
         assert _class_now(inherited, 'I', 'low').tier == PINNED
 
 
+def _reserve_config(admit_tiers: dict[str, list[str]]) -> ReserveConfig:
+    return ReserveConfig.model_validate({
+        'account': RESERVE_ACCOUNT, 'weekly_reset_utc': 'mon 21:00', 'release_hours': 36,
+        'admit_tiers': admit_tiers,
+    })
+
+
+class TestAdmitTierNames:
+    """Item 7: the reserve may admit only the tiers the scheduler knows, plus pinned."""
+
+    @pytest.mark.parametrize('admit_tiers', [
+        pytest.param({'default': ['pinned', 'critical', 'high']}, id='default'),
+        pytest.param(
+            {'default': ['high'], 'p': ['critical', 'high', 'medium', 'low', 'polish']},
+            id='per-project',
+        ),
+    ])
+    def test_known_names_are_no_problem(self, admit_tiers: dict[str, list[str]]) -> None:
+        assert admit_tiers_problem(_reserve_config(admit_tiers)) is None
+
+    def test_an_unknown_default_name_is_named_with_the_known_ones(self) -> None:
+        reason = admit_tiers_problem(_reserve_config({'default': ['critical', 'urgent']}))
+
+        assert reason is not None
+        assert 'urgent' in reason
+        for known in ('pinned', 'critical', 'high', 'medium', 'low', 'polish'):
+            assert known in reason
+
+    def test_an_unknown_project_name_names_the_project(self) -> None:
+        reason = admit_tiers_problem(
+            _reserve_config({'default': ['high'], 'reify': ['high', 'hgih']}),
+        )
+
+        assert reason is not None
+        assert 'reify' in reason
+        assert 'hgih' in reason
+
+    def test_equal_blocks_give_the_same_reason(self) -> None:
+        tiers = {'default': ['urgent', 'high'], 'p': ['zz', 'aa']}
+
+        assert admit_tiers_problem(_reserve_config(tiers)) == admit_tiers_problem(
+            _reserve_config(dict(tiers)),
+        )
+
+
 def _answering(tier: str) -> TaskPriorityLookup:
     def lookup(task_id: str) -> TaskPriority:
         return TaskPriority(tier=tier, pinned=False, base_tier=tier)
@@ -186,7 +233,7 @@ class TestTaskRoles:
                 task_id='4242', task={'id': '4242', 'title': 'T', 'priority': 'low'}, modules=[],
             ),
             config=OrchestratorConfig(
-                project_root=tmp_path, fused_memory=FusedMemoryConfig(project_id=PROJECT),
+                project_root=tmp_path / PROJECT,
                 sandbox=SandboxConfig(enabled=False),
             ),
             git_ops=MagicMock(),
@@ -311,28 +358,6 @@ class TestEssentialWorkIsServedByTheReserve:
         assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
             ('essential', 'steward', '42'),
         ]
-
-    @pytest.mark.asyncio
-    async def test_a_low_tasks_pre_triage_runs_on_the_reserve(
-        self, tmp_path: Path, make_steward,
-    ) -> None:
-        suggestions = [
-            {'description': f'suggestion {i}', 'location': f'f{i}.py', 'reviewer': 'r', 'category': 'style'}
-            for i in range(12)
-        ]
-        escalation = _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
-        async with _b2_gate(tmp_path) as (gate, store):
-            steward: TaskSteward = make_steward(task={'id': '42', 'title': 'T', 'priority': 'low'})
-            steward.usage_gate = gate
-            with patch('orchestrator.steward.invoke_agent', new=AsyncMock(return_value=_succeeded())):
-                await steward._pre_triage_suggestions(escalation)
-            served = await _served(store)
-
-        assert (steward.metrics.invocations, steward.metrics.subprocess_attempts) == (1, 1)
-        assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
-            ('essential', 'triage', '42'),
-        ]
-
 
 class TestHarnessStartUp:
 

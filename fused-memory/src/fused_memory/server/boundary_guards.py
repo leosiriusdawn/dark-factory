@@ -8,7 +8,9 @@ first, installed as ONE wrapping of ``ToolManager.call_tool`` by
    OUTERMOST. Its override, ``metadata={'allow_mcp_markup': True}``, is legal
    on every tool, and on a tool that declares no ``metadata`` the guard strips
    it before forwarding, so every member inside it must see the post-strip
-   call. Any parameter it repairs is likewise what the members inside it see;
+   call. Any parameter it repairs is likewise what the members inside it see.
+   With a write journal wired it records each add_memory call it refuses
+   (:class:`fused_memory.server.rejected_write_recording.RecordingMarkupGuard`);
 2. the unknown-argument guard
    (:class:`fused_memory.server.unknown_argument_guard.UnknownArgumentMiddleware`),
    which refuses an argument the tool does not declare;
@@ -29,7 +31,7 @@ import json
 import logging
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastmcp.server.middleware import Middleware
 from shared.mcp_markup_middleware import RepairPolicy
@@ -42,10 +44,17 @@ from shared.uuid_prefix_guard import (
     project_from_arguments,
 )
 
-from fused_memory.backends.sqlite_task_backend import PASSTHROUGH_ONLY_METADATA_KEYS
+from fused_memory.backends.sqlite_task_backend import (
+    PASSTHROUGH_ONLY_METADATA_KEYS,
+    STATUS_OWNED_METADATA_KEYS,
+)
 from fused_memory.server.markup_guard import ResidueFloor, build_markup_guard
+from fused_memory.server.rejected_write_recording import RecordingMarkupGuard
 from fused_memory.server.tool_middleware_bridge import install_tool_middleware
 from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
+
+if TYPE_CHECKING:
+    from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +71,7 @@ UUID_PREFIX_EXEMPT_TOOLS: frozenset[str] = frozenset({
     'update_edge',  # rewrites an edge by id, and soft-deletes edges
     'reassign_edge',  # rewrites an edge's endpoints by id
     'merge_entities',  # folds one node into another by id
+    'split_entity',  # moves edges by id onto the node it mints
     'consolidate_memories',  # deletes the superseded ids it names
     'scan_memory_content',  # its needles legitimately carry bare hex
 })
@@ -70,11 +80,17 @@ UUID_PREFIX_EXEMPT_TOOLS: frozenset[str] = frozenset({
 #: (PRD D3): losing the write is worse than the defect.
 UUID_PREFIX_FORWARD_ON_AMBIGUITY_TOOLS: frozenset[str] = frozenset({'update_task'})
 
-#: update_task accepts these values only verbatim
-#: (``sqlite_task_backend.py::_assert_passthrough_only_keys``), so repairing a
-#: stored value inside them turns an exact echo into a refusal (task 11331).
+#: update_task accepts these values only as an exact echo of the stored row
+#: (``sqlite_task_backend.py::_assert_passthrough_only_keys`` for the
+#: passthrough-only keys, task 11331;
+#: ``sqlite_task_backend.py::_assert_status_owned_keys_unchanged`` for the
+#: status-owned keys, task 14074), so repairing a stored value inside them
+#: turns an exact echo into a refusal.
 UUID_PREFIX_EXEMPT_PATHS: Mapping[str, frozenset[tuple[str, ...]]] = MappingProxyType({
-    'update_task': frozenset(('metadata', key) for key in PASSTHROUGH_ONLY_METADATA_KEYS),
+    'update_task': frozenset(
+        ('metadata', key)
+        for key in PASSTHROUGH_ONLY_METADATA_KEYS | STATUS_OWNED_METADATA_KEYS
+    ),
 })
 
 #: Also folded into the result proper, because the agent's client drops
@@ -98,6 +114,7 @@ def boundary_guard_chain(
     known_projects: Mapping[str, str] | None,
     prefix_resolver: PrefixResolver | None,
     residue_floor: ResidueFloor | None = None,
+    rejected_write_journal: WriteJournal | None = None,
 ) -> tuple[Middleware, ...]:
     """The chain's members, outermost first.
 
@@ -105,17 +122,24 @@ def boundary_guard_chain(
     (``fused_memory/server/markup_guard.py::build_markup_guard`` says what it
     takes and returns); a refused payload the queue cannot hold goes there.
 
+    With *rejected_write_journal* the markup member is wrapped in a
+    ``RecordingMarkupGuard`` that journals each add_memory call it refuses;
+    without one the chain is the plain guard.
+
     REJECT_WITH_REPAIR is the PRD's declared markup tier for fused-memory
     (``plans/toolcall-markup-containment-prd.md`` section 4, C2), declared HERE
     at the interception point rather than inferred per tool (INV-1). Whether
     fused-memory should forward repairs instead is that PRD's open question 3.
     """
+    markup_guard = build_markup_guard(
+        policy=RepairPolicy.REJECT_WITH_REPAIR,
+        known_projects=known_projects,
+        residue_floor=residue_floor,
+    )
     members: tuple[Middleware, ...] = (
-        build_markup_guard(
-            policy=RepairPolicy.REJECT_WITH_REPAIR,
-            known_projects=known_projects,
-            residue_floor=residue_floor,
-        ),
+        markup_guard
+        if rejected_write_journal is None
+        else RecordingMarkupGuard(markup_guard, rejected_write_journal),
         UnknownArgumentMiddleware(),
     )
     if prefix_resolver is None:
@@ -142,14 +166,16 @@ def install_boundary_guards(
     known_projects: Mapping[str, str] | None,
     prefix_resolver: PrefixResolver | None,
     residue_floor: ResidueFloor | None = None,
+    rejected_write_journal: WriteJournal | None = None,
 ) -> None:
     """Install :func:`boundary_guard_chain` on *mcp* as one wrapping; idempotent.
 
     *known_projects* and *prefix_resolver* are keyword-only with no default, so
     every caller declares them at the interception point. Without
     *prefix_resolver* the uuid-prefix member is absent, and the first install
-    says so once. *residue_floor* reaches the markup guard unchanged;
-    ``fused_memory/server/main.py::_install_tool_dispatch_guards`` requires one.
+    says so once. *residue_floor* and *rejected_write_journal* reach the chain
+    unchanged; ``fused_memory/server/main.py::_install_tool_dispatch_guards``
+    requires both.
     """
     if getattr(mcp._tool_manager, _BOUNDARY_GUARDED_SENTINEL, False):
         return
@@ -164,6 +190,7 @@ def install_boundary_guards(
             known_projects=known_projects,
             prefix_resolver=prefix_resolver,
             residue_floor=residue_floor,
+            rejected_write_journal=rejected_write_journal,
         ),
         sentinel=_BOUNDARY_GUARDED_SENTINEL,
         label='boundary guards',

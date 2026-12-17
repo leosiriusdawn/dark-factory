@@ -19,6 +19,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
 from orchestrator.lock_table import ModuleLockTable
@@ -29,6 +30,8 @@ from orchestrator.pin_reservation import (
     ReservationSource,
     park_rank,
 )
+
+pytestmark = pytest.mark.medium
 
 #: Fixed park-install instant for the park-age tests (task 3823 / PRD task η).
 PARK_T0 = datetime(2026, 8, 1, 0, 0, 0, tzinfo=UTC)
@@ -980,7 +983,7 @@ class TestBlockingHolders:
 class TestTryAcquireAdmittedParks:
     """``try_acquire(..., admitted_parks=...)`` bypasses the PARK gate only.
 
-    The held-lock ``_holders_counted_against >= _limit_for`` gate is untouched and
+    The held-lock ``_count_against`` gate is untouched and
     evaluated on live state at call time.  That is the whole safety property
     of C7 (INV-3): the scoring-time view is advisory, and ``try_acquire``
     under the lock remains the acting basis.
@@ -1355,7 +1358,10 @@ class TestModuleBoundary:
 
     def test_importing_the_lock_table_loads_no_scheduler(self):
         probe = 'import sys, orchestrator.lock_table; print("orchestrator.scheduler" in sys.modules)'
-        out = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
+        out = subprocess.run(
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, check=True, env=workspace_child_env(),
+        )
         assert out.stdout.strip() == 'False'
 
     def test_scheduler_does_not_re_export_the_lock_table(self):

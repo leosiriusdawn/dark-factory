@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 from shared.verify_admission import is_gated_role
+from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator.task_priority import (
     UNKNOWN_PRIORITY,
@@ -279,8 +280,10 @@ class AdmissionGate:
     ) -> AsyncIterator[AdmissionGrant]:
         """Wait for this request's turn, then hold it for the body of the ``async with``.
 
-        *policy* is read at every dispatch, so a reloaded slot count or order
-        applies to the very next grant.
+        *policy* is read at every dispatch, so a changed slot count or order
+        applies to the very next grant, and ``redispatch`` runs that dispatch
+        when nothing arrives or departs. The wait is a verify-slot wait on any
+        bound ``shared.wait_ledger`` ledger; holding the turn is not.
         """
         role_class(request.role)
         waiter = _Waiter(
@@ -294,7 +297,8 @@ class AdmissionGate:
         self._queued[waiter.seq] = waiter
         try:
             self._dispatch(policy())
-            turn = await waiter.turn
+            with waiting(SpanKind.VERIFY_SLOT_WAIT):
+                turn = await waiter.turn
             yield AdmissionGrant(
                 request=request,
                 order=turn.order,
@@ -321,7 +325,8 @@ class AdmissionGate:
         return AdmissionSnapshot(waiters=waiters, holders=holders)
 
     def redispatch(self, policy: AdmissionPolicy) -> None:
-        """Readmission re-runs the dispatch because it is neither an arrival nor a departure."""
+        """Re-run the dispatch for a change that is neither an arrival nor a
+        departure, such as a policy that now offers more slots."""
         self._dispatch(policy)
 
     def _leave(self, waiter: _Waiter, policy: Callable[[], AdmissionPolicy]) -> None:

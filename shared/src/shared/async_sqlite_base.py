@@ -19,7 +19,7 @@ from typing import Any, NamedTuple, Self
 
 import aiosqlite
 
-from shared.sqlite_durability import DURABILITY_TRIAD, require_wal_journal_mode
+from shared.sqlite_durability import active_triad, require_wal_journal_mode
 
 __all__ = [
     'apply_wal_pragmas',
@@ -85,7 +85,8 @@ async def apply_full_durability_pragmas(
     """Configure WAL mode, busy_timeout, and the Phase 3 durability triad.
 
     Delegates to ``apply_wal_pragmas`` for WAL + busy_timeout, then applies
-    ``shared/src/shared/sqlite_durability.py::DURABILITY_TRIAD``.
+    ``shared/src/shared/sqlite_durability.py::active_triad``: ``DURABILITY_TRIAD``
+    unless a test session selected ``SCRATCH``.
 
     Args:
         conn: An open aiosqlite connection.
@@ -93,7 +94,7 @@ async def apply_full_durability_pragmas(
             Pass 0 to skip setting the busy_timeout pragma entirely.
     """
     await apply_wal_pragmas(conn, busy_timeout_ms=busy_timeout_ms)
-    for pragma in DURABILITY_TRIAD:
+    for pragma in active_triad():
         await conn.execute(pragma.statement)
 
 
@@ -308,7 +309,7 @@ class AtomicConnection:
 
         The one not-open contract of every AtomicConnection store.  Their
         ``checkpoint()`` is driven by
-        ``fused-memory/src/fused_memory/server/main.py::_run_checkpoint_cycle``,
+        ``fused-memory/src/fused_memory/server/background_loops.py::_run_checkpoint_cycle``,
         which does not own any store's lifecycle, so a store that is not yet
         open or already closed answers the sentinel rather than raising.
         """
@@ -339,15 +340,31 @@ class AsyncSqliteBase(abc.ABC):
 
     **Durability**: ``open()`` calls :func:`apply_full_durability_pragmas` on
     every subclass, applying
-    ``shared/src/shared/sqlite_durability.py::DURABILITY_TRIAD``.  A future
-    subclass that needs WAL-only semantics (e.g. an ephemeral or test store)
-    must override ``open()`` and bypass ``apply_full_durability_pragmas``; no
+    ``shared/src/shared/sqlite_durability.py::active_triad``:
+    ``DURABILITY_TRIAD`` unless a test session selected ``SCRATCH`` through
+    ``shared/src/shared/durability.py::use_durability``, which is how a test
+    store skips the per-commit fsync.
+    A future subclass that needs WAL-only semantics in production must
+    override ``open()`` and bypass ``apply_full_durability_pragmas``; no
     class-level opt-out toggle exists.
+
+    **Transaction mode**: ``autocommit=True`` opens the connection with
+    ``isolation_level=None``, so every statement is its own transaction,
+    committed inside the worker-thread hop that runs it.  It suits stores
+    whose writes are single statements and whose file other connections write
+    from the event-loop thread: no write lock then waits on the loop for a
+    separate commit hop.  See
+    ``shared/tests/test_cost_store.py::TestNoWriteTransactionOutlivesItsStatement``
+    for the self-deadlock it prevents.  The default keeps Python's legacy
+    deferred-transaction mode.
     """
 
-    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(
+        self, db_path: Path, *, busy_timeout_ms: int = 5000, autocommit: bool = False
+    ) -> None:
         self.db_path = db_path
         self.busy_timeout_ms = busy_timeout_ms
+        self.autocommit = autocommit
         self._conn: aiosqlite.Connection | None = None
         # Serializes open() and close(); subclasses must not bypass for lifecycle mutations.
         self._lifecycle_lock = asyncio.Lock()
@@ -363,7 +380,10 @@ class AsyncSqliteBase(abc.ABC):
             if self._conn is not None:
                 raise RuntimeError(f'{type(self).__name__} already opened')
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = await connect_daemon(str(self.db_path))
+            if self.autocommit:
+                conn = await connect_daemon(str(self.db_path), isolation_level=None)
+            else:
+                conn = await connect_daemon(str(self.db_path))
             try:
                 await apply_full_durability_pragmas(conn, busy_timeout_ms=self.busy_timeout_ms)
                 await conn.executescript(self._schema)

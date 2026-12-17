@@ -45,12 +45,15 @@ from graphiti_core.llm_client import LLMClient
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
     arm_test_root_isolation,
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Make this file's directory importable by test modules so
 # `from _fm_helpers import ...` resolves regardless of whether pytest
@@ -83,12 +86,14 @@ if _escalation_src not in sys.path:
 
 from _fm_helpers import (  # noqa: E402
     complete_paged_read,
-    install_identity_mocks,
     pydantic_spec,
     reap_leaked_ticket_workers,
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
+from _width_guards import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    empty_registry_guard,
+)
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
@@ -126,6 +131,9 @@ def pytest_configure(config):
     """
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
     from shared import usage_gate
@@ -359,6 +367,27 @@ def _isolate_fm_data_dir(monkeypatch, tmp_path):
     ``plans/fused-memory-config-cwd-leak-rca-2026-09-13.md``.
     """
     monkeypatch.setenv('DARK_FACTORY_DATA_DIR', str(tmp_path / 'data'))
+
+
+@pytest.fixture(autouse=True)
+def _identity_hold_namespace():
+    """Run each test in its own identity-hold namespace, never the live server's (task 13035).
+
+    Every backend built during the test resolves this namespace, and the guard
+    aborts any production-namespace bind before the kernel sees it. A recorded
+    bind fails the test even if the code under test swallowed the exception.
+    The imports are function-local: a module-level one here would need an
+    ``E402`` suppression, which ``scripts/inline_suppressions.py`` refuses.
+    """
+    from _identity_hold_children import fresh_test_namespace
+    from _identity_hold_guard import guarding_production_holds
+
+    from fused_memory.backends.identity_holds import scoped_namespace
+
+    with guarding_production_holds() as production_binds, scoped_namespace(fresh_test_namespace()):
+        yield
+    if production_binds:
+        pytest.fail(f'test bound production identity holds: {production_binds!r}')
 
 
 @pytest.fixture
@@ -624,6 +653,7 @@ def make_backend():
     ``graph_access=`` injects the provider every raw Cypher call resolves its
     graph through; ``_graph_access_fake.FakeGraphAccess`` is the test one.
     For a real driver and spec'd sub-clients, use make_wired_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, *, registered_graph_ids=(), driver=None, graph_access=None,
@@ -633,6 +663,7 @@ def make_backend():
             MagicMock() if driver is None else driver,
             registered_graph_ids=registered_graph_ids,
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
         )
         backend.client = MagicMock()
         return backend
@@ -641,22 +672,74 @@ def make_backend():
 
 
 @pytest.fixture
+def build_memory_service(make_backend):
+    """Factory fixture: the one way a test builds a real ``MemoryService``.
+
+    Returns ``_factory(config, *, graphiti=None, mem0=None, write_journal=None,
+    known_projects=None, taskmaster=None, planned_registry=None, **optional)``.
+    Defaults: ``graphiti`` is ``make_backend(config)``; ``mem0`` is the lazy
+    config-built ``Mem0Backend``; ``write_journal`` is an
+    ``AsyncMock(spec=WriteJournal)``; ``known_projects`` is ``{}``;
+    ``taskmaster`` and ``planned_registry`` are unwired.  ``**optional``
+    forwards ``recon_journal``, ``recon_ledger``, ``mem0_retry_policy`` and
+    ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
+    journaling passes a real ``WriteJournal`` over ``tmp_path``, as
+    ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    The service's backends are private: the factory records the two it
+    injected, so ``_injected_backends.injected_backends(service)`` returns them.
+    """
+    from _injected_backends import InjectedBackends, record_injected
+
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.services.memory_service import MemoryService
+    from fused_memory.services.write_journal import WriteJournal
+
+    def _factory(
+        config,
+        *,
+        graphiti=None,
+        mem0=None,
+        write_journal=None,
+        known_projects=None,
+        taskmaster=None,
+        planned_registry=None,
+        **optional,
+    ) -> MemoryService:
+        backends = InjectedBackends(
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=Mem0Backend(config) if mem0 is None else mem0,
+        )
+        service = MemoryService(
+            config,
+            write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
+            known_projects={} if known_projects is None else known_projects,
+            graphiti=backends.graphiti,
+            mem0=backends.mem0,
+            taskmaster=taskmaster,
+            planned_registry=planned_registry,
+            **optional,
+        )
+        record_injected(service, backends)
+        return service
+
+    return _factory
+
+
+@pytest.fixture
 def make_graph_driver():
     """Factory fixture: returns a callable(graphs) -> a real _MultiTenantFalkorDriver over *graphs*.
 
-    The driver runs over a FalkorDB double whose ``select_graph(name)`` answers
-    ``graphs[name]``; names are the canonical group ids the backend selects.  Pass
-    it as ``make_backend(config, driver=...)`` instead of assigning
-    ``backend._driver._get_graph``.
+    The driver runs over ``fake_falkordb(graphs)``, which answers
+    ``select_graph(name)`` and ``list_graphs()`` from *graphs*; names are the
+    canonical group ids the backend selects.  Pass the driver as
+    ``make_backend(config, driver=...)``.
     """
-    from _graph_access_fake import wired_graph
+    from _graph_access_fake import fake_falkordb
 
     from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
 
     def _factory(graphs: Mapping[str, Any]) -> _MultiTenantFalkorDriver:
-        falkor = MagicMock()
-        falkor.select_graph.side_effect = lambda name: wired_graph(graphs, name)
-        return _MultiTenantFalkorDriver(falkor_db=falkor)
+        return _MultiTenantFalkorDriver(falkor_db=fake_falkordb(graphs))
 
     return _factory
 
@@ -676,14 +759,16 @@ class WiredBackend(NamedTuple):
 
 @pytest.fixture
 def make_wired_backend(make_graph_driver):
-    """Factory fixture: returns a callable(config, driver=None) -> WiredBackend.
+    """Factory fixture: returns a callable(config, driver=None, *, graph_access=None) -> WiredBackend.
 
     The backend is GraphitiBackend.with_driver over *driver* and fresh spec'd
     sub-client doubles, returned beside it so a test can assert identity.  The
     default driver is ``make_graph_driver({})``, which wires no graph.  Unlike
     make_backend, it assigns no base ``client``.  The registry is empty.
+    An injected ``graph_access`` serves every raw Cypher call, as in make_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
-    def _factory(config, driver=None) -> WiredBackend:
+    def _factory(config, driver=None, *, graph_access=None) -> WiredBackend:
         sub_clients = SubClients(
             llm_client=MagicMock(spec=LLMClient),
             embedder=MagicMock(spec=EmbedderClient),
@@ -693,6 +778,8 @@ def make_wired_backend(make_graph_driver):
             config,
             make_graph_driver({}) if driver is None else driver,
             registered_graph_ids=(),
+            graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
             **sub_clients._asdict(),
         )
         return WiredBackend(backend, sub_clients)
@@ -712,17 +799,20 @@ def make_backend_over_fake_graphiti():
     The real backend stays in the path; only the graphiti_core client is
     replaced.  ``_driver_for`` returns None because there is no FalkorDB
     driver and the fake ignores ``client.search(driver=...)``.
-    ``install_identity_mocks`` keeps the post-write reconcile off the
-    nonexistent driver.
+    The backend's own identity-lock methods serve in the test's hold
+    namespace, and FakeGraphitiClient's results carry no nodes, so the
+    post-write node reconcile reads no graph.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, fake: FakeGraphitiClient, *, registered_graph_ids=(),
     ) -> GraphitiBackend:
-        backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
+        backend = GraphitiBackend(
+            config, registered_graph_ids=registered_graph_ids, width_guard=empty_registry_guard(config),
+        )
         backend.client = fake  # type: ignore[assignment]
-        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]
-        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]
-        install_identity_mocks(backend)  # type: ignore[arg-type]
+        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
+        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
         return backend
 
     return _factory
@@ -833,12 +923,43 @@ def make_fake_maintenance_service():
     """Factory fixture: returns a callable(mock_cfg, mock_service) -> async context manager."""
     def _factory(mock_cfg, mock_service):
         @asynccontextmanager
-        async def fake(config_path=None, *, config=None, open_as=None):
+        async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
             yield mock_cfg, mock_service
 
         return fake
 
     return _factory
+
+
+@pytest.fixture
+def stub_maintenance_backends(monkeypatch):
+    """Replace the backend classes maintenance_stores builds with MagicMock classes.
+
+    For a test that replaces the MemoryService class on its home module and
+    hands the factory a stub config the real backends could not be built
+    from. Returns the (GraphitiBackend, Mem0Backend) class doubles.
+    """
+    graphiti_cls, mem0_cls = MagicMock(name='GraphitiBackend'), MagicMock(name='Mem0Backend')
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', graphiti_cls)
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', mem0_cls)
+    return graphiti_cls, mem0_cls
+
+
+@pytest.fixture
+def make_fake_maintenance_stores():
+    """Factory fixture: callable(mock_cfg, mock_service, *, graphiti=None, mem0=None,
+    write_journal=None) -> a ``FakeMaintenanceStores`` stand-in for ``maintenance_stores``.
+
+    The sibling of make_fake_maintenance_service, and the one stand-in for the
+    store factory (``_maintenance_stores_over.fake_maintenance_stores``). It
+    yields one ``MaintenanceStores`` whatever it is entered with, exposed as
+    ``.stores``; ``.opened_as`` records each entry's ``open_as`` and
+    ``.closes`` counts the exits. Unnamed handles default to MagicMock
+    backends and an ``AsyncMock(spec=WriteJournal)``.
+    """
+    from _maintenance_stores_over import fake_maintenance_stores
+
+    return fake_maintenance_stores
 
 
 @pytest.fixture
@@ -893,6 +1014,9 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     process-shared, xdist-contended, sandbox-read-only
     ``$MEM0_DIR/history.db`` rather than a private in-memory DB; a test of the
     persisted default opts in on its own config.
+    ``memory_metadata.enforce`` is pinned off as well: the tracked YAML ships it
+    on (task 14414, gate 6326), while the write-seam tests assert the
+    warn-and-proceed default and turn enforcement on explicitly where they need it.
     """
     config = FusedMemoryConfig(
         llm=LLMConfig(
@@ -926,6 +1050,7 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     config.write_triage.enabled = False
     config.overreach_guard.shadow_enabled = False
     config.mem0.persist_history = False
+    config.memory_metadata.enforce = False
     return config
 
 

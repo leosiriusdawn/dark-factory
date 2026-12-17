@@ -88,8 +88,9 @@ __all__ = [
 # so letting it veto that merge is an anti-synergy: the escalation asking
 # for the merge blocks the merge.  Membership here means "an open
 # escalation of this class does NOT veto the sweep-side self-heal", and
-# nothing more: the merge is still gated by detect_verified_green's 3-part
-# shape check and the merge queue's own re-verify (§2.2 "never bypasses").
+# nothing more: the merge is still gated by detect_verified_green's shape
+# check, which includes a passing review under the current reviewer config,
+# and by the merge queue's own re-verify (§2.2 "never bypasses").
 #
 # Deliberately MINIMAL — widen only with evidence:
 #   * `stranded_merge_failed` is EXCLUDED on purpose.  It is the DURABLE

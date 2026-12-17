@@ -2,21 +2,24 @@
 
 A red pass ends in exactly one of ``Outage``, ``Confirmed`` or ``Unconfirmable``
 (PRD ``plans/offline-lane-red-path-prd.md`` §5.2).  ``confirm`` decides between
-the last two from the pass's detect record and one confirm sub-run: it narrows a
-structured pytest command to the detection's failing tests and runs them
-serially, and otherwise re-runs the whole command and intersects the two runs.
-The numeric leg's outcome comes from its confirm alone.
+the last two from the pass's detect record and one confirm sub-run.  It narrows
+to the detection's failing tests in one of two ways: a command declaring
+``confirm_appends_ids`` is run with those tests' ids appended as arguments, and a
+structured pytest command is narrowed by the lane and run serially.  Any other
+command is re-run whole and the two runs intersected.  The numeric leg's outcome
+comes from its confirm alone.
 
-A generic command's failing ids must keep their bracket pairs balanced.  On a
-narrowed confirm they must also survive narrowing and re-parsing, and each must
-be a failing node of the detection's junit report where that report can say,
-because a parametrize id holding whitespace and a bracket can still balance
-after the output parse truncates it.
+A generic command's failing ids must keep their bracket pairs balanced.  When
+the lane narrows a pytest command itself they must also survive narrowing and
+re-parsing, and each must be a failing node of the detection's junit report
+where that report can say, because a parametrize id holding whitespace and a
+bracket can still balance after the output parse truncates it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -27,7 +30,13 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from shared.verify_admission import nice_prefix
 
-from orchestrator.offline_lane_records import EndedBy, Leg, ProbeResult, RunRecord
+from orchestrator.offline_lane_records import (
+    FIRST_LINE_MAX_CHARS,
+    EndedBy,
+    Leg,
+    ProbeResult,
+    RunRecord,
+)
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
@@ -59,8 +68,14 @@ NUMERIC_CONFIRM_IDS_EXIT = 100
 # run-offline-deep.sh merges stderr into stdout, so a malformed invocation
 # floods the numeric confirm's id list with this text.
 _VERIFY_USAGE_MARKER_RE = re.compile(r'^\s*(?:Usage|Options):\s*$|^\s*verify\.sh:\s*ERROR\b')
+# An import failure's exception line (task 14066): at column 0 as Python's
+# top-level traceback prints it, or behind pytest's ``E   `` prefix as a
+# conftest that cannot load prints it (rc=4, with no FAILED or ERROR line).
+_IMPORT_ERROR_LINE_RE = re.compile(r'^(?:E   )?((?:ModuleNotFoundError|ImportError): .*?)\s*$')
 
 _T = TypeVar('_T')
+
+logger = logging.getLogger(__name__)
 
 
 class ConfirmMode(StrEnum):
@@ -74,6 +89,7 @@ class UnconfirmableReason(StrEnum):
     DETECT_SIGNAL_ENDED = 'detect_signal_ended'
     DETECT_TIMED_OUT = 'detect_timed_out'
     DETECT_RED_NAMED_NO_TEST = 'detect_red_named_no_test'
+    DETECT_IMPORT_ERROR = 'detect_import_error'
     ID_FAILED_ROUND_TRIP = 'id_failed_round_trip'
     CONFIRM_SIGNAL_ENDED = 'confirm_signal_ended'
     CONFIRM_TIMED_OUT = 'confirm_timed_out'
@@ -200,8 +216,28 @@ class ConfirmTarget:
         return cls(Leg.INFRA, worktree, None)
 
 
+class Narrowing(StrEnum):
+    APPENDED_IDS = 'appended_ids'
+    PYTEST = 'pytest'
+    NONE = 'none'
+
+
 def _narrowable(parsed: VerifyCmd) -> bool:
     return parsed.tool is ToolKind.PYTEST and parsed.raw is None
+
+
+def narrowing(cmd: LaneCommand) -> Narrowing:
+    """How a confirm of *cmd* narrows to the detection's failing tests; the command's own declaration wins."""
+    if cmd.confirm_appends_ids:
+        return Narrowing.APPENDED_IDS
+    if _narrowable(parse_config_command(cmd.command)):
+        return Narrowing.PYTEST
+    return Narrowing.NONE
+
+
+def appended_ids_argv(cmd: LaneCommand, ids: Sequence[str]) -> tuple[str, ...]:
+    """*cmd* run with each of *ids* appended as its own argument, so no id is shell-quoted or length-capped."""
+    return ('sh', '-c', f'{cmd.command} "$@"', 'sh', *ids)
 
 
 def _narrowed(cmd: LaneCommand, ids: Sequence[str]) -> str:
@@ -214,19 +250,23 @@ def serial_confirm_command(
     """The narrowed confirm of *ids*: serial, with a per-test timeout, writing junit to *junit_path*."""
     narrowed = _narrowed(cmd, ids)
     serial = _serial_confirm_pytest_str(narrowed, invocation_dir=invocation_dir) or narrowed
-    timed = _with_pytest_timeout_str(serial, CONFIRM_TEST_TIMEOUT_SECS) or serial
+    timed = _with_pytest_timeout_str(serial, CONFIRM_TEST_TIMEOUT_SECS, invocation_dir=invocation_dir) or serial
     return _with_junitxml_str(timed, str(junit_path)) or timed
 
 
 def reproduce_line(cmd: LaneCommand, ids: Sequence[str]) -> str | None:
     """The line a person runs to reproduce *ids* of *cmd*; ``None`` when *cmd* cannot be narrowed."""
-    if not _narrowable(parse_config_command(cmd.command)):
-        return None
-    return f'cd {shlex.quote(cmd.cwd)} && {_narrowed(cmd, ids)}'
+    match narrowing(cmd):
+        case Narrowing.APPENDED_IDS:
+            return f'cd {shlex.quote(cmd.cwd)} && {cmd.command} {shlex.join(ids)}'
+        case Narrowing.PYTEST:
+            return f'cd {shlex.quote(cmd.cwd)} && {_narrowed(cmd, ids)}'
+        case Narrowing.NONE:
+            return None
 
 
 def confirm_mode(cmd: LaneCommand, detect: RunRecord) -> ConfirmMode:
-    if _narrowable(parse_config_command(cmd.command)) and detect.ids_available:
+    if narrowing(cmd) is not Narrowing.NONE and detect.ids_available:
         return ConfirmMode.NARROWED
     return ConfirmMode.INTERSECTED
 
@@ -265,6 +305,32 @@ async def _first_not_failing_in_junit(ids: Sequence[str], detect: RunRecord, cwd
     if failing is None:
         return None
     return next((node_id for node_id in ids if node_id not in failing), None)
+
+
+def _first_import_error_line(output_path: Path) -> str | None:
+    """The first import-error exception line in *output_path*, capped; read line by line, as detect logs reach a gigabyte."""
+    with output_path.open(encoding='utf-8', errors='replace') as output:
+        for line in output:
+            match = _IMPORT_ERROR_LINE_RE.match(line)
+            if match is not None:
+                return match.group(1)[:FIRST_LINE_MAX_CHARS]
+    return None
+
+
+async def _named_no_test(detect: RunRecord) -> Unconfirmable:
+    """Why a red detection naming no test is unconfirmable, naming the import error it printed when it printed one."""
+    output_path = Path(detect.output_path)
+    try:
+        line = await asyncio.to_thread(_first_import_error_line, output_path)
+    except OSError as exc:
+        logger.warning(
+            'offline-lane: %s detect run head=%s: could not read %s for an import error: %s',
+            detect.command, detect.head[:12], output_path, exc,
+        )
+        line = None
+    if line is None:
+        return Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, str(detect.returncode))
+    return Unconfirmable(UnconfirmableReason.DETECT_IMPORT_ERROR, f'exit {detect.returncode}: {line}')
 
 
 def _as_pytest_failures(record: RunRecord) -> tuple[PytestFailure, ...]:
@@ -340,30 +406,46 @@ def _compared(mode: ConfirmMode, detect: RunRecord, rerun: RunRecord) -> Confirm
     return Confirmed(mode, reproduced, cleared, inconclusive)
 
 
+@dataclass(frozen=True)
+class _ConfirmPlan:
+    """A generic command's confirm sub-run, and the first detected id that forbids launching it."""
+
+    refused_id: str | None
+    argv: tuple[str, ...]
+    junit_path: Path | None
+
+
+async def _confirm_plan(
+    cmd: LaneCommand, form: Narrowing, ids: Sequence[str], detect: RunRecord, run_cwd: Path, junit_path: Path,
+) -> _ConfirmPlan:
+    match form:
+        case Narrowing.APPENDED_IDS:
+            return _ConfirmPlan(_first_unbalanced(ids), appended_ids_argv(cmd, ids), None)
+        case Narrowing.PYTEST:
+            refused_id = round_trip_failure(cmd, ids) or await _first_not_failing_in_junit(ids, detect, run_cwd)
+            command = serial_confirm_command(cmd, ids, invocation_dir=run_cwd, junit_path=junit_path)
+            return _ConfirmPlan(refused_id, ('sh', '-c', command), junit_path)
+        case Narrowing.NONE:
+            command = _serial_confirm_pytest_str(cmd.command, invocation_dir=run_cwd) or cmd.command
+            return _ConfirmPlan(_first_unbalanced(ids), ('sh', '-c', command), None)
+
+
 async def _confirm_generic(
     cmd: LaneCommand, worktree: Path, detect: RunRecord, runner: ConfirmRunner,
 ) -> Confirmed | Unconfirmable:
     run_cwd = command_cwd(worktree, cmd)
     mode = confirm_mode(cmd, detect)
+    form = narrowing(cmd) if mode is ConfirmMode.NARROWED else Narrowing.NONE
     ids = node_ids_of(_as_pytest_failures(detect))
-    narrowed = mode is ConfirmMode.NARROWED
-    if narrowed:
-        failing_id = round_trip_failure(cmd, ids) or await _first_not_failing_in_junit(ids, detect, run_cwd)
-    else:
-        failing_id = _first_unbalanced(ids)
-    if failing_id is not None:
-        return Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, failing_id)
-    if narrowed:
-        junit_path = runner.junit_path
-        command = serial_confirm_command(cmd, ids, invocation_dir=run_cwd, junit_path=junit_path)
-    else:
-        junit_path = None
-        command = _serial_confirm_pytest_str(cmd.command, invocation_dir=run_cwd) or cmd.command
+    plan = await _confirm_plan(cmd, form, ids, detect, run_cwd, runner.junit_path)
+    if plan.refused_id is not None:
+        return Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, plan.refused_id)
     launched = await runner(
-        [*nice_prefix('background'), 'sh', '-c', command],
+        plan.argv,
         cwd=run_cwd,
         output_format=OutputFormat.PYTEST,
-        junit_path=junit_path,
+        junit_path=plan.junit_path,
+        nice=nice_prefix('background'),
     )
     return _compared(mode, detect, launched.record)
 
@@ -384,6 +466,7 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
         cwd=worktree,
         output_format=OutputFormat.OPAQUE,
         junit_path=None,
+        nice=nice_prefix('background'),
     )
     record = launched.record
     unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
@@ -407,6 +490,7 @@ async def _confirm_infra(
         cwd=worktree,
         output_format=OutputFormat.INFRA,
         junit_path=None,
+        nice=(),
     )
     return _compared(ConfirmMode.INTERSECTED, detect, launched.record)
 
@@ -421,7 +505,7 @@ async def confirm(
     if unfinished is not None:
         return unfinished
     if target.leg is not Leg.NUMERIC and not detect.failures:
-        return Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, str(detect.returncode))
+        return await _named_no_test(detect)
     if target.command is not None:
         return await _confirm_generic(target.command, target.worktree, detect, runner)
     if target.leg is Leg.NUMERIC:

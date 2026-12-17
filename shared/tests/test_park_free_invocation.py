@@ -34,6 +34,8 @@ from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_wi
 from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
 from shared.usage_gate import PoolFrozen
 
+pytestmark = pytest.mark.medium
+
 _BOUND_SECS = 2.0
 
 
@@ -51,7 +53,7 @@ async def _gate_reporting(names, *outcomes: InvocationOutcome, scope=None, **cfg
     first admissible account, the next on the one after it, and so on."""
     gate = make_gate(list(names), **cfg)
     for outcome in outcomes:
-        async with gate.invoke_slot(scope=scope) as slot:
+        async with gate.invoke_slot(model=scope) as slot:
             slot.report(outcome)
     return gate
 

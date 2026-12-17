@@ -1,0 +1,24 @@
+{
+  "task_id": "11054",
+  "reason": "\u03c33: the culprit scan runs a red lint or type-check leg alone (run_leg_alone, LEG_OF_CHECK_KIND, _run_legs); plans/merge-pool-batches-prd.md task \u03c33",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/culprit_scan.py",
+      "baseline": 147,
+      "current": 160
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/culprit_scan.py::_map_checks",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6411,
+      "current": 6424
+    }
+  ]
+}

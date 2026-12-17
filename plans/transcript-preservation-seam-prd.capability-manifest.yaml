@@ -162,14 +162,14 @@ tasks:
       - orchestrator/src/orchestrator/harness.py
       expect: present
   - name: ambiguity-event-type-exists
-    binding: capability→producer (wired) — grep:orchestrator/src/orchestrator/event_store.py:229-237,
+    binding: capability→producer (wired) — grep:shared/src/shared/run_events.py::EventType,
       the session_resume/_fallback/_capped family
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: session_config_dir_ambiguous
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: separately-deduped-l1-excluded-from-the-storm-streak
     binding: INV-4 + D7 — mirrors the 'capped' carve-out at harness.py:7653-7661 /

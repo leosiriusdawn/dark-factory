@@ -59,8 +59,9 @@ reads it as ``KNOWN_PROJECT_ROOTS_ENV``, and reconciliation/harness.py raises
 ``UnknownProjectError`` for a project absent from the resulting set. Collapsing
 it therefore de-registers every other project from RECONCILIATION, and the loss
 is again invisible: the post-install gate (check_fused_memory_unit_parity.py)
-checks only host-invariant safety directives and is structurally incapable of
-saying anything about this variable's value.
+checks host-invariant safety directives and compares the unit with a fresh
+render made through ``render_unit`` itself, which preserves this variable's
+installed value before comparing, so it cannot say anything about that value.
 
 WHY A SEPARATE SCRIPT RATHER THAN A ``--fix`` ON THE PARITY CHECKER. That
 module's docstring argues at length for staying READ-ONLY, and names the

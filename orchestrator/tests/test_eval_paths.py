@@ -41,12 +41,16 @@ from orchestrator.evals.reviewer_trial.corpus import (
 from orchestrator.evals.reviewer_trial.runner import run_trial
 from orchestrator.evals.reviewer_trial.variants import ReviewerSpec, VariantConfig
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def main_checkout_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Relocate shared.project_layout into a tmp main checkout named dark-factory."""
     root = tmp_path / 'dark-factory'
     (root / '.git').mkdir(parents=True)
+    (root / 'config').mkdir()
+    (root / 'config' / 'usage-accounts.yaml').write_text('accounts: []\n')
     monkeypatch.setattr(
         shared.project_layout, '__file__', str(root / 'shared' / 'src' / 'shared' / 'project_layout.py')
     )

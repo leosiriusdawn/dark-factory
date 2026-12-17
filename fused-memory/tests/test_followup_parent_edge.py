@@ -12,16 +12,21 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from _submit_stack import Stack, TwoProjects
+from _submit_stack import CuratorScript, Stack, TwoProjects
 from _submit_stack import curator_creates as curator_creates
+from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
+from shared.pure_gate_provenance import is_pure_gate_shape
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 from shared.task_statuses import ACTIVE, TERMINAL
 
 from fused_memory.backends.task_backend_errors import TASKMASTER_UNAVAILABLE, TaskmasterError
-from fused_memory.middleware.curator_types import PreparedCandidate
+from fused_memory.backends.task_backend_types import UpdateTaskResult
+from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 
@@ -322,6 +327,55 @@ async def test_a_planned_followup_of_a_done_parent_is_born_with_no_dependencies(
     assert await _edges(stack, child) == set()
 
 
+def _memory_curation_followup(parent: object) -> dict[str, Any]:
+    """The curator-sitting filing orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE renders."""
+    return _followup(parent, files=[], **CURATION_GATE_METADATA)
+
+
+_CURATION_TITLE = 'Curator sitting: amend memory 6403e96b, no repository file changes'
+
+
+@pytest.mark.asyncio
+async def test_a_low_memory_curation_followup_is_born_an_unheld_gate_waiting_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    """Low priority is the case reify task 11258 was held in, filed as a normal task."""
+    parent = await _seed_task(stack)
+
+    gate = await _file(stack, _CURATION_TITLE, _memory_curation_followup(parent), priority='low')
+
+    metadata = await stack.metadata(gate)
+    assert is_pure_gate_shape(metadata), metadata
+    assert metadata[HUMAN_CURATOR_GATE_KEY] is True, metadata
+    assert FOLLOWUP_HOLD_METADATA_KEY not in metadata, metadata
+    assert await _edges(stack, gate) == {parent}
+
+
+@pytest.mark.asyncio
+async def test_a_memory_curation_followup_waits_on_a_named_trigger_beside_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _seed_task(stack)
+    trigger = await _seed_task(stack, 'pending', title='Land the retry budget fix')
+
+    gate = await _file(stack, _CURATION_TITLE, _memory_curation_followup(parent), dependencies=trigger)
+
+    assert is_pure_gate_shape(await stack.metadata(gate))
+    assert await _edges(stack, gate) == {parent, trigger}
+
+
+@pytest.mark.asyncio
+async def test_a_planned_memory_curation_followup_is_born_a_gate_waiting_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _seed_task(stack)
+
+    gate = await _file_planned(stack, _CURATION_TITLE, _memory_curation_followup(parent))
+
+    assert is_pure_gate_shape(await stack.metadata(gate))
+    assert await _edges(stack, gate) == {parent}
+
+
 def _fail_reads_of(stack: Stack, monkeypatch: pytest.MonkeyPatch, task_id: str) -> None:
     """Every read of *task_id* fails with a backend outage; every other read answers as before."""
     read = stack.backend.get_task
@@ -367,3 +421,181 @@ async def test_a_failed_parent_read_fails_a_planned_followup_with_an_error_answe
     assert answer.get('error_type') == 'TaskmasterError', answer
     assert parent in answer['error'], answer
     assert await stack.task_count() == count_before
+
+
+_FOLLOWUPS_KEY = 'x_followups'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', sorted(ACTIVE | TERMINAL))
+async def test_a_followup_is_recorded_on_its_parent_whatever_the_parents_status(
+    stack: Stack, curator_creates: list[PreparedCandidate], status: str,
+) -> None:
+    parent = await _seed_task(stack, status)
+
+    child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent))
+
+    assert (await stack.metadata(parent))[_FOLLOWUPS_KEY] == [child]
+
+
+@pytest.mark.asyncio
+async def test_two_followups_are_recorded_on_their_parent_in_filing_order(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _seed_task(stack)
+
+    first = await _file(stack, 'The retry loop swallows the timeout', _followup(parent))
+    second = await _file(stack, 'The tenant leaks into the log', _followup(parent))
+
+    assert (await stack.metadata(parent))[_FOLLOWUPS_KEY] == [first, second]
+
+
+@pytest.mark.asyncio
+async def test_a_planned_followup_is_recorded_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _seed_task(stack)
+
+    child = await _file_planned(stack, 'PRD leaf: name the retry budget', _followup(parent))
+
+    assert (await stack.metadata(parent))[_FOLLOWUPS_KEY] == [child]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('shape', [
+    pytest.param({'source': 'steward-triage', 'spawn_context': 'steward-triage'}, id='steward-triage'),
+    pytest.param({}, id='bare-spawned-from'),
+])
+async def test_a_filing_that_is_not_a_followup_is_not_recorded_on_the_task_it_names(
+    stack: Stack, curator_creates: list[PreparedCandidate], shape: dict[str, Any],
+) -> None:
+    parent = await _seed_task(stack)
+
+    await _file(stack, 'Redo the retry budget', {**shape, 'spawned_from': parent, 'files': [_FILE]})
+
+    assert _FOLLOWUPS_KEY not in await stack.metadata(parent)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_filed_from_another_project_is_not_recorded_on_a_same_numbered_task(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    target = two_projects.other
+    colliding = await _seed_task(target)
+
+    await _file(
+        target, 'The retry loop swallows the timeout',
+        _followup(colliding, filed_from_project=resolve_project_id(two_projects.home.root)),
+    )
+
+    assert _FOLLOWUPS_KEY not in await target.metadata(colliding)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_whose_spawned_from_names_the_followup_holder_is_not_recorded_on_it(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    await _file(stack, 'The retry loop swallows the timeout', _followup(_NO_SUCH_TASK), priority='low')
+    [holder] = await stack.holder_ids()
+
+    await _file(stack, 'The tenant leaks into the log', _followup(holder))
+
+    assert _FOLLOWUPS_KEY not in await stack.metadata(holder)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_the_curator_combines_into_an_existing_task_is_not_recorded_on_its_parent(
+    stack: Stack, curator_script: CuratorScript,
+) -> None:
+    parent = await _seed_task(stack, 'done')
+    target_title = 'Harden the retry loop'
+    target = await _seed_task(stack, 'pending', title=target_title)
+    curator_script.decisions.append(CuratorDecision(
+        action='combine', target_id=target, target_fingerprint=target_title,
+        rewritten_task=RewrittenTask(
+            title=target_title, description='Fold the retry follow-ups into one task.',
+            details='- retry timeout', files_to_modify=[_FILE], priority='medium',
+        ),
+        justification='the same retry loop',
+    ))
+
+    _ticket, resolved = await stack.submit(
+        title='The retry loop swallows the timeout', description='One observation.',
+        priority='medium', metadata=_followup(parent),
+    )
+
+    assert {key: resolved.get(key) for key in ('status', 'task_id')} == {'status': 'combined', 'task_id': target}
+    assert _FOLLOWUPS_KEY not in await stack.metadata(parent)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_that_collides_on_an_existing_candidate_key_is_not_recorded_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    first_parent = await _seed_task(stack, 'done')
+    second_parent = await _seed_task(stack, 'done', title='Ship the tenant scoping')
+    first = await _file(stack, 'The retry loop swallows the timeout', _followup(first_parent))
+
+    _ticket, resolved = await stack.submit(
+        title='The retry loop swallows the timeout', description='The same observation, again.',
+        priority='medium', metadata=_followup(second_parent),
+    )
+
+    assert {key: resolved.get(key) for key in ('status', 'task_id')} == {'status': 'combined', 'task_id': first}
+    assert _FOLLOWUPS_KEY not in await stack.metadata(second_parent)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_whose_parent_names_no_task_is_still_created(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    bystander = await _seed_task(stack)
+
+    await _file(stack, 'The retry loop swallows the timeout', _followup(_NO_SUCH_TASK))
+
+    assert _FOLLOWUPS_KEY not in await stack.metadata(bystander)
+
+
+def _fail_updates_of(stack: Stack, monkeypatch: pytest.MonkeyPatch, task_id: str) -> None:
+    """Every update of *task_id* fails with a backend outage; every other update runs as before."""
+    update = stack.backend.update_task
+
+    async def _outage_for_task(requested: str, project_root: str, *args: Any, **kwargs: Any) -> UpdateTaskResult:
+        if str(requested) == task_id:
+            raise TaskmasterError(TASKMASTER_UNAVAILABLE, f'store unreachable updating task {task_id}')
+        return await update(requested, project_root, *args, **kwargs)
+
+    monkeypatch.setattr(stack.backend, 'update_task', _outage_for_task)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_parent_pointer_write_still_creates_the_followup_and_warns(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parent = await _seed_task(stack)
+    _fail_updates_of(stack, monkeypatch, parent)
+    caplog.set_level(logging.WARNING)
+
+    _ticket, resolved = await stack.submit(
+        title='The retry loop swallows the timeout', description='One observation.',
+        priority='medium', metadata=_followup(parent),
+    )
+
+    assert resolved.get('status') == 'created', resolved
+    child = str(resolved['task_id'])
+    assert any(
+        record.levelno == logging.WARNING and _names_all(record.getMessage(), _FOLLOWUPS_KEY, parent, child)
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.asyncio
+async def test_a_parent_whose_followups_value_is_not_a_list_ends_with_the_child(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await stack.seed('Ship the retry budget', {'files': [_FILE], _FOLLOWUPS_KEY: 'not-a-list'})
+
+    child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent))
+
+    assert (await stack.metadata(parent))[_FOLLOWUPS_KEY] == [child]

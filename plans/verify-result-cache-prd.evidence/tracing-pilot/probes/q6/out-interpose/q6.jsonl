@@ -1,0 +1,20 @@
+{"probe": "exit 7", "rc": 7}
+{"probe": "self SIGTERM", "rc": -15}
+{"probe": "exec missing", "err": "\"FileNotFoundError: [Errno 2] No such file or directory: '/nonexistent/prog'\""}
+{"probe": "exec not executable", "err": "\"PermissionError: [Errno 13] Permission denied: '/etc/hostname'\""}
+{"probe": "relative ./ in cwd", "rc": 0}
+{"probe": "SIGTERM to Popen pid", "comm": "sleep", "rc": -15, "secs": 0.001}
+{"probe": "killpg new session", "rc": -9}
+{"probe": "run timeout kills child", "secs": 1.008}
+{"probe": "stdin->stdout, stderr", "stdout": "abc\n", "stderr": "err\n", "rc": 0}
+{"probe": "fd count in child", "stdout": "notty\n5\n"}
+{"probe": "python child open fds", "stdout": "[0, 1, 2, 3, 4]"}
+{"probe": "identity default", "test_pid_pgrp_sid": [2610417, 2610417, 2592250], "child": ["2610417 2610417 2592250", "0", "'-c' <scratch>/tracing2/interpose/dfip.so"], "stderr": ""}
+{"probe": "identity start_new_session", "test_pid_pgrp_sid": [2610417, 2610417, 2592250], "child": ["2610417 2616971 2616971", "0", "'-c' <scratch>/tracing2/interpose/dfip.so"], "stderr": ""}
+{"probe": "identity process_group=0", "test_pid_pgrp_sid": [2610417, 2610417, 2592250], "child": ["2610417 2616989 2592250", "0", "'-c' <scratch>/tracing2/interpose/dfip.so"], "stderr": ""}
+{"probe": "argv0 of sh", "stdout": "sh"}
+{"probe": "/proc/self/exe of python child", "stdout": "~/.local/share/uv/python/cpython-3.13.9-linux-x86_64-gnu/bin/python3.13"}
+{"probe": "test-supplied LD_PRELOAD kept", "stdout": "<scratch>/tracing2/interpose/dfip.so:/usr/lib/x86_64-linux-gnu/libm.so.6"}
+{"probe": "child uses ptrace (strace true)", "rc": 0, "stderr": ""}
+{"probe": "setuid child (sudo -n -l)", "rc": 0, "stderr": "", "stdout_head": "<output of sudo -n -l redacted: it names the login and the machine>"}
+{"probe": "fire-and-forget returns", "secs": 0.019, "marker_at_return": false, "stdout": "started"}

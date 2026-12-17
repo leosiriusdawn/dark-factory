@@ -33,7 +33,7 @@ Why this script enforces ε's rules itself
 -----------------------------------------
 NOT because the seam is unreachable — that was true when this script was
 written and is no longer.  Task 3523 wired
-``_apply_memory_metadata_validation`` into ``MemoryService.update_memory``,
+``memory_metadata_policy.py::apply_memory_metadata_validation`` into ``MemoryService.update_memory``,
 so a metadata-only patch from here now DOES traverse the slug-shape check
 and the canonical-uniqueness probe.  The original claim ("update_memory
 never calls it; that seam runs only from ``add_memory`` and
@@ -1062,7 +1062,7 @@ def merge_plans(*plan_lists: list[ClusterPlan]) -> tuple[list[StampTarget], list
 #: substitutes for the other. ``_source`` becomes the write journal's
 #: ``source`` column, attributing each stamp to this sweep rather than to a
 #: generic ``mcp_tool``. ``agent_id`` is what
-#: ``_apply_memory_metadata_validation`` forwards to ``emit_schema_warnings``,
+#: ``memory_metadata_policy.py::apply_memory_metadata_validation`` forwards to ``emit_schema_warnings``,
 #: ``UnknownKeyStormDetector.record``, and ``file_unknown_key_storm_escalation``
 #: — and it is also what the write journal records in its own ``agent_id``
 #: column alongside ``source``. Leaving ``agent_id`` unset would attribute
@@ -1107,7 +1107,7 @@ async def stamp_one(memory_service, target: StampTarget, *, apply: bool) -> dict
        ``canonical`` — one ``count_memories_by_metadata`` and, only on a
        non-zero count, one bounded ``get_memories_by_metadata(limit=1)`` to
        name the incumbent.  The same two-probe shape as
-       ``services.memory_service._check_canonical_uniqueness``, which the
+       ``services.memory_metadata_policy.check_canonical_uniqueness``, which the
        write in step 4 now also traverses (task 3523).  Kept because the
        seam warn-fails OPEN under the shipped ``enforce = false`` while this
        one fails CLOSED — see the module docstring's INV-5 note, and the
@@ -1435,7 +1435,7 @@ async def run(
     hundreds, so concurrency would buy little — and it would complicate the
     one ordering that matters: two concurrent canonical stamps for the same
     topic could both observe a zero count and both write, re-opening exactly
-    the TOCTOU window ``_check_canonical_uniqueness`` documents as its
+    the TOCTOU window ``memory_metadata_policy.py::check_canonical_uniqueness`` documents as its
     residual risk.  Bounded work does not need a lock it cannot have.
 
     Args:

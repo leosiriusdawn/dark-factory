@@ -17,6 +17,7 @@ from _task_facts_helpers import (
     LIVE_UNAVAILABLE,
     found_task,
     no_such_task,
+    result_link,
     task_facts_field,
     unchecked_task,
 )
@@ -26,10 +27,14 @@ from orchestrator.agents.live_task_status import (
     FactsUnavailable,
     LiveTaskFacts,
     Lookup,
+    Relation,
+    ResultLink,
     TaskRef,
     TaskStatusEntry,
     combine_task_facts,
+    lookup_fields_defect,
     parse_task_facts,
+    parse_task_ref,
     render_live_task_status,
 )
 
@@ -180,6 +185,80 @@ class TestParseMalformed:
         assert offending in facts.reason.removeprefix(MALFORMED), facts.reason
 
 
+def _one_entry(value: object) -> TaskStatusEntry:
+    (entry,) = _parsed(value).tasks
+    return entry
+
+
+def _malformed_reason(value: object) -> str:
+    facts = parse_task_facts(value)
+    assert isinstance(facts, FactsUnavailable) and facts.malformed, facts
+    return facts.reason
+
+
+class TestParseLinks:
+    """Each entry's per-result links (plans/fused-recall-relations-and-routes-prd.md C3, D3)."""
+
+    def test_links_parse_in_order(self):
+        entry = _one_entry(task_facts_field(found_task(status='pending', links=[
+            result_link('r-1', relation='fix', reading='fix not landed'),
+            result_link('r-2', binding='mentioned'),
+        ])))
+
+        assert entry.links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+            ResultLink('r-2', Binding.MENTIONED, None, None),
+        )
+
+    def test_an_entry_without_links_parses_and_renders_as_before(self):
+        field = task_facts_field(found_task(status='pending', title='T'))
+
+        assert _one_entry(field).links == ()
+        assert _lines(field) == [LIVE_HEADER, '- pending: 3651 "T"']
+
+    def test_an_unknown_key_inside_a_link_is_ignored(self):
+        link = {**result_link('r-1', relation='cause'), 'weight': 3}
+
+        assert _one_entry(task_facts_field(found_task(links=[link]))).links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.CAUSE, None),
+        )
+
+    @pytest.mark.parametrize(('link', 'key', 'offending'), [
+        (result_link('r-1', relation='hinders'), 'relation', "'hinders'"),
+        (result_link('r-1', binding='inferred'), 'binding', "'inferred'"),
+        ({**result_link(), 'result_id': 7}, 'result_id', '7'),
+    ], ids=['unknown-relation', 'unknown-binding', 'non-string-result-id'])
+    def test_a_malformed_link_names_its_path_and_value(self, link, key, offending):
+        reason = _malformed_reason(task_facts_field(found_task(), found_task('dark_factory:9', links=[
+            result_link('r-0'), link,
+        ])))
+
+        assert f'tasks[1].links[1].{key}' in reason
+        assert offending in reason
+
+    @pytest.mark.parametrize(('link', 'rule'), [
+        (result_link('r-1', reading='fix landed'), "a reading only with a relation (reading='fix landed')"),
+        (result_link('r-1', binding='mentioned', relation='fix'), 'a relation only on a structural link (binding=mentioned, relation=fix)'),
+    ], ids=['reading-without-relation', 'relation-on-a-mentioned-link'])
+    def test_a_link_breaking_an_invariant_names_its_path_and_the_rule_resultlink_enforces(self, link, rule):
+        reason = _malformed_reason(task_facts_field(found_task(), found_task('dark_factory:9', links=[
+            result_link('r-0'), link,
+        ])))
+
+        assert f'tasks[1].links[1]: {rule}' in reason
+        with pytest.raises(ValueError, match=re.escape(rule)):
+            ResultLink('r-1', Binding(link['binding']), link['relation'] and Relation(link['relation']), link['reading'])
+
+    def test_the_relation_words(self):
+        assert [relation.value for relation in Relation] == ['blocker', 'cause', 'fix', 'relevant']
+
+    def test_the_shared_fixture_declares_exactly_these_relation_words(self):
+        tasks = json.loads(_FIXTURE.read_text())['task_facts']['tasks']
+        declared = {link['relation'] for entry in tasks for link in entry['links']} - {None}
+
+        assert declared == {relation.value for relation in Relation}
+
+
 def _render(value: object, *, project_id: str = PROJECT, own_task_id: str | None = None) -> str:
     return render_live_task_status(
         parse_task_facts(value), project_id=project_id, own_task_id=own_task_id,
@@ -324,6 +403,57 @@ class TestRenderLiveTaskStatus:
         ]
 
 
+def _pending(*links: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    return task_facts_field(found_task('dark_factory:9261', status='pending', links=list(links), **kwargs))
+
+
+class TestRenderDeclarations:
+    """A found structural item prints each declared relation and the server's reading (relations PRD C3)."""
+
+    def test_a_declared_fix_prints_its_reading(self):
+        field = _pending(result_link('r-1', relation='fix', reading='fix not landed'))
+
+        assert _lines(field)[1:] == ['- pending: 9261 "Short title" (declared fix: fix not landed)']
+
+    @pytest.mark.parametrize('relation', ['cause', 'relevant'])
+    def test_a_relation_without_a_reading_is_named_alone(self, relation):
+        assert _lines(_pending(result_link('r-1', relation=relation)))[1:] == [
+            f'- pending: 9261 "Short title" (declared {relation})',
+        ]
+
+    def test_the_declaration_follows_the_finish_and_precedes_the_waits(self):
+        done = task_facts_field(found_task(
+            finished={'how': 'merged', 'commit': '8ca12d33a1b2c3d4'},
+            links=[result_link('r-1', relation='blocker', reading='blocker cleared')],
+        ))
+        waiting = _pending(
+            result_link('r-1', relation='fix', reading='fix not landed'), waits_on=(('dark_factory:3057', 'pending'),),
+        )
+
+        assert _lines(done)[1:] == ['- done: 3651 "Short title" (merged 8ca12d33a1) (declared blocker: blocker cleared)']
+        assert _lines(waiting)[1:] == [
+            '- pending: 9261 "Short title" (declared fix: fix not landed), waits on 3057 (pending)',
+        ]
+
+    def test_a_link_without_a_relation_adds_nothing(self):
+        assert _lines(_pending(result_link('r-1')))[1:] == ['- pending: 9261 "Short title"']
+
+    def test_each_distinct_declaration_prints_once_in_link_order(self):
+        field = _pending(
+            result_link('r-1', relation='cause'),
+            result_link('r-2', relation='fix', reading='fix not landed'),
+            result_link('r-3', relation='cause'),
+            result_link('r-4', binding='mentioned'),
+        )
+
+        assert _lines(field)[1:] == ['- pending: 9261 "Short title" (declared cause) (declared fix: fix not landed)']
+
+    def test_a_task_not_found_prints_no_declaration(self):
+        field = task_facts_field(no_such_task('dark_factory:77', links=[result_link('r-1', relation='fix')]))
+
+        assert _lines(field)[1:] == ['- no such task: 77']
+
+
 _FIXTURE = Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'
 
 
@@ -455,6 +585,71 @@ class TestCombineTaskFacts:
     def test_a_parsed_field_has_nothing_unread(self):
         assert _parsed(task_facts_field(found_task())).unread == ()
 
+    def test_a_ref_in_two_fields_keeps_the_union_of_their_links(self):
+        mentioned = result_link('r-1', binding='mentioned')
+        declared = result_link('r-2', relation='fix', reading='fix not landed')
+        combined = _combined(
+            task_facts_field(found_task('dark_factory:9261', status='pending', links=[mentioned])),
+            task_facts_field(found_task('dark_factory:9261', status='pending', links=[declared, mentioned])),
+        )
+
+        (entry,) = combined.tasks
+        assert entry.links == (
+            ResultLink('r-1', Binding.MENTIONED, None, None),
+            ResultLink('r-2', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+        )
+        assert entry.binding is Binding.STRUCTURAL
+
+    def test_the_answered_entry_wins_and_both_fields_links_are_kept(self):
+        unchecked = unchecked_task(
+            'dark_factory:3651', 'task store read failed: OSError: gone', links=[result_link('r-1', relation='cause')],
+        )
+        answered = found_task(links=[result_link('r-2', relation='blocker', reading='blocker cleared')])
+
+        (entry,) = _combined(task_facts_field(unchecked), task_facts_field(answered)).tasks
+
+        assert (entry.lookup, entry.status, entry.reason) == (Lookup.FOUND, 'done', None)
+        assert entry.links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.CAUSE, None),
+            ResultLink('r-2', Binding.STRUCTURAL, Relation.BLOCKER, 'blocker cleared'),
+        )
+
+
+    def test_a_reading_from_a_reply_that_could_not_check_follows_the_answered_facts(self):
+        unchecked = unchecked_task(
+            'dark_factory:9261', 'task store read failed: OSError: gone', links=[result_link('r-1', relation='fix')],
+        )
+        answered = found_task(
+            'dark_factory:9261', status='pending', links=[result_link('r-1', relation='fix', reading='fix not landed')],
+        )
+
+        combined = _combined(task_facts_field(unchecked), task_facts_field(answered))
+
+        assert combined.tasks[0].links == (ResultLink('r-1', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),)
+        assert render_live_task_status(combined, project_id=PROJECT, own_task_id=None).splitlines() == [
+            LIVE_HEADER, '- pending: 9261 "Short title" (declared fix: fix not landed)',
+        ]
+
+    def test_a_reading_from_a_reply_that_saw_another_status_follows_the_kept_status(self):
+        earlier = found_task(
+            'dark_factory:9261', status='pending', links=[result_link('r-1', relation='fix', reading='fix not landed')],
+        )
+        later = found_task('dark_factory:9261', status='done', links=[
+            result_link('r-2', relation='fix', reading='fix landed'),
+            result_link('r-3', relation='blocker', reading='blocker cleared'),
+        ])
+
+        combined = _combined(task_facts_field(earlier), task_facts_field(later))
+
+        assert combined.tasks[0].links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+            ResultLink('r-2', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+            ResultLink('r-3', Binding.STRUCTURAL, Relation.BLOCKER, None),
+        )
+        assert render_live_task_status(combined, project_id=PROJECT, own_task_id=None).splitlines() == [
+            LIVE_HEADER, '- pending: 9261 "Short title" (declared fix: fix not landed) (declared blocker)',
+        ]
+
 
 class TestRenderUnread:
     _MIX = (
@@ -483,3 +678,63 @@ class TestRenderUnread:
             '- could not be read for part of the recalled memory: '
             'no task store configured; task facts join failed: RuntimeError: boom',
         ]
+
+
+class TestEntryRules:
+    @pytest.mark.parametrize(('value', 'expected'), [
+        ('dark_factory:3651', TaskRef('dark_factory', '3651')),
+        ('reify:12', TaskRef('reify', '12')),
+    ])
+    def test_a_ref_splits_at_the_first_colon(self, value, expected):
+        assert parse_task_ref(value, 'tasks[0].ref') == expected
+
+    @pytest.mark.parametrize('value', ['3651', ':3651', 'dark_factory:', '', None, 3651])
+    def test_a_value_that_is_not_a_project_id_ref_is_refused_by_name(self, value):
+        with pytest.raises(ValueError) as refused:
+            parse_task_ref(value, 'tasks[0].ref')
+
+        message = str(refused.value)
+        assert 'tasks[0].ref' in message
+        assert "is not a 'project:id' ref" in message
+        assert repr(value) in message
+
+    @pytest.mark.parametrize(('lookup', 'status', 'reason'), [
+        (Lookup.FOUND, 'done', None),
+        (Lookup.NO_SUCH_TASK, None, None),
+        (Lookup.COULD_NOT_CHECK, None, 'project not registered'),
+    ])
+    def test_the_well_formed_lookup_shapes_have_no_defect(self, lookup, status, reason):
+        assert lookup_fields_defect(lookup, status, reason) is None
+
+    @pytest.mark.parametrize(('lookup', 'status', 'reason', 'rule', 'offending'), [
+        (Lookup.FOUND, None, None, 'status is set iff FOUND', 'status=None'),
+        (Lookup.NO_SUCH_TASK, 'done', None, 'status is set iff FOUND', "status='done'"),
+        (Lookup.COULD_NOT_CHECK, None, None, 'reason is set iff COULD_NOT_CHECK', 'reason=None'),
+        (Lookup.FOUND, 'done', 'stale', 'reason is set iff COULD_NOT_CHECK', "reason='stale'"),
+    ])
+    def test_a_broken_shape_names_its_rule_and_the_offending_value(self, lookup, status, reason, rule, offending):
+        defect = lookup_fields_defect(lookup, status, reason)
+
+        assert defect is not None
+        assert rule in defect
+        assert offending in defect
+
+    @pytest.mark.parametrize('reason', [None, 'project not registered'])
+    @pytest.mark.parametrize('status', [None, 'done'])
+    @pytest.mark.parametrize('lookup', list(Lookup))
+    def test_an_entry_is_constructible_iff_its_lookup_fields_have_no_defect(self, lookup, status, reason):
+        defect = lookup_fields_defect(lookup, status, reason)
+
+        def build() -> TaskStatusEntry:
+            return TaskStatusEntry(
+                ref=TaskRef('dark_factory', '3651'), binding=Binding.STRUCTURAL, lookup=lookup,
+                status=status, title='Short title', reason=reason,
+                waits_on=(), finished_how=None, finished_commit=None,
+            )
+
+        if defect is None:
+            assert build().lookup is lookup
+        else:
+            with pytest.raises(ValueError) as refused:
+                build()
+            assert defect in str(refused.value)

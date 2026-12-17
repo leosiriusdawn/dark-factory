@@ -21,7 +21,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar, assert_never
 
 import aiosqlite
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
 from shared.timestamps import parse_timestamp_or_warn
 
 from dashboard.data.datum import Datum, DatumState, unknown_datum
@@ -37,7 +37,7 @@ _Tally = TypeVar('_Tally')
 def _load_escalations(escalations_dir: Path) -> list[dict]:
     """Load all escalation JSON files from the queue root and archive subtree.
 
-    Uses :func:`escalation.queue.iter_all_escalation_paths` to perform a
+    Uses :func:`escalation.scan.iter_all_escalation_paths` to perform a
     two-tier scan: queue root first, then ``archive/YYYY-MM-DD/`` subdirs.
     Deduplication by filename stem is handled by the helper (root wins on
     id collisions).  A missing or non-directory *escalations_dir* yields an

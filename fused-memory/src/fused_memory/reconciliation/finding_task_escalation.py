@@ -49,6 +49,8 @@ from typing import Any, Protocol
 
 from shared.timestamps import parse_timestamp_or_warn
 
+from fused_memory.reconciliation.flag_identity import parse_flag_subject
+
 __all__ = [
     'FINDING_TASK_ESCALATION_CATEGORY',
     'FINDING_TASK_ESCALATION_LEVEL',
@@ -224,13 +226,18 @@ def is_routable_task_id(task_id: str) -> bool:
 def _sole_task_id_part(value: object) -> str | None:
     """Return the single task id inside *value*, or None if it is not exactly one.
 
+    *value* is read with
+    ``fused_memory/reconciliation/flag_identity.py::parse_flag_subject``, so
+    only a ``str`` or an ``int`` names a task: a bool, a float, a list or a
+    dict is never stringified into a routable id.
+
     A ``task_id`` field is NOT guaranteed to hold one id. A comma-joined value
     (e.g. ``'5040,5149'``) is a DOCUMENTED supported shape: ``add_finding``
     stores the value canonicalized by
-    ``fused_memory/server/recon_report.py::_canonicalize_task_id_string``, which
-    splits on ``','``, sorts and REJOINS with ``','`` — and ``flagged_items``
-    copies that straight through. So a finding about two tasks arrives here as
-    a single joined string.
+    ``fused_memory/reconciliation/flag_identity.py::recon_signature_task_id``,
+    which sorts the components and REJOINS them with ``','`` — and
+    ``flagged_items`` copies that straight through. So a finding about two
+    tasks arrives here as a single joined string.
 
     Routing such a value verbatim would be worse than not routing it. The id is
     load-bearing twice over: ``EscalationQueue.make_id`` builds
@@ -257,16 +264,8 @@ def _sole_task_id_part(value: object) -> str | None:
     stray whitespace or a trailing comma (``' 5040 , '``) still resolves to
     ``'5040'`` instead of being routed verbatim.
     """
-    if value is None:
-        return None
-    # Same split shape as recon_report.py::_split_task_id_parts, kept as a local
-    # literal rather than an import: this module's purity contract (see the
-    # module docstring) keeps it free of server/ imports, and the expression is
-    # one line.
-    parts = {p.strip() for p in str(value).split(',') if p.strip()}
-    if len(parts) != 1:
-        return None
-    return parts.pop()
+    components = parse_flag_subject(value).components
+    return components[0] if len(components) == 1 else None
 
 
 def _routable_task_id(value: object) -> str | None:

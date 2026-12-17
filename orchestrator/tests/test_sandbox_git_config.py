@@ -21,10 +21,13 @@ from unittest.mock import patch
 
 import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
+
+pytestmark = pytest.mark.medium
 
 
 def _git_ok(repo: Path, *args: str) -> None:
@@ -206,7 +209,7 @@ class TestSandboxedDispatchGitConfig:
                 backend=backend,
                 model='opus',
                 max_turns=1,
-                max_budget_usd=0.01,
+                max_budget_usd=INVOCATION_COST_FLOOR_USD,
                 sandbox_modules=sandbox_modules,
                 env_overrides=overrides,
             )

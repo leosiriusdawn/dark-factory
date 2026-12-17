@@ -10,7 +10,8 @@ sequences, collapses whitespace, and lowercases the hint so superficial
 textual variation (shifting line numbers, colour codes) does not defeat the
 equality check.
 
-Two test classes:
+Two test classes (the signature itself is tested in
+test_verify_repeat_guard.py):
   TestNormalizeCauseHint  — pure-unit tests for the normaliser helper.
   TestSignatureRepeatLoopGuard — integration tests driving
     ``_verify_debugfix_loop`` with injected VerifyResult sequences, mirroring
@@ -30,7 +31,13 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, _normalize_cause_hint
+from orchestrator.workflow import (
+    TaskWorkflow,
+    WorkflowOutcome,
+    _normalize_cause_hint,
+)
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Unit tests for _normalize_cause_hint
@@ -193,6 +200,7 @@ class TestSignatureRepeatLoopGuard:
         assert hasattr(workflow, '_failure_signature_history')
         assert workflow._failure_signature_history == []
 
+    @pytest.mark.large
     async def test_three_identical_signatures_triggers_blocked(
         self, config, git_ops, task_assignment, monkeypatch, caplog,
     ):
@@ -229,6 +237,7 @@ class TestSignatureRepeatLoopGuard:
         )
         assert '42' in warning_text  # task id
 
+    @pytest.mark.large
     async def test_line_number_variants_normalise_to_same_signature(
         self, config, git_ops, task_assignment, monkeypatch,
     ):
@@ -256,6 +265,7 @@ class TestSignatureRepeatLoopGuard:
             f'expected guard at attempt 3 (normaliser wired), got {verify_mock.await_count}'
         )
 
+    @pytest.mark.large
     async def test_mixed_categories_exhaust_global_cap(
         self, config, git_ops, task_assignment, monkeypatch,
     ):
@@ -285,6 +295,7 @@ class TestSignatureRepeatLoopGuard:
             f'expected global cap at {config.max_verify_attempts}, got {verify_mock.await_count}'
         )
 
+    @pytest.mark.large
     async def test_blip_then_repeat_uses_last_n_equal_window(
         self, config, git_ops, task_assignment, monkeypatch,
     ):

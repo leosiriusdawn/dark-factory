@@ -17,17 +17,22 @@ from orchestrator.completion_record import completion_record_metadata
 
 from fused_memory.config.schema import _default_topic_guard_clusters
 from fused_memory.memory_metadata import (
+    DECLARED_LINK_KEYS,
     KIND_REGISTRY,
     ORCHESTRATOR_COMPLETION_SOURCE,
     TARGETED_RECONCILIATION_SOURCE,
     TOPIC_SLUG_MAX_LEN,
     TOPIC_SLUG_RE,
     MemoryMetadataValidationError,
+    declaration,
     is_completion_record,
     is_orchestrator_completion_record,
     is_reconciliation_completion_echo,
     normalize_supersedes,
+    stamp_declaration,
 )
+from fused_memory.utils.canonical_labels import Referent
+from fused_memory.utils.referent_resolution import Declaration, DeclaredLink, Relation
 
 #: Leaf α's census artifact AS OF DERIVATION — the frozen oracle the
 #: registry and the >=1000 blessed-key cut are grandfathered from.
@@ -346,7 +351,7 @@ class TestKeyLayers:
 
         assert frozenset({
             'category',    # memory_service.py:2193 (add_memory), :2542 (add_system_record)
-            'recon_pool',  # _apply_cycle_summary_metadata_tagging (memory_service.py:389)
+            'recon_pool',  # services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging
             # NOTE: `run_id` is stamped by that same helper, but mem0 also owns
             # it, so it is classified under MEM0_MANAGED_METADATA_KEYS only —
             # see test_layers_are_pairwise_disjoint.
@@ -357,6 +362,13 @@ class TestKeyLayers:
                            # server's own field.
             'unverified_claim',  # stamped by MemoryService.add_memory when the
                                  # completion-claim gate flags a write (task 4715).
+            'category_source',  # stamped beside `category` at both write seams (task 4870).
+            'record_type',  # cycle-summary mirror discriminator (task 14416); see memory_metadata.py::SERVER_STAMPED_KEYS
+            # The declared links, stamped by memory_metadata.stamp_declaration
+            # on every notes write (task 12464).
+            'task_links',
+            'task_link_relations',
+            'file_links',
         }) == SERVER_STAMPED_KEYS
 
     def test_unverified_claim_tag_is_a_server_stamped_key(self):
@@ -819,6 +831,45 @@ class TestParentLivenessViolation:
             parent_liveness_violation(_UUID, code='parent_id_something_else')
 
 
+class TestTopicSlugFoldedViolation:
+    """The non-fatal census code a write seam emits when it folds a topic.
+
+    3626 ruling E: a fixable spelling is folded to its slug at the seam
+    rather than refused. The code and its wording live here, beside the
+    liveness codes, so the seam and ``consolidate_memories`` cannot word
+    the census line two ways.
+    """
+
+    def test_code_is_exported(self):
+        import fused_memory.memory_metadata as mm
+        from fused_memory.memory_metadata import TOPIC_SLUG_FOLDED_CODE
+
+        assert TOPIC_SLUG_FOLDED_CODE == 'topic_slug_folded'
+        assert 'TOPIC_SLUG_FOLDED_CODE' in mm.__all__
+        assert 'topic_slug_folded_violation' in mm.__all__
+
+    def test_violation_shape_is_non_fatal(self):
+        from fused_memory.memory_metadata import (
+            TOPIC_SLUG_FOLDED_CODE,
+            MetadataViolation,
+            topic_slug_folded_violation,
+        )
+
+        v = topic_slug_folded_violation('Foo_Bar', 'foo-bar')
+        assert isinstance(v, MetadataViolation)
+        assert v.key == 'topic'
+        assert v.code == TOPIC_SLUG_FOLDED_CODE
+        assert v.fatal is False
+
+    def test_message_names_raw_folded_and_the_registry(self):
+        from fused_memory.memory_metadata import topic_slug_folded_violation
+
+        text = topic_slug_folded_violation('Foo_Bar', 'foo-bar').message
+        assert 'Foo_Bar' in text
+        assert 'foo-bar' in text
+        assert MemoryMetadataValidationError.REGISTRY_LOCATION in text
+
+
 def _codes(violations):
     return {v.code for v in violations}
 
@@ -876,6 +927,31 @@ class TestValidateMemoryMetadata:
 
     def test_non_str_topic(self):
         assert _codes(self._validate({'topic': 123})) == {'invalid_topic_type'}
+
+    def _topic_message(self, topic):
+        violations = _by_key(self._validate({'topic': topic}), 'topic')
+        assert [v.code for v in violations] == ['invalid_topic_slug']
+        return violations[0].message
+
+    def test_bad_topic_message_states_the_rule_in_prose(self):
+        assert 'underscore' in self._topic_message('bad_slug')
+
+    def test_bad_topic_message_names_the_fold_result(self):
+        assert "'bad-slug'" in self._topic_message('bad_slug')
+
+    def test_unfoldable_topic_message_says_nothing_to_fold(self):
+        assert 'nothing to fold' in self._topic_message('!!!')
+
+    def test_over_length_topic_message_names_the_folded_length_and_cap(self):
+        text = self._topic_message('a' * (TOPIC_SLUG_MAX_LEN + 1))
+        assert str(TOPIC_SLUG_MAX_LEN + 1) in text
+        assert str(TOPIC_SLUG_MAX_LEN) in text
+        assert 'too long' in text
+
+    def test_unfoldable_and_over_length_messages_differ(self):
+        assert self._topic_message('!!!').replace("'!!!'", '') != self._topic_message(
+            'a' * (TOPIC_SLUG_MAX_LEN + 1)
+        ).replace(repr('a' * (TOPIC_SLUG_MAX_LEN + 1)), '')
 
     # -- canonical -------------------------------------------------------
 
@@ -1258,7 +1334,7 @@ class TestCanonicalRoutingRule:
     # TypeError), and the seam's warn-mode test would stop seeing the census
     # code.  A dedicated test would pin call shape rather than behaviour and
     # add nothing the siblings do not already catch.  The reason it is sync
-    # while `_check_canonical_uniqueness` is async is in its docstring.
+    # while `memory_metadata_policy.py::check_canonical_uniqueness` is async is in its docstring.
 
 
 class TestCompletionRecordRegistry:
@@ -1329,3 +1405,165 @@ class TestCompletionRecordRegistry:
     )
     def test_the_echo_predicate_tells_the_echo_from_the_reconcilers_other_notes(self, meta, expected):
         assert is_reconciliation_completion_echo(meta) is expected
+
+
+# ---------------------------------------------------------------------------
+# The stored form of a declaration (fused-recall plan 2 α, PRD C2)
+# ---------------------------------------------------------------------------
+
+_PROJECT = 'dark_factory'
+_OWN_3127 = Referent(number='3127')
+_REIFY_132 = Referent(number='132', project_id='reify')
+_FULL = Declaration(
+    task_links=(DeclaredLink(_OWN_3127, Relation.BLOCKER), DeclaredLink(_REIFY_132)),
+    file_paths=('orchestrator/src/orchestrator/verify.py', 'scripts/x.py'),
+)
+
+
+class TestStampDeclaration:
+    """``stamp_declaration`` is the one writer of the three link keys."""
+
+    def test_writes_the_three_keys_with_the_project_always_explicit(self):
+        meta: dict = {'source': 'agent'}
+
+        stamp_declaration(meta, _FULL, project_id=_PROJECT)
+
+        assert meta == {
+            'source': 'agent',
+            'task_links': ['dark_factory:3127', 'reify:132'],
+            'task_link_relations': {'dark_factory:3127': 'blocker'},
+            'file_links': ['orchestrator/src/orchestrator/verify.py', 'scripts/x.py'],
+        }
+
+    def test_the_relation_map_holds_only_links_with_a_word(self):
+        meta: dict = {}
+
+        stamp_declaration(
+            meta, Declaration(task_links=(DeclaredLink(_OWN_3127),)), project_id=_PROJECT,
+        )
+
+        assert meta == {'task_links': ['dark_factory:3127']}
+
+    def test_files_only_writes_only_file_links(self):
+        meta: dict = {}
+
+        stamp_declaration(meta, Declaration(file_paths=('a.py',)), project_id=_PROJECT)
+
+        assert meta == {'file_links': ['a.py']}
+
+    @pytest.mark.parametrize('empty', [None, Declaration()], ids=['none', 'empty'])
+    def test_an_empty_declaration_strips_caller_values_and_leaves_no_key(self, empty):
+        meta = {
+            'task_links': ['dark_factory:1'],
+            'task_link_relations': {'dark_factory:1': 'fix'},
+            'file_links': ['forged.py'],
+            'source': 'agent',
+        }
+
+        stamp_declaration(meta, empty, project_id=_PROJECT)
+
+        assert meta == {'source': 'agent'}
+
+    def test_a_caller_value_is_replaced_not_merged(self):
+        meta = {'task_links': ['dark_factory:1'], 'file_links': ['forged.py']}
+
+        stamp_declaration(
+            meta, Declaration(task_links=(DeclaredLink(_OWN_3127),)), project_id=_PROJECT,
+        )
+
+        assert meta == {'task_links': ['dark_factory:3127']}
+
+    def test_the_key_set_is_the_three_names(self):
+        assert frozenset({'task_links', 'task_link_relations', 'file_links'}) == DECLARED_LINK_KEYS
+
+
+class TestReadDeclaration:
+    """``declaration`` is the one reader; it never raises."""
+
+    def test_reads_the_stamped_form_back_project_qualified(self):
+        meta: dict = {}
+        stamp_declaration(meta, _FULL, project_id=_PROJECT)
+
+        assert declaration(meta) == Declaration(
+            task_links=(
+                DeclaredLink(Referent(number='3127', project_id=_PROJECT), Relation.BLOCKER),
+                DeclaredLink(_REIFY_132),
+            ),
+            file_paths=_FULL.file_paths,
+        )
+
+    @pytest.mark.parametrize('meta', [{}, {'source': 'agent'}], ids=['empty', 'unrelated'])
+    def test_a_record_without_the_keys_reads_empty(self, meta):
+        assert declaration(meta) == Declaration()
+
+    @pytest.mark.parametrize(
+        ('meta', 'expected'),
+        [
+            pytest.param(
+                {'task_links': ['dark_factory:1'], 'task_link_relations': {'dark_factory:2': 'fix'}},
+                Declaration(task_links=(DeclaredLink(Referent(number='1', project_id=_PROJECT)),)),
+                id='relation-key-not-in-task-links',
+            ),
+            pytest.param(
+                {'task_links': ['dark_factory:1'], 'task_link_relations': {'dark_factory:1': 'depends'}},
+                Declaration(task_links=(DeclaredLink(Referent(number='1', project_id=_PROJECT)),)),
+                id='unknown-relation-word',
+            ),
+            pytest.param(
+                {'task_links': 'dark_factory:1', 'file_links': ['a.py']},
+                Declaration(file_paths=('a.py',)),
+                id='non-list-task-links',
+            ),
+            pytest.param(
+                {'task_links': ['dark_factory:1', 'not a ref']},
+                Declaration(task_links=(DeclaredLink(Referent(number='1', project_id=_PROJECT)),)),
+                id='unparsable-ref',
+            ),
+            pytest.param(
+                {'task_links': ['dark_factory:1', 7]},
+                Declaration(task_links=(DeclaredLink(Referent(number='1', project_id=_PROJECT)),)),
+                id='non-str-ref',
+            ),
+            pytest.param(
+                {'file_links': ['/etc/x', 'a.py']},
+                Declaration(file_paths=('a.py',)),
+                id='malformed-file-path',
+            ),
+            pytest.param(
+                {'file_links': ['./a.py', 'b.py']},
+                Declaration(file_paths=('b.py',)),
+                id='file-path-not-in-its-stored-spelling',
+            ),
+            pytest.param(
+                {'task_links': ['dark_factory:1'], 'task_link_relations': ['fix']},
+                Declaration(task_links=(DeclaredLink(Referent(number='1', project_id=_PROJECT)),)),
+                id='non-dict-relation-map',
+            ),
+            pytest.param(
+                {'file_links': 'a.py'},
+                Declaration(),
+                id='non-list-file-links',
+            ),
+        ],
+    )
+    def test_a_broken_part_is_dropped_and_reported_once(self, meta, expected):
+        reports: list[str] = []
+
+        assert declaration(meta, on_malformed=reports.append) == expected
+        assert len(reports) == 1, reports
+
+    def test_the_default_report_is_a_warning(self, caplog):
+        with caplog.at_level('WARNING', logger='fused_memory.memory_metadata'):
+            result = declaration({'task_links': ['not a ref']})
+
+        assert result == Declaration()
+        assert any(record.levelname == 'WARNING' for record in caplog.records), caplog.records
+
+    def test_a_well_formed_record_reports_nothing(self):
+        meta: dict = {}
+        stamp_declaration(meta, _FULL, project_id=_PROJECT)
+        reports: list[str] = []
+
+        declaration(meta, on_malformed=reports.append)
+
+        assert reports == []

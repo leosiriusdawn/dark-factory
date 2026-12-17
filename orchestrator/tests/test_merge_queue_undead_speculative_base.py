@@ -20,15 +20,17 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
+from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     RecordingEscalations,
     VerifyScript,
     hangs_until,
@@ -39,7 +41,7 @@ from _merge_lane_fakes import (
     raises,
     running_lane,
 )
-from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -48,7 +50,7 @@ from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_base_detector import VERIFY_BASE_DIVERGENCE_SENTINEL
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
@@ -146,7 +148,9 @@ class _TreeRecordingRemote(FakeRemoteRunner):
     between recording it and starting it: once ``release`` is set, a recorded
     verify with the host not ``live`` has returned. A commit git cannot read
     goes to ``unreadable`` instead of raising, since an exception here would
-    reach the lane as a failed verify rather than the test as an error."""
+    reach the lane as a failed verify rather than the test as an error.
+    ``before_verdict``, when set, runs on each recorded verify before it
+    answers."""
 
     def __init__(
         self, name: str, repo: Path, *, release: asyncio.Event, entered: asyncio.Event,
@@ -155,12 +159,15 @@ class _TreeRecordingRemote(FakeRemoteRunner):
         self.repo = repo
         self.verifies: list[_RemoteVerify] = []
         self.unreadable: list[str] = []
+        self.before_verdict: Callable[[_RemoteVerify], Awaitable[None]] | None = None
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
         change_rc, change = await _task_files(self.repo, *_change_listing(merge_sha))
         tree_rc, tree = await _task_files(self.repo, *_tree_listing(merge_sha))
         if change_rc == tree_rc == 0:
             self.verifies.append(_RemoteVerify(change=change, tree=tree))
+            if self.before_verdict is not None:
+                await self.before_verdict(self.verifies[-1])
         else:
             self.unreadable.append(merge_sha)
         return await super().run_merge_verify(merge_sha, spec)
@@ -224,10 +231,12 @@ async def _until(
 
 @dataclasses.dataclass
 class _Run:
-    """A running lane: H's verify on 'head-host' is held until ``release_h``."""
+    """A running lane: H's verify on 'head-host' is held until ``release_h``;
+    ``lane_run`` is the lane's run() task the gate barriers wait on."""
 
     scene: _Scene
     lane: MergeLane
+    lane_run: LaneRun
     queue: asyncio.Queue[Any]
     reqs: dict[str, MergeRequest]
     changes: Mapping[str, Tree]
@@ -302,12 +311,11 @@ async def _running(
         speculation_depth=speculation_depth, remote_runners=[head_host],
         event_store=scene.events, escalation_queue=scene.escalations,
     )
-    async with running_lane(lane):
-        run = _Run(scene, lane, queue, reqs, changes, local, head_host, release_h)
+    async with running_lane(lane) as lane_run:
+        run = _Run(scene, lane, lane_run, queue, reqs, changes, local, head_host, release_h)
         run.put('H')
-        await wait_responsive(
-            h_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-            label='H verifying on head-host',
+        await lane_run.reaches(
+            h_entered, label='H verifying on head-host', unresolved=(reqs['H'],),
         )
         yield run
 
@@ -319,9 +327,9 @@ async def _stage_behind_a_local_verify(
     speculatively behind it and waiting for a host, T last and on S; returns
     S's original merge commit, read off T's speculative merge."""
     run.put(verifying)
-    await wait_responsive(
-        entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-        label=f'{verifying} verifying on local',
+    await run.lane_run.reaches(
+        entered, label=f'{verifying} verifying on local',
+        unresolved=(run.reqs['H'], run.reqs[verifying]),
     )
     run.put(*stacked)
     await run.awaiting_dispatch(*stacked)
@@ -413,13 +421,21 @@ class TestAnAbandonedPredecessorsCommitIsDead:
         wait for a host. S's waiter goes away, then H lands and frees
         'head-host' while X still verifies. S is abandoned at its dispatch,
         and T, dispatched on 'head-host', must be re-merged before it
-        verifies."""
+        verifies. T's verdict is held until X has been read verifying: a
+        green T contains X and would land it on that verdict (task 10995)."""
         scene = _scene(tmp_path)
         x_entered, release_x = asyncio.Event(), asyncio.Event()
         x_holds = hangs_until(release_x, entered=x_entered)
+        release_t = asyncio.Event()
+
+        async def _hold_t_verdict(verify: _RemoteVerify) -> None:
+            if 'T.txt' in verify.change:
+                await release_t.wait()
+
         async with _running(
             scene, ('H', 'X', 'S', 'T'), local_scripts={'X': [x_holds]}, speculation_depth=3,
         ) as run:
+            run.head_host.before_verdict = _hold_t_verdict
             s_commit = await _stage_behind_a_local_verify(run, 'X', x_entered, ('S', 'T'))
 
             run.reqs['S'].result.cancel()
@@ -441,25 +457,49 @@ class TestAnAbandonedPredecessorsCommitIsDead:
             assert run.divergence_alarms() == []
 
             release_x.set()
-            statuses = {name: await run.outcome_status(name) for name in ('X', 'T')}
-            assert statuses == dict.fromkeys(('X', 'T'), 'done'), statuses
+            assert await run.outcome_status('X') == 'done'
+            release_t.set()
+            assert await run.outcome_status('T') == 'done'
             assert await _tree_of(scene.repo, 'main') == {'H.txt', 'X.txt', 'T.txt'}
             assert run.divergence_alarms() == []
 
 
-async def _t_verified_on_s_behind_it(run: _Run) -> None:
-    """H lands and frees 'head-host'; T dispatches there on S's still-live
-    commit while S verifies on local, and its verify passes."""
+def _lease_activity(run: _Run, name: str) -> str | None:
+    rows = [r for r in run.lane.snapshot()['occupancy']['leases'] if r['task_id'] == name]
+    return rows[0]['activity'] if rows else None
+
+
+#: T's verdict is taken: its host released behind S, or kept by T at the
+#: front once S has left the deque ahead of it.
+_VERDICT_TAKEN = frozenset({'verified_pending_landing', 'finished'})
+
+
+async def _t_verifying_on_s_behind_it(run: _Run) -> None:
+    """H lands and frees 'head-host'; T's first verify there runs on S's
+    still-live commit while S verifies on local."""
     run.release_h.set()
     assert await run.outcome_status('H') == 'done'
+    await _until(lambda: bool(run.remote_trees_of('T')), label="T's verify on head-host")
+    assert run.remote_trees_of('T')[0] == _ON_S_LIVE_COMMIT
+
+
+async def _t_verified_on_s_behind_it(run: _Run) -> None:
+    """T verifies on S's still-live commit, its verify passes, and the lane has
+    taken that verdict, so whatever T's green adopts is already decided."""
+    await _t_verifying_on_s_behind_it(run)
     await _until(
-        lambda: bool(run.remote_trees_of('T')) and not run.head_host.live,
-        label="T's verify on head-host passed",
+        lambda: _lease_activity(run, 'T') in _VERDICT_TAKEN,
+        label="the lane took T's passing verdict from head-host",
     )
     assert run.remote_trees_of('T') == [_ON_S_LIVE_COMMIT]
-    assert lane_state(run.lane, run.reqs['S'].request_id) == 'verifying', (
-        'precondition: T verified while S still verified'
-    )
+
+
+def _s_tip_adopted(run: _Run) -> bool:
+    return 'tip_adopted' in [
+        e['data']['cause'] for e in run.scene.events.fetch_events_by_type(
+            EventType.merge_verify_cancelled,
+        ) if e.get('task_id') == 'S'
+    ]
 
 
 def _assert_t_reverified_without_s(run: _Run) -> None:
@@ -478,16 +518,28 @@ class TestAVerdictTakenOnALivePredecessorIsNotAdoptedOnceItLeaves:
         self, tmp_path: Path,
     ) -> None:
         """S's local verify defers once T's verify has passed on S's commit,
-        so S's request is requeued and merges afresh."""
+        so S's request is requeued and merges afresh. Main moves by a pure ref
+        bump under T's first verify, so T's green adopts nothing (task 10995)
+        and S is still verifying when it defers."""
         scene = _scene(tmp_path)
         s_entered, release_s = asyncio.Event(), asyncio.Event()
         lane_held = raises(MergeVerifyLeaseHeld(scene.repo / '_merge-verify', 4242))
         s_defers = dataclasses.replace(lane_held, release=release_s, entered=s_entered)
+        bumps: list[str] = []
+
+        async def _move_main_under_t(verify: _RemoteVerify) -> None:
+            if 'T.txt' in verify.change and not bumps:
+                bumps.append(await _external_main_bump(scene.repo))
+
         async with _running(
             scene, ('H', 'S', 'T'), local_scripts={'S': [s_defers]}, speculation_depth=2,
         ) as run:
+            run.head_host.before_verdict = _move_main_under_t
             await _stage_behind_a_local_verify(run, 'S', s_entered, ('T',))
             await _t_verified_on_s_behind_it(run)
+            assert lane_state(run.lane, run.reqs['S'].request_id) == 'verifying', (
+                'precondition: T verified while S still verified'
+            )
 
             release_s.set()
             statuses = {name: await run.outcome_status(name) for name in ('T', 'S')}
@@ -499,20 +551,27 @@ class TestAVerdictTakenOnALivePredecessorIsNotAdoptedOnceItLeaves:
     async def test_a_verdict_on_a_predecessor_dropped_after_it_is_not_adopted(
         self, tmp_path: Path,
     ) -> None:
-        """S's waiter goes away once T's verify has passed on S's commit, so
-        the lane drops S mid-verify. Adopting T's verdict would land S's work
-        with T."""
+        """S's waiter goes away once T's verify has run on S's commit and
+        before its verdict. A request already abandoned refuses adoption
+        (task 10995), so T's green adopts nothing and the lane drops S
+        mid-verify. Adopting T's verdict would land S's work with T."""
         scene = _scene(tmp_path)
         s_entered = asyncio.Event()
         s_holds = hangs_until(asyncio.Event(), entered=s_entered)
+
         async with _running(
             scene, ('H', 'S', 'T'), local_scripts={'S': [s_holds]}, speculation_depth=2,
         ) as run:
-            await _stage_behind_a_local_verify(run, 'S', s_entered, ('T',))
-            await _t_verified_on_s_behind_it(run)
+            async def _s_waiter_leaves_under_t(verify: _RemoteVerify) -> None:
+                if 'T.txt' in verify.change:
+                    run.reqs['S'].result.cancel()
 
-            run.reqs['S'].result.cancel()
+            run.head_host.before_verdict = _s_waiter_leaves_under_t
+            await _stage_behind_a_local_verify(run, 'S', s_entered, ('T',))
+            await _t_verifying_on_s_behind_it(run)
+
             assert await run.outcome_status('T') == 'done'
+            assert not _s_tip_adopted(run), "T's green must not adopt an abandoned S"
             _assert_t_reverified_without_s(run)
             assert await _tree_of(scene.repo, 'main') == {'H.txt', 'T.txt'}
             assert run.divergence_alarms() == []

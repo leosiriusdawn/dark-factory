@@ -1,0 +1,137 @@
+{
+ "covered_files": 1239,
+ "sampled_tests": 2096,
+ "totals": {
+  "decorated_function": 2060,
+  "functions": 23568,
+  "module_globals_assigned_in_functions": 34,
+  "functions_reading_a_global_assigned_in_another_function": 17,
+  "classes": 4499,
+  "dataclass_like": 2147,
+  "classes_with_bases": 1959,
+  "enum_namedtuple_typeddict_model_protocol": 1249,
+  "classes_with_class_attributes": 1712,
+  "decorated_function_nonstd_decorator": 457,
+  "getattr_nonliteral_name": 141,
+  "self_or_cls_read_of_class_attribute": 2105,
+  "function_local_import_stmt": 812,
+  "function_local_first_party_from_import": 664,
+  "hasattr_nonliteral_name": 7,
+  "setattr_nonliteral_name": 20,
+  "vars_call": 11,
+  "delattr_nonliteral_name": 1,
+  "import_module_call": 9,
+  "module___getattr__": 2,
+  "classes_with_metaclass_or_kw": 6,
+  "__dict___access": 8,
+  "locals_call": 2,
+  "globals_call": 2,
+  "eval_call": 1
+ },
+ "files_with": {
+  "decorated_function": 519,
+  "functions": 1238,
+  "classes": 899,
+  "dataclass_like": 641,
+  "classes_with_bases": 587,
+  "enum_namedtuple_typeddict_model_protocol": 450,
+  "classes_with_class_attributes": 558,
+  "decorated_function_nonstd_decorator": 57,
+  "getattr_nonliteral_name": 86,
+  "self_or_cls_read_of_class_attribute": 233,
+  "function_local_import_stmt": 109,
+  "module_globals_assigned_in_functions": 23,
+  "functions_reading_a_global_assigned_in_another_function": 11,
+  "function_local_first_party_from_import": 85,
+  "hasattr_nonliteral_name": 4,
+  "setattr_nonliteral_name": 16,
+  "vars_call": 6,
+  "delattr_nonliteral_name": 1,
+  "import_module_call": 7,
+  "module___getattr__": 2,
+  "classes_with_metaclass_or_kw": 4,
+  "__dict___access": 5,
+  "locals_call": 1,
+  "globals_call": 2,
+  "eval_call": 1
+ },
+ "import_time_executed_functions": 1334,
+ "files_with_import_time_executed_functions": 367,
+ "tests_with_unkeyed_import_time_function": 2096,
+ "test_function_pairs_unkeyed_import_time": 74351,
+ "import_time_function_examples": {
+  "client-feed/src/client_feed/contract.py": [
+   "FileRevealed._content_present_unless_deleted",
+   "MergeLanded._one_title_per_task",
+   "Quarantined._reasons_are_unique",
+   "VerifyTestResults._counts_cover_the_cases",
+   "_duplicates"
+  ],
+  "client-feed/src/client_feed/defect_ref.py": [
+   "portal_ref"
+  ],
+  "client-feed/src/client_feed/filer_tools.py": [
+   "ListingCaller.list_tools",
+   "ToolCaller.call_tool"
+  ],
+  "client-feed/src/client_feed/fold.py": [
+   "_covering_every_event_model",
+   "_handled"
+  ],
+  "client-feed/src/client_feed/policy.py": [
+   "Policy._filer_state_dir_stands_apart",
+   "Policy._free_globs_default_to_the_test_and_docs_globs",
+   "Policy._out_and_in_dirs_stand_apart",
+   "Policy.require_filer_state_dir_apart",
+   "_glob_regex"
+  ],
+  "client-feed/src/client_feed/sources/events.py": [
+   "_phase_change"
+  ],
+  "client-feed/src/client_feed/sources/tasks.py": [
+   "_json_at",
+   "_metadata_at"
+  ],
+  "client-feed/tests/_archive_files.py": [
+   "junit_xml",
+   "passed",
+   "red"
+  ],
+  "client-feed/tests/_defects.py": [
+   "declared",
+   "quarantined",
+   "reported",
+   "restated"
+  ],
+  "cockpit/src/cockpit/clipboard.py": [
+   "ClipboardRunner.__call__"
+  ],
+  "cockpit/src/cockpit/panes/decision_queue.py": [
+   "_QueueRowLike.filed_at",
+   "_QueueRowLike.project",
+   "_QueueRowLike.question",
+   "_QueueRowLike.score",
+   "_QueueRowLike.task_id"
+  ],
+  "dashboard/src/dashboard/asset_build.py": [
+   "_page_build_meta"
+  ],
+  "dashboard/src/dashboard/config.py": [
+   "DashboardConfig.__post_init__",
+   "DashboardConfig._runtime_data_dir",
+   "DashboardConfig.all_project_roots",
+   "DashboardConfig.reconciliation_escalations_dir",
+   "_discover_escalation_urls"
+  ],
+  "dashboard/src/dashboard/data/active_tasks.py": [
+   "TasksBudget.__post_init__",
+   "UnitRowMemo.__init__"
+  ],
+  "dashboard/src/dashboard/data/census.py": [
+   "TaskCensus.to_wire",
+   "_census_of",
+   "_census_of.tally",
+   "build_census"
+  ]
+ }
+}

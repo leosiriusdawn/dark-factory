@@ -66,11 +66,12 @@ const cells = loadTaskRowCells().cells;
 
 const {
   strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, filedCellState,
-  STRAND_TITLE, MUTED_COLOR,
+  titledDeps, STRAND_TITLE, MUTED_COLOR,
 } = cells;
 
 const EXPECTED_FUNCTION_NAMES = [
   'strandBadgeState', 'agentCellState', 'locksCellState', 'schedulerLocksDatum', 'filedCellState',
+  'titledDeps',
 ];
 const EXPECTED_EXPORT_NAMES = [...EXPECTED_FUNCTION_NAMES, 'STRAND_TITLE', 'MUTED_COLOR'];
 
@@ -513,3 +514,64 @@ for (const raw of ['not-a-time', '', 12345]) {
     });
   });
 }
+
+// ---------------------------------------------------------------------------
+// titledDeps — a dependency chip's title is its own row's title
+//
+// Rows ship each dep as {id, done}; the title is looked up in the rows the
+// view holds, keyed by uid, and is '' when the view holds no row for it.
+// ---------------------------------------------------------------------------
+
+const DEP_ROW = { id: 'proj/T-1', title: 'alpha dep title' };
+const OTHER_ROW = { id: 'proj/T-2', title: 'beta dep title' };
+const ROWS_BY_ID = new Map([[DEP_ROW.id, DEP_ROW], [OTHER_ROW.id, OTHER_ROW]]);
+
+test('titledDeps: a dep with a row takes that row\'s title, from the title-less wire shape', () => {
+  const task = { id: 'proj/T-9', deps: [{ id: DEP_ROW.id, done: false }] };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID), [
+    { id: DEP_ROW.id, done: false, title: DEP_ROW.title },
+  ]);
+});
+
+test('titledDeps: the row\'s title wins over any title the dep entry still carries', () => {
+  const task = { id: 'proj/T-9', deps: [{ id: DEP_ROW.id, done: true, title: 'stale' }] };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID), [
+    { id: DEP_ROW.id, done: true, title: DEP_ROW.title },
+  ]);
+});
+
+test('titledDeps: a dep the view holds no row for is titled \'\' and keeps its id and done', () => {
+  const task = { id: 'proj/T-9', deps: [{ id: 'proj/T-999', done: true }] };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID), [{ id: 'proj/T-999', done: true, title: '' }]);
+});
+
+test('titledDeps: a task with missing or empty deps gives []', () => {
+  assert.deepEqual(titledDeps({ id: 'proj/T-9' }, ROWS_BY_ID), []);
+  assert.deepEqual(titledDeps({ id: 'proj/T-9', deps: [] }, ROWS_BY_ID), []);
+});
+
+test('titledDeps: returns new objects and leaves the task\'s deps unmutated', () => {
+  const task = {
+    id: 'proj/T-9',
+    deps: [{ id: DEP_ROW.id, done: false }, { id: 'proj/T-999', done: true }],
+  };
+  const before = structuredClone(task.deps);
+  const result = titledDeps(task, ROWS_BY_ID);
+  assert.deepEqual(task.deps, before);
+  result.forEach((dep, i) => assert.notEqual(dep, task.deps[i]));
+  assert.notEqual(result, task.deps);
+});
+
+test('titledDeps: preserves the order of the task\'s deps', () => {
+  const task = {
+    id: 'proj/T-9',
+    deps: [
+      { id: OTHER_ROW.id, done: true },
+      { id: 'proj/T-999', done: false },
+      { id: DEP_ROW.id, done: false },
+    ],
+  };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID).map((d) => d.id), [
+    OTHER_ROW.id, 'proj/T-999', DEP_ROW.id,
+  ]);
+});

@@ -30,7 +30,9 @@ owning-package suite at merge-verify time.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from glob import glob
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -38,8 +40,9 @@ import pytest
 from _orch_helpers import pydantic_spec
 from shared.cli_invoke import AgentResult
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, ZeroOutputEvidencePhase
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, Scheduler, TerminalExitRejection
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -97,7 +100,7 @@ def _fast_server_error() -> AgentResult:
     )
 
 
-def _flushed_server_error_kill() -> AgentResult:
+def _flushed_server_error_kill(*, proc_tree: str = '') -> AgentResult:
     """The 2026-07-29 incident shape: a watchdog kill that flushed a 529."""
     return AgentResult(
         success=False,
@@ -109,10 +112,13 @@ def _flushed_server_error_kill() -> AgentResult:
         timed_out=True,
         transcript_turns=0,
         api_error_status=529,
+        proc_tree=proc_tree,
     )
 
 
-def _zero_turn_timeout(*, transcript_turns: int | None = 0) -> AgentResult:
+def _zero_turn_timeout(
+    *, transcript_turns: int | None = 0, proc_tree: str = '',
+) -> AgentResult:
     """The reify-6644 shape: the first API call never returned, so the
     pre-turn-1 startup grace killed the run with no status to flush.
 
@@ -128,6 +134,7 @@ def _zero_turn_timeout(*, transcript_turns: int | None = 0) -> AgentResult:
         cost_usd=0.0,
         duration_ms=120_000,
         api_error_status=None,
+        proc_tree=proc_tree,
     )
 
 
@@ -530,6 +537,78 @@ class TestSuccessPathHeuristicUnchanged:
         f.mark_blocked.assert_not_called()
 
 
+@pytest.mark.asyncio
+class TestUnregisteredPlanToolsNeverSalvagesAPriorPlan:
+    """Task 4175: a session that never had plan-tools cannot have finalized a
+    plan, so a finalized plan on disk is a prior session's. Salvaging it would
+    run the plan the architect was asked to revalidate."""
+
+    async def _drive(self, tmp_path: Path, failure: AgentResult):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[failure, _succeeded()],
+        )
+        store = EventStore(tmp_path / 'runs.db', run_id='run-4175')
+        f.wf.event_store = store
+        _write_finalized_plan(f.artifacts, steps=3)
+        outcome = await f.wf._plan()
+        return f, outcome, store.fetch_events_by_type(EventType.plan_salvaged)
+
+    async def test_unregistered_plan_tools_blocks_instead_of_salvaging(self, tmp_path: Path):
+        failure = AgentResult(
+            success=False, output='plan-tools unavailable', turns=6, cost_usd=0.9,
+            duration_ms=60_000, unregistered_mcp_servers=frozenset({'plan-tools'}),
+        )
+
+        f, outcome, salvage_events = await self._drive(tmp_path, failure)
+
+        f.mark_blocked.assert_awaited_once()
+        assert 'plan-tools' in f.mark_blocked.await_args.args[0]
+        assert outcome is WorkflowOutcome.BLOCKED
+        assert salvage_events == []
+        assert f.invoke.await_count == 1
+
+    async def test_other_failure_kinds_still_salvage(self, tmp_path: Path):
+        failure = AgentResult(
+            success=False, output='plan-tools unavailable', subtype='error_max_turns',
+            turns=6, cost_usd=0.9, duration_ms=60_000,
+        )
+
+        f, _outcome, salvage_events = await self._drive(tmp_path, failure)
+
+        f.mark_blocked.assert_not_called()
+        assert len(salvage_events) == 1
+        assert len(f.wf.plan.get('steps', [])) == 3
+
+    async def test_a_plan_confirmed_during_this_phase_is_still_salvaged(self, tmp_path: Path):
+        """A falsely flagged session that did confirm its plan through
+        plan-tools is counter-evidence to the flag: its plan is salvaged."""
+        failure = AgentResult(
+            success=False, output='plan written', turns=6, cost_usd=0.9,
+            duration_ms=60_000, unregistered_mcp_servers=frozenset({'plan-tools'}),
+        )
+
+        async def _confirms_then_fails(*_args, **_kwargs) -> AgentResult:
+            _write_finalized_plan(f.artifacts, steps=3)
+            return failure
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_confirms_then_fails,
+        )
+        store = EventStore(tmp_path / 'runs.db', run_id='run-4175')
+        f.wf.event_store = store
+
+        await f.wf._plan()
+
+        f.mark_blocked.assert_not_called()
+        assert f.invoke.await_count == 1
+        assert len(store.fetch_events_by_type(EventType.plan_salvaged)) == 1
+        assert len(f.wf.plan.get('steps', [])) == 3
+
+
 _SERVER_ERROR_SHAPES = [
     pytest.param(_fast_server_error(), id='fast_529'),
     pytest.param(_flushed_server_error_kill(), id='flushed_529_kill'),
@@ -642,3 +721,88 @@ class TestServerErrorRequeuesWithoutSteward:
 
         assert outcome is WorkflowOutcome.DONE
         f.mark_blocked.assert_not_called()
+
+
+_WEDGED_PROC_TREE = 'PID PPID S WCHAN COMM CMDLINE\n9 1 S ep_poll claude claude --print'
+
+
+@pytest.mark.asyncio
+class TestPlanningWedgeLeavesEvidence:
+    """A zero-output timeout in planning leaves the same forensic evidence the
+    execute loop does, under its own ``plan<n>`` name, before any retry,
+    requeue or block decision."""
+
+    @staticmethod
+    def _evidence(f: _Fixture, attempt: int) -> dict:
+        path = f.artifacts.zero_output_evidence_path(attempt, phase=ZeroOutputEvidencePhase.PLAN)
+        return json.loads(path.read_text())
+
+    async def test_each_wedged_attempt_leaves_evidence_and_the_block_names_the_wchan(
+        self, tmp_path: Path,
+    ):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[
+                _zero_turn_timeout(proc_tree=_WEDGED_PROC_TREE),
+                _zero_turn_timeout(proc_tree=_WEDGED_PROC_TREE),
+            ],
+        )
+
+        await f.wf._plan()
+
+        for attempt in (1, 2):
+            evidence = self._evidence(f, attempt)
+            assert evidence['proc_tree'] == _WEDGED_PROC_TREE
+            assert evidence['transcript_turns'] == 0
+            assert evidence['phase'] == 'plan'
+            assert evidence['iteration'] == attempt
+        f.mark_blocked.assert_awaited_once()
+        assert 'ep_poll' in f.mark_blocked.await_args.kwargs['detail']
+
+    async def test_planning_writes_plan_named_evidence_never_execute_named(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_zero_turn_timeout(), _zero_turn_timeout()],
+        )
+
+        await f.wf._plan()
+
+        assert f.artifacts.zero_output_evidence_path(1, phase=ZeroOutputEvidencePhase.PLAN).exists()
+        assert not glob(str(f.artifacts.task_root / 'zero_output_evidence-iter*.json'))
+
+    async def test_flushed_server_error_kill_requeues_and_leaves_evidence(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[
+                _flushed_server_error_kill(proc_tree=_WEDGED_PROC_TREE),
+                _succeeded(),
+            ],
+        )
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.REQUEUED
+        assert self._evidence(f, 1)['proc_tree'] == _WEDGED_PROC_TREE
+
+    async def test_non_timeout_failure_writes_no_evidence(self, tmp_path: Path):
+        calls = {'n': 0}
+
+        async def _scripted(*_args, **_kwargs) -> AgentResult:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return _empty_output_failure()
+            _write_finalized_plan(f.artifacts)
+            return _succeeded()
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_scripted,
+        )
+
+        await f.wf._plan()
+
+        assert not glob(f.artifacts.zero_output_evidence_glob())

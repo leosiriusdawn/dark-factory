@@ -6,14 +6,21 @@ when is pinned here, through their public surface only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import time
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
+    LaneRun,
+    LaneStoppedBeforeBarrier,
+    LaneStoppedBeforeResolving,
+    RequestResolvedBeforeBarrier,
     ScopedVerifyCall,
     VerifyScript,
     delegates_to,
@@ -21,8 +28,10 @@ from _merge_lane_fakes import (
     hangs_until,
     passes,
     raises,
+    real_paced_verify_clock,
 )
 from _orch_helpers import wait_responsive
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.verify import VerifyResult
 
@@ -33,16 +42,18 @@ async def _verify(verifier: FakeVerifier, task_id: str) -> VerifyResult:
 
 class TestFakeVerifierRecordsEachScopedVerify:
     @pytest.mark.asyncio
-    async def test_each_call_records_task_id_worktree_and_module_configs_in_order(self):
+    async def test_each_call_records_task_id_worktree_module_configs_and_task_files_in_order(self):
         verifier = FakeVerifier()
         m1, m2 = object(), object()
 
         await verifier.run_scoped(Path('wt-a'), None, [m1, m2], task_id='a')
-        await verifier.run_scoped(Path('wt-b'), None, [], task_id='b')
+        await verifier.run_scoped(Path('wt-b'), None, [], task_files=['x.py'], task_id='b')
 
         assert verifier.verify_calls == [
             ScopedVerifyCall(task_id='a', worktree=Path('wt-a'), module_configs=(m1, m2)),
-            ScopedVerifyCall(task_id='b', worktree=Path('wt-b'), module_configs=()),
+            ScopedVerifyCall(
+                task_id='b', worktree=Path('wt-b'), module_configs=(), task_files=('x.py',),
+            ),
         ]
         assert verifier.verified == ['a', 'b']
 
@@ -381,3 +392,460 @@ class TestFakeClockSleeps:
         finally:
             forever.cancel()
             await asyncio.gather(forever, return_exceptions=True)
+
+
+
+class TestFakeClockDeadline:
+    """``deadline`` on the fake every merge-lane test injects.
+
+    The fake's own semantics are the subject: a deadline it hands out is
+    never scheduled, so it cannot race whatever real work runs under it,
+    and ``expire_deadline`` lands it at the point a test chooses.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_fake_deadline_is_never_scheduled_and_records_the_request(self) -> None:
+        clock = FakeClock()
+        async with clock.deadline(0.01) as entered:
+            await asyncio.sleep(0)
+            assert entered.when() is None
+        assert clock.deadlines == [0.01]
+
+    @pytest.mark.asyncio
+    async def test_expire_deadline_lands_the_entered_deadline_as_timeout_error(self) -> None:
+        clock = FakeClock()
+        with pytest.raises(TimeoutError):
+            async with clock.deadline(3600.0):
+                clock.expire_deadline()
+                await asyncio.get_running_loop().create_future()
+
+    @pytest.mark.asyncio
+    async def test_expire_deadline_lands_the_most_recent_deadline(self) -> None:
+        clock = FakeClock()
+        clock.deadline(10.0)
+        with pytest.raises(TimeoutError):
+            async with clock.deadline(20.0):
+                clock.expire_deadline()
+                await asyncio.get_running_loop().create_future()
+        assert clock.deadlines == [10.0, 20.0]
+
+    @pytest.mark.asyncio
+    async def test_expire_deadline_without_a_requested_deadline_is_loud(self) -> None:
+        with pytest.raises(RuntimeError):
+            FakeClock().expire_deadline()
+
+class TestRealPacedVerifyClock:
+    """``real_paced_verify_clock``: a healthy-verify clock whose sleeps and
+    polls take their full requested period, so a started lane's sleeping loops
+    and its in-flight verify's abort poll run at production cadence instead of
+    pumping the clock."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.medium
+    @pytest.mark.timing(reason='the real time a requested sleep takes is the behaviour under test')
+    async def test_a_sleep_takes_its_full_requested_period_of_real_time(self) -> None:
+        clock = real_paced_verify_clock()
+        sleeping = asyncio.create_task(clock.sleep(3600.0))
+        try:
+            done, _ = await asyncio.wait({sleeping}, timeout=0.1)
+            assert sleeping not in done
+        finally:
+            sleeping.cancel()
+            await asyncio.gather(sleeping, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.medium
+    @pytest.mark.timing(reason='the real time a poll with nothing finished takes is the behaviour under test')
+    async def test_a_poll_takes_its_full_requested_period_of_real_time(self) -> None:
+        clock = real_paced_verify_clock()
+        forever = asyncio.create_task(asyncio.Event().wait())
+        polling = asyncio.create_task(clock.wait_for_any({forever}, timeout=3600.0))
+        try:
+            done, _ = await asyncio.wait({polling}, timeout=0.1)
+            assert polling not in done
+        finally:
+            polling.cancel()
+            forever.cancel()
+            await asyncio.gather(polling, forever, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason='a poll ending when what it polls finishes, not at its period, is the behaviour under test')
+    async def test_a_poll_returns_once_what_it_polls_finishes(self) -> None:
+        clock = real_paced_verify_clock()
+        release = asyncio.Event()
+        polled = asyncio.create_task(release.wait())
+        polling = asyncio.create_task(clock.wait_for_any({polled}, timeout=3600.0))
+        release.set()
+        assert await polling == {polled}
+
+    @pytest.mark.asyncio
+    async def test_a_short_sleep_is_not_stretched(self) -> None:
+        await real_paced_verify_clock().sleep(0.01)
+
+    @pytest.mark.asyncio
+    async def test_it_keeps_an_in_flight_verify_healthy(self, tmp_path: Path) -> None:
+        clock = real_paced_verify_clock()
+        first = await clock.newest_content_mtime(tmp_path)
+        second = await clock.newest_content_mtime(tmp_path)
+        assert first is not None and second is not None
+        assert second > first
+
+
+@dataclasses.dataclass(frozen=True)
+class _Request:
+    """The two fields ``LaneRun.reaches`` reads off a request it watches."""
+
+    task_id: str
+    result: asyncio.Future[Any]
+
+
+def _request(task_id: str) -> _Request:
+    return _Request(task_id, asyncio.get_running_loop().create_future())
+
+
+async def _runs_until_cancelled() -> None:
+    await asyncio.Event().wait()
+
+
+async def _returns() -> None:
+    return None
+
+
+async def _raises_boom() -> None:
+    raise RuntimeError('boom')
+
+
+async def _drive_returns_false() -> bool:
+    return False
+
+
+@contextlib.asynccontextmanager
+async def _lane_run(
+    run: Callable[[], Coroutine[Any, Any, object]] = _runs_until_cancelled,
+) -> AsyncIterator[LaneRun]:
+    """A ``LaneRun`` around a stand-in task driving the lane; by default one that never ends."""
+    task = asyncio.create_task(run())
+    try:
+        yield LaneRun(task)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def _with_a_value(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    future.set_result('blocked')
+    return lambda outcome: outcome == 'blocked'
+
+
+def _with_an_exception(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    error = RuntimeError('rejected')
+    future.set_exception(error)
+    return lambda outcome: outcome is error
+
+
+def _by_cancelling(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    future.cancel()
+    return lambda outcome: isinstance(outcome, asyncio.CancelledError)
+
+
+@contextlib.contextmanager
+def _leaves_no_task_pending() -> Iterator[None]:
+    before = asyncio.all_tasks()
+    yield
+    assert asyncio.all_tasks() <= before
+
+
+def _between_two_rechecks(act: Callable[[], object]) -> list[float]:
+    """Run *act* before ``until``'s first re-check; the list gets the loop time it ran at."""
+    loop = asyncio.get_running_loop()
+    ran_at: list[float] = []
+
+    def run() -> None:
+        ran_at.append(loop.time())
+        act()
+
+    loop.call_later(_BETWEEN_TWO_RECHECKS_LOOP_SECS, run)
+    return ran_at
+
+
+_PAST_ANY_DEADLINE_LOOP_SECS = 10_000_000  # under 2**24, where the virtual clock stops firing timers: tkt_0RXWH83CCRAQ589CQP69S9RCFF
+_HELD_PAST_OUTCOMES_DEADLINE_LOOP_SECS = 600  # five times outcome's default 120 s; each until re-check costs one loop iteration, so not _PAST_ANY_DEADLINE_LOOP_SECS
+_BETWEEN_TWO_RECHECKS_LOOP_SECS = 0.01  # short of until's first 0.05 s re-check, so a wait still at this loop time woke on the event itself
+
+_OUTCOME_WAITS = pytest.mark.parametrize(
+    'wait', [{}, {'timeout': None}], ids=['default-deadline', 'no-deadline'],
+)
+
+
+class TestLaneRunReachesABarrier:
+    """``LaneRun.reaches``: wait, with no clock, for a barrier the lane must reach.
+
+    It fails at once on the two states from which the barrier can no longer be
+    reached in order: the task driving the lane ended, or a request that must
+    still be pending was resolved.
+    """
+
+    @pytest.mark.asyncio
+    async def test_it_waits_while_the_lane_runs_then_returns_once_the_barrier_is_set(self):
+        barrier = asyncio.Event()
+        request = _request('H')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                reached = asyncio.create_task(
+                    run.reaches(barrier, label='H under way', unresolved=(request,)),
+                )
+                await asyncio.sleep(0)
+                assert not reached.done()
+
+                barrier.set()
+                assert await reached is None
+
+    @pytest.mark.asyncio
+    async def test_a_set_barrier_wins_over_a_watched_request_already_resolved(self):
+        barrier = asyncio.Event()
+        barrier.set()
+        request = _request('H')
+        request.result.set_result('merged')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                assert await run.reaches(
+                    barrier, label='H under way', unresolved=(request,),
+                ) is None
+
+    @pytest.mark.parametrize('resolve', [_with_a_value, _with_an_exception, _by_cancelling])
+    @pytest.mark.asyncio
+    async def test_a_watched_request_resolved_first_fails_naming_it_and_its_outcome(
+        self, resolve: Callable[[asyncio.Future[Any]], Callable[[object], bool]],
+    ):
+        barrier = asyncio.Event()
+        pending, resolved = _request('H'), _request('S')
+        is_its_outcome = resolve(resolved.result)
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
+                    await run.reaches(
+                        barrier, label="S's tip verify under way",
+                        unresolved=(pending, resolved),
+                    )
+
+        assert raised.value.label == "S's tip verify under way"
+        assert raised.value.task_id == 'S'
+        assert is_its_outcome(raised.value.outcome)
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.parametrize(
+        'driver', [_returns, _drive_returns_false], ids=['lane-run', 'harness-drive'],
+    )
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_driving_task_returns_first_fails_naming_the_barrier(
+        self, driver: Callable[[], Coroutine[Any, Any, object]],
+    ):
+        barrier = asyncio.Event()
+        async with _lane_run(driver) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
+                    await run.reaches(barrier, label='H under way', unresolved=(_request('H'),))
+
+        assert raised.value.label == 'H under way'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        barrier = asyncio.Event()
+        async with _lane_run(_raises_boom) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RuntimeError, match='boom'):
+                    await run.reaches(barrier, label='H under way')
+
+
+class TestLaneRunUntil:
+    """``LaneRun.until``: wait, with no deadline, until a condition on lane state holds.
+
+    It fails at once on the same two states as ``reaches``: the task driving the
+    lane ended, or a request that must still be pending was resolved.
+    """
+
+    @pytest.mark.asyncio
+    async def test_it_waits_while_the_lane_runs_then_returns_once_the_condition_holds(self):
+        state = {'holds': False}
+        request = _request('N+1')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                reached = asyncio.create_task(
+                    run.until(
+                        lambda: state['holds'], label='N+1 awaiting verify',
+                        unresolved=(request,),
+                    ),
+                )
+                await asyncio.sleep(0)
+                assert not reached.done()
+
+                state['holds'] = True
+                assert await reached is None
+
+    @pytest.mark.asyncio
+    async def test_a_condition_already_holding_wins_over_a_stopped_lane_and_a_resolved_request(
+        self,
+    ):
+        request = _request('N+1')
+        async with _lane_run(_returns) as run:
+            await asyncio.wait({run.task})
+            request.result.set_result('merged')
+            with _leaves_no_task_pending():
+                assert await run.until(
+                    lambda: True, label='N+1 awaiting verify', unresolved=(request,),
+                ) is None
+
+    @pytest.mark.parametrize('resolve', [_with_a_value, _with_an_exception, _by_cancelling])
+    @pytest.mark.asyncio
+    async def test_a_watched_request_resolved_first_fails_naming_it_and_its_outcome(
+        self, resolve: Callable[[asyncio.Future[Any]], Callable[[object], bool]],
+    ):
+        pending, resolved = _request('H'), _request('S')
+        is_its_outcome = resolve(resolved.result)
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
+                    await run.until(
+                        lambda: False, label='S awaiting verify',
+                        unresolved=(pending, resolved),
+                    )
+
+        assert raised.value.label == 'S awaiting verify'
+        assert raised.value.task_id == 'S'
+        assert is_its_outcome(raised.value.outcome)
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_request_resolved_while_waiting_fails_naming_it(self):
+        request = _request('N+1')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                waiting = asyncio.create_task(
+                    run.until(
+                        lambda: False, label='N+1 awaiting verify', unresolved=(request,),
+                    ),
+                )
+                await asyncio.sleep(0)
+                assert not waiting.done()
+
+                request.result.set_result('merged')
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
+                    await waiting
+
+        assert raised.value.task_id == 'N+1'
+        assert raised.value.outcome == 'merged'
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_condition(self):
+        async with _lane_run(_returns) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
+                    await run.until(
+                        lambda: False, label='N+1 awaiting verify',
+                        unresolved=(_request('N+1'),),
+                    )
+
+        assert raised.value.label == 'N+1 awaiting verify'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        async with _lane_run(_raises_boom) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RuntimeError, match='boom'):
+                    await run.until(lambda: False, label='N+1 awaiting verify')
+
+    @virtual_clock_test
+    async def test_a_watched_request_resolving_wakes_the_wait_before_the_next_recheck(self):
+        request = _request('N+1')
+        resolved_at = _between_two_rechecks(lambda: request.result.set_result('merged'))
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RequestResolvedBeforeBarrier):
+                    await run.until(
+                        lambda: False, label='N+1 awaiting verify', unresolved=(request,),
+                    )
+                assert [asyncio.get_running_loop().time()] == resolved_at
+
+    @virtual_clock_test
+    async def test_the_lane_stopping_wakes_the_wait_before_the_next_recheck(self):
+        stop = asyncio.Event()
+        stopped_at = _between_two_rechecks(stop.set)
+
+        async def runs_until_stopped() -> None:
+            await stop.wait()
+
+        async with _lane_run(runs_until_stopped) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier):
+                    await run.until(lambda: False, label='N+1 awaiting verify')
+                assert [asyncio.get_running_loop().time()] == stopped_at
+
+    @virtual_clock_test
+    async def test_no_loop_clock_deadline_ends_the_wait(self):
+        """No loop-clock deadline armed by ``until`` fires before the condition holds."""
+        state = {'holds': False}
+        request = _request('N+1')
+        asyncio.get_running_loop().call_later(
+            _HELD_PAST_OUTCOMES_DEADLINE_LOOP_SECS, state.__setitem__, 'holds', True,
+        )
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                assert await run.until(
+                    lambda: state['holds'], label='N+1 awaiting verify',
+                    unresolved=(request,),
+                ) is None
+
+
+class TestLaneRunOutcome:
+    """``LaneRun.outcome`` watches the task driving the lane while it waits for a request."""
+
+    @_OUTCOME_WAITS
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_request(
+        self, wait: dict[str, float | None],
+    ):
+        async with _lane_run(_returns) as run:
+            with pytest.raises(LaneStoppedBeforeResolving) as raised:
+                await run.outcome(_request('H'), **wait)
+
+        assert raised.value.task_id == 'H'
+        assert isinstance(raised.value, AssertionError)
+
+    @_OUTCOME_WAITS
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(
+        self, wait: dict[str, float | None],
+    ):
+        async with _lane_run(_raises_boom) as run:
+            with pytest.raises(RuntimeError, match='boom'):
+                await run.outcome(_request('H'), **wait)
+
+    @_OUTCOME_WAITS
+    @pytest.mark.asyncio
+    async def test_a_resolved_request_wins_over_a_lane_that_has_returned(
+        self, wait: dict[str, float | None],
+    ):
+        request = _request('H')
+        request.result.set_result('merged')
+        async with _lane_run(_returns) as run:
+            await asyncio.wait({run.task})
+            assert await run.outcome(request, **wait) == 'merged'
+
+    @virtual_clock_test
+    async def test_with_no_timeout_no_deadline_ends_the_wait(self):
+        """The request resolves ten million idle loop-clock seconds in.
+
+        A loop-clock deadline fires before that, whenever it was armed. A
+        wall-clock deadline polled in loop-clock slices (``wait_responsive``)
+        would need tens of millions of slices to get there, so its cap ends it
+        first.
+        """
+        request = _request('H')
+        asyncio.get_running_loop().call_later(
+            _PAST_ANY_DEADLINE_LOOP_SECS, request.result.set_result, 'merged',
+        )
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                assert await run.outcome(request, timeout=None) == 'merged'

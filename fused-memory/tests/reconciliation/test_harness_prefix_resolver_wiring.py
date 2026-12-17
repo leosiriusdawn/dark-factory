@@ -15,10 +15,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _id_resolver_fakes import FakeGraphiti, FakeMem0, RecordingTombstones
+from _id_resolver_fakes import FakeGraphiti, FakeMem0, make_resolver
 from shared.escalation_project_scope import escalation_project_headers
 from shared.uuid_prefix_guard import Candidate, Resolution, ResolverUnavailable
 
@@ -30,13 +30,19 @@ FULL = 'bff81530-70e5-4ab6-939e-507299d1bcd2'
 PREVIEW = 'the dead repair'
 
 
-def _memory_service_over_fake_stores() -> Any:
+class _FakeStores:
+    """The stores a memory-service double's id_resolver() reads; swappable between calls."""
+
+    def __init__(self) -> None:
+        self.mem0 = FakeMem0({FULL: {'data': PREVIEW}})
+        self.graphiti = FakeGraphiti()
+
+
+def _memory_service_over(stores: _FakeStores) -> Any:
     service = make_memory_service()
-    service.mem0 = FakeMem0({FULL: {'data': PREVIEW}})
-    service.graphiti = FakeGraphiti()
-    service.find_mem0_deletion_tombstones = RecordingTombstones()
-    service.config.mem0.collection_prefix = 'fused'
-    service.config.queue.backend_read_timeout_seconds = 5.0
+    service.id_resolver = MagicMock(
+        side_effect=lambda: make_resolver(mem0=stores.mem0, graphiti=stores.graphiti),
+    )
     return service
 
 
@@ -61,7 +67,7 @@ async def _prefix_resolver(tmp_path: Path, service: Any) -> Callable[[str, str],
 
 @pytest.mark.asyncio
 async def test_the_resolver_reads_the_harness_memory_service_in_process(tmp_path: Path):
-    resolve_prefix = await _prefix_resolver(tmp_path, _memory_service_over_fake_stores())
+    resolve_prefix = await _prefix_resolver(tmp_path, _memory_service_over(_FakeStores()))
 
     resolution = await resolve_prefix('reify', 'bff81530')
 
@@ -70,10 +76,10 @@ async def test_the_resolver_reads_the_harness_memory_service_in_process(tmp_path
 
 @pytest.mark.asyncio
 async def test_a_store_outage_still_raises_through_the_wiring(tmp_path: Path):
-    service = _memory_service_over_fake_stores()
-    resolve_prefix = await _prefix_resolver(tmp_path, service)
+    stores = _FakeStores()
+    resolve_prefix = await _prefix_resolver(tmp_path, _memory_service_over(stores))
 
-    service.graphiti = FakeGraphiti(error=ConnectionError('falkordb down'))
+    stores.graphiti = FakeGraphiti(error=ConnectionError('falkordb down'))
     with pytest.raises(ResolverUnavailable) as raised:
         await resolve_prefix('reify', 'bff81530')
 
@@ -93,8 +99,7 @@ async def test_the_server_may_be_scoped_to_every_known_project(tmp_path: Path):
 
 
 def test_a_stage_sends_its_project_on_the_escalation_connection():
-    stage = make_consolidator(project_id='reify')
-    stage._escalation_url = 'http://127.0.0.1:8103/mcp'
+    stage = make_consolidator(project_id='reify', escalation_url='http://127.0.0.1:8103/mcp')
 
     entry = stage._build_mcp_config()['mcpServers']['escalation']
 

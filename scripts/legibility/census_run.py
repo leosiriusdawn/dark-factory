@@ -32,7 +32,6 @@ from legibility import (
     disposition,
     embeddings,
     filing_policy,
-    finding_area,
     invariants,
     landing_gate,
     prescreen,
@@ -44,6 +43,8 @@ from legibility import (
     unlanded,
 )
 from legibility import verdict as verdict_mod
+
+from shared import finding_area
 
 logger = logging.getLogger("legibility.census.run")
 
@@ -343,29 +344,49 @@ def _apply_synthesis_corrections(
     )
 
 
-def _detect_mass_rejection(offered: int, verified: int, *, clusters: str, escalate_fn) -> census_report.MassRejection | None:
-    """The anomaly record when *offered* clusters went to one verify call and
-    none was verified, logged and escalated; None otherwise. *clusters* names
-    what was offered.
+def _verdictless(offered: int, rejected: Sequence[Mapping[str, Any]]) -> int:
+    """How many of the *offered* clusters of one verify call got no Verdict:
+    offered minus the distinct candidates *rejected* with a reasoned one."""
+    refuted = {
+        cluster[CANDIDATE_KEY] for cluster in rejected if isinstance(cluster.get("verdict"), verdict_mod.Verdict)
+    }
+    return offered - len(refuted)
 
-    The default verifier fails CLOSED per cluster, so any systemic failure
-    (model unreachable mid-run, a permission denial, persistently unparseable
-    verdicts) presents as an ordinary all-rejected run: the signature of the
-    2026-08-03 sandbox incident, where the verify subprocess was rooted outside
-    the censused tree. An all-rejected run is legitimately possible, so this
-    never fails or defers a run whose mining is paid for. The returned record
-    is the durable trace: the committed report renders it."""
+
+def _detect_mass_rejection(
+    offered: int, verified: int, rejected: Sequence[Mapping[str, Any]], *, clusters: str, escalate_fn,
+) -> census_report.MassRejection | None:
+    """The anomaly record when *offered* clusters went to one verify call,
+    none was verified, and at least one of them got no Verdict, logged and
+    escalated; None otherwise. *rejected* is that call's rejected clusters;
+    *clusters* names what was offered.
+
+    A reasoned refutation is the verifier working, so a call that refutes
+    every cluster with a Verdict is legitimate (reify's census-reify-20261106
+    queue of tooling-only clusters) and stays quiet. Only a cluster with no
+    Verdict can hide a systemic failure: the default verifier fails CLOSED
+    per cluster on an unreachable model, an unparseable reply, or a stated
+    abstention because the tree could not be read (``verdict.parse_verdict``),
+    so such a failure presents as an ordinary rejection. An all-rejected run
+    still never fails or defers a run whose mining is paid for. The returned
+    record is the durable trace: the committed report renders it. Evidence
+    for the rule: task 8682."""
     if not offered or verified:
+        return None
+    verdictless = _verdictless(offered, rejected)
+    if not verdictless:
         return None
     suspect = (
         f"census: ALL {offered} {clusters} cluster(s) were "
         "REJECTED and none survived -- suspect a systemic verifier failure "
         "(model unreachable, tool access denied, or unparseable verdicts) rather "
-        "than genuinely unfounded claims. This is the observable signature of the "
-        "2026-08-03 sandbox incident, where the verify subprocess was rooted "
-        "outside the censused tree and every read was permission-denied. Check "
-        "the per-cluster 'verify failed' warnings above; a run with real findings "
-        "is being reported as an empty census if this is systemic."
+        f"than genuinely unfounded claims. {verdictless} of them got no verdict "
+        "(failed closed, abstained, or never answered) and "
+        f"{offered - verdictless} were refuted with reasons. This is the observable "
+        "signature of the 2026-08-03 sandbox incident, where the verify subprocess "
+        "was rooted outside the censused tree and every read was permission-denied. "
+        "Check the per-cluster 'verify failed' and 'is not a verdict' warnings above; "
+        "a run with real findings is being reported as an empty census if this is systemic."
     )
     escalate_fn(
         summary=f"legibility census: all {offered} {clusters} cluster(s) rejected -- possible systemic verifier failure",
@@ -644,9 +665,17 @@ class _Refusal:
 
     headline: str
     cause: str
+    may_still_land: bool = False
+    """The merge-queue route kept the request's deploy: it may still land."""
 
 
 def _commit_refusal(landing: unlanded.CommitResult) -> _Refusal:
+    if landing.may_still_land:
+        return _Refusal(
+            "legibility census landing unconfirmed, its merge request may still land",
+            f"the landing was not confirmed: {landing.stderr}",
+            may_still_land=True,
+        )
     return _Refusal(
         "legibility census commit did not land",
         f"git commit did not land after {landing.attempts} attempt(s): {landing.stderr}",
@@ -679,7 +708,19 @@ def _unlanded(
     alike -- is rolled back.
     """
     rollback = roll_back(paths=commit_paths)
-    if rollback.restored:
+    if rollback.restored and refusal.may_still_land:
+        summary = (
+            f"{refusal.headline} ({project_id}): outputs rolled back here, "
+            "census-state may still advance on main"
+        )
+        state_line = (
+            "Its merge request may still land these outputs, the advanced "
+            "last_census_at among them, on main. Do not re-apply the "
+            "quarantine until that request settles: if it lands, the census "
+            "is on main; if not, last_census_at was NOT advanced and the "
+            "census trigger will fire again."
+        )
+    elif rollback.restored:
         summary = (
             f"{refusal.headline} ({project_id}): outputs "
             "rolled back, census-state NOT advanced"
@@ -689,13 +730,19 @@ def _unlanded(
             "fire again."
         )
     else:
+        left_in = rollback.left_in if rollback.left_in is not None else "the checkout"
         summary = (
             f"{refusal.headline} ({project_id}): rollback "
-            "INCOMPLETE, outputs still dirty in the checkout"
+            f"INCOMPLETE, outputs left in {left_in}"
         )
         state_line = (
-            "census-state.json may still carry the advanced last_census_at "
-            "in the working tree."
+            f"census-state.json in {left_in} may still carry the advanced "
+            "last_census_at; "
+            + (
+                "main's census-state may still be advanced: its merge request may still land."
+                if refusal.may_still_land
+                else "main's census-state was not advanced by this run."
+            )
         )
     detail = (
         f"{refusal.cause}\n\n"
@@ -759,6 +806,9 @@ class CensusRun:
     max_verify_clusters: int | None = None
     dry_run_payloads_path: Path | str | None = None
     harness_project: filing_policy.ProjectRef | None = None
+    output_root: str | None = None
+    """The checkout holding the run's outputs: *project_root* when None, a
+    generation worktree on the merge-queue landing route."""
     started: float = field(default_factory=time.monotonic)
     report_relpath: str = field(init=False)
 
@@ -774,7 +824,10 @@ class CensusRun:
                 "-- a negative cap would slice novel_clusters[:N] from the END rather "
                 "than bounding it; omit it entirely to verify every novel cluster"
             )
-        object.__setattr__(self, "report_relpath", _repo_relative(self.report_path, self.project_root))
+        object.__setattr__(
+            self, "report_relpath",
+            _repo_relative(self.report_path, self.output_root or self.project_root),
+        )
 
 
 @dataclass(frozen=True)
@@ -955,7 +1008,7 @@ def adjudicate(run: CensusRun, effects: CensusEffects, mined: Mined, merged: Mer
     )
     rejected = _offered_replies(verify_result.get("rejected") or [], merged.to_verify, verdict="rejected")
     mass_rejection = _detect_mass_rejection(
-        len(merged.to_verify), len(verified), clusters="verified-candidate", escalate_fn=effects.escalate_fn,
+        len(merged.to_verify), len(verified), rejected, clusters="verified-candidate", escalate_fn=effects.escalate_fn,
     )
     queue = _adjudicate_queue(
         merged.offered,
@@ -965,7 +1018,8 @@ def adjudicate(run: CensusRun, effects: CensusEffects, mined: Mined, merged: Mer
         project_root=run.project_root,
     )
     queue_mass_rejection = None if queue.inconclusive is not None else _detect_mass_rejection(
-        len(merged.offered), len(queue.verified), clusters="pending-queue", escalate_fn=effects.escalate_fn,
+        len(merged.offered), len(queue.verified), queue.rejected,
+        clusters="pending-queue", escalate_fn=effects.escalate_fn,
     )
     verified = [*verified, *queue.verified]
     rejected = [*rejected, *queue.rejected]
@@ -1595,6 +1649,7 @@ def run_census(
     max_verify_clusters: int | None = None,
     dry_run_payloads_path: str | Path | None = None,
     harness_project: filing_policy.ProjectRef | None = None,
+    output_root: str | None = None,
 ) -> CensusOutcome:
     """Run one periodic legibility census end to end: preflight, then
     ``mine``, ``merge``, ``adjudicate``, ``place_verdicts``, ``synthesize``,
@@ -1606,7 +1661,8 @@ def run_census(
     and, in ``merge``, the embedder's vector cache. What the
     operator caps (*max_batches*, *max_verify_clusters*) and
     *dry_run_payloads_path* cost and leave behind is stated in ``census.main``'s
-    flag help and in ``census_report.VerifyCoverage``.
+    flag help and in ``census_report.VerifyCoverage``. *output_root* is the
+    checkout the output paths lie in when it is not *project_root*.
     """
     run = CensusRun(
         standing=codebook_dict,
@@ -1625,6 +1681,7 @@ def run_census(
         max_verify_clusters=max_verify_clusters,
         dry_run_payloads_path=dry_run_payloads_path,
         harness_project=harness_project,
+        output_root=output_root,
     )
     headroom = census_headroom.preflight_headroom(effects.invoke, model=config.models.trickle)
     if not headroom.ok:

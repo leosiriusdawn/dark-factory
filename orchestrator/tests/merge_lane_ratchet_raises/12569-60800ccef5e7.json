@@ -1,0 +1,24 @@
+{
+  "task_id": "12569",
+  "reason": "task 12569: VerifyDispatcher._dispatch_on_free_host parks an item whose live anchor is still building its chain (AnchorPending) before any re-merge cause is weighed; one guard branch",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 61,
+      "current": 62
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_dispatch_on_free_host",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6422,
+      "current": 6423
+    }
+  ]
+}

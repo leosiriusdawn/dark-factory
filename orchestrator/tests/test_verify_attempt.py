@@ -578,3 +578,76 @@ class TestVerifyAttemptRerun:
 
         assert rerun.wall_secs(concurrent=True) == pytest.approx(0.5)
         assert rerun.wall_secs(concurrent=False) == pytest.approx(0.5)
+
+
+def _c4(leg: str, segment: str | None = None):
+    """An honest C4 record for one command of *leg* (and *segment*)."""
+    from orchestrator.verify_command_resources import Capture, CommandResources
+
+    return CommandResources(
+        capture=Capture.UNAVAILABLE, capture_reason='no cgroup scope', leg=leg, segment=segment,
+    )
+
+
+class TestCheckRunCommandResources:
+    """Task 10459: the C4 record of each command a check ran in this pass."""
+
+    def test_an_unsegmented_run_gives_its_own_record(self):
+        import dataclasses
+
+        from orchestrator.verify import LegSlot
+
+        record = _c4('test')
+        run = dataclasses.replace(_run(LegSlot.TEST), resources=record)
+
+        assert run.command_resources() == (record,)
+
+    def test_an_unsegmented_run_without_a_record_gives_none(self):
+        from orchestrator.verify import LegSlot
+
+        assert _run(LegSlot.TEST).command_resources() == ()
+
+    def test_a_segmented_run_gives_each_executed_segment_record_in_order(self):
+        from orchestrator.verify import CheckRun, LegSlot
+
+        first, second = _c4('test', 'shared'), _c4('test', 'orchestrator')
+        run = CheckRun(
+            label=LegSlot.TEST, cmd='a && b && c', rc=1, output='', timed_out=False,
+            started_at='ts', duration_secs=1.0,
+            segments=[
+                {'label': 'shared', 'resources': first.to_dict()},
+                {'label': 'orchestrator', 'resources': second.to_dict()},
+                {'label': 'escalation', 'resources': None},
+            ],
+        )
+
+        assert run.resources is None
+        assert run.command_resources() == (first, second)
+
+    def test_a_skipped_check_gives_none(self):
+        from orchestrator.verify import CheckRun, LegSlot
+
+        assert CheckRun.skipped(LegSlot.LINT).command_resources() == ()
+
+    def test_a_carried_over_check_gives_none(self):
+        """Its command ran in an earlier pass, which already reported the record."""
+        import dataclasses
+
+        from orchestrator.verify import LegSlot
+
+        run = dataclasses.replace(_run(LegSlot.LINT), resources=_c4('lint'), carried_over=True)
+
+        assert run.command_resources() == ()
+
+    def test_a_segment_record_that_does_not_decode_raises(self):
+        """verify.py built that dict itself, so a bad one is a local bug, not wire damage."""
+        from orchestrator.verify import CheckRun, LegSlot
+
+        run = CheckRun(
+            label=LegSlot.TEST, cmd='a && b', rc=0, output='', timed_out=False,
+            started_at='ts', duration_secs=1.0,
+            segments=[{'label': 'shared', 'resources': {'capture': 'exit'}}],
+        )
+
+        with pytest.raises(ValueError, match='C4 record lacks'):
+            run.command_resources()

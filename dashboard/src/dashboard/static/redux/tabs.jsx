@@ -19,7 +19,7 @@ const { orchEmptyLabel } = window.DF_ORCH_FILTER || { orchEmptyLabel: () => 'No 
 // a chart with no bands rather than fail. index.html's load order is the
 // enforced contract, pinned per-module by test_index_html.py: both scripts are
 // asserted served-200 and asserted to load before this file.
-const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } = window.DF_TASK_ROW_CELLS;
+const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, titledDeps } = window.DF_TASK_ROW_CELLS;
 // The Datum readers. Module scope, no fallback, bound under datum.js's own
 // names — see the CANONICAL note in datum.js's header.
 const { plainDatum, derivedDatum, servedDatum, datumView } = window.DF_DATUM;
@@ -35,7 +35,7 @@ const {
   attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
   projectLandingRate, landingRateCaption, landingRateReading,
 } = window.DF_MERGE_QUEUE;
-const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth } = window.DF_MEMORY_READINGS;
+const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
 const { healthTone } = window.DF_SYSTEM_HEALTH;
 // PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
@@ -222,8 +222,8 @@ function ChipList({ items, renderChip, maxInline = 2, persistKey, expandLayout =
   );
 }
 
-function DepsCell({ task }) {
-  const sorted = [...(task.deps || [])].sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
+function DepsCell({ task, rowById }) {
+  const sorted = titledDeps(task, rowById).sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
   return <ChipList items={sorted} renderChip={(d) => <DepChip key={d.id} dep={d} />} maxInline={2} persistKey={`df.deps.${task.id}`} />;
 }
 
@@ -293,6 +293,7 @@ function OrchTab({ projectFilter, search }) {
       {matches.map(o => {
         const census = projectCensus(DF, o.project);
         const filter = getFilter(o.pid);
+        const rowById = new Map((projectRows(DF, o.project).value || []).map(row => [row.id, row]));
         const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), terminalWindowOf(o.project), filter);
         const filtered = rows.filter(matchesSearch);
 
@@ -381,7 +382,7 @@ function OrchTab({ projectFilter, search }) {
                             <td className="mono" style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.phase)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane_state)}</td>
-                            <td><DepsCell task={t} /></td>
+                            <td><DepsCell task={t} rowById={rowById} /></td>
                             <td><LocksCell task={t} datum={schedulerLocksDatum(DF.SCHEDULER, o.project, DF.__receipt)} /></td>
                             <td>
                               <span className={`badge ${
@@ -586,6 +587,7 @@ function PerfTab({ projectFilter }) {
 function MemoryTab({ projectFilter, onNavigate }) {
   const queue = writeQueue(DF);
   const route = planRoute(DF);
+  const referentCounts = referentSourceCounts(DF);
   const projects = Object.entries(DF.MEMORY_STATUS.projects).filter(([pid]) => projectFilter.length === 0 || projectFilter.includes(pid));
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
@@ -683,6 +685,27 @@ function MemoryTab({ projectFilter, onNavigate }) {
                   </tr>
                 );
               })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="col-span-12 panel">
+        <DatumPanelHead title="Referent declarations · last 7d" datum={referentCounts}
+            reading={sourceWindow => referentWritesText(sourceWindow, projectFilter)} />
+        <div className="panel-body flush">
+          <table className="tbl">
+            <thead><tr><th>Project</th>{referentSourceNames(referentCounts).map(source => <th key={source} className="num">{source}</th>)}<th className="num">unrecorded</th><th className="num">undeclared</th><th className="num">none %</th></tr></thead>
+            <tbody>
+              {referentSourceRows(referentCounts, projectFilter).map(r => (
+                <tr key={r.project_id}>
+                  <td className="mono" style={{ color: 'var(--fg-1)' }}>{r.project_id}</td>
+                  {r.buckets.map(([source, count]) => <td key={source} className="num">{fmtCount(count)}</td>)}
+                  <td className="num">{fmtCount(r.unrecorded)}</td>
+                  <td className="num mono">{r.undeclared_text}</td>
+                  <td className="num mono">{r.none_text}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

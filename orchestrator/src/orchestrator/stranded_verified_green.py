@@ -31,7 +31,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import (
+    TaskArtifacts,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
+)
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.task_runtime import _derive_phase
@@ -168,10 +172,11 @@ async def detect_verified_green(
     git_ops: GitOps,
     event_store: EventStore | None,
     worktree_resolver: Callable[[str], Path],
+    reviewer_fingerprint: str | None,
 ) -> VerifiedGreenMatch | None:
     """Detect the verified-green shape for a stranded ``blocked`` task (PRD §2.1).
 
-    Returns a :class:`VerifiedGreenMatch` iff ALL three hold:
+    Returns a :class:`VerifiedGreenMatch` iff ALL four hold:
 
     (a) the task's warm lane has a durable ``LaneRecord`` at
         ``LaneState.ASSIGNED`` (NOT ``IN_USE`` — that means a live workflow
@@ -181,7 +186,11 @@ async def detect_verified_green(
         read cross-run so it survives the restart the strand may span); AND
     (c) the task's ``plan.json`` (task-scoped, so read from its task root,
         never the lane's) has every step done
-        (``_derive_phase(...) == 'DONE'``).
+        (``_derive_phase(...) == 'DONE'``); AND
+    (d) a passing cached review verdict exists for the tip's committed tree,
+        minted under *reviewer_fingerprint*
+        (:func:`~orchestrator.artifacts.verdict_minted_under`, the shared
+        positive-match rule; ``None`` never matches).
 
     Any miss — or ANY exception from a collaborator — yields ``None`` (fail-safe:
     never a false positive that would auto-submit a merge; PRD §2.2).  Naturally
@@ -209,12 +218,24 @@ async def detect_verified_green(
 
         worktree = worktree_resolver(task_id)
         base = git_ops.worktree_base
-        plan = TaskArtifacts(
+        artifacts = TaskArtifacts(
             worktree,
             TaskArtifacts.meta_root_for(base, lane_name),
             TaskArtifacts.task_root_for(base, task_id),
-        ).read_plan()
-        if _derive_phase(plan) != 'DONE':
+        )
+        if _derive_phase(artifacts.read_plan()) != 'DONE':
+            return None
+
+        tree = await git_ops.get_commit_tree_hash(tip)
+        cached = artifacts.get_cached_verdict(tree) if tree else None
+        if not verdict_minted_under(cached, reviewer_fingerprint):
+            logger.info(
+                'detect_verified_green: task_id=%s has no passing review under the '
+                'current reviewer config (tip=%s tree=%s cached_verdict=%s '
+                'expected_reviewer_fingerprint=%s recorded_reviewer_fingerprint=%s)',
+                task_id, tip, tree, cached, reviewer_fingerprint,
+                recorded_reviewer_fingerprint(cached),
+            )
             return None
 
         return VerifiedGreenMatch(

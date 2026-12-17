@@ -26,6 +26,7 @@ from _eval_write_triage_fixtures import live_judge_mod as _live_judge
 from _eval_write_triage_fixtures import rec as _rec
 from _eval_write_triage_fixtures import wording_mod as _wording
 from _sdk_client_stubs import sdk_client_double
+from _served_queue import served_queue
 from _write_triage_store_fake import FakeMemoryService
 
 from fused_memory.models.enums import SourceStore
@@ -41,7 +42,7 @@ from fused_memory.server.write_triage_judge import (
     JUDGE_VERDICTS,
     VERDICT_KEY,
 )
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 #: The committed curator-labelled corpus the seeded eval runs over.
 SEEDED_FIXTURE = Path(__file__).parent / 'fixtures' / 'write_triage_calibration.jsonl'
@@ -523,8 +524,10 @@ class TestTheRetrievedCli:
         """Every search answers *rows*, or raises when not *searchable*."""
 
         class _LiveStore(FakeMemoryService):
-            def __init__(self, config) -> None:
+            def __init__(self, config, **_collaborators) -> None:
                 super().__init__(rows)
+                # A FULL opening requires a folder a server has served (PRD ζ).
+                self.durable_queue = served_queue()
                 if not searchable:
                     self.search.side_effect = AssertionError('the store was searched')
 
@@ -535,6 +538,7 @@ class TestTheRetrievedCli:
                 return None
 
         monkeypatch.setattr('fused_memory.services.memory_service.MemoryService', _LiveStore)
+        monkeypatch.setenv('RECONCILIATION_DATA_DIR', str(tmp_path / 'recon'))
         monkeypatch.setattr(
             sys, 'argv', TestTheLimitedCli._argv(tmp_path, '--slate-mode', 'retrieved', *extra),
         )

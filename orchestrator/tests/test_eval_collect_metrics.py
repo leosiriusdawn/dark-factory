@@ -2,41 +2,61 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
+from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _review_fixtures import review_aggregation, review_issue
+from _terminal_report_doubles import ended
+from _zcode_fixture import refused_stderr
+from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.vllm_bridge_route import BridgeSettings
 
+from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.config import ModelsConfig, PriceEntry
+from orchestrator.evals import metrics, runner
 from orchestrator.evals.cell_sandbox import CellSandbox
-from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest
+from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.fixture_gate import fixture_final_gate
+from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest, compute_composite
+from orchestrator.evals.outcome import EXCLUDED_OUTCOMES
+from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.review_outcome import ReviewRoundCounts
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
+from orchestrator.workflow import FailedInvocation, WorkflowMetrics, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _RUNNER_LOGGER = 'orchestrator.evals.runner'
 
 
+def _recorded_metrics(*invocations: tuple[DispatchedRoute, AgentResult]) -> WorkflowMetrics:
+    """Real WorkflowMetrics holding *invocations*, recorded as TaskWorkflow._invoke records them."""
+    metrics = WorkflowMetrics()
+    for route, result in invocations:
+        metrics.record_invocation(result, route, backend='claude')
+    return metrics
+
+
 def _workflow() -> MagicMock:
     wf = MagicMock()
-    for name in (
-        'total_duration_ms', 'total_output_tokens', 'total_input_tokens',
-        'total_cache_read_tokens', 'total_cache_create_tokens', 'total_turns',
-        'execute_iterations', 'verify_attempts', 'judge_invocations',
-        'judge_early_exits',
-    ):
-        setattr(wf.metrics, name, 0)
-    wf.metrics.total_cost_usd = 0.0
-    wf.metrics.judge_cost_usd = 0.0
-    wf.metrics.dispatched_routes = []
+    wf.metrics = WorkflowMetrics()
     wf.config.models = ModelsConfig()
+    wf.config.prices = {}
     wf.config.env_overrides = {}
+    wf.config.role_env_overrides = {}
     wf.config.max_execute_iterations = 20
     wf.artifacts.read_plan.return_value = {'steps': []}
     wf.artifacts.aggregate_reviews.return_value = None
+    wf.git_ops.get_head_tree_hash = AsyncMock(return_value='final-tree')
     return wf
 
 
@@ -50,6 +70,7 @@ async def _collect(
     sandbox_backend: CellSandbox = 'landlock',
     endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC,
     task_id: str = 't',
+    outcome: str = 'done',
 ) -> EvalMetrics:
     verification = VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary='',
@@ -58,7 +79,7 @@ async def _collect(
         return await collect_metrics(
             workflow or _workflow(), worktree, {'id': task_id, 'pre_task_commit': base_commit},
             role=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend,
-            endpoint_kind=endpoint_kind,
+            endpoint_kind=endpoint_kind, outcome=outcome, final_gate=fixture_final_gate,
         )
 
 
@@ -176,11 +197,14 @@ def _glm_cell_workflow(price: PriceEntry) -> MagicMock:
     wf.config.models.implementer = 'glm-5.3'
     wf.config.env_overrides = {'ANTHROPIC_BASE_URL': 'https://x'}
     wf.config.prices = {'glm-5.3': price}
-    wf.metrics.total_input_tokens = 1_193
-    wf.metrics.total_output_tokens = 12_537
-    wf.metrics.total_cache_read_tokens = 1_370_402
-    wf.metrics.total_cache_create_tokens = 13_702
-    wf.metrics.total_cost_usd = 99.0
+    wf.metrics = _recorded_metrics((
+        _dispatched('implementer', 'glm-5.3', 'config', None, 'glm-5.3'),
+        AgentResult(
+            success=True, output='', cost_usd=99.0, turns=1,
+            input_tokens=1_193, output_tokens=12_537,
+            cache_read_tokens=1_370_402, cache_create_tokens=13_702,
+        ),
+    ))
     return wf
 
 
@@ -206,6 +230,130 @@ class TestCollectMetricsPricesCacheTokens:
         m = await _collect(repo, base, workflow=_glm_cell_workflow(price))
 
         assert m.cost_source == 'price_table_no_cache_rate'
+
+
+_MIMO_PRO = PriceEntry(
+    input_per_1m=1.0, output_per_1m=4.0, cached_input_per_1m=0.1, cache_write_per_1m=1.25,
+)
+# 1M input at 1.0, 0.5M output at 4.0, 2M cache reads at 0.1, no cache writes.
+_IMPLEMENTER_AT_MIMO_PRO = 1.0 + 2.0 + 0.2
+_JUDGE_CLI = 0.25
+_REVIEWER_CLI = 1.5
+
+
+def _role_split_workflow() -> MagicMock:
+    """A proxied mimo-pro implementer cell whose Claude judge and reviewer run natively."""
+    wf = _workflow()
+    wf.config.models = ModelsConfig(
+        implementer='mimo-pro', debugger='mimo-pro', judge='sonnet', reviewer='opus',
+    )
+    wf.config.env_overrides = {'ANTHROPIC_BASE_URL': 'https://x'}
+    wf.config.prices = {'mimo-pro': _MIMO_PRO}
+    invocations = (
+        ('implementer', 'mimo-pro', AgentResult(
+            success=True, output='', cost_usd=9.0, turns=7,
+            input_tokens=1_000_000, output_tokens=500_000,
+            cache_read_tokens=2_000_000, cache_create_tokens=0,
+        )),
+        ('judge', 'sonnet', AgentResult(
+            success=True, output='', cost_usd=_JUDGE_CLI, turns=2,
+            input_tokens=3_000, output_tokens=400,
+            cache_read_tokens=10_000, cache_create_tokens=5_000,
+        )),
+        ('reviewer_comprehensive', 'opus', AgentResult(
+            success=True, output='', cost_usd=_REVIEWER_CLI, turns=6,
+            input_tokens=8_000, output_tokens=2_000,
+            cache_read_tokens=50_000, cache_create_tokens=120_000,
+        )),
+    )
+    wf.metrics = _recorded_metrics(*(
+        (_dispatched(role, model, 'config', None, model), result)
+        for role, model, result in invocations
+    ))
+    return wf
+
+
+@pytest.mark.asyncio
+class TestCollectMetricsBreaksUsageDownByRole:
+    """Each role is priced at its own model, and the candidate's spend is its own (task 9968)."""
+
+    async def test_each_role_keeps_its_own_counts(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.role_usage is not None
+        assert list(m.role_usage) == ['implementer', 'judge', 'reviewer_comprehensive']
+        assert m.role_usage['judge'] == {
+            'invocations': 1, 'turns': 2, 'input_tokens': 3_000, 'output_tokens': 400,
+            'cache_read_tokens': 10_000, 'cache_create_tokens': 5_000,
+            'cost_usd': _JUDGE_CLI, 'cost_source': 'cli',
+        }
+        assert m.role_usage['reviewer_comprehensive']['cache_create_tokens'] == 120_000
+
+    async def test_the_candidate_excludes_the_claude_roles_cache_writes(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.candidate_usage is not None
+        assert m.candidate_usage['cache_create_tokens'] == 0
+        assert m.cache_create_tokens == 125_000
+
+    async def test_the_candidate_is_priced_at_its_own_entry(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.candidate_usage is not None
+        assert m.candidate_usage['cost_usd'] == pytest.approx(_IMPLEMENTER_AT_MIMO_PRO)
+        assert m.candidate_usage['cost_source'] == 'price_table'
+
+    async def test_the_claude_roles_take_their_own_cli_figures(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.role_usage is not None
+        assert m.role_usage['judge']['cost_usd'] == pytest.approx(_JUDGE_CLI)
+        assert m.role_usage['reviewer_comprehensive']['cost_usd'] == pytest.approx(_REVIEWER_CLI)
+        assert m.role_usage['reviewer_comprehensive']['cost_source'] == 'cli'
+
+    async def test_the_cell_cost_sums_every_role_at_its_own_price(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.cost_usd == pytest.approx(_IMPLEMENTER_AT_MIMO_PRO + _JUDGE_CLI + _REVIEWER_CLI)
+        assert m.cost_source == 'mixed'
+
+    async def test_both_breakdowns_survive_a_json_round_trip(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+        read_back = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert read_back.role_usage == m.role_usage
+        assert read_back.candidate_usage == m.candidate_usage
+
+    async def test_a_judge_cell_stamps_the_judge_alone_as_its_candidate(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, role=RoleUnderTest.JUDGE, workflow=_role_split_workflow())
+
+        assert m.role_usage is not None
+        assert m.candidate_usage == m.role_usage['judge']
+
+
+def test_unrecorded_role_usage_reads_none() -> None:
+    legacy = EvalMetrics.from_dict({})
+
+    assert legacy.role_usage is None
+    assert legacy.candidate_usage is None
+
+
+def test_unrecorded_candidate_refusals_read_none() -> None:
+    assert EvalMetrics.from_dict({}).candidate_refusals is None
 
 
 def _zero_work_workflow(variant: ImplementerBriefVariant, iterations: int) -> MagicMock:
@@ -287,7 +435,7 @@ def _clean_routes() -> list[DispatchedRoute]:
 def _seated_workflow(routes: list[DispatchedRoute]) -> MagicMock:
     wf = _workflow()
     wf.config.models = ModelsConfig(implementer='sonnet', judge='sonnet')
-    wf.metrics.dispatched_routes = routes
+    wf.metrics = _recorded_metrics(*((route, AgentResult(success=True, output='')) for route in routes))
     return wf
 
 
@@ -306,6 +454,8 @@ class TestCollectMetricsRecordsDispatchedModels:
             m = await _collect(repo, base, workflow=wf)
 
         assert m.dispatched_models == {'implementer': [_PINNED_SONNET], 'judge': [_PINNED_JUDGE]}
+        assert m.role_usage is not None
+        assert m.role_usage.keys() == {'implementer', 'judge'}
         assert not _runner_warnings(caplog)
 
     async def test_a_role_without_a_seat_on_its_default_does_not_warn(
@@ -380,3 +530,519 @@ class TestCollectMetricsRecordsDispatchedModels:
         m = await _collect(repo, base)
 
         assert m.dispatched_models == {}
+
+
+@pytest.mark.asyncio
+class TestCollectMetricsRecordsReviewRounds:
+    """collect_metrics persists every decided review round and the amendment count, while
+    review_blocking_issues / review_suggestions keep their final-round meaning (task 9921)."""
+
+    async def _blocked_then_passed(self, tmp_path: Path) -> EvalMetrics:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _workflow()
+        wf.config.prices = {}
+        wf.metrics.review_rounds = (ReviewRoundCounts(1, 7), ReviewRoundCounts(0, 7))
+        wf.metrics.amendment_rounds = 1
+        wf.artifacts.aggregate_reviews.return_value = review_aggregation(
+            [], [review_issue(f's{i}') for i in range(7)],
+        )
+        return await _collect(repo, base, workflow=wf)
+
+    async def test_a_blocked_round_stays_on_the_record_after_a_later_pass(
+        self, tmp_path: Path,
+    ) -> None:
+        m = await self._blocked_then_passed(tmp_path)
+
+        assert m.review_rounds == [
+            {'blocking': 1, 'suggestions': 7, 'tree': None},
+            {'blocking': 0, 'suggestions': 7, 'tree': None},
+        ]
+        assert m.amendment_rounds == 1
+        assert m.review_blocking_issues == 0
+        assert m.review_suggestions == 7
+
+    async def test_the_round_fields_survive_a_json_round_trip(self, tmp_path: Path) -> None:
+        m = await self._blocked_then_passed(tmp_path)
+
+        restored = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert restored.review_rounds == m.review_rounds
+        assert restored.amendment_rounds == m.amendment_rounds
+
+
+def test_unrecorded_review_rounds_and_amendments_read_none() -> None:
+    m = EvalMetrics()
+
+    assert m.review_rounds is None
+    assert m.amendment_rounds is None
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsReviewRounds:
+    """A cell whose metric collection raised still persists its review rounds (task 9921)."""
+
+    async def test_a_cell_whose_collection_raised_still_records_its_review_rounds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch,
+            review_rounds=(ReviewRoundCounts(1, 2), ReviewRoundCounts(0, 2)),
+            amendment_rounds=1,
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds == [
+            {'blocking': 1, 'suggestions': 2, 'tree': None},
+            {'blocking': 0, 'suggestions': 2, 'tree': None},
+        ]
+        assert m.amendment_rounds == 1
+
+    async def test_an_unreadable_review_round_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, review_rounds=object(), amendment_rounds=1,
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds is None
+        assert m.amendment_rounds is None
+
+    async def test_an_unreadable_amendment_count_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, review_rounds=(ReviewRoundCounts(1, 2),), amendment_rounds=object(),
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds is None
+        assert m.amendment_rounds is None
+
+
+@pytest.mark.asyncio
+async def test_a_cell_whose_collection_raised_records_no_usage_breakdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """The fallback stamps no cost-bearing field, so no breakdown sits beside a missing cell total (task 9968)."""
+    persisted = await _failed_collection_cell(
+        tmp_path, monkeypatch,
+        invocations=((
+            _dispatched('implementer', 'sonnet', 'config', None, 'claude-sonnet-5-5'),
+            AgentResult(success=True, output='', cost_usd=2.0, turns=3, input_tokens=1_000),
+        ),),
+    )
+
+    assert 'cost_usd' not in persisted.metrics
+    assert 'role_usage' not in persisted.metrics
+    assert 'candidate_usage' not in persisted.metrics
+
+
+@pytest.mark.asyncio
+class TestBridgeConfoundIsRecorded:
+    """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
+
+    async def test_a_bridged_cell_records_the_cap_and_the_forced_stream(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _workflow()
+        wf.metrics.bridge_settings = BridgeSettings(stream_forced_off=True, output_cap=8192)
+
+        m = await _collect(repo, base, workflow=wf, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
+
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+        record = m.to_dict()
+        assert record['bridged'] is True
+        assert record['stream_forced_off'] is True
+        assert record['output_cap'] == 8192
+
+    async def test_an_unbridged_cell_records_no_bridge(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base)
+
+        assert m.bridged is False
+        assert m.stream_forced_off is False
+        assert m.output_cap is None
+
+    async def test_a_legacy_cell_reads_back_as_not_recorded(self):
+        m = EvalMetrics.from_dict({})
+
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
+
+    async def test_a_cell_whose_collection_raised_still_records_its_bridge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch,
+            bridge_settings=BridgeSettings(stream_forced_off=True, output_cap=8192),
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+
+    async def test_an_unreadable_bridge_record_on_a_failed_collection_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(tmp_path, monkeypatch, bridge_settings=object())
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
+
+
+async def _raising_collect(
+    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome, final_gate,
+):
+    raise RuntimeError('metric collection exploded')
+
+
+async def _failed_collection_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, bridge_settings: object = None, failed_invocations: object = None,
+    review_rounds: object = (), amendment_rounds: object = 0,
+    invocations: tuple[tuple[DispatchedRoute, AgentResult], ...] = (),
+) -> EvalResult:
+    """The persisted cell of a run whose workflow holds these records and whose metric collection raised."""
+    workflow = MagicMock()
+
+    async def run():
+        return ended(WorkflowOutcome.DONE)
+
+    workflow.run = run
+    workflow.config.models = ModelsConfig()
+    workflow.metrics = _recorded_metrics(*invocations)
+    workflow.metrics.bridge_settings = bridge_settings
+    if failed_invocations is not None:
+        workflow.metrics.failed_invocations = failed_invocations
+    workflow.metrics.review_rounds = review_rounds
+    workflow.metrics.amendment_rounds = amendment_rounds
+    stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
+    store = ResultStore(tmp_path / 'results')
+
+    await runner.run_eval(
+        Path('/fake/task.json'), EvalConfig('qwen-vllm', 'claude', 'qwen', 'max', endpoint_kind=EndpointKind.SELF_HOSTED_VLLM),
+        eval_base_config(tmp_path), usage_gate=None, store=store,
+    )
+
+    [persisted] = store.load_all()
+    return persisted
+
+
+_Invocation = tuple[str, str, AgentResult]
+"""One returned invocation: the role, the backend it ran on, and what it returned."""
+
+_REFUSED_DEBUGGER: _Invocation = (
+    'debugger', 'claude',
+    AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
+)
+_WORKFLOW_429 = {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'}
+
+
+def _refused_zcode_debugger() -> _Invocation:
+    run = SubprocessResult(
+        stdout='', stderr=refused_stderr(429), returncode=1, duration_ms=1234, timed_out=False,
+    )
+    return 'debugger', 'zcode', parse_zcode_output(run, cost_of=lambda uncached, output, cached: 0.0)
+
+
+def _route_of(role: str) -> DispatchedRoute:
+    return _dispatched(role, 'sonnet', 'config', None, 'claude-sonnet-5-5')
+
+
+def _failing_workflow(*invocations: _Invocation) -> MagicMock:
+    """A workflow whose metrics recorded *invocations* in order, as TaskWorkflow._invoke records them."""
+    wf = _workflow()
+    for role, backend, result in invocations:
+        wf.metrics.record_invocation(result, _route_of(role), backend=backend)
+    return wf
+
+
+def _routed(invocation: _Invocation) -> tuple[DispatchedRoute, AgentResult]:
+    role, _backend, result = invocation
+    return _route_of(role), result
+
+
+def _changed_repo(tmp_path: Path) -> tuple[Path, str]:
+    return repo_with_commit(tmp_path / 'repo', {'lib.py': 'def f():\n    return 1\n'})
+
+
+@pytest.mark.asyncio
+class TestRefusalsTaintTheCell:
+    """A workflow role the provider refused taints the whole cell (task 9919)."""
+
+    async def test_a_refused_claude_debugger_taints_the_persisted_cell(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_REFUSED_DEBUGGER))
+
+        record = m.to_dict()
+        assert record['cap_tainted'] is True
+        assert record['invocation_errors'] == [_WORKFLOW_429]
+
+    async def test_a_refused_zcode_debugger_taints_the_persisted_cell(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_refused_zcode_debugger()))
+
+        record = m.to_dict()
+        assert record['cap_tainted'] is True
+        assert [(r['stage'], r['cause']) for r in record['invocation_errors']] == [
+            ('workflow', 'api_error'),
+        ]
+
+    async def test_an_ordinary_failure_leaves_the_cell_untainted(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        content_failure = ('debugger', 'claude', AgentResult(success=False, output='tests still failing'))
+
+        m = await _collect(repo, base, workflow=_failing_workflow(content_failure))
+
+        assert m.cap_tainted is False
+        assert m.invocation_errors is None
+
+    async def test_a_tainted_collection_warns_once_naming_the_cell(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        repo, base = _changed_repo(tmp_path)
+        caplog.set_level(logging.WARNING, logger=_RUNNER_LOGGER)
+
+        await _collect(repo, base, workflow=_failing_workflow(_REFUSED_DEBUGGER), task_id='t-429')
+
+        [warning] = [w for w in _runner_warnings(caplog) if 'cap_tainted' in w]
+        assert 't-429' in warning
+
+
+@pytest.mark.asyncio
+class TestCompositeFollowsTheOutcome:
+    """Only a cell whose workflow reached DONE persists a composite (task 9919)."""
+
+    @pytest.mark.parametrize('outcome', ['blocked', 'cancelled', 'timeout'])
+    async def test_an_unfinished_cell_scores_zero_though_its_tree_verifies(
+        self, tmp_path: Path, outcome: str,
+    ):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, outcome=outcome)
+
+        assert m.tests_pass is True
+        assert m.composite_score == 0.0
+
+    async def test_a_done_cell_scores_its_composite(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, outcome='done')
+
+        assert m.composite_score == compute_composite(m)
+        assert m.composite_score > 0
+
+    async def test_a_blocked_cell_never_outscores_a_done_one(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        blocked = await _collect(repo, base, outcome='blocked')
+        done = await _collect(repo, base, outcome='done')
+
+        assert blocked.composite_score <= done.composite_score
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', sorted(EXCLUDED_OUTCOMES))
+async def test_a_cell_a_limit_ended_runs_no_final_gate_and_leaves_its_gates_unmeasured(
+    tmp_path: Path, outcome: str,
+):
+    repo, base = _changed_repo(tmp_path)
+    final_gate = AsyncMock()
+
+    m = await collect_metrics(
+        _workflow(), repo, {'id': 't', 'pre_task_commit': base},
+        role=RoleUnderTest.IMPLEMENTER, sandbox_backend='landlock',
+        endpoint_kind=EndpointKind.NATIVE_ANTHROPIC, outcome=outcome, final_gate=final_gate,
+    )
+
+    final_gate.assert_not_awaited()
+    assert (m.tests_pass, m.lint_clean, m.typecheck_clean) == (None, None, None)
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsTaint:
+    """A refused cell whose metric collection also raised still persists its taint."""
+
+    async def test_a_refused_cell_whose_collection_raised_is_still_tainted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, invocations=(_routed(_REFUSED_DEBUGGER),),
+        )
+
+        assert persisted.metrics['cap_tainted'] is True
+        assert persisted.metrics['invocation_errors'] == [_WORKFLOW_429]
+
+    async def test_an_unreadable_failure_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=object(),
+        )
+
+        assert 'cap_tainted' not in persisted.metrics
+        assert 'invocation_errors' not in persisted.metrics
+
+
+_IMPLEMENTER_403_OUTPUT = 'API Error: 403 {"error":{"message":"plan suspended"}}'
+_REFUSED_IMPLEMENTER: _Invocation = (
+    'implementer', 'claude',
+    AgentResult(success=False, output=_IMPLEMENTER_403_OUTPUT, api_error_status=403),
+)
+
+
+def _failure(role: str, output: str, status: int | None = None) -> _Invocation:
+    return role, 'claude', AgentResult(success=False, output=output, api_error_status=status)
+
+
+def _success(role: str) -> _Invocation:
+    return role, 'claude', AgentResult(success=True, output='')
+
+
+@pytest.mark.asyncio
+class TestCandidateRefusalsAreCaptured:
+    """Every candidate-role refusal carrying an HTTP status is persisted with its body (task 7994)."""
+
+    async def test_only_the_candidate_roles_refusals_are_recorded_in_order(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _REFUSED_IMPLEMENTER,
+            _failure('reviewer_comprehensive', 'API Error: 500 upstream', 500),
+            _failure('debugger', 'tests still failing'),
+            _REFUSED_DEBUGGER,
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals == [
+            {
+                'role': 'implementer', 'status': 403, 'message': _IMPLEMENTER_403_OUTPUT,
+                'later_candidate_invocations': 2,
+            },
+            {
+                'role': 'debugger', 'status': 429, 'message': 'API Error: Request rejected (429)',
+                'later_candidate_invocations': 0,
+            },
+        ]
+
+    async def test_a_refusal_the_run_recovered_from_is_not_terminal(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _failure('implementer', 'API Error: 503 upstream', 503),
+            _success('implementer'),
+            _success('debugger'),
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals is not None
+        [record] = m.candidate_refusals
+        assert record['later_candidate_invocations'] == 2
+        assert metrics.terminal_refusal(m.candidate_refusals) is None
+
+    async def test_a_reviewer_after_the_last_candidate_refusal_leaves_it_terminal(
+        self, tmp_path: Path,
+    ):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _failure('implementer', 'API Error: 429 quota', 429),
+            _success('reviewer_comprehensive'),
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals is not None
+        [record] = m.candidate_refusals
+        assert record['later_candidate_invocations'] == 0
+        assert metrics.terminal_refusal(m.candidate_refusals) == record
+
+    async def test_a_long_body_keeps_its_head(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        body = 'x' * (metrics.REFUSAL_MESSAGE_CHARS + 500)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_failure('implementer', body, 429)))
+
+        assert m.candidate_refusals is not None
+        assert m.candidate_refusals[0]['message'] == body[:metrics.REFUSAL_MESSAGE_CHARS]
+
+    async def test_a_cell_without_failures_records_no_refusals(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base)
+
+        assert m.candidate_refusals == []
+
+    async def test_the_refusals_survive_a_json_round_trip(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_REFUSED_IMPLEMENTER))
+        read_back = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert read_back.candidate_refusals == m.candidate_refusals
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsRefusals:
+    """A refused cell whose metric collection raised still persists its candidate refusals."""
+
+    async def test_a_refused_implementer_is_still_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, invocations=(_routed(_REFUSED_IMPLEMENTER),),
+        )
+
+        assert persisted.metrics['candidate_refusals'] == [
+            {
+                'role': 'implementer', 'status': 403, 'message': _IMPLEMENTER_403_OUTPUT,
+                'later_candidate_invocations': 0,
+            },
+        ]
+
+    async def test_an_unreadable_failure_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=object(),
+        )
+
+        assert 'candidate_refusals' not in persisted.metrics
+
+
+class TestEachRefusalPointsAtItsOwnInvocation:
+    """candidate_refusals refuses a failure whose index does not name a usage of its own role."""
+
+    def _usages(self) -> WorkflowMetrics:
+        return _recorded_metrics(
+            (_route_of('implementer'), AgentResult(success=True, output='')),
+            (_route_of('reviewer_comprehensive'), AgentResult(success=True, output='')),
+        )
+
+    def _refused(self, role: str, index: int) -> FailedInvocation:
+        result = AgentResult(success=False, output='API Error: 429', api_error_status=429)
+        return FailedInvocation(role, 'claude', result, invocation_index=index)
+
+    def test_an_index_past_the_usages_is_refused(self):
+        usages = self._usages().invocation_usages
+
+        with pytest.raises(ValueError, match=r'(?s)\b5\b.*implementer'):
+            metrics.candidate_refusals(
+                usages, (self._refused('implementer', 5),), RoleUnderTest.IMPLEMENTER,
+            )
+
+    def test_an_index_naming_another_roles_usage_is_refused(self):
+        usages = self._usages().invocation_usages
+
+        with pytest.raises(ValueError, match=r'(?s)\b1\b.*debugger.*reviewer_comprehensive'):
+            metrics.candidate_refusals(
+                usages, (self._refused('debugger', 1),), RoleUnderTest.IMPLEMENTER,
+            )

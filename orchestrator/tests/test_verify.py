@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import shlex
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -10,12 +11,20 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _npm_error_fixtures import (
+    INCIDENT_STALL_E_LINE,
+    NPM10_ERROR_REPORT,
+    PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS,
+)
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT, ROOT_SHAPED_PYPROJECT, addopts_values
+from _verify_virtual_clock import virtual_clock_leg_io
 from _xdist_crash_fixtures import (
+    NESTED_CRASH_QUOTING_NODEID,
     NESTED_RUN_FAILED_NODEID,
     PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT,
     PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT,
     PYTEST_Q_NESTED_RUN_IN_CAPTURED_STDOUT_OUTPUT,
+    PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT,
     PYTEST_V_ASSERTION_QUOTES_BAILOUT_OUTPUT,
     PYTEST_V_NESTED_BAILOUT_IN_CAPTURED_STDOUT_OUTPUT,
     XDIST_BAILOUT_COMPLETE_SESSION_OUTPUT,
@@ -43,6 +52,7 @@ from _xdist_crash_fixtures import (
     XDIST_WORKER_CRASH_OUTPUT,
     XDIST_WORKER_REPLACED_OUTPUT,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -75,6 +85,8 @@ from orchestrator.verify import (
 )
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind, render, split_and_chain_segments
+
+pytestmark = pytest.mark.medium
 
 
 class TestKillCgroupScope:
@@ -417,121 +429,6 @@ class TestVerifyWarmMarker:
         assert (task_dir / expected_name).exists()
 
 
-class TestResolveVerifyTimeout:
-    """Tests for the updated _resolve_verify_timeout(config, module_config, *, is_cold) helper."""
-
-    def _make_config(self, warm=1800.0, cold=None, merge_cold=None):
-        """Build a minimal OrchestratorConfig with the given timeout values."""
-        from orchestrator.config import OrchestratorConfig
-        return OrchestratorConfig(
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-            merge_verify_cold_command_timeout_secs=merge_cold,
-        )
-
-    def _make_mc(self, warm=None, cold=None):
-        """Build a minimal ModuleConfig with the given timeout values."""
-        from orchestrator.config import ModuleConfig
-        return ModuleConfig(
-            prefix='test',
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-        )
-
-    def test_warm_no_module_override_returns_config_warm(self):
-        """is_cold=False + no module override → config.verify_command_timeout_secs."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False) == 1800.0
-
-    def test_cold_config_cold_set_returns_cold(self):
-        """is_cold=True + config.verify_cold_command_timeout_secs=5400 → 5400."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True) == 5400.0
-
-    def test_cold_all_none_falls_back_to_warm(self):
-        """is_cold=True + cold values all None at every level → warm timeout."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=None, cold=None)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 1800.0
-
-    def test_module_cold_wins_over_config_cold(self):
-        """module_config.verify_cold_command_timeout_secs wins over config-level when is_cold=True."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(cold=7200.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 7200.0
-
-    def test_module_warm_wins_when_cold_false(self):
-        """module_config.verify_command_timeout_secs wins for the warm track when is_cold=False."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(warm=2000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=False) == 2000.0
-
-    def test_module_warm_only_cold_fallthrough(self):
-        """module has warm override but no cold; is_cold=True falls through to config.cold, then module.warm.
-
-        Fallthrough order: module.cold (None) → top.cold (None) → module.warm.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=2000.0, cold=None)
-        # cold cascade: mc.cold=None → config.cold=None → mc.warm=2000
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 2000.0
-
-    # ── is_merge_verify branch tests (step-3 RED) ────────────────────────
-
-    def test_merge_cold_wins_when_is_merge_verify_and_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=7200 → 7200 (merge knob wins)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_config_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=None → falls back to config.cold (5400)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 5400.0
-
-    def test_merge_cold_ignored_when_not_is_merge_verify(self):
-        """is_merge_verify=False + is_cold=True + merge_cold=7200 → config.cold (5400); merge knob ignored."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=False) == 5400.0
-
-    def test_merge_cold_ignored_when_is_cold_false(self):
-        """is_merge_verify=True + is_cold=False + merge_cold=7200 → warm (1800); knob never applies."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False, is_merge_verify=True) == 1800.0
-
-    def test_merge_cold_wins_over_module_cold_when_is_merge_verify(self):
-        """Global merge budget (7200) beats a per-module cold override (3000) when is_merge_verify=True.
-
-        This exercises the documented precedence: config.merge_verify_cold_command_timeout_secs
-        wins *before* the per-module cold knob, confirming the resolver itself honours the
-        global-beats-module invariant even when a module cold value is present.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_module_cold(self):
-        """When merge_cold is None, the resolver falls back to mc.cold (3000) on the merge path.
-
-        Mirror of test_merge_cold_wins_over_module_cold_when_is_merge_verify: confirms that
-        clearing the global merge knob (None) still honours a per-module cold override.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 3000.0
-
-
 class TestRunVerificationColdFirstUse:
     """Integration tests for cold-first-use timeout selection in run_verification.
 
@@ -790,7 +687,7 @@ class TestRunVerificationColdFirstUse:
         Worktree has NO .task/ dir — filesystem heuristic would say "warm" — but
         is_merge_verify=True forces is_cold=True, and the merge-verify cold budget
         (7200) wins over the general cold (5400).  Fails until step-6 threads
-        is_merge_verify into the _resolve_verify_timeout call.
+        is_merge_verify into the verify_budget.resolve_verify_timeout call.
         """
         from orchestrator.verify import run_verification
         # No .task/ — filesystem says warm, is_merge_verify overrides it.
@@ -2099,6 +1996,14 @@ class TestParsePytestFailures:
         )
         assert self._parse(output) == [('tests/a.py::test_x', 'failed', 'worker crashed')]
 
+    def test_a_nested_runs_crash_notice_quoted_in_a_traceback_names_no_failure(self):
+        failures = verify.parse_pytest_failures(PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT)
+        assert verify.node_ids_of(failures) == [NESTED_CRASH_QUOTING_NODEID]
+
+    def test_a_crash_notice_in_a_failed_lines_reason_names_only_that_line(self):
+        output = "FAILED tests/a.py::test_x - RuntimeError: worker 'gw1' crashed while running 'tests/t.py::x'\n"
+        assert verify.node_ids_of(verify.parse_pytest_failures(output)) == ['tests/a.py::test_x']
+
     def test_order_follows_position_across_interleaved_surfaces(self):
         output = (
             'FAILED tests/z.py::test_1 - a\n'
@@ -2196,6 +2101,146 @@ class TestParsePytestFailures:
             'tests/c.py',
             'tests/d.py::test_4',
         ]
+
+    _DIRECT_CAUSE = 'The above exception was the direct cause of the following exception:'
+    _DURING_HANDLING = 'During handling of the above exception, another exception occurred:'
+
+    @pytest.mark.parametrize('separator', [_DIRECT_CAUSE, _DURING_HANDLING], ids=['direct-cause', 'during-handling'])
+    def test_a_chained_failure_without_a_reason_takes_the_outermost_exceptions_e_line(self, separator):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            "base_events.py:723: in run_until_complete\n"
+            'E   RuntimeError: Event loop stopped before Future completed.\n'
+            '\n'
+            f'{separator}\n'
+            'pytest_timeout_delivery.py:122: in pytest_runtest_call\n'
+            'pytest_timeout_delivery.py:76: in _enforce_fired_timeout\n'
+            'E   Failed: Timeout (>10.0s) from pytest-timeout.\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            '+++ Timeout +++\n'
+            'stack line\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [
+            ('tests/a.py::TestBox::test_x', 'failed', 'Failed: Timeout (>10.0s) from pytest-timeout.'),
+        ]
+
+    def test_a_three_exception_chain_takes_the_last_exceptions_e_line(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   KeyError: first\n'
+            '\n'
+            f'{self._DURING_HANDLING}\n'
+            'E   ValueError: second\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   OSError: third\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'OSError: third')]
+
+    def test_a_chained_failures_first_line_is_the_same_with_or_without_the_summary_reason(self):
+        section = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   RuntimeError: inner cause\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   ValueError: outer reason\n'
+            '=== short test summary info ===\n'
+        )
+        wide = self._parse(section + 'FAILED tests/a.py::TestBox::test_x - ValueError: outer reason\n')
+        narrow = self._parse(section + 'FAILED tests/a.py::TestBox::test_x\n')
+        assert wide == narrow == [('tests/a.py::TestBox::test_x', 'failed', 'ValueError: outer reason')]
+
+    def test_a_chain_separator_quoted_in_captured_output_does_not_move_the_reading(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'tests/a.py:3: in test_x\n'
+            'E   AssertionError: body\n'
+            '------------------------------ Captured log call -------------------------------\n'
+            'ERROR root:a.py:9 handler failed\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 5, in f\n'
+            'KeyError: k\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 7, in g\n'
+            'ValueError: v\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'AssertionError: body')]
+
+    _TRIMMED_TIMEOUT_OUTPUT = (
+        '=================================== FAILURES ===================================\n'
+        '___________________ TestMidLength.test_a_mid_length_node_id ____________________\n'
+        '\n'
+        'self = <test_t.TestMidLength object at 0x739bf2dc7610>\n'
+        '\n'
+        '    def test_a_mid_length_node_id(self):\n'
+        '>       pytest.fail("Timeout (>10.0s) from pytest-timeout.")\n'
+        'E       Failed: Timeout (>10.0s) from pytest-timeout.\n'
+        '\n'
+        'tests/test_t.py:6: Failed\n'
+        '=========================== short test summary info ============================\n'
+        'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        '============================== 1 failed in 0.20s ===============================\n'
+    )
+
+    def test_a_reason_pytest_trimmed_to_fit_the_terminal_reads_in_full_from_the_section(self):
+        assert self._parse(self._TRIMMED_TIMEOUT_OUTPUT) == [
+            (
+                'tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed',
+                'Failed: Timeout (>10.0s) from pytest-timeout.',
+            ),
+        ]
+
+    def test_a_trimmed_reason_the_section_does_not_extend_is_kept_as_stated(self):
+        output = self._TRIMMED_TIMEOUT_OUTPUT.replace('E       Failed: Timeout', 'E       Other: Timeout')
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    def test_a_trimmed_reason_with_no_section_is_kept_as_stated(self):
+        output = (
+            '=== short test summary info ===\n'
+            'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        )
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    @pytest.mark.parametrize('chained', [True, False], ids=['chained', 'unchained'])
+    def test_an_e_line_printed_in_captured_output_is_never_read_as_the_reason(self, chained):
+        cause = (
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 5, in test_x\n'
+            "KeyError: 'inner'\n"
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+        ) if chained else ''
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            f'{cause}'
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 7, in test_x\n'
+            'ValueError: outer\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            'E   fake from stdout\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', '')]
 
 
 class TestReproducedFailures:
@@ -3427,6 +3472,17 @@ class TestExtractCauseHint:
         output = 'npm error peer dep missing: react@^18\n'
         hint = _extract_cause_hint(output)
         assert 'npm error' in hint, f'Unexpected hint: {hint!r}'
+
+    def test_npm_text_inside_a_passed_node_id_is_not_the_hint(self):
+        """A PASSED parametrize id naming ``npm ERR!`` text is not npm's own
+        report; the hint falls to the last ``E   `` line (task 10905)."""
+        hint = _extract_cause_hint(PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS)
+        assert hint == INCIDENT_STALL_E_LINE[:200]
+        assert 'npm' not in hint
+
+    def test_npm10_report_first_line_is_the_hint(self):
+        hint = _extract_cause_hint('building...\n' + NPM10_ERROR_REPORT)
+        assert hint == 'npm error code ENOENT'
 
     # (f) fallback — last non-blank line when no pattern matches
     def test_fallback_last_nonblank_line(self):
@@ -6631,6 +6687,140 @@ class TestRunVerificationMergeArchival:
         assert not (archive_root / '1768').exists(), (
             'Merge path must not be triggered for role=task'
         )
+
+
+@pytest.mark.asyncio
+class TestMergeArchivalIntoASubdirectory:
+    """A merge-path verify given an *archive_subdir* archives under ``<task_id>/<subdir>/`` (task 8927).
+
+    The drift check's legs archive there, so their files sit with the task
+    they sampled yet stay apart from that task's own post-merge verify, which
+    writes the same ``attempt-1`` stems.  The worktree has no ``.task/``, as a
+    merge worktree has none.  Each verify runs real, cheap commands through
+    its public entry point: a failing test command that prints a pytest
+    ``FAILED`` line, and for the scoped verify a stand-in ``pytest`` on the
+    module's PATH that writes the junit report it is asked for.
+    """
+
+    _TASK_ID = '9827'
+    _FAILING_TEST_COMMAND = "sh -c 'echo FAILED tests/test_x.py::test_x; exit 1'"
+    # The stand-in answers every pytest call with exit 0 and writes an empty
+    # report wherever --junitxml points.
+    _JUNIT_WRITING_PYTEST = (
+        '#!/bin/sh\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --junitxml) report="$2" ;;\n'
+        '    --junitxml=*) report="${1#--junitxml=}" ;;\n'
+        '  esac\n'
+        '  shift\n'
+        'done\n'
+        'if [ -n "$report" ]; then\n'
+        '  mkdir -p "$(dirname "$report")"\n'
+        '  printf \'<testsuites><testsuite name="pytest"/></testsuites>\' > "$report"\n'
+        'fi\n'
+    )
+
+    def _make_config(self, tmp_path: Path, **overrides) -> OrchestratorConfig:
+        return OrchestratorConfig(
+            project_root=tmp_path,
+            test_command=self._FAILING_TEST_COMMAND,
+            lint_command='true',
+            type_check_command='true',
+            **overrides,
+        )
+
+    async def _run_verification(self, tmp_path: Path, archive_root: Path, **subdir):
+        return await run_verification(
+            tmp_path, self._make_config(tmp_path),
+            max_retries=0,
+            role='merge',
+            archive_root=archive_root,
+            task_id=self._TASK_ID,
+            **subdir,
+        )
+
+    async def _run_scoped(self, tmp_path: Path, archive_root: Path, **subdir):
+        (tmp_path / 'pkg' / 'tests').mkdir(parents=True)
+        (tmp_path / 'pkg' / 'tests' / 'test_changed.py').write_text('def test_x(): pass\n')
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        stand_in = bin_dir / 'pytest'
+        stand_in.write_text(self._JUNIT_WRITING_PYTEST)
+        stand_in.chmod(0o755)
+        module = ModuleConfig(
+            prefix='pkg', test_command='pytest tests/',
+            verify_env={'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'},
+        )
+
+        return await run_scoped_verification(
+            tmp_path, self._make_config(tmp_path, merge_verify_breadth='full'),
+            [module],
+            task_files=['pkg/tests/test_changed.py'],
+            role='merge', is_merge_verify=True, max_retries=0,
+            task_id=self._TASK_ID, archive_root=archive_root,
+            **subdir,
+        )
+
+    async def test_a_failing_merge_verify_archives_its_logs_and_summary_in_the_subdirectory(
+        self, tmp_path: Path,
+    ):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+
+        result = await self._run_verification(tmp_path, archive_root, archive_subdir='drift')
+
+        task_dir = archive_root / self._TASK_ID
+        drift_dir = task_dir / 'drift'
+        assert list(drift_dir.glob('attempt-1.test-*.log')), f'no test log under {drift_dir}'
+        assert list(drift_dir.glob('attempt-1.summary-*.json')), f'no summary under {drift_dir}'
+        assert [entry for entry in task_dir.iterdir() if entry.is_file()] == [], (
+            f'nothing may be written directly in {task_dir}'
+        )
+        assert result.archive_log_paths, 'the archived paths must be reported'
+        for path in map(Path, result.archive_log_paths):
+            assert path.parent == drift_dir, f'{path} is not in {drift_dir}'
+            assert path.is_file(), f'{path} was reported but does not exist'
+
+    async def test_a_scoped_merge_verify_archives_its_plan_and_junit_in_the_subdirectory(
+        self, tmp_path: Path,
+    ):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+
+        await self._run_scoped(tmp_path, archive_root, archive_subdir='drift')
+
+        task_dir = archive_root / self._TASK_ID
+        drift_dir = task_dir / 'drift'
+        assert len(list(drift_dir.glob('attempt-1.plan-*.json'))) == 1, (
+            f'no archived plan under {drift_dir}: {sorted(drift_dir.rglob("*"))}'
+        )
+        assert len(list(drift_dir.glob('attempt-1*.junit-*.xml.gz'))) == 1, (
+            f'no archived junit under {drift_dir}: {sorted(drift_dir.rglob("*"))}'
+        )
+        assert [entry for entry in task_dir.iterdir() if entry.is_file()] == []
+
+    async def test_without_a_subdirectory_the_task_directory_is_used_as_before(self, tmp_path: Path):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+        merge_root = tmp_path / 'merge'
+        merge_root.mkdir()
+
+        result = await self._run_verification(merge_root, archive_root)
+        await self._run_scoped(merge_root, archive_root)
+
+        task_dir = archive_root / self._TASK_ID
+        assert list(task_dir.glob('attempt-1.test-*.log'))
+        assert list(task_dir.glob('attempt-1.summary-*.json'))
+        assert list(task_dir.glob('attempt-1.plan-*.json'))
+        assert list(task_dir.glob('attempt-1*.junit-*.xml.gz'))
+        assert [entry for entry in task_dir.iterdir() if entry.is_dir()] == [], (
+            'no subdirectory may be created without archive_subdir'
+        )
+        assert all(Path(path).parent == task_dir for path in result.archive_log_paths)
+
+    async def test_task_archive_dir_composes_the_archive_layout(self, tmp_path: Path):
+        from orchestrator.verify import task_archive_dir
+
+        assert task_archive_dir(tmp_path, '9827') == tmp_path / '9827'
+        assert task_archive_dir(tmp_path, '9827', 'drift') == tmp_path / '9827' / 'drift'
 
 
 @pytest.mark.asyncio
@@ -9854,6 +10044,16 @@ class TestBuildSummaryPayload:
         assert payload['rc'] == 0
         assert payload['commands'] == []
 
+    def test_leg_resources_rides_through_and_reads_none_on_a_run_without_it(self):
+        """A remote stream's ``leg_resources`` list survives the whitelist; any other entry carries None (task 10459)."""
+        leg_records = [{'leg': 'test', 'capture': 'unavailable'}]
+        runs = _make_runs(include_lint=True)
+        runs[0] = {**runs[0], 'leg_resources': leg_records}
+
+        commands = self._build(runs)['commands']
+
+        assert [c['leg_resources'] for c in commands] == [leg_records, None]
+
 
 class TestArchiveVerifyLogs:
     """Tests for archive_verify_logs (introduced by task 1768)."""
@@ -10081,19 +10281,43 @@ exit 0
         )
 
     @pytest.mark.asyncio
-    async def test_script_exits_nonzero_returns_false(self, tmp_path: Path):
-        """Script present but exits non-zero → False (full gate not required)."""
+    @pytest.mark.parametrize(
+        ('rc', 'expected'),
+        [
+            (0, True),     # guard: full gate required
+            (1, False),    # guard: fast-path safe — the ONLY fail-open code
+            (2, True),     # guard: usage error → fail closed
+            (127, True),   # e.g. broken interpreter / command not found
+        ],
+    )
+    async def test_exit_code_mapping(self, tmp_path: Path, rc: int, expected: bool):
+        """Only exit 1 reads as fast-path safe; every other code requires the full gate."""
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
-        self._write_guard_script(tmp_path, """\
-#!/usr/bin/env bash
-exit 1
-""")
+        self._write_guard_script(tmp_path, f"#!/usr/bin/env bash\nexit {rc}\n")
 
         result = await _verify_pipeline_guard_requires_full_gate(
             tmp_path, ['scripts/verify.sh'],
         )
-        assert result is False
+        assert result is expected
+
+    @pytest.mark.asyncio
+    async def test_exception_on_present_script_returns_true(self, tmp_path: Path):
+        """Spawn failure on a present script → True (fail closed).
+
+        The shebang names a missing interpreter, so the real spawn raises
+        FileNotFoundError (cwd exists, so it is not re-classified as
+        WorktreeMissing).  The body is ``exit 1``: a script that somehow ran
+        would give False, so True can only come from the exception path.
+        """
+        from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
+
+        self._write_guard_script(tmp_path, "#!/nonexistent/interp\nexit 1\n")
+
+        result = await _verify_pipeline_guard_requires_full_gate(
+            tmp_path, ['scripts/verify.sh'],
+        )
+        assert result is True
 
     @pytest.mark.asyncio
     async def test_script_absent_returns_false(self, tmp_path: Path):
@@ -10121,19 +10345,23 @@ exit 0
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_non_executable_script_returns_false(self, tmp_path: Path):
-        """Non-executable script → False (fail-open); exception absorbed by broad except."""
+    async def test_non_executable_script_returns_true(self, tmp_path: Path):
+        """Non-executable script → True (fail closed); exception absorbed by broad except.
+
+        The body is ``exit 1`` so a script that somehow ran would give False:
+        True can only come from the PermissionError reaching the broad except.
+        """
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
         self._write_guard_script(tmp_path, """\
 #!/usr/bin/env bash
-exit 0
+exit 1
 """, executable=False)
 
         result = await _verify_pipeline_guard_requires_full_gate(
             tmp_path, ['scripts/verify.sh'],
         )
-        assert result is False
+        assert result is True
 
 
 class TestMergeConfigOnlyDiffForcesFullGate:
@@ -11277,7 +11505,7 @@ class TestVerifyPlanClassificationDelegation:
         assert verify._is_conftest is verify_plan._is_conftest
 
     def test_is_collectable_test_file_delegates_to_verify_plan(self):
-        assert verify._is_collectable_test_file is verify_plan._is_collectable_test_file
+        assert verify._is_collectable_test_file is verify_plan.is_collectable_test_file
 
     def test_is_test_file_delegates_to_verify_plan(self):
         assert verify._is_test_file is verify_plan._is_test_file
@@ -12651,7 +12879,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
         assert m is not None, f'no "after N.NNs" clause for signal {signal}: {summary!r}'
         return float(m.group(1))
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_killed_lint_leg_reports_the_lint_legs_survival_time(self, tmp_path: Path):
         """Only lint is killed, and it is the SLOW leg: test/type finish
         immediately.  A cross-wire to either of them reports ~0.00s."""
@@ -12661,18 +12889,17 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return -9, '', False  # SIGKILL: not one diagnostic emitted
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert not result.passed
         assert result.category == 'infra_kill'
         assert 'lint leg killed by signal 9' in result.summary
         assert 'lint issues' not in result.summary
-        # >= 0.25 is comfortably above the other two legs (~0.00s) and immune
-        # to scheduler jitter and the ``:.2f`` rounding.
+        # On the virtual clock lint reads exactly 0.30s and the other legs 0.00s.
         assert self._reported_duration(result.summary, 9) >= 0.25, result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_two_killed_legs_each_report_their_own_duration(self, tmp_path: Path):
         """The strict wiring test: distinct signals AND distinct durations, so
         a swap between any two of the three kwargs is detectable."""
@@ -12684,19 +12911,19 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return -9, '', False   # SIGKILL, immediate
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.category == 'infra_kill'
         assert 'test leg killed by signal 9' in result.summary
         assert 'type leg killed by signal 15' in result.summary
         assert 'lint' not in result.summary, 'the passing leg must not be named'
-        # test died instantly; type survived 0.40s.  Cross-wiring the kwargs
-        # swaps these two numbers.
+        # On the virtual clock test reads exactly 0.00s and type 0.40s, so
+        # cross-wiring the kwargs swaps these two numbers.
         assert self._reported_duration(result.summary, 9) < 0.25, result.summary
         assert self._reported_duration(result.summary, 15) >= 0.35, result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_control_a_genuine_lint_failure_is_worded_as_today(self, tmp_path: Path):
         """REGRESSION GUARD: the durations change nothing for a leg that
         actually produced a verdict."""
@@ -12706,7 +12933,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return 1, 'Found 1 error.\n', False
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert not result.passed
@@ -12714,7 +12941,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
         assert result.category != 'infra_kill'
         assert SIGNAL_KILL_SUMMARY_MARKER not in result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_lint_failure_beside_a_green_test_leg_records_the_test_leg_as_passed(
         self, tmp_path: Path,
     ):
@@ -12723,21 +12950,21 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return 1, 'x.py:1:1: F401 unused import\n', False
             return 0, '19639 passed in 2351s\n' if cmd == '__test_cmd__' else '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.test_leg_failed is False
         assert '19639 passed' in result.test_output
         assert '## Test Output' not in result.failure_report()
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_failed_test_leg_is_recorded_as_failed(self, tmp_path: Path):
         async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             if cmd == '__test_cmd__':
                 return 1, '....\n19638 passed, 1 error in 2351s\n', False
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.test_leg_failed is True

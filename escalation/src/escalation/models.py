@@ -27,12 +27,18 @@ Structured-evidence field (default-empty; task 2558):
 Pause-detector trip facts (default None; task 4686):
   ewa_rate_trip / park_stop_trip:
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
-              a non-halting pause detector files instead of halting
+              a non-halting pause detector files instead of halting; the EWA
+              facts include the window's dominant CategoryShareFacts (task 4687)
 
 Retry-cap trip facts (default None; task 6771):
   retry_cap_trip:
               RetryCapTripFacts of a `retry_cap_exhausted` record: the
               structured cause of the requeue that tripped the cap
+
+Task-meta GC failure facts (default None; task 3159):
+  task_meta_gc_failure:
+              TaskMetaGcFailureFacts carried by the task-meta GC sweep's
+              failed-pass-streak escalation
 
 Human-gate payload (default None; task 6390):
   review_due: ReviewDueState of a `review_due` record, the trigger chain's
@@ -153,7 +159,8 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from shared.task_metadata import TriggerChainSkill
@@ -196,6 +203,45 @@ class DeliveredCheckOwner(TypedDict):
     task_id: str
     check_name: str
     sidecar: CheckSidecarSite | None
+
+
+class VerifyFailure(TypedDict):
+    """A failing verify's sha-independent identity, stamped by the orchestrator so no consumer parses detail prose for it.
+
+    It is the pair `orchestrator/src/orchestrator/main_health_fix_owner.py::MainBreak.signature` keys on.
+    """
+
+    category: str
+    cause_hint: str
+
+
+class MainFixTaskRefusal(StrEnum):
+    """Why the `ensure_main_fix_task` escalation tool answered `ensured: false`."""
+
+    NO_ORCHESTRATOR = 'no_orchestrator'
+    """The escalation server runs standalone, with no orchestrator to file through."""
+    UNKNOWN_ESCALATION = 'unknown_escalation'
+    """No escalation record has the given id."""
+    NO_VERIFY_FAILURE = 'no_verify_failure'
+    """The record carries no usable `verify_failure`, so the break has no signature to own."""
+    NO_TASK_STORE = 'no_task_store'
+    """The orchestrator has no fix-main task filer (no merge worker)."""
+    NOT_ENSURED = 'not_ensured'
+    """The filer could neither adopt nor file an owner (task store lookup or submit failed)."""
+
+    def answer(self, detail: str) -> dict[str, Any]:
+        """The tool's refusal answer, for the server and the orchestrator alike; `main_fix_task_ensured_answer` is its success."""
+        return {'ensured': False, 'reason': self.value, 'detail': detail}
+
+
+def main_fix_task_ensured_answer(task_id: str, *, filed: bool, signature: str) -> dict[str, Any]:
+    """The `ensure_main_fix_task` tool's success answer; `MainFixTaskRefusal.answer` is its refusal.
+
+    *filed* is False when the break's open owner was adopted.  Plain dicts,
+    not TypedDicts, because every escalation-server tool answers
+    `dict[str, Any]`.
+    """
+    return {'ensured': True, 'task_id': task_id, 'filed': filed, 'signature': signature}
 
 
 class IndexHealthState(TypedDict):
@@ -243,6 +289,23 @@ class ReviewDueState(TypedDict):
     launched_from: str
 
 
+class CauseShareFacts(TypedDict):
+    """One structured sub-cause's count within its category."""
+
+    cause: str
+    count: int
+
+
+class CategoryShareFacts(TypedDict):
+    """One escalation category's share of a digest window's escalations, with its
+    top sub-cause; the EWA trip's storm annotation."""
+
+    category: str
+    count: int
+    total: int
+    top_cause: CauseShareFacts | None
+
+
 class EwaRateTripFacts(TypedDict):
     """The EWA submission-rate detector's facts at the moment it tripped.
 
@@ -260,6 +323,7 @@ class EwaRateTripFacts(TypedDict):
     window_secs: float         # the digest window the ratio was measured over
     dones_in_window: int       # tasks that reached done in that window
     submissions_in_step: int   # tasks submitted in that step
+    dominant_category: CategoryShareFacts | None  # the window's most frequent category, or None for an empty window
 
 
 class ParkStopTripFacts(TypedDict):
@@ -291,6 +355,37 @@ class RetryCapTripFacts(TypedDict):
     requeue_cause: str         # orchestrator RequeueCause value of the requeue that tripped the cap
     cap: int                   # the ceiling that fired
     requeue_count: int         # requeue history length at the trip
+
+
+TaskMetaGcFailureKind = Literal['list', 'status_read', 'remove']
+
+
+class TaskMetaGcFailedPath(TypedDict):
+    """One path the task-meta GC sweep could not list, read status for, or remove.
+
+    INV-2's first-class carrier for a single failure of
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc.
+    """
+
+    kind: TaskMetaGcFailureKind
+    path: str                  # the path the failure is about
+    errno: int | None          # the OSError errno; None for a status-read error
+    reason: str                # the error's own message
+
+
+class TaskMetaGcFailureFacts(TypedDict):
+    """The task-meta GC sweep's facts when its failed-pass streak escalates.
+
+    INV-2's first-class carrier for
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc. ``failed`` is
+    capped; ``failed_total`` is the full count of the pass's failures.
+    """
+
+    reclaimed: int                  # task roots the failing pass still removed
+    consecutive_failed_passes: int  # the streak that reached the threshold
+    threshold: int                  # the configured failure_streak_threshold
+    failed_total: int               # every failure in the pass
+    failed: list[TaskMetaGcFailedPath]
 
 
 class EvidenceEntry(TypedDict):
@@ -389,8 +484,8 @@ class LateResolution(TypedDict):
     nothing and the original derivation stays auditable.  None when no
     correction was made.
 
-    `resolution` is stored ELIDED to the queue's per-entry cap with an in-band
-    marker naming what was dropped (`queue._build_late_resolution`); a field
+    `resolution` is stored ELIDED to the per-entry cap with an in-band marker
+    naming what was dropped (`amendments.py::build_late_resolution`); a field
     ending in that marker is the HEAD of what was submitted, not all of it, and
     the record-level `late_resolutions_chars_elided` holds the running total.
 
@@ -579,12 +674,24 @@ AGENT_FILABLE_LEVELS: frozenset[int] = frozenset({0, 1})
 # NOTE_TO_FILE_CLASS is stamped only by escalate_info(note_to_file=True), filed
 # resolved at filing; like 'moot-terminal-subject' it is neither benign nor
 # actionable.  Rationale: plans/plan-deviation-recording-prd.md D2.
+#
+# 'stale-premise' (task 3048) is the DISTINCT, non-benign stamp written when a
+# dependency_capability record is dismissed because its premise (the cited
+# dependency is still a dependency of the blocked task, still terminal, and
+# still declares the check) was withdrawn; like 'moot-terminal-subject' it is
+# neither benign nor actionable.
 NOTE_TO_FILE_CLASS: str = 'note-to-file'
 RESOLUTION_CLASSES: frozenset[str] = frozenset({
     'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
     'addressed', 'observation-consumed', 'converted', 'status-info',
-    NOTE_TO_FILE_CLASS,
+    NOTE_TO_FILE_CLASS, 'stale-premise',
 })
+
+
+def is_sentinel_subject(task_id: str) -> bool:
+    """True when *task_id* is a harness sentinel's dunder id, naming no store task; the shared predicate task 5501 adopts."""
+    # Eventual replacement: plans/review-all-s1-one-escalation-filing-entry-point-prd.md::Sentinel
+    return task_id.startswith('__')
 
 
 @dataclass
@@ -670,6 +777,8 @@ class Escalation:
     # from_dict __dataclass_fields__ filter — zero migration, same pattern as
     # train_state / index_health above.
     delivered_check_owner: DeliveredCheckOwner | None = None
+    # Task 8795 — the red verify's identity, filed by TaskWorkflow._mark_blocked; zero migration via the from_dict filter.
+    verify_failure: VerifyFailure | None = None
     # Born-at-L2 human-gate payload, filed only by orchestrator/src/orchestrator/
     # deterministic_runner.py::build_gate_escalation_fields; zero migration via the from_dict filter.
     review_due: ReviewDueState | None = None
@@ -755,7 +864,7 @@ class Escalation:
     # arrived after an automated sweep closed the record is kept alongside it.
     # See the `LateResolution` TypedDict above for the race this closes.
     # `queue.resolve()`'s already-terminal branch is the SOLE writer and also
-    # the sole trimmer (it sheds the OLDEST past `queue._MAX_LATE_RESOLUTIONS`,
+    # the sole trimmer (it sheds the OLDEST past `amendments.py::MAX_LATE_RESOLUTIONS`,
     # counting each drop in late_resolutions_truncated).  Zero migration, same
     # pattern as members / evidence / train_state / the triage quad /
     # granted_files / filing_claimant_run_id / amendments above: legacy JSON
@@ -890,6 +999,9 @@ class Escalation:
     # Sole writer: orchestrator/src/orchestrator/scheduler.py::Scheduler.trigger_retry_cap_exhausted.
     # None for every other escalation; zero migration via the from_dict filter.
     retry_cap_trip: RetryCapTripFacts | None = None
+    # Task-meta GC failure facts (task 3159). None for every other escalation;
+    # zero migration via the from_dict filter.
+    task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
     # Cancel-with-children facts as plain JSON (contract:
     # shared/src/shared/cancel_dispositions.py). Writers: the residue record (γ)
     # and the abandon persistence (δ). cancel_children holds rows_to_json
@@ -919,6 +1031,12 @@ class Escalation:
     # skips it. Zero migration via the from_dict filter.
     halt_released_at: str | None = None
     halt_release_note: str = ''
+    # The store task a restart or abandon ruled on this sentinel-subject record
+    # acts on (task 14098). Written at filing by a sentinel filer whose alarm
+    # concerns one task. None on task-subject and legacy records. Reader:
+    # escalation/src/escalation/ruling_target.py::ruling_target. Zero migration
+    # via the from_dict filter.
+    target_task_id: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -988,6 +1106,20 @@ def resolution_class_missing(escalation: Escalation, stamped_class: str | None) 
         f'escalation {escalation.id}: a level {escalation.level} close must state its '
         'resolution_class; the record is unchanged'
     )
+
+
+class ResolutionClassRequired(ValueError):
+    """A close of a record whose level requires a resolution_class stated none.
+
+    Raised before anything is written; :attr:`code` is the wire code
+    ``escalation/src/escalation/server.py::resolve_issue`` answers with, and the
+    message names the record, its level and the resolver.
+    """
+
+    code = RESOLUTION_CLASS_REQUIRED_CODE
+
+    def __init__(self, reason: str, *, resolved_by: str | None) -> None:
+        super().__init__(f'{reason} (resolved_by={resolved_by!r})')
 
 
 def note_to_file_class_conflict(escalation: Escalation, resolution_class: str | None) -> str | None:

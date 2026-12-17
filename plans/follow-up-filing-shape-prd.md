@@ -434,7 +434,7 @@ interfaces `submit_task`, `resolve_ticket`, `get_task`, `add_dependency`, `remov
 | 8 | `add_dependency(new_task, held)` from a pending task | scenario 1 | `held` is ready next tick; `followup_hold.promoted.by == 'dependent'`; `pending_since` unchanged; event emitted |
 | 8b | `add_dependency(task, held)` from an in-progress or blocked task | scenario 1 | `held` promoted at the edge, `by == 'dependent'` |
 | 9 | `add_dependency(deferred_batch_task, held)` then the batch task reaches pending by `commit_planning`, by a plain `set_task_status`, or by the deferral-flip path | planning batch | not promoted at the edge; promoted at the flip by every one of the three paths, `by == 'dependent'` |
-| 9b | X is held, X depends on held H, X is promoted by citation | both held; X has no other unmet dependency | H is promoted too, `by == 'dependent'`, `ref == X`; X is a dispatch candidate next tick |
+| 9b | X is held, X depends on held H, X is promoted by citation | both held; X has no other unmet dependency | H is promoted too, `by == 'dependent'`, `ref == X`; X becomes a dispatch candidate once H lands (Leo, 2026-12-02, esc-8420-2: candidacy waits for H to land, per §2) |
 | 9c | a done or cancelled task gains `add_dependency(task, held)`, then is reopened to pending | scenario 1 | not promoted at the edge; promoted at the reopen, `by == 'dependent'` |
 | 10 | a parent edge is added between two held follow-ups (6072 shape) | both held | neither promoted on insert |
 | 11 | `update_task(held, metadata gains x_finding_key)` on a held task without `finding_set_hold` | scenario 1 | promoted `by == 'citation'`, `ref == the key` |
@@ -569,6 +569,24 @@ allowlist test greps real imports.
    (`fused-memory/src/fused_memory/reconciliation/coalescing.py`, `event_buffer.py`), and one
    batched backend write for the edge drops and stamps. Raised by ζ's review (task 8418); none of
    these files is ζ's.
+   *Resolved in task 11406 (2026-12-17):* neither a coalescing key nor a count exclusion. A
+   coalescing key would fold away the per-task rows row 15 needs. Excluding the rows from
+   `count_buffered` alone would leave them in the trigger, the stats and the stage drains. Instead
+   the five follow-up hold events and a registered holder's `holder_protected` refusal
+   (`models/reconciliation.py::LEDGER_EVENT_TYPES`) are stored with
+   their own status, `recorded`, so every `buffered` query skips them by construction
+   (`fused-memory/src/fused_memory/recon_state/event_buffer.py::EventBuffer.push`). `peek_recorded`
+   reads them back, one row per task, and `cleanup_drained` sweeps them with the drained rows.
+   `backlog_policy.py` and `coalescing.py` are unchanged. A release also commits its events in
+   one buffer write (`EventBuffer.push_many`, through `TaskInterceptor.hold_emit_batch`) instead
+   of N queued pushes, so it never bursts the global queue depth that every project's backlog
+   counts (`fused-memory/src/fused_memory/recon_state/backlog_policy.py::BacklogPolicy.current_backlog`).
+   The second option was taken too: promotion writes one
+   `TaskBackendProtocol.drop_edges_with_metadata` batch per closure level, so a release's directly
+   held tasks land in one backend write, and each further closure level in one more. Measured on a test SQLite
+   store on a heavily loaded host, a `set_task_status` releasing 3,000 took 8.8 s and 10.5 s and
+   grew the backlog by 1, against 109.4 s and 3,001 (refused at the default limit of 500) for the
+   code before it.
 
 ## Appendix A. G1 / G3 / G6 self-check
 

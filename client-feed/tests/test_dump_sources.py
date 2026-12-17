@@ -13,6 +13,8 @@ from _stores import EscalationQueueDir, RunsDb, TasksDb
 
 from client_feed.cli import main
 
+pytestmark = pytest.mark.medium
+
 SHA = 'e' * 40
 X_PRD = '# X plan /home/leo/secret\n\nStatus: draft.\n\n## 1. Goal\n\nThe goal paragraph.\n'
 FORBIDDEN_KEYS = frozenset({'description', 'details', 'test_strategy', 'metadata'})
@@ -186,3 +188,120 @@ def test_a_missing_escalation_queue_exits_1_naming_it(
     assert (code, out) == (1, '')
     assert 'events' in err
     assert 'data/escalations' in err
+
+
+_T0 = datetime(2026, 10, 1, 10, 0, tzinfo=UTC)
+_SHA_A = 'a' * 40
+_SHA_B = 'b' * 40
+_SHA_C = 'c' * 40
+
+
+def _at(seconds: int) -> datetime:
+    return _T0 + timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def characterized(tmp_path: Path, root: Path) -> Path:
+    """Every mapped event shape, both skip reasons, the scheduler fold and the review aggregate."""
+    TasksDb.create(root)
+    EscalationQueueDir.create(root)
+    runs = RunsDb.create(root)
+    runs.emit('phase_enter', at=_at(0), task_id='9', phase='execute')
+    runs.emit('phase_enter', at=_at(1), phase='execute')
+    runs.emit('merge_finalized', at=_at(2), task_id='10', data={'state': 'done', 'merge_sha': _SHA_A})
+    runs.emit('merge_finalized', at=_at(3), task_id='11', data={'state': 'blocked', 'merge_sha': None})
+    runs.emit(
+        'train_merged', at=_at(4),
+        data={'member_task_ids': ['12', '13'], 'merge_commit_sha': _SHA_B, 'extra': 'dropped'},
+    )
+    runs.emit(
+        'merge_verify', at=_at(5), task_id='10',
+        data={'passed': True, 'duration_ms': 1200, 'merge_sha': _SHA_A},
+    )
+    runs.emit('workflow_verify', at=_at(6), task_id='9', data={'passed': False, 'tip_sha': _SHA_C})
+    runs.emit('merge_verify', at=_at(7), task_id='10', data={'passed': True, 'merge_sha': 'not-a-sha'})
+    runs.emit('phase_enter', at='2026-10-01T10:00:08', task_id='9', phase='verify')
+    runs.emit('phase_exit', at=_at(9), task_id='9', phase='execute')
+    runs.emit('scheduler_paused', at=_at(10), data={'reason': 'held'})
+    runs.emit('scheduler_pause_restored', at=_at(11), data={'reasserted': False})
+    runs.emit('scheduler_paused', at=_at(12), data={'reason': 'held again'})
+    review = {'blocking_count': 2, 'suggestion_count': 3, 'by_category': {'style': 1}}
+    runs.emit('review_completed', at=_at(13), task_id='10', data={'cycle': 1, **review})
+    runs.emit('review_completed', at=_at(14), task_id='10', data={'cycle': 2, **review, 'blocking_count': 0})
+    runs.emit('review_completed', at=_at(15), task_id='12', data={'cycle': 1, **review})
+    runs.task_result(10, review_cycles=1, run_id='run-1')
+    runs.task_result(10, review_cycles=4, run_id='run-2')
+    runs.task_result(12, review_cycles=0, run_id='run-1')
+    runs.emit('merge_blocked', at=_at(16), task_id='9', data={'reason': 'free text'})
+    return write_policy(tmp_path, root)
+
+
+# The dump-sources output of the `characterized` store, written from the client
+# feed's own-SQL readers before task 9895 moved them onto shared.runs_read.
+_CHARACTERIZED: dict[str, Any] = {'events': {'events': [{'event_id': 1,
+                        'at': '2026-10-01T10:00:00Z',
+                        'task_id': 9,
+                        'phase': 'execute',
+                        'entered': True},
+                       {'event_id': 3,
+                        'at': '2026-10-01T10:00:02Z',
+                        'commit': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                        'task_ids': [10]},
+                       {'event_id': 5,
+                        'at': '2026-10-01T10:00:04Z',
+                        'commit': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                        'task_ids': [12, 13]},
+                       {'event_id': 6,
+                        'at': '2026-10-01T10:00:05Z',
+                        'kind': 'merge',
+                        'passed': True,
+                        'duration_ms': 1200,
+                        'commit': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                        'task_id': 10},
+                       {'event_id': 7,
+                        'at': '2026-10-01T10:00:06Z',
+                        'kind': 'task',
+                        'passed': False,
+                        'duration_ms': None,
+                        'commit': 'cccccccccccccccccccccccccccccccccccccccc',
+                        'task_id': 9},
+                       {'event_id': 10,
+                        'at': '2026-10-01T10:00:09Z',
+                        'task_id': 9,
+                        'phase': 'execute',
+                        'entered': False}],
+            'skipped': [{'event_id': 8,
+                         'event_type': 'merge_verify',
+                         'reason': 'malformed_payload'},
+                        {'event_id': 9, 'event_type': 'phase_enter', 'reason': 'bad_timestamp'}],
+            'cursor': 10,
+            'has_more': False},
+ 'reviews': {'10': {'cycles': 5,
+                    'blocking_count': 0,
+                    'suggestion_count': 3,
+                    'by_category': {'style': 1}},
+             '12': {'cycles': 1,
+                    'blocking_count': 2,
+                    'suggestion_count': 3,
+                    'by_category': {'style': 1}},
+             '13': 'not_recorded'},
+ 'factory': {'scheduler': 'paused',
+             'since': '2026-10-01T10:00:12Z',
+             'last_event_at': '2026-10-01T10:00:16Z'}}
+
+
+def test_the_events_reviews_and_factory_sections_are_characterized(
+    characterized: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Captured from the pre-read-model client feed (task 9895); the move must not change it."""
+    code, out, err = dump(capsys, '--config', str(characterized))
+
+    assert (code, err) == (0, '')
+    document = json.loads(out)
+    factory = dict(document['factory'])
+    factory.pop('idle_seconds')
+    assert {
+        'events': document['events'],
+        'reviews': document['reviews'],
+        'factory': factory,
+    } == _CHARACTERIZED

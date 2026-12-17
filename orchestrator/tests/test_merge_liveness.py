@@ -16,6 +16,7 @@ mirroring task β's test_merge_gates.py:
 
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
     make_seed_test_repo,
+    persistent_lane_pool_git_config,
     warm_pool_git_config,
 )
 from shared.proc_group import cpu_ticks_under_path
@@ -48,6 +50,9 @@ from orchestrator.merge_lane.liveness import (
     drift_check_lane,
     verify_tree_cpu_ticks,
 )
+from orchestrator.verify_cancel import lane_lock_path
+
+pytestmark = pytest.mark.medium
 
 
 def test_merge_liveness_exports_moved_public_symbols() -> None:
@@ -291,7 +296,11 @@ class _Probe(Generic[_T]):
         return self.reading
 
 
-def _observe(
+async def _read(probe: _Probe[_T]) -> _T:
+    return probe()
+
+
+async def _observe(
     watch: VerifyProgressWatch,
     now: float,
     *,
@@ -299,9 +308,9 @@ def _observe(
     mtime: _Probe[float | None],
     dispatch_live: bool = False,
 ) -> VerifyProgressWatch:
-    return watch.observe(
+    return await watch.observe(
         now, dispatch_live=dispatch_live, probe_every_secs=_PROBE_SECS,
-        cpu_ticks=cpu, content_mtime=mtime,
+        cpu_ticks=lambda: _read(cpu), content_mtime=lambda: _read(mtime),
     )
 
 
@@ -313,75 +322,82 @@ class TestVerifyProgressWatch:
     only when that is silent.
     """
 
-    def test_a_live_dispatch_is_progress_and_probes_nothing(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_live_dispatch_is_progress_and_probes_nothing(self) -> None:
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](50.0)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        watch = _observe(watch, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
+        watch = await _observe(watch, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
 
         assert watch.no_progress_secs(1000.0) == 0.0
         assert watch.dispatch_seen_in_flight is True
         assert (cpu.calls, mtime.calls) == (0, 0)
 
-    def test_the_throttle_probes_nothing_inside_the_interval(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_throttle_probes_nothing_inside_the_interval(self) -> None:
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](50.0)
         start = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        early = _observe(start, _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
+        early = await _observe(start, _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
         assert early == start
         assert (cpu.calls, mtime.calls) == (0, 0)
 
-        probed = _observe(start, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        probed = await _observe(start, _PROBE_SECS, cpu=cpu, mtime=mtime)
         assert (cpu.calls, mtime.calls) == (1, 1)
-        _observe(probed, 2 * _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
+        await _observe(probed, 2 * _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
         assert (cpu.calls, mtime.calls) == (1, 1)
 
     @pytest.mark.parametrize('ticks', [107, 93], ids=['increase', 'decrease-a-process-exited'])
-    def test_a_cpu_change_is_progress_without_the_mtime_walk(self, ticks: int) -> None:
+    @pytest.mark.asyncio
+    async def test_a_cpu_change_is_progress_without_the_mtime_walk(self, ticks: int) -> None:
         cpu, mtime = _Probe[int | None](ticks), _Probe[float | None](50.0)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        watch = _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        watch = await _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(_PROBE_SECS) == 0.0
         assert (cpu.calls, mtime.calls) == (1, 0)
 
     @pytest.mark.parametrize('ticks', [100, None], ids=['unchanged', 'none-both-times'])
-    def test_silent_cpu_falls_through_to_a_newer_mtime(self, ticks: int | None) -> None:
+    @pytest.mark.asyncio
+    async def test_silent_cpu_falls_through_to_a_newer_mtime(self, ticks: int | None) -> None:
         cpu, mtime = _Probe[int | None](ticks), _Probe[float | None](60.0)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=ticks, content_mtime=50.0)
 
-        watch = _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        watch = await _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(_PROBE_SECS) == 0.0
         assert (cpu.calls, mtime.calls) == (1, 1)
 
     @pytest.mark.parametrize('reading', [50.0, None], ids=['equal-mtime', 'no-mtime'])
-    def test_a_wedged_tree_accrues_no_progress(self, reading: float | None) -> None:
+    @pytest.mark.asyncio
+    async def test_a_wedged_tree_accrues_no_progress(self, reading: float | None) -> None:
         """Alive, zero CPU delta, nothing written: no_progress_secs keeps growing."""
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](reading)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
         for sweep in range(1, 5):
-            watch = _observe(watch, sweep * _PROBE_SECS, cpu=cpu, mtime=mtime)
+            watch = await _observe(watch, sweep * _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(4 * _PROBE_SECS) == 4 * _PROBE_SECS
         assert (cpu.calls, mtime.calls) == (4, 4)
 
-    def test_a_process_appearing_is_progress(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_process_appearing_is_progress(self) -> None:
         cpu, mtime = _Probe[int | None](5), _Probe[float | None](None)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=None, content_mtime=None)
 
-        watch = _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        watch = await _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(_PROBE_SECS) == 0.0
         assert mtime.calls == 0
 
-    def test_observe_returns_a_new_value_and_leaves_the_original(self) -> None:
+    @pytest.mark.asyncio
+    async def test_observe_returns_a_new_value_and_leaves_the_original(self) -> None:
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](50.0)
         start = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        after = _observe(start, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
+        after = await _observe(start, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
 
         assert after is not start
         assert start.dispatch_seen_in_flight is False
@@ -459,11 +475,82 @@ async def _drift_scene(
     return git_ops, repo, await get_head(repo)
 
 
+async def _persistent_lane_scene(tmp_path: Path) -> tuple[GitOps, Path]:
+    repo = make_seed_test_repo(tmp_path, warm_base=False)
+    await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+    git_ops = GitOps(
+        persistent_lane_pool_git_config(), repo,
+        warm_lane_pool_size=1, merge_spec_warm_lane_pool_size=1,
+    )
+    return git_ops, repo
+
+
+async def _commit_new_head(repo: Path) -> str:
+    subprocess.run(
+        ['git', 'commit', '--allow-empty', '-m', 'a newer main'],
+        cwd=repo, check=True, capture_output=True,
+    )
+    return await get_head(repo)
+
+
+def _lane_lock_is_free(lane: Path) -> bool:
+    fd = os.open(lane_lock_path(lane), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def _registered_drift_check_throwaways(repo: Path) -> list[str]:
+    return [
+        name for name in registered_drift_lanes(repo)
+        if name.startswith(WorktreeKind.DRIFT_CHECK.value)
+    ]
+
+
 @pytest.mark.asyncio
 class TestDriftCheckLane:
-    """The drift check's local leg verifies warm wherever a pool is configured,
-    never silently cold; with no pool it keeps today's cold ``_merge-<hex>``
+    """The drift check's local leg lane, three branches. With a pool and a
+    persistent merge lane it verifies in ``_merge-verify``, reset to the
+    sample and held under the persistent-lane lease (task 13703). With a pool
+    and no persistent lane it is a seeded ``_driftcheck-<hex>`` throwaway,
+    never silently cold. With no pool it keeps the cold ``_merge-<hex>``
     throwaway under its task-3018 lane flock. Real git, nothing patched."""
+
+    async def test_pool_with_a_persistent_lane_verifies_in_merge_verify_at_the_sample_under_its_lease(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops, repo = await _persistent_lane_scene(tmp_path)
+        lane = await git_ops.reset_persistent_merge_worktree(await get_head(repo))
+        (lane / 'target').mkdir()
+        (lane / 'target' / 'kept.bin').write_text('the lane own build\n')
+        head = await _commit_new_head(repo)
+
+        async with drift_check_lane(git_ops, head) as wt:
+            assert git_ops.is_persistent_merge_lane(wt)
+            assert await get_head(wt) == head
+            assert (wt / 'target' / 'kept.bin').exists(), 'the lane keeps its own build'
+            assert not _lane_lock_is_free(wt), 'the leg holds the persistent-lane lease'
+            assert _registered_drift_check_throwaways(repo) == []
+
+        assert _lane_lock_is_free(wt)
+        assert wt.exists(), 'the persistent lane is never removed'
+
+    async def test_a_persistent_lane_without_a_target_builds_there_rather_than_deferring(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops, repo = await _persistent_lane_scene(tmp_path)
+        head = await get_head(repo)
+
+        async with drift_check_lane(git_ops, head) as wt:
+            assert git_ops.is_persistent_merge_lane(wt)
+            assert await get_head(wt) == head
+            assert not (wt / 'target').exists()
+
+        assert _registered_drift_check_throwaways(repo) == []
 
     async def test_no_pool_keeps_the_cold_throwaway_under_its_lane_flock(
         self, tmp_path: Path,

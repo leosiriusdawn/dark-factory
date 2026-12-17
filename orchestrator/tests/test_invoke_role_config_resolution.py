@@ -9,7 +9,7 @@ TimeoutsConfig/BackendsConfig), so simple_task silently fell back to its
 AgentRole dataclass defaults / the getattr fallbacks and could never be
 tuned via ``models.simple_task`` et al. in orchestrator.yaml.
 
-This module locks two things across that retirement:
+This module locks four things, the first two across that retirement:
 
 - TestInvokeResolvesSimpleTaskBySubmodelField (RED until workflow.py's
   ``_invoke`` switches to full-name lookup): simple_task's OWN
@@ -23,6 +23,12 @@ This module locks two things across that retirement:
   from redundant (under the old split-derivation, 'reviewer_comprehensive'.
   split('_')[0] == 'reviewer' already matched) to load-bearing (under
   full-name lookup, the override is the ONLY thing that still resolves it).
+- TestInvokeResettledAdjudicatorTimeout (task 7382): resettled_adjudicator
+  reaches its own ``timeouts.resettled_adjudicator`` seat, and a role with
+  no seat falls back to ``invocation_timeout`` with a WARNING.
+- TestEveryInvokeDispatchedRoleHasTimeoutsSeat (task 7382): every role
+  ``_invoke`` dispatches has a TimeoutsConfig field, so a new role added
+  without one fails here rather than only warning in production.
 
 Mirrors the TaskWorkflow-construction + invoke_with_cap_retry-patch pattern
 from test_agent_capability_wiring.py's ``_invoke_probe`` (including its
@@ -34,6 +40,8 @@ docstring).
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,9 +49,18 @@ import pytest
 import yaml
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.roles import RoleName
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, SIMPLE_TASK
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
+from orchestrator.agents.roles import (
+    ARCHITECT,
+    IMPLEMENTER,
+    LEAF_OWNER,
+    REVIEWER_COMPREHENSIVE,
+    ROLES,
+    SIMPLE_TASK,
+)
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -58,9 +75,12 @@ from orchestrator.config import (
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
+from orchestrator.routing import _config_key
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures -- mirrors test_agent_capability_wiring.py's git_repo/git_ops/
@@ -239,6 +259,190 @@ class TestInvokeReviewerVariantOverrideStaysGreen:
         assert call_kwargs.get('effort') == 'max'
         assert call_kwargs.get('timeout_seconds') == 555.0
         assert call_kwargs.get('backend') == 'gemini'
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsServerErrorStartupGrace:
+    """``_invoke`` hands ``timeouts.server_error_startup_grace_secs`` to the watchdog (C5)."""
+
+    async def test_the_configured_extension_reaches_invoke_with_cap_retry(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(server_error_startup_grace_secs=654.0),
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            IMPLEMENTER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('server_error_startup_grace_secs') == 654.0, call_kwargs
+
+
+@pytest.mark.asyncio
+class TestInvokeResettledAdjudicatorTimeout:
+    """The production ``RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
+    per-role ceiling from its own ``timeouts.resettled_adjudicator`` field
+    rather than inheriting the 7200 s ``invocation_timeout`` fallback, and a
+    role with no such field still gets that fallback but logs it.
+
+    Imports the real role object so a rename of it cannot leave these green.
+    """
+
+    async def test_resettled_adjudicator_resolves_own_timeouts_field(
+        self, git_repo, git_ops, task_assignment, caplog,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(resettled_adjudicator=321.0),
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            call_kwargs, _workflow = await _invoke_probe(
+                RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+            )
+
+        assert call_kwargs.get('timeout_seconds') == 321.0, (
+            f"Expected timeout_seconds==321.0 (timeouts.resettled_adjudicator) "
+            f"but got {call_kwargs.get('timeout_seconds')!r}. The adjudicator "
+            "must not fall back to invocation_timeout."
+        )
+        assert not [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow'
+            and r.levelno == logging.WARNING
+            and 'invocation_timeout' in r.getMessage()
+        ], 'a role with its own timeouts field must not log the fallback warning'
+
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_stock_config_bounds_adjudicator_at_shipped_ceiling(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo))
+
+        call_kwargs, _workflow = await _invoke_probe(
+            RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 1200.0
+        assert TimeoutsConfig().resettled_adjudicator == 1200.0
+        assert call_kwargs['timeout_seconds'] < config.invocation_timeout
+
+    async def test_role_without_timeouts_field_warns_and_falls_back(
+        self, git_repo, git_ops, task_assignment, caplog,
+    ):
+        unseated = dataclasses.replace(
+            RESETTLED_ADJUDICATOR, name='unseated_probe_role',
+        )
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo), invocation_timeout=4321.0,
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            call_kwargs, _workflow = await _invoke_probe(
+                unseated, config, git_ops, task_assignment,
+            )
+
+        assert call_kwargs.get('timeout_seconds') == 4321.0
+        fallback_warnings = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow'
+            and r.levelno == logging.WARNING
+            and all(
+                needle in r.getMessage()
+                for needle in (
+                    'unseated_probe_role',
+                    'timeouts.unseated_probe_role',
+                    'invocation_timeout',
+                )
+            )
+        ]
+        assert len(fallback_warnings) == 1, (
+            'a role with no TimeoutsConfig field must log exactly one WARNING '
+            'naming the role, the missing timeouts.<key> field and '
+            f'invocation_timeout; got {[r.getMessage() for r in caplog.records]!r}'
+        )
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsEachRolesAbsoluteCap:
+    """``_invoke`` hands the working-regime watchdog the role's own absolute cap (task 5372).
+
+    ``OrchestratorConfig.absolute_cap_secs`` resolves ``invocation_timeout_by_role``
+    and falls back to ``invocation_timeout``; ``timeouts.<role>`` stays the
+    floor of the idle window, a separate axis.
+    """
+
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_leaf_owner_gets_its_four_hour_cap_and_its_own_seats(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo))
+
+        call_kwargs, _workflow = await _invoke_probe(
+            LEAF_OWNER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('absolute_cap_secs') == config.absolute_cap_secs('leaf_owner') == 14400.0
+        assert call_kwargs.get('timeout_seconds') == config.timeouts.leaf_owner
+        assert (
+            call_kwargs.get('model'), call_kwargs.get('max_budget_usd'),
+            call_kwargs.get('max_turns'), call_kwargs.get('effort'),
+        ) == ('opus', 25.0, 200, 'max')
+
+    async def test_the_architect_keeps_the_global_cap(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo), invocation_timeout=4321.0)
+
+        call_kwargs, _workflow = await _invoke_probe(
+            ARCHITECT, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('absolute_cap_secs') == config.invocation_timeout == 4321.0
+
+    async def test_a_configured_override_reaches_the_session(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo), invocation_timeout_by_role={RoleName.LEAF_OWNER: 9876.0},
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            LEAF_OWNER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('absolute_cap_secs') == 9876.0
+
+
+_OUT_OF_BAND_ROLE_NAMES = frozenset({'steward', 'deep_reviewer'})
+_INVOKE_DISPATCHED_ROLES = [
+    *(role for name, role in ROLES.items() if name not in _OUT_OF_BAND_ROLE_NAMES),
+    RESETTLED_ADJUDICATOR,
+]
+
+
+class TestEveryInvokeDispatchedRoleHasTimeoutsSeat:
+    """Every role ``TaskWorkflow._invoke`` dispatches owns a TimeoutsConfig
+    field, so none reaches the ``invocation_timeout`` fallback in production.
+    steward (steward.py) and deep_reviewer (review_checkpoint.py) are
+    dispatched out-of-band and read no seat through ``_invoke``.
+    """
+
+    def test_out_of_band_exclusions_name_registered_roles(self):
+        assert _OUT_OF_BAND_ROLE_NAMES.issubset(ROLES)
+
+    @pytest.mark.parametrize(
+        'role', _INVOKE_DISPATCHED_ROLES, ids=lambda role: role.name,
+    )
+    def test_role_has_own_timeouts_field(self, role):
+        key = _config_key(role.name)
+        assert key in TimeoutsConfig.model_fields, (
+            f'role {role.name!r} is dispatched through TaskWorkflow._invoke but '
+            f'TimeoutsConfig has no timeouts.{key} field, so it would inherit '
+            'invocation_timeout as its per-role ceiling'
+        )
 
 
 # ---------------------------------------------------------------------------

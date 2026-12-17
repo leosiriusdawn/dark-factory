@@ -1,0 +1,56 @@
+{
+ "orchestrator": {
+  "sample_tests": 304,
+  "lane_matched": 304,
+  "sample_D2n_replay": 0.7990103936311367,
+  "lane_restricted_D2n_replay": 0.7978770455550641
+ },
+ "fused-memory": {
+  "sample_tests": 421,
+  "lane_matched": 421,
+  "sample_D2n_replay": 0.9312660931355915,
+  "lane_restricted_D2n_replay": 0.9313359548094773
+ },
+ "tests--scripts": {
+  "sample_tests": 244,
+  "lane_matched": 244,
+  "sample_D2n_replay": 0.9448787711806034,
+  "lane_restricted_D2n_replay": 0.9446549111447858
+ },
+ "shared": {
+  "sample_tests": 260,
+  "lane_matched": 260,
+  "sample_D2n_replay": 0.9681157078215902,
+  "lane_restricted_D2n_replay": 0.9681157078215902
+ },
+ "escalation": {
+  "sample_tests": 209,
+  "lane_matched": 209,
+  "sample_D2n_replay": 0.9410960556471393,
+  "lane_restricted_D2n_replay": 0.940633669735837
+ },
+ "dashboard": {
+  "sample_tests": 170,
+  "lane_matched": 170,
+  "sample_D2n_replay": 0.9581067721206129,
+  "lane_restricted_D2n_replay": 0.9581562036579337
+ },
+ "client-feed": {
+  "sample_tests": 347,
+  "lane_matched": 347,
+  "sample_D2n_replay": 0.9770057879059405,
+  "lane_restricted_D2n_replay": 0.9770057879059405
+ },
+ "cockpit": {
+  "sample_tests": 44,
+  "lane_matched": 44,
+  "sample_D2n_replay": 0.9789915966386554,
+  "lane_restricted_D2n_replay": 0.9789915966386554
+ },
+ "sampler": {
+  "sample_tests": 97,
+  "lane_matched": 97,
+  "sample_D2n_replay": 0.9770423633370874,
+  "lane_restricted_D2n_replay": 0.9770423633370874
+ }
+}

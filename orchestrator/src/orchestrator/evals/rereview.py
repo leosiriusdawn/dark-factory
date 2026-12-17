@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from orchestrator.evals.metrics import EvalMetrics, compute_composite
+from orchestrator.evals.metrics import EvalMetrics, compute_composite, reached_done
 from orchestrator.evals.results import CellName, ResultLoadError, ResultStore
 from orchestrator.evals.reviewer_trial.corpus import CorpusDiff
 from orchestrator.evals.reviewer_trial.runner import _run_single_reviewer
@@ -166,7 +166,7 @@ def enumerate_candidates(
             logger.warning('Cannot read %s: %s', path.name, e)
             continue
 
-        if data.get('outcome') != 'done':
+        if not reached_done(data.get('outcome')):
             continue
 
         mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)

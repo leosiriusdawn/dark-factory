@@ -14,12 +14,11 @@ import pytest
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT
 from _fm_sockets import refused_port
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.falkordb_endpoints import FALKOR_HOST_ENV, FALKOR_PORT_ENV, FalkorEndpoint
 from fused_memory.config.schema import FusedMemoryConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 THIS_FILE = Path(__file__).resolve()
 FM_ROOT = THIS_FILE.parents[1]
@@ -55,6 +54,7 @@ def test_config_built_backends_aim_at_the_session_falkordb(mock_config) -> None:
     assert mock_config.graphiti.falkordb.uri == session_uri
 
 
+@pytest.mark.large
 def test_a_session_aimed_at_production_is_a_usage_error() -> None:
     result = collect_this_file(**{FALKOR_PORT_ENV: '6379'})
 
@@ -64,6 +64,7 @@ def test_a_session_aimed_at_production_is_a_usage_error() -> None:
     assert 'production' in output
 
 
+@pytest.mark.large
 def test_a_lane_session_with_an_unreachable_scratch_server_is_a_usage_error(unreachable_port: int) -> None:
     unreachable = FalkorEndpoint('127.0.0.1', unreachable_port)
 
@@ -79,6 +80,7 @@ def test_a_lane_session_with_an_unreachable_scratch_server_is_a_usage_error(unre
     assert 'falkordb-scratch' in output
 
 
+@pytest.mark.large
 def test_outside_the_lane_an_unreachable_scratch_server_still_collects(unreachable_port: int) -> None:
     result = collect_this_file(**{FALKOR_HOST_ENV: '127.0.0.1', FALKOR_PORT_ENV: str(unreachable_port)})
 

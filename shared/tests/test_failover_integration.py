@@ -1,7 +1,7 @@
 """Exhaustive integration tests for the full failover system.
 
 Tests UsageGate + invoke_with_cap_retry + TaskConfigDir working together
-with real UsageGate instances (mocked invoke_claude_agent and asyncio.sleep).
+with real UsageGate instances (a scripted invoke_fn and a FakeClock RetryClock).
 
 Run:  cd shared && uv run pytest tests/test_failover_integration.py -v
 """
@@ -17,16 +17,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from shared.account_state import AccountPhase
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
     AllAccountsCappedException,
+    RetryClock,
     invoke_with_cap_retry,
 )
 from shared.config_dir import TaskConfigDir
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore
+from shared.testing import drive_to
+from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import (
     SessionBudgetExhausted,
     UsageGate,
@@ -94,15 +99,13 @@ class TestFullFailoverLifecycle:
             else:
                 return make_result(success=True, output='task done', cost_usd=1.23)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'test-3-acct',
-                prompt='do work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'test-3-acct',
+            prompt='do work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+            clock=clock,
+        )
 
         # Token sequence
         assert tokens_used == ['fake-token-A', 'fake-token-B', 'fake-token-C']
@@ -113,8 +116,9 @@ class TestFullFailoverLifecycle:
         assert gate._accounts[2].capped is False
         # Result has account_name set
         assert result.account_name == 'C'
-        # Cumulative cost tracked
-        assert gate.cumulative_cost == 1.23
+        # Cumulative cost tracked: every attempt's cost joins the session tally,
+        # the two capped attempts' included (S20 η, C2), so 0.5 + 0.5 + 1.23.
+        assert gate.cumulative_cost == pytest.approx(2.23)
 
     async def test_all_cap_then_first_uncaps_via_timer(self):
         """A caps -> B caps -> C caps -> all blocked -> A uncaps -> A succeeds."""
@@ -136,20 +140,18 @@ class TestFullFailoverLifecycle:
             gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
             await gate._refresh_capped_accounts()
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            bg = asyncio.create_task(background_uncap())
-            result = await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'test-all-cap',
-                    prompt='do work', system_prompt='sys', cwd=Path('/tmp'),
-                ),
-                timeout=5.0,
-            )
-            await bg
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        bg = asyncio.create_task(background_uncap())
+        result = await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'test-all-cap',
+                prompt='do work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
+            ),
+            timeout=5.0,
+        )
+        await bg
 
         assert result.success is True
         assert result.output == 'finally done'
@@ -176,20 +178,18 @@ class TestFullFailoverLifecycle:
             gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
             await gate._refresh_capped_accounts()
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            bg = asyncio.create_task(background_uncap())
-            result = await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'test-5-acct',
-                    prompt='do work', system_prompt='sys', cwd=Path('/tmp'),
-                ),
-                timeout=5.0,
-            )
-            await bg
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        bg = asyncio.create_task(background_uncap())
+        result = await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'test-5-acct',
+                prompt='do work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
+            ),
+            timeout=5.0,
+        )
+        await bg
 
         assert result.success is True
         assert call_count[0] == 6
@@ -215,15 +215,13 @@ class TestSessionResumeAcrossFailover:
         capped = make_cap_result(session_id='sess-1', stderr=_cap_stderr('A'))
         ok = make_result(success=True, output='resumed ok', cost_usd=0.8)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]) as mock_inv,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'test-resume',
-                prompt='do work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        mock_inv = AsyncMock(side_effect=[capped, ok])
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'test-resume',
+            prompt='do work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=mock_inv,
+            clock=clock,
+        )
 
         assert result.success is True
         assert result.output == 'resumed ok'
@@ -241,15 +239,13 @@ class TestSessionResumeAcrossFailover:
         capped_b = make_cap_result(session_id='sess-1', stderr=_cap_stderr('B'))
         ok = make_result(success=True, output='done on C')
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped_a, capped_b, ok]) as mock_inv,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'test-cascade-resume',
-                prompt='do work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        mock_inv = AsyncMock(side_effect=[capped_a, capped_b, ok])
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'test-cascade-resume',
+            prompt='do work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=mock_inv,
+            clock=clock,
+        )
 
         assert result.success is True
         # Third call still uses resume_session_id from the B cap hit
@@ -265,15 +261,13 @@ class TestSessionResumeAcrossFailover:
         failed_resume = measured_resume_rejection('sess-1')
         ok = make_result(success=True, output='fresh success')
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped_a, failed_resume, ok]) as mock_inv,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'test-resume-fail',
-                prompt='original prompt', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        mock_inv = AsyncMock(side_effect=[capped_a, failed_resume, ok])
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'test-resume-fail',
+            prompt='original prompt', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=mock_inv,
+            clock=clock,
+        )
 
         assert result.success is True
         assert result.output == 'fresh success'
@@ -292,15 +286,13 @@ class TestSessionResumeAcrossFailover:
             make_result(success=True, output='ok'),                     # C fresh
         ]
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=results) as mock_inv,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'test-seq',
-                prompt='my prompt', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        mock_inv = AsyncMock(side_effect=results)
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate, 'test-seq',
+            prompt='my prompt', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=mock_inv,
+            clock=clock,
+        )
 
         calls = mock_inv.call_args_list
         # Call 1: original prompt, no resume
@@ -340,20 +332,18 @@ class TestAllCappedThenResume:
             gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
             await gate._refresh_capped_accounts()
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            bg = asyncio.create_task(background_uncap())
-            result = await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'test-block',
-                    prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-                ),
-                timeout=5.0,
-            )
-            await bg
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        bg = asyncio.create_task(background_uncap())
+        result = await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'test-block',
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
+            ),
+            timeout=5.0,
+        )
+        await bg
 
         assert result.success is True
         assert result.output == 'unblocked'
@@ -372,15 +362,13 @@ class TestAllCappedThenResume:
             return make_result(success=True, output='ok')
 
         async def run_retry():
-            with (
-                patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                      side_effect=mock_invoke),
-                patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            ):
-                result = await invoke_with_cap_retry(
-                    gate, 'test-block',
-                    prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-                )
+            invoke_fn = AsyncMock(side_effect=mock_invoke)
+            fake, clock = fake_retry_clock()
+            result = await invoke_with_cap_retry(
+                gate, 'test-block',
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
+            )
             returned.set()
             return result
 
@@ -404,8 +392,8 @@ class TestAllCappedThenResume:
         """After uncap, probing=True. First task claims slot. confirm_account_ok opens gate."""
         gate = make_gate(['A'])
 
-        # Manually cap, then uncap via refresh (simulating timer-based uncap)
-        gate._accounts[0].capped = True
+        # Cap, then uncap via refresh (simulating timer-based uncap)
+        drive_to(gate, 'A', AccountPhase.CAPPED)
         gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
         await gate._refresh_capped_accounts()
 
@@ -450,20 +438,18 @@ class TestSingleAccountFullLifecycle:
             gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
             await gate._refresh_capped_accounts()
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            bg = asyncio.create_task(background_uncap())
-            result = await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'test-solo',
-                    prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-                ),
-                timeout=5.0,
-            )
-            await bg
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        bg = asyncio.create_task(background_uncap())
+        result = await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'test-solo',
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
+            ),
+            timeout=5.0,
+        )
+        await bg
 
         assert result.success is True
         assert result.output == 'solo done'
@@ -471,8 +457,8 @@ class TestSingleAccountFullLifecycle:
     async def test_single_account_multiple_consecutive_caps_then_success(self):
         """Single account: cap, re-cap, then succeed on 3rd attempt.
 
-        Uses the real detect_cap_hit and manipulates gate state in the mocked
-        asyncio.sleep callback to simulate the account being uncapped between
+        Uses the real gate's observe and manipulates gate state in the injected
+        clock's sleep callback to simulate the account being uncapped between
         retries (as the probe loop would do in production).
         """
         gate = make_gate(['solo'])
@@ -489,24 +475,19 @@ class TestSingleAccountFullLifecycle:
             """Simulate the probe loop uncapping the account during cooldown sleep."""
             acct = gate._accounts[0]
             if acct.capped:
-                acct.capped = False
-                acct.probing = False
-                acct.probe_in_flight = False
-                gate._open.set()
+                drive_to(gate, acct.name, AccountPhase.AVAILABLE)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock,
-                  side_effect=uncap_on_sleep),
-        ):
-            result = await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'test-multi-cap',
-                    prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-                ),
-                timeout=5.0,
-            )
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=uncap_on_sleep)
+        result = await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'test-multi-cap',
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
+            ),
+            timeout=5.0,
+        )
 
         assert result.success is True
         assert call_count[0] == 3
@@ -526,13 +507,13 @@ class TestBudgetExhaustionDuringFailover:
 
         ok = make_result(success=True, output='first done', cost_usd=0.60)
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            # First invoke succeeds
-            await invoke_with_cap_retry(
-                gate, 'test-budget-1',
-                prompt='first', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        # First invoke succeeds
+        await invoke_with_cap_retry(
+            gate, 'test-budget-1',
+            prompt='first', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+        )
 
         assert gate.cumulative_cost == pytest.approx(0.60)
 
@@ -552,14 +533,13 @@ class TestBudgetExhaustionDuringFailover:
 
         ok = make_result(success=True, output='done', cost_usd=1.00)
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            await invoke_with_cap_retry(
-                gate, 'b1', prompt='a', system_prompt='s', cwd=Path('/tmp'),
-            )
-            await invoke_with_cap_retry(
-                gate, 'b2', prompt='b', system_prompt='s', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        await invoke_with_cap_retry(
+            gate, 'b1', prompt='a', system_prompt='s', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+        )
+        await invoke_with_cap_retry(
+            gate, 'b2', prompt='b', system_prompt='s', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+        )
 
         assert gate.cumulative_cost == pytest.approx(2.00)
 
@@ -645,31 +625,30 @@ class TestConcurrentTasksWithFailover:
 
         async def mock_invoke(**kwargs):
             invoke_count[0] += 1
+            nth = invoke_count[0]
             token = kwargs.get('oauth_token')
             tokens_seen.append(token)
             # Brief yield to allow interleaving
             await asyncio.sleep(0)
             # First invocation on A triggers cap
-            if token == 'fake-token-A' and invoke_count[0] == 1:
+            if token == 'fake-token-A' and nth == 1:
                 return make_cap_result(stderr=_cap_stderr('A'), cost_usd=0.0)
             return make_result(success=True, output='ok', cost_usd=0.1)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            tasks = [
-                invoke_with_cap_retry(
-                    gate, f'task-{i}',
-                    prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'),
-                )
-                for i in range(3)
-            ]
-            results = await asyncio.wait_for(
-                asyncio.gather(*tasks),
-                timeout=5.0,
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        tasks = [
+            invoke_with_cap_retry(
+                gate, f'task-{i}',
+                prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
             )
+            for i in range(3)
+        ]
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks),
+            timeout=5.0,
+        )
 
         assert all(r.success for r in results)
         # At least one invocation should have been on B after A capped
@@ -687,22 +666,20 @@ class TestConcurrentTasksWithFailover:
             await asyncio.sleep(0)
             return make_result(success=True, output='ok', cost_usd=0.1)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            tasks = [
-                invoke_with_cap_retry(
-                    gate, f'task-{i}',
-                    prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'),
-                )
-                for i in range(3)
-            ]
-            results = await asyncio.wait_for(
-                asyncio.gather(*tasks),
-                timeout=5.0,
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        tasks = [
+            invoke_with_cap_retry(
+                gate, f'task-{i}',
+                prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
             )
+            for i in range(3)
+        ]
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks),
+            timeout=5.0,
+        )
 
         assert all(r.success for r in results)
         assert invoke_count[0] == 3
@@ -725,22 +702,20 @@ class TestConcurrentTasksWithFailover:
                 return make_cap_result(stderr=_cap_stderr('B'), cost_usd=0.0)
             return make_result(success=True, output='ok', cost_usd=0.05)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            tasks = [
-                invoke_with_cap_retry(
-                    gate, f'task-{i}',
-                    prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'),
-                )
-                for i in range(5)
-            ]
-            results = await asyncio.wait_for(
-                asyncio.gather(*tasks),
-                timeout=5.0,
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        tasks = [
+            invoke_with_cap_retry(
+                gate, f'task-{i}',
+                prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
             )
+            for i in range(5)
+        ]
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks),
+            timeout=5.0,
+        )
 
         assert all(r.success for r in results)
         assert len(results) == 5
@@ -756,22 +731,20 @@ class TestConcurrentTasksWithFailover:
             await asyncio.sleep(0)
             return make_result(success=True, output='ok', cost_usd=0.05)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=mock_invoke),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            tasks = [
-                invoke_with_cap_retry(
-                    gate, f'task-{i}',
-                    prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'),
-                )
-                for i in range(5)
-            ]
-            results = await asyncio.wait_for(
-                asyncio.gather(*tasks),
-                timeout=5.0,
+        invoke_fn = AsyncMock(side_effect=mock_invoke)
+        fake, clock = fake_retry_clock()
+        tasks = [
+            invoke_with_cap_retry(
+                gate, f'task-{i}',
+                prompt=f'work {i}', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+                clock=clock,
             )
+            for i in range(5)
+        ]
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks),
+            timeout=5.0,
+        )
 
         assert all(r.success for r in results)
         assert len(results) == 5
@@ -795,23 +768,21 @@ class TestCostTrackingIntegration:
         capped = make_cap_result(stderr=_cap_stderr('A'))
         ok = make_result(success=True, output='ok', cost_usd=0.5)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'test-cost',
-                cost_store=cost_store, run_id='run-1', project_id='proj',
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=[capped, ok])
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate, 'test-cost',
+            cost_store=cost_store, run_id='run-1', project_id='proj',
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+            clock=clock,
+        )
 
         cost_store.save_account_event.assert_not_awaited()
 
-        cost_store.save_invocation.assert_awaited_once()
-        inv_kwargs = cost_store.save_invocation.call_args.kwargs
-        assert inv_kwargs['cost_usd'] == 0.5
-        assert inv_kwargs['capped'] is False
+        rows = [c.kwargs for c in cost_store.save_invocation.await_args_list]
+        assert [r['account_name'] for r in rows] == ['A', 'B']
+        assert rows[-1]['cost_usd'] == 0.5
+        assert rows[-1]['capped'] is False
 
     async def test_no_cap_hit_only_save_invocation(self):
         """No cap hit -> save_invocation called, save_account_event not called."""
@@ -822,13 +793,13 @@ class TestCostTrackingIntegration:
 
         ok = make_result(success=True, output='ok', cost_usd=0.3)
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            await invoke_with_cap_retry(
-                gate, 'test-no-cap',
-                cost_store=cost_store, run_id='run-1', project_id='proj',
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        await invoke_with_cap_retry(
+            gate, 'test-no-cap',
+            cost_store=cost_store, run_id='run-1', project_id='proj',
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+        )
 
         cost_store.save_invocation.assert_awaited_once()
         cost_store.save_account_event.assert_not_awaited()
@@ -843,16 +814,14 @@ class TestCostTrackingIntegration:
         capped = make_cap_result(stderr=_cap_stderr('A'))
         ok = make_result(success=True, output='ok')
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'test-crash',
-                cost_store=cost_store,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=[capped, ok])
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'test-crash',
+            cost_store=cost_store,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+            clock=clock,
+        )
 
         assert result.success is True
 
@@ -915,7 +884,16 @@ class TestCapHitHasOneWriter:
         async with CostStore(tmp_path / 'runs.db') as store:
             gate = make_gate(['A', 'B'], cost_store=store)
             try:
-                await _invoke_until_first_detection(gate, store, near_cap_stderr, tmp_path)
+                # A near-cap failure is the attempt's own failure (S20 η, D5):
+                # returned after one dispatch, never waited out as a cap.
+                cli = AsyncMock(return_value=make_cap_result(stderr=near_cap_stderr))
+                result = await invoke_with_cap_retry(
+                    gate, 'lbl', invoke_fn=cli,
+                    cost_store=store, run_id='run-1', project_id='proj',
+                    prompt='work', system_prompt='sys', cwd=tmp_path,
+                )
+                assert result.success is False
+                assert cli.await_count == 1
 
                 near_caps = await _await_account_events(store, start, end, 'near_cap')
 
@@ -939,13 +917,13 @@ class TestEdgeCases:
 
         ok = make_result(success=True, output='ok')
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            result = await invoke_with_cap_retry(
-                gate, 'test-no-configdir',
-                config_dir=None,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        result = await invoke_with_cap_retry(
+            gate, 'test-no-configdir',
+            config_dir=None,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+        )
 
         assert result.success is True
 
@@ -955,13 +933,13 @@ class TestEdgeCases:
 
         ok = make_result(success=True, output='ok')
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            result = await invoke_with_cap_retry(
-                gate, 'test-no-coststore',
-                cost_store=None,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        result = await invoke_with_cap_retry(
+            gate, 'test-no-coststore',
+            cost_store=None,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+        )
 
         assert result.success is True
 
@@ -973,15 +951,13 @@ class TestEdgeCases:
         capped = make_cap_result(stderr=long_stderr)
         ok = make_result(success=True, output='ok')
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            result = await invoke_with_cap_retry(
-                gate, 'test-long-stderr',
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=[capped, ok])
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'test-long-stderr',
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+            clock=clock,
+        )
 
         assert result.success is True
         assert gate._accounts[0].capped is True
@@ -999,13 +975,13 @@ class TestEdgeCases:
             cache_read_tokens=None, cache_create_tokens=None,
         )
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            result = await invoke_with_cap_retry(
-                gate, 'test-none-fields',
-                cost_store=cost_store, run_id='r', project_id='p',
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        result = await invoke_with_cap_retry(
+            gate, 'test-none-fields',
+            cost_store=cost_store, run_id='r', project_id='p',
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+        )
 
         assert result.success is True
         cost_store.save_invocation.assert_awaited_once()
@@ -1027,14 +1003,13 @@ class TestEdgeCases:
         """
         gate = make_gate(['A', 'B', 'C'])
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock) as mock_inv,
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            pytest.raises(ValueError, match='non-empty'),
-        ):
+        mock_inv = AsyncMock()
+        fake, clock = fake_retry_clock()
+        with pytest.raises(ValueError, match='non-empty'):
             await invoke_with_cap_retry(
                 gate, 'test-no-prompt',
-                system_prompt='sys', cwd=Path('/tmp'),
+                system_prompt='sys', cwd=Path('/tmp'), invoke_fn=mock_inv,
+                clock=clock,
                 # NOTE: no prompt= keyword
             )
 
@@ -1049,14 +1024,14 @@ class TestEdgeCases:
 
         ok = make_result(success=True, output='ok')
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok):
-            await invoke_with_cap_retry(
-                gate, 'test-default-model',
-                cost_store=cost_store, run_id='r', project_id='p',
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-                # NOTE: no model= keyword
-            )
+        invoke_fn = AsyncMock(return_value=ok)
+        await invoke_with_cap_retry(
+            gate, 'test-default-model',
+            cost_store=cost_store, run_id='r', project_id='p',
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+            # NOTE: no model= keyword
+        )
 
         kwargs = cost_store.save_invocation.call_args.kwargs
         assert kwargs['model'] == 'opus'
@@ -1089,16 +1064,14 @@ class TestConfigDirIntegrationWithFailover:
             seen_at_dispatch.append((kwargs['oauth_token'], credentials_file.exists()))
             return next(results)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=record_dispatch),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'test-cred-write',
-                config_dir=config_dir,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=record_dispatch)
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate, 'test-cred-write',
+            config_dir=config_dir,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+            clock=clock,
+        )
 
         assert seen_at_dispatch == [('fake-token-A', False), ('fake-token-B', False)]
 
@@ -1121,16 +1094,14 @@ class TestConfigDirIntegrationWithFailover:
             config_dir.cleanup()
             return next(results)
 
-        with (
-            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=reap_after_dispatch),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'test-reaped-config-dir',
-                config_dir=config_dir,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=reap_after_dispatch)
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate, 'test-reaped-config-dir',
+            config_dir=config_dir,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'), invoke_fn=invoke_fn,
+            clock=clock,
+        )
 
         assert dir_present_at_dispatch == [True, True]
 
@@ -1143,13 +1114,13 @@ class TestConfigDirIntegrationWithFailover:
             dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
             return make_result(success=True, output='ok')
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   side_effect=record_dispatch):
-            await invoke_with_cap_retry(
-                None, 'test-reaped-ungated',
-                config_dir=config_dir,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        invoke_fn = AsyncMock(side_effect=record_dispatch)
+        await invoke_with_cap_retry(
+            None, 'test-reaped-ungated',
+            config_dir=config_dir,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=invoke_fn,
+        )
 
         assert dir_present_at_dispatch == [True]
 
@@ -1160,13 +1131,13 @@ class TestConfigDirIntegrationWithFailover:
 
         ok = make_result(success=True, output='ok')
 
-        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                   return_value=ok) as mock_inv:
-            await invoke_with_cap_retry(
-                gate, 'test-path',
-                config_dir=config_dir,
-                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
-            )
+        mock_inv = AsyncMock(return_value=ok)
+        await invoke_with_cap_retry(
+            gate, 'test-path',
+            config_dir=config_dir,
+            prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            invoke_fn=mock_inv,
+        )
 
         call_kwargs = mock_inv.call_args.kwargs
         assert call_kwargs['config_dir'] == config_dir.path

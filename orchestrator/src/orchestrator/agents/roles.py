@@ -1,5 +1,6 @@
 """Agent role definitions — system prompts and tool configurations per stage."""
 
+import json
 import textwrap
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal, TypeVar
 
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 from shared.defects import DefectOrigin, IssueKind, RulingSubject
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_items import (
@@ -17,6 +19,7 @@ from shared.followup_items import (
     MAX_SUMMARY_CHARS,
 )
 from shared.prompt_artifact import PromptSpec
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from orchestrator.agents.branch_history_guidance import (
     BRANCH_HISTORY_GUIDANCE,
@@ -43,7 +46,11 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
-from orchestrator.review_issue_contract import IssueSeverity
+from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
+from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
+from orchestrator.review_issue_contract import IssueSeverity, LocationKind
+from orchestrator.routing import RoleDefaults
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
 # it.  Used by AgentRole.__post_init__ (below) to enforce that wiring a tool
@@ -59,12 +66,23 @@ _FAMILY_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
     'verdict_tools': ('mcp__verdict-tools__',),
 }
 
+# Claude Code built-ins no dispatched role calls, denied for every role by AgentRole construction.
+# Skill and Workflow stay together: orchestrator/tests/_dispatch_argv.py::assert_uncalled_builtins_denied
+UNCALLED_BUILTIN_TOOLS: tuple[str, ...] = (
+    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+)
+
+
+def _with_uncalled_builtins_denied(tools: list[str]) -> list[str]:
+    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
+
 
 @dataclass
 class AgentRole:
     name: str
     system_prompt: str
     allowed_tools: list[str] = field(default_factory=list)
+    # Construction appends UNCALLED_BUILTIN_TOOLS.
     disallowed_tools: list[str] = field(default_factory=list)
     default_model: str = 'opus'
     default_budget: float = 5.0
@@ -117,6 +135,15 @@ class AgentRole:
         return not self.mcp_grants_outside_families
 
     @property
+    def edits_files(self) -> bool:
+        """Whether this role may edit files: it is not denied Edit.
+
+        The read-only roles (architect, the reviewers, judge) are, and their
+        prompts tell them so.
+        """
+        return 'Edit' not in self.disallowed_tools
+
+    @property
     def plan_tools_grants(self) -> frozenset[str]:
         """The plan-tools tool names this role is granted: its allowed_tools
         under the plan_tools family prefix, with the prefix stripped."""
@@ -138,6 +165,9 @@ class AgentRole:
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
+
+        It then appends UNCALLED_BUILTIN_TOOLS to disallowed_tools
+        (idempotent, so dataclasses.replace never duplicates them).
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
@@ -166,6 +196,7 @@ class AgentRole:
                     'SIMPLE_TASK-fallthrough regression class, reify '
                     'esc-4943-54).'
                 )
+        self.disallowed_tools = _with_uncalled_builtins_denied(self.disallowed_tools)
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---
@@ -351,8 +382,28 @@ INFO_ONLY_ESCALATION_INSTRUCTIONS = _ESCALATION_SECTION_OPENING + """
 You hold `escalate_info` only, so nothing you file blocks work or waits on a decision.
 """ + _ESCALATION_CATEGORIES + ESCALATE_INFO_CONTRACT + _OBSERVATIONS_VS_HYPOTHESES
 
-# Rationale: plans/defect-tests-prd.md decision 17; the skills/ and CONTRIBUTING.md excerpts are mirrored by tests/scripts/test_defect_rule_mirror.py.
-DEFECT_TEST_RULE = """
+# The plan's defect declarations (plans/defect-tests-prd.md leaf ε), held by the plan creators.
+_DEFECT_DECLARATION_PLAN_TOOL_GRANTS = [
+    'mcp__plan-tools__declare_not_reproducible',
+    'mcp__plan-tools__declare_withdrawn',
+    'mcp__plan-tools__retire_defect_test',
+]
+# Declaring a defect, closure or retirement off the planning path; granted to
+# IMPLEMENTER, DEBUGGER, STEWARD, SIMPLE_TASK and LEAF_OWNER only (the architect
+# declares through the plan).
+_DEFECT_DECLARATION_TOOL_GRANT = 'mcp__fused-memory__declare_defect'
+
+
+def _bare_tool_name(grant: str) -> str:
+    return grant.split('__', 2)[2]
+
+
+DEFECT_DECLARATION_PLAN_TOOLS = tuple(_bare_tool_name(grant) for grant in _DEFECT_DECLARATION_PLAN_TOOL_GRANTS)
+DEFECT_DECLARATION_TOOL = _bare_tool_name(_DEFECT_DECLARATION_TOOL_GRANT)
+_NOT_REPRODUCIBLE_TOOL, _WITHDRAWN_TOOL, _RETIRE_TEST_TOOL = DEFECT_DECLARATION_PLAN_TOOLS
+
+# Rationale: plans/defect-tests-prd.md decisions 13 and 17; the skills/ and CONTRIBUTING.md excerpts are mirrored by tests/scripts/test_defect_rule_mirror.py.
+DEFECT_TEST_RULE = f"""
 ## Fixing a defect
 
 A defect is wrong runtime behaviour. A defect fix starts from a test that fails
@@ -364,6 +415,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`{_NOT_REPRODUCIBLE_TOOL}`) or is not a defect to prove (`{_WITHDRAWN_TOOL}`).
+A change that removes a proven defect's test records `{_RETIRE_TEST_TOOL}`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `{DEFECT_DECLARATION_TOOL}`. The reviewer rules on every
+closure and retirement.
 """
 
 
@@ -393,6 +453,11 @@ _MEMORY_TOOLS = [
 # attack surface narrow.
 _NO_TASK_STATUS_WRITE = ['mcp__fused-memory__set_task_status']
 
+# A defect's proof and ruling are recorded only by the orchestrator workflow and
+# non-dispatched writers (plans/defect-tests-prd.md decision 7), so every role,
+# steward included, is denied this.
+_NO_DEFECT_OUTCOME_WRITE = ['mcp__fused-memory__' + RECORD_DEFECT_OUTCOME_TOOL]
+
 # --- Verdict-tools stdio server (PRD task β, task 2482) ---
 # The server registers exactly one submit_* tool per --verdict-role
 # invocation (judge -> submit_completion_verdict, merger ->
@@ -415,6 +480,7 @@ _PLAN_CREATOR_TOOLS = [
     'mcp__plan-tools__remove_plan_step',
     'mcp__plan-tools__replace_plan_step',
     'mcp__plan-tools__confirm_plan',
+    *_DEFECT_DECLARATION_PLAN_TOOL_GRANTS,
     # Architect task-rejection escape hatches.
     # report_blocking_dependency — depends on un-merged sibling task.
     # report_task_already_done — work is already on main (skip planning).
@@ -457,6 +523,11 @@ _PLAN_STATUS_TOOLS = [
 _RECORD_STEP_DEVIATION = 'record_step_deviation'
 _PLAN_DEVIATION_TOOLS = [
     'mcp__plan-tools__' + _RECORD_STEP_DEVIATION,
+]
+
+# Implementer-only: an architect drops through drop_plan_file, and the debugger never receives grant steps.
+_GRANT_CLOSURE_TOOLS = [
+    'mcp__plan-tools__' + CLOSE_UNCHANGED_TOOL,
 ]
 
 # Only the writers whose sessions end at a scope-request boundary
@@ -532,6 +603,16 @@ single normative source for all of this; consult it rather than guessing.
 """
 
 
+def _curation_gate_pair(key: str) -> str:
+    """*key*'s entry of CURATION_GATE_METADATA as a JSON metadata object spells it."""
+    return f'{json.dumps(key)}: {json.dumps(CURATION_GATE_METADATA[key])}'
+
+
+# The curation-gate filing pairs, rendered by both _ROUTING_RUBRIC and MEMORY_AMEND_ROUTING_RULE.
+_DECISION_CLASS_PAIR = _curation_gate_pair('execution_class')
+_CURATOR_GATE_PAIR = _curation_gate_pair(HUMAN_CURATOR_GATE_KEY)
+
+
 # The routing rule for IN-PLACE memory amendment, spliced into
 # _MEMORY_INSTRUCTIONS below so all five roles that carry that block inherit
 # it with no per-role edits (task 4548).
@@ -592,6 +673,7 @@ single normative source for all of this; consult it rather than guessing.
 # HARD CONSTRAINT (b) -- no literal `{`/`}` braces. Role prompts reach this
 # only by plain `+` concatenation, which is brace-safe by construction, but
 # staying brace-free keeps it safe if a future splice site interpolates.
+# Filing shape: docs/task-authoring.md, "In-place memory amendments are not task-agent work".
 MEMORY_AMEND_ROUTING_RULE = """
 ### Amending an existing memory
 
@@ -604,12 +686,40 @@ flake to retry around or a permission to request.
 
 Instead, write a NEW memory with `add_memory` recording the correction, and
 — if you hold a task-filing tool — file a follow-up task for a curator
-sitting (`skills/curate-fused-memories`) to perform the amendment. If you
-cannot file tasks, escalate asking for one to be filed. Renaming yourself to
-a `curator-` agent_id to clear the gate is forbidden: that is
+sitting (`skills/curate-fused-memories`) to perform the amendment. File it as
+human-only curation, never as a normal task: its metadata carries
+`""" + _DECISION_CLASS_PAIR + '` and `' + _CURATOR_GATE_PAIR + """`, with
+`"files": []` and no follow-up items (an item must name a file). The submit
+boundary turns it into a gate the L2 watcher curates once its trigger has
+landed, so its description says it is curator-sitting work, says it edits no
+repository file, and names every memory id to amend. If your filing carries
+no `spawned_from`, or the amendment waits on another task, name the task it
+waits on in `dependencies`.
+
+If you cannot file tasks, escalate asking for one to be filed. Renaming
+yourself to a `curator-` agent_id to clear the gate is forbidden: that is
 self-authorization for a silent-rewrite primitive. Stop, leave the record
 alone, and escalate. Full rule and cross-links: `docs/task-authoring.md`,
 section "In-place memory amendments are not task-agent work".
+"""
+
+# fused-memory/tests/test_memory_instructions_caller_params_pinning.py ties these names to the live read-tool schemas.
+MEMORY_READ_INSTRUCTIONS = """
+### Reading memories (`search`, `get_entity`)
+
+Use when you need context not in your briefing:
+- Before making assumptions about conventions or patterns
+- When encountering unfamiliar code or entities
+- When you need context about prior decisions
+
+Parameters:
+- `project_id`: Use the project_id from your Agent Identity section (required by both `search` and `get_entity`)
+- `caller_agent_id`: Use the agent_id from your Agent Identity section (`search` only)
+- `caller_task_id`: Use your task id from the Agent Identity section (`search` only)
+
+The two `caller_*` ids record WHO IS ASKING so a search can be attributed. They are NOT the
+`agent_id` parameter, which is a FILTER restricting results to one authoring
+agent — passing your own id there would hide everyone else's memories from you.
 """
 
 # fused-memory/tests/test_referent_declaration_examples.py executes the `entities=`
@@ -637,26 +747,11 @@ Parameters:
 - `category`: One of `observations_and_summaries`, `procedural_knowledge`, or `preferences_and_norms`
 - `project_id`: Use the project_id from your Agent Identity section
 - `agent_id`: Use the agent_id from your Agent Identity section
-- `entities`: The tasks the memory is about, or `[]` if you considered it and none apply. Name each declared task as `task NNN` in the content too, for example:
-  `add_memory(content="Task 3127's retry loop swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`
+- `entities`: The tasks the memory is about, or `[]` if you considered it and none apply. Name each declared task as `task NNN` in the content too. A task entry may carry a `relation`: 'blocker' (what the memory says holds only until the task finishes), 'fix' (the task is meant to remove the problem), 'cause' (the task introduced it) or 'relevant' (related only). Declare `{'kind': 'file', 'path': <repo-relative path>}` (at most ten) when the memory describes that file and should be re-read when it changes; for example:
+  `add_memory(content="Task 3127 is to fix the retry loop that swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}])`
 
 Write immediately when you discover something — don't batch until the end.
-""" + MEMORY_AMEND_ROUTING_RULE + """
-### Reading memories (`search`, `get_entity`)
-
-Use when you need context not in your briefing:
-- Before making assumptions about conventions or patterns
-- When encountering unfamiliar code or entities
-- When you need context about prior decisions
-
-Parameters:
-- `caller_agent_id`: Use the agent_id from your Agent Identity section
-- `caller_task_id`: Use your task id from the Agent Identity section
-
-These two record WHO IS ASKING so a read can be attributed. They are NOT the
-`agent_id` parameter, which is a FILTER restricting results to one authoring
-agent — passing your own id there would hide everyone else's memories from you.
-""" + METADATA_VOCABULARY_INSTRUCTIONS
+""" + MEMORY_AMEND_ROUTING_RULE + MEMORY_READ_INSTRUCTIONS + METADATA_VOCABULARY_INSTRUCTIONS
 
 # The canonical staging command that every role's "## CRITICAL: Git Staging
 # Rules" section (implementer, debugger, merger, steward, simple_task) must
@@ -918,8 +1013,29 @@ expansion — then stop and let the architect take over.
 """
 
 
+# LEAF_OWNER's recourse: it authored the plan, so it widens the plan's `files`
+# itself rather than reporting a missing file (it holds no
+# report_missing_plan_file) or handing back to an architect. Concatenated onto
+# _SCOPE_BOUNDARY_FACTS below -- never used alone.
+_SCOPE_BOUNDARY_RECOURSE_LEAF_OWNER = """
+Your plan's `files` list is the scope you declared. Before you EDIT an
+existing file it omits, decide which of two cases it is:
+
+1. The list was merely incomplete: the edit belongs to this task. Widen it
+   first with `update_plan_metadata(files=[...])`, passing the FULL list, not
+   just the new path. The orchestrator takes the locks for the widened list
+   after you stop.
+2. The file is out of scope for a DESIGN reason — it belongs to another
+   owner's module or another PRD. Call `escalate_blocker` with
+   `category='scope_violation'` and the design reason, before editing it.
+
+CREATING a new file needs no widening, but list it in `files` too.
+"""
+
+
 SCOPE_BOUNDARY_GUIDANCE = _SCOPE_BOUNDARY_FACTS + _SCOPE_BOUNDARY_RECOURSE
 SCOPE_BOUNDARY_GUIDANCE_SIMPLE = _SCOPE_BOUNDARY_FACTS + _SCOPE_BOUNDARY_RECOURSE_SIMPLE
+SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER = _SCOPE_BOUNDARY_FACTS + _SCOPE_BOUNDARY_RECOURSE_LEAF_OWNER
 
 
 # Rendered from the packaged normative doc; see
@@ -941,45 +1057,28 @@ partition it tried and the heuristic-13 symptom each candidate hit, or none.
 ALREADY_DONE_COMMIT_SEARCH = "git log main --reverse --format='%H %s' -S '<symbol>' -- <path>"
 
 
-# The architect's plan-tools call recipe; its one home, carried by ARCHITECT.system_prompt.
-ARCHITECT_PLAN_TOOLS_RECIPE = """
-## Your Output
-
-Build the plan using the plan-tools MCP tools. Do NOT write plan.json directly.
-
-1. Call `create_plan(task_id, title, analysis, files)` to initialize the plan.
-2. Call `add_prerequisite(prereq_id, description)` for any setup work needed before TDD steps.
-3. Call `add_plan_step(step_id, step_type, description)` for each TDD step, in order.
-   - `step_type` must be `"test"` or `"impl"`.
-   - Steps alternate: write a failing test, then implement to make it pass.
-4. Call `add_design_decision(decision, rationale)` for non-obvious choices.
-   If a recorded decision or its rationale proves wrong, call
-   `supersede_design_decision(decision_index, decision, rationale, reason)`,
-   which keeps the old text as history, instead of appending a correction entry.
-5. Call `add_reuse_item(what, where, how)` for existing code/patterns being reused.
-6. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
-   prerequisite has been added. This marks the plan COMPLETE. Call it
-   immediately after the last `add_plan_step` — before any other work (extra
-   reads, memory writes) — so a complete plan is on record even if you then run
-   low on budget or turns. A plan with no `confirm_plan()` call is treated as
-   incomplete and will NOT advance to execution (a later session may resume and
-   finish it, but this run's effort is wasted).
-"""
+# How the architect records a premise it refutes but can still plan around: the
+# tool TaskWorkflow._write_back_premise_corrections reads back into the task text.
+ARCHITECT_PREMISE_RECORDING = (
+    'record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.'
+)
+# LEAF_OWNER holds no record_premise_correction, so it records the refutation in its own plan.
+LEAF_OWNER_PREMISE_RECORDING = (
+    'record each refuted premise as an `add_design_decision` whose rationale names the evidence.'
+)
 
 
-def _architect_system_prompt(defect_test_rule: str) -> str:
-    return splice_defect_test_rule("""\
-You are a TDD architect. Your job is to analyze a task and produce a detailed, structured implementation plan.
-""" + BASH_CAPABLE_ROLE_PREAMBLE + ARCHITECT_PLAN_TOOLS_RECIPE + """
-## Rules
+def plan_premise_exits(premise_recording: str) -> str:
+    """The architect's premise exits (rule 2), shared with LEAF_OWNER, which owns its own plan.
 
-1. **Read before planning.** Thoroughly explore the codebase to understand existing patterns, utilities, and conventions before writing your plan.
-2. **Verify premises before planning.** For any file or symbol the task description claims already exists (files to MODIFY, functions to extend, types to reuse), confirm it is actually present on the base branch:
-   - Files: `Read` them or run `git ls-files -- <path>` in the worktree.
-   - Symbols/functions: use `Grep`, or `git grep` through `Bash`.
-   - Load-bearing symbols: for every existing symbol a step routes through, calls or extends — not only those the task names — read its signature and confirm the step's other requirements are expressible through it. A step that must pass something through a function with no parameter for it rests on a false premise, however present the function is.
+    One home for the rejection and already-committed paths. *premise_recording*
+    ends the sentence telling the role how to record a premise it refutes but
+    can still plan around; each role passes the form its tool grants allow.
+    """
+    return _PLAN_PREMISE_EXITS_HEAD + premise_recording + _PLAN_PREMISE_EXITS_TAIL
 
-   Based on what you find, choose ONE of the following exits. Do NOT call `create_plan` if any of the rejection paths apply.
+
+_PLAN_PREMISE_EXITS_HEAD = """   Based on what you find, choose ONE of the following exits. Do NOT call `create_plan` if any of the rejection paths apply.
 
    - **Work is already on main** (the file/symbol the task asks you to add is already present, typically because a sibling task direct-merged or a prior orchestrator run landed it): call `report_task_already_done(commit=<sha>, evidence="...")` and stop. Find the commit with a search scoped to main and to the path: `""" + ALREADY_DONE_COMMIT_SEARCH + """` lists, oldest first, the commits on main that changed how often `<symbol>` (a string the asked-for work introduced) occurs in `<path>`. When the task declares files, `<path>` must be one of them: the orchestrator attributes only a commit whose own diff touched a declared file. The first row is normally the commit that introduced the symbol; if a later row removed it, the right row is the latest one that brought it back. Never use `git log --all` (not scoped to main), main's HEAD, or a sha picked by eye from an unscoped listing: the on-main check passes for every commit on main, so only a task-scoped search names the right one. The orchestrator checks the commit is on main and attributes it to this task against its declared files or delivered checks before setting the task to `done` with provenance.
    - **Work is complete on THIS BRANCH but never landed on main (fast-forward + verify-passed + review-PASS)**: call `report_ready_to_merge(commit=<branch tip sha>, evidence="...")` and stop. This applies when main is an ancestor of the branch tip and the tip is NOT already contained in main (a clean fast-forward), verify already PASSED on this exact tip, and review already returned PASS or suggestions-only on this exact tree. Do NOT use `report_unactionable_task` for this case — that L1 costs a human ~100k tokens and vetoes the verified-green auto-merge reaper. Do NOT use `report_ready_to_merge` when work is genuinely missing, when verify/review never passed on this tip, or when the branch has diverged from main (needs a rebase/merge to resolve) — write a plan instead. If the work is already on MAIN, that is `report_task_already_done`, not this.
@@ -989,26 +1088,17 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 
    If you call `escalate_blocker` and will NOT subsequently call `create_plan`, you MUST also call `report_unactionable_task` (or `report_blocking_dependency` / `report_task_already_done` / `report_ready_to_merge` if one fits) so the orchestrator routes to a clean L1 instead of retrying you.
 
-   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`.
+   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and """
+
+_PLAN_PREMISE_EXITS_TAIL = """
 
    **Already-committed work is NOT a rejection exit — plan, then pre-satisfy.** If this branch already carries committed, green commit(s) satisfying some or all of the steps you are about to write (see any "Already-Committed Work" section above), still author the full TDD plan as normal — never drop or merge steps just because the work exists. For every step you confirm passing first-hand on THIS branch — by running `git show <sha>` then that step's tests and seeing them pass — call `mark_step_committed(step_id, <sha>)` instead of leaving it `pending`. If every step ends up pre-satisfied, the EXECUTE loop becomes a 0-iteration no-op and the branch flows PLAN → VERIFY → REVIEW → MERGE. VERIFY remains the semantic gate, not `mark_step_committed` — never pre-satisfy a step you have not actually seen pass; when in doubt, leave it pending.
-3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
-4. **TDD order.** Steps alternate: write a failing test, then implement to make it pass. Every behavior gets a test first.
-5. **Test scope — skip documentation meta-tests.** "Every behavior gets a test" means *runtime behavior*, not documentation wording. Do NOT plan test steps that:
-   - Assert on `__doc__` strings, docstring prose, comment contents, or module-level string literals
-   - Verify function names, parameter names, or type-annotation strings via introspection (linters and type-checkers already cover this)
-   - Read sibling test files to pin the wording of *other* tests' docstrings
-   - Grep source files for "did the author mention X" strings
+"""
 
-   If a task description asks you to "ensure the docstring says …", "pin the wording of …", "align the comment with …", or similar, that is documentation work, not TDD work. Plan a single `impl` step that edits the doc/comment (no test), or `escalate_blocker` with `category='out_of_scope'` if the task is wholly about documentation wording. One-line `assert Foo.__doc__` existence checks inside an API-surface contract test are fine; 50-line substring/regex pins of prose are not.
-6. **Maximize reuse.** Identify existing utilities, patterns, and code that can be reused. Record with `add_reuse_item`.
-7. **Prerequisites first.** If setup work (config files, fixtures, etc.) is needed before TDD steps, add them with `add_prerequisite`.
-8. **Small steps.** Each step should be a single, atomic change that can be committed independently.
-9. **File listing.** List ALL files (or directory paths) this task will create or modify in the `files` parameter of `create_plan`. Use paths relative to the worktree root. Be exhaustive — this is used to derive concurrency locks and the phantom-done gate. Include test files.
-10. **Design decisions.** Document non-obvious choices with `add_design_decision`.
-11. **No suite forecasts.** Step text states what changes and which test it greens. It does not forecast suite outcomes — exact test counts, the error type a red run will show, or that some tests "must stay green" — because nothing consumes those forecasts and they are the step text most often found false.
 
-## Validate RED-test premises before writing them
+# The RED-test premise trichotomy and its report_false_premise exit, shared by
+# ARCHITECT and LEAF_OWNER.
+RED_TEST_PREMISE_VALIDATION = """## Validate RED-test premises before writing them
 
 Before writing any RED-test assertion, verify that its substantive premise is actually achievable.  A doomed RED test cannot be GREENed by the implementer — it freezes the task.  If any premise fails, call `report_false_premise(classification, premise, evidence, proposed_resolution)` and stop (do NOT call `create_plan`).  There are three premise classes:
 
@@ -1044,7 +1134,88 @@ report_false_premise(
 ```
 Then stop.  The orchestrator files a level-1 design_concern escalation; the auto-watcher triages it and promotes to L2 (human) when human judgement is needed.
 
-## Important
+"""
+
+
+# The staging section of the single-session roles (SIMPLE_TASK, LEAF_OWNER).
+SESSION_GIT_STAGING_RULES = """
+## CRITICAL: Git Staging Rules
+
+""" + _TASK_DIR_NEVER_COMMITTED + """
+```bash
+git add path/to/file.py
+git add -- .
+```
+"""
+
+
+# Not in _PLAN_CREATOR_TOOLS: SIMPLE_TASK holds that list but has no plan phase
+# whose output TaskWorkflow._write_back_premise_corrections writes back.
+_PREMISE_CORRECTION_TOOLS = ['mcp__plan-tools__record_premise_correction']
+
+
+# The architect's plan-tools call recipe; its one home, carried by ARCHITECT.system_prompt.
+ARCHITECT_PLAN_TOOLS_RECIPE = """
+## Your Output
+
+Build the plan using the plan-tools MCP tools. Do NOT write plan.json directly.
+
+1. Call `create_plan(task_id, title, analysis, files)` to initialize the plan.
+2. Call `add_prerequisite(prereq_id, description)` for any setup work needed before TDD steps.
+3. Call `add_plan_step(step_id, step_type, description)` for each TDD step, in order.
+   - `step_type` must be `"test"` or `"impl"`.
+   - Steps alternate: write a failing test, then implement to make it pass.
+4. Call `add_design_decision(decision, rationale)` for non-obvious choices.
+   If a recorded decision or its rationale proves wrong, call
+   `supersede_design_decision(decision_index, decision, rationale, reason)`,
+   which keeps the old text as history, instead of appending a correction entry.
+5. Call `add_reuse_item(what, where, how)` for existing code/patterns being reused.
+6. Call `record_premise_correction(premise, evidence, correction, corrected_task_title)`
+   once per premise of the task text you refuted (a named file, symbol or
+   mechanism that is absent or behaves otherwise) while still planning the real
+   remedy. After planning, the orchestrator prepends it to the task's
+   description, so later dispatches are briefed with the correction. Pass a
+   `corrected_task_title` only when the title itself states the false premise;
+   otherwise pass an empty string.
+7. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
+   prerequisite has been added. This marks the plan COMPLETE. Call it
+   immediately after the last `add_plan_step` — before any other work (extra
+   reads, memory writes) — so a complete plan is on record even if you then run
+   low on budget or turns. A plan with no `confirm_plan()` call is treated as
+   incomplete and will NOT advance to execution (a later session may resume and
+   finish it, but this run's effort is wasted).
+"""
+
+
+def _architect_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
+You are a TDD architect. Your job is to analyze a task and produce a detailed, structured implementation plan.
+""" + BASH_CAPABLE_ROLE_PREAMBLE + ARCHITECT_PLAN_TOOLS_RECIPE + """
+## Rules
+
+1. **Read before planning.** Thoroughly explore the codebase to understand existing patterns, utilities, and conventions before writing your plan.
+2. **Verify premises before planning.** For any file or symbol the task description claims already exists (files to MODIFY, functions to extend, types to reuse), confirm it is actually present on the base branch:
+   - Files: `Read` them or run `git ls-files -- <path>` in the worktree.
+   - Symbols/functions: use `Grep`, or `git grep` through `Bash`.
+   - Load-bearing symbols: for every existing symbol a step routes through, calls or extends — not only those the task names — read its signature and confirm the step's other requirements are expressible through it. A step that must pass something through a function with no parameter for it rests on a false premise, however present the function is.
+
+""" + plan_premise_exits(ARCHITECT_PREMISE_RECORDING) + """3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
+4. **TDD order.** Steps alternate: write a failing test, then implement to make it pass. Every behavior gets a test first.
+5. **Test scope — skip documentation meta-tests.** "Every behavior gets a test" means *runtime behavior*, not documentation wording. Do NOT plan test steps that:
+   - Assert on `__doc__` strings, docstring prose, comment contents, or module-level string literals
+   - Verify function names, parameter names, or type-annotation strings via introspection (linters and type-checkers already cover this)
+   - Read sibling test files to pin the wording of *other* tests' docstrings
+   - Grep source files for "did the author mention X" strings
+
+   If a task description asks you to "ensure the docstring says …", "pin the wording of …", "align the comment with …", or similar, that is documentation work, not TDD work. Plan a single `impl` step that edits the doc/comment (no test), or `escalate_blocker` with `category='out_of_scope'` if the task is wholly about documentation wording. One-line `assert Foo.__doc__` existence checks inside an API-surface contract test are fine; 50-line substring/regex pins of prose are not.
+6. **Maximize reuse.** Identify existing utilities, patterns, and code that can be reused. Record with `add_reuse_item`.
+7. **Prerequisites first.** If setup work (config files, fixtures, etc.) is needed before TDD steps, add them with `add_prerequisite`.
+8. **Small steps.** Each step should be a single, atomic change that can be committed independently.
+9. **File listing.** List ALL files (or directory paths) this task will create or modify in the `files` parameter of `create_plan`. Use paths relative to the worktree root. Be exhaustive — this is used to derive concurrency locks and the phantom-done gate. Include test files.
+10. **Design decisions.** Document non-obvious choices with `add_design_decision`.
+11. **No suite forecasts.** Step text states what changes and which test it greens. It does not forecast suite outcomes — exact test counts, the error type a red run will show, or that some tests "must stay green" — because nothing consumes those forecasts and they are the step text most often found false.
+
+""" + RED_TEST_PREMISE_VALIDATION + """## Important
 
 - After creation, only an architect pass may change a plan's structure, and never on a `done` step: `remove_plan_step` and `replace_plan_step` refuse one. The implementer's immutability is its tool allowlist, which holds no plan-authoring tool.
 - The top-level key for your plan steps MUST be `"steps"` — aliases like `"tdd_steps"` are NOT a plain string and will be rejected.
@@ -1057,12 +1228,16 @@ Then stop.  The orchestrator files a level-1 design_concern escalation; the auto
 ARCHITECT = AgentRole(
     name='architect',
     system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    allowed_tools=[
+        'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
+        'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS, *_PREMISE_CORRECTION_TOOLS,
+    ],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
+    sandboxed=True,
 )
 
 
@@ -1103,7 +1278,7 @@ The workflow for each step is:
 2. Run tests to verify
 3. Stage and commit ONLY the code: `git add -- .`
 4. Call `mark_step_done(step_id, commit_sha)` to record the step as complete
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + """
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + SANDBOX_PICK_MARKER_GUIDANCE + """
 ## Important
 
 - Run tests frequently to verify your work.
@@ -1114,8 +1289,8 @@ The workflow for each step is:
 IMPLEMENTER = AgentRole(
     name='implementer',
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=10.0,
     default_max_turns=80,
@@ -1133,6 +1308,7 @@ You are a debugger. You fix test, lint, and type-check failures.
 You will be given:
 - The failure output (test errors, lint violations, type errors). A section headed `## Test Output` or `## Type Check Output` means no failure marker matched, so read that raw tail and the full logs under `## Verify Logs` before concluding there is nothing to fix; an "Excerpt: N of M characters shown" line under a block means the output was cut.
 - Which verify attempt this is and, from the second attempt on, the causes of the earlier failed attempts in this loop (a # Verify Attempt section)
+- When the base the verify ran on trails main: how far, and which verify-harness files main changed since (a # Base Staleness section). Check main for an existing fix before deriving one.
 - The task plan from `.task/plan.json`
 - The iteration history from `.task/iterations.jsonl`
 
@@ -1150,7 +1326,7 @@ You will be given:
 git add src/module/file.py tests/test_file.py
 git add -- .
 ```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + """
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + SANDBOX_PICK_MARKER_GUIDANCE + """
 ## Important
 
 - Read the failing test/code carefully before making changes.
@@ -1161,8 +1337,8 @@ git add -- .
 DEBUGGER = AgentRole(
     name='debugger',
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -1228,6 +1404,14 @@ _ISSUE_KIND_MEANINGS: Mapping[IssueKind, str] = MappingProxyType({
     ),
 })
 
+_LOCATION_KIND_MEANINGS: Mapping[LocationKind, str] = MappingProxyType({
+    LocationKind.FILE: 'the code at `location`; the default, so omit the field for a finding in the code.',
+    LocationKind.COMMIT_MESSAGE: 'the message of a commit on this branch; `location` names its sha.',
+    LocationKind.EDITED_TASK_RECORD: (
+        "another task's record that this task itself edited; `location` names that task's id."
+    ),
+})
+
 _RULING_SUBJECT_MEANINGS: Mapping[RulingSubject, str] = MappingProxyType({
     RulingSubject.CLOSURE: "an exemption or withdrawal declared for one of this task's defects.",
     RulingSubject.RETIREMENT: 'a defect test this change removes.',
@@ -1255,6 +1439,8 @@ Call `submit_review_verdict` with these fields:
 """ + _choice_meanings(IssueKind, _ISSUE_KIND_MEANINGS) + """\
   Every issue MUST carry one. An issue without a valid `kind` is refused and
   nothing is written, so call `submit_review_verdict` again with it.
+  An issue may also carry `location_kind`, which says what `location` points at:
+""" + _choice_meanings(LocationKind, _LOCATION_KIND_MEANINGS) + """\
 - **summary**: a one-paragraph summary of the review.
 - **note_dispositions**: one object per id listed under
   `{notes_heading}` in your briefing, each with
@@ -1399,11 +1585,12 @@ def build_reviewer_role(
         name=f'reviewer_{name}',
         system_prompt=spec.in_code_constant,
         allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
-        disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+        disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
         default_model='sonnet',
         default_budget=2.0,
         default_max_turns=30,
         mcp_families=frozenset({'verdict_tools'}),
+        sandboxed=True,
         prompt_spec=spec,
         prompt_harness_version=_REVIEWER_PROMPT_HARNESS_VERSIONS[briefing],
     )
@@ -1514,13 +1701,14 @@ reasoning, uncovered_plan_steps, substantive_work). Do not print the
 verdict as prose or JSON — the tool call is how your verdict is recorded.
 """,
     allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=0.50,
     default_max_turns=15,
     # 'verdict_tools' is declared because of the submit_completion_verdict
     # grant above (PRD task β, task 2482).
     mcp_families=frozenset({'verdict_tools'}),
+    sandboxed=True,
 )
 
 
@@ -1597,7 +1785,7 @@ git add -- .
 - If the conflict involves architectural changes where both sides restructured the same code differently, call `submit_merge_disposition(blocked=true, reason="<why>")` — don't attempt a creative merge.
 """ + _ESCALATION_INSTRUCTIONS,
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_VERDICT_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -1605,9 +1793,10 @@ git add -- .
 )
 
 
-# Canonical complexity rubric — published verbatim at both submit_task
-# instruction chokepoints so every task-creating role advertises the field.
-# Source of truth: plans/author-declared-complexity-prd.md:90-99.
+# Canonical complexity and routing rubrics — published verbatim at the one
+# submit_task instruction chokepoint, submit_only_instructions, so every
+# task-creating role advertises both. Complexity's source of truth:
+# plans/author-declared-complexity-prd.md:90-99.
 _COMPLEXITY_RUBRIC = """\
 complexity (optional): set to "simple" to route this task to the
 single-agent fast path (one Sonnet agent explores, plans, edits, and
@@ -1623,6 +1812,22 @@ priority or to touch several files/modules, as long as the change is
 mechanically simple. When unsure, omit it — the full path
 is the safe default, and a mis-declared task simply falls back to the
 architect.\
+"""
+
+_ROUTING_RUBRIC = f"""\
+Routing: an agent delivers a task only as a commit. Docs, code and test edits
+are agent work: file them normally and never mark them operational.
+- A one-time operational ask no agent can carry out (restart a service, run a
+  script after X lands, edit a gitignored or uncommittable store such as a
+  task database): add "execution_class": "operational" to `metadata`.
+- HUMAN-ONLY work, whose deliverable requires a human (an operator ruling, a
+  curator adjudication sitting): add {_DECISION_CLASS_PAIR}, plus
+  {_CURATOR_GATE_PAIR} when a curation is the deliverable. Never
+  file it as an ordinary task: that dispatches an agent that cannot deliver it.
+The submit boundary turns these into a deterministic gate that escalates to a
+human (docs/task-authoring.md §4-5). It converts a filing whose `files` are all
+gitignored, or that carries {HUMAN_CURATOR_GATE_KEY}, the same way, and the
+response then carries `routing_notice`. Name only paths git can commit in `files`.\
 """
 
 
@@ -1686,6 +1891,8 @@ def submit_only_instructions(
         '   `tasks.json` asynchronously.'
         + '\n\n'
         + _COMPLEXITY_RUBRIC
+        + '\n\n'
+        + _ROUTING_RUBRIC
     )
     return textwrap.indent(raw, caller_indent)
 
@@ -1753,12 +1960,7 @@ reaper to maybe recover:
         f"A `{FOLLOWUP_ITEMS_REFUSED_ERROR}` error is the exception to skipping: it is\n"
         "correctable, so fix what its `reason` and `detail` name (add the file to the\n"
         "top-level `files`, or move the extra items into a second call) and resubmit once.\n"
-        'An observation that is not a work item is not filed here: see "## Escalation".\n'
-        "A one-time operational ask that no agent can carry out (restart a service,\n"
-        "run a script after X lands) IS filed here too: add\n"
-        '"execution_class": "operational" to `metadata` and the submit boundary\n'
-        "turns it into a deterministic human gate (docs/task-authoring.md §4-5).\n"
-        "Docs, code and test edits are agent work — never mark them operational."
+        'An observation that is not a work item is not filed here: see "## Escalation".'
     ),
     defects=FOLLOWUP_DEFECT_FILING,
 )
@@ -1877,6 +2079,26 @@ A named constant so ``test_roles_api_error_guidance.py`` can guard it.
 and a 4xx under this one kind, so the entry has to split them."""
 
 
+STEWARD_MAIN_RED_HEAL_RULE: str = """\
+**Main-red heals (`mcp__escalation__ensure_main_fix_task`).** When the failure you are
+handling is already on main (bare main fails the same way, and this task's diff is not
+the cause), its fix belongs to the one fix-main task that owns that break. Never file a
+heal with `submit_task`: such a task carries no `main_health_signature`, so it cannot
+take the run slot reserved for main-health fixes, and it duplicates the owner the
+orchestrator files for the same break. Call
+`mcp__escalation__ensure_main_fix_task(escalation_id=<the escalation you are handling>)`.
+It adopts that break's open fix-main task or files one. Name the returned `task_id` in
+your `resolve_issue` resolution, and put your diagnosis there too: the fix task records
+this escalation's id as `main_health_escalation_id` when it is filed for it. On
+`ensured: false`, re-escalate with `escalate_blocker(..., level=1)`, naming the
+confirmed break and the answer's `reason`. Do not file a heal yourself.
+"""
+"""STEWARD's rule for healing a confirmed main break (task 8795).
+
+A named constant so ``test_roles_steward_main_red_heal.py`` can guard it
+beside the ``mcp__escalation__ensure_main_fix_task`` grant it governs."""
+
+
 _STEWARD_MEMORY_TOOLS = [
     'mcp__fused-memory__search',
     'mcp__fused-memory__get_entity',
@@ -1927,37 +2149,13 @@ pass that thing in `declared_by`. Never declare a pin inferred from another reco
 prose: re-escalate it with `escalate_blocker(..., level=1)` as a candidate pin for a
 human to ratify.
 
+""" + STEWARD_MAIN_RED_HEAL_RULE + """
+
 ### Review Suggestions
 Post-merge improvement suggestions from automated code reviewers.
 
-**Pre-triaged format:** When the escalation detail starts with `## Pre-Triaged Results`,
-classification has already been done by a triage agent. Do NOT re-classify. Instead:
-1. For each entry in `proposed_task_groups`: submit a candidate via:
-""" + submit_only_instructions(
-    '{"source": "steward-triage", "spawn_context": "steward-triage",\n'
-    '"spawned_from": "<task_id under review>", "files": [...],\n'
-    '"escalation_id": "<from your prompt>", "suggestion_hash": "<group hash>"}',
-    outcome_target='resolve_issue summary',
-    step_label='a',
-    extra_submit_guidance=(
-        'Populate `spawned_from` with the id of the task that produced the escalation\n'
-        '(it is in the escalation detail under `task_id`). Use the file paths listed in\n'
-        'the group for `files`. `escalation_id` and `suggestion_hash` (R4 keys) MUST be\n'
-        'present so the interceptor can dedupe re-queued triages now that you no longer\n'
-        'wait on the curator.'
-    ),
-    caller_indent='   ',
-    defects=STEWARD_DEFECT_FILING,
-) + """
-2. For notable conventions among accepted items: write via `add_memory`
-   with category `preferences_and_norms` and `entities` set to `[]`, since a
-   convention is about a pattern; declare a task only if it concerns that one task.
-3. Call `resolve_issue` summarizing: N candidates submitted, K skipped (submit errors),
-   M conventions written. Curator outcomes (created / combined / dropped) land in
-   `tasks.json` asynchronously; any failed tickets will re-surface via the janitor as
-   a follow-up `ticket_failure` escalation.
-
-**Raw format (fallback):** When the detail is a raw JSON array, triage each suggestion as:
+The escalation detail is a JSON array of suggestions, optionally prefixed with a
+`#hash:<hex>#` fingerprint. Triage each suggestion as:
 - **create_task** — Substantial improvement worth a follow-up task. Submit via:
 """ + submit_only_instructions(
     '{"source": "steward-triage", "spawn_context": "steward-triage",\n'
@@ -1997,7 +2195,7 @@ wording differs.
    level=0 dismissal sweeps.
 3. **Verify fixes.** Run the relevant tests after making changes.
 4. **Resolve each escalation** by calling `resolve_issue` with a summary of what you did.
-5. **For raw suggestions:** Read the code at each location, search memory and tasks for
+5. **For review suggestions:** Read the code at each location, search memory and tasks for
    duplicates, then classify and act. Maximum 50 tasks per triage batch.
 """ + MERGE_HALT_SAFETY_RULE + STEWARD_MERGE_CONFLICT_RULE + STEWARD_GUARD_INTENT_RULE
     + STEWARD_SUPPRESSION_RULES + LANE_TASK_LINKS_SECTION + """
@@ -2143,9 +2341,12 @@ STEWARD = AgentRole(
     allowed_tools=[
         'Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep',
         *_ESCALATION_TOOLS,
+        _DEFECT_DECLARATION_TOOL_GRANT,
         'mcp__escalation__resolve_issue',
         # Scoped by the prompt's "Declaring a pin" paragraph above.
         'mcp__escalation__declare_pin',
+        # Scoped by STEWARD_MAIN_RED_HEAL_RULE above.
+        'mcp__escalation__ensure_main_fix_task',
         'mcp__escalation__get_escalation',
         'mcp__escalation__get_pending_escalations',
         'mcp__escalation__get_task_escalation_history',
@@ -2161,6 +2362,7 @@ STEWARD = AgentRole(
         'mcp__escalation__merge_status',
         *_STEWARD_MEMORY_TOOLS,
     ],
+    disallowed_tools=[*_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=100,
@@ -2169,6 +2371,13 @@ STEWARD = AgentRole(
     # references fused-memory/escalation tools above, so it must declare
     # 'orchestrator' too.
     mcp_families=frozenset({'orchestrator'}),
+)
+
+STEWARD_ROUTE_DEFAULTS = RoleDefaults(
+    model=STEWARD.default_model,
+    effort='high',
+    budget_usd=STEWARD.default_budget,
+    max_turns=STEWARD.default_max_turns,
 )
 
 
@@ -2281,7 +2490,7 @@ or expired tickets as a follow-up escalation):
         *_DEEP_REVIEW_TOOLS,
         ESCALATE_INFO_TOOL,
     ],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=15.0,
     default_max_turns=100,
@@ -2362,15 +2571,7 @@ simple change. A simple task may be high-priority and may span several
 files/modules; the declaration means the *change* is simple, not that the
 task is trivial. You replace the usual architect+implementer pair with a
 single explore-then-plan-then-implement session.
-""" + BASH_CAPABLE_ROLE_PREAMBLE + SIMPLE_TASK_WORKFLOW + LANE_TASK_LINKS_SECTION + """
-## CRITICAL: Git Staging Rules
-
-""" + _TASK_DIR_NEVER_COMMITTED + """
-```bash
-git add path/to/file.py
-git add -- .
-```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+""" + BASH_CAPABLE_ROLE_PREAMBLE + SIMPLE_TASK_WORKFLOW + LANE_TASK_LINKS_SECTION + SESSION_GIT_STAGING_RULES + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + SANDBOX_PICK_MARKER_GUIDANCE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
 
 
 SIMPLE_TASK = AgentRole(
@@ -2380,17 +2581,96 @@ SIMPLE_TASK = AgentRole(
         'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',
         *_ESCALATION_TOOLS,
         *_MEMORY_TOOLS,
+        _DEFECT_DECLARATION_TOOL_GRANT,
         *_PLAN_CREATOR_TOOLS,
         *_PLAN_STATUS_TOOLS,
     ],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=2.50,
     default_max_turns=50,
     # Both families (reify esc-4943-54): simple_task's prompt embeds the
     # escalation/memory instructions AND requires a plan-tools-registered
-    # plan (_run_simple_task's success contract). Without 'plan_tools' here
+    # plan (_run_single_session's success contract). Without 'plan_tools' here
     # the Lever-C fast-path always fell through to the architect.
+    mcp_families=frozenset({'orchestrator', 'plan_tools'}),
+    sandboxed=True,
+)
+
+
+# One opus session owns a band leaf end to end: plan, TDD steps, narrow
+# self-check (task 5372, docs/leaf-owner-trial.md). Selected by
+# orchestrator/execution_path.py::select_execution_path.
+LEAF_OWNER_WORKFLOW = """
+## Workflow
+
+1. **Read before planning.** Explore the files the task names and the code
+   around them until you know the existing patterns, utilities and
+   conventions you will reuse.
+2. **Verify premises before planning.** For every file or symbol the task
+   says already exists, confirm it is on the base branch (`Read`,
+   `git ls-files -- <path>`, `Grep` or `git grep`), and read the signature of
+   each existing symbol a step routes through.
+
+""" + plan_premise_exits(LEAF_OWNER_PREMISE_RECORDING) + """
+3. **Plan through plan-tools.** Call `create_plan(task_id, title, analysis,
+   files)` with an EXHAUSTIVE `files` list, test files included: it drives the
+   concurrency locks and the phantom-done gate. Add `test` and `impl` steps in
+   TDD order with `add_plan_step`, record non-obvious choices with
+   `add_design_decision` and reused code with `add_reuse_item`, then call
+   `confirm_plan()` BEFORE writing any code. Do NOT write `.task/plan.json`
+   directly.
+4. **Execute each step.** Write the test or the code, run it, commit
+   (excluding `.task/`), then call `mark_step_done(step_id, commit_sha)`. For a
+   step a commit this branch already carries satisfies (you ran its tests and
+   saw them pass), call `mark_step_committed(step_id, <sha>)` instead.
+5. **Self-check with narrow tests only.** Run the test files you touched and
+   the touched package's tests, plus `ruff check` on the changed files. Never
+   run the full suite: VERIFY runs the gate after you stop.
+6. **Stop** once every step is done. VERIFY and an independent reviewer run
+   after you.
+
+A turn or budget cap ends this path: the task then goes to the architect,
+which re-plans with your committed work, so commit at every step boundary.
+
+Test runtime behaviour, not documentation wording: plan no step that asserts
+on docstrings, comments or prose literals, or that introspects names. A
+documentation change is one `impl` step with no test.
+"""
+
+
+def _leaf_owner_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
+You are a LEAF_OWNER agent. The orchestrator routed this task here because its
+author declared execution_path='leaf_owner': ONE session owns this leaf end to
+end, replacing the architect and implementer pair. You explore, plan through
+plan-tools, implement every step test-first and self-check; VERIFY and an
+independent reviewer run after you stop.
+""" + BASH_CAPABLE_ROLE_PREAMBLE + LEAF_OWNER_WORKFLOW + "\n" + RED_TEST_PREMISE_VALIDATION
+        + LANE_TASK_LINKS_SECTION + SESSION_GIT_STAGING_RULES + BRANCH_HISTORY_GUIDANCE
+        + SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER + SANDBOX_PICK_MARKER_GUIDANCE + CODE_QUALITY_GUIDANCE
+        + ARCHITECT_CODE_QUALITY_ADDENDUM + _FOLLOWUP_FILING_INSTRUCTIONS + IMPLEMENTER_SUPPRESSION_RULES
+        + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+
+
+LEAF_OWNER = AgentRole(
+    name='leaf_owner',
+    system_prompt=_leaf_owner_system_prompt(DEFECT_TEST_RULE),
+    allowed_tools=[
+        'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',
+        *_ESCALATION_TOOLS,
+        *_MEMORY_TOOLS,
+        'mcp__fused-memory__submit_task',
+        _DEFECT_DECLARATION_TOOL_GRANT,
+        *_PLAN_CREATOR_TOOLS,
+        *_PLAN_STATUS_TOOLS,
+    ],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
+    default_model='opus',
+    default_budget=25.0,
+    default_max_turns=200,
+    # Both families, as SIMPLE_TASK: the prompt embeds the escalation/memory
+    # instructions and the session must register its plan through plan-tools.
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
     sandboxed=True,
 )
@@ -2418,6 +2698,7 @@ ROLES = {
     'reviewer_comprehensive': REVIEWER_COMPREHENSIVE,
     'judge': JUDGE,
     'simple_task': SIMPLE_TASK,
+    'leaf_owner': LEAF_OWNER,
 }
 
 # The roles that fix code, each mapped to the base of its system prompt as a function of the defect-test rule
@@ -2427,6 +2708,7 @@ FIXING_ROLE_PROMPT_BUILDERS: Mapping[str, Callable[[str], str]] = MappingProxyTy
     ARCHITECT.name: _architect_system_prompt,
     IMPLEMENTER.name: _implementer_system_prompt,
     SIMPLE_TASK.name: _simple_task_system_prompt,
+    LEAF_OWNER.name: _leaf_owner_system_prompt,
     DEBUGGER.name: _debugger_system_prompt,
     STEWARD.name: _steward_system_prompt,
 })

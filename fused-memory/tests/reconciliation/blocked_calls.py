@@ -6,8 +6,6 @@ from typing import Any
 
 import pytest
 
-ENTERED_TIMEOUT_SECONDS = 30.0
-
 
 def block_first_call(monkeypatch: pytest.MonkeyPatch, obj: object, name: str) -> asyncio.Event:
     """Make the first call of ``obj.<name>`` set the returned event and never return."""
@@ -24,19 +22,15 @@ def block_first_call(monkeypatch: pytest.MonkeyPatch, obj: object, name: str) ->
     return entered
 
 
-async def wait_until_entered(
-    entered: asyncio.Event,
-    task: asyncio.Future[Any],
-    *,
-    timeout: float = ENTERED_TIMEOUT_SECONDS,
-) -> None:
-    """Return once ``entered`` is set; fail if ``task`` ends or ``timeout`` passes first."""
+async def wait_until_entered(entered: asyncio.Event, task: asyncio.Future[Any]) -> None:
+    """Return once ``entered`` is set; fail if ``task`` ends first.
+
+    A hang is bounded by the per-test ``timeout`` in fused-memory/pyproject.toml.
+    """
     entered_wait = asyncio.ensure_future(entered.wait())
     try:
-        await asyncio.wait(
-            {entered_wait, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
-        )
+        await asyncio.wait({entered_wait, task}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         entered_wait.cancel()
     if not entered.is_set():
-        pytest.fail(f'the blocked call was not reached within {timeout}s; task: {task!r}')
+        pytest.fail(f'the task ended before the blocked call was reached; task: {task!r}')

@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import shutil
 import textwrap
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -47,15 +48,20 @@ from _merge_lane_fakes import (
     lane_finalizing,
     lane_scene_config,
     lane_state,
+    lane_timing,
     make_lane,
     raises,
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
@@ -779,10 +785,9 @@ class TestOnRequeuedIsAlwaysPairedWithNoteRequeue:
         worker = make_lane(
             git_ops, queue, verifier=verifier, escalation_queue=fake_eq,
             clock=clock,
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
         )
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
 
         ledger_rids: list[str] = []
         registry_rids: list[str] = []
@@ -2680,6 +2685,248 @@ class TestDecidedPredispatchRequestsLeaveTheCensus:
 
 
 # ---------------------------------------------------------------------------
+# Task 7494: a request the merger fails while it is MERGING leaves the census
+# (the MERGING ghost, specimen mr-58422f18 / task 13908).
+# ---------------------------------------------------------------------------
+
+
+class _DequeueEmitFailsOnce(EventStore):
+    """An event store whose first ``merge_dequeued`` emit raises, for
+    *task_id* when one is given, else for any task.
+
+    That emit sits outside the merger loop's per-request try, so raising
+    there kills the merger loop with a request at MERGING: its outer finally
+    runs and the supervisor restarts the loop.
+    """
+
+    def __init__(self, db_path: Path, run_id: str, *, task_id: str | None = None) -> None:
+        super().__init__(db_path, run_id)
+        self.task_id = task_id
+        self.failed = False
+
+    def emit(self, event_type: EventType, **kwargs: Any) -> int | None:
+        if (
+            event_type is EventType.merge_dequeued
+            and not self.failed
+            and self.task_id in (None, kwargs.get('task_id'))
+        ):
+            self.failed = True
+            raise RuntimeError('injected: the merge_dequeued emit fails once')
+        return super().emit(event_type, **kwargs)
+
+
+def _assert_gone_from_the_census(lane: MergeLane, request: MergeRequest) -> None:
+    """*request* is in no public census the lane publishes."""
+    assert lane_state(lane, request.request_id) is None, (
+        f'{request.request_id} is still listed: {lane_entry(lane, request.request_id)!r}'
+    )
+    snapshot = lane.snapshot()
+    assert snapshot['depth'] == 0, f'depth counts it: {snapshot["entries"]!r}'
+    assert snapshot['head_of_line'] is None, snapshot['head_of_line']
+    held = [
+        row for row in snapshot['restart_drain']['verifies_in_flight']
+        if row['task_id'] == request.task_id
+    ]
+    assert held == [], f'the restart drain still counts it: {held!r}'
+
+
+@pytest.mark.asyncio
+class TestAMergerFailureExitLeavesTheCensus:
+    """A request the merger resolves blocked while it is MERGING is retired.
+
+    Otherwise the lifecycle registry keeps it at MERGING for the life of the
+    process: ``snapshot()`` lists it 'merging' with a live waiter, it counts
+    in depth (so the harness never reads merge_idle), it is head of line
+    whenever nothing is in flight, the restart drain waits on it, and
+    ``merge_cancel`` refuses it as not live.
+    """
+
+    async def test_a_removed_worktree_leaves_the_census(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        from orchestrator.merge_lane import WORKTREE_MISSING_REASON_PREFIX
+
+        worktree = await _make_branch_with_file(
+            git_ops, 'ghost-wt-missing', 'file_ghost_wt_missing.py', 'x = 1\n',
+        )
+        shutil.rmtree(worktree)
+        queue: asyncio.Queue = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        request = _make_request('ghost-wt-missing', 'ghost-wt-missing', worktree, config)
+
+        async with running_lane(lane) as run:
+            await queue.put(request)
+            outcome = await run.outcome(request)
+
+            assert outcome.status == 'blocked', f'{outcome!r}'
+            assert outcome.reason is not None
+            assert outcome.reason.startswith(WORKTREE_MISSING_REASON_PREFIX), outcome.reason
+            _assert_gone_from_the_census(lane, request)
+
+    async def test_a_merger_error_leaves_the_census(
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        worktree = await _make_branch_with_file(
+            git_ops, 'ghost-merger-error', 'file_ghost_merger_error.py', 'x = 1\n',
+        )
+
+        async def _merge_fails(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError('injected: merge_to_main fails')
+
+        monkeypatch.setattr(git_ops, 'merge_to_main', _merge_fails)
+        queue: asyncio.Queue = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        request = _make_request('ghost-merger-error', 'ghost-merger-error', worktree, config)
+
+        async with running_lane(lane) as run:
+            await queue.put(request)
+            outcome = await run.outcome(request)
+
+            assert outcome.status == 'blocked', f'{outcome!r}'
+            assert outcome.reason is not None
+            assert outcome.reason.startswith('Merger error'), outcome.reason
+            _assert_gone_from_the_census(lane, request)
+
+    async def test_a_merger_crash_leaves_the_census(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        from orchestrator.merge_lane import MERGE_WORKER_SHUTDOWN_REASON
+
+        crashed_wt = await _make_branch_with_file(
+            git_ops, 'ghost-crash', 'file_ghost_crash.py', 'x = 1\n',
+        )
+        survivor_wt = await _make_branch_with_file(
+            git_ops, 'ghost-crash-after', 'file_ghost_crash_after.py', 'y = 1\n',
+        )
+        events = _DequeueEmitFailsOnce(tmp_path / 'events.db', 'ghost-crash-run')
+        escalations = RecordingEscalations()
+        queue: asyncio.Queue = asyncio.Queue()
+        lane = make_lane(git_ops, queue, escalation_queue=escalations, event_store=events)
+        crashed = _make_request('ghost-crash', 'ghost-crash', crashed_wt, config)
+        survivor = _make_request('ghost-crash-after', 'ghost-crash-after', survivor_wt, config)
+
+        async with running_lane(lane) as run:
+            await queue.put(crashed)
+            outcome = await run.outcome(crashed)
+
+            assert events.failed, 'the injected emit failure never fired'
+            assert outcome.status == 'blocked', f'{outcome!r}'
+            assert outcome.reason == MERGE_WORKER_SHUTDOWN_REASON, outcome.reason
+            _assert_gone_from_the_census(lane, crashed)
+
+            await queue.put(survivor)
+            survived = await run.outcome(survivor)
+
+            assert survived.status == 'done', f'the restarted merger did not land it: {survived!r}'
+            assert lane_state(lane, crashed.request_id) is None
+
+
+@pytest.mark.asyncio
+class TestAMergerFailureLeavesTheVerifiersRemergeAlone:
+    """A merger exit ends only what the merger loop itself holds (task 7494).
+
+    The verifier's dispatch-time re-merge of a stale build holds its request
+    at registry MERGING too
+    (``orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._remerge_stale``)
+    and moves it back to DISPATCHING when the re-merge returns.  A merger
+    exit that ended every request at MERGING, by a registry scan, would
+    resolve and retire that request under the verifier, whose next
+    transition would then be rejected and filed as an alarm.  Both merger
+    exits are driven while a re-merge is held: the failure arm (a removed
+    worktree) and the outer finally (a crash the supervisor restarts).
+
+    Deep chains are off (``merge_deep.chain_cap`` 0, the kill switch): with
+    them on, the merger waits for the held request's dispatch decision
+    before it picks again, so no next request reaches it during the re-merge.
+    """
+
+    @pytest.mark.parametrize('failure', ['worktree_removed', 'merger_crash'])
+    async def test_a_request_under_re_merge_survives_a_merger_failure(
+        self, git_ops: GitOps, git_repo: Path, git_config: GitConfig, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, failure: str,
+    ) -> None:
+        from orchestrator.merge_lane import (
+            MERGE_WORKER_SHUTDOWN_REASON,
+            WORKTREE_MISSING_REASON_PREFIX,
+        )
+
+        config = lane_scene_config(git_repo, git_config, merge_deep=MergeDeepConfig(chain_cap=0))
+        held_wt = await _make_branch_with_file(
+            git_ops, 'remerge-held', 'file_remerge_held.py', 'h = 1\n',
+        )
+        failing_wt = await _make_branch_with_file(
+            git_ops, 'remerge-fails', 'file_remerge_fails.py', 'f = 1\n',
+        )
+        held = _make_request('remerge-held', 'remerge-held', held_wt, config)
+        failing = _make_request('remerge-fails', 'remerge-fails', failing_wt, config)
+
+        merges_of_held = 0
+        remerging = asyncio.Event()
+        release = asyncio.Event()
+        original_merge = git_ops.merge_to_main
+
+        async def _merge(worktree: Path, branch: str, base_sha: str | None = None) -> Any:
+            nonlocal merges_of_held
+            if worktree != held_wt:
+                return await original_merge(worktree, branch, base_sha=base_sha)
+            merges_of_held += 1
+            if merges_of_held == 2:
+                # The verifier's dispatch-time re-merge: hold it at MERGING.
+                remerging.set()
+                await release.wait()
+            result = await original_merge(worktree, branch, base_sha=base_sha)
+            if merges_of_held == 1:
+                # Main moves past the first build, so its dispatch finds it
+                # stale (main_advanced) and re-merges it.
+                (git_ops.project_root / 'oob_remerge_held.py').write_text('o = 1\n')
+                await _run(['git', 'add', '-A'], cwd=git_ops.project_root)
+                await _run(['git', 'commit', '-m', 'oob advance'], cwd=git_ops.project_root)
+            return result
+
+        monkeypatch.setattr(git_ops, 'merge_to_main', _merge)
+        events: EventStore | None = None
+        if failure == 'worktree_removed':
+            shutil.rmtree(failing_wt)
+            expected_reason = WORKTREE_MISSING_REASON_PREFIX
+        else:
+            events = _DequeueEmitFailsOnce(
+                tmp_path / 'events.db', 'remerge-run', task_id=failing.task_id,
+            )
+            expected_reason = MERGE_WORKER_SHUTDOWN_REASON
+        escalations = RecordingEscalations()
+        queue: asyncio.Queue = asyncio.Queue()
+        lane = make_lane(git_ops, queue, escalation_queue=escalations, event_store=events)
+
+        async with running_lane(lane) as run:
+            try:
+                await queue.put(held)
+                await wait_responsive(
+                    remerging.wait(), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+                    label='remerge-held: its dispatch-time re-merge starts',
+                )
+                assert lane_state(lane, held.request_id) == 'merging'
+
+                await queue.put(failing)
+                failed = await run.outcome(failing)
+
+                assert failed.status == 'blocked', f'{failed!r}'
+                assert failed.reason is not None
+                assert failed.reason.startswith(expected_reason), failed.reason
+                assert lane_state(lane, failing.request_id) is None
+                assert not held.result.done(), f'the merger exit ended it: {held.result.result()!r}'
+                assert lane_state(lane, held.request_id) == 'merging', (
+                    f'the merger exit took it from the verifier: {lane_entry(lane, held.request_id)!r}'
+                )
+            finally:
+                # Never leave the re-merge held: stop() would wait on it.
+                release.set()
+            landed = await run.outcome(held)
+
+        assert landed.status == 'done', f'{landed!r}'
+        assert _rejected_transition_escalations(escalations) == [], escalations.filed
+
+
+# ---------------------------------------------------------------------------
 # step-11 RED / step-12 GREEN (continued): coalesce-superseded — every
 # absorbed single's Future resolves 'superseded', and each one's OWN
 # request_id (never the new train's) must retire.
@@ -3098,13 +3345,16 @@ async def _verify_exit_scene(
     verifier = FakeVerifier(scripts={req.task_id: script})
     fake_eq = RecordingEscalations()
     queue: asyncio.Queue = asyncio.Queue()
+    timing = (
+        lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02)
+        if trigger == 'no_progress'
+        else lane_timing(no_progress_probe_secs=0.02)
+    )
     worker = make_lane(
         git_ops, queue, verifier=verifier, escalation_queue=fake_eq, clock=FakeClock(),
+        timing=timing,
     )
     worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-    worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-    if trigger == 'no_progress':
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
     allocator = MagicMock()
     allocator.cancel_and_release = (
         AsyncMock(return_value=True) if cancel_and_release is None else cancel_and_release

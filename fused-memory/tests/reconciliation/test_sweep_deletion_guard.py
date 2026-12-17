@@ -23,7 +23,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.recon_self_model import (
+from fused_memory.recon_state.recon_self_model import (
     MCP_DELETE_MEMORY_DELETER,
     MEM0_TOMBSTONE_DELETERS,
 )

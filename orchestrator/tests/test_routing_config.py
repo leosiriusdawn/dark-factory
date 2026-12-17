@@ -12,10 +12,14 @@ widen the merge-time scoped-test selection to the whole owning package).
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from _import_probe import orchestrator_modules_loaded_by
 from pydantic import ValidationError
 
 from orchestrator.config import (
+    DEFAULT_LADDER,
     OrchestratorConfig,
     RoutingConfig,
     RoutingRule,
@@ -23,7 +27,12 @@ from orchestrator.config import (
     RuleSet,
     SplitMatch,
 )
-from orchestrator.routing import DEFAULT_LADDER
+
+pytestmark = pytest.mark.medium
+
+
+def test_importing_config_does_not_load_routing(tmp_path: Path) -> None:
+    assert 'orchestrator.routing' not in orchestrator_modules_loaded_by('orchestrator.config', tmp_path)
 
 
 class TestRoutingRuleParses:

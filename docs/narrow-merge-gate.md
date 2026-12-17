@@ -33,12 +33,15 @@ file.
   comments merge is debugged directly from the main-tip sweep's finding and
   the merge's `merge_gate_resolution` event.
 - **Amended 2026-11-20.** Three changes:
-  - Queue order belongs to the docs lane, task 10996. This gate adds no order
-    bypass.
+  - Queue order belongs to the docs lane, task 10996 (see
+    [The docs merge lane](#the-docs-merge-lane-task-10996)). This gate adds no
+    order bypass of its own.
   - The gate-delta re-verify, task 6661, reuses this gate's command set on a
     rebased tree (see
     [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661)).
-  - Direct-to-main docs commits continue until migration task 8260 lands.
+  - Direct-to-main docs commits ended when migration task 8260 landed: docs
+    reach main through the merge queue, and a direct commit is for a red-main
+    fix only (CLAUDE.md §"Working in the main checkout").
 
 ## The two classes
 
@@ -58,20 +61,33 @@ The rules are in `orchestrator/src/orchestrator/narrow_gate_class.py`:
   `fused-memory/.../prompts/stage1.md`. `::classify_docs_change` applies this
   class on its own.
 - **`comments_gate`**: every changed path is either a docs path or an existing
-  `.py` file that `::python_comments_only` accepts. That means both sides parse,
-  their `ast.dump` matches once the leading string statement of every module,
-  class and function body is dropped, and the shebang and coding cookie are
-  unchanged. Comments never reach the AST, so they are stripped by parsing.
-  `::classify_change` decides both classes.
+  source file whose suffix has a comments-only predicate that accepts it.
+  `::classify_change` decides both classes. There are two predicates:
+  - `.py`, `::python_comments_only`. Both sides parse, their `ast.dump`
+    matches once the leading string statement of every module, class and
+    function body is dropped, and the shebang and coding cookie are unchanged.
+    Comments never reach the AST, so they are stripped by parsing.
+  - `.rs`, `orchestrator/src/orchestrator/rust_tokens.py::rust_comments_only`.
+    Both sides are lexed into a token stream (words, literals, punctuation)
+    in which every run of whitespace and comments (line, nested block and doc
+    comments) collapses to one separator, and the streams must be equal. The
+    amount of whitespace is ignored, but whether two tokens are separated is
+    not: `a/*c*/b` equals `a b`, while `ab`, `a :: b` for `a::b` and `1 . 0`
+    for `1.0` are code changes. Attributes whose whole path is `doc`
+    (`#[doc = …]`, `#![doc(…)]`, bare `#[doc]`) are stripped like doc
+    comments; `#[cfg_attr(…, doc = …)]`, `#[docs]`, `#[doc_cfg]` and the raw
+    identifier `r#doc` stay code. Any lexing doubt, such as an unterminated
+    comment, string, raw string or char literal, or a shebang line, keeps the
+    full gate.
 - **`full_gate`** is everything else. The first miss is recorded as a
   structured `::MissReason`:
   - a deletion, or a rename (which `--no-renames` splits into a deletion and an
     addition);
   - a mode change, or a path that is not a regular file;
   - an unnormalised path;
-  - a non-docs path whose suffix has no comment predicate. Only `.py` has one,
-    so `.rs`, `.yaml`, `.toml`, `.json` and `.sh` all miss;
-  - a new `.py` file, or a `.py` file that is not UTF-8 on either side;
+  - a non-docs path whose suffix has no comment predicate. Only `.py` and `.rs`
+    have one, so `.yaml`, `.toml`, `.json` and `.sh` all miss;
+  - a new `.py` or `.rs` file, or one that is not UTF-8 on either side;
   - an empty or unreadable delta.
 
 YAML, TOML, JSON, shell scripts and prompt files are not docs, wherever they
@@ -84,18 +100,34 @@ pins that boundary.
 ## What the narrow gate runs
 
 `orchestrator/src/orchestrator/narrow_gate_plan.py::narrow_gate_plan` builds
-the command set. For each registered module it runs one FILE_SCOPED pytest run,
-over two sets of tests:
+the command set in one of two forms, chosen by whether any module is
+registered. Each form vouches for exactly one comment language: the module form
+for `.py`, the global form for `.rs`. A changed path that a comment predicate
+checked in any other language gives `EMPTY_COMMAND_SET`, so dark-factory's few
+tracked `.rs` files never narrow to a plan with no Rust check, and a
+comments-only `.py` in a Rust project never narrows to clippy alone.
 
-- the module's whole-tree guard family. Its single home is
+### The module form
+
+For each registered module it runs one FILE_SCOPED pytest run, over two sets of
+tests:
+
+- the module's whole-tree guard family: every test module carrying the
+  module-level `pytest.mark.whole_tree_guard` marker. Its single home is
   `shared/src/shared/whole_tree_guard_family.py`. The census in
   `shared/src/shared/testing_repo_wide_tests.py` fails any test module that
-  reads the repository beyond its imports but is not a member. The census is a
+  reads the repository beyond its imports but is not a member, and any that
+  walks a tree without a registered sweep ceiling. The census is a
   floor, not a proof of completeness: it sees only the reads a module spells
   itself (see Accepted residual risk);
 - the consumer tests of every touched behavioural artifact, from
   `orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`.
   An artifact whose consumer is a whole suite gives that module its full suite.
+
+Each FILE_SCOPED pytest run is the module's own `test_command` with its targets
+replaced and every flag kept, `-n auto --dist loadgroup` included (task 14032).
+`orchestrator/src/orchestrator/verify_plan.py::scope_prefix_to_keyword` says
+when it falls back to truncating the command at `pytest` instead.
 
 The family already holds the document-reading guards the ruling named, such as
 the design-invariants consistency suite, the capability-manifest suite, the
@@ -114,6 +146,43 @@ gate with `EMPTY_COMMAND_SET`.
 found under the given path(s)" and exits 0, so running it would only make the
 set look non-empty.
 
+### The global form
+
+A project with no `module_configs`, such as Reify, declares its narrow commands
+in `narrow_merge_gate.global_commands`
+(`orchestrator/src/orchestrator/narrow_gate_config.py::NarrowGlobalCommands`):
+a `docs` set and a `comments` set, each a test, lint and type-check slot. The
+project is their single home. Dark-factory hard-codes no project script or cargo
+invocation, and `global_commands` is ignored while any module is registered.
+
+- **`docs_gate`** runs the docs set verbatim, each slot FULL_SUITE.
+- **`comments_gate`** runs, per slot, the docs command `&&` the comments
+  command, so it is the docs gate plus the comments checks by construction. A
+  comments command carrying `--workspace` is rewritten to `-p <crate>` for the
+  crates owning the changed `.rs` files
+  (`orchestrator/src/orchestrator/verify_cmd.py::cargo_scope`); any other
+  command runs verbatim. A slot whose comments command was rewritten to
+  crates is FILE_SCOPED to those `.rs` files. Every other slot, whether it
+  holds only the docs command or a verbatim comments command, runs project-wide
+  and is FULL_SUITE.
+- The crate map is read from the merge worktree on every `comments_gate`
+  decision, uncached
+  (`orchestrator/src/orchestrator/cargo_scope.py::read_workspace_crates`). A
+  merge worktree is re-decided in place after a rebase, and a stale map could
+  scope clippy to the wrong crate.
+- An empty slot is SKIPPED. A `.rs` file outside every crate, an empty
+  comments set under `comments_gate`, or a plan in which nothing would run
+  gives `EMPTY_COMMAND_SET`.
+- The runs carry the empty module prefix, the existing sentinel for global
+  commands, and execute as one `ModuleConfig(prefix='')` built by
+  `narrow_gate_plan.py::global_form_module_config`. They keep the `pytest:`,
+  `lint:` and `pyright:` reason prefixes that map a run to its executor slot,
+  whatever tool the slot runs.
+
+Some checks read comments, so a project's comments set must run them: Reify's
+PTODO, nan-safe and trampoline checks read `// ptodo:allow`-style escapes, as
+ruff and pyright read `# noqa`.
+
 ## Where it sits in the merge lane
 
 - **Decision.** `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`
@@ -129,7 +198,12 @@ set look non-empty.
   `verify.py::run_scoped_verification(narrow_gate=...)`, the same
   plan-to-execution bridge, verify-result cache and archive as any merge
   verify. `orchestrator/src/orchestrator/verify_runner.py::LocalRunner` skips its
-  unscoped typecheck on a narrow verdict.
+  unscoped typecheck on a narrow verdict. At the merge role a narrow plan runs
+  ahead of the `merge_verify_workspace` override in
+  `verify.py::_run_scoped_verification_body`: that override guards against a
+  heuristic file-scoping, while a narrow decision is an explicit,
+  evidence-checked ruling. A full or absent decision leaves the override as it
+  was.
 - **The screen.** The merge pre-verify screen (task 7919,
   `orchestrator/src/orchestrator/merge_lane/screen.py`, manifest
   `scripts/merge_screen.yaml`) still runs at the merger site before the
@@ -141,9 +215,9 @@ set look non-empty.
   nothing and emits none. The event carries:
   - `resolution`, the gate the verdict actually ran;
   - `decided`, the gate the decision chose. The two differ when the narrow
-    plan never reached execution, for example on a project with
-    `merge_verify_workspace: true`, whose workspace-forced verify runs the full
-    gate;
+    plan never reached execution, for example when
+    `verify.py::_run_narrow_gate` refuses a plan with no command to run and the
+    full gate runs instead;
   - the miss reason and path;
   - the changed paths;
   - `commands`, the narrow verdict's commands
@@ -206,10 +280,104 @@ formers take their ids from it:
   an anchor. A docs-only head therefore still lets the code singles behind it
   form a train.
 
-Queue order is unchanged: the docs lane is task 10996. That lane classifies a
-request before its verify with `narrow_gate_delta.py::classify_branch_change`
-and `narrow_gate_class.py::classify_docs_change`. The re-verify gate's use of
-this command set is described in
+Queue order is the docs lane's, described next.
+
+## The docs merge lane (task 10996)
+
+The queue, not the submitter, puts a docs-only request in the docs lane. That
+lane is picked after the high lane and before the normal lane:
+`orchestrator/src/orchestrator/merge_lane/types.py::MergeLaneName` declares the
+lanes in pick order, high, docs, normal.
+
+- **Assignment at intake.** Every request passes
+  `orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request`.
+  There `orchestrator/src/orchestrator/merge_lane/lane_assignment.py::assign_queue_lane`
+  classifies the branch's own change, `merge-base(main, tip)..tip`, with
+  `narrow_gate_delta.py::classify_branch_docs_change`. That function applies
+  only `narrow_gate_class.py::classify_docs_change` and reads no blobs.
+  - A docs-only request submitted to the normal lane is placed in the docs lane.
+  - A high request stays high.
+  - A comments-only or code request stays where it was submitted.
+  - A classifier miss or a git fault reads as not docs-only.
+
+  `merge_queued` records `lane_assigned_by` (`queue` or `submitter`) and
+  `submitted_lane`.
+- **No submitter names it.**
+  - `merge_request(lane='docs')` is refused with code `queue_assigned_lane`.
+  - `metadata.merge_lane: docs` is refused with a WARNING and read as `normal`,
+    where intake classifies the request.
+  - `merge_relane` moves a docs-lane request to high or normal. It moves a
+    request into the docs lane only when intake found it docs-only and the lane
+    has not returned it; any other move into docs is refused as
+    `not_docs_only`.
+- **The landing.** A docs-lane request never joins the speculative chain:
+  nothing is stacked on it, and it is stacked on nothing.
+  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
+  does four things:
+  - it leases the local verify host, waiting for it when a code verify holds it
+    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
+    A narrow gate always runs on the local host, so this is the slot its checks
+    occupy: it never runs beside a local code verify, and no remote is held idle
+    while the checks run locally. A remote that frees during the wait stays free
+    for code verifies. While it waits, `get_merge_queue` shows the request as
+    `awaiting_host`;
+  - it merges onto the main tip;
+  - it decides the gate on that real merge with
+    `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
+    docs decision runs the docs command set, recorded on the
+    `merge_gate_resolution` row with `decided_by='docs_lane'`;
+  - it lands through its own CAS loop. When main moves under it, the docs gate
+    is decided again on the rebased tree against the new main tip, as a fresh
+    docs-lane merge onto that tip would be, and a docs decision re-runs the docs
+    checks there.
+
+  A raise or a cancel after the merge still removes the merge worktree.
+- **The cost to the merger.** The whole landing runs on the merger coroutine,
+  as a train's does: the wait for the local host (up to one code verify), the
+  merge, the docs checks and the CAS. Until it ends the merger picks nothing
+  else, not even a high-lane request, and builds no code merge ahead, so a host
+  that frees meanwhile serves only merges already built. A run of docs requests
+  lands one at a time. Docs requests are not rare: from 2026-12-04 to
+  2026-12-14 the docs lane landed about 12.5 a week. Its 25 `docs_gate`
+  verifies all ran on the local host, with a median of 74 minutes (34 to 151),
+  and 25.2 h of their 31.7 h of gate time went to the `scripts` and
+  `tests/scripts` runs, which ran serially until task 14032 kept their xdist
+  flags. How long a landing holds the merger after that fix is still to be
+  measured (task 12601). Moving the host wait off the merger is follow-up work,
+  for when `merge_heartbeat` occupancy shows the idle slot time is material.
+- **Overtaking.** A docs-lane request may therefore land ahead of code requests
+  dispatched before it. To each of them the landing is one more move of main,
+  which their re-verify gate meets as it meets any other. Where that gate
+  would run the full gate, its docs-class arm below (task 6661) runs only the
+  docs checks. Code requests still advance main in dispatch order among
+  themselves.
+- **Failing closed.** A decision other than docs on the request's own change,
+  at the merge or on the rebased tree against the new main tip, returns the
+  request to the normal lane at its original age. A main moved by code does not
+  return it: the request is re-decided and re-verified with the docs checks on
+  the new tip. One
+  `merge_docs_lane_returned` event names its `request_id`, `branch`, the miss
+  `reason` and `path`. `merge_relane` will not move a returned request back
+  into the docs lane.
+- **Gate off.** While `narrow_merge_gate.enabled` is false, intake reads no git
+  and the docs lane stays empty. A journal-restored docs-lane request is placed
+  in the normal lane.
+- **Halts.** The operator halt and the restart drain's admission halt hold a
+  docs landing at three points: once its host slot is granted, before each
+  docs verify, and before each advance of main. A held request goes back to
+  the docs lane and main does not move. A docs verify already running is not
+  killed: its result is discarded at the next point. One window stays open.
+  In-process advances of main take turns
+  (`orchestrator/src/orchestrator/git_ops.py::GitOps.advance_main`), so the
+  last halt check can pass while the docs advance waits for a code request's
+  advance to finish. A halt that arrives in that wait does not stop the docs
+  advance, and neither does a WIP halt raised by the code request's advance.
+  The window is one advance of main long.
+- **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
+  the `merge_heartbeat` head of line, `get_merge_queue` entries and
+  `merge_status`'s live answer.
+
+The re-verify gate's use of this command set is described in
 [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
 
 ## The re-verify gate's docs-class main delta (task 6661)
@@ -310,14 +478,58 @@ stacked on it.
 ## Accepted residual risk
 
 Docstrings count as comments, although `__doc__` is visible at runtime: MCP tool
-descriptions and argparse help are built from it. A comments-only merge can
-therefore change runtime text without any runtime test in the narrow set. The
-backstops are:
+descriptions and argparse help are built from it. The modules each MCP server
+serves its tool descriptions and instructions from are registered in
+`orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`,
+with that server's description-budget test as consumer. A comments-only change
+to one therefore runs that test, both in the narrow set and at the task leg
+(task 14408). What stays residual is argparse help, and any other test that
+pins a docstring's wording: a comments-only merge can change that text without
+the test that reads it in the narrow set. The backstops are:
 
-- the task-role verify the branch already passed;
+- the task-role verify the branch already passed. It runs only the touched
+  tests, the guard family and the registered consumers, not the importers:
+  task 10001's docstring-only change to fused-memory `tools.py` passed both
+  its task-role verify and `comments_gate` while overrunning its description
+  budget, and main stayed red until task 14405 shortened it;
 - the whole-tree guard family in the narrow set;
 - the main-tip sweep;
 - the shadow's cold leg over map-less lands.
+
+A Rust doc comment is likewise visible beyond rustdoc. Doctests run only if the
+project's comments set runs `cargo test --doc`, which scopes them to the touched
+crates, and derive macros such as clap or schemars turn doc comments into
+runtime help text and schema descriptions, which no narrow check sees. The same
+backstops apply.
+
+The global form has no counterpart of the module form's whole-tree guard
+family: it runs only the commands the project declares. Some Rust tests read
+`.rs` source as data, and a change `rust_comments_only` accepts can turn them
+red while the narrow set never runs them. Reify has three kinds:
+
+- trybuild snapshots (`crates/reify-eval-core/tests/must_not_compile/*.stderr`)
+  pin line and column positions such as `async_closure_section.rs:4:13`, and
+  quote `crates/reify-eval-core/src/cx.rs` lines verbatim. An added comment
+  line shifts the positions, and a trailing comment changes a quoted line;
+- `crates/reify-kernel-fidget/src/kernel.rs` tests read
+  `include_str!("kernel.rs")`;
+- `crates/reify-audit/tests/git_ops_shape.rs` reads `../src/git_ops.rs`.
+
+Unlike `python_comments_only`, which parses the head, the Rust predicate does
+not prove that the head still compiles. A doc comment or `#[doc]` attribute can
+break the build:
+
+- a dangling `///` with no item after it (E0585);
+- a `//!` or `#![doc]` where an inner attribute is not permitted (E0753);
+- `unused_doc_comments` under `-D warnings`;
+- a changed `#[doc = include_str!(path)]` path.
+
+So a project's global comments set must compile the touched crates, as
+clippy does. Self-reading sources and trybuild directories must be forced to
+the full gate, either by `git.merge_config_only_full_gate_globs`, which the
+narrow decision matches against every changed path, or by the project's
+`scripts/verify-pipeline-guard.sh`. Whatever a project leaves unforced, only
+the main-tip sweep catches.
 
 The guard family itself is only as complete as its census. A repo-reading test
 that reaches the tree through a helper imported from elsewhere is invisible to
@@ -334,16 +546,37 @@ To roll back, set `narrow_merge_gate.enabled: false` in
 `narrow_merge_gate.reverify_docs_delta: false` rolls back only the re-verify
 gate's docs-class arm, and it too defaults off.
 
-## Not yet: Rust and Reify
+## Reify adoption
 
-Python is the only comment language. Task 11763 carries the rest:
+Reify adopts the gate through its own yaml, as reify task 11729, which depends
+on task 11763. A dark-factory branch cannot commit to the reify repo.
 
-- a Rust comment-only predicate, added as the `.rs` entry of
-  `narrow_gate_class.py`'s suffix-to-predicate map;
-- the global-command command set Reify needs, since Reify has no
-  `module_configs` (clippy and `cargo test --doc` on touched crates, the PTODO
-  check, `hooks/project-checks`);
-- Reify's yaml.
+- **The sweep backstop holds.** The main-tip sweep is this class's post-merge
+  backstop. Reify task 7423 observed it complete and is done (merged
+  `a37863385e`), so that condition is met. The ticket asks for one re-run of
+  reify's sweep-observation check before enabling.
+- **Its commands are project-declared.** Reify has no `module_configs`, so it
+  uses the global form. Its `scripts/verify.sh` forces `--scope all` under
+  `DF_VERIFY_ROLE=merge` (contract C2), and `hooks/project-checks` runs
+  `--scope staged`, which reads an index that is empty in a merge worktree, so
+  it would pass vacuously. Neither transfers as a narrow command, so Reify
+  chooses non-vacuous ones in `global_commands`, including its comment-escape
+  checks in the comments set.
+- **`.claude/**/*.md` stays out of Reify's allowlist.** Rust test sources read
+  it (`crates/reify-audit/tests/skill_registration_parity.rs` and more than
+  fifteen others), and the docs set cannot run those cargo suites cheaply.
+- **Its comments set compiles, and source-reading tests are forced to the full
+  gate.** The comments set must include clippy over the touched crates, which
+  catches a doc comment that breaks the build. These must go to the full gate
+  through `git.merge_config_only_full_gate_globs` or reify's verify-pipeline
+  guard (see [Accepted residual risk](#accepted-residual-risk)):
+  - the trybuild directory `crates/reify-eval-core/tests/must_not_compile/`,
+    and `crates/reify-eval-core/src/cx.rs`, which its snapshots quote;
+  - the sources tests read as data, such as
+    `crates/reify-kernel-fidget/src/kernel.rs` and
+    `crates/reify-audit/src/git_ops.rs`.
 
-Reify adopts the gate only after task 7423 has observed a main-tip sweep
-complete, because that sweep is this class's post-merge backstop.
+  The census of such tests is Reify's, made before it enables the gate.
+- **`merge_verify_workspace: true` no longer hides the decision.** Reify keeps
+  that setting; the narrow plan now runs ahead of it (see
+  [Where it sits in the merge lane](#where-it-sits-in-the-merge-lane)).

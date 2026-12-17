@@ -28,6 +28,8 @@ import pytest
 from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-03: GitConfig.warm_lane_structural_exhaustion_l2_threshold knob
 # ---------------------------------------------------------------------------
@@ -79,7 +81,7 @@ def _build_task_report(
     cost_usd: float = 1.0,
     steward_cost_usd: float = 0.5,
 ):
-    from orchestrator.harness import TaskReport
+    from orchestrator.run_reports import TaskReport
 
     return TaskReport(
         task_id='t1',

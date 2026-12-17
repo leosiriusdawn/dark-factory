@@ -8,12 +8,17 @@ plan), tickets would otherwise sit or terminalise silently in
 0. **Drain.** Every due ``awaiting_curation`` ticket, oldest first, is handed
    back to curation through the injected ``requeue_ticket``. It runs first
    because a requeue registers worker intent, which the reaper must see. It is
-   the only retrier of parked tickets.
+   the only retrier of parked tickets, and so also replays the tickets a
+   restart or a dead worker orphaned.
 1. **Reap.** The ``pending`` tickets of a project whose curator worker is gone
-   are recovered by the store's one rule (re-parked if already deferred, else
-   ``failed/worker_dead``) and their waiters woken.
-2. **Dedup outage.** A blocking ``infra_issue`` for the curator dedup-outage
-   signature (see ``plans/curator-dedup-outage-2026-08-15-rca.md``).
+   are recovered by the store's one rule
+   (:meth:`TicketStore.recover_pending_for_dead_worker`): re-parked, due now,
+   for the next drain to replay, or, past the replay bound,
+   ``failed/worker_dead_retries_exhausted``. Their waiters are woken.
+2. **Dedup outage.** A blocking ``infra_issue`` when enough of a project's
+   curated tickets in the window were created with no curator verdict behind
+   them (``tickets.fail_open_mode``; see §10 of
+   ``plans/curator-dedup-outage-2026-08-15-rca.md``).
 3. **Failed tickets.** Failures are batched by
    ``(project_id, task_id, escalation_id)`` into one info-severity
    ``ticket_failure`` escalation per batch, so the next steward loop can
@@ -34,7 +39,7 @@ Routing parallels :mod:`curator_escalator`:
 
 * Each filing opens the project's :class:`EscalationQueue` inside its off-loop hop.
 * Orchestrator liveness via
-  ``fused_memory/services/orchestrator_detector.py::is_orchestrator_lock_held``.
+  ``fused_memory/utils/orchestrator_detector.py::is_orchestrator_lock_held``.
   No live orchestrator → log + retry on the next tick (failures stay flagged
   until somebody runs).
 * Per-group rolling cooldown to prevent escalation storms when the curator
@@ -47,10 +52,18 @@ whose fold into the pending record under its anchor survives restarts, and it
 does not wait for a live orchestrator. After the record is resolved, the
 cooldown spaces a refile.
 
+The dedup-outage signature uses no cooldown either. Its re-file decision is
+durable in ``tickets.db`` (:meth:`TicketStore.last_dedup_outage_filing`), so
+neither a restart nor closing the record re-files a reported signature; only
+window turnover, a fail-open mode the filing did not name, or a fresh
+signature after a model-verdict combine re-arms it
+(:func:`dedup_outage_evidence_start`).
+
 Notes:
-    * ``failed/server_restart`` rows from
-      :meth:`TicketStore.flush_pending_on_startup` are picked up the same
-      way as any other failure.
+    * ``failed/server_restart_retries_exhausted`` rows from
+      :meth:`TicketStore.recover_pending_on_startup` and
+      ``failed/worker_dead_retries_exhausted`` rows from the reaper are
+      picked up the same way as any other failure.
     * ``failed/bad_candidate_json`` falls back to the ``_unparseable_``
       pseudo-group; still emits one escalation.
     * ``combined/idempotency_hit`` is happy-path; the SQL filter excludes
@@ -77,8 +90,9 @@ from fused_memory.middleware.curation_deferral import (
     backlog_remediation,
     backlog_severity,
 )
+from fused_memory.middleware.ticket_store import DedupOutageFiling
 from fused_memory.models.scope import build_known_projects_map
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from escalation.models import Escalation  # type: ignore[import-untyped]
@@ -114,9 +128,6 @@ _NO_ESCALATION = '_no_escalation_'
 # _UNPARSEABLE_PROJECT; cannot collide with real (project_id, task_id,
 # escalation_id) triples derived from candidate metadata.
 _PROBE_DEFECT = '_probe_defect_'
-
-# Cooldown-key sentinel for dedup-outage escalations, in the same style.
-_DEDUP_OUTAGE = '_dedup_outage_'
 
 # The curator-bucket SUBJECT pseudo-task id, shared deliberately with curator_escalator;
 # pinned equal by tests/test_folded_escalation.py::_DELIBERATE_ALIASES.
@@ -168,13 +179,27 @@ def _curation_backlog_summary(backlog: CurationBacklog) -> str:
 
 
 def is_dedup_outage(health: DedupHealth, cfg: DedupOutageDetectorConfig) -> bool:
-    """True when a window holds enough curated tickets, none combined, resolved implausibly fast."""
-    return (
-        health.resolved >= cfg.min_samples
-        and health.combined == 0
-        and health.median_resolve_seconds is not None
-        and health.median_resolve_seconds <= cfg.max_median_resolve_seconds
-    )
+    """True when enough of a window's curated tickets were created with no curator verdict behind them."""
+    return health.resolved >= cfg.min_samples and health.fail_open >= cfg.min_fail_open_share * health.resolved
+
+
+def dedup_outage_evidence_start(
+    filing: DedupOutageFiling | None, health: DedupHealth, *, window_start: datetime,
+) -> datetime | None:
+    """Where the evidence *filing* has not reported begins in the window *health* covers, or None when it holds none.
+
+    The whole window is unreported when nothing was filed, the filing predates
+    the window, or the window holds a fail-open mode the filing did not name.
+    A model-verdict combine resolved after the filing shows the curator
+    recovered, so only the tickets resolved since that combine are unreported.
+    """
+    if filing is None or filing.filed_at < window_start:
+        return window_start
+    if health.fail_open_modes - filing.fail_open_modes:
+        return window_start
+    if health.last_model_combine_at is not None and health.last_model_combine_at > filing.filed_at:
+        return health.last_model_combine_at
+    return None
 
 
 def _file_janitor_escalation(
@@ -248,11 +273,12 @@ class TicketJanitor:
         self._primary_root = primary_project_root
         # Worker-liveness reaper: when set, ``tick()`` asks this probe whether
         # each project with pending tickets has a live curator worker; rows
-        # for projects whose worker is dead are terminalised as
-        # ``failed/worker_dead``. None disables the reaper (legacy behaviour).
+        # for projects whose worker is dead are re-parked for replay, or
+        # failed ``worker_dead_retries_exhausted`` past the replay bound.
+        # None disables the reaper (legacy behaviour).
         self._liveness_probe = liveness_probe
         # Optional callback invoked once per reaped ticket id after the
-        # terminalising UPDATE commits.  Mirrors the liveness_probe injection
+        # recovering UPDATE commits.  Mirrors the liveness_probe injection
         # pattern.  Wired in server/main.py to
         # task_interceptor._signal_ticket_event so blocked resolve_ticket
         # waiters are woken promptly instead of waiting for their own timeout.
@@ -274,7 +300,8 @@ class TicketJanitor:
         )
         # group_key → monotonic timestamps of recent escalations, used for
         # rolling-window cooldown. group_key is (project_id, task_id,
-        # escalation_id). Reset on process restart by design.
+        # escalation_id). Reset on process restart by design; the dedup-outage
+        # signature keeps its durable filing in the store instead.
         self._escalation_log: dict[tuple[str, str, str], list[float]] = defaultdict(list)
         if not TicketJanitor._registry_log_emitted:
             TicketJanitor._registry_log_emitted = True
@@ -331,21 +358,22 @@ class TicketJanitor:
 
     async def _submit_infra_escalation(
         self, pid: str, *, severity: str, summary: str, detail: str,
-    ) -> bool:
+    ) -> str | None:
         """Route one janitor ``infra_issue`` escalation to *pid*'s queue.
 
         The routing ladder used by tick() step 4:
         HAS_ESCALATION → _known_projects → is_orchestrator_lock_held → submit.
-        Returns True only on a successful ``queue.submit``. A caller records its
-        rate limit only on True, so every bail-out (no escalation package,
-        unresolved root, no orchestrator, submit failure) retries next tick.
+        Returns the filed escalation id only on a successful ``queue.submit``,
+        else None. A caller records its rate limit only on an id, so every
+        bail-out (no escalation package, unresolved root, no orchestrator,
+        submit failure) retries next tick.
         """
         if not HAS_ESCALATION:
             logger.warning(
                 'ticket_janitor: escalation package unavailable; not surfaced '
                 'for %s: %s', pid, summary,
             )
-            return False
+            return None
 
         project_root = self._known_projects.get(pid)
         if project_root is None:
@@ -353,14 +381,14 @@ class TicketJanitor:
                 'ticket_janitor: cannot resolve project_root for %s; not '
                 'surfaced: %s', pid, summary,
             )
-            return False
+            return None
 
         if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             logger.info(
                 'ticket_janitor: orchestrator not running for %s; will retry '
                 'on next tick: %s', pid, summary,
             )
-            return False
+            return None
 
         try:
             escalation_id = await asyncio.to_thread(
@@ -377,12 +405,12 @@ class TicketJanitor:
                 'ticket_janitor: failed to submit infra escalation for %s; '
                 'will retry next tick: %s', pid, summary,
             )
-            return False
+            return None
         logger.warning(
             'ticket_janitor: surfaced infra escalation %s for %s: %s',
             escalation_id, pid, summary,
         )
-        return True
+        return escalation_id
 
     async def _surface_probe_defect(self, pid: str, count: int) -> None:
         """Surface an infra_issue escalation when the liveness probe has raised consecutively.
@@ -426,8 +454,10 @@ class TicketJanitor:
     async def _check_dedup_outage(self, cfg: DedupOutageDetectorConfig) -> None:
         """Escalate each known project whose recent tickets show the dedup-outage signature.
 
-        Rate-limited per project on ``cfg.window_seconds``, so a sustained
-        outage yields at most one escalation per window of fresh evidence.
+        The re-file decision is durable in ``tickets.db``: a signature already
+        reported is not re-filed across restarts or after its record closes,
+        until window turnover, a new fail-open mode, or a fresh signature after
+        a model-verdict combine re-arms it (:func:`dedup_outage_evidence_start`).
         """
         for pid in self._known_projects:
             try:
@@ -438,36 +468,61 @@ class TicketJanitor:
     async def _check_project_dedup_outage(
         self, pid: str, cfg: DedupOutageDetectorConfig,
     ) -> None:
-        since = datetime.now(UTC) - timedelta(seconds=cfg.window_seconds)
-        health = await self._store.dedup_health(pid, since=since)
-        if not is_dedup_outage(health, cfg):
+        now = datetime.now(UTC)
+        window_start = now - timedelta(seconds=cfg.window_seconds)
+        window = await self._store.dedup_health(pid, since=window_start)
+        if not is_dedup_outage(window, cfg):
             return
-        now = time.monotonic()
-        key = (pid, _DEDUP_OUTAGE, _DEDUP_OUTAGE)
-        if self._cooldown_blocks(key, now, cooldown_secs=cfg.window_seconds):
+        filing = await self._store.last_dedup_outage_filing(pid)
+        start = dedup_outage_evidence_start(filing, window, window_start=window_start)
+        if start is None:
+            logger.info('ticket_janitor: dedup outage signature for %s already reported: %s', pid, filing)
             return
-        median = health.median_resolve_seconds
-        submitted = await self._submit_infra_escalation(
+        evidence = window if start == window_start else await self._store.dedup_health(pid, since=start)
+        if not is_dedup_outage(evidence, cfg):
+            return
+        escalation_id = await self._file_dedup_outage(pid, evidence, cfg, evidence_since=start)
+        if escalation_id is None:
+            return
+        try:
+            await self._store.record_dedup_outage_filing(pid, DedupOutageFiling(
+                filed_at=now, fail_open_modes=window.fail_open_modes, escalation_id=escalation_id,
+            ))
+        except Exception:
+            logger.exception(
+                'ticket_janitor: filed dedup-outage escalation %s for %s but could not record the '
+                'filing; the next tick refiles the same signature',
+                escalation_id, pid,
+            )
+
+    async def _file_dedup_outage(
+        self, pid: str, evidence: DedupHealth, cfg: DedupOutageDetectorConfig, *, evidence_since: datetime,
+    ) -> str | None:
+        """File the blocking record for *evidence*, the tickets resolved since *evidence_since*."""
+        modes = sorted(mode.value for mode in evidence.fail_open_modes)
+        return await self._submit_infra_escalation(
             pid,
             severity='blocking',
             summary=(
                 f'curator dedup outage signature for project {pid}: '
-                f'{health.resolved} tickets resolved, {health.combined} combined, '
-                f'median resolve {median:.1f}s'
+                f'{evidence.fail_open} of {evidence.resolved} tickets created with no curator verdict '
+                f'({", ".join(modes)}), {evidence.combined} combined'
             ),
             detail=json.dumps({
                 'project_id': pid,
                 'window_seconds': cfg.window_seconds,
-                'resolved': health.resolved,
-                'combined': health.combined,
-                'median_resolve_seconds': median,
+                'evidence_since': evidence_since.isoformat(),
+                'resolved': evidence.resolved,
+                'combined': evidence.combined,
+                'fail_open': evidence.fail_open,
+                'fail_open_modes': modes,
+                'min_fail_open_share': cfg.min_fail_open_share,
+                'median_resolve_seconds': evidence.median_resolve_seconds,
                 'top_create_reasons': [
-                    [reason, count] for reason, count in health.top_create_reasons
+                    [reason, count] for reason, count in evidence.top_create_reasons
                 ],
             }),
         )
-        if submitted:
-            self._escalation_log[key].append(now)
 
     async def _drain_awaiting_curation(self, requeue_ticket: Callable[[str, str], Awaitable[bool]]) -> None:
         try:
@@ -615,9 +670,7 @@ class TicketJanitor:
                     self._probe_failures.pop(pid, None)
                 if not alive:
                     try:
-                        recovery = await self._store.recover_pending_for_dead_worker(
-                            pid, reason='worker_dead',
-                        )
+                        recovery = await self._store.recover_pending_for_dead_worker(pid)
                     except Exception:
                         logger.exception(
                             'ticket_janitor: recover_pending_for_dead_worker '
@@ -627,13 +680,14 @@ class TicketJanitor:
                     reaped_ids = recovery.failed_ids + recovery.reparked_ids
                     if reaped_ids:
                         logger.warning(
-                            'ticket_janitor: reaped %d pending ticket(s) for '
-                            'dead worker on project %s', len(reaped_ids), pid,
+                            'ticket_janitor: dead worker on project %s: re-parked %d '
+                            'pending ticket(s) for replay, failed %d as replays exhausted',
+                            pid, len(recovery.reparked_ids), len(recovery.failed_ids),
                         )
                         # Signal blocked resolve_ticket waiters so they wake
-                        # promptly with failed/worker_dead (or
-                        # awaiting_curation, if re-parked) instead of waiting
-                        # for their own timeout.  Strictly after the
+                        # promptly with awaiting_curation (re-parked for
+                        # replay) or failed/worker_dead_retries_exhausted
+                        # instead of waiting for their own timeout.  Strictly after the
                         # recovering UPDATE so the woken caller re-reads a
                         # row that is no longer pending.  Best-effort:
                         # a buggy callback must not crash the janitor loop.

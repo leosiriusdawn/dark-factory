@@ -54,7 +54,11 @@ import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
 
 from shared import usage_gate as usage_gate_mod
+from shared.account_state import AccountPhase
 from shared.invocation_outcome import AuthFailed, CapHit
+from shared.testing import drive_to
+
+pytestmark = pytest.mark.medium
 
 LOGGER_NAME = 'shared.usage_gate'
 
@@ -104,7 +108,7 @@ def _all_capped_gate(names: tuple[str, ...] = ('a', 'b')):
     """A gate whose every account is capped until well past any test's runtime."""
     gate = make_gate(list(names), wait_for_reset=False)
     for acct in gate._accounts:
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
     assert gate.is_paused, 'fixture must actually be parked, or every assertion is vacuous'
     return gate
@@ -123,7 +127,7 @@ async def _scope_exhausted_gate(
     now = datetime.now(UTC)
     resets = [now + delta for delta in resets_in]
     for resets_at in resets:
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             slot.report(CapHit(resets_at=resets_at, reason='test cap'))
     assert not gate.is_paused, (
         'fixture must leave the fleet open, or this is the all-capped park'
@@ -600,18 +604,19 @@ class TestScopedParkIsVisible:
         NOT a hypothetical: while any account is probe_in_flight the scoped
         park re-polls every ``_SCOPE_WAIT_REPOLL_CEIL_SECS``, one loop pass per
         re-poll for as long as the probe is outstanding. Here b stays mid-probe
-        (the legacy setter arms no probe-hold timer) and a is scope-capped, so
-        the park re-polls every 2ms with the fleet open.
+        (its claim's hold timer runs for ``probe_slot_hold_secs``, 300s by
+        default, far past this test) and a is scope-capped, so the park
+        re-polls every 2ms with the fleet open.
         """
         interval = fast_scope_heartbeat(0.5)
         repoll_secs = 0.002
         monkeypatch.setattr(usage_gate_mod, '_SCOPE_WAIT_REPOLL_CEIL_SECS', repoll_secs)
         gate = make_gate(['a', 'b'], wait_for_reset=False)
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             slot.report(CapHit(
                 resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
             ))
-        gate._accounts[1].probe_in_flight = True
+        drive_to(gate, 'b', AccountPhase.PROBE_IN_FLIGHT)
         assert not gate.is_paused, (
             'fixture must leave the fleet open, or this is the all-capped park'
         )
@@ -732,7 +737,7 @@ class TestScopedParkIsVisible:
                 reason='test cap',
             ))
         for _ in range(2):
-            async with gate.invoke_slot(scope=SCOPE) as slot:
+            async with gate.invoke_slot(model=SCOPE) as slot:
                 slot.report(CapHit(
                     resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
                 ))
@@ -896,8 +901,7 @@ class TestParkSemanticsAreUnchanged:
         # ...and still returns the account the moment one reopens.
         async def _reopen() -> None:
             await asyncio.sleep(interval)
-            gate._accounts[0].capped = False
-            gate._open.set()
+            drive_to(gate, 'a', AccountPhase.AVAILABLE)
 
         reopener = asyncio.create_task(_reopen())
         lease = await asyncio.wait_for(gate.before_invoke(), timeout=2.0)

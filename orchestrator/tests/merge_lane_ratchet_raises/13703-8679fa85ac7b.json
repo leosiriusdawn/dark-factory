@@ -1,0 +1,36 @@
+{
+  "task_id": "13703",
+  "reason": "task 13703 (Leo ruling esc-13703-2): net-additive. liveness.py::drift_check_lane gains the persistent _merge-verify branch (+2, the three branches now an if/elif/else choosing a lane context manager, with the cold branch moved to _cold_drift_lane); drift.py::DriftCheck::_run_local gains the promote-on-pass branch and the lane-busy except arm (+2), and the record step (settle) moves inside the held slot. Cluster total +4.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py",
+      "baseline": 71,
+      "current": 73
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::DriftCheck::_run_local",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/liveness.py",
+      "baseline": 68,
+      "current": 70
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/liveness.py::drift_check_lane",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6440,
+      "current": 6444
+    }
+  ]
+}

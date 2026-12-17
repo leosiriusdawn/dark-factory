@@ -231,6 +231,17 @@ Byte-identical before and after every task:
   `MergeLane(...)` with `SpeculativeMergeWorker` as an alias until η.
 - The escalation server's nine imported names (table above).
 - Ordering invariant: `main` advances strictly in submission order.
+  - 2026-12-03 (task 10996): a docs-lane request is the one exception. It is
+    verified on the main tip and lands through its own CAS when its docs gate
+    is green, ahead of code requests dispatched before it; those meet the
+    re-verify gate (task 6661). Code requests still advance main in dispatch
+    order.
+  - 2026-12-10 (task 9935; `plans/priority-at-later-gates-prd.md` O1): the
+    invariant now reads "`main` advances in the order verifies were
+    dispatched". Arrival order is not preserved: under
+    `merge_pool.order: priority` the merge pool takes requests in
+    `orchestrator/src/orchestrator/merge_lane/pool_order.py::order_pool`'s
+    order, not their submission order.
 - Logger: the package logs under `orchestrator.merge_lane`; η adds a `caplog`
   compatibility note to the migrated tests, and greps dashboard/scripts/docs for
   the string `orchestrator.merge_queue` (the dashboard has its own unrelated

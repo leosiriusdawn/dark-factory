@@ -8,13 +8,15 @@ truthful: pause, resume, restore and shutdown
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _dry_run_harness import dry_run_harness
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
     CheckedSchedulerState,
@@ -27,6 +29,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.pause_policy import PauseClass
 from orchestrator.run_store import RunStore
+
+pytestmark = pytest.mark.medium
 
 _COST_REASON = 'cost_ceiling_orch_exceeded'
 _PRIOR_PAUSE_AT = '2026-11-20T03:11:09+00:00'
@@ -66,8 +70,9 @@ def _file(root: Path) -> dict[str, Any]:
     return json.loads(scheduler_state_json(root).read_text())
 
 
-def _read(root: Path) -> CheckedSchedulerState:
-    return read_scheduler_state_checked(root, now=datetime.now(UTC))
+async def _read(root: Path) -> CheckedSchedulerState:
+    """The checked reader, off the event loop: it blocks on sqlite (INV-8)."""
+    return await asyncio.to_thread(read_scheduler_state_checked, root, now=datetime.now(UTC))
 
 
 class TestPauseAndResumeFlush:
@@ -82,7 +87,7 @@ class TestPauseAndResumeFlush:
         assert written['is_paused'] is True
         assert written['pause_class'] == 'cost_ceiling'
         assert datetime.fromisoformat(written['snapshot_at']) >= before
-        view = _read(tmp_path)
+        view = await _read(tmp_path)
         assert view.is_paused is True
         assert view.pause_disagreement is False
         assert view.pause_row is not None
@@ -93,10 +98,10 @@ class TestPauseAndResumeFlush:
         harness = _harness(_config(tmp_path))
         await harness.pause_scheduler(_COST_REASON, PauseClass.COST_CEILING, file_escalation=False)
 
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(PauseClass.COST_CEILING)
 
         assert _file(tmp_path)['is_paused'] is False
-        view = _read(tmp_path)
+        view = await _read(tmp_path)
         assert view.pause_row is None
         assert view.pause_disagreement is False
 
@@ -123,7 +128,7 @@ class TestPauseAndResumeFlush:
         monkeypatch.setattr(harness.scheduler, 'flush_state_snapshot', recording_flush)
 
         await harness.pause_scheduler(_COST_REASON, PauseClass.COST_CEILING, file_escalation=False)
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(PauseClass.COST_CEILING)
 
         assert order == ['scheduler_paused', 'flush', 'scheduler_resumed', 'flush']
 
@@ -141,7 +146,7 @@ class TestRestoreFlush:
         written = _file(tmp_path)
         assert written['is_paused'] is True
         assert written['pause_reason'] == _COST_REASON
-        assert _read(tmp_path).pause_disagreement is False
+        assert (await _read(tmp_path)).pause_disagreement is False
 
     @pytest.mark.asyncio
     async def test_a_declined_restore_replaces_the_dead_process_file(self, tmp_path: Path) -> None:
@@ -166,7 +171,7 @@ class TestRestoreFlush:
         written = _file(tmp_path)
         assert written['is_paused'] is False
         assert datetime.fromisoformat(written['snapshot_at']) > stale_at
-        view = _read(tmp_path)
+        view = await _read(tmp_path)
         assert view.is_paused is False
         assert view.pause_row is None
         assert view.pause_disagreement is False
@@ -179,37 +184,7 @@ class TestRunFlushOrder:
     ) -> None:
         mock_orch_config.fused_memory.project_id = 'test'
         _seed_pause(tmp_path, 'test')
-
-        with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
-             patch('orchestrator.harness.Scheduler'), \
-             patch('orchestrator.harness.BriefingAssembler'):
-            h = Harness(mock_orch_config)
-
-        mock_mcp = mock_mcp_cls.return_value
-        mock_mcp.start = AsyncMock()
-        mock_mcp.stop = AsyncMock()
-
-        h.git_ops = MagicMock()
-        h.git_ops.has_dirty_working_tree = AsyncMock(return_value=None)
-        h.git_ops.worktree_base = tmp_path / '.worktrees'
-
-        stubs: tuple[tuple[str, object], ...] = (
-            ('_start_escalation_server', AsyncMock()),
-            ('_start_merge_worker', AsyncMock()),
-            ('_dismiss_stale_escalations', AsyncMock()),
-            ('_tag_task_modules', AsyncMock()),
-            ('_recover_crashed_tasks', AsyncMock()),
-            ('_reconcile_lane_checkouts', AsyncMock()),
-            ('_reconcile_stranded_in_progress', AsyncMock()),
-            ('_tag_prd_metadata', AsyncMock()),
-        )
-        for name, stub in stubs:
-            monkeypatch.setattr(h, name, stub)
-
-        h.scheduler = MagicMock()
-        h.scheduler.get_tasks = AsyncMock(return_value=[])
-        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
-        h.scheduler.set_task_status = AsyncMock()
+        h = dry_run_harness(mock_orch_config, tmp_path, monkeypatch)
 
         order: list[str] = []
         h.scheduler.pause = MagicMock(side_effect=lambda *_a, **_k: order.append('pause'))
@@ -218,7 +193,10 @@ class TestRunFlushOrder:
 
         await h.run(dry_run=True)
 
-        h.scheduler.pause.assert_called_once_with(_COST_REASON, PauseClass.COST_CEILING)
+        h.scheduler.pause.assert_called_once_with(
+            _COST_REASON, PauseClass.COST_CEILING,
+            held_since=datetime.fromisoformat(_PRIOR_PAUSE_AT),
+        )
         restored = order.index('pause')
         assert 'flush' in order[restored:order.index('finish_startup')], (
             f'the restore must flush before startup finishes; got {order}'

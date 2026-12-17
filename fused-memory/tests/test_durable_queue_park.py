@@ -24,6 +24,8 @@ from shared.write_queue_statuses import CLAIMABLE, WriteQueueStatus
 from fused_memory.services.durable_queue import DurableWriteQueue
 from fused_memory.services.queued_writes import QueueCallback, QueuedWrite
 
+pytestmark = pytest.mark.medium
+
 _MAX_ATTEMPTS = 3
 _PROBE_AHEAD_SECONDS = 600.0
 _PROBE_BEHIND_SECONDS = 3600.0
@@ -73,6 +75,7 @@ class TestParking:
         execute = AsyncMock(side_effect=Exhausted('no credits remaining'))
         q = _queue(tmp_path, execute, park_policy=policy, on_dead_letter=on_dead_letter)
         await q.initialize()
+        await q.start()
         try:
             item_id = await q.enqueue(_write('parks'))
             await poll_until(
@@ -104,6 +107,7 @@ class TestParking:
         execute = AsyncMock(side_effect=Exhausted('no credits remaining'))
         q = _queue(tmp_path, execute, park_policy=policy, retry_max_delay_seconds=30.0)
         await q.initialize()
+        await q.start()
         try:
             first = await q.enqueue(_write('first', group_id='proj1'))
             await poll_until(_status_is(tmp_path, first, 'parked'), timeout=10.0)
@@ -123,6 +127,7 @@ class TestParking:
         execute = AsyncMock(side_effect=Exhausted('no credits remaining'))
         q = _queue(tmp_path, execute, park_policy=policy, retry_max_delay_seconds=30.0)
         await q.initialize()
+        await q.start()
         try:
             item_id = await q.enqueue(_write('parks'))
             await poll_until(_status_is(tmp_path, item_id, 'parked'), timeout=10.0)
@@ -144,6 +149,7 @@ class TestParking:
 
         q = _queue(tmp_path, execute, park_policy=policy, retry_max_delay_seconds=30.0)
         await q.initialize()
+        await q.start()
         try:
             parked = await q.enqueue(_write('parks'))
             healthy = await q.enqueue(_write('healthy'))
@@ -164,6 +170,7 @@ class TestTheProbeTimeAParkNames:
         execute = AsyncMock(side_effect=Exhausted('capped'))
         q = _queue(tmp_path, execute, park_policy=policy, clock=clock)
         await q.initialize()
+        await q.start()
         try:
             first = await q.enqueue(_write('first', group_id='proj1'))
             await poll_until(_status_is(tmp_path, first, 'parked'))
@@ -191,6 +198,7 @@ class TestTheProbeTimeAParkNames:
         execute = AsyncMock(side_effect=Exhausted('capped'))
         q = _queue(tmp_path, execute, park_policy=policy, clock=clock)
         await q.initialize()
+        await q.start()
         try:
             item_id = await q.enqueue(_write('clamped'))
             await poll_until(
@@ -215,6 +223,7 @@ class TestTheQueuesClock:
         execute = AsyncMock(side_effect=[Exhausted('capped'), None])
         q = _queue(tmp_path, execute, park_policy=policy, clock=clock)
         await q.initialize()
+        await q.start()
         try:
             item_id = await q.enqueue(_write('on the fake clock'))
             await poll_until(_status_is(tmp_path, item_id, 'parked'))
@@ -243,6 +252,7 @@ class TestWhatDoesNotPark:
         execute = AsyncMock(side_effect=RuntimeError('boom'))
         q = _queue(tmp_path, execute, park_policy=policy, on_dead_letter=on_dead_letter)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(_write('dies'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -266,6 +276,7 @@ class TestWhatDoesNotPark:
         q = _queue(tmp_path, execute, park_policy=policy)
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exhausted_callback)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(_write('landed'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -280,6 +291,7 @@ class TestWhatDoesNotPark:
         execute = AsyncMock(side_effect=Exhausted('no credits remaining'))
         q = _queue(tmp_path, execute)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(_write('dies'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -303,6 +315,7 @@ class TestStatusVocabulary:
             tmp_path, execute, park_policy=RecordingParkPolicy(), retry_max_delay_seconds=60.0,
         )
         await q.initialize()
+        await q.start()
         try:
             for content in ('parks', 'dies', 'lands'):
                 await q.enqueue(_write(content))
@@ -384,6 +397,7 @@ class TestUnparking:
         execute = _Switchable()
         q = _queue(tmp_path, execute, park_policy=policy, retry_max_delay_seconds=30.0)
         await q.initialize()
+        await q.start()
         try:
             first, same_group, other_group = await _park_three(tmp_path, q)
 
@@ -406,6 +420,7 @@ class TestUnparking:
         execute = _Switchable()
         q = _queue(tmp_path, execute, park_policy=policy, retry_max_delay_seconds=30.0)
         await q.initialize()
+        await q.start()
         try:
             first, same_group, other_group = await _park_three(tmp_path, q)
             _on_queue_db(tmp_path, _REFUSE_RELEASE)
@@ -440,6 +455,7 @@ class TestUnparking:
         policy = RecordingParkPolicy()
         q = _queue(tmp_path, AsyncMock(return_value={'episode_uuid': 'ep-1'}), park_policy=policy)
         await q.initialize()
+        await q.start()
         try:
             item_id = await q.enqueue(_write('healthy'))
             await poll_until(_status_is(tmp_path, item_id, 'completed'), timeout=10.0)
@@ -453,6 +469,7 @@ class TestUnparking:
         execute = _Switchable()
         q = _queue(tmp_path, execute, park_policy=RecordingParkPolicy())
         await q.initialize()
+        await q.start()
         try:
             parked = [
                 await q.enqueue(_write('a', group_id='proj1')),
@@ -466,6 +483,7 @@ class TestUnparking:
         execute.succeeding = True
         restarted = _queue(tmp_path, execute, park_policy=RecordingParkPolicy())
         await restarted.initialize()
+        await restarted.start()
         try:
             for item_id in parked:
                 await poll_until(_status_is(tmp_path, item_id, 'completed'), timeout=10.0)
@@ -477,6 +495,7 @@ class TestUnparking:
         failing = AsyncMock(side_effect=RuntimeError('boom'))
         q = _queue(tmp_path, failing, park_policy=RecordingParkPolicy())
         await q.initialize()
+        await q.start()
         try:
             item_id = await q.enqueue(_write('dies'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)

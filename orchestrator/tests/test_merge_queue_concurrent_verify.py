@@ -42,6 +42,7 @@ from _merge_lane_fakes import (
     FakeVerifier,
     fails,
     hangs_until,
+    healthy_verify_clock,
     lane_scene_config,
     main_health_probe_spawned,
     raises,
@@ -56,6 +57,7 @@ from _orch_helpers import (
     MERGE_RESULT_TIMEOUT,
     wait_responsive,
 )
+from _scene_git import gitops_task_branch
 from _verify_result_doubles import (
     fail_open_records,
     format_fail_open_records,
@@ -79,6 +81,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease
+
+pytestmark = pytest.mark.medium
 
 # Liveness bound for waits on a verify's gate-entry event (task 6436); a hang
 # still fails, just later.  Deliberately departs from
@@ -127,10 +131,7 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await gitops_task_branch(git_ops, branch_name, {filename: content}, f'Add {filename}')
 
 
 RemergeCall = tuple[str, RemergeClaim, SpeculativeItem]
@@ -647,7 +648,7 @@ class TestRunInflightVerifyHappyPath:
 
 
 # ---------------------------------------------------------------------------
-# step-7 RED: _run_inflight_verify abort-poll (abandon + operator halt)
+# _run_inflight_verify abort-poll (abandon + operator halt)
 # ---------------------------------------------------------------------------
 
 
@@ -655,7 +656,8 @@ class TestRunInflightVerifyHappyPath:
 class TestRunInflightVerifyAbortPoll:
     """_run_inflight_verify abort-poll: abandon → DROPPED, halt → REQUEUED.
 
-    RED until step-8 GREEN ports the abort-poll loop into _run_inflight_verify.
+    The gated runner is never released, so a run whose poll loop misses the
+    abandon or the halt fails at the wait bound instead of hanging.
     """
 
     async def _make_merged_item(
@@ -701,12 +703,7 @@ class TestRunInflightVerifyAbortPoll:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """Sole-waiter abandon mid-verify → inner task cancelled, merge_wt cleaned,
-        returns status=DROPPED.
-
-        RED (step-6): current code has no poll loop — verify runs to completion
-        when gate is released, result.status is None.
-        GREEN (step-8): poll loop detects abandon before gate released → DROPPED.
-        """
+        returns status=DROPPED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -732,17 +729,12 @@ class TestRunInflightVerifyAbortPoll:
         # Trigger sole-waiter abandon
         req.result.cancel()
 
-        # Give poll loop a chance to fire (step-6: will not detect — no loop)
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
+        # The gate is never released: the run returns only if the poll loop
+        # aborts the gated verify, and a run that never notices the abandon
+        # fails at the bound instead of hanging.
+        result = await wait_responsive(verify_future, label='the abandoned verify is aborted')
 
-        # Release gate so RED case doesn't hang
-        gate_release.set()
-
-        result = await verify_future
-
-        # GREEN: poll loop detected abandon before gate → DROPPED
-        # RED: verify ran to completion (gate released) → status=None
-        assert result.status == 'DROPPED'  # RED: fails (None != 'DROPPED')
+        assert result.status == 'DROPPED'
 
     async def test_abandon_mid_verify_cleans_merge_wt(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -767,23 +759,15 @@ class TestRunInflightVerifyAbortPoll:
         verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
         await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
         req.result.cancel()
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
-        gate_release.set()
+        result = await wait_responsive(verify_future, label='the abandoned verify is aborted')
 
-        result = await verify_future
-
-        # GREEN: wt cleaned by abort handler → result.merge_wt is None
-        # RED: verify ran normally → result.merge_wt is not None
-        assert result.merge_wt is None  # RED: fails (merge_wt is not None)
+        # The abort handler cleaned the worktree.
+        assert result.merge_wt is None
 
     async def test_operator_halt_mid_verify_returns_requeued(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED.
-
-        RED (step-6): current code has no poll loop — verify completes normally.
-        GREEN (step-8): poll loop detects halt, requeues req, returns REQUEUED.
-        """
+        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -805,15 +789,11 @@ class TestRunInflightVerifyAbortPoll:
 
         worker.operator_halt('test: halt mid-verify')
 
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
-        # Release gate so RED case doesn't hang
-        gate_release.set()
+        # The gate is never released: the run returns only if the poll loop
+        # aborts the gated verify on the halt.
+        result = await wait_responsive(verify_future, label='the halted verify is aborted')
 
-        result = await verify_future
-
-        # GREEN: poll loop detected halt → REQUEUED
-        # RED: verify ran to completion → status=None
-        assert result.status == 'REQUEUED'  # RED: fails (None != 'REQUEUED')
+        assert result.status == 'REQUEUED'
 
     async def test_operator_halt_requeues_request_on_queue(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -839,14 +819,10 @@ class TestRunInflightVerifyAbortPoll:
         await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         worker.operator_halt('test: halt mid-verify')
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
-        gate_release.set()
+        await wait_responsive(verify_future, label='the halted verify is aborted')
 
-        await verify_future
-
-        # GREEN: req put_nowait onto _queue (which is worker._queue == q)
-        # RED: _queue is empty
-        assert not q.empty(), 'req should be back on _queue after halt'  # RED: fails
+        # The abort put req back on the worker's queue, which is q.
+        assert not q.empty(), 'req should be back on _queue after halt'
 
 
 # ---------------------------------------------------------------------------
@@ -2319,38 +2295,37 @@ class TestChainInvalidationUnderOverlap:
             'N (ci_a.py) must NOT be on main (verify failed)'
         )
 
-    async def test_head_failure_cascade_remerge_registers_merging_then_redispatch_parked(
+    async def test_head_failure_cascade_parks_a_dead_chained_follower_and_its_dispatch_registers_merging(
         self,
         git_ops: GitOps,
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
     ) -> None:
-        """The head-failure cascade's remerge-and-park of a downstream entry
-        must reconcile the ItemLifecycle registry (VERIFYING -> MERGING ->
-        REDISPATCH_PARKED), not just move the item onto the redispatch park.
+        """A dead-chained follower of a failed head is parked by the cascade
+        and re-merged at its own dispatch, and the ItemLifecycle registry
+        follows every hop.
 
-        task 2441: merge_queue.py:9456-9460 re-merges N+1 and appends it to
-        the redispatch park with NO ``_note_transition`` calls, so the registry
-        stays at VERIFYING while the item is physically parked on
-        the redispatch park. The later DISPATCH-FILL drain's
-        REDISPATCH_PARKED -> DISPATCHING ``_note_transition`` (9204-9209)
-        then fails its from_state cross-check against the diverged VERIFYING
-        registry state, firing a dedup'd L1
-        ``_alarm_illegal_lifecycle_transition`` escalation.
+        req_b is stacked on the failed head req_a, so its base is dead. The
+        head-failure cascade parks it with its permit through
+        orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._park_for_reanchor,
+        moving the registry VERIFYING -> REDISPATCH_PARKED; the cascade does
+        not re-merge it. At req_b's own dispatch,
+        orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._remerge_stale
+        re-merges it under the dispatch-time rule (plans/merge-lane-policy-prd.md
+        D1 as amended by task 11002), moving the registry DISPATCHING ->
+        MERGING -> DISPATCHING.
 
-        The bug is INVISIBLE to functional assertions: ``_note_transition``
-        is best-effort (never raises), so N+1 still resolves 'done' even on
-        RED. The RED signal is therefore the missing registry transitions /
-        spurious escalation, NOT the outcome — mirrors the sibling
-        ``test_runner_unavailable_cascade_finalizing_merging_redispatch_parked``
-        (test_merge_queue_lifecycle_registry.py:1219).
+        While that re-merge runs the registry must read MERGING, never
+        VERIFYING, and no illegal-lifecycle-transition alarm may fire for
+        req_b: the registry-divergence alarm task 2441 fixed, when the cascade
+        moved an item without registry transitions.
 
-        GREEN (task 2441): the cascade's remerge-and-park site wraps
-        ``_remerge`` with ``_note_transition(VERIFYING -> MERGING)`` before
-        and ``_note_transition(MERGING -> REDISPATCH_PARKED)`` after,
-        mirroring the RUNNER_UNAVAILABLE sibling template
-        (merge_queue.py:10532-10543).
+        ``_note_transition`` is best-effort (never raises), so req_b resolves
+        'done' even when the registry diverges. The signal is therefore the
+        registry transitions and the absent alarm, not the outcome, as in the
+        sibling
+        orchestrator/tests/test_merge_queue_lifecycle_registry.py::TestFinalizeInflightRegistersFinalizingAndTerminal::test_runner_unavailable_cascade_finalizing_merging_redispatch_parked.
         """
         from orchestrator.merge_lane.worker import ItemLifecycleState
 
@@ -2456,7 +2431,8 @@ class TestChainInvalidationUnderOverlap:
                 f'Expected N to fail, got status={outcome_a.status!r}.'
             )
 
-            # Release N+1's gate so the cascade's re-dispatched verify can pass.
+            # Release N+1's gate so N+1's verify, after its dispatch-time
+            # re-merge, can pass.
             gate_b_release.set()
 
             outcome_b = await asyncio.wait_for(req_b.result, timeout=45.0)
@@ -2473,34 +2449,34 @@ class TestChainInvalidationUnderOverlap:
         )
 
         # ── RED signal 1: the registry must read MERGING (and never VERIFYING)
-        # while the cascade's _remerge() call for req_b is in flight (RED
-        # reads [VERIFYING] because merge_queue.py:9456-9460 omits the
-        # _note_transition wiring). Asserted on intent rather than exact list
-        # equality/call-count: in this harness N+1 re-merges exactly once (N
-        # failed, so main never advanced and the re-dispatch's Mechanism-2
-        # staleness check finds base_sha==main and skips a second remerge),
-        # but a future change that causes an extra remerge shouldn't fail
-        # this assertion when the lifecycle wiring under test is otherwise
-        # correct — only ever observing VERIFYING (the pre-fix stale read)
-        # is the actual defect signal.
+        # while req_b's dispatch-time re-merge (VerifyDispatcher._remerge_stale)
+        # runs. Asserted on intent rather than exact list equality/call-count:
+        # a future change that causes an extra re-merge shouldn't fail this
+        # assertion when the lifecycle wiring under test is otherwise correct
+        # — only ever observing VERIFYING (the stale registry read) is the
+        # actual defect signal.
         assert ItemLifecycleState.MERGING in mid_remerge_state, (
             f'expected the registry to read MERGING at least once while the '
-            f'cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f're-merge of req_b ran, got {mid_remerge_state!r}'
         )
         assert ItemLifecycleState.VERIFYING not in mid_remerge_state, (
             f'registry must never read VERIFYING (the pre-fix stale state) '
-            f'while the cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f'while the re-merge of req_b ran, got {mid_remerge_state!r}'
         )
 
-        # ── RED signal 2: both cascade transitions must be observed for req_b.
-        assert (ItemLifecycleState.VERIFYING, ItemLifecycleState.MERGING) in observed_b, (
-            f'expected VERIFYING -> MERGING in req_b transitions, got {observed_b!r}'
-        )
-        assert (
-            ItemLifecycleState.MERGING, ItemLifecycleState.REDISPATCH_PARKED,
-        ) in observed_b, (
-            f'expected MERGING -> REDISPATCH_PARKED in req_b transitions, got {observed_b!r}'
-        )
+        # ── RED signal 2: req_b is stacked on the failed head, so the cascade
+        # parks it straight to REDISPATCH_PARKED with its permit, and its
+        # re-merge runs at its own dispatch (task 11002,
+        # plans/merge-lane-policy-prd.md D1 as amended).
+        for transition in (
+            (ItemLifecycleState.VERIFYING, ItemLifecycleState.REDISPATCH_PARKED),
+            (ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING),
+            (ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING),
+        ):
+            assert transition in observed_b, (
+                f'expected {transition[0].value} -> {transition[1].value} in req_b '
+                f'transitions, got {observed_b!r}'
+            )
 
         # ── RED signal 3: no spurious illegal-transition escalation for req_b.
         # (Do NOT assert (REDISPATCH_PARKED, DISPATCHING) in observed_b as a RED
@@ -3458,6 +3434,10 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
 
     RED (step-1 / step-3) until the fix inserts cancel_verify() before
     verify_task.cancel() in both abort branches.
+
+    The scenes run on ``healthy_verify_clock()``, so the progress watch's seed
+    and probes answer in-loop instead of by a host-speed-dependent ``/proc``
+    scan and worktree walk.
     """
 
     async def _make_merged_item(
@@ -3521,7 +3501,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-abandon-a', 'rca_a.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -3582,7 +3562,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-halt-a', 'rca_halt_a.py', 'h=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -3655,7 +3635,9 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-local-a', 'rca_local_a.py', 'l=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
+        worker = SpeculativeMergeWorker(
+            git_ops, q, verifier=verifier, clock=healthy_verify_clock(),
+        )
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -4880,7 +4862,7 @@ class TestVerifyTeardownHelper:
         assert [
             (row['task_id'], row['data'])
             for row in store.speculative_events(EventType.merge_verify_cancelled)
-        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local'})]
+        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local', 'batch_size': None})]
 
     async def test_a_second_canceller_of_one_dispatch_records_nothing(
         self, git_ops: GitOps,
@@ -4911,10 +4893,10 @@ class TestVerifyTeardownHelper:
         ] == ['operator_halt']
 
 # ---------------------------------------------------------------------------
-# task 4164: stop()'s shutdown-drain teardowns must pass shutdown_defensive=True
+# task 4164: the shutdown drain's teardowns must pass shutdown_defensive=True
 # ---------------------------------------------------------------------------
 
-_MQ_SHUTDOWN_DRAIN_METHODS: tuple[str, ...] = ('stop',)
+_MQ_SHUTDOWN_DRAIN_METHODS: tuple[str, ...] = ('stop', '_end_entry_for_shutdown')
 _MQ_SHUTDOWN_DEFENSIVE_KWARG = 'shutdown_defensive'
 _MQ_SHUTDOWN_DRAIN_SITE_FLOOR = 2
 
@@ -4974,7 +4956,9 @@ def _undefended_shutdown_teardown_offenders(source: str) -> list[str]:
 
 class TestShutdownDrainTeardownIsDefensive:
     """Every ``_teardown_verify_task`` call inside ``SpeculativeMergeWorker.stop``
-    passes ``shutdown_defensive=True`` (task 4164). Without it a SIGTERM-driven
+    and ``SpeculativeMergeWorker._end_entry_for_shutdown`` (the per-entry
+    ``_inflight`` drain body, task 7664) passes ``shutdown_defensive=True``
+    (task 4164). Without it a SIGTERM-driven
     CancelledError escaping ``_abort_remote_verify`` aborts the drain loop and
     leaves the remaining ``_inflight`` entries un-drained — the task-1757
     orphaned-remote-verify class. The helper's two arms are pinned separately
@@ -5071,7 +5055,7 @@ class TestShutdownDrainTeardownIsDefensive:
     # ── the ratchet ────────────────────────────────────────────────────────
 
     def test_stop_drain_teardowns_all_pass_shutdown_defensive(self) -> None:
-        """STRUCTURAL: deleting the flag at either stop() drain site must fail
+        """STRUCTURAL: deleting the flag at either shutdown drain site must fail
         here, not pass silently.
         """
         source_file = inspect.getsourcefile(SpeculativeMergeWorker)

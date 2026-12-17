@@ -32,6 +32,8 @@ from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.zcode_backend import ZCodeEndpointMissing
 
+pytestmark = pytest.mark.medium
+
 SECRET = 'k-secret'
 ENDPOINT_OVERRIDES = {'ANTHROPIC_BASE_URL': BASE_URL, 'ANTHROPIC_AUTH_TOKEN': SECRET}
 PRICES = {'glm-5.3': {'input_per_1m': 1.0, 'output_per_1m': 2.0}}
@@ -312,7 +314,7 @@ class TestInvokeZCode:
     ):
         wrapped: list[dict[str, Any]] = []
 
-        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None):
+        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None, canon_root=''):
             wrapped.append({
                 'cwd': cwd, 'modules': writable_modules, 'extras': list(writable_extras or []),
             })

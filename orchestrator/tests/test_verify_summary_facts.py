@@ -12,15 +12,23 @@ recorded in test_verify_load_stamp.py).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import threading
+import time
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from _command_capture_files import write_capture_directory
+from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
+
+if TYPE_CHECKING:
+    from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 _TEST_CMD = 'uv run pytest tests/ -q'
 _LINT_CMD = 'uv run ruff check src/'
@@ -301,6 +309,17 @@ def _entry(summary, label):
     return next(c for c in summary['commands'] if c['label'] == label)
 
 
+def _assert_the_queue_is_not_command_time(test: dict, result: VerifyResult) -> None:
+    """The command clock runs inside the slot hold: ``held_secs - flock_wait_secs``
+    is slot_taken -> released on one monotonic clock, so the queue lies outside it."""
+    assert result.admission_legs is not None, 'the gated test leg recorded no admission'
+    (leg,) = result.admission_legs
+    assert test['slot_wait_secs'] >= _HELD_SECS - 0.05
+    assert test['duration_secs'] <= leg.held_secs - leg.flock_wait_secs, (
+        'queueing for a slot is not command time'
+    )
+
+
 @pytest.mark.real_verify_admission
 class TestTheSlotWaitIsRecorded:
     """How long a leg queued for an admission slot, beside how long it ran.
@@ -318,13 +337,33 @@ class TestTheSlotWaitIsRecorded:
         self, tmp_path,
     ):
         with _another_verify_holds_the_slot(tmp_path):
-            await _run_task_verification(tmp_path, config_overrides=_admitting(tmp_path))
+            result = await _run_task_verification(
+                tmp_path, config_overrides=_admitting(tmp_path),
+            )
+
+        _assert_the_queue_is_not_command_time(
+            _entry(_read_worktree_summary(tmp_path), 'test'), result,
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_leg_clock_covers_its_command_inside_the_slot(self, tmp_path):
+        command_secs: list[float] = []
+
+        async def timed_pytest(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+            began = time.monotonic()
+            if 'pytest' in cmd:
+                command_secs.append(time.monotonic() - began)
+            return 0, 'ok', False
+
+        with _another_verify_holds_the_slot(tmp_path):
+            result = await _run_task_verification(
+                tmp_path, run_cmd=timed_pytest, config_overrides=_admitting(tmp_path),
+            )
 
         test = _entry(_read_worktree_summary(tmp_path), 'test')
-        assert test['slot_wait_secs'] >= _HELD_SECS - 0.05
-        assert test['duration_secs'] < test['slot_wait_secs'], (
-            'queueing for a slot is not command time'
-        )
+        (ran,) = command_secs
+        assert test['duration_secs'] >= ran
+        _assert_the_queue_is_not_command_time(test, result)
 
     @pytest.mark.asyncio
     async def test_the_lint_leg_competes_for_no_slot(self, tmp_path):
@@ -507,15 +546,22 @@ class TestTaskLegsArchiveAJunitReport:
         assert result.failing_test_ids is None
 
     @pytest.mark.asyncio
-    async def test_no_archive_destination_means_no_report_at_all(self, tmp_path):
-        """No destination, no writer: the main probe and review checkpoints stay
-        byte-identical."""
-        fake = _JunitWritingPytest()
-        await self._run(tmp_path, fake, archive_root=None)
+    async def test_no_archive_destination_still_writes_and_lists_the_report_but_archives_nothing(
+        self, tmp_path,
+    ):
+        """A runner has no archive: its report is listed for the timings it ships (task 11794).
 
-        assert '--junitxml' not in fake.command_for('pytest')
+        The main probe (merge role) and review checkpoints (no ``.task/``) still
+        write none: the cost plan needs a task role, an attempt, a task and ``.task/``.
+        """
+        fake = _JunitWritingPytest()
+        result = await self._run(tmp_path, fake, archive_root=None)
+
+        target = _junit_target(fake.command_for('pytest'))
+        assert target is not None
+        assert target.is_relative_to((tmp_path / '.task').resolve())
+        assert [report.path for report in result.junit_reports] == [target]
         assert not (tmp_path / 'archive').exists()
-        assert not list((tmp_path / '.task' / 'verify').glob('*.junit.xml'))
 
     @pytest.mark.asyncio
     async def test_a_retry_killed_before_writing_archives_nothing(self, tmp_path):
@@ -665,17 +711,7 @@ class TestASegmentedLegCarriesOneRecordPerSegment:
             _assert_iso_ordered(record)
 
     @virtual_clock_test
-    async def test_a_segment_that_never_ran_has_no_record(self, tmp_path, monkeypatch):
-        import asyncio
-
-        from orchestrator.pytest_temp_root import PytestTempRoot
-
-        @contextlib.asynccontextmanager
-        async def default_temp_root():
-            yield PytestTempRoot(None)
-
-        # The real root is allocated and removed on a thread, which the virtual clock refuses.
-        monkeypatch.setattr('orchestrator.verify.private_pytest_temp_root', default_temp_root)
+    async def test_a_segment_that_never_ran_has_no_record(self, tmp_path):
         capturing = _capturing()
 
         async def first_segment_spends_the_budget(cmd, cwd, timeout, *args, **kwargs):
@@ -684,7 +720,8 @@ class TestASegmentedLegCarriesOneRecordPerSegment:
                 await asyncio.sleep(1.5)
             return outcome
 
-        test = await self._run(tmp_path, first_segment_spends_the_budget, timeout_secs=1)
+        with virtual_clock_leg_io():
+            test = await self._run(tmp_path, first_segment_spends_the_budget, timeout_secs=1)
 
         first, second = test['segments']
         assert first['resources']['capture'] == 'exit'

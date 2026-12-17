@@ -28,9 +28,8 @@ from shared.quality_series.landings import (
     recorded_landing_keys,
     recorded_landings,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 @pytest.fixture(scope='module')
@@ -516,4 +515,32 @@ class TestRecordedLandingInstants:
         db.event(at_hour(1.0), 'train_merged', '801', {'train_id': 'train-z', 'verdict': 'other'})
 
         with pytest.raises(UnrecognisedTrainEvent):
+            recorded_landing_instants(db.conn, after=at_hour(0.0), until=at_hour(2.0))
+
+
+class TestReadsGoThroughTheReadModel:
+    """The landing readers run their runs.db reads through runs_read's run_query (C5, INV-8)."""
+
+    @pytest.fixture
+    def db(self, tmp_path: Path) -> RunsDbBuilder:
+        builder = RunsDbBuilder(tmp_path / 'not-a-repo' / 'runs.db')
+        builder.merge_done(at_hour(1.0), '901', 'a' * 40)
+        return builder
+
+    async def test_recorded_landing_keys_refuses_the_event_loop_thread(
+        self, db: RunsDbBuilder
+    ) -> None:
+        with pytest.raises(RuntimeError, match='INV-8'):
+            recorded_landing_keys(db.conn, recorded_after=None)
+
+    async def test_recorded_landings_refuses_the_event_loop_thread(
+        self, db: RunsDbBuilder
+    ) -> None:
+        with pytest.raises(RuntimeError, match='INV-8'):
+            recorded_landings(db.conn)
+
+    async def test_recorded_landing_instants_refuses_the_event_loop_thread(
+        self, db: RunsDbBuilder
+    ) -> None:
+        with pytest.raises(RuntimeError, match='INV-8'):
             recorded_landing_instants(db.conn, after=at_hour(0.0), until=at_hour(2.0))

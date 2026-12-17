@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
@@ -142,6 +143,10 @@ DISALLOW_MEMORY_WRITES = [
     # Stage 1's ADVERTISEMENT of the op in the stage prompts is separate work;
     # this is the safety classification, which belongs with the tool.
     'mcp__fused-memory__ensure_entity_node',
+    # split_entity (task 3010) mints a node through ensure_entity_node's gate and
+    # moves edges onto it, so the ensure_entity_node rationale above applies:
+    # denied in Stage 3, kept for Stage 1 and the curator.
+    'mcp__fused-memory__split_entity',
 ]
 
 # Recon-report tools that perform DURABLE writes (disallowed outside Stage 2).
@@ -196,6 +201,8 @@ DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES = [
     'mcp__fused-memory__clear_task_priority_override',
     'mcp__fused-memory__reorder_pin_queue',
     'mcp__fused-memory__request_park_eviction',
+    # The operator's legacy-restamp migration seam, never a reconciliation write.
+    'mcp__fused-memory__stamp_legacy_cancel_reason',
 ]
 
 # Consolidation PROPOSALS (disallowed in Stage 2 and Stage 3 — task 5239, PRD
@@ -330,6 +337,12 @@ DISALLOW_ESCALATION_MERGE_LANE_CONTROL = [
     'mcp__escalation__merge_relane',
 ]
 
+# Operator workflow eviction (disallowed in every stage — task 5153): reconciliation
+# must never mutate a live in-progress task, the rule task_transitions.TRANSITIONS[RECONCILIATION] mirrors.
+DISALLOW_ESCALATION_WORKFLOW_CONTROL = [
+    'mcp__escalation__evict_workflow',
+]
+
 # Per-stage disallowed lists
 STAGE1_DISALLOWED = (
     DISALLOW_TASK_WRITES
@@ -340,12 +353,13 @@ STAGE1_DISALLOWED = (
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
 # the proposal tool; built-ins, the escalation reads, the orchestrator runtime
-# snapshot read, operator merge-lane control, the fused-memory control-plane
+# snapshot read, operator merge-lane control, operator workflow eviction, the fused-memory control-plane
 # mutators and the defect-record writers are blocked too.
 STAGE2_DISALLOWED = (
     DISALLOW_CONSOLIDATION_OP
@@ -355,6 +369,7 @@ STAGE2_DISALLOWED = (
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_BUILTIN
 )
 STAGE3_DISALLOWED = (
@@ -368,6 +383,7 @@ STAGE3_DISALLOWED = (
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
 )
@@ -650,7 +666,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``CLAUDE_CONFIG_DIR`` is absolute whatever the caller passes.
 
     THIS DOCSTRING IS THE CANONICAL STATEMENT of that deployment story. The other
-    sites that depend on it — ``journal.py::ReconciliationJournal.__init__``,
+    sites that depend on it — ``recon_state/journal.py::ReconciliationJournal.__init__``,
     ``config/schema.py``'s ``sandbox_recon_writable_extras`` comment,
     ``sandbox_guard.py``'s module docstring, and the two test modules — state
     only their LOCAL invariant and cite back here, so a change to the deployment
@@ -678,7 +694,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``data_dir`` is used AS GIVEN rather than re-wrapped in ``Path(...)``, which
     honours the annotation instead of widening it to "anything os.PathLike".
     Both production construction sites already pass a real ``Path``
-    (``fused-memory/src/fused_memory/server/main.py::resolve_data_dir`` returns
+    (``fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`` returns
     one, and ``fused-memory/scripts/repair_recon_citation.py`` builds
     ``Path(config.reconciliation.data_dir)`` before handing it to
     ``ReconciliationJournal``), so the wrap would buy nothing there — while
@@ -850,9 +866,12 @@ def gc_run_config_dir(
     DISABLED branch (``recon_archive_root`` returned None) and keeps the plain
     rmtree. The keyword is required so every caller states which it means.
 
-    SYNCHRONOUS by contract and never raises: callers must not wrap it in
-    ``asyncio.to_thread``, since an ``await`` is a cancellation point and a
-    SIGTERM-driven teardown is exactly what would then skip it.
+    Synchronous and never raises. A coroutine reaches it only through
+    ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
+    holds a cancellation until it finishes; a bare ``asyncio.to_thread``
+    would abandon or drop it, and a SIGTERM-driven teardown is exactly what
+    cancels it. It touches only this run's config dir, so its duration grows
+    with that run's transcripts.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:
@@ -972,7 +991,8 @@ async def run_stage_via_cli(
                 'or set reconciliation.sandbox_recon_agents=false.',
             )
         try:
-            sandbox_wrap = resolve_recon_sandbox_wrap(
+            sandbox_wrap = await asyncio.to_thread(
+                resolve_recon_sandbox_wrap,
                 effective_cwd,
                 writable_extras,
                 # Hand the dir back to the guard so the grant above is VERIFIED,

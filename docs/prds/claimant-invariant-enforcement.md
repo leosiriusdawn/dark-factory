@@ -328,7 +328,9 @@ requirements, each from a first-hand finding:
    window already exist (`task_ground_truth.py:274`, `harness.py:248`,
    `dashboard/data/tasks.py:283`, `live_workflow_detector.py:270`, `artifacts.py:1339` as `600.0`),
    and this PRD's own authoring measurement used a sixth value (300 s). ζ imports α's exported
-   `DEFAULT_CLAIMANT_HEARTBEAT_TTL` (INV-5 `no-lockstep-duplication`).
+   `DEFAULT_CLAIMANT_HEARTBEAT_TTL` (INV-5 `no-lockstep-duplication`). Since task 10941 that
+   constant and the dispatch gate's TTL both derive from one rule,
+   `shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS`.
 3. **Structured output.** `--json` emits a machine-readable census
    (`{status, tier, task_id, claimant_run_id, heartbeat_at, measured_at}` per row plus totals)
    alongside the human print, per the house pattern at
@@ -469,13 +471,27 @@ systematically-false one, because it yields a flaky, hard-to-reproduce signal in
 reason about. The narrow form is true by construction; the wide form cannot be made true.
 
 Stopping the loop after a terminal write is still worthwhile **as hygiene of the heartbeat loop**
-(it stops writing freshness for a claim that no longer exists) and is filed separately. Note the
+(it stops writing freshness for a claim that no longer exists). It landed in task 4667:
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._claimant_heartbeat_loop` returns at its
+first tick after the workflow enters DONE, a state every path reaches only once the done row is
+confirmed, whether written by the workflow or observed from another writer (eval mode, which
+writes no row, aside). Note the
 placement: **after a confirmed-successful terminal write, never before it.** Stopping ahead of the
 write means a *failed* write leaves a live workflow holding a claim nobody is refreshing — it ages
 past the TTL, the reconcile sweep classifies the row stranded, and dispatch can re-enter a live
 worktree. That is precisely the hazard D2 exists to prevent, traded for cosmetic tidiness. (An
 earlier revision of this paragraph prescribed "ahead of the terminal write"; that prescription was
 wrong and is withdrawn.)
+
+*2026-12-09, task 10941:* the per-workflow loop is gone, and with it task 4667's stop after a
+confirmed DONE. `orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease` now refreshes the
+heartbeat of every task the orchestrator process holds, from one loop per process, writing
+`heartbeat_at` only. It keeps beating a done row while the workflow that wrote it still owns the
+task. Once no workflow owns it, the lease stops beating a terminal row. A `(NULL, timestamp)` residue
+after a done write therefore lasts until the hold ends and the lease clears the row. The hold ends at
+slot release, when the cancel grace lapses, or when the merge request leaves flight. A beat already
+in flight when that clear is issued can land after it and leave the residue for good. Neither
+residue touches C4-E1's claimant-only form.
 
 It ships as an **executable predicate, not prose**: α exports
 `violates_terminal_claimant_invariant(task)` from `shared/src/shared/task_claimant.py`, and β's

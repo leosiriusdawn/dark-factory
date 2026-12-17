@@ -52,9 +52,8 @@ from shared.delivered_check_polarity import (
     lint_delivered_checks,
     polarity_error,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # TestBuildGrepArgv (task 3500 — step-1 RED / step-2 GREEN)
@@ -552,6 +551,126 @@ class TestLintFailsOpenOnInfrastructure:
         )
 
         assert [f.severity for f in findings] == ['errored']
+
+
+# ---------------------------------------------------------------------------
+# TestDescriptorFaultIsRejected (task 6035 — step-1 RED / step-2 GREEN)
+# ---------------------------------------------------------------------------
+
+
+class TestDescriptorFaultIsRejected:
+    """Once the gate ref resolves, git refusing a check blames the DESCRIPTOR.
+
+    The lint resolves ``main`` to a commit before judging any check, so a
+    git error at that commit cannot be the infrastructure: it is an ERE git
+    cannot compile, or a pathspec outside the repository or with bad magic.
+    The runtime gate reads the same descriptor as ERRORED forever and holds
+    its dependent, so the lint rejects it. Measured on git 2.43: each case
+    below exits 128.
+    """
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            pytest.param(_grep_check(pattern='foo('), id='unmatched-paren'),
+            pytest.param(_grep_check(pattern='a{1,99999}'), id='regex-too-big'),
+            pytest.param(_grep_check(paths=['/etc/passwd']), id='absolute-path'),
+            pytest.param(_grep_check(paths=['../outside']), id='outside-repo'),
+            pytest.param(
+                _grep_check(paths=[':(bogus)src/producer.py']), id='bad-pathspec-magic'
+            ),
+            pytest.param(
+                {
+                    'name': 'cap',
+                    'kind': 'path',
+                    'expect': 'present',
+                    'paths': [':(bogus)src/producer.py'],
+                },
+                id='path-kind-bad-pathspec-magic',
+            ),
+        ],
+    )
+    def test_git_refusing_the_descriptor_at_a_resolved_ref_is_a_reject(
+        self, authoring_repo, check
+    ):
+        findings = lint_delivered_checks(
+            [check], files=['src/producer.py'], repo_root=authoring_repo
+        )
+
+        assert [(f.check_name, f.severity, f.code) for f in findings] == [
+            ('cap', 'reject', 'unevaluable_descriptor')
+        ]
+
+    def test_the_reject_carries_gits_own_error_and_says_what_failed(
+        self, authoring_repo
+    ):
+        [finding] = lint_delivered_checks(
+            [_grep_check(name='bad-ere', pattern='foo(')],
+            files=['src/producer.py'],
+            repo_root=authoring_repo,
+        )
+
+        assert any('Unmatched' in line for line in finding.detail)
+        assert 'bad-ere' in finding.message
+        assert 'resolved' in finding.message
+        assert 'refused the descriptor' in finding.message
+
+    def test_the_reject_enters_the_violation_payload(self, authoring_repo):
+        findings = lint_delivered_checks(
+            [_grep_check(name='bad-ere', pattern='foo(')],
+            files=['src/producer.py'],
+            repo_root=authoring_repo,
+        )
+
+        payload = polarity_error(findings, task_id='6035')
+
+        assert [(c['name'], c['code']) for c in payload['checks']] == [
+            ('bad-ere', 'unevaluable_descriptor')
+        ]
+
+    def test_a_non_repo_root_stays_unevaluable(self, tmp_path):
+        not_a_repo = tmp_path / 'not-a-repo'
+        not_a_repo.mkdir()
+
+        findings = lint_delivered_checks(
+            [_grep_check(pattern='foo(')], files=[], repo_root=not_a_repo
+        )
+
+        assert [(f.severity, f.code) for f in findings] == [('errored', 'unevaluable')]
+
+    def test_an_unresolvable_gate_ref_stays_unevaluable(self, tmp_path):
+        root = tmp_path / 'repo'
+        root.mkdir()
+        subprocess.run(
+            ['git', 'init', '-q', '-b', 'trunk', str(root)], check=True, capture_output=True
+        )
+        run_git(root, 'config', 'user.email', 'polarity-test@example.com')
+        run_git(root, 'config', 'user.name', 'Polarity Test')
+        (root / 'src').mkdir()
+        (root / 'src' / 'producer.py').write_text('def existing_symbol():\n    return 1\n')
+        commit_all(root, 'seed on trunk')
+
+        findings = lint_delivered_checks(
+            [_grep_check(pattern='foo(')], files=[], repo_root=root
+        )
+
+        assert [(f.severity, f.code) for f in findings] == [('errored', 'unevaluable')]
+
+    def test_a_value_no_argv_can_carry_stays_unevaluable(self, authoring_repo):
+        """A NUL byte is refused before git runs, so git never judged it."""
+        findings = lint_delivered_checks(
+            [_grep_check(pattern='foo\x00(')], files=[], repo_root=authoring_repo
+        )
+
+        assert [(f.severity, f.code) for f in findings] == [('errored', 'unevaluable')]
+
+    def test_the_public_evaluator_still_reports_errored(self, authoring_repo):
+        """The runtime gate's verdict vocabulary is unchanged (PARITY CONTRACT)."""
+        outcome = evaluate_grep_at_tree(
+            'foo(', [], expect='present', repo_root=authoring_repo, ref='main'
+        )
+
+        assert outcome is CheckOutcome.ERRORED
 
 
 # ---------------------------------------------------------------------------

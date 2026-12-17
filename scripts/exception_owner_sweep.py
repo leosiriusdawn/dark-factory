@@ -39,7 +39,6 @@ import datetime
 import enum
 import functools
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -52,9 +51,10 @@ try:
     import _checkout as _checkout
     import exception_owner_liveness as liveness
     import exception_register
+    import mcp_servers
     from _task_db_scan import UNREADABLE_STORE_ERRORS, tasks_db_path
-    from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
     from inline_suppressions import BASELINE_PATH
+    from mcp_servers import ToolCall
     from shared.governed_exceptions import (
         MalformedDisposition,
         TaskRef,
@@ -62,8 +62,6 @@ try:
         owner_from_record,
         owner_record,
     )
-    from shared.mcp_post import mcp_server_base
-    from shared.mcp_session import SyncMcpSession
     from shared.project_layout import default_project_root
     from shared.safe_io import atomic_write_text
     from shared.task_statuses import OwnerLiveness
@@ -377,9 +375,6 @@ OVERFLOW_KEY = FindingKey(FindingKind.OVERFLOW)
 # ---------------------------------------------------------------------------
 # Ports: every store and MCP interaction is one call carrying what it needs.
 
-ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
-"""One MCP tool call: tool name and arguments in, the unwrapped result out."""
-
 AGENT_ROLE = 'exception-owner-sweep'
 
 REPORT_COMMAND = 'uv run --project shared python scripts/exception_register.py --report'
@@ -457,29 +452,44 @@ def _carriers(ports: Ports, field: str) -> tuple[liveness.TaskRow, ...]:
     return _from_store(ports.db, lambda: liveness.read_tasks_carrying(ports.db, field))
 
 
-def _result_strings(answer: Mapping[str, object], tool: str, field: str) -> frozenset[str]:
+def _result_strings(
+    answer: Mapping[str, object], tool: str, field: str, *, nullable: bool = False
+) -> frozenset[str]:
     """Every record's str *field* in an escalation read's ``{'result': [...]}`` answer.
 
-    A record without one means the server's compact projection changed shape;
-    dropping it would read as an empty queue or history, so it is a failure.
+    A record lacking *field*, or holding a non-str value there, means the
+    server's compact projection changed shape; dropping it would read as an
+    empty queue or history, so it is a failure.  Under *nullable*, a record
+    whose *field* is null is skipped.
     """
     records = answer.get('result')
     if not isinstance(records, list):
         raise SweepFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}, not a result list')
+    expected = 'str or null' if nullable else 'str'
     values = []
     for record in records:
-        value = record.get(field) if isinstance(record, dict) else None
+        present = isinstance(record, dict) and field in record
+        value = record[field] if present else None
+        if present and value is None and nullable:
+            continue
         if not isinstance(value, str):
-            raise SweepFailure(FailureStage.ESCALATION, f'{tool} answered a record with no str `{field}`: {record!r}')
+            raise SweepFailure(
+                FailureStage.ESCALATION, f'{tool} answered a record with no {expected} `{field}`: {record!r}'
+            )
         values.append(value)
     return frozenset(values)
 
 
 def pending_escalation_ids(escalation: ToolCall) -> frozenset[str]:
-    """The ``task_id`` of every pending escalation: one ``get_pending_escalations`` call."""
+    """The ``task_id`` of every pending escalation filed about a task: one ``get_pending_escalations`` call.
+
+    A null ``task_id`` belongs to a record about no task, such as fused-memory's
+    reconciliation-backlog family, which task 9322 keeps null.  It holds no
+    finding's slot.
+    """
     tool = 'get_pending_escalations'
     answer = _call(escalation, FailureStage.ESCALATION, tool, {'compact': True})
-    return _result_strings(answer, tool, 'task_id')
+    return _result_strings(answer, tool, 'task_id', nullable=True)
 
 
 def escalation_ids_filed_under(escalation: ToolCall, key: FindingKey) -> frozenset[str]:
@@ -1274,37 +1284,30 @@ def run(
 # ---------------------------------------------------------------------------
 # Ports over the real servers, and the CLI.
 
-FUSED_MEMORY_URL_ENV = 'FUSED_MEMORY_MCP_URL'
-
 ESCALATION_TIMEOUT_SECS = 30
 
 
 def escalation_url(project_root: Path) -> str:
     """The escalation server's MCP URL from *project_root*'s orchestrator config, or a CONFIG failure."""
-    config = DashboardConfig(project_root=project_root)
-    url = config.escalation_urls.get(config.project_root.name)
-    if url is None:
-        raise SweepFailure(
-            FailureStage.CONFIG, f'{config.project_root} configures no escalation server (escalation.port)'
-        )
-    return url
-
-
-def _call_tool(base_url: str, tool: str, arguments: dict[str, object], *, timeout: float) -> dict:
-    with SyncMcpSession(base_url, client_name='exception-owner-sweep', timeout=timeout) as session:
-        return session.call_tool(tool, arguments)
+    try:
+        return mcp_servers.escalation_url(project_root)
+    except mcp_servers.EscalationUnconfigured as exc:
+        raise SweepFailure(FailureStage.CONFIG, str(exc)) from exc
 
 
 def build_ports(project_root: Path, *, fused_memory_url: str | None, escalation_mcp_url: str | None) -> Ports:
     """Both MCP servers over the real transport; a URL left None takes its default."""
-    fused_memory = fused_memory_url or os.environ.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
     return Ports(
         project_root=project_root,
         db=tasks_db_path(project_root),
-        fused_memory=functools.partial(_call_tool, fused_memory, timeout=SUBMIT_RESOLVE_WAIT_SECS + 15),
-        escalation=functools.partial(
-            _call_tool,
-            mcp_server_base(escalation_mcp_url or escalation_url(project_root)),
+        fused_memory=mcp_servers.tool_call(
+            mcp_servers.fused_memory_url(override=fused_memory_url),
+            client_name='exception-owner-sweep',
+            timeout=SUBMIT_RESOLVE_WAIT_SECS + 15,
+        ),
+        escalation=mcp_servers.tool_call(
+            escalation_mcp_url or escalation_url(project_root),
+            client_name='exception-owner-sweep',
             timeout=ESCALATION_TIMEOUT_SECS,
         ),
     )
@@ -1331,11 +1334,7 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="the main checkout whose tasks.db and stamp are used (default: this checkout's main checkout)",
     )
-    parser.add_argument(
-        '--fused-memory-url',
-        default=None,
-        help=f'fused-memory base URL (default: ${FUSED_MEMORY_URL_ENV} or {DEFAULT_FUSED_MEMORY_URLS[0]})',
-    )
+    mcp_servers.add_fused_memory_url_argument(parser)
     parser.add_argument(
         '--escalation-url',
         default=None,

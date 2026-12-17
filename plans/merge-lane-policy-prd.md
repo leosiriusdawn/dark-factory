@@ -43,8 +43,8 @@ What an operator sees when this PRD lands:
 6. `merge_verify.chain_items > 1` appears on ordinary dispatches, including the head, with
    `chain_depth_reason` naming the pass-rate estimate that chose the depth; a tip failure is followed by a
    half-chain verify, not a full-depth retry.
-7. A direct commit to main that would turn a whole-tree guard or a module's type check red is refused by
-   `hooks/project-checks` before it lands; a main-tip sweep red of the `type_error` class arms the 7921 hold.
+7. A direct commit to main that would turn a whole-tree guard on the screen list (`scripts/merge_screen.yaml`)
+   or a module's type check red is refused by `hooks/project-checks` before it lands; a main-tip sweep red of the `type_error` class arms the 7921 hold.
 
 ## 2. Background and premise validity (G6)
 
@@ -113,6 +113,64 @@ real main. Its three recorded grounds and how this PRD answers them:
    `plans/two-layer-merge-queue-prd.md` §5.3 is amended by this PRD's companion correction (leaf β) to point
    here; the five in-code cross-references follow.
 
+*Amended 2026-11-24, Leo's ruling 2026-11-20 (task 11002).* A verify dispatched while another verify is in
+flight is built on the live in-flight tip, not on main.
+1. *Live tip* now means the NEWEST LIVE frontier entry. That replaces the bullet above, whose
+   `worker.py::frozen_prefix_tip(main)` task 10851 had made the merger's tip.
+   - `merge_lane/remerge_base.py::choose_remerge_base` walks the verify frontier newest to oldest. It takes the
+     first entry that meets all four conditions: it is not dead, it is not vacated, its verify is alive, and
+     nothing at or below it is vacated or chain-broken.
+   - When no entry is live, the re-merge falls to main. The recorded reason is the newest refused entry's.
+   - The merger's fresh-dequeue offer (task 10851, `speculation_controller.py::fresh_dequeue_offer`) and its
+     D2 re-anchor hook read the same tip, through `worker.py::SpeculativeMergeWorker._newest_live_tip`.
+2. *The dispatch-time rule.* An item whose tree does not contain the live tip is re-merged onto it before its
+   verify starts.
+   - "Contains" is decided by `remerge_base.py::tree_contains` over the recorded bases, until
+     `InflightEntry.tree` (task 11048) lands.
+   - `remerge_base.py::dispatch_anchor` is the policy, and `verify_dispatch.py::VerifyDispatcher` applies it
+     after INV-3 and before Mechanism 2.
+   - The bound: at most two re-merges per dispatch attempt, made only after a free host was seen. The second
+     is only for a re-merge's replacement whose base died, or whose anchor moved, during the first. The
+     replacement is re-checked once, against INV-3 and the stacking rule only, never Mechanism 2 (task 12567,
+     `verify_dispatch.py::VerifyDispatcher._remerge_stale`). A merger holding the original build's commit
+     (D2) is re-pointed once, at the final replacement, so it never stacks on a replacement the re-check
+     discards; when a re-merge raises, it is told the original commit is dead.
+   - *Pending* (task 12569). While the live tip's owner is still building its planned chain (task 7824),
+     its successor base is provisional: `remerge_base.py::undecided_build` is set, and
+     `remerge_base.py::dispatch_anchor` answers `tip_pending`. Refusals and the permit rule are applied
+     first, so an item that cannot stack never waits.
+     - `verify_dispatch.py::VerifyDispatcher.dispatch` then parks the item as `AnchorPending`, before INV-3,
+       the restack, Mechanism 2 and any lease: no lease, no re-merge, no discard row, permit kept. An item
+       already built on the owner's provisional own commit waits too; that was task 12568's residual.
+     - The item is re-dispatched when the build decides, built or degraded, or when the owner's verify ends
+       first (`InflightEntry.successor_base_decided`). `worker.py::SpeculativeMergeWorker._await_head_verify_or_refill`
+       wakes on that decision; its poll slice stays as the backstop.
+     - Recovery claims (`remerge_base.py::claim_remerge_base`) do not wait; their replacements wait at their
+       own dispatch.
+   - With no free permit the item verifies as built, and its `merge_verify` row carries
+     `anchor_reason: no_permit`. The verifier never blocks on a permit. Every `merge_verify` row names the
+     base decision it ran under (`merge_verify_facts.py::MergeVerifyDispatchFacts.anchor_reason`).
+   - A train never meets the rule, so it never pays a second merge. `worker.py::_do_train_merge` rebases,
+     merges, verifies and lands it inside the merger, once its predecessor has advanced
+     (`_await_unadvanced_predecessor`). The verifier receives only the train's decided outcome, which
+     `VerifyDispatcher.dispatch` passes through before any re-merge
+     (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`). The fresh-dequeue offer skips a train
+     for the same reason.
+3. *The §5.3 verify-base detector* (`verify_base_detector.py::detect_verify_base_divergence`) accepts the
+   newest live tip as well as the frozen-prefix tip. A deliberate walk-back past a verify-dead newer entry is
+   therefore not a divergence. The frozen-prefix tip is still the recorded expected tip, so an item already
+   stacked on a red but unfinalized newer entry is not alarmed on either.
+4. *The cascade and gate successors.*
+   - The head-failure cascade parks its dead-chained followers with their permits. They re-anchor at their
+     own dispatch, in order, so the second follower stacks on the first follower's replacement
+     (`worker.py::SpeculativeMergeWorker._repark_torn_down_successor`).
+   - A successor of a gate-rebased head is re-anchored on the rebased head at its own dispatch. It is
+     stacked on the head's superseded commit, which the gate records dead (`gate_rebased`), so it is parked
+     dead-chained. Only a successor that is not dead-chained is re-merged at once onto main. The
+     dispatch-time rule then re-anchors that successor.
+5. *One policy.* The base choice is one policy, `choose_remerge_base`. A later deliberate main-based verify
+   (task 11058) is added there as a new named `RemergeReason`, not as an exception elsewhere.
+
 **D2. The merger is re-anchored too.** `SpeculationController.on_base_invalidated(dead_sha, live_tip)` is
 called from every site that records a base dead (`_record_dead_base`, `_record_item_commit_dead`) so
 `spec_base`/`pending_spec_base` are re-pointed at the live tip (or cleared). This covers the ≤ 2 items the
@@ -157,6 +215,24 @@ gives. A chain verify that raises marks its owner the same way, and a gate-rebas
 marks its own task. `_chain_halving_state`, `select_chain_depth` and `next_halving_state` are retired. (D6 as
 first ruled, a suspect list searched by halving, never landed.)
 
+Amended 2026-12-10, task 11051 (plans/merge-pool-batches-prd.md task rho, L5/L9/D13): the un-chained mark is
+replaced by 'alone' in `orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState`, keyed by request
+and restored at start from `merge_batch_state` rows. Members of a red batch that were new verify alone as one
+red set, members that were cleared become new; when one of a red set is blocked on its own red verify the
+others are new requests again. A raised batch verify sends its owner alone and a gate-rebased head (D3) goes
+alone, both until they leave the lane. Task 11047's file-backed set is removed.
+
+Amended 2026-12-11, task 11052 (plans/merge-pool-batches-prd.md task sigma2, L1/L3/L5): a red batch whose
+failing checks are readable and whose root is known is scanned for its culprit
+(`orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue`); its members wait in scan, hidden from every
+pick, until the scan ends. A member whose own tree fails a check twice where the root and base pass it is blocked
+with that run's report, with no verify of its own (`orchestrator/src/orchestrator/merge_lane/conviction.py`). The
+members the scan clears ride later batches as cleared. When the root or the base fails a check, every member is
+released as new: it rides a later batch, and goes alone only when a second scan releases it
+(plans/merge-pool-batches-prd.md section 7 rows 11-13). What the scan cannot settle (no root, a blocker, a full
+scan queue, a control that reports an error, a scan that dies, a scan still waiting when `scan: off` is applied)
+takes the task 11051 fallback above: its members verify alone. dark_factory runs `merge_evidence.scan: auto`.
+
 **D7. Depth from a rolling pass-rate estimate, no fixed cap.** p̂ = per-item pass estimate from the last 30
 tip verdicts of the rounds the policy sized, p̂ = pass_rate^(1/mean k). A round the policy did not size (a
 marked task's verify alone, a dispatch that may not chain, the kill switch) is not counted, by the live fold
@@ -200,6 +276,14 @@ p. Each row now sits at the pass rate where its depth starts to cost less than t
 `orchestrator/tests/test_config_merge_deep.py` derives the thresholds from the formula, so a row cannot
 drift from it unnoticed.
 
+Amended 2026-12-13, task 11055 (plans/merge-pool-batches-prd.md task beta2, L2/L5): the depth table
+(`merge_deep.depth_table`) and its pass-estimate window, with the start-up seed, are removed. The cost rule of
+that PRD's 6.5 (`orchestrator/src/orchestrator/merge_lane/batch_rule.py::plan_members`) sizes and fills each
+batch, from fitted defect rates within the `merge_evidence` caps; with every member of a red batch verifying alone
+it gives this table (its invariant B1, pinned in `orchestrator/tests/test_merge_lane_batch_rule.py`, which carries
+the table above as data). `chain_cap` stays the kill switch. `chain_depth_reason` keeps its keys: `basis`
+`cost_rule`, `pass_estimate` 1 − the defect rate, `row` null.
+
 **D8. Direct commits meet the merge gate's checks before they land.** `hooks/project-checks` (main-only
 tier) gains two legs: (a) for every staged file, the per-module `lint_command` and `type_check` of the module
 the file maps to, taken from the same registry the merge gate reads
@@ -207,11 +291,41 @@ the file maps to, taken from the same registry the merge gate reads
 exactly as the gate would (this closes the 11-02 class: `PYRIGHT_PACKAGES` is retired in favour of the
 registry, and `tests/scripts/test_hook_pyright_packages_drift.py` pins the new derivation); (b) for a staged
 file under `plans/`, `docs/`, `review/`, or any `*.yaml`/`*.json`/`*.md` outside a package, the whole-tree
-screen list from `scripts/merge_screen.yaml` (the pre-verify screen PRD's fast seven, Leo 2026-10-29). If
-that manifest does not yet exist when leaf η lands, η creates it in the shape `merge-pre-verify-screen-prd.md`
-§3 decision 3 specifies and 7919 consumes it (seam owner: this PRD creates, 7919 consumes; recorded in §5).
-Cost bound: ≤ 45 s per direct commit (the fast seven measure 9.8 s warm / 44.7 s cold; a module pyright is
-seconds). `--no-verify` remains possible; `hooks/reference-transaction` is unchanged.
+screen list from `scripts/merge_screen.yaml` (originally the pre-verify screen PRD's fast seven, Leo
+2026-10-29). If that manifest does not yet exist when leaf η lands, η creates it in the shape
+`merge-pre-verify-screen-prd.md` §3 decision 3 specifies and 7919 consumes it (seam owner: this PRD creates,
+7919 consumes; recorded in §5).
+The screen leg does not read capability manifests, so the hook does not catch the E5 class (a capability
+manifest naming a missing script): the merge gate catches it on a landing through the queue, and a red-main fix
+that stages one lands unchecked (see the amendment below).
+Cost per direct commit: the hook runs its units in parallel, at most `hooks/project-checks::GATE_SLOTS` at once,
+so a commit costs about as long as the slowest units it runs; there is no fixed bound. Leg (a) runs each
+registered `type_check_command` verbatim, not scoped to the staged files, so one module pyright costs 27–240 s:
+`scripts/` about 27–83 s (`scripts/orchestrator.yaml::type_check_command` measures 27.61 s, 33.15 s and 83.1 s),
+shared about 65 s, and orchestrator about 240 s. `shared/orchestrator.yaml::type_check_command` measures
+orchestrator's pyright at 240 s unthreaded and 118 s with `--threads 8`, but
+`orchestrator/orchestrator.yaml::type_check_command` passes no `--threads`, so the hook pays the 240 s arm. The
+worst case is a staged `.py` under `shared/` or `escalation/`, or a repo-root module other than `conftest.py`: it
+runs the type check of every registered module, so such a commit can take well over 240 s. Leg (b) costs
+9.8 s warm / 44.7 s cold for docs-shaped files, measured when the list held the fast seven
+(`plans/merge-pre-verify-screen-prd.md` §3 decision 4). What a commit costs for each kind of staged file, the
+task 12714 reader units included, lives in `OPERATIONS.md` §9 "Working in the main checkout". The hook prints
+each unit it runs and the elapsed time; it asserts no timing bound. `--no-verify` remains possible;
+`hooks/reference-transaction` is unchanged.
+
+*Amended 2026-12-17, Leo's ruling 2026-11-22 (esc-8545-2, L2 item 657, option C; task 8545).* D8 first stated a
+cost bound of ≤ 45 s per direct commit, on the premise that a module pyright takes seconds. That bound was false for the
+module type legs, which take tens of seconds to minutes. The measured cost above is accepted, and the hook keeps
+running each module's `type_check_command` verbatim rather than a cheaper form scoped to the staged files.
+The same ruling leaves `scripts/merge_screen.yaml` as it is: no `TestCheckedInScriptCheckTargets` node ids and no
+hook-only list are added. Since task 8260 docs reach main through the merge queue (a direct commit is for a
+red-main fix only), and the merge gate runs
+`tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInScriptCheckTargets` on every landing
+that carries a capability manifest: a docs-only landing takes the narrow docs gate, whose whole-tree guard family
+includes that test (`docs/narrow-merge-gate.md` "The module form"; `plans/*.capability-manifest.yaml` is on
+`narrow_merge_gate.docs_paths`), and any other landing takes the full gate. A red-main fix that stages a bad
+manifest is not checked before it lands: the hook passes it, and the next merge gate or the main-tip sweep is
+the first check to see it.
 
 **D9. The main-red hold arms on type-error verdicts.** 8411 (pending high, depends on 7921) is amended at
 decompose: its failing-id set F is `junit failing test ids ∪ {module:<m>:type}` for a `type_error` category
@@ -299,9 +413,13 @@ Prerequisite tasks: 7720 (chain links are popped by the look-ahead during a tip 
 
 **Re-anchor decision** (`worker.py`, pure function, unit-testable):
 ```
-def choose_remerge_base(main_sha, frozen_tip, dead_bases, frontier) -> RemergeBase:
-    # RemergeBase(base_sha, speculative: bool, reason: 'live_tip' | 'no_tip' | 'tip_dead' | 'tip_vacated' | 'tip_verify_dead' | 'no_permit')
+def choose_remerge_base(main_sha, dead_bases, frontier, *, permit_available) -> RemergeBase:
+    # RemergeBase(tip, reason: 'live_tip' | 'no_tip' | 'tip_dead' | 'tip_vacated' | 'tip_verify_dead' | 'no_permit')
 ```
+As amended by D1 (task 11002), the function lives in `merge_lane/remerge_base.py`. It takes no `frozen_tip`:
+it walks the frontier back to the newest live entry. With no live entry it gives the newest refused entry's
+reason. `dispatch_anchor(item, ...)` applies the same policy at dispatch, and adds `restack` when the item's
+tree lacks the tip. `RemergeReason` lives in `merge_verify_facts.py`.
 Invariants: `speculative is True` ⇔ `base_sha != main_sha` ⇔ a SpecPermit is attached to the replacement
 item before it is enqueued; `base_sha ∉ dead_bases`; `reason` is recorded on the replacement item and on the
 `verdict_voided`/`speculative_discard` row that triggered it. Ordering: the live-tip test reads
@@ -315,8 +433,9 @@ permit on FALLBACK semantics). Idempotent. Never acquires.
 **Gate re-verify as dispatch:** `_land_rebased_or_park_gate` produces `RealMergeItem(base_sha=rebased_onto,
 merge_commit=rebased_sha, speculative=False, permit=None, cap_permit=<taken non-blocking or None>)` and calls
 `request_redispatch` at the FRONT; the gate row is emitted first. The head's old lease is released (D4).
-Successors already in `_inflight` on the dead commit are re-anchored through `choose_remerge_base` with
-`frozen_tip = rebased_sha`.
+Successors already in `_inflight` are torn down and parked behind the rebased head. As amended by D1
+(task 11002), a dead-chained successor keeps its permit, and any other is re-merged at once. Each is
+re-anchored on the rebased head by the dispatch-time rule at its own dispatch.
 
 **Lease lifecycle:** `InflightEntry.lease` becomes None at verdict (`_resolve_and_release`); `status` stays
 `verified_pending_landing`; landing needs no lease; a gate re-verify or probe calls `HostAllocator.acquire`
@@ -336,15 +455,21 @@ the queue, with basis `no_estimate`. Red-chain isolation is not policy state: it
 small Python helper `scripts/hook_module_checks.py` that imports `verify_plan.effective_merge_module_configs`
 and prints the commands for the staged paths; the hook runs them; exit non-zero blocks the commit with the
 module and command named. The screen leg runs `scripts/merge_screen.yaml`'s node ids with plain `pytest`
-(no `run_node_ids` dependency).
+(no `run_node_ids` dependency). Since task 12714 (2026-12-04) the helper also lists `reader:<id>` units from
+`scripts/hook_file_readers.yaml`, the one home of the tracked-file → tests map: a staged file an entry's
+patterns match runs that entry's node ids, scoped exactly as a screen check is.
 
 ## 7. Boundary-test sketch (B + H)
 
 | # | scenario | preconditions | postconditions |
 |---|---|---|---|
-| 1 | head A fails while B (stacked on A) and C (stacked on B) are in flight / queued | K = 3, chain_cap > 0 | B cancelled with a `merge_verify_cancelled` row; B re-merged on main (no live tip) `speculative=False`; C re-anchored on B′'s commit `speculative=True` with a permit; no `verdict_voided` for C |
+| 1 | head A fails while B (stacked on A) and C (stacked on B) are in flight / queued | K = 3, chain_cap > 0 | B cancelled with a `merge_verify_cancelled` row; B parked and re-merged on main (no live tip) at its own dispatch, `speculative=False`; C re-anchored on B′'s commit at C's dispatch, not in the cascade, `speculative=True` with its permit; each merged once after the cascade (D1 as amended by task 11002; `test_merge_lane_stacked_dispatch.py::TestAHeadFailureCascadeRestacksItsFollowersInOrder`) |
 | 2 | direct commit lands under head A; B stacked on A | A passed | gate row written; A″ dispatched as an item on the fastest free host; B re-anchored on A″ (`base_relation=rebased_head`), not voided; when A″ lands, B lands with no gate row |
 | 3 | the frozen tip is a vacated entry (3082 shape) | tip entry `vacated=True` | `choose_remerge_base` returns main with reason `tip_vacated`; `verify_base_frozen_tip_violations` of the new class = 0 |
+| 3a | walk-back: the newest entry is dead, vacated or verify-dead and an older one is live | D1 as amended by task 11002 | `choose_remerge_base` returns the older entry with `live_tip`; the detector raises no divergence (`test_merge_lane_remerge_base.py::TestChooseRemergeBaseWalksBack`; `test_merge_lane_stacked_dispatch.py::TestAFreshRequestWalksBackPastARedNeighbour`) |
+| 3b | dispatch-time rule: an item built on main is dispatched while a live entry verifies | a free host and a free permit | re-merged onto the live tip before its verify; at most two re-merges per dispatch attempt, the second only for a replacement whose base died, or whose anchor moved, during the first (task 12567); `speculative_discard{reason: not_on_live_tip}` (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`) |
+| 3c | no-permit case | as 3b with the ledger exhausted | verifies as built, never awaiting a permit; `merge_verify{anchor_reason: no_permit}` (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`, `::TestAnchorReasonOnTheVerify`) |
+| 3d | pending anchor: an item is dispatched while the live tip's owner is still building its planned chain | a free host and a free permit, chain_cap > 0 | parked as `AnchorPending` with no lease, no re-merge and its permit; re-dispatched when the build decides, then re-merged once onto the chain tip; after a degraded build, an item already built on the owner's own commit launches as built; `merge_verify{anchor_reason: live_tip}` (task 12569; `test_merge_lane_remerge_base.py::TestAnUndecidedChainBuildIsAPendingAnchor`, `test_merge_lane_verify_dispatch.py::TestADispatchBesideAnUndecidedChainIsParked`, `test_merge_lane_stacked_dispatch.py::TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip`) |
 | 4 | permit conservation across a cascade re-anchor | ledger depth K | `speculation_accounting_violations` empty after 100 randomized cascades (property test) |
 | 5 | laptop finishes B while local head A still verifies | K = 3 | laptop lease released at B's verdict; C dispatched to the laptop stacked on B; B lands after A with no gate |
 | 6 | gate re-verify needs a host while both are busy | | A″ waits for a host (no deadlock: it is at the front of redispatch) and takes the first free one |
@@ -352,7 +477,7 @@ module and command named. The screen leg runs `scripts/merge_screen.yaml`'s node
 | 8 | p̂ crosses a depth-table boundary | 30 verdicts in the window | the next dispatch's `chain_depth_reason` names the new row; `chain_cap: 0` disables chaining regardless of the table |
 | 9 | head alone in the frontier, queue ≥ 2 | D5 | the head itself chains (`chain_items > 1` on a non-speculative dispatch) |
 | 10 | staged `scripts/foo.py` with a type error, commit on main | hook installed | commit refused naming `module:scripts:type`; `--no-verify` still lands it |
-| 11 | staged `plans/x.capability-manifest.yaml` naming a script that does not exist | | commit refused by the screen leg naming the manifest test |
+| 11 | staged `plans/x.capability-manifest.yaml` naming a script that does not exist | | not refused by the pre-commit hook: the screen list does not read capability manifests. Since task 8260 docs reach main through the merge queue (a direct commit is for a red-main fix only), and the merge gate fails such a manifest on `tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInScriptCheckTargets`; a red-main fix that stages one is not checked before it lands (esc-8545-2; D8's amendment) |
 | 12 | main-tip sweep reports `type_error` on `module:scripts:type` | 8411 landed | hold armed with F containing `module:scripts:type`; an item whose tree passes the module's type check verifies at once |
 | 13 | canary readout | 7 d after deploy | every §1 ratio computed from the new fields with the report's rules; a false predicate sets `chain_cap: 0` and files one L2 |
 | 14 | gate re-verify of a head alone in the frontier, queue ≥ 2 | D3, chain_cap > 0 | the rebased head's re-verify has `chain_items = 1`, a re-merge at its dispatch included; signal: no `merge_verify` with `chain_items > 1` follows a `merge_reverify_gate{reverify: true}` for the same request before its next `merge_finalized` (`test_merge_queue_deep_reservation.py::TestGTheRebasedHeadReverifiesItsOwnTreeUnchained`) |
@@ -408,8 +533,8 @@ is not used (this is not a quality-instrument remediation).
   part of ζ.
 - **η — Hook parity with the merge gate's module checks, plus the screen leg for tree-read files** (leaf;
   `hooks/project-checks`, `scripts/hook_module_checks.py`, `scripts/merge_screen.yaml` if absent,
-  `tests/scripts/test_hook_pyright_packages_drift.py` rewritten; ~400 LOC). Signal: boundary rows 10, 11
-  against a throwaway repo in CI, and the first refused direct commit on main (hook output in the committer's
+  `tests/scripts/test_hook_pyright_packages_drift.py` rewritten; ~400 LOC). Signal: boundary row 10 (row 11's
+  class moved to the merge gate, per esc-8545-2) against a throwaway repo in CI, and the first refused direct commit on main (hook output in the committer's
   terminal). Prereqs: none. G7: `exceptions-owned-or-ratified` — the hook refuses, it never allow-lists.
 - **θ — Amend 8411: F includes type-error units** (decompose action, not a new leaf: `update_task` on 8411
   with D9's text; 8411 keeps its dependency on 7921). Signal: boundary row 12 belongs to 8411.

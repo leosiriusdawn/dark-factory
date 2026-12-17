@@ -45,7 +45,7 @@ from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.event_store import EventType
 from orchestrator.workflow import WorkflowOutcome
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 RUN = 'review-lambda-20261112-1'
 # An open finding is held by another lane, so this rig's scheduler never dispatches it.
@@ -527,7 +527,11 @@ class TestSupersede:
     ) -> None:
         chain = await rig.file_final_chain(RUN)
         await rig.call_ok(
-            'set_task_status', id=chain.completion_id, status='cancelled', project_root=str(rig.root)
+            'set_task_status',
+            id=chain.completion_id,
+            status='cancelled',
+            project_root=str(rig.root),
+            children={chain.human_id: {'action': 'keep'}},
         )
 
         assignment, _ = await rig.dispatch()

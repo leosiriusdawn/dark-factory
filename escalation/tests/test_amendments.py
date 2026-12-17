@@ -1,12 +1,13 @@
-"""The amendment-framing seam: ``escalation.amendments`` (task 6319).
+"""The post-filing-additions seam: ``escalation.amendments`` (task 6319).
 
 Every writer of ``Escalation.amendments`` goes through this module's one
-append-and-trim policy.  The queue-level suites (test_queue.py's incoming-
-framing tests, test_amend_escalation.py) prove the policy through the queue's
-public methods; this file states what only the module's own seam can state, on
-in-memory records with no queue and no filesystem: that the module is a leaf,
-how ``elide`` marks a cut, and how ``append_amendment_capped`` records, refuses
-and sheds.
+append-and-trim policy, and every late resolution through its capture policy.
+The queue-level suites (test_queue.py's incoming-framing and late-resolution
+tests, test_amend_escalation.py) prove both through the queue's public methods;
+this file states what only the module's own seam can state, on in-memory
+records with no queue and no filesystem: that the module sits below the queue,
+how ``elide`` marks a cut, how ``append_amendment_capped`` records, refuses and
+sheds, and how the late-resolution predicate, builder, cap and class stamp decide.
 
 Bounds are derived from the constants' NAMES, never their values, so a retune
 of any cap leaves these tests meaningful.
@@ -18,23 +19,38 @@ import json
 import logging
 import subprocess
 import sys
-from pathlib import Path
 from typing import Any
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
     MAX_AMENDMENT_OPTIONS,
     MAX_AMENDMENTS,
+    MAX_LATE_RESOLUTION_CHARS,
+    MAX_LATE_RESOLUTIONS,
     RepeatScope,
     amendment_room,
     append_amendment_capped,
+    append_late_resolution_capped,
+    build_late_resolution,
     elide,
     has_framing,
+    is_late_resolution_worth_capturing,
+    stamped_resolution_class,
 )
-from escalation.models import Escalation
+from escalation.classify import classify_resolver_tier, default_resolution_class_for_resolver
+from escalation.models import (
+    NOTE_TO_FILE_CLASS,
+    RESOLUTION_CLASS_REQUIRED_CODE,
+    Escalation,
+    LateResolution,
+    ResolutionClassRequired,
+)
+
+pytestmark = pytest.mark.medium
 
 
 def _esc(**overrides: Any) -> Escalation:
@@ -58,30 +74,35 @@ def _esc(**overrides: Any) -> Escalation:
 class TestAmendmentsModuleIsALeaf:
     """The structural property that lets queue.py import this module downward."""
 
-    def test_importing_amendments_pulls_in_only_models(self):
-        """Fresh-interpreter probe: the sys.modules delta is this module plus models.
+    def test_importing_amendments_pulls_in_only_itself_over_models_and_classify(self):
+        """Fresh-interpreter probe: over models and classify, the delta is this module.
 
         Leaf-ness is a runtime property, so it is probed at runtime: a source
         scan is defeated by relative imports and ``importlib.import_module``,
-        and falsely tripped by prose.  ``escalation.models`` is stdlib-only, so
-        it is the one intra-package import this module may carry.
+        and falsely tripped by prose.  The module may import
+        ``escalation.models`` and ``escalation.classify`` (the late-resolution
+        policy routes resolver tiers through classify), never queue or server.
         """
-        src_dir = Path(__file__).resolve().parent.parent / 'src'
         probe = (
             'import json\n'
             'import sys\n'
-            f'sys.path.insert(0, {str(src_dir)!r})\n'
             'import escalation\n'
+            'import escalation.models\n'
+            'import escalation.classify\n'
             "before = {m for m in sys.modules if m.startswith('escalation')}\n"
             'import escalation.amendments\n'
             "after = {m for m in sys.modules if m.startswith('escalation')}\n"
-            'print(json.dumps(sorted(after - before)))\n'
+            'print(json.dumps({\n'
+            "    'delta': sorted(after - before),\n"
+            "    'upward': sorted(after & {'escalation.queue', 'escalation.server'}),\n"
+            '}))\n'
         )
         proc = subprocess.run(
             [sys.executable, '-c', probe],
             capture_output=True,
             text=True,
             timeout=60,
+            env=workspace_child_env(),
         )
         # A probe that dies during import reports nothing and would otherwise
         # pass vacuously, so survival is asserted first.
@@ -89,12 +110,17 @@ class TestAmendmentsModuleIsALeaf:
             f'leaf-ness probe failed to run (rc={proc.returncode}).\n'
             f'stdout: {proc.stdout}\nstderr: {proc.stderr}'
         )
-        delta = json.loads(proc.stdout)
-        expected = ['escalation.amendments', 'escalation.models']
-        assert delta == expected, (
-            'escalation.amendments must import nothing from the escalation package '
-            'but escalation.models — never queue or server — so that queue.py can '
-            f'import it downward. It now also pulls in: {sorted(set(delta) - set(expected))}'
+        report = json.loads(proc.stdout)
+        expected = ['escalation.amendments']
+        assert report['delta'] == expected, (
+            'escalation.amendments may import escalation.models and '
+            'escalation.classify, never queue or server, so that queue.py can '
+            'import it downward. Over those two it now also pulls in: '
+            f"{sorted(set(report['delta']) - set(expected))}"
+        )
+        assert report['upward'] == [], (
+            'importing escalation.amendments loaded a module above it: '
+            f"{report['upward']}"
         )
 
 
@@ -274,3 +300,170 @@ class TestRoleLatestRepeatScope:
         assert _say(esc, 'sweep', 'S', long_detail, RepeatScope.ROLE_LATEST) == (False, 0)
 
         assert [a['agent_role'] for a in esc.amendments] == ['sweep', 'watcher']
+
+
+#: Resolver literals, each paired with the tier its fixture role needs.  The
+#: tiers are asserted in the tests that use them, so a fixture proves its own
+#: premise rather than assuming classify.py's membership tables.
+_SWEEP_RESOLVER = 'auto-dismissed'
+_STEWARD_RESOLVER = 'claude-task-3902-steward'
+_CASCADE_RESOLVER = 'l2-cascade:esc-3902-9'
+_SWEPT_TEXT = 'Auto-dismissed: steward interrupted (attempt cap)'
+_LATE_TEXT = "the steward's real finding: the verify command was never run"
+
+
+def _swept(**overrides: Any) -> Escalation:
+    """An L0 an automated sweep has already dismissed."""
+    fields: dict[str, Any] = {
+        'id': 'esc-3902-1', 'task_id': '3902', 'level': 0,
+        'status': 'dismissed', 'resolution': _SWEPT_TEXT, 'resolved_by': _SWEEP_RESOLVER,
+    }
+    fields.update(overrides)
+    return _esc(**fields)
+
+
+class TestIsLateResolutionWorthCapturing:
+    """The capture predicate: only a substantive text losing the race to a sweep."""
+
+    def test_the_fixture_resolvers_have_the_tiers_their_roles_need(self):
+        assert classify_resolver_tier(_SWEEP_RESOLVER) == 'reaper-sweep'
+        assert classify_resolver_tier(_STEWARD_RESOLVER) == 'steward'
+        assert classify_resolver_tier(_CASCADE_RESOLVER) == 'cascade'
+
+    def test_new_text_from_a_non_sweep_resolver_on_a_swept_dismissal_is_captured(self):
+        assert is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _STEWARD_RESOLVER)
+
+    def test_a_stored_resolve_is_not_captured_over(self):
+        esc = _swept(status='resolved')
+        assert not is_late_resolution_worth_capturing(esc, _LATE_TEXT, _STEWARD_RESOLVER)
+
+    def test_a_dismissal_by_a_non_sweep_resolver_is_not_captured_over(self):
+        esc = _swept(resolved_by=_STEWARD_RESOLVER)
+        assert classify_resolver_tier(esc.resolved_by) != 'reaper-sweep'
+        assert not is_late_resolution_worth_capturing(esc, _LATE_TEXT, 'interactive')
+
+    def test_a_sweep_re_closing_a_swept_record_is_not_captured(self):
+        assert not is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _SWEEP_RESOLVER)
+
+    def test_empty_incoming_text_is_not_captured(self):
+        assert not is_late_resolution_worth_capturing(_swept(), '', _STEWARD_RESOLVER)
+
+    def test_text_identical_to_the_stored_resolution_is_not_captured(self):
+        assert not is_late_resolution_worth_capturing(_swept(), _SWEPT_TEXT, _STEWARD_RESOLVER)
+
+    def test_an_incoming_cascade_forward_is_captured(self):
+        assert is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _CASCADE_RESOLVER)
+
+
+class TestBuildLateResolution:
+    """One size-bounded entry per capture, with the drop counted for the caller."""
+
+    def _build(self, resolution: str) -> tuple[LateResolution, int]:
+        return build_late_resolution(
+            resolution=resolution, resolved_by=_STEWARD_RESOLVER, dismiss=False,
+            prior_resolution_class='benign', ruled_by_human=None,
+            timestamp='2026-12-17T00:00:00+00:00',
+        )
+
+    def test_text_within_the_cap_is_kept_whole_and_the_entry_echoes_the_arguments(self):
+        text = 'r' * MAX_LATE_RESOLUTION_CHARS
+        entry, elided = self._build(text)
+
+        assert elided == 0
+        assert entry == {
+            'timestamp': '2026-12-17T00:00:00+00:00',
+            'resolution': text,
+            'resolved_by': _STEWARD_RESOLVER,
+            'dismiss': False,
+            'prior_resolution_class': 'benign',
+            'ruled_by_human': None,
+        }
+
+    def test_text_over_the_cap_is_elided_in_band_and_the_drop_is_counted(self):
+        over = 37
+        text = 'h' * MAX_LATE_RESOLUTION_CHARS + 't' * over
+        entry, elided = self._build(text)
+
+        assert elided == over
+        assert entry['resolution'].startswith(text[:MAX_LATE_RESOLUTION_CHARS])
+        assert 'late-resolution' in entry['resolution'][MAX_LATE_RESOLUTION_CHARS:]
+
+
+def _late(resolution: str) -> LateResolution:
+    """One late-resolution entry, built through the module's own builder."""
+    entry, _elided = build_late_resolution(
+        resolution=resolution, resolved_by=_STEWARD_RESOLVER, dismiss=False,
+        prior_resolution_class=None, ruled_by_human=None,
+        timestamp='2026-12-17T00:00:00+00:00',
+    )
+    return entry
+
+
+class TestAppendLateResolutionCapped:
+    """The append-and-trim of ``late_resolutions``: oldest shed, every loss counted."""
+
+    def test_an_entry_under_the_cap_is_appended_and_its_elision_counted(self):
+        esc = _swept(late_resolutions_chars_elided=5)
+        entry = _late('first')
+
+        dropped = append_late_resolution_capped(esc, entry, chars_elided=3)
+
+        assert dropped == 0
+        assert esc.late_resolutions == [entry]
+        assert esc.late_resolutions_chars_elided == 5 + 3
+        assert esc.late_resolutions_truncated == 0
+
+    def test_the_append_past_the_cap_sheds_the_oldest_and_counts_it(self):
+        esc = _swept()
+        texts = [f'finding {n}' for n in range(MAX_LATE_RESOLUTIONS + 1)]
+        results = [
+            append_late_resolution_capped(esc, _late(text), chars_elided=0)
+            for text in texts
+        ]
+
+        assert results == [0] * MAX_LATE_RESOLUTIONS + [1]
+        assert [e['resolution'] for e in esc.late_resolutions] == texts[1:]
+        assert esc.late_resolutions_truncated == 1
+
+    def test_the_list_never_exceeds_the_cap_and_the_drops_accumulate(self):
+        extra = 3
+        esc = _swept(late_resolutions_truncated=2)
+        for n in range(MAX_LATE_RESOLUTIONS + extra):
+            append_late_resolution_capped(esc, _late(f'finding {n}'), chars_elided=0)
+            assert len(esc.late_resolutions) <= MAX_LATE_RESOLUTIONS
+
+        assert esc.late_resolutions_truncated == 2 + extra
+        assert esc.late_resolutions[-1]['resolution'] == (
+            f'finding {MAX_LATE_RESOLUTIONS + extra - 1}'
+        )
+
+
+class TestStampedResolutionClass:
+    """The class a terminal write stamps, and the two refusals that guard it."""
+
+    def test_an_explicit_class_is_stamped_as_given(self):
+        assert stamped_resolution_class(_esc(), 'benign', _STEWARD_RESOLVER) == 'benign'
+
+    def test_no_class_falls_back_to_the_resolvers_default(self):
+        default = default_resolution_class_for_resolver(_SWEEP_RESOLVER)
+        assert default is not None, 'setup: a sweep resolver must carry a default class'
+        assert stamped_resolution_class(_esc(level=0), None, _SWEEP_RESOLVER) == default
+
+    def test_a_class_required_level_with_no_class_and_no_default_is_refused(self):
+        assert default_resolution_class_for_resolver(_STEWARD_RESOLVER) is None
+        esc = _esc(level=2)
+
+        with pytest.raises(ResolutionClassRequired) as raised:
+            stamped_resolution_class(esc, None, _STEWARD_RESOLVER)
+
+        assert raised.value.code == RESOLUTION_CLASS_REQUIRED_CODE
+        assert _STEWARD_RESOLVER in str(raised.value)
+
+    def test_a_note_to_file_record_refuses_any_other_class(self):
+        esc = _esc(level=0, note_to_file=True)
+        assert stamped_resolution_class(esc, NOTE_TO_FILE_CLASS, _STEWARD_RESOLVER) == (
+            NOTE_TO_FILE_CLASS
+        )
+
+        with pytest.raises(ValueError, match=NOTE_TO_FILE_CLASS):
+            stamped_resolution_class(esc, 'benign', _STEWARD_RESOLVER)

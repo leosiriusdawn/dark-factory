@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict
 
 import pytest
+from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
 
-from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey
+from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey, TrainLanding
 
 
 def _query_all(db_path: Path) -> list[dict]:
@@ -1201,6 +1204,158 @@ class TestMergeFinalizedReadFailure:
         assert strict == read(store, cross_run=cross_run)
 
 
+_SHA_U = 'a' * 40
+_SHA_V = 'c' * 40
+
+
+class TestLatestTrainLanding:
+    """EventStore.latest_train_landing — the train_merged row that landed a task."""
+
+    @staticmethod
+    def _only_row(db_path: Path) -> dict:
+        (row,) = [r for r in _query_all(db_path) if r['event_type'] == 'train_merged']
+        return row
+
+    @pytest.mark.parametrize('task_id', ['5387', '5388'], ids=['non_tip_member', 'tip'])
+    def test_a_coalesced_train_member_resolves_to_the_union_merge(
+        self, tmp_path: Path, task_id: str,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        emit_coalesced_train_landing(
+            store, tip='5388', members=['5387', '5388'], sha=_SHA_U, train_id='coalesce-5388-ab',
+        )
+
+        landing = store.latest_train_landing(task_id)
+
+        assert landing is not None
+        assert (landing.task_id, landing.train_id, landing.merge_sha) == (
+            task_id, 'coalesce-5388-ab', _SHA_U,
+        )
+        assert landing.members == ('5387', '5388')
+        assert landing.spans_other_tasks is True
+        assert landing.run_id == 'run-A'
+        stamped = datetime.fromisoformat(self._only_row(store.db_path)['timestamp'])
+        assert landing.landed_at == stamped
+        assert landing.landed_at.tzinfo is not None
+
+    def test_an_attributed_passer_resolves_to_its_own_merge(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        emit_attributed_train_landing(store, task_id='5390', sha=_SHA_V, train_id='train-9')
+
+        landing = store.latest_train_landing('5390')
+
+        assert landing is not None
+        assert (landing.train_id, landing.merge_sha) == ('train-9', _SHA_V)
+        assert landing.members == ('5390',)
+        assert landing.spans_other_tasks is False
+
+    def test_an_empty_store_is_a_miss(self, tmp_path: Path) -> None:
+        assert EventStore(tmp_path / 'runs.db', 'run-A').latest_train_landing('5387') is None
+
+    def test_a_task_no_train_landing_names_is_a_miss(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        emit_coalesced_train_landing(store, tip='5388', members=['5387', '5388'], sha=_SHA_U)
+
+        assert store.latest_train_landing('5399') is None
+
+    def test_a_derailed_train_is_not_a_landing(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        store.emit(
+            EventType.train_derailed,
+            task_id='5388',
+            phase='merge',
+            data={
+                'train_id': 'train-d',
+                'member_task_ids': ['5387', '5388'],
+                'verdict': 'attributed',
+                'derail_reason': 'verify failed',
+            },
+        )
+
+        assert store.latest_train_landing('5387') is None
+        assert store.latest_train_landing('5388') is None
+
+    def test_another_tasks_attributed_landing_is_a_miss(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        emit_attributed_train_landing(store, task_id='5390', sha=_SHA_V)
+
+        assert store.latest_train_landing('5391') is None
+
+    @pytest.mark.parametrize('task_id', ['538', '87', '5387 '])
+    def test_a_member_match_is_on_the_whole_id(self, tmp_path: Path, task_id: str) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        emit_coalesced_train_landing(store, tip='5388', members=['5387', '5388'], sha=_SHA_U)
+
+        assert store.latest_train_landing(task_id) is None
+
+    def test_the_newer_train_landing_wins(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        emit_coalesced_train_landing(
+            store, tip='5388', members=['5387', '5388'], sha=_SHA_U, train_id='t-old',
+        )
+        emit_attributed_train_landing(store, task_id='5387', sha=_SHA_V, train_id='t-new')
+
+        landing = store.latest_train_landing('5387')
+
+        assert landing is not None
+        assert (landing.train_id, landing.merge_sha) == ('t-new', _SHA_V)
+
+    def test_the_default_is_run_scoped_and_cross_run_sees_history(self, tmp_path: Path) -> None:
+        db_path = tmp_path / 'runs.db'
+        emit_coalesced_train_landing(
+            EventStore(db_path, 'run-A'), tip='5388', members=['5387', '5388'], sha=_SHA_U,
+        )
+        store_b = EventStore(db_path, 'run-B')
+
+        assert store_b.latest_train_landing('5387') is None
+        landing = store_b.latest_train_landing('5387', cross_run=True)
+        assert landing is not None
+        assert (landing.run_id, landing.merge_sha) == ('run-A', _SHA_U)
+
+    @pytest.mark.parametrize(
+        ('field', 'value', 'named'),
+        [
+            ('merge_sha', '', 'blank merge_sha'),
+            ('landed_at', datetime(2026, 12, 1), 'is naive'),
+            ('members', ('5388',), "omit task '5387'"),
+        ],
+        ids=['blank_sha', 'naive_landed_at', 'members_omit_task'],
+    )
+    def test_a_train_landing_refuses_an_inconsistent_value(
+        self, field: str, value: object, named: str,
+    ) -> None:
+        valid = TrainLanding(
+            task_id='5387', train_id='t', merge_sha=_SHA_U, members=('5387',),
+            landed_at=datetime(2026, 12, 1, tzinfo=UTC), run_id='run-A',
+        )
+
+        with pytest.raises(ValueError, match=named):
+            dataclasses.replace(valid, **{field: value})
+
+    @_CROSS_RUN
+    def test_an_unreadable_store_reads_as_a_miss_by_default(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, cross_run: bool,
+    ) -> None:
+        store = _unreadable(EventStore(tmp_path / 'runs.db', 'run-A'))
+        caplog.set_level(logging.WARNING, logger='orchestrator.event_store')
+
+        assert store.latest_train_landing('5387', cross_run=cross_run) is None
+        assert any(
+            record.levelno == logging.WARNING
+            and record.getMessage() == 'event_store.latest_train_landing failed'
+            for record in caplog.records
+        )
+
+    @_CROSS_RUN
+    def test_an_unreadable_store_raises_when_not_fire_safe(
+        self, tmp_path: Path, cross_run: bool,
+    ) -> None:
+        store = _unreadable(EventStore(tmp_path / 'runs.db', 'run-A'))
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.latest_train_landing('5387', cross_run=cross_run, fire_safe=False)
+
+
 _MF_INDEXES = {
     MergeFinalizedKey.request_id: 'idx_mf_request_id',
     MergeFinalizedKey.branch: 'idx_mf_branch',
@@ -1534,3 +1689,117 @@ class TestParkRefusedEventType:
         conn.close()
 
         assert [(task_id, json.loads(raw)) for task_id, raw in rows] == [('B', data)]
+
+
+_DEFECT_EVENT_DATA = {
+    'defect_plan_check': {
+        'site': 'plan',
+        'mode': 'enforce',
+        'outcome': 'missing',
+        'defect_refs': ['human:7052:1'],
+        'action': 'repair',
+        'defect_plan_repairs_total': 0,
+        'live_records': True,
+    },
+    'defect_proof': {'ref': 'human:7052:1', 'result': 'proven'},
+    'defect_keep_check': {'refs': ['human:7052:1'], 'kept': True},
+}
+
+
+class TestDefectEventTypes:
+    """The defect-test contract's three event types (plans/defect-tests-prd.md leaves ε, ζ2, η)."""
+
+    @pytest.mark.parametrize('value', sorted(_DEFECT_EVENT_DATA))
+    def test_round_trips(self, tmp_path: Path, value: str) -> None:
+        event_type = EventType(value)
+        data = _DEFECT_EVENT_DATA[value]
+        store = EventStore(tmp_path / 'e.db', 'run-1')
+
+        store.emit(event_type, task_id='7052', data=data)
+
+        rows = _query_all(tmp_path / 'e.db')
+        assert [(row['event_type'], json.loads(row['data'])) for row in rows] == [(value, data)]
+        assert event_type.name == value
+
+
+class TestBatchStateReads:
+    """The batch state's write and reads (task 11051, plans/merge-pool-batches-prd.md 6.6)."""
+
+    def test_the_three_batch_state_event_types(self) -> None:
+        assert (
+            EventType.merge_batch_state.value,
+            EventType.merge_batch_state_checkpoint.value,
+            EventType.merge_batch_state_rebuild.value,
+        ) == ('merge_batch_state', 'merge_batch_state_checkpoint', 'merge_batch_state_rebuild')
+
+    def test_emit_checked_says_the_row_was_written(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+
+        written = store.emit_checked(EventType.merge_batch_state, data={'change': 'alone'})
+
+        assert written is True
+        newest = store.fetch_newest(EventType.merge_batch_state)
+        assert newest is not None
+        assert newest['data'] == {'change': 'alone'}
+
+    def test_emit_checked_says_the_write_failed(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        store.db_path.unlink()
+        store.db_path.mkdir()
+
+        assert store.emit_checked(EventType.merge_batch_state, data={'change': 'alone'}) is False
+
+    def test_fetch_events_after_reads_named_types_after_an_id_across_runs(self, tmp_path: Path) -> None:
+        first = EventStore(tmp_path / 'events.db', 'run-a')
+        second = EventStore(tmp_path / 'events.db', 'run-b')
+        before = first.emit(EventType.merge_batch_state, data={'n': 0})
+        assert before is not None
+        first.emit(EventType.merge_batch_state, data={'n': 1})
+        second.emit(EventType.merge_observation, data={'n': 'other type'})
+        second.emit(EventType.merge_batch_state, data={'n': 2})
+        first.emit(EventType.merge_batch_state_checkpoint, data={'n': 3})
+
+        rows = second.fetch_events_after(
+            [EventType.merge_batch_state, EventType.merge_batch_state_checkpoint], before, 10,
+        )
+
+        assert [(r['run_id'], r['data']['n']) for r in rows] == [('run-a', 1), ('run-b', 2), ('run-a', 3)]
+        assert {'id', 'timestamp', 'run_id', 'data'} <= rows[0].keys()
+
+    def test_fetch_events_after_stops_at_the_limit(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        for n in range(5):
+            store.emit(EventType.merge_batch_state, data={'n': n})
+
+        rows = store.fetch_events_after([EventType.merge_batch_state], 0, 3)
+
+        assert [r['data']['n'] for r in rows] == [0, 1, 2]
+
+    def test_fetch_newest_reads_the_newest_row_of_a_type_across_runs(self, tmp_path: Path) -> None:
+        first = EventStore(tmp_path / 'events.db', 'run-a')
+        second = EventStore(tmp_path / 'events.db', 'run-b')
+        first.emit(EventType.merge_batch_state_checkpoint, data={'n': 1})
+        second.emit(EventType.merge_batch_state_checkpoint, data={'n': 2})
+        first.emit(EventType.merge_batch_state, data={'n': 3})
+
+        newest = first.fetch_newest(EventType.merge_batch_state_checkpoint)
+
+        assert newest is not None
+        assert (newest['run_id'], newest['data']) == ('run-b', {'n': 2})
+
+    def test_fetch_newest_is_none_with_no_row(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+
+        assert store.fetch_newest(EventType.merge_batch_state_checkpoint) is None
+
+    def test_fetch_events_after_raises_when_the_store_cannot_be_read(self, tmp_path: Path) -> None:
+        store = _unreadable(EventStore(tmp_path / 'events.db', 'run-a'))
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.fetch_events_after([EventType.merge_batch_state], 0, 10)
+
+    def test_fetch_newest_raises_when_the_store_cannot_be_read(self, tmp_path: Path) -> None:
+        store = _unreadable(EventStore(tmp_path / 'events.db', 'run-a'))
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.fetch_newest(EventType.merge_batch_state_checkpoint)

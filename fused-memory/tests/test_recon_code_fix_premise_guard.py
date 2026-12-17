@@ -12,12 +12,11 @@ import shutil
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.utils.safe_yaml import YamlListFileError
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # ──────────────────────────────────────────────────────────────────────────────
 # task-1972 step-03 RED: TestLoadPremiseRegistry
@@ -659,7 +658,7 @@ class TestSeedRegistryRealSource:
       "_ALL_VALID_EDGES_MATCH", "def get_valid_edges_for_node" and
       "WHERE e.invalid_at IS NULL", and does NOT contain "e.expired_at IS NULL"
       — the absence being what makes the premise refuted AND self-correcting.
-    - fused-memory/src/fused_memory/services/memory_service.py contains
+    - fused-memory/src/fused_memory/services/episode_identity.py contains
       "_restore_falsely_superseded_sibling_edges" and "clear_invalid_at=True" —
       the restore hooks an expired_at filter would re-hide the edges of.
     """

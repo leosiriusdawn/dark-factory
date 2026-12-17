@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.psi import PsiSample
@@ -32,7 +34,7 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
-from orchestrator.starvation_state import StarvationStateStore
+from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
 from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
@@ -155,6 +157,7 @@ class _Rig:
 
 
 def _rig(
+    schedulers: Schedulers,
     tmp_path: Path,
     *,
     skip_threshold: int = 3,
@@ -175,9 +178,6 @@ def _rig(
         ),
         psi_admission=psi if psi is not None else PsiAdmissionConfig(),
     )
-    # Fairness parks would turn a top-skipped task into a parked one; these
-    # scenes exercise the count gates, so parks stay out of the way.
-    config.fairness.skip_threshold = 9999
     wall = wall if wall is not None else [T0]
     mono = [0.0]
     read_lag = [0.0]
@@ -185,7 +185,7 @@ def _rig(
     task_list: list[dict] = tasks if tasks is not None else []
     events_db = tmp_path / 'runs.db'
     overrides = OverrideStore(tmp_path / 'scheduler_overrides.db')
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
         event_store=EventStore(events_db, run_id='run-starvation'),
         callbacks=SchedulerCallbacks(on_starvation_warn=warn, on_starvation_resolve=resolve),
@@ -194,7 +194,7 @@ def _rig(
         override_store=overrides,
         eligibility_clock_store=EligibilityClockStore(tmp_path / 'scheduler_eligibility.db'),
         mcp_session=HermeticMcpSession(),
-    )
+    ))
     scheduler._read_psi_sample = lambda: _IDLE_PSI
 
     async def get_tasks(*, statuses: Any = None, **_: Any) -> list[dict]:
@@ -242,8 +242,8 @@ async def _contended(rig: _Rig, *extra: dict) -> None:
 
 
 @pytest.mark.asyncio
-async def test_deep_backlog_never_fires_on_age_alone(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_deep_backlog_never_fires_on_age_alone(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     backlog = [_task(str(100 + i), 'low', f'free/l{i}.py') for i in range(300)]
     backlog += [_task(str(1000 + i), 'medium', f'free/m{i}.py') for i in range(200)]
     rig.set_tasks(backlog)
@@ -259,9 +259,10 @@ async def test_deep_backlog_never_fires_on_age_alone(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_lock_refused_fires_for_a_task_passed_by_lower_ranked_dispatches(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path)
+    rig = _rig(schedulers, tmp_path)
     await _contended(rig)
     rig.advance(FLOOR)
 
@@ -280,8 +281,8 @@ async def test_lock_refused_fires_for_a_task_passed_by_lower_ranked_dispatches(
 
 
 @pytest.mark.asyncio
-async def test_no_winner_and_psi_deferred_scans_count_no_refusals(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, psi=PsiAdmissionConfig(cpu_some_avg10=85.0, min_inflight_floor=1))
+async def test_no_winner_and_psi_deferred_scans_count_no_refusals(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, psi=PsiAdmissionConfig(cpu_some_avg10=85.0, min_inflight_floor=1))
     await _contended(rig)
     rig.advance(FLOOR)
 
@@ -307,16 +308,16 @@ async def test_no_winner_and_psi_deferred_scans_count_no_refusals(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_restart_keeps_the_eligibility_age_and_forms_no_cohort(tmp_path: Path) -> None:
+async def test_restart_keeps_the_eligibility_age_and_forms_no_cohort(schedulers: Schedulers, tmp_path: Path) -> None:
     wall = [T0]
     tasks: list[dict] = []
-    first = _rig(tmp_path, tasks=tasks, wall=wall)
+    first = _rig(schedulers, tmp_path, tasks=tasks, wall=wall)
     await _contended(first, _task('9000', 'low', 'free/backlog.py'))
 
     wall[0] = T0 + timedelta(seconds=FLOOR)
     for task in tasks:
         task['status'] = 'pending'
-    second = _rig(tmp_path, tasks=tasks, wall=wall)
+    second = _rig(schedulers, tmp_path, tasks=tasks, wall=wall)
     assert await second.tick_id() == '0'
     for _ in range(4):
         await second.tick_with_low_winner()
@@ -328,8 +329,8 @@ async def test_restart_keeps_the_eligibility_age_and_forms_no_cohort(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_a_candidacy_gap_does_not_reset_the_eligibility_age(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_a_candidacy_gap_does_not_reset_the_eligibility_age(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
     assert await rig.tick_id() == '0'
     for _ in range(3):
@@ -351,11 +352,12 @@ async def test_a_candidacy_gap_does_not_reset_the_eligibility_age(tmp_path: Path
 @pytest.mark.parametrize('restart', [False, True], ids=['same-process', 'across-restart'])
 @pytest.mark.parametrize('status', ['cancelled', 'blocked'])
 async def test_leaving_pending_restarts_the_eligibility_age(
+    schedulers: Schedulers,
     tmp_path: Path, status: str, restart: bool,
 ) -> None:
     wall = [T0]
     tasks: list[dict] = []
-    rig = _rig(tmp_path, tasks=tasks, wall=wall)
+    rig = _rig(schedulers, tmp_path, tasks=tasks, wall=wall)
     await _top_skipped(rig, 1)
     rig.set_status('2', status)
     await rig.tick()
@@ -364,7 +366,7 @@ async def test_leaving_pending_restarts_the_eligibility_age(
     rig.set_status('2', 'pending')
     if restart:
         rig.set_status('0', 'pending')
-        rig = _rig(tmp_path, tasks=tasks, wall=wall)
+        rig = _rig(schedulers, tmp_path, tasks=tasks, wall=wall)
         assert await rig.tick_id() == '0'
     for _ in range(3):
         assert await rig.tick() is None
@@ -388,8 +390,8 @@ async def _parked_behind_holder(rig: _Rig) -> None:
 
 
 @pytest.mark.asyncio
-async def test_park_blocked_fires_naming_the_live_holder(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_park_blocked_fires_naming_the_live_holder(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _parked_behind_holder(rig)
     rig.scheduler.lock_table.install_parks('P', ['park/m1.py', 'park/m2.py'], 'medium')
     rig.advance(PARK_FLOOR)
@@ -412,9 +414,10 @@ async def test_park_blocked_fires_naming_the_live_holder(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_a_young_park_suppresses_every_gate_even_when_dual_is_satisfied(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path)
+    rig = _rig(schedulers, tmp_path)
     await _parked_behind_holder(rig)
     for _ in range(4):
         assert await rig.tick() is None
@@ -450,8 +453,8 @@ async def _refused_while_lows_dispatch(rig: _Rig, *extra: dict) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_fire_pins_the_task_after_the_operator_pins(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_a_fire_pins_the_task_after_the_operator_pins(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     for tid in ('B1', 'B2'):
         rig.overrides.set_override(rig.root, tid, pinned=True)
     blocked = [_task(tid, 'medium', f'free/{tid}.py') for tid in ('B1', 'B2')]
@@ -483,8 +486,8 @@ async def test_a_fire_pins_the_task_after_the_operator_pins(tmp_path: Path) -> N
 @pytest.mark.parametrize(
     'override', [{'pinned': True}, {'boost_tier': 'high'}], ids=['pinned', 'boost-only'],
 )
-async def test_an_operator_row_is_never_touched(tmp_path: Path, override: dict) -> None:
-    rig = _rig(tmp_path)
+async def test_an_operator_row_is_never_touched(schedulers: Schedulers, tmp_path: Path, override: dict) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _refused_while_lows_dispatch(rig)
     rig.overrides.set_override(rig.root, '2', **override)
     before = rig.override_rows()['2']
@@ -549,8 +552,8 @@ def _open_cap_l1s(queue: EscalationQueue) -> list[Escalation]:
 
 
 @pytest.mark.asyncio
-async def test_the_cap_bounds_watchdog_pins_and_files_one_cohort_l1(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, auto_pin_max_concurrent=2, auto_pin_ttl_secs=10 * FLOOR)
+async def test_the_cap_bounds_watchdog_pins_and_files_one_cohort_l1(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, auto_pin_max_concurrent=2, auto_pin_ttl_secs=10 * FLOOR)
     queue = await _three_starve_behind_a_cap_of_two(rig, _task('S4', 'medium', 'hot/d.py'))
 
     assert sorted(rig.watchdog_pins()) == ['S1', 'S2']
@@ -572,8 +575,8 @@ async def test_the_cap_bounds_watchdog_pins_and_files_one_cohort_l1(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_a_freed_slot_pins_the_capped_task_and_resolves_the_cap_l1(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, auto_pin_max_concurrent=2, auto_pin_ttl_secs=10 * FLOOR)
+async def test_a_freed_slot_pins_the_capped_task_and_resolves_the_cap_l1(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, auto_pin_max_concurrent=2, auto_pin_ttl_secs=10 * FLOOR)
     queue = await _three_starve_behind_a_cap_of_two(rig)
     assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL, status='pending')
 
@@ -591,9 +594,10 @@ async def test_a_freed_slot_pins_the_capped_task_and_resolves_the_cap_l1(tmp_pat
 
 @pytest.mark.asyncio
 async def test_dispatch_releases_the_watchdog_pin_but_never_an_operator_pin(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path)
+    rig = _rig(schedulers, tmp_path)
     await _refused_while_lows_dispatch(rig)
     await rig.tick_with_low_winner()
     assert rig.watchdog_pins() == ['2']
@@ -609,8 +613,8 @@ async def test_dispatch_releases_the_watchdog_pin_but_never_an_operator_pin(
 
 
 @pytest.mark.asyncio
-async def test_leaving_pending_releases_the_watchdog_pin(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_leaving_pending_releases_the_watchdog_pin(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _refused_while_lows_dispatch(rig)
     await rig.tick_with_low_winner()
     assert rig.watchdog_pins() == ['2']
@@ -622,12 +626,12 @@ async def test_leaving_pending_releases_the_watchdog_pin(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_a_previous_process_watchdog_pin_is_released_at_dispatch(tmp_path: Path) -> None:
+async def test_a_previous_process_watchdog_pin_is_released_at_dispatch(schedulers: Schedulers, tmp_path: Path) -> None:
     store = OverrideStore(tmp_path / 'scheduler_overrides.db')
     assert store.create_watchdog_pin(
         str(tmp_path), 'W', ttl_until=T0 + timedelta(days=3650),
     ) == 1
-    rig = _rig(tmp_path, tasks=[_task('W', 'low', 'free/w.py')])
+    rig = _rig(schedulers, tmp_path, tasks=[_task('W', 'low', 'free/w.py')])
 
     assert await rig.tick_id() == 'W'
 
@@ -637,6 +641,7 @@ async def test_a_previous_process_watchdog_pin_is_released_at_dispatch(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', ['blocked', 'in-progress'])
 async def test_a_previous_process_watchdog_pin_is_released_once_its_task_is_not_pending(
+    schedulers: Schedulers,
     tmp_path: Path, status: str,
 ) -> None:
     store = OverrideStore(tmp_path / 'scheduler_overrides.db')
@@ -645,7 +650,7 @@ async def test_a_previous_process_watchdog_pin_is_released_once_its_task_is_not_
     tasks = [_task('W', 'low', 'free/w.py'), _task('OP', 'low', 'free/op.py')]
     for task in tasks:
         task['status'] = status
-    rig = _rig(tmp_path, tasks=tasks)
+    rig = _rig(schedulers, tmp_path, tasks=tasks)
 
     await rig.tick()
 
@@ -667,8 +672,8 @@ async def _top_skipped(rig: _Rig, ticks: int) -> None:
 
 
 @pytest.mark.asyncio
-async def test_dual_gate_fires_once_after_skips_and_age(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_dual_gate_fires_once_after_skips_and_age(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 3)
     rig.warn.assert_not_called()
 
@@ -684,8 +689,8 @@ async def test_dual_gate_fires_once_after_skips_and_age(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_below_skip_threshold_does_not_fire(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_below_skip_threshold_does_not_fire(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 1)
     rig.advance(10 * FLOOR)
     await rig.tick()
@@ -695,8 +700,8 @@ async def test_below_skip_threshold_does_not_fire(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_below_age_floor_does_not_fire(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_below_age_floor_does_not_fire(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 6)
     rig.advance(FLOOR - 1)
     await rig.tick()
@@ -706,10 +711,11 @@ async def test_below_age_floor_does_not_fire(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_never_top_scored_low_task_does_not_fire_without_a_stuck_signal(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
     """The reify-5166 shape no longer fires: zero skips and zero refusals is backlog depth."""
-    rig = _rig(tmp_path)
+    rig = _rig(schedulers, tmp_path)
     low = _task('9000', 'low', 'backend/main.py')
     for n in range(4):
         high = _task(str(10 + n), 'high', 'frontend/main.py')
@@ -724,8 +730,8 @@ async def test_never_top_scored_low_task_does_not_fire_without_a_stuck_signal(
 
 
 @pytest.mark.asyncio
-async def test_disabled_watchdog_never_fires(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, enabled=False)
+async def test_disabled_watchdog_never_fires(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, enabled=False)
     await _top_skipped(rig, 5)
     rig.advance(10 * FLOOR)
     await rig.tick()
@@ -735,8 +741,8 @@ async def test_disabled_watchdog_never_fires(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_dispatch_resolves_the_escalation_and_restarts_the_clock(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_dispatch_resolves_the_escalation_and_restarts_the_clock(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 3)
     rig.advance(FLOOR)
     await rig.tick()
@@ -764,9 +770,10 @@ async def test_dispatch_resolves_the_escalation_and_restarts_the_clock(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('live', ['blocked', 'done'])
 async def test_a_finding_the_live_read_contradicts_is_not_delivered(
+    schedulers: Schedulers,
     tmp_path: Path, live: str,
 ) -> None:
-    rig = _rig(tmp_path)
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 3)
     rig.advance(FLOOR)
     rig.live_status['2'] = live
@@ -780,8 +787,8 @@ async def test_a_finding_the_live_read_contradicts_is_not_delivered(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_live_read_delivers_nothing_and_retries_next_tick(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_a_failed_live_read_delivers_nothing_and_retries_next_tick(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 3)
     rig.advance(FLOOR)
     rig.status_faults.append(RuntimeError('fused-memory unreachable'))
@@ -815,11 +822,12 @@ def _previous_process_alarm(queue: EscalationQueue, task_id: str, level: int) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize('level', [0, 1])
 async def test_an_open_alarm_from_a_previous_process_is_not_refiled_and_is_gc_resolved(
+    schedulers: Schedulers,
     tmp_path: Path, level: int,
 ) -> None:
     queue = EscalationQueue(tmp_path / 'esc')
     _previous_process_alarm(queue, '2', level)
-    rig = _rig(tmp_path)
+    rig = _rig(schedulers, tmp_path)
     rig.scheduler.escalation_queue = queue
     await _top_skipped(rig, 3)
     rig.advance(FLOOR)
@@ -838,8 +846,8 @@ async def test_an_open_alarm_from_a_previous_process_is_not_refiled_and_is_gc_re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', ['done', 'blocked'])
-async def test_leaving_pending_resolves_the_escalation(tmp_path: Path, status: str) -> None:
-    rig = _rig(tmp_path)
+async def test_leaving_pending_resolves_the_escalation(schedulers: Schedulers, tmp_path: Path, status: str) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _top_skipped(rig, 3)
     rig.advance(FLOOR)
     await rig.tick()
@@ -857,6 +865,7 @@ async def test_leaving_pending_resolves_the_escalation(tmp_path: Path, status: s
 
 
 def _restart(
+    schedulers: Schedulers,
     rig: _Rig, tmp_path: Path, queue: EscalationQueue | None = None, **settings: Any,
 ) -> _Rig:
     """A second process on the same stores and task list, built with *settings*.
@@ -869,7 +878,7 @@ def _restart(
     rig.overrides.set_override(rig.root, '0', pinned=True)
     pinned = [tid for tid, _ in rig.overrides.get_pin_queue(rig.root) if tid != '0']
     rig.overrides.reorder_pin_queue(rig.root, ['0', *pinned])
-    second = _rig(tmp_path, tasks=rig.tasks, wall=rig.wall, **settings)
+    second = _rig(schedulers, tmp_path, tasks=rig.tasks, wall=rig.wall, **settings)
     second.scheduler.escalation_queue = queue
     return second
 
@@ -877,16 +886,17 @@ def _restart(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('skip_threshold', [50, 150])
 async def test_a_closed_cap_l1_is_not_refiled_after_a_restart(
+    schedulers: Schedulers,
     tmp_path: Path, skip_threshold: int,
 ) -> None:
     settings = {'skip_threshold': skip_threshold, **CAP_OF_TWO}
     _prior_cohort_refusals(tmp_path, skip_threshold)
-    rig = _rig(tmp_path, **settings)
+    rig = _rig(schedulers, tmp_path, **settings)
     queue = await _three_starve_behind_a_cap_of_two(rig)
     [cap_l1] = _open_cap_l1s(queue)
     queue.resolve(cap_l1.id, 'wait', resolved_by='human')
 
-    second = _restart(rig, tmp_path, queue, **settings)
+    second = _restart(schedulers, rig, tmp_path, queue, **settings)
     assert await second.tick_id() == '0'
     for _ in range(_COHORT_SCANS):
         await second.tick_with_low_winner()
@@ -898,15 +908,16 @@ async def test_a_closed_cap_l1_is_not_refiled_after_a_restart(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('skip_threshold', [50, 150])
 async def test_an_open_cap_l1_stays_open_across_a_restart(
+    schedulers: Schedulers,
     tmp_path: Path, skip_threshold: int,
 ) -> None:
     settings = {'skip_threshold': skip_threshold, **CAP_OF_TWO}
     _prior_cohort_refusals(tmp_path, skip_threshold)
-    rig = _rig(tmp_path, **settings)
+    rig = _rig(schedulers, tmp_path, **settings)
     queue = await _three_starve_behind_a_cap_of_two(rig)
     [filed] = _open_cap_l1s(queue)
 
-    second = _restart(rig, tmp_path, queue, **settings)
+    second = _restart(schedulers, rig, tmp_path, queue, **settings)
     assert await second.tick_id() == '0'
     assert [e.id for e in _open_cap_l1s(queue)] == [filed.id], (
         'an empty lock table before the holder re-dispatches explains nothing'
@@ -919,8 +930,8 @@ async def test_an_open_cap_l1_stays_open_across_a_restart(
 
 
 @pytest.mark.asyncio
-async def test_lock_refusals_survive_a_restart(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_lock_refusals_survive_a_restart(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
     assert await rig.tick_id() == '0'
     rig.advance(FLOOR)
@@ -928,7 +939,7 @@ async def test_lock_refusals_survive_a_restart(tmp_path: Path) -> None:
     for _ in range(2):
         await rig.tick_with_low_winner()
 
-    second = _restart(rig, tmp_path)
+    second = _restart(schedulers, rig, tmp_path)
     assert await second.tick_id() == '0'
     await second.tick_with_low_winner()
     assert second.detected('2') == []
@@ -940,21 +951,291 @@ async def test_lock_refusals_survive_a_restart(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_announced_task_is_not_reannounced_after_a_restart(tmp_path: Path) -> None:
-    rig = _rig(tmp_path)
+async def test_an_announced_task_is_not_reannounced_after_a_restart(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
     await _refused_while_lows_dispatch(rig)
     # A boost, not a pin: a pinned task leaves the scored scan and accrues no refusals.
     rig.overrides.set_override(rig.root, '2', boost_tier='high')
     await rig.tick_with_low_winner()
     assert rig.warned_ids() == ['2']
 
-    second = _restart(rig, tmp_path)
+    second = _restart(schedulers, rig, tmp_path)
     assert await second.tick_id() == '0'
     for _ in range(4):
         await second.tick_with_low_winner()
 
     assert '2' not in second.warned_ids()
     assert len(second.detected('2')) == 1
+
+
+# ---------------------------------------------------------------------------
+# A lapsed watchdog pin can be pinned again (task 12331)
+# ---------------------------------------------------------------------------
+
+
+async def _pinned_then_lapsed(rig: _Rig) -> None:
+    """'2' is pinned by the watchdog, stays pending behind the seed, and its pin's TTL runs out."""
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_lapses_unstarted_lets_the_watchdog_pin_the_task_again(
+    schedulers: Schedulers,
+    tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    ttl = rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs
+    assert rig.override_rows()['2'].ttl_until == rig.wall[0] + timedelta(seconds=ttl)
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned', 'auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_new_per_task_escalation(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    assert rig.warned_ids() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_repinned_task_is_not_redelivered_while_its_pin_stands(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _pinned_then_lapsed(rig)
+    await rig.tick_with_low_winner()
+    assert len(rig.detected('2')) == 2
+
+    for _ in range(3):
+        rig.advance(60)
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 2
+    assert rig.watchdog_pins() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_with_an_operator_row_standing_is_not_repinned(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _pinned_then_lapsed(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert '2' not in rig.override_rows()
+    rig.overrides.set_override(rig.root, '2', boost_tier='high')
+    before = rig.override_rows()['2']
+
+    for _ in range(3):
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.override_rows()['2'] == before
+    assert rig.watchdog_pins() == []
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_started_during_its_pin_is_unaffected(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.scheduler.release('0')
+    assert await rig.tick_id() == '2'
+    assert '2' not in rig.override_rows()
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.warned_ids() == ['2']
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert state.pin('2') is None
+
+
+@pytest.mark.asyncio
+async def test_an_operator_unpin_of_a_watchdog_pin_is_not_undone_when_its_ttl_passes(
+    schedulers: Schedulers,
+    tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.overrides.clear_override(rig.root, '2', field='pinned')
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick_with_low_winner()
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == []
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned']
+    assert rig.warned_ids() == ['2']
+
+
+class _ProcessDied(BaseException):
+    """The process ends here: nothing after the raise runs."""
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_survives_the_process_dying_once_the_ttl_sweep_deleted_its_row(
+    schedulers: Schedulers,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _pinned_then_lapsed(rig)
+    sweep = rig.overrides.clear_expired
+
+    def sweep_then_die(project_root: str, now: datetime | None = None) -> list[str]:
+        sweep(project_root, now)
+        raise _ProcessDied
+
+    monkeypatch.setattr(rig.overrides, 'clear_expired', sweep_then_die)
+    with pytest.raises(_ProcessDied):
+        await rig.tick()
+    assert '2' not in rig.override_rows()
+
+    second = _restart(schedulers, rig, tmp_path)
+    assert await second.tick_id() == '0'
+    await second.tick_with_low_winner()
+
+    assert second.watchdog_pins() == ['2']
+
+
+def test_announced_tasks_found_when_pin_history_begins_lapse_on_the_scheduler_wall_clock(
+    schedulers: Schedulers,
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / 'scheduler_eligibility.db'
+    StarvationStateStore(db)
+    conn = sqlite3.connect(str(db))
+    with conn:
+        conn.execute('DROP TABLE watchdog_pins')
+        conn.execute(
+            'INSERT INTO watchdog_announced (project_root, task_id) VALUES (?, ?)',
+            (str(tmp_path), '2'),
+        )
+    conn.close()
+
+    rig = _rig(schedulers, tmp_path)
+
+    assert WatchdogState.load_from(db, rig.root).pin('2') == WatchdogPin(pinned_at=T0, lapsed=True)
+
+
+CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
+
+
+async def _four_starve_behind_a_cap_of_three(rig: _Rig) -> EscalationQueue:
+    """S1-S3 starve and take all three watchdog pins; the cap turns S4 away into the cohort.
+
+    S2, S3 and S4 depend on the seed until a minute apart, each released in a
+    tick a fresh critical task wins, so none is skipped or refused there and
+    oldest first is S1, S2, S3, S4.  The young high '1' is then the top
+    candidate, so they accrue refusals but no top-skips.
+    """
+    queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
+    rig.scheduler.escalation_queue = queue
+    seed = _task('0', 'critical', *(f'hot/{m}.py' for m in 'abcdef'))
+    starving = [_task(f'S{n}', 'medium', f'hot/{m}.py') for n, m in enumerate('bcde', start=1)]
+    for task in starving[1:]:
+        task['dependencies'] = ['0']
+    rig.set_tasks([seed, *starving])
+    assert await rig.tick_id() == '0'
+    for n, task in enumerate(starving[1:], start=1):
+        rig.advance(60)
+        task['dependencies'] = []
+        winner = _task(f'C{n}', 'critical', f'free/c{n}.py')
+        rig.tasks.append(winner)
+        assert await rig.tick_id() == winner['id']
+    rig.advance(FLOOR)
+    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
+    for _ in range(_COHORT_SCANS):
+        await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['S1', 'S2', 'S3']
+    [capped] = rig.detected('S4')
+    assert capped['disposition'] == 'cap_reached'
+    return queue
+
+
+def _past_the_pin_ttl(rig: _Rig) -> None:
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_never_pinned_waiter_takes_a_freed_slot_before_any_lapsed_task(
+    schedulers: Schedulers,
+    tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    first_firing = len(rig.detected())
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
+    assert [(e['task_id'], e['disposition']) for e in rig.detected()[first_firing:]] == [
+        ('S4', 'auto_pinned'), ('S1', 'auto_pinned'), ('S2', 'auto_pinned'),
+    ]
+    assert [e['disposition'] for e in rig.detected('S3')] == ['auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_after_the_next_lapse_the_least_recently_pinned_goes_first(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S3', 'S1', 'S2']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_escalation_and_never_joins_the_cap_cohort(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    [cap_l1] = _open_cap_l1s(queue)
+    assert 'task S4' in cap_l1.detail
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert sorted(rig.warned_ids()) == ['S1', 'S2', 'S3', 'S4']
+    assert _open_cap_l1s(queue) == []
+    assert all('task S3' not in e.detail for e in queue.get_by_task(AUTO_PIN_CAP_SENTINEL))
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert dict(state.waiting()) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True], ids=['same-process', 'across-restart'])
+async def test_a_lapse_then_a_restart_keeps_the_pin_order(schedulers: Schedulers, tmp_path: Path, restart: bool) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    if restart:
+        rig = _restart(schedulers, rig, tmp_path, queue, **CAP_OF_THREE)
+        assert await rig.tick_id() == '0'
+    else:
+        await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
 
 
 # ---------------------------------------------------------------------------
@@ -975,8 +1256,8 @@ async def _capped_after_a_human_close(rig: _Rig, late: dict) -> EscalationQueue:
 
 
 @pytest.mark.asyncio
-async def test_a_new_first_blocker_module_files_a_new_cap_l1(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+async def test_a_new_first_blocker_module_files_a_new_cap_l1(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     queue = await _capped_after_a_human_close(rig, _task('S5', 'medium', 'hot/e.py'))
 
     [cap_l1] = _open_cap_l1s(queue)
@@ -986,8 +1267,8 @@ async def test_a_new_first_blocker_module_files_a_new_cap_l1(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_standing_cohort_files_nothing_after_a_human_close(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+async def test_a_standing_cohort_files_nothing_after_a_human_close(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     queue = await _capped_after_a_human_close(rig, _task('S4', 'medium', 'hot/d.py'))
 
     assert _open_cap_l1s(queue) == []
@@ -995,9 +1276,10 @@ async def test_a_standing_cohort_files_nothing_after_a_human_close(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_a_live_holder_taking_a_member_module_files_nothing_after_a_human_close(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     queue = await _capped_after_a_human_close(rig, _task('S4', 'medium', 'aa/z.py', 'hot/d.py'))
     rig.tasks.append(_task('L', 'high', 'aa/z.py'))
     rig.live_holders.add('L')
@@ -1009,8 +1291,8 @@ async def test_a_live_holder_taking_a_member_module_files_nothing_after_a_human_
 
 
 @pytest.mark.asyncio
-async def test_the_open_cap_l1_is_refreshed_in_place_as_the_cohort_changes(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+async def test_the_open_cap_l1_is_refreshed_in_place_as_the_cohort_changes(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     queue = await _three_starve_behind_a_cap_of_two(rig, _task('S4', 'medium', 'hot/d.py'))
     [filed] = _open_cap_l1s(queue)
 
@@ -1047,10 +1329,11 @@ def _reloaded(rig: _Rig, **watchdog: Any) -> None:
 @pytest.mark.parametrize('reload', ['skip_threshold', 'enabled', 'idle_only_secs'])
 @pytest.mark.parametrize('skip_threshold', [50, 150])
 async def test_a_reload_that_stops_the_cohort_firing_resolves_the_cap_l1(
+    schedulers: Schedulers,
     tmp_path: Path, skip_threshold: int, reload: str,
 ) -> None:
     _prior_cohort_refusals(tmp_path, skip_threshold)
-    rig = _rig(tmp_path, skip_threshold=skip_threshold, **CAP_OF_TWO)
+    rig = _rig(schedulers, tmp_path, skip_threshold=skip_threshold, **CAP_OF_TWO)
     queue = await _three_starve_behind_a_cap_of_two(rig)
     [cap_l1] = _open_cap_l1s(queue)
 
@@ -1075,8 +1358,8 @@ async def test_a_reload_that_stops_the_cohort_firing_resolves_the_cap_l1(
 
 
 @pytest.mark.asyncio
-async def test_a_live_holder_caps_the_cohort_without_an_l1(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+async def test_a_live_holder_caps_the_cohort_without_an_l1(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     rig.live_holders.add('0')
     queue = await _three_starve_behind_a_cap_of_two(rig)
 
@@ -1087,9 +1370,10 @@ async def test_a_live_holder_caps_the_cohort_without_an_l1(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_a_heartbeating_holder_reads_live_however_long_the_tick_runs_after_its_task_read(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     rig.live_holders.add('0')
     queue = await _three_starve_behind_a_cap_of_two(rig)
     assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
@@ -1104,9 +1388,10 @@ async def test_a_heartbeating_holder_reads_live_however_long_the_tick_runs_after
 @pytest.mark.asyncio
 @pytest.mark.parametrize('slow_ticks', [False, True], ids=['prompt-ticks', 'slow-ticks'])
 async def test_a_holder_that_stops_heartbeating_files_one_cap_l1(
+    schedulers: Schedulers,
     tmp_path: Path, slow_ticks: bool,
 ) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     rig.live_holders.add('0')
     queue = await _three_starve_behind_a_cap_of_two(rig)
     assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
@@ -1139,8 +1424,8 @@ async def _capped_behind_a_live_holder(rig: _Rig) -> EscalationQueue:
 
 
 @pytest.mark.asyncio
-async def test_a_holder_dispatched_but_not_yet_claimed_files_no_cap_l1(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+async def test_a_holder_dispatched_but_not_yet_claimed_files_no_cap_l1(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     queue = await _capped_behind_a_live_holder(rig)
 
     rig.tasks.append(_task('D', 'low', 'hot/x.py'))
@@ -1160,8 +1445,8 @@ async def test_a_holder_dispatched_but_not_yet_claimed_files_no_cap_l1(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_a_finished_holder_still_holding_its_locks_files_no_cap_l1(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, **CAP_OF_TWO)
+async def test_a_finished_holder_still_holding_its_locks_files_no_cap_l1(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, **CAP_OF_TWO)
     queue = await _capped_behind_a_live_holder(rig)
 
     rig.set_status('0', 'done')

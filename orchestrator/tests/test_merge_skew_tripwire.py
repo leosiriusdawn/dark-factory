@@ -25,6 +25,32 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+pytestmark = pytest.mark.medium
+
+
+@pytest_asyncio.fixture()
+async def _drained_oracle_registry():
+    """Yield ``_ABANDONED_ORACLES``; on teardown, cancel + drain whatever
+    remains.
+
+    Teardown-ONLY: deliberately does not ``.clear()`` the registry at
+    setup. Clearing would drop the strong reference to a task left
+    in-flight by an earlier test, which would GC it mid-flight — exactly
+    the hazard this registry exists to prevent. Mirrors
+    ``_drained_probe_registry`` in dashboard/tests/test_healthz_deadline.py.
+    A RED assertion failure here must fail loudly, not leak a pending
+    task into the rest of the orchestrator suite.
+    """
+    from orchestrator.merge_lane import skew_tripwire as merge_skew_tripwire
+
+    registry = merge_skew_tripwire._ABANDONED_ORACLES
+    yield registry
+    pending = set(registry)
+    if pending:
+        for task in pending:
+            task.cancel()
+        await asyncio.wait(pending, timeout=5.0)
+
 
 class TestLoadBearingOracle:
     """Unit tests for _run_load_bearing_oracle(project_root, oracle_cmd, changed_files).
@@ -145,6 +171,7 @@ exit 0
         assert result is False
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures('_drained_oracle_registry')
     async def test_hanging_script_times_out_and_returns_false(
         self, tmp_path: Path,
     ) -> None:
@@ -222,29 +249,6 @@ class TestAbandonedOracleRegistry:
                     raise RuntimeError('oracle cleanup blew up') from None
                 raise
             return (0, '', '')  # pragma: no cover — unreachable: the Event above is never set
-
-    @pytest_asyncio.fixture()
-    async def _drained_oracle_registry(self):
-        """Yield ``_ABANDONED_ORACLES``; on teardown, cancel + drain whatever
-        remains.
-
-        Teardown-ONLY: deliberately does not ``.clear()`` the registry at
-        setup. Clearing would drop the strong reference to a task left
-        in-flight by an earlier test, which would GC it mid-flight — exactly
-        the hazard this registry exists to prevent. Mirrors
-        ``_drained_probe_registry`` in dashboard/tests/test_healthz_deadline.py.
-        A RED assertion failure here must fail loudly, not leak a pending
-        task into the rest of the orchestrator suite.
-        """
-        from orchestrator.merge_lane import skew_tripwire as merge_skew_tripwire
-
-        registry = merge_skew_tripwire._ABANDONED_ORACLES
-        yield registry
-        pending = set(registry)
-        if pending:
-            for task in pending:
-                task.cancel()
-            await asyncio.wait(pending, timeout=5.0)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -795,6 +799,7 @@ class TestEmitTripwire:
             update_task=update_task,
         )
 
+    @pytest.mark.usefixtures('_drained_oracle_registry')
     async def test_oracle_timeout_secs_forwarded_bounds_a_hanging_oracle(
         self, tmp_path: Path,
     ) -> None:

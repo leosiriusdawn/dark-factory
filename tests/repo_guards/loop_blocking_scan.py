@@ -240,8 +240,7 @@ DOTTED_PRIMITIVES: dict[str, str] = {
     'shutil.rmtree': (
         'filesystem: a recursive delete, one unlink syscall per file, all of '
         'them on the calling thread; this is the primitive behind '
-        'reconciliation/cli_stage_runner.py::gc_run_config_dir, which three '
-        'harness.py coroutines call inline'
+        'reconciliation/cli_stage_runner.py::gc_run_config_dir'
     ),
 
     # -- lock: an flock waits on ANOTHER process, with no bound

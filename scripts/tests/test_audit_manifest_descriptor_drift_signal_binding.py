@@ -21,9 +21,8 @@ from dashboard.data.prd_attribution import lineage_entry
 from dashboard.data.prd_view import PrdDocument, SignalCause, signal_of
 from manifest_drift_fixtures import labelled_row, make_project, run_cli
 from shared.capability_manifest import load_capability_manifest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # THE SIGNAL-BINDING CHECK (task 6582).

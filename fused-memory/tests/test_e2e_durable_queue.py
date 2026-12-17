@@ -12,6 +12,8 @@ import asyncio
 import collections
 import contextlib
 import json
+import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -20,8 +22,9 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _queued_write_fixtures import insert_raw_row, queued
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.middleware.dead_letter_escalator import (
@@ -31,22 +34,22 @@ from fused_memory.middleware.dead_letter_escalator import (
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import Mem0WriteState, render_add_memory_message
 from fused_memory.reconciliation.stage_stats import derive_stage_stats
-from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.overreach_shadow import SIDECAR_FILENAME
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest_asyncio.fixture
-async def integrated_service(mock_config):
+async def integrated_service(mock_config, build_memory_service):
     """MemoryService with real DurableWriteQueue, mocked Graphiti/Mem0."""
-    svc = mock_memory_backends(MemoryService(mock_config))
+    svc = build_memory_service(mock_config, **mock_memory_backends())
 
-    # Real initialize — creates DurableWriteQueue with real SQLite
+    # Real initialize — opens the DurableWriteQueue's real SQLite store
     await svc.initialize()
+    await svc.start()
     queue = svc.durable_queue
-    assert queue is not None, 'MemoryService.initialize() built no DurableWriteQueue'
     # Rationale: test_integrated_service_queue_commits_do_not_wait_on_the_disk
     async with queue._require_access().write() as db:
         await db.execute('PRAGMA synchronous=OFF')
@@ -102,7 +105,7 @@ class TestIntegrationFlow:
             return s if s['counts'].get('completed', 0) >= 1 else None
 
         stats = await poll_until(_completed, message='timed out waiting for the item to be processed')
-        svc.graphiti.add_episode.assert_called_once()
+        injected_backends(svc).graphiti.add_episode.assert_called_once()
         assert stats['counts'].get('completed', 0) == 1
 
     @pytest.mark.asyncio
@@ -121,7 +124,7 @@ class TestIntegrationFlow:
         )
         assert SourceStore.mem0 in result.stores_written
         # IDs are now returned synchronously — no sleep needed
-        svc.mem0.add.assert_called_once()
+        injected_backends(svc).mem0.add.assert_called_once()
         assert result.memory_ids == ['mem0-1']
         # No queue item created for Mem0 — queue should have 0 items
         stats = await svc.durable_queue.get_stats()
@@ -140,7 +143,7 @@ class TestIntegrationFlow:
         None here is NodeNotFoundError once the write actually executes.
         """
         svc = integrated_service
-        svc.graphiti.add_episode.return_value = None
+        injected_backends(svc).graphiti.add_episode.return_value = None
 
         result = await svc.add_episode(
             content='User discussed auth changes',
@@ -151,11 +154,11 @@ class TestIntegrationFlow:
         # Poll until the worker has invoked graphiti.add_episode, instead of
         # a fixed sleep that can race under full-suite CPU load.
         await poll_until(
-            lambda: svc.graphiti.add_episode.called,
+            lambda: injected_backends(svc).graphiti.add_episode.called,
             message='timed out waiting for graphiti.add_episode to be called',
         )
-        svc.graphiti.add_episode.assert_called_once()
-        call_kwargs = svc.graphiti.add_episode.call_args[1]
+        injected_backends(svc).graphiti.add_episode.assert_called_once()
+        call_kwargs = injected_backends(svc).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('uuid') is None
 
     @pytest.mark.asyncio
@@ -171,7 +174,7 @@ class TestIntegrationFlow:
         mock_result.edges = [
             MagicMock(fact=fact, source_node_uuid='', target_node_uuid='')
         ]
-        svc.graphiti.add_episode.return_value = mock_result
+        injected_backends(svc).graphiti.add_episode.return_value = mock_result
 
         result = await svc.add_episode(
             content='User discussed formatting preferences',
@@ -190,10 +193,10 @@ class TestIntegrationFlow:
             _both_completed,
             message='timed out waiting for the episode and mem0 fact items to complete',
         )
-        svc.graphiti.add_episode.assert_called_once()
+        injected_backends(svc).graphiti.add_episode.assert_called_once()
         assert stats['counts'] == {'completed': 2}
-        svc.mem0.add.assert_awaited_once()
-        assert svc.mem0.add.await_args.kwargs['content'] == fact
+        injected_backends(svc).mem0.add.assert_awaited_once()
+        assert injected_backends(svc).mem0.add.await_args.kwargs['content'] == fact
 
     @pytest.mark.asyncio
     async def test_dual_write_both_paths(self, integrated_service):
@@ -212,18 +215,18 @@ class TestIntegrationFlow:
         # Poll until the queue has processed both writes, instead of a fixed
         # sleep that can race under full-suite CPU load.
         await poll_until(
-            lambda: svc.graphiti.add_episode.called and svc.mem0.add.called,
+            lambda: injected_backends(svc).graphiti.add_episode.called and injected_backends(svc).mem0.add.called,
             message='timed out waiting for both graphiti and mem0 writes to process',
         )
-        svc.graphiti.add_episode.assert_called_once()
-        svc.mem0.add.assert_called_once()
+        injected_backends(svc).graphiti.add_episode.assert_called_once()
+        injected_backends(svc).mem0.add.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_replay_from_store_enqueues_batch(self, integrated_service):
         """replay_from_store -> items enqueued -> workers process all."""
         svc = integrated_service
 
-        svc.mem0.get_all = AsyncMock(return_value={
+        injected_backends(svc).mem0.get_all = AsyncMock(return_value={
             'results': [
                 {'memory': 'fact one', 'metadata': {'category': 'temporal_facts'}},
                 {'memory': 'fact two', 'metadata': {'category': 'entities_and_relations'}},
@@ -245,7 +248,7 @@ class TestIntegrationFlow:
             timeout=20.0,
             message='timed out waiting for all replayed items to complete',
         )
-        assert svc.graphiti.add_episode.call_count == 3
+        assert injected_backends(svc).graphiti.add_episode.call_count == 3
         assert stats['counts'].get('completed', 0) == 3
 
 
@@ -268,7 +271,7 @@ class TestFailureRecovery:
                 raise RuntimeError('Graphiti timeout')
             return {'ok': True}
 
-        svc.graphiti.add_episode = flaky_graphiti
+        injected_backends(svc).graphiti.add_episode = flaky_graphiti
 
         await svc.add_memory(
             content='The billing API depends on Stripe',
@@ -297,7 +300,7 @@ class TestFailureRecovery:
     async def test_permanent_failure_dead_lettered(self, integrated_service):
         """graphiti always fails -> item exhausts max_attempts -> dead-lettered."""
         svc = integrated_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+        injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
 
         await svc.add_memory(
             content='The auth service depends on Redis',
@@ -326,7 +329,7 @@ class TestFailureRecovery:
     async def test_replay_dead_after_fix(self, integrated_service):
         """dead-letter item -> fix graphiti -> replay_dead -> item completes."""
         svc = integrated_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('broken'))
+        injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('broken'))
 
         await svc.add_memory(
             content='The auth service depends on Redis',
@@ -348,7 +351,7 @@ class TestFailureRecovery:
         assert len(dead) == 1
 
         # "Fix" graphiti
-        svc.graphiti.add_episode = AsyncMock(return_value={'ok': True})
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         count = await svc.durable_queue.replay_dead('test')
         assert count == 1
@@ -365,10 +368,10 @@ class TestFailureRecovery:
         assert stats['counts'].get('completed', 0) == 1
 
     @pytest.mark.asyncio
-    async def test_crash_recovery(self, mock_config):
+    async def test_crash_recovery(self, mock_config, build_memory_service):
         """Enqueue item, close before processing, new service recovers and processes it."""
         # Service 1: enqueue but close quickly
-        svc1 = mock_memory_backends(MemoryService(mock_config))
+        svc1 = build_memory_service(mock_config, **mock_memory_backends())
 
         await svc1.initialize()
 
@@ -382,14 +385,13 @@ class TestFailureRecovery:
         await svc1.close()
 
         # Service 2: same data_dir -> should recover the item
-        svc2 = mock_memory_backends(MemoryService(mock_config))
-        svc2.graphiti.add_episode = AsyncMock(return_value={'ok': True})
+        svc2 = build_memory_service(mock_config, **mock_memory_backends())
+        injected_backends(svc2).graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         await svc2.initialize()
-        assert svc2.durable_queue is not None
+        await svc2.start()
 
         async def _completed():
-            assert svc2.durable_queue is not None
             s = await svc2.durable_queue.get_stats()
             return s if s['counts'].get('completed', 0) >= 1 else None
 
@@ -401,7 +403,7 @@ class TestFailureRecovery:
 
         # The recovered item should have been processed by svc2
         assert stats['counts'].get('completed', 0) >= 1
-        svc2.graphiti.add_episode.assert_called()
+        injected_backends(svc2).graphiti.add_episode.assert_called()
 
         await svc2.close()
 
@@ -417,7 +419,7 @@ class TestConcurrencyStress:
     async def test_100_concurrent_writes_all_complete(self, integrated_service):
         """Fire 100 add_memory calls concurrently -> all 100 complete."""
         svc = integrated_service
-        svc.graphiti.add_episode = AsyncMock(return_value={'ok': True})
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         tasks = [
             svc.add_memory(
@@ -445,7 +447,7 @@ class TestConcurrencyStress:
             message='timed out waiting for all 100 writes to complete',
         )
         assert stats['counts'].get('completed', 0) == 100
-        assert svc.graphiti.add_episode.call_count == 100
+        assert injected_backends(svc).graphiti.add_episode.call_count == 100
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
@@ -468,7 +470,7 @@ class TestConcurrencyStress:
                 current -= 1
             return {'ok': True}
 
-        svc.graphiti.add_episode = tracking_execute
+        injected_backends(svc).graphiti.add_episode = tracking_execute
 
         tasks = [
             svc.add_memory(
@@ -500,7 +502,7 @@ class TestConcurrencyStress:
     async def test_multi_project_concurrent(self, integrated_service):
         """3 projects x 20 items each -> all 60 complete independently."""
         svc = integrated_service
-        svc.graphiti.add_episode = AsyncMock(return_value={'ok': True})
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         projects = ['alpha', 'beta', 'gamma']
         tasks = []
@@ -528,13 +530,13 @@ class TestConcurrencyStress:
             message='timed out waiting for all 60 writes to complete',
         )
         assert stats['counts'].get('completed', 0) == 60
-        assert svc.graphiti.add_episode.call_count == 60
+        assert injected_backends(svc).graphiti.add_episode.call_count == 60
 
         for project in projects:
             project_stats = await svc.durable_queue.get_stats(group_id=project)
             assert project_stats['counts'] == {'completed': 20}, project
         assert collections.Counter(
-            c.kwargs['group_id'] for c in svc.graphiti.add_episode.call_args_list
+            c.kwargs['group_id'] for c in injected_backends(svc).graphiti.add_episode.call_args_list
         ) == {p: 20 for p in projects}
 
     @pytest.mark.asyncio
@@ -547,7 +549,7 @@ class TestConcurrencyStress:
             await asyncio.sleep(0.1)
             return {'ok': True}
 
-        svc.graphiti.add_episode = slow_graphiti
+        injected_backends(svc).graphiti.add_episode = slow_graphiti
 
         tasks = [
             svc.add_memory(
@@ -647,7 +649,7 @@ class TestQueueStats:
             await asyncio.sleep(0.2)
             return {'ok': True}
 
-        svc.graphiti.add_episode = slow_graphiti
+        injected_backends(svc).graphiti.add_episode = slow_graphiti
 
         for i in range(10):
             await svc.durable_queue.enqueue(queued('add_episode', {
@@ -687,7 +689,7 @@ class TestQueueStats:
     async def test_stats_after_completion(self, integrated_service):
         """All items processed -> completed count matches total enqueued."""
         svc = integrated_service
-        svc.graphiti.add_episode = AsyncMock(return_value={'ok': True})
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         for i in range(15):
             await svc.durable_queue.enqueue(queued('add_episode', {
@@ -732,18 +734,20 @@ async def test_durable_queue_wired_with_terminal_hook(integrated_service):
 
 
 @contextlib.asynccontextmanager
-async def _service_journaled_by(mock_config, journal: WriteJournal):
-    """integrated_service + *journal*, wired in PRODUCTION order.
-
-    server/main.py calls initialize() before set_write_journal(), so the queue
-    (and its on_terminal hook) is built while the journal is still None.
-    """
+async def _service_journaled_by(
+    mock_config, build_memory_service, journal: WriteJournal,
+    *, known_projects: dict[str, str] | None = None,
+):
+    """integrated_service + *journal*, wired at construction as server/main.py wires it."""
+    await journal.initialize()
     # Same mocked-backend definition as integrated_service — deliberately not a
     # second copy of it.
-    svc = mock_memory_backends(MemoryService(mock_config))
+    svc = build_memory_service(
+        mock_config, write_journal=journal, known_projects=known_projects,
+        **mock_memory_backends(),
+    )
     await svc.initialize()
-    await journal.initialize()
-    svc.set_write_journal(journal)
+    await svc.start()
     try:
         yield svc
     finally:
@@ -752,10 +756,10 @@ async def _service_journaled_by(mock_config, journal: WriteJournal):
 
 
 @pytest_asyncio.fixture
-async def journaled_service(mock_config, tmp_path):
-    """integrated_service + a real WriteJournal, wired in production order."""
+async def journaled_service(mock_config, build_memory_service, tmp_path):
+    """integrated_service + a real WriteJournal, wired at construction."""
     journal = WriteJournal(tmp_path / 'wj_e2e')
-    async with _service_journaled_by(mock_config, journal) as svc:
+    async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
 
 
@@ -789,7 +793,7 @@ class TestTerminalOutcomeWrittenBack:
     @pytest.mark.asyncio
     async def test_dead_lettered_add_episode_row_shows_dead(self, journaled_service):
         svc, journal = journaled_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+        injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
 
         await svc.add_episode(content='an episode that never lands', project_id='test')
         write_op_id = await _sole_queue_write_op_id(svc)
@@ -816,7 +820,7 @@ class TestTerminalOutcomeWrittenBack:
     ):
         """Queue-wide, not add_episode-specific."""
         svc, journal = journaled_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+        injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
 
         await svc.add_memory(
             content='The auth service depends on Redis',
@@ -871,7 +875,7 @@ class TestTerminalOutcomeWrittenBack:
         journal must keep the truth after the queue row is gone.
         """
         svc, journal = journaled_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+        injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
 
         await svc.add_episode(content='an episode that never lands', project_id='test')
         write_op_id = await _sole_queue_write_op_id(svc)
@@ -898,7 +902,7 @@ class TestTerminalOutcomeWrittenBack:
     async def test_replayed_dead_letter_row_shows_completed(self, journaled_service):
         """Last-write-wins is the correct final truth after a good replay."""
         svc, journal = journaled_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+        injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
 
         await svc.add_episode(content='an episode that eventually lands',
                               project_id='test')
@@ -911,7 +915,7 @@ class TestTerminalOutcomeWrittenBack:
 
         await poll_until(_stamped_dead, timeout=20.0, message='never stamped dead')
 
-        svc.graphiti.add_episode = AsyncMock(return_value=None)
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
         assert await svc.durable_queue.replay_dead() >= 1
 
         async def _stamped_completed():
@@ -957,7 +961,7 @@ class TestTerminalOutcomeWrittenBack:
             await asyncio.wait_for(stamped.wait(), timeout=20.0)
             return {'results': [{'id': 'mem0-1'}]}
 
-        svc.mem0.add = AsyncMock(side_effect=_mem0_add_slower_than_the_queue)
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=_mem0_add_slower_than_the_queue)
 
         await svc.add_memory(
             content='The auth service depends on Redis',
@@ -1024,21 +1028,21 @@ class _SuccessRowBlockingJournal(WriteJournal):
 
 
 @pytest_asyncio.fixture
-async def budget_stalled_service(mock_config, tmp_path):
+async def budget_stalled_service(mock_config, build_memory_service, tmp_path):
     """journaled_service with a narrowed attempt budget and a stalling journal."""
     mock_config.queue.write_timeout_seconds = _ATTEMPT_BUDGET_SECONDS
     journal = _SuccessRowStallingJournal(
         tmp_path / 'wj_e2e', stall_seconds=3 * _ATTEMPT_BUDGET_SECONDS,
     )
-    async with _service_journaled_by(mock_config, journal) as svc:
+    async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
 
 
 @pytest_asyncio.fixture
-async def success_row_blocked_service(mock_config, tmp_path):
+async def success_row_blocked_service(mock_config, build_memory_service, tmp_path):
     """journaled_service whose journal blocks every success row."""
     journal = _SuccessRowBlockingJournal(tmp_path / 'wj_e2e')
-    async with _service_journaled_by(mock_config, journal) as svc:
+    async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
 
 
@@ -1067,7 +1071,7 @@ class TestLandedWriteOutlivesAttemptBudget:
         assert [(op['backend'], op['success']) for op in backend_ops] == [
             ('graphiti', 1)
         ]
-        assert svc.graphiti.add_episode.await_count == 1
+        assert injected_backends(svc).graphiti.add_episode.await_count == 1
         row = await journal.get_write_op(write_op_id)
         assert row['terminal_error'] is None
 
@@ -1084,7 +1088,7 @@ class TestLandedWriteOutlivesAttemptBudget:
                 target_node_uuid='',
             )
         ]
-        svc.graphiti.add_episode.return_value = episode
+        injected_backends(svc).graphiti.add_episode.return_value = episode
         journal.stall_backend = 'mem0'
 
         await svc.add_episode(
@@ -1102,7 +1106,7 @@ class TestLandedWriteOutlivesAttemptBudget:
         )
         assert journal.stall_backend is None, 'the mem0 success row never stalled'
         assert stats['counts'] == {'completed': 2}
-        assert svc.mem0.add.await_count == 1
+        assert injected_backends(svc).mem0.add.await_count == 1
 
     @pytest.mark.asyncio
     async def test_slow_journal_write_after_mem0_add_landing_does_not_replay_the_write(
@@ -1132,7 +1136,7 @@ class TestLandedWriteOutlivesAttemptBudget:
         assert stats['counts'] == {'completed': 1}
         backend_ops = await journal.get_backend_ops_for_write_op('mem0-add-op')
         assert [(op['backend'], op['success']) for op in backend_ops] == [('mem0', 1)]
-        assert svc.mem0.add.await_count == 1
+        assert injected_backends(svc).mem0.add.await_count == 1
 
 
 @pytest.mark.timing(
@@ -1154,7 +1158,7 @@ class TestAttemptBudgetCutsAnUnlandedWrite:
                 first_call = False
                 await asyncio.sleep(3 * _ATTEMPT_BUDGET_SECONDS)
 
-        svc.graphiti.add_episode.side_effect = _first_call_outlives_the_budget
+        injected_backends(svc).graphiti.add_episode.side_effect = _first_call_outlives_the_budget
 
         await svc.add_episode(
             content='an episode that lands on its retry', project_id='test'
@@ -1173,7 +1177,7 @@ class TestAttemptBudgetCutsAnUnlandedWrite:
             ('graphiti', 0, 'CancelledError: '),
             ('graphiti', 1, None),
         ]
-        assert svc.graphiti.add_episode.await_count == 2
+        assert injected_backends(svc).graphiti.add_episode.await_count == 2
 
 
 class TestInterruptedSuccessRowWrite:
@@ -1193,7 +1197,7 @@ class TestInterruptedSuccessRowWrite:
         assert [op for op in backend_ops if op['success'] == 0] == [], (
             'the graphiti call returned, so no backend failure may be journaled'
         )
-        assert svc.graphiti.add_episode.await_count == 1
+        assert injected_backends(svc).graphiti.add_episode.await_count == 1
 
 
 class TestAddMemoryReportsGraphitiQueued:
@@ -1273,6 +1277,15 @@ def _filed_escalations(root):
     return [json.loads(p.read_text()) for p in sorted(queue_dir.glob('esc-*.json'))]
 
 
+def _delete_sqlite_files(paths: Iterable[Path]) -> None:
+    """A listed -wal/-shm may already be gone: a sub-close cut at its budget
+    (fused-memory/src/fused_memory/services/memory_service.py::MemoryService._safe_close)
+    shuts its connection after close() returns
+    (shared/src/shared/async_sqlite_base.py::AtomicConnection.close), and SQLite removes them."""
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
 async def _poll_for_escalation(root):
     """Wait for the alarm to land, reading ONLY the escalation queue."""
     return await poll_until(
@@ -1283,21 +1296,37 @@ async def _poll_for_escalation(root):
     )
 
 
+_LOST_EPISODE_CONTENT = 'the only surviving copy of this content'
+
+
+async def _dead_letter_one_episode(svc, root) -> None:
+    """Queue one add_episode of _LOST_EPISODE_CONTENT whose Graphiti write always fails; wait for its alarm."""
+    injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+    await svc.add_episode(content=_LOST_EPISODE_CONTENT, project_id='main')
+    await _poll_for_escalation(root)
+
+
+@pytest_asyncio.fixture
+async def escalating_service(mock_config, build_memory_service, tmp_path):
+    """journaled_service with project 'main' registered at *tmp_path*, where its alarms file."""
+    journal = WriteJournal(tmp_path / 'wj_e2e')
+    async with _service_journaled_by(
+        mock_config, build_memory_service, journal, known_projects={'main': str(tmp_path)},
+    ) as svc:
+        yield svc, journal
+
+
 class TestAddEpisodeDeadLetterIsObservable:
     @pytest.mark.asyncio
     async def test_a_dead_lettered_add_episode_reaches_the_escalation_queue(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
-        svc, _journal = journaled_service
+        svc, _journal = escalating_service
         # The esc-3561-3 shape: NodeNotFoundError, one per write, each naming a
         # different uuid — which is why the fold keys on the class, not the text.
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             side_effect=RuntimeError('node 0e1d2c3b-aaaa-bbbb-cccc-444455556666 not found')
         )
-        # The fixture deliberately does NOT do this, mirroring server/main.py's
-        # initialize()-then-inject order. Without it the escalation correctly
-        # refuses to file rather than guessing a root.
-        svc.set_known_projects({'main': str(tmp_path)})
 
         response = await svc.add_episode(
             content='an episode the caller was told had been accepted',
@@ -1332,7 +1361,7 @@ class TestAddEpisodeDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_nothing_but_the_escalation_queue_was_needed(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         """The negative half of the property: the alarm is self-sufficient.
 
@@ -1341,27 +1370,61 @@ class TestAddEpisodeDeadLetterIsObservable:
         the escalation and finds the operation, the project, the attempt count
         and the lost content still there.
         """
-        svc, journal = journaled_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
-        svc.set_known_projects({'main': str(tmp_path)})
-
-        await svc.add_episode(
-            content='the only surviving copy of this content', project_id='main',
-        )
-        await _poll_for_escalation(tmp_path)
+        svc, journal = escalating_service
+        await _dead_letter_one_episode(svc, tmp_path)
 
         await svc.close()
         await journal.close()
-        for db in tmp_path.rglob('*.db*'):
-            db.unlink()
+        _delete_sqlite_files(tmp_path.rglob('*.db*'))
+        assert list(tmp_path.rglob('*.db*')) == [], (
+            'every sqlite file must be gone before the escalation is read'
+        )
 
         record = _filed_escalations(tmp_path)[0]
         assert "operation='add_episode'" in record['detail'], record['detail']
         assert "project_id='main'" in record['detail'], record['detail']
         assert 'attempts=' in record['detail'], record['detail']
-        assert 'the only surviving copy of this content' in record['detail'], (
+        assert _LOST_EPISODE_CONTENT in record['detail'], (
             'the content preview is the last trace of what was lost'
         )
+
+    @pytest.mark.asyncio
+    async def test_a_listed_sqlite_file_removed_before_its_unlink_is_tolerated(
+        self, escalating_service, tmp_path,
+    ):
+        """SQLite removes a -shm when its last connection shuts, which can land between listing and unlink.
+
+        In the offline-lane flake that connection was the shadow close
+        MemoryService.close cut at its budget. This test's reader usually
+        forces that cut too, but the reader alone keeps the -shm listed, so
+        the cut is not asserted here.
+        """
+        svc, journal = escalating_service
+        await _dead_letter_one_episode(svc, tmp_path)
+
+        sidecar = Path(svc.config.queue.data_dir) / SIDECAR_FILENAME
+        sidecar_shm = sidecar.with_name(f'{sidecar.name}-shm')
+
+        with contextlib.closing(sqlite3.connect(sidecar, isolation_level=None)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM judged_episodes').fetchone()
+            await svc.close()
+            await journal.close()
+            listed = sorted(tmp_path.rglob('*.db*'))
+
+        assert sidecar_shm in listed, (
+            f'a -shm is listed while a connection still holds it; got {listed}'
+        )
+        await poll_until(
+            lambda: not sidecar_shm.exists(),
+            message=f'SQLite never removed {sidecar_shm} when its last connection shut',
+        )
+
+        _delete_sqlite_files(listed)
+
+        assert list(tmp_path.rglob('*.db*')) == []
+        record = _filed_escalations(tmp_path)[0]
+        assert _LOST_EPISODE_CONTENT in record['detail'], record['detail']
 
 
 class TestAddMemoryGraphitiLegDeadLetterIsObservable:
@@ -1377,13 +1440,12 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_the_caller_is_told_graphiti_was_queued_at_enqueue_time(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         """The claim the response makes, and the one the alarm says it made."""
         from fused_memory.models.enums import MemoryCategory
 
-        svc, _journal = journaled_service
-        svc.set_known_projects({'main': str(tmp_path)})
+        svc, _journal = escalating_service
 
         response = await svc.add_memory(
             content='a decision the caller was told had been recorded',
@@ -1410,15 +1472,14 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_a_dead_lettered_graphiti_leg_reaches_the_escalation_queue(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         from fused_memory.models.enums import MemoryCategory
 
-        svc, _journal = journaled_service
-        svc.graphiti.add_episode = AsyncMock(
+        svc, _journal = escalating_service
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             side_effect=RuntimeError('node 0e1d2c3b-aaaa-bbbb-cccc-444455556666 not found')
         )
-        svc.set_known_projects({'main': str(tmp_path)})
 
         response = await svc.add_memory(
             content='a decision the caller was told had been recorded',
@@ -1448,22 +1509,21 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_an_operation_with_no_synchronous_claim_says_so(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         """The neutral default, so an operator is not told a lie was told when
         it wasn't.
 
-        `mem0_classify_and_add` carries no `_write_op_id` and makes no
-        synchronous promise to anybody — it is enqueued by
-        `_dual_write_callback`, long after the caller has gone.
+        `mem0_classify_and_add` makes no synchronous promise to anybody — it
+        is enqueued by `_dual_write_callback`, long after the caller has gone.
         """
-        svc, _journal = journaled_service
-        svc.set_known_projects({'main': str(tmp_path)})
-        svc.mem0.add = AsyncMock(side_effect=RuntimeError('mem0 is down'))
+        svc, _journal = escalating_service
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=RuntimeError('mem0 is down'))
 
-        # Enqueued directly, exactly as `_dual_write_callback` does it: one
-        # item per extracted fact, in the project's mem0_ group, with no
-        # `_write_op_id` because there is no write_ops row to join back to.
+        # Enqueued directly in the legacy shape: one item per extracted fact,
+        # in the project's mem0_ group, with no `_write_op_id`. A fact
+        # `_dual_write_callback` enqueues carries its own id
+        # (`QueuedMem0Fact.extracted`); a legacy row without one still drains.
         await svc.durable_queue.enqueue(queued('mem0_classify_and_add', {'fact_text': 'a derived fact nobody will ever see',
                      'project_id': 'main'}, group_id='mem0_main'))
 
@@ -1472,8 +1532,8 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
         assert "operation='mem0_classify_and_add'" in detail, detail
         assert 'write_op_id=None' in detail, (
-            'the operation 3582\'s terminal hook skips — and the hole this '
-            'alarm exists to close'
+            'a legacy id-less row is one 3582\'s terminal hook skips, and the '
+            'alarm must still fire for it'
         )
         assert _REPORTED_TO_CALLER_DEFAULT in detail, detail
 
@@ -1483,7 +1543,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
 
     @pytest.mark.asyncio
     async def test_a_typo_operation_dead_letters_unexecuted_and_alarms_with_its_raw_body(
-        self, mock_config, tmp_path, monkeypatch,
+        self, mock_config, build_memory_service, tmp_path, monkeypatch,
     ):
         filed: list[dict] = []
         monkeypatch.setattr(
@@ -1500,7 +1560,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
 
         # The row is written by another build: it is already in the store
         # when this service starts, and startup recovery picks it up.
-        writer = mock_memory_backends(MemoryService(mock_config))
+        writer = build_memory_service(mock_config, **mock_memory_backends())
         await writer.initialize()
         await writer.close()
         await insert_raw_row(
@@ -1508,14 +1568,15 @@ class TestUndecodableRowIsRefusedNotExecuted:
             group_id='main', operation='typo_op', payload_text=body,
         )
 
-        svc = mock_memory_backends(MemoryService(mock_config))
+        svc = build_memory_service(
+            mock_config, known_projects={'main': str(tmp_path)}, **mock_memory_backends(),
+        )
         graphiti_add_episode = AsyncMock(return_value=None)
-        svc.graphiti.add_episode = graphiti_add_episode
-        svc.set_known_projects({'main': str(tmp_path)})
+        injected_backends(svc).graphiti.add_episode = graphiti_add_episode
         await svc.initialize()
+        await svc.start()
         try:
             queue = svc.durable_queue
-            assert queue is not None
 
             async def _dead():
                 items = await queue.get_dead_items()
@@ -1532,3 +1593,4 @@ class TestUndecodableRowIsRefusedNotExecuted:
         assert dead[0]['error'].startswith('UnknownQueueOperation: '), dead[0]['error']
         graphiti_add_episode.assert_not_awaited()
         assert [call['content_preview'] for call in filed] == [body]
+        assert [call['error_class'] for call in filed] == ['UnknownQueueOperation']

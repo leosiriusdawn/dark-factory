@@ -30,6 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 
 import merge_lane_ratchet_merge as driver
 
+pytestmark = pytest.mark.medium
+
 _REPO_ROOT = Path(__file__).parents[2]
 
 
@@ -311,6 +313,7 @@ _DRIVER_FILES = (
     'scripts/source_measures.py',
     'scripts/_checkout.py',
     'shared/src/shared/__init__.py',
+    'shared/src/shared/durability.py',
     'shared/src/shared/safe_io.py',
 )
 

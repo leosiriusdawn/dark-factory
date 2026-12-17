@@ -123,7 +123,7 @@ the evidence that is actually load-bearing for that leg:
       removal branch regressed -- the exact branch the leased decoy's
       refusal is contrasted against.
     Both merge-band decoys are BACK-DATED past
-    RESOURCE_AUDIT_WORKTREE_GRACE_SECS first; without that the reap loop
+    LaneTimingBudgets.worktree_grace_secs first; without that the reap loop
     `continue`s past them and the whole leg is vacuous.
 
   CRASH-RECOVERY-SWEEP leg (`_recover_crashed_tasks`), evidence = the SET
@@ -342,6 +342,8 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 
+pytestmark = pytest.mark.medium
+
 #: A pgid guaranteed to be dead: os.killpg on this must raise
 #: ProcessLookupError (Linux pid_max is nowhere near 2**31-1). Mirrors
 #: test_merge_verify_lease_guard.py's _DEAD_PGID (per-file duplication
@@ -522,8 +524,8 @@ def _age_tree(path: Path, age_secs: float) -> None:
     ``_merge-*`` candidate to ``GitOps.cleanup_merge_worktree`` (and thus
     to the C1 guarded-removal primitive) once
     ``now - entry.stat().st_mtime`` exceeds
-    :attr:`SpeculativeMergeWorker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS`
-    (9000.0) -- the register-after-create race guard. A freshly-planted
+    :attr:`LaneTimingBudgets.worktree_grace_secs`
+    (9000.0 by default) -- the register-after-create race guard. A freshly-planted
     decoy is therefore ``continue``d past before any removal machinery
     runs, which would make a "survives the reaper" assertion VACUOUS.
     Pushing the mtime past that window makes the reap loop actually reach
@@ -1100,7 +1102,7 @@ class TestFiveThreeTwoSixReplayGate:
         # SpeculativeMergeWorker.reap_orphaned_merge_worktrees only reaches
         # GitOps.cleanup_merge_worktree (and thus the C1 guarded primitive)
         # for entries whose mtime age EXCEEDS
-        # RESOURCE_AUDIT_WORKTREE_GRACE_SECS (9000.0); a freshly-planted
+        # LaneTimingBudgets.worktree_grace_secs (9000.0); a freshly-planted
         # decoy is `continue`d past, which would make the reaper leg below
         # VACUOUS (survival by never-being-looked-at, not by the lease
         # guard). Back-date both merge-band decoys well past the window --
@@ -1155,7 +1157,7 @@ class TestFiveThreeTwoSixReplayGate:
             #
             # The clock is the PRODUCTION one, deliberately and explicitly:
             # this gate's subject IS real concurrent timing (the reaper's
-            # RESOURCE_AUDIT_WORKTREE_GRACE_SECS window against real mtimes,
+            # worktree_grace_secs window against real mtimes,
             # the heartbeat loop's own periodic reap, and the inflight-verify
             # progress watchdog that runs while the verify below is held).  A
             # hand-advanced clock would race its own background reap against

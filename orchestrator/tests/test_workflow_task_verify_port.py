@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import subprocess
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,6 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _git_fixtures import seed_repo
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from shared import project_layout
+from shared.project_layout import verify_logs_dir
 
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -30,6 +33,8 @@ from orchestrator.task_verify_dispatch import DispatchDecision
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState, build_workflow
+
+pytestmark = pytest.mark.medium
 
 _TASK = '6670'
 _TIP = 'a' * 40
@@ -117,7 +122,7 @@ def _expected_call(wf: TaskWorkflow, event_store: EventStore | None) -> tuple[tu
         'task_files': wf._task_files,
         'attempt_id': 1,
         'task_id': _TASK,
-        'archive_root': MOCK_WORKFLOW_PROJECT_ROOT / 'data' / 'verify-logs',
+        'archive_root': verify_logs_dir(MOCK_WORKFLOW_PROJECT_ROOT),
         'force_workspace': False,
         'role': 'task',
         'event_store': event_store,
@@ -150,6 +155,7 @@ def _laptop_decision() -> DispatchDecision:
         runner='laptop', reason='remote', tip_sha=_TIP, base_sha=_BASE,
         remote_wall_secs=1.0, lease_held_secs=1.5, cross_check=None,
         red_confirmed_locally=None, remote_wait_secs=0.5,
+        recorded_at=datetime(2026, 12, 1, 9, 30, tzinfo=UTC),
     )
 
 
@@ -214,6 +220,18 @@ class TestRouting:
         assert port.calls == [_expected_call(wf, store)]
         module_verify.assert_not_awaited()
         assert lease.log == ['lease_enter', 'port', 'lease_exit']
+
+    async def test_the_verify_archives_under_the_layout_verify_logs_dir(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+        port = _RecordingPort()
+        wf = _workflow(task_verify=port)
+
+        assert await wf._verify_debugfix_loop() == WorkflowOutcome.DONE
+
+        [(_, kwargs)] = port.calls
+        assert kwargs['archive_root'] == verify_logs_dir(MOCK_WORKFLOW_PROJECT_ROOT)
 
     async def test_an_async_mock_port_is_awaited_like_the_module_name(self) -> None:
         port = AsyncMock(spec=run_scoped_verification, return_value=_passed())

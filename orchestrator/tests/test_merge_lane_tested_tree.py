@@ -9,6 +9,7 @@ commit through the three-row table.
 from __future__ import annotations
 
 import pytest
+from shared.merge_evidence import MergeEvidenceDecodeError
 
 from orchestrator.merge_lane import tested_tree
 
@@ -215,3 +216,61 @@ def test_the_wire_form_lists_members_in_tree_order() -> None:
             },
         ],
     }
+
+
+class TestFromWire:
+    """``TestedTree.from_wire`` decodes what ``to_wire`` encodes, refusing a bad row by field."""
+
+    @pytest.mark.parametrize(
+        'tree',
+        [
+            _tree(_member('a', 'c1'), _member('b', 'c2')),
+            _tree(
+                _member('x', 'c-x', own=False),
+                _member('a', 'c1', tip=None),
+                _member('b', 'c2'),
+                base='c-x',
+                root='c-root',
+            ),
+            _tree(_member('a', 'c1'), base='c-elsewhere', root=None),
+        ],
+        ids=['on-main', 'stacked', 'no-root'],
+    )
+    def test_a_wire_tree_decodes_to_itself(self, tree: tested_tree.TestedTree) -> None:
+        assert tested_tree.TestedTree.from_wire(tree.to_wire()) == tree
+
+    def test_a_missing_member_field_is_named_by_its_path(self) -> None:
+        wire = _tree(_member('a', 'c1'), _member('b', 'c2')).to_wire()
+        del wire['members'][1]['merge_commit']
+
+        with pytest.raises(MergeEvidenceDecodeError) as caught:
+            tested_tree.TestedTree.from_wire(wire)
+        assert caught.value.field == 'members[1].merge_commit'
+
+    def test_a_non_bool_own_is_refused(self) -> None:
+        wire = _tree(_member('a', 'c1')).to_wire()
+        wire['members'][0]['own'] = 'yes'
+
+        with pytest.raises(MergeEvidenceDecodeError) as caught:
+            tested_tree.TestedTree.from_wire(wire)
+        assert caught.value.field == 'members[0].own'
+
+    def test_a_bool_is_not_a_commit(self) -> None:
+        wire = _tree(_member('a', 'c1')).to_wire()
+        wire['base_commit'] = True
+
+        with pytest.raises(MergeEvidenceDecodeError) as caught:
+            tested_tree.TestedTree.from_wire(wire)
+        assert caught.value.field == 'base_commit'
+
+    def test_a_non_mapping_is_refused(self) -> None:
+        with pytest.raises(MergeEvidenceDecodeError):
+            tested_tree.TestedTree.from_wire(['not', 'a', 'mapping'])
+
+    def test_a_decoded_tree_that_breaks_t1_is_refused(self) -> None:
+        wire = _tree(_member('a', 'c1'), _member('b', 'c2')).to_wire()
+        wire['members'][1]['request_id'] = 'r-a'
+
+        with pytest.raises(tested_tree.TestedTreeViolation) as caught:
+            tested_tree.TestedTree.from_wire(wire)
+        assert str(caught.value).startswith('T1')

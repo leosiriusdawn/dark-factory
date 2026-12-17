@@ -828,6 +828,7 @@ def build_consolidation_result(
     topic_members_truncated: bool = False,
     topic_members_available: bool = True,
     citation_repoint: dict[str, Any] | None = None,
+    motivating_finding_citations: dict[str, list[dict[str, Any]]] | None = None,
     tombstones_written: int = 0,
     tombstones_expected: int = 0,
     topic_cluster_seed: dict[str, Any] | None = None,
@@ -894,10 +895,12 @@ def build_consolidation_result(
 
     Every disposition key is ALWAYS present, empty lists included, so a
     caller can read ``result['survivors']`` without a membership test and a
-    later arm cannot quietly stop reporting by omitting its key.  Four keys
+    later arm cannot quietly stop reporting by omitting its key.  Five keys
     are deliberate exceptions, each present only when the thing it describes
     actually happened: ``citation_repoint`` (an empty map would read as "the
     gate ran and found nothing" on a call where the gate never ran at all),
+    ``motivating_finding_citations`` (a deleted id whose named motivating
+    finding was exempted from the shared-citation guard, task 5151),
     ``supersedes_correction`` (absent means the canonical's claim was right
     as written, not that a correction ran and changed nothing),
     ``topic_cluster_seed`` (absent means no topic-cluster store is wired, so
@@ -962,6 +965,8 @@ def build_consolidation_result(
     }
     if citation_repoint:
         result['citation_repoint'] = citation_repoint
+    if motivating_finding_citations:
+        result['motivating_finding_citations'] = motivating_finding_citations
     if supersedes_correction:
         result['supersedes_correction'] = supersedes_correction
     if topic_cluster_seed is not None:

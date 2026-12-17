@@ -72,6 +72,8 @@ from client_feed.publisher import (
 )
 from client_feed.validate import validate_out_dir
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme'
 BASE = datetime(2026, 10, 21, 10, 0, tzinfo=UTC)
 NOW = BASE + timedelta(hours=1)
@@ -502,7 +504,7 @@ def test_a_missing_tasks_db_is_named_tasks_and_the_events_and_git_still_publish(
 def test_skipped_rows_are_named_with_their_counts_and_the_other_rows_publish(
     project: Project, caplog: pytest.LogCaptureFixture
 ) -> None:
-    project.runs.emit('merge_verify', at=at(31), task_id=7, phase='merge', data='{not json')
+    project.runs.emit('merge_verify', at=at(31), task_id=7, phase='merge', data={'passed': 'yes'})
     project.tasks.add(12, title='Odd', status='exploding', updated_at='2026-10-21T09:45:00.000Z')
 
     with caplog.at_level(logging.WARNING):
@@ -515,6 +517,30 @@ def test_skipped_rows_are_named_with_their_counts_and_the_other_rows_publish(
     assert [line.type for line in feed(project)] == FIRST_PASS_TYPES
     logged = warnings_of(caplog)
     assert 'malformed_payload' in logged and 'unknown_status' in logged
+    assert_valid(project)
+
+
+def test_an_events_row_the_read_model_cannot_decode_degrades_the_events_source_and_tasks_still_publish(
+    project: Project,
+) -> None:
+    """A corrupt events row is refused by the shared read model (task 9895); the pass names it loudly
+    in the events degradation, holds the cursor before it, and every other source still publishes."""
+    row = project.runs.emit('merge_verify', at=at(31), task_id=7, phase='merge', data='{not json')
+    out = project.open()
+
+    first = run_pass(project.policy, out, now=NOW)
+    second = run_pass(project.policy, out, now=NOW)
+
+    (degradation,) = first.degraded
+    assert degradation.source is Source.EVENTS
+    assert f'events row {row}:' in degradation.reason
+    assert 'unreadable' in degradation.reason
+    assert str(project.root) not in degradation.reason
+    assert second.degraded == first.degraded
+    published = types_of(feed(project))
+    assert 'task_upserted' in published
+    assert not published & {'task_phase', 'verify_run', 'merge_landed'}
+    assert stored_cursor(project).events_id == 0
     assert_valid(project)
 
 

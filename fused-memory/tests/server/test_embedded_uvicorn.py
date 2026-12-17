@@ -19,13 +19,13 @@ from _embedded_uvicorn_fixtures import (
     uvicorn_logger_states,
     uvicorn_loggers_set_to,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from starlette.applications import Starlette
 
 import fused_memory
 from fused_memory.server.embedded_uvicorn import embedded_uvicorn_config
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest.fixture

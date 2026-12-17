@@ -24,6 +24,8 @@ from _cache_buster_helpers import (
 )
 from _jsx_source_helpers import assert_script_loads_before, find_script_position, strip_js_comments
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Matches well-formed SRI hashes: sha256/384/512 followed by a base64 payload.
@@ -1974,6 +1976,7 @@ _MODULE_EDGES = {
     'performance_history.js': _ModuleEdges(consumers=('tabs.jsx',)),
     'host_load_card.js': _ModuleEdges(consumers=('tab_overview.jsx',)),
     'poll_scope.js': _ModuleEdges(consumers=('data.js', 'app.jsx')),
+    'scheduler_wire.js': _ModuleEdges(consumers=('data.js',)),
     'chart_marks.js': _ModuleEdges(consumers=('charts.jsx', 'tab_escalation_analytics.jsx')),
     'quality_view.js': _ModuleEdges(reads=('chart_marks.js',)),
     'tab_quality.jsx': _ModuleEdges(

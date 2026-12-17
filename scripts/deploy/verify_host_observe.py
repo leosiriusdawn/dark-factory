@@ -2,7 +2,7 @@
 """Observe a verify host's facts and print them as one JSON object.
 
 Stdlib only and Python >= 3.10: check_verify_host.py ships this file to the host
-over ssh stdin, and it and verify_host_contract.py import observe_environment for
+over ssh stdin, and verify_host_reference.py imports observe_environment for
 the workstation's reference facts, so both sides are read by one code path.
 EnvironmentFacts and HostFacts are the single definition of that JSON.
 """
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -90,6 +91,7 @@ class HostFacts(_StrictJson):
     git_version: str | None
     bash_version: str | None
     flock_version: str | None
+    sqlite3_version: str | None
     npm_version: str | None
     uv_managed_python_313: str | None
     systemd_run_scope_rc: int | None
@@ -100,6 +102,7 @@ class HostFacts(_StrictJson):
     swap_total_kib: int | None
     disk_free_gib: int | None
     sync_write_ms: float | None
+    kernel_release: str
     checkouts: dict[str, CheckoutFacts]
     df_orchestrator_executable: bool
     wrapper_text: str | None
@@ -109,7 +112,7 @@ class HostFacts(_StrictJson):
     credentials_present: bool
 
 
-def _run(argv: list[str], env: dict[str, str] | None = None) -> 'subprocess.CompletedProcess[str] | None':
+def _run(argv: list[str], env: Mapping[str, str] | None = None) -> 'subprocess.CompletedProcess[str] | None':
     try:
         return subprocess.run(
             argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -119,15 +122,15 @@ def _run(argv: list[str], env: dict[str, str] | None = None) -> 'subprocess.Comp
         return None
 
 
-def _stdout(argv: list[str]) -> str | None:
-    proc = _run(argv)
+def _stdout(argv: list[str], env: Mapping[str, str] | None = None) -> str | None:
+    proc = _run(argv, env)
     if proc is None or proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
 
 
-def _first_line(argv: list[str]) -> str | None:
-    out = _stdout(argv)
+def _first_line(argv: list[str], env: Mapping[str, str] | None = None) -> str | None:
+    out = _stdout(argv, env)
     return out.splitlines()[0] if out else None
 
 
@@ -143,8 +146,8 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
-def _uv_version() -> str | None:
-    words = (_first_line(['uv', '--version']) or '').split()
+def _uv_version(env: Mapping[str, str]) -> str | None:
+    words = (_first_line(['uv', '--version'], env) or '').split()
     return words[1] if len(words) > 1 else None
 
 
@@ -152,23 +155,23 @@ def _normalised_locale(name: str) -> str:
     return name.lower().replace('-', '')
 
 
-def _locale_available(name: str | None) -> bool:
+def _locale_available(name: str | None, env: Mapping[str, str]) -> bool:
     if name is None or name in ('C', 'POSIX'):
         return True
-    listing = _stdout(['locale', '-a']) or ''
+    listing = _stdout(['locale', '-a'], env) or ''
     return _normalised_locale(name) in {_normalised_locale(line) for line in listing.splitlines()}
 
 
-def observe_environment() -> EnvironmentFacts:
-    locale = os.environ.get('LC_ALL') or os.environ.get('LANG') or None
-    tzdata_legacy = _stdout(['dpkg-query', '-W', '-f', '${Status}', 'tzdata-legacy'])
+def observe_environment(environ: Mapping[str, str]) -> EnvironmentFacts:
+    locale = environ.get('LC_ALL') or environ.get('LANG') or None
+    tzdata_legacy = _stdout(['dpkg-query', '-W', '-f', '${Status}', 'tzdata-legacy'], environ)
     return EnvironmentFacts(
-        time_zone=_stdout(['timedatectl', 'show', '-p', 'Timezone', '--value']),
+        time_zone=_stdout(['timedatectl', 'show', '-p', 'Timezone', '--value'], environ),
         locale=locale,
-        locale_available=_locale_available(locale),
+        locale_available=_locale_available(locale, environ),
         tzdata_legacy_installed=tzdata_legacy == 'install ok installed',
-        uv_version=_uv_version(),
-        node_version=_first_line(['node', '--version']),
+        uv_version=_uv_version(environ),
+        node_version=_first_line(['node', '--version'], environ),
     )
 
 
@@ -263,7 +266,7 @@ def observe_host(args: argparse.Namespace) -> HostFacts:
     probe_stdout, probe_rc = _wrapper_probe(args.wrapper_path)
     checkouts = [args.df_checkout, *args.project_checkout]
     return HostFacts(
-        environment=observe_environment(),
+        environment=observe_environment(os.environ),
         os_id=os_release.get('ID'),
         os_version_id=os_release.get('VERSION_ID'),
         user=user,
@@ -273,6 +276,7 @@ def observe_host(args: argparse.Namespace) -> HostFacts:
         git_version=_first_line(['git', '--version']),
         bash_version=_first_line(['bash', '--version']),
         flock_version=_first_line(['flock', '--version']),
+        sqlite3_version=_first_line(['sqlite3', '--version']),
         npm_version=_first_line(['npm', '--version']),
         uv_managed_python_313=_first_line(['uv', 'python', 'find', '--managed-python', '3.13']),
         systemd_run_scope_rc=_returncode(['systemd-run', '--user', '--scope', '--quiet', 'true']),
@@ -283,6 +287,7 @@ def observe_host(args: argparse.Namespace) -> HostFacts:
         swap_total_kib=meminfo.get('SwapTotal'),
         disk_free_gib=_disk_free_gib(disk_directory),
         sync_write_ms=_sync_write_ms(disk_directory),
+        kernel_release=os.uname().release,
         checkouts={path: _checkout(path) for path in checkouts},
         df_orchestrator_executable=os.access(Path(args.df_checkout) / '.venv' / 'bin' / 'orchestrator', os.X_OK),
         wrapper_text=_read_text(Path(args.wrapper_path)),

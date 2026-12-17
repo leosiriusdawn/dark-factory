@@ -4,10 +4,14 @@ Covers:
 - GraphitiBackend._scan_duplicate_entity_names — dup-NODE alarm (B5)
 - GraphitiBackend._repair_duplicate_edge_uuids — dup-uuid-EDGE repair (B6)
 - GraphitiBackend._run_startup_identity_scan — per-graph orchestrator
-- GraphitiBackend.initialize() wiring
+
+run_startup_maintenance()'s order and failure tolerance, and initialize()
+running none of it, are observed at the graph seam in
+tests/test_server_only_startup_maintenance.py.
 
 An idempotent startup identity-integrity pass, run per registered graph
-during initialize(). Two responsibilities: (a) dup-NODE
+by run_startup_maintenance(), which only the server calls (PRD ε). Two
+responsibilities: (a) dup-NODE
 alarm — detect exact-name duplicate Entity nodes and emit a LOUD WARN
 naming group_id+name (a safety net for the write-time identity gate, task
 2198/α + task 2202/β — a POSITIVE DETECTION signal, not input rejection);
@@ -98,9 +102,8 @@ class TestScanDuplicateEntityNames:
     ):
         """A duplicated name returns [(name, count)] and fires a WARN naming
         both the group_id and the duplicated name."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['Foo', 2]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.graphiti_client'):
             result = await backend._scan_duplicate_entity_names(group_id='g1')
@@ -119,9 +122,8 @@ class TestScanDuplicateEntityNames:
         `n.group_id = $group_id` property predicate, not just the graph key
         selected via _graph_for — a foreign-group_id clone must not alarm
         here."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         await backend._scan_duplicate_entity_names(group_id='g1')
 
@@ -135,9 +137,8 @@ class TestScanDuplicateEntityNames:
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
         """No duplicate names -> empty list and no WARNING emitted."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.graphiti_client'):
             result = await backend._scan_duplicate_entity_names(group_id='g1')
@@ -277,8 +278,8 @@ class TestRunStartupIdentityScan:
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
         """Per-graph best-effort: a raise on one graph is caught and logged,
-        and the sweep still processes the remaining graphs (mirrors the
-        initialize() index-setup loop idiom, graphiti_client.py:378-385)."""
+        and the sweep still processes the remaining graphs (the try/except
+        idiom of GraphitiBackend.run_startup_maintenance)."""
         backend = make_backend(
             mock_config,
             registered_graph_ids={'g1', 'g2'},
@@ -325,160 +326,6 @@ class TestRunStartupIdentityScan:
         foreign.query.assert_not_awaited()
         assert registered.ro_query.await_count >= 1
         assert stats['graphs_scanned'] == 1
-
-
-# ---------------------------------------------------------------------------
-# step-7/step-8: GraphitiBackend.initialize() wiring
-# ---------------------------------------------------------------------------
-
-class TestInitializeRunsIdentityScan:
-    """initialize() must run the startup identity-integrity scan (task 2210).
-
-    Mirrors the preflight-wiring pattern in
-    test_openai_responses_preflight.py:132-158: monkeypatch
-    _MultiTenantFalkorDriver / Graphiti to mocks and disable the openai
-    api_key so initialize() never attempts a real FalkorDB/LLM connection.
-    """
-
-    @pytest.mark.asyncio
-    async def test_initialize_awaits_run_startup_identity_scan(
-        self, mock_config, monkeypatch,
-    ):
-        """initialize() must await _run_startup_identity_scan() during startup."""
-        import fused_memory.backends.graphiti_client as graphiti_client_module
-
-        mock_config.llm.providers.openai.api_key = ''  # skip the OpenAI preflight/client
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
-        monkeypatch.setattr(
-            graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
-        )
-
-        backend = GraphitiBackend(mock_config)
-        backend._run_startup_identity_scan = AsyncMock(return_value={})
-
-        await backend.initialize()
-
-        backend._run_startup_identity_scan.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_initialize_survives_scan_failure(
-        self, mock_config, monkeypatch,
-    ):
-        """A total scan failure must never break backend startup — the scan
-        is a safety net, not a startup gate."""
-        import fused_memory.backends.graphiti_client as graphiti_client_module
-
-        mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
-        monkeypatch.setattr(
-            graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
-        )
-
-        backend = GraphitiBackend(mock_config)
-        backend._run_startup_identity_scan = AsyncMock(side_effect=RuntimeError('boom'))
-
-        await backend.initialize()  # must not raise
-
-
-# ---------------------------------------------------------------------------
-# step-21/step-22: GraphitiBackend.initialize(skip_maintenance=...) — task 2415
-# ---------------------------------------------------------------------------
-
-class TestInitializeSkipMaintenance:
-    """GraphitiBackend.initialize(skip_maintenance=...) — task 2415.
-
-    The ζ dry-run/census (migrate_cross_graph_leak.py) only needs a
-    driver/client-wired backend for reads; the two startup maintenance
-    blocks (the registered-graph index provisioning sweep and the W6-ε
-    startup identity scan, which REPAIRS dup-uuid edges — a write) are
-    needless mutation on a read-only path and contend with a running service. skip_maintenance=True guards
-    BOTH blocks; the default (False) must keep running both.
-    """
-
-    @pytest.mark.asyncio
-    async def test_skip_maintenance_true_skips_both_blocks(
-        self, mock_config, monkeypatch,
-    ):
-        """skip_maintenance=True must skip BOTH the registered-graph index
-        provisioning sweep and _run_startup_identity_scan, while driver/client
-        wiring still completes."""
-        import fused_memory.backends.graphiti_client as graphiti_client_module
-
-        mock_config.llm.providers.openai.api_key = ''  # skip the OpenAI preflight/client
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
-        monkeypatch.setattr(
-            graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
-        )
-
-        backend = GraphitiBackend(mock_config)
-        backend.provision_registered_graphs = AsyncMock()
-        backend._run_startup_identity_scan = AsyncMock(return_value={})
-
-        await backend.initialize(skip_maintenance=True)
-
-        backend.provision_registered_graphs.assert_not_awaited()
-        backend._run_startup_identity_scan.assert_not_awaited()
-        assert backend.client is not None
-        assert backend._driver is not None
-
-    @pytest.mark.asyncio
-    async def test_skip_maintenance_false_default_still_awaits_both(
-        self, mock_config, monkeypatch,
-    ):
-        """Regression: the default initialize() (skip_maintenance=False)
-        must still await both maintenance blocks — the flag is opt-in and
-        must never silently drop maintenance on the normal service startup
-        path."""
-        import fused_memory.backends.graphiti_client as graphiti_client_module
-
-        mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
-        monkeypatch.setattr(
-            graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
-        )
-
-        backend = GraphitiBackend(mock_config)
-        backend.provision_registered_graphs = AsyncMock()
-        backend._run_startup_identity_scan = AsyncMock(return_value={})
-
-        await backend.initialize()
-
-        backend.provision_registered_graphs.assert_awaited_once_with()
-        backend._run_startup_identity_scan.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_initialize_survives_a_provisioning_sweep_failure(
-        self, mock_config, monkeypatch,
-    ):
-        """A sweep that raises (e.g. the graph listing is unreachable) must not
-        break backend startup, and must not skip the identity scan after it."""
-        import fused_memory.backends.graphiti_client as graphiti_client_module
-
-        mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
-        monkeypatch.setattr(
-            graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
-        )
-
-        backend = GraphitiBackend(mock_config)
-        backend.provision_registered_graphs = AsyncMock(side_effect=RuntimeError('boom'))
-        backend._run_startup_identity_scan = AsyncMock(return_value={})
-
-        await backend.initialize()  # must not raise
-
-        backend.provision_registered_graphs.assert_awaited_once_with()
-        backend._run_startup_identity_scan.assert_awaited_once()
-        assert backend.client is not None
 
 
 # ---------------------------------------------------------------------------

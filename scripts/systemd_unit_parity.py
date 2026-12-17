@@ -2,9 +2,16 @@
 
 - ``parse_unit_directives`` turns a unit file into
   ``{section: {key: [value, ...]}}``, joining backslash continuations first.
-- ``environment_map`` reads a section's ``Environment=`` lines the way systemd
-  does. The dashboard checker compares with it and scripts/render_systemd_unit.py
-  preserves host-local values with it, so the two cannot disagree.
+- ``directive_difference`` is how two unit texts' directives differ: a
+  per-section multiset difference over that parse, as ``UnitDirective``
+  entries in a ``DirectiveDifference``. The fused-memory checker compares the
+  installed unit with a fresh render of its template through it.
+- ``environment_assignments`` reads a section's ``Environment=`` lines the way
+  systemd does, as ordered ``(VAR, value)`` pairs with repeats kept. Each
+  line is split by ``environment_words``.
+- ``environment_map`` is those pairs with the later one winning. The dashboard
+  checker compares with it and scripts/render_systemd_unit.py preserves
+  host-local values with it, so the two cannot disagree.
 - ``find_dropins`` lists the ``.conf`` drop-ins systemd would merge over a unit.
 - ``Drift`` is the record a checker's ``compare`` returns, and ``ABSENT`` is
   the value it renders for a side that does not declare the directive.
@@ -25,9 +32,11 @@ deltas, and any ``Probe`` adding a verdict class of its own.
 Constraints
 -----------
 - It imports no checker, and the driver lives HERE rather than in a new
-  sibling: setup-host.sh's section harnesses copy only this file beside a real
-  or stubbed checker (tests/scripts/setup_host_sections.py::write_checker), so
-  whatever a checker needs from scripts/ must be in it.
+  sibling: setup-host.sh's section harnesses copy a real checker's sibling
+  imports beside it (tests/scripts/setup_host_sections.py::write_checker,
+  ``siblings=``), so every new sibling is one more file each harness must
+  name. Every checker needs this file; the fused-memory checker also needs
+  render_systemd_unit.py.
 - Stdlib-only, so every checker runs under a bare system ``python3`` with no
   environment set up.
 
@@ -48,6 +57,7 @@ both contexts these scripts run in:
   prepend/append modes do.
 """
 
+import collections
 import dataclasses
 import enum
 import pathlib
@@ -160,16 +170,87 @@ def parse_unit_directives(text: str) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
-def environment_map(
+@dataclasses.dataclass(frozen=True)
+class UnitDirective:
+    """One ``Key=Value`` directive, and the section that declares it."""
+
+    section: str
+    key: str
+    value: str
+
+
+@dataclasses.dataclass(frozen=True)
+class DirectiveDifference:
+    """What one unit text declares that another does not, one entry per occurrence."""
+
+    missing: tuple[UnitDirective, ...]
+    extra: tuple[UnitDirective, ...]
+
+
+def _directives_in_order(text: str) -> list[UnitDirective]:
+    return [
+        UnitDirective(section, key, value)
+        for section, keys in parse_unit_directives(text).items()
+        for key, values in keys.items()
+        for value in values
+    ]
+
+
+def _reading(directive: UnitDirective) -> tuple[str, str, str | tuple[str, ...]]:
+    """What systemd reads from *directive*: an ``Environment=`` value as its words, any other verbatim."""
+    if directive.key == "Environment":
+        return (directive.section, directive.key, environment_words(directive.value))
+    return (directive.section, directive.key, directive.value)
+
+
+def _surplus(ours: list[UnitDirective], theirs: list[UnitDirective]) -> tuple[UnitDirective, ...]:
+    """The occurrences in *ours* beyond what *theirs* declares, in *ours*' order."""
+    unmatched = collections.Counter(_reading(directive) for directive in theirs)
+    surplus: list[UnitDirective] = []
+    for directive in ours:
+        if unmatched[_reading(directive)]:
+            unmatched[_reading(directive)] -= 1
+        else:
+            surplus.append(directive)
+    return tuple(surplus)
+
+
+def directive_difference(expected_text: str, actual_text: str) -> DirectiveDifference:
+    """Compare two unit texts as per-section multisets of ``Key=Value`` directives.
+
+    Both sides go through ``parse_unit_directives``, so order, comments, blank
+    lines and backslash continuations make no difference. A directive declared
+    more often on one side is reported once per surplus occurrence; a changed
+    value is one ``missing`` and one ``extra`` entry. ``missing`` is what only
+    *expected_text* declares and ``extra`` what only *actual_text* declares,
+    each in its own side's order: sections and keys by first appearance.
+    An ``Environment=`` value is compared as the words systemd reads from it
+    (``environment_words``), so ``Environment="A=1"`` and ``Environment=A=1``
+    are the same directive; every other value is compared verbatim.
+
+    Unlike ``Drift``, which pairs one key's two values for ``run_parity``, this
+    keeps every occurrence, which is what a directive repeated on purpose
+    (``ExecStartPre=``, ``Environment=``) needs.
+    """
+    expected = _directives_in_order(expected_text)
+    actual = _directives_in_order(actual_text)
+    return DirectiveDifference(missing=_surplus(expected, actual), extra=_surplus(actual, expected))
+
+
+def environment_assignments(
     directives: dict[str, dict[str, list[str]]],
     section: str,
-) -> dict[str, str]:
-    """Return ``{VAR: value}`` for every ``Environment=`` line in *section*.
+) -> tuple[tuple[str, str], ...]:
+    """Return every ``Environment=`` assignment in *section* as ``(VAR, value)``.
+
+    Pairs come in file order, and a variable assigned twice appears twice, so a
+    caller can ask how many assignments a section makes, not just what they
+    leave behind.
 
     Each LINE is split the way systemd reads it, not the way the simplest
     parser would: ``Environment=`` accepts SEVERAL space-separated assignments
     on one line, and values may be quoted.  ``shlex.split`` handles both, so
-    these three spellings all yield ``{A: 1, B: 2}``::
+    these three spellings all yield ``(("A", "1"), ("B", "2"))``::
 
         Environment=A=1 B=2
         Environment="A=1" "B=2"
@@ -185,9 +266,42 @@ def environment_map(
     those forms today; the point is that reformatting one must not fire.
 
     Each assignment is then split on its FIRST ``=`` — ``A=b=c`` sets A to
-    ``b=c``.  A later occurrence of the same variable wins, matching systemd,
-    which applies the directives in file order.  A token carrying no ``=`` at
-    all is skipped rather than guessed at.
+    ``b=c``.  A token carrying no ``=`` at all is skipped rather than guessed
+    at.
+    """
+    pairs: list[tuple[str, str]] = []
+    for line in directives.get(section, {}).get("Environment", []):
+        for assignment in environment_words(line):
+            name, sep, value = assignment.partition("=")
+            if not sep:
+                continue
+            pairs.append((name.strip(), value))
+    return tuple(pairs)
+
+
+def environment_words(line: str) -> tuple[str, ...]:
+    """Split one ``Environment=`` value into the words systemd reads as assignments.
+
+    An unquoted value containing spaces is several words, and systemd ignores
+    every word that is not an assignment.
+    """
+    try:
+        return tuple(shlex.split(line))
+    except ValueError:
+        # Unbalanced quotes: systemd would reject the line too. Fall back
+        # to the whole line as one word so a malformed value still shows
+        # up as a variable rather than vanishing into silent parity.
+        return (line,)
+
+
+def environment_map(
+    directives: dict[str, dict[str, list[str]]],
+    section: str,
+) -> dict[str, str]:
+    """Return ``{VAR: value}`` for the ``Environment=`` lines in *section*.
+
+    It is ``environment_assignments`` with a later occurrence of a variable
+    winning, matching systemd, which applies the directives in file order.
 
     TWO CONSUMERS, and they must agree. ``check_dashboard_unit_parity.py``
     COMPARES these variables across the committed and installed copies;
@@ -197,21 +311,8 @@ def environment_map(
     with its own idea of what an ``Environment=`` line means would let the
     installer silently drop a variable the gate then reported as fine.
     """
-    env: dict[str, str] = {}
-    for line in directives.get(section, {}).get("Environment", []):
-        try:
-            tokens = shlex.split(line)
-        except ValueError:
-            # Unbalanced quotes: systemd would reject the line too. Fall back
-            # to the whole line as one token so a malformed value still shows
-            # up as a variable rather than vanishing into silent parity.
-            tokens = [line]
-        for assignment in tokens:
-            name, sep, value = assignment.partition("=")
-            if not sep:
-                continue
-            env[name.strip()] = value
-    return env
+    return dict(environment_assignments(directives, section))
+
 
 def find_dropins(installed_dir: pathlib.Path, unit_name: str) -> list[pathlib.Path]:
     """Return the ``.conf`` drop-ins systemd would layer over *unit_name*.

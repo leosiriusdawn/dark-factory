@@ -105,6 +105,7 @@ from typing import Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config, merge_through_lane
 from _verify_artifact_fixtures import (
     ARTIFACT_MODULES,
@@ -116,6 +117,7 @@ from _verify_artifact_fixtures import (
     UNBLOCK_SKILL,
     registry_config,
 )
+from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
 from test_merge_queue_main_health import _make_config, _make_git_ops, _make_req
 from test_train_integration import _SpyEventStore, build_group_merge_request, make_stacked_member
 from test_verify import _real_worktree_reader
@@ -128,8 +130,6 @@ from test_verify_scope_kappa import (
     _run_verification_spy,
 )
 from test_verify_scope_lambda import _two_module_registry
-from test_workflow_verify_infra_resume import _infra_category_result
-from test_workflow_verify_infra_resume import _make as _make_workflow
 
 from orchestrator import verify, verify_plan
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
@@ -149,6 +149,8 @@ from orchestrator.verify import (
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_cmd import render
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Golden diff (row 1) — CONSTRUCTED. See module docstring "Golden diff
@@ -962,13 +964,16 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
 # INFRA_TRANSIENT_CATEGORIES, e.g. a semaphore-acquisition timeout, 2549
 # pattern) must consume ZERO attempts and dispatch NO debugger/steward at
 # EITHER consumer seam, and must eventually exhaust into a LOUD hold — never
-# a silent infinite retry — at both.
+# a silent infinite retry — at both. At the task-verify seam a repeated
+# identical normalised signature now falsifies the transient hypothesis and
+# routes to debugfix (task 3678), so that half varies its cause_hint per
+# attempt.
 # ---------------------------------------------------------------------------
 
 ROW6_MAIN_SHA: str = 'r6main0000000000000000000000000000000000'
 # Matches the default INFRA_TRANSIENT_CATEGORIES member both
-# test_workflow_verify_infra_resume._infra_category_result and
-# test_merge_queue._infra_category_verify_result already default to.
+# orchestrator/tests/_verify_infra_retry_helpers.py::infra_category_verify_result
+# and test_merge_queue._infra_category_verify_result already default to.
 ROW6_INFRA_CATEGORY: str = 'semaphore_timeout'
 
 
@@ -990,17 +995,20 @@ class TestRow6InfraTransientConsumesNoAttemptBothConsumers:
             f'member for this row to exercise the intended ν policy path'
         )
 
-        # -- TASK-verify side: drive the REAL _verify_debugfix_loop (via the
-        # test_workflow_verify_infra_resume.py TaskWorkflow factory) with a
-        # PERSISTENT infra-transient VerifyResult (never clears).
-        wf = _make_workflow(verify_infra_retry_max_attempts=3)
+        # -- TASK-verify side: drive the REAL _verify_debugfix_loop (via
+        # orchestrator/tests/_verify_infra_retry_helpers.py::make_infra_retry_workflow)
+        # with a PERSISTENT infra-transient VerifyResult (never clears).
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         task_call_count = 0
 
         async def always_infra_category(*args, **kwargs):
             nonlocal task_call_count
             task_call_count += 1
-            return _infra_category_result(category=ROW6_INFRA_CATEGORY)
+            return infra_category_verify_result(
+                category=ROW6_INFRA_CATEGORY,
+                cause_hint=f'semaphore stall #{task_call_count}',
+            )
 
         with (
             patch(
@@ -1095,29 +1103,15 @@ class TestRow6InfraTransientConsumesNoAttemptBothConsumers:
 # ---------------------------------------------------------------------------
 
 
-async def _seed_train_workspace_repo(tmp_path: Path) -> Path:
-    """Git-init a fresh repo seeded with a trivial 3-module Python layout
-    (``moda``/``modb``/``modc``, one placeholder source file each) and an
-    initial commit on ``main``.
-
-    Row 7's non-cargo analogue of
-    ``test_train_integration.seed_workspace_repo`` (which copies a REAL
-    cargo fixture) — no cargo and no real pytest: row 7's verify is driven
-    entirely through an instrumented fake ``run_verification``, so the
-    on-disk module contents only need to exist for real ``git diff``/rebase
-    plumbing to have something to operate on.
-    """
-    repo = tmp_path
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    for prefix in ('moda', 'modb', 'modc'):
-        mod_dir = repo / prefix
-        mod_dir.mkdir(parents=True, exist_ok=True)
-        (mod_dir / 'thing.py').write_text(f'{prefix}_value = 0\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'initial workspace'], cwd=repo)
-    return repo
+# Row 7's verify is faked, so these modules only need to exist for real git plumbing.
+_TRAIN_WORKSPACE_SEED = RepoSeed(
+    files=(
+        ('moda/thing.py', 'moda_value = 0\n'),
+        ('modb/thing.py', 'modb_value = 0\n'),
+        ('modc/thing.py', 'modc_value = 0\n'),
+    ),
+    message='initial workspace',
+)
 
 
 def _three_module_train_registry(
@@ -1172,7 +1166,7 @@ class TestRow7TrainAmortizationOneFullBreadthVerify:
     async def test_row7_three_member_train_one_full_breadth_verify(
         self, tmp_path: Path,
     ) -> None:
-        repo = await _seed_train_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _TRAIN_WORKSPACE_SEED)
         mod_a, mod_b, mod_c, config = _three_module_train_registry(repo)
         git_ops = GitOps(config.git, repo)
 

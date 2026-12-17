@@ -68,8 +68,9 @@ from _tasks_db_fixture import task_row, write_tasks_db
 from fastapi.testclient import TestClient
 from httpx import Response
 from shared.project_id import normalize_project_id, project_id_for_root
-from shared.quality_series.git_lines import ModuleLines
+from shared.quality_series.git_lines import LandedLines, ModuleLines
 from shared.quality_series.landings import GitCrossCheck
+from shared.quality_series.rows import ReviewRoundsSource
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 from shared.task_statuses import TERMINAL, TaskStatus
 
@@ -179,13 +180,27 @@ class FleetCensus:
     hourly row of the odd roots sits one tick early, so each root's row is
     about 578 spans (live: 43 to 525).
 
-    The pending escalations were re-measured live on 2026-11-14, when main's
-    cards had shrunk /escalations to 713,606 bytes: 138 pending, 51 of them in
-    the reconciliation queue (the dual tree adds five to the 46 seeded here).
+    The pending escalations were re-measured live on 2026-12-14 (task 13885),
+    superseding task 12324's 2026-12-01 census of 166 pending with a mean
+    detail of 2,335 characters: 194 pending in 12 of the 13 queues
+    (solar-challenge's is empty), 125 of them in the reconciliation queue
+    (the dual tree adds five to the 120 seeded here), with a mean detail of
+    2,420 characters. Since task 13886 each row ships only the fields the
+    Escalations tab renders plus its task card, so detail no longer reaches
+    the list: re-measured live on 2026-12-14 14:27Z, 189 pending in 13 queues
+    projected to 155,172 bytes (about 821 a card), and the fleet's 194 cards
+    serve 160,506 (about 827). The budget is sized to the peak-equivalent of
+    the 1,276,034-byte peak of 2026-12-13 21:39Z (esc-13423-2), whose card
+    count was not recorded, so the fleet is sized to the census above, not to
+    that peak.
 
-    The quality store was measured live on 2026-11-14 (3,072,421 bytes at
-    ``?project=dark-factory&window=all``): 3,736 landings, each a point on
-    14 metric series, across 338 modules. Only that root is budgeted.
+    The quality store was re-measured live on 2026-12-01 10:05Z (task 12324):
+    3,902,351 bytes at ``?project=dark-factory&window=all``, 4,512 landings,
+    each a point on 14 metric series, and 420 module rows. Live fills 12 of
+    the 14 series (charter_blocked and reverts are all-null), and the fleet
+    fills the same 12. The module table covers only the last 28 days of
+    landings; at one module per landing, two hours apart, the fleet serves
+    337 rows of its 420-module pool. Only that root is budgeted.
 
     The snapshot diff was measured on 2026-11-14 from the pair df's snapshot
     series will hold between its committed baseline
@@ -204,13 +219,19 @@ class FleetCensus:
 
     The memory-eval tree was re-measured live on 2026-11-17 (task 10137) from
     fused-memory/data/memory-evals: six eval dirs, two of them holding no run.
-    e1 has 5 window metrics and a 34-item tripwire over 6 runs; e4 has 4
-    window metrics and a 76-item tripwire over 5 runs; e6 has 44 window
-    metrics over 2 runs; e7 has 1 window metric over 5 runs. Item keys average
-    31 (e1) and 27 (e4) characters, window details 54 to 89, and the newest
-    runs carry 17, 30, 3 and 16 corpus counters. 43 of the 110 items are
-    grandfathered, the rest pass. The fleet seeds these beside the dual
-    escalation tree's own eval, under distinct eval ids.
+    e1 has 5 window metrics and a 34-item tripwire; e4 has 4 window metrics
+    and a 76-item tripwire; e6 has 44 window metrics; e7 has 1 window metric.
+    Item keys average 31 (e1) and 27 (e4) characters, window details 54 to
+    89, and the newest runs carry 17, 30, 3 and 16 corpus counters. 43 of the
+    110 items are grandfathered, the rest pass. The fleet seeds these beside
+    the dual escalation tree's own eval, under distinct eval ids.
+
+    The run depths were re-counted live on 2026-12-14 (task 13885),
+    superseding task 10137's 6, 5, 2 and 5: e1 holds 33 metrics runs, e4 31,
+    e6 28 and e7 32, one a day, and the trend term grows about 1.7 KB per
+    run. Live served 102,250 bytes and the fleet serves 88,116: live also
+    holds a link-heal eval (8 metric rows over 24 runs, 8,402 bytes), which
+    the fleet does not seed.
 
     Re-grow this census, rather than loosening a budget, whenever a budget
     raised for real growth would otherwise trip the sweep's slack rule.
@@ -253,7 +274,7 @@ CENSUS = FleetCensus(
             {TaskStatus.DONE: 5951, TaskStatus.CANCELLED: 601},
             files_per_row=5, modules=4704, deps_per_100_rows=63,
             parked=5, skipped=4, pinned=17, recovery_events=1,
-            pending_escalations=12, resolved_escalations=1968,
+            pending_escalations=22, resolved_escalations=1968,
             completed_hours=1555, claimed_terminal=40, merges=600, trains=50, prds=119,
         ),
         RootCensus(
@@ -261,7 +282,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 2526, TaskStatus.DEFERRED: 218, TaskStatus.IN_PROGRESS: 16},
             {TaskStatus.DONE: 6445, TaskStatus.CANCELLED: 786},
             files_per_row=5, modules=4181, deps_per_100_rows=201, parked=4, skipped=4,
-            pending_escalations=4, resolved_escalations=8658,
+            pending_escalations=24, resolved_escalations=8658,
             completed_hours=2123, claimed_terminal=37, merges=600, trains=4, prds=110,
         ),
         RootCensus(
@@ -269,7 +290,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 563, TaskStatus.BLOCKED: 13},
             {TaskStatus.DONE: 1242, TaskStatus.CANCELLED: 106},
             files_per_row=8, modules=1327, deps_per_100_rows=233,
-            pending_escalations=31, resolved_escalations=1380,
+            pending_escalations=6, resolved_escalations=1380,
             completed_hours=529, merges=400, prds=37,
         ),
         RootCensus(
@@ -277,7 +298,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 165, TaskStatus.BLOCKED: 2},
             {TaskStatus.DONE: 1118, TaskStatus.CANCELLED: 146},
             files_per_row=8, modules=380, deps_per_100_rows=296, recovery_events=6,
-            pending_escalations=8, resolved_escalations=633,
+            resolved_escalations=633,
             completed_hours=397, merges=400, prds=23,
         ),
         RootCensus(
@@ -285,7 +306,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 22},
             {TaskStatus.DONE: 924, TaskStatus.CANCELLED: 15},
             files_per_row=5, modules=46, deps_per_100_rows=455,
-            pending_escalations=0, resolved_escalations=67,
+            pending_escalations=2, resolved_escalations=67,
             completed_hours=32, merges=300, prds=2,
         ),
         RootCensus(
@@ -293,7 +314,7 @@ CENSUS = FleetCensus(
             {TaskStatus.DEFERRED: 10, TaskStatus.BLOCKED: 1},
             {TaskStatus.DONE: 599, TaskStatus.CANCELLED: 2},
             files_per_row=2, modules=14, deps_per_100_rows=273,
-            pending_escalations=14, resolved_escalations=13,
+            pending_escalations=3, resolved_escalations=13,
             completed_hours=113, merges=300,
         ),
         RootCensus(
@@ -301,7 +322,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 54, TaskStatus.BLOCKED: 3},
             {TaskStatus.DONE: 71, TaskStatus.CANCELLED: 2},
             files_per_row=3, modules=61, deps_per_100_rows=44,
-            pending_escalations=11,
+            pending_escalations=3,
             completed_hours=13, merges=70,
         ),
         RootCensus(
@@ -309,11 +330,11 @@ CENSUS = FleetCensus(
             {TaskStatus.DEFERRED: 1},
             {TaskStatus.DONE: 616, TaskStatus.CANCELLED: 37},
             files_per_row=1, modules=2,
-            pending_escalations=4, resolved_escalations=7,
+            pending_escalations=3, resolved_escalations=7,
             completed_hours=58, merges=250,
         ),
-        RootCensus('autotrade', {}, {}, orchestrator_running=False),
-        RootCensus('mission-control', {}, {}, orchestrator_running=False),
+        RootCensus('autotrade', {}, {}, orchestrator_running=False, pending_escalations=1),
+        RootCensus('mission-control', {}, {}, orchestrator_running=False, pending_escalations=1),
         RootCensus(
             'stream-touch',
             {TaskStatus.PENDING: 4, TaskStatus.BLOCKED: 3, TaskStatus.DEFERRED: 9},
@@ -322,7 +343,10 @@ CENSUS = FleetCensus(
             pending_escalations=3, resolved_escalations=247,
             completed_hours=238, merges=250,
         ),
-        RootCensus('market-predictor', {}, {TaskStatus.CANCELLED: 1}, orchestrator_running=False),
+        RootCensus(
+            'market-predictor', {}, {TaskStatus.CANCELLED: 1}, orchestrator_running=False,
+            pending_escalations=1,
+        ),
     ),
     title_len=120,
     description_len=2600,
@@ -336,9 +360,9 @@ CENSUS = FleetCensus(
     skip_events_per_task=10,
     metadata_extra_len=3000,
     escalation=EscalationShape(
-        detail_len=1950, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
+        detail_len=2420, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
     ),
-    reconciliation_escalations=46,
+    reconciliation_escalations=120,
     merge_history_days=196,
     live_queue_depth=5,
     costs=CostShape(
@@ -377,22 +401,22 @@ CENSUS = FleetCensus(
         ('add_system_record', 'write'), ('find_tasks_by_metadata', 'read'), ('task_combined', 'write'),
         ('update_edge', 'write'), ('remove_dependency', 'write'),
     )),
-    quality=QualityShape(landings=3736, modules=338, snapshot_diff_chars=470_807),
+    quality=QualityShape(landings=4512, modules=420, snapshot_diff_chars=470_807),
     memory_evals=(
         MemoryEvalShape(
-            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=6,
+            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=33,
             item_key_len=31, detail_len=56, corpus_counts=17,
         ),
         MemoryEvalShape(
-            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=5,
+            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=31,
             item_key_len=27, detail_len=89, corpus_counts=30,
         ),
         MemoryEvalShape(
-            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=2,
+            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=28,
             item_key_len=0, detail_len=80, corpus_counts=3,
         ),
         MemoryEvalShape(
-            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=5,
+            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=32,
             item_key_len=0, detail_len=54, corpus_counts=16,
         ),
     ),
@@ -410,7 +434,7 @@ _PRIORITY_CYCLE = ('low', 'low', 'medium', 'high')
 
 _ESCALATION_HOST = 'payload-fleet.invalid'
 _ESCALATION_BASE_PORT = 47000
-_TASK_TOOLS = frozenset({'get_tasks', 'get_statuses', 'get_task'})
+_TASK_TOOLS = frozenset({'get_tasks', 'get_status_counts', 'get_statuses', 'get_task'})
 
 _KNOWN_MCP_IMPORTERS = frozenset({
     'dashboard.data.memory',
@@ -643,6 +667,7 @@ class FleetMcp:
             'get_queue_stats': server.queue_stats,
             'get_wal_status': server.wal_status,
             'get_curator_state': server.curator_state,
+            'get_referent_source_counts': server.referent_source_counts,
         }
         self._live_queue_depth = fleet.live_queue_depth
         self._refused: list[str] = []
@@ -746,7 +771,7 @@ class FleetMcp:
 
 
 class _ServerStatus:
-    """What the fleet's one fused-memory server reports of itself: stores, write queue, WAL, curator gate.
+    """What the fleet's one fused-memory server reports of itself: stores, write queue, WAL, curator gate, referent sources.
 
     A read addressed anywhere but the fleet's fused-memory URLs raises.
     """
@@ -796,6 +821,27 @@ class _ServerStatus:
     def curator_state(self, url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
         self._check(url)
         return {'paused': False, 'paused_reason': None, 'soonest_open_at': None, 'account_count': self._account_count}
+
+    def referent_source_counts(self, url: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        """One project per root, each counting writes in every bucket, as the live week did on 2026-12-13."""
+        self._check(url)
+        until = self._now
+        writes = {'declared': 1786, 'metadata': 0, 'derived': 4, 'none': 4}
+        recorded = sum(writes.values())
+        return {
+            'since': (until - timedelta(hours=args['hours'])).isoformat(),
+            'until': until.isoformat(),
+            'unit': 'writes',
+            'sources': list(writes),
+            'projects': [
+                {
+                    'project_id': pid, 'writes': dict(writes), 'unrecorded': 0, 'recorded': recorded,
+                    'undeclared_fraction': (recorded - writes['declared']) / recorded,
+                    'none_fraction': writes['none'] / recorded,
+                }
+                for pid in sorted(self._project_ids)
+            ],
+        }
 
 
 def _event(at: datetime, task_id: str, event_type: str, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -940,14 +986,22 @@ def _seed_quality(config: DashboardConfig, shape: QualityShape, *, now: datetime
                 if path.name == TERMINAL_WINDOW_ROOT)
     project_id = project_id_for_root(root)
     step = timedelta(hours=2)
+    lines = [_landed_lines(i, shape.modules) for i in range(shape.landings)]
     rows = history(
         shape.landings, start=now - timedelta(hours=1) - step * (shape.landings - 1), step=step,
         project_id=project_id,
         outcome=lambda i: replace(NO_OUTCOMES, reviewed=True, rejected=i % 5 == 0,
-                                  rejection_events=int(i % 5 == 0), review_blocking=i % 4 == 0),
+                                  rejection_events=int(i % 5 == 0), review_blocking=i % 4 == 0,
+                                  flake_confirmed=i % 9 == 0, flake_real_red=i % 13 == 0,
+                                  flake_rows=int(i % 9 == 0) + int(i % 13 == 0),
+                                  reverify_count=i % 3, verify_failed_rows=int(i % 3 > 0)),
         cost=lambda i: replace(NO_COST, all_role_usd=2.0 + (i % 7) / 3, by_role=(('implementer', 2.0),),
-                               implementer_invocations=1 + i % 3, turns=40 + i % 11),
-        modules=lambda i: (ModuleLines(f'module-{i % shape.modules:03d}', 40 + i % 97),),
+                               implementer_invocations=1 + i % 3, turns=40 + i % 11,
+                               execute_iterations=1 + i % 4, review_rounds=1 + i % 3,
+                               review_rounds_source=ReviewRoundsSource.REVIEW_COMPLETED,
+                               code_lines=lines[i].code_lines, src_lines=lines[i].src_lines,
+                               test_lines=lines[i].test_lines),
+        modules=lambda i: lines[i].modules,
     )
     sample = QualitySample.value(
         project_id, now, cursor_sha=rows[-1].landing.merge_sha, landings_sampled=len(rows),
@@ -956,6 +1010,14 @@ def _seed_quality(config: DashboardConfig, shape: QualityShape, *, now: datetime
     asyncio.run(write_quality_db(config.quality_db, rows, [sample]))
     scan = _snapshot_scan(config, root, project_id, shape, now=now)
     asyncio.run(_write_snapshot_scan(config, project_id, scan, now=now))
+
+
+def _landed_lines(i: int, module_pool: int) -> LandedLines:
+    """Landing i's changed lines in production's shape: code_lines is src + test, and its one
+    module carries all of src."""
+    src, test = 40 + i % 97, 10 + i % 31
+    return LandedLines(code_lines=src + test, src_lines=src, test_lines=test,
+                       modules=(ModuleLines(f'module-{i % module_pool:03d}', src),))
 
 
 def _snapshot_scan(

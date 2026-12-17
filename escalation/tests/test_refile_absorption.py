@@ -21,10 +21,14 @@ import sys
 from pathlib import Path
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from escalation.models import Escalation
-from escalation.queue import EscalationQueue, iter_all_escalation_paths
+from escalation.queue import EscalationQueue
 from escalation.refile_absorption import AbsorptionReport, absorbing_resolutions, main
+from escalation.scan import iter_all_escalation_paths
+
+pytestmark = pytest.mark.medium
 
 _CITATION = 'a' * 40
 
@@ -469,7 +473,7 @@ class TestCliDegradesLoudly:
         completed = subprocess.run(
             [sys.executable, '-m', 'escalation.refile_absorption',
              '--queue-dir', str(fixture.queue.queue_dir)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=workspace_child_env(),
         )
 
         assert completed.returncode == 0, completed.stderr

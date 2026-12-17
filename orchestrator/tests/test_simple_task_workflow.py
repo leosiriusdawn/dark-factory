@@ -1,4 +1,4 @@
-"""Tests for ``TaskWorkflow._run_simple_task`` — Lever C integration."""
+"""Tests for ``TaskWorkflow._run_single_session`` — the SIMPLE_TASK (Lever C) and LEAF_OWNER paths."""
 
 from __future__ import annotations
 
@@ -11,11 +11,17 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
 from shared.cli_invoke import AgentResult
+from shared.cli_result import CliSubtype
+from shared.execution_path import ExecutionPath
 from shared.task_text_fingerprint import task_text_fingerprint
 
+from orchestrator.agents.roles import ROLES, SIMPLE_TASK, AgentRole
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.defect_tests import PlanCheckSite
 from orchestrator.event_store import EventType
+from orchestrator.execution_path import SelectionReason
+from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, TerminalExitRejection, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -30,6 +36,11 @@ class _Fixture:
     invocation_count: list[int]
     event_emit: MagicMock
     set_task_status: AsyncMock
+    invoked_roles: list[AgentRole]
+    detect_committed_work: AsyncMock
+    build_simple_task_prompt: AsyncMock
+    build_leaf_owner_prompt: AsyncMock
+    handle_unactionable: AsyncMock
     # Opt-in merge-faithful backend (task 3579); None unless the test passed one.
     metadata_backend: FakeMetadataBackend | None = None
 
@@ -110,6 +121,7 @@ def _make(
     config.simple_task_enabled = True
     config.budgets.simple_task = 1.50
     config.max_turns.simple_task = 30
+    config.leaf_owner_path = LeafOwnerPathConfig()
 
     handle_blast_radius_expansion = AsyncMock(
         return_value=BlastRadiusResult(applied=blast_radius_grants),
@@ -129,8 +141,11 @@ def _make(
     git_ops.is_ancestor = AsyncMock(return_value=True)
     git_ops.get_main_sha = AsyncMock(return_value='mainsha')
 
+    build_simple_task_prompt = AsyncMock(return_value='simple-task-prompt')
+    build_leaf_owner_prompt = AsyncMock(return_value='leaf-owner-prompt')
     briefing = MagicMock()
-    briefing.build_simple_task_prompt = AsyncMock(return_value='simple-task-prompt')
+    briefing.build_simple_task_prompt = build_simple_task_prompt
+    briefing.build_leaf_owner_prompt = build_leaf_owner_prompt
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -144,9 +159,12 @@ def _make(
     wf.worktree = worktree
 
     invocation_count = [0]
+    invoked_roles: list[AgentRole] = []
 
     async def _fake_invoke(role, prompt, worktree_arg):
         invocation_count[0] += 1
+        invoked_roles.append(role)
+        await prompt()
         # Side-effects to simulate the agent: write plan + mark done.
         if plan_to_write is not None:
             artifacts.artifact_path('plan.json').write_text(json.dumps(plan_to_write))
@@ -157,10 +175,12 @@ def _make(
         return _make_result()
 
     wf._invoke = _fake_invoke  # type: ignore[assignment]
-    wf._handle_unactionable_task_report = AsyncMock(  # type: ignore[assignment]
-        return_value=WorkflowOutcome.BLOCKED,
-    )
+    handle_unactionable = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._handle_unactionable_task_report = handle_unactionable
     wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)  # type: ignore[assignment]
+    detect_committed_work = AsyncMock(return_value=[])
+    wf._detect_committed_branch_work = detect_committed_work
+    wf._escalation_rulings = AsyncMock(return_value=())
 
     event_emit = MagicMock()
     wf.event_store = MagicMock()
@@ -174,6 +194,11 @@ def _make(
         invocation_count=invocation_count,
         event_emit=event_emit,
         set_task_status=scheduler.set_task_status,
+        invoked_roles=invoked_roles,
+        detect_committed_work=detect_committed_work,
+        build_simple_task_prompt=build_simple_task_prompt,
+        build_leaf_owner_prompt=build_leaf_owner_prompt,
+        handle_unactionable=handle_unactionable,
         metadata_backend=metadata_backend,
     )
 
@@ -199,7 +224,7 @@ async def test_simple_task_success_returns_planned(tmp_path: Path):
         plan_to_write=_good_plan(),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.PLANNED
     assert f.invocation_count == [1]
@@ -238,7 +263,7 @@ async def test_simple_task_no_plan_falls_through(tmp_path: Path):
         plan_to_write=None,  # agent doesn't write plan.json
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome is None
 
 
@@ -253,7 +278,7 @@ async def test_simple_task_no_steps_done_falls_through(tmp_path: Path):
         plan_to_write=plan,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome is None
 
 
@@ -264,9 +289,9 @@ async def test_simple_task_unactionable_returns_blocked(tmp_path: Path):
         write_unactionable=True,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome == WorkflowOutcome.BLOCKED
-    f.wf._handle_unactionable_task_report.assert_awaited_once()  # type: ignore[attr-defined]
+    f.handle_unactionable.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -276,13 +301,13 @@ async def test_simple_task_invoke_failure_falls_through(tmp_path: Path):
         invoke_outcome=_make_result(success=False, output=''),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome is None
 
 
 def _saturation_stamp_calls(update_task: AsyncMock) -> list:
     """Every scheduler.update_task call that is a merge-mode routing write
-    flipping ``simple_saturated`` True — i.e. the ``_stamp_simple_saturated``
+    flipping ``simple_saturated`` True — i.e. the ``_stamp_single_session_saturated``
     write, positional payload ``{'routing': {..., 'simple_saturated': True}}``
     with ``metadata_mode='merge'``."""
     return [
@@ -308,7 +333,7 @@ async def test_simple_task_max_turns_stamps_saturated(tmp_path: Path):
         ),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is None
     stamp_calls = _saturation_stamp_calls(f.update_task)
@@ -319,7 +344,7 @@ async def test_simple_task_max_turns_stamps_saturated(tmp_path: Path):
     # the stamp is the sole routing write.
     assert stamp_calls[0].args[0] == f.wf.task_id
     # The persistence-independent in-memory flip is what makes the very next
-    # in-dispatch _should_run_simple_task read return False — assert it landed
+    # in-dispatch _select_execution_path read skip SIMPLE_TASK — assert it landed
     # regardless of the (here-succeeding) scheduler write.
     assert f.wf.task['metadata']['routing']['simple_saturated'] is True
 
@@ -329,8 +354,8 @@ async def test_simple_task_max_turns_in_memory_stamp_survives_write_failure(
     tmp_path: Path,
 ):
     """The saturation stamp is best-effort: when the merge-mode scheduler write
-    raises, ``_run_simple_task`` still falls through, returning None (the exception is
-    swallowed inside ``_stamp_simple_saturated``, never propagated to crash the
+    raises, ``_run_single_session`` still falls through, returning None (the exception is
+    swallowed inside ``_stamp_single_session_saturated``, never propagated to crash the
     fall-through to the architect) AND the persistence-independent in-memory
     ``self.task['metadata']['routing']['simple_saturated']`` flip still lands —
     so the very next in-dispatch gate read observes the retired label (task ν)."""
@@ -344,7 +369,7 @@ async def test_simple_task_max_turns_in_memory_stamp_survives_write_failure(
     # write, so a blanket side_effect targets exactly that write.
     f.update_task.side_effect = RuntimeError('scheduler write failed')
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is None
     assert f.wf.task['metadata']['routing']['simple_saturated'] is True
@@ -354,7 +379,7 @@ async def test_simple_task_max_turns_in_memory_stamp_survives_write_failure(
 async def test_simple_task_max_turns_already_saturated_no_double_write(
     tmp_path: Path,
 ):
-    """``_stamp_simple_saturated`` is idempotent: when the task is ALREADY
+    """``_stamp_single_session_saturated`` is idempotent: when the task is ALREADY
     saturated, a fresh max_turns failure early-returns before touching the
     scheduler — no double merge-write occurs — and the pre-existing in-memory
     flag is preserved (task ν)."""
@@ -366,7 +391,7 @@ async def test_simple_task_max_turns_already_saturated_no_double_write(
         ),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is None
     # Idempotent early-return: no scheduler write at all on this failure path.
@@ -387,7 +412,7 @@ async def test_simple_task_generic_failure_does_not_stamp(tmp_path: Path):
         ),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is None
     assert not _saturation_stamp_calls(f.update_task)
@@ -419,7 +444,7 @@ async def test_simple_task_server_error_requeues(tmp_path: Path, result: AgentRe
         invoke_outcome=result,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is WorkflowOutcome.REQUEUED
     assert f.invocation_count == [1]
@@ -450,7 +475,7 @@ async def test_simple_task_server_error_on_a_done_row_drops_the_requeue(tmp_path
         raw='terminal-exit gate',
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is WorkflowOutcome.DONE
     assert f.invocation_count == [1]
@@ -468,7 +493,7 @@ async def test_simple_task_max_turns_with_incidental_5xx_still_saturates(tmp_pat
         ),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is None
     assert _saturation_stamp_calls(f.update_task)
@@ -485,7 +510,7 @@ async def test_simple_task_client_error_falls_through(tmp_path: Path):
         ),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome is None
     f.set_task_status.assert_not_awaited()
@@ -500,7 +525,7 @@ async def test_simple_task_invoke_exception_falls_through(tmp_path: Path):
 
     f.wf._invoke = _raising  # type: ignore[assignment]
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome is None
 
 
@@ -522,7 +547,7 @@ async def test_simple_task_blocking_dependency_falls_through(
 
     monkeypatch.setattr(f.wf, '_invoke', _reports_blocking_dependency)
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome is None
 
 
@@ -536,7 +561,7 @@ async def test_blast_radius_expansion_invoked_when_files_grow(tmp_path: Path):
         plan_to_write=plan,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome == WorkflowOutcome.PLANNED
     f.handle_blast_radius_expansion.assert_awaited_once()
 
@@ -554,7 +579,7 @@ async def test_simple_task_lock_conflict_requeues(tmp_path: Path):
         plan_to_write=_conflicting_plan(), blast_radius_grants=False,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.REQUEUED
     f.handle_blast_radius_expansion.assert_awaited_once()
@@ -585,14 +610,14 @@ async def test_simple_task_lock_conflict_with_dead_repend_requeues(tmp_path: Pat
         ),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.REQUEUED
 
 
 @pytest.mark.asyncio
-async def test_should_run_simple_task_true_for_clean_simple_task(tmp_path: Path):
-    """The extracted SIMPLE_TASK gate returns True for a clean author-declared
+async def test_selects_simple_task_for_a_clean_simple_task(tmp_path: Path):
+    """The dispatch-time selector picks SIMPLE_TASK for a clean author-declared
     simple task: no initial_plan, simple_task_enabled, no auto_eval_redo /
     force_full_path / hard-blocker, and NOT saturated."""
     f = _make(
@@ -601,13 +626,13 @@ async def test_should_run_simple_task_true_for_clean_simple_task(tmp_path: Path)
     )
     f.wf.initial_plan = None
 
-    assert f.wf._should_run_simple_task() is True
+    assert f.wf._select_execution_path().path is ExecutionPath.SIMPLE_TASK
 
 
 @pytest.mark.asyncio
-async def test_should_run_simple_task_false_when_saturated(tmp_path: Path):
-    """Once ``metadata.routing.simple_saturated`` is stamped (task ν), the gate
-    returns False even for an otherwise-clean simple task — the demonstrated-
+async def test_does_not_select_simple_task_when_saturated(tmp_path: Path):
+    """Once ``metadata.routing.simple_saturated`` is stamped (task ν), the selector
+    skips SIMPLE_TASK even for an otherwise-clean simple task — the demonstrated-
     wrong label is not re-trusted, so the full architect path runs."""
     f = _make(
         worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
@@ -615,7 +640,31 @@ async def test_should_run_simple_task_false_when_saturated(tmp_path: Path):
     )
     f.wf.initial_plan = None
 
-    assert f.wf._should_run_simple_task() is False
+    assert f.wf._select_execution_path().path is not ExecutionPath.SIMPLE_TASK
+
+
+@pytest.mark.parametrize(('last_step_status', 'path', 'reason'), [
+    ('done', ExecutionPath.PIPELINE, SelectionReason.PLAN_FINISHED),
+    ('pending', ExecutionPath.SIMPLE_TASK, SelectionReason.DECLARED),
+], ids=['finished', 'unfinished'])
+def test_a_redispatch_over_a_finished_plan_resumes_it_instead_of_rerunning_the_session(
+    tmp_path: Path, last_step_status: str, path: ExecutionPath, reason: SelectionReason,
+):
+    """A stamped plan with every step done, left by an earlier dispatch, is resumed through the
+    pipeline's revalidation; a fresh session's create_plan would overwrite it."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        task_metadata={'complexity': 'simple'},
+    )
+    f.wf.initial_plan = None
+    plan = _good_plan()
+    plan['steps'].append({'id': 'step-2', 'type': 'impl', 'description': 'more', 'status': last_step_status})
+    f.artifacts.write_plan(plan)
+    f.artifacts.stamp_plan_provenance('earlier-session')
+
+    selection = f.wf._select_execution_path()
+
+    assert (selection.path, selection.reason) == (path, reason)
 
 
 @pytest.mark.asyncio
@@ -635,7 +684,7 @@ async def test_optimistic_stamp_preserves_narrowed_files(tmp_path: Path):
         metadata_backend=backend,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.PLANNED
     # The reconcile ran and persisted the narrowed set.
@@ -668,7 +717,7 @@ async def test_unchanged_lock_set_heals_wiped_metadata_files(tmp_path: Path):
     )
     assert set(f.wf.modules) == set(files_to_modules(plan['files'], f.wf.config.lock_depth))
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.PLANNED
     assert backend.blast_radius_calls == []
@@ -695,7 +744,7 @@ async def test_optimistic_stamp_preserves_widened_files(tmp_path: Path):
         metadata_backend=backend,
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.PLANNED
     assert backend.blast_radius_calls
@@ -722,7 +771,7 @@ async def test_optimistic_stamp_mirrors_in_memory_when_persist_fails(
         side_effect=RuntimeError('backend down'),
     )
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     # Non-vacuity: the raising write really was attempted.
     assert f.wf.scheduler.update_task.await_count >= 1  # type: ignore[attr-defined]
@@ -744,3 +793,216 @@ async def test_optimistic_stamp_survives_non_dict_metadata(tmp_path: Path):
         await f.wf._stamp_optimistic_path('simple_task')
 
         assert f.wf.task['metadata'] == {'optimistic_path': 'simple_task'}
+
+
+# --- The leaf-owner path through the same runner (task 5372) ----------------
+
+_LEAF: dict = {'execution_path': 'leaf_owner'}
+
+
+def _leaf(tmp_path: Path, **kwargs) -> _Fixture:
+    return _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        task_metadata={**_LEAF, **kwargs.pop('task_metadata', {})}, **kwargs,
+    )
+
+
+def _routing_flag_stamps(update_task: AsyncMock, flag: str) -> list:
+    """Every merge-mode routing write flipping *flag* True."""
+    return [
+        c for c in update_task.call_args_list
+        if len(c.args) >= 2
+        and isinstance(c.args[1], dict)
+        and isinstance(c.args[1].get('routing'), dict)
+        and c.args[1]['routing'].get(flag) is True
+        and c.kwargs.get('metadata_mode') == 'merge'
+    ]
+
+
+def _budget_failure() -> AgentResult:
+    return _make_result(success=False, subtype=CliSubtype.ERROR_MAX_BUDGET_USD.value, output='')
+
+
+def _max_turns_failure() -> AgentResult:
+    return _make_result(success=False, subtype='error_max_turns', output='')
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_success_returns_planned(tmp_path: Path):
+    f = _leaf(tmp_path, plan_to_write=_good_plan())
+    check_plan = AsyncMock(return_value=None)
+    f.wf._check_plan = check_plan
+
+    outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    assert outcome == WorkflowOutcome.PLANNED
+    assert f.invoked_roles == [ROLES['leaf_owner']]
+    f.build_leaf_owner_prompt.assert_awaited_once()
+    f.build_simple_task_prompt.assert_not_awaited()
+    check_plan.assert_awaited_once_with(PlanCheckSite.LEAF_OWNER, repaired=False)
+    assert [
+        c for c in f.update_task.call_args_list
+        if len(c.args) >= 2 and c.args[1] == {'optimistic_path': 'leaf_owner'}
+        and c.kwargs.get('metadata_mode') == 'merge'
+    ]
+    assert f.wf.task['metadata']['optimistic_path'] == 'leaf_owner'
+    skip_reasons = [
+        c.kwargs['data']['reason'] for c in f.event_emit.call_args_list
+        if c.args and c.args[0] == EventType.phase_skipped
+    ]
+    assert skip_reasons == ['architect_skipped_leaf_owner']
+
+
+@pytest.mark.asyncio
+async def test_the_simple_path_runs_the_simple_task_role(tmp_path: Path):
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', plan_to_write=_good_plan())
+
+    assert await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK) == WorkflowOutcome.PLANNED
+
+    assert f.invoked_roles == [SIMPLE_TASK]
+    f.build_leaf_owner_prompt.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_max_turns_stamps_its_own_saturation_flag(tmp_path: Path):
+    f = _leaf(tmp_path, invoke_outcome=_max_turns_failure())
+
+    outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    assert outcome is None
+    assert _routing_flag_stamps(f.update_task, 'leaf_owner_saturated')
+    assert not _routing_flag_stamps(f.update_task, 'simple_saturated')
+    routing = f.wf.task['metadata']['routing']
+    assert routing['leaf_owner_saturated'] is True
+    assert routing['simple_saturated'] is False
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_budget_exhaustion_stamps_its_saturation_flag(tmp_path: Path):
+    f = _leaf(tmp_path, invoke_outcome=_budget_failure())
+
+    outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    assert outcome is None
+    assert _routing_flag_stamps(f.update_task, 'leaf_owner_saturated')
+    assert f.wf.task['metadata']['routing']['leaf_owner_saturated'] is True
+
+
+@pytest.mark.asyncio
+async def test_simple_task_budget_exhaustion_now_stamps_saturation(tmp_path: Path):
+    """The deliberate widening (task 5372): a dollar cap saturates like a turn cap."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        invoke_outcome=_budget_failure(),
+    )
+
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
+
+    assert outcome is None
+    assert _routing_flag_stamps(f.update_task, 'simple_saturated')
+    assert not _routing_flag_stamps(f.update_task, 'leaf_owner_saturated')
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_timeout_stamps_nothing(tmp_path: Path):
+    f = _leaf(tmp_path, invoke_outcome=_make_result(success=False, timed_out=True, output=''))
+
+    outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    assert outcome is None
+    assert not _routing_flag_stamps(f.update_task, 'leaf_owner_saturated')
+    assert not _routing_flag_stamps(f.update_task, 'simple_saturated')
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_unactionable_returns_blocked(tmp_path: Path):
+    f = _leaf(tmp_path, write_unactionable=True)
+
+    outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    f.handle_unactionable.assert_awaited_once()
+
+
+@pytest.mark.parametrize('path', [ExecutionPath.SIMPLE_TASK, ExecutionPath.LEAF_OWNER], ids=str)
+@pytest.mark.asyncio
+async def test_an_already_done_report_routes_to_its_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: ExecutionPath,
+):
+    f = _leaf(tmp_path) if path is ExecutionPath.LEAF_OWNER else _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+    )
+    already_done = AsyncMock(return_value=WorkflowOutcome.DONE)
+    f.wf._handle_already_done_report = already_done
+
+    async def _reports_already_done(*args, **kwargs):
+        f.artifacts.write_already_done(commit='mainsha', evidence='on main')
+        return _make_result()
+
+    monkeypatch.setattr(f.wf, '_invoke', _reports_already_done)
+
+    assert await f.wf._run_single_session(path) == WorkflowOutcome.DONE
+    already_done.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_blocking_dependency_falls_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    f = _leaf(tmp_path, plan_to_write=_good_plan())
+
+    async def _reports_blocking_dependency(*args, **kwargs):
+        f.artifacts.write_blocking_dependency(
+            depends_on_task_id='499', reason='needs 499 first',
+            main_sha_at_report='mainsha',
+        )
+        return _make_result()
+
+    monkeypatch.setattr(f.wf, '_invoke', _reports_blocking_dependency)
+
+    assert await f.wf._run_single_session(ExecutionPath.LEAF_OWNER) is None
+
+
+@pytest.mark.asyncio
+async def test_leaf_owner_plan_without_a_done_step_falls_through(tmp_path: Path):
+    plan = _good_plan()
+    plan['steps'][0]['status'] = 'pending'
+    plan['steps'][0]['commit'] = None
+    f = _leaf(tmp_path, plan_to_write=plan)
+
+    assert await f.wf._run_single_session(ExecutionPath.LEAF_OWNER) is None
+
+
+@pytest.mark.asyncio
+async def test_committed_branch_work_reaches_the_leaf_owner_briefing(tmp_path: Path):
+    committed = [{'sha': 'a' * 40, 'subject': 'step-1 landed'}]
+    f = _leaf(tmp_path, plan_to_write=_good_plan())
+    f.detect_committed_work.return_value = committed
+
+    await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    build = f.build_leaf_owner_prompt
+    assert build.await_args is not None
+    assert build.await_args.kwargs['committed_work'] == committed
+
+
+@pytest.mark.asyncio
+async def test_a_failing_committed_work_probe_degrades_to_no_commits(tmp_path: Path):
+    f = _leaf(tmp_path, plan_to_write=_good_plan())
+    f.detect_committed_work.side_effect = RuntimeError('committed-work probe failed')
+
+    outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
+
+    assert outcome == WorkflowOutcome.PLANNED
+    build = f.build_leaf_owner_prompt
+    assert build.await_args is not None
+    assert build.await_args.kwargs['committed_work'] == []
+
+
+@pytest.mark.asyncio
+async def test_the_pipeline_is_not_a_single_session_path(tmp_path: Path):
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+
+    with pytest.raises(ValueError, match='pipeline'):
+        await f.wf._run_single_session(ExecutionPath.PIPELINE)
+    assert f.invoked_roles == []

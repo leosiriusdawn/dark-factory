@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.reconciliation.cli_stage_runner import (
@@ -37,7 +37,7 @@ from fused_memory.server.grouped_read import (
 )
 from fused_memory.server.write_triage import OUTCOME_AMENDED, OUTCOME_CONTESTED, OUTCOME_RESTATED
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 
@@ -320,11 +320,11 @@ class TestTheWorklistPayload:
             }
             if contested:
                 metadata[CONTESTED_METADATA_KEY] = True
-            child_line, _ = format_memories([{
+            child_line = format_memories([{
                 'id': row['entry_id'], 'memory': f'child text of {row["entry_id"]}',
                 'metadata': metadata,
             }])
-            parent_line, _ = format_memories([{
+            parent_line = format_memories([{
                 'id': row['target_id'], 'memory': f'parent text of {row["target_id"]}',
                 'metadata': {},
             }])

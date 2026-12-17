@@ -36,12 +36,13 @@ import asyncio
 import contextlib
 import fcntl
 import logging
+import math
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,24 +51,38 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     RecordingEscalations,
+    VerifyScript,
+    delegates_to,
     fails,
     hangs_until,
     lane_finalizing,
     lane_scene_config,
     lane_state,
+    lane_timing,
     main_health_probe_spawned,
     make_lane,
     passes,
     raises,
 )
-from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from _recording_event_store import _RecordingEventStore
+from _scene_git import gitops_task_branch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.liveness import newest_content_mtime
+from orchestrator.merge_lane.ports import ProductionClock
 from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+
+if TYPE_CHECKING:
+    from orchestrator.merge_lane import MergeLane
+    from orchestrator.merge_lane.types import DiskGuardOutcome, RealMergeItem
+    from orchestrator.verify import VerifyResult
+    from orchestrator.verify_runner import HostLease
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
@@ -170,15 +185,8 @@ async def _make_branch_with_file(
     filename: str,
     content: str,
 ) -> Path:
-    """Create a worktree branch with one committed file and return its path.
-
-    Duplicated from test_merge_queue_concurrent_verify.py / test_merge_queue_resolve_release.py
-    (per-file duplication convention — see this file's module docstring).
-    """
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    """Create a worktree branch with one committed file and return its path."""
+    return await gitops_task_branch(git_ops, branch_name, {filename: content}, f'Add {filename}')
 
 
 # ---------------------------------------------------------------------------
@@ -645,6 +653,9 @@ async def _make_merged_item(
     to drive multiple separate merged items against the SAME task_id (e.g.
     to accumulate a per-task counter across repeated dispatch attempts).
 
+    The request's scope is *filename*, the one file the branch commits, so
+    the dispatcher never derives it with git inside the abort-poll window.
+
     Duplicated from test_merge_queue_concurrent_verify.py's
     TestRunInflightVerifyAbortPoll._make_merged_item (per-file duplication
     convention — see this file's module docstring).
@@ -658,7 +669,7 @@ async def _make_merged_item(
         branch=QueuedBranch.parse(branch, config.git.branch_prefix),
         worktree=wt,
         pre_rebased=False,
-        task_files=None,
+        task_files=[filename],
         module_configs=[],
         config=config,
         result=loop.create_future(),
@@ -682,8 +693,8 @@ async def _make_merged_item(
 # The poll takes BOTH its no-progress measurement and its cadence from the
 # injected clock, so there is one time source to drive rather than two. `tick`
 # is what drives it here: the clock jumps an hour per duration reading, which
-# crosses production's real 90-minute INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS in
-# two polls with no rescaled budget to keep in step with production. The
+# crosses a bare lane's no-progress budget (LaneTimingBudgets) in
+# a few polls with no rescaled budget to keep in step with production. The
 # poll's own per-wait charge is VERIFY_ABANDON_POLL_SECS, which every test
 # below keeps small so those polls also happen promptly in real time. Nothing
 # below depends on how long the host takes to run them.
@@ -692,6 +703,90 @@ _LANE_SECS_PER_READING = 3600.0
 #: Hard stop for `_poll_for_lane_budgets`, so a dead abort poll fails with a
 #: readable assertion instead of spinning into the pytest-timeout worker kill.
 _MAX_LANE_BUDGET_POLLS = 1000
+
+
+class _ProbeSuspendingClock(FakeClock):
+    """A ``FakeClock`` whose progress probes really suspend before answering.
+
+    ``ProductionClock`` hops each probe to a worker thread, so other
+    coroutines take turns while a probe is in flight. This fake does the
+    same through a real thread hop, then answers with ``FakeClock``'s
+    readings and counters.
+    """
+
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        await asyncio.to_thread(lambda: None)
+        return await super().newest_content_mtime(root)
+
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
+        await asyncio.to_thread(lambda: None)
+        return await super().verify_cpu_ticks(root)
+
+
+class _FirstPollCountingClock(_ProbeSuspendingClock):
+    """A ``_ProbeSuspendingClock`` that records how many content probes it had
+    answered when the abort poll first waited.
+
+    ``wait_for_any`` is the abort poll's cadence and nothing else in the lane
+    calls it, so its first call is the verify's first poll.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.content_probes_at_first_poll: int | None = None
+
+    async def wait_for_any(
+        self, aws: Collection[asyncio.Future[Any]], timeout: float,
+    ) -> set[asyncio.Future[Any]]:
+        if self.content_probes_at_first_poll is None:
+            self.content_probes_at_first_poll = len(self.content_probes)
+        return await super().wait_for_any(aws, timeout)
+
+
+class _PollCountingClock(FakeClock):
+    """A ``FakeClock`` that counts the abort poll's completed waits: each
+    ``wait_for_any`` return is one, for the reason ``_FirstPollCountingClock``
+    gives.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.polls_returned = 0
+        self.poll_bell = asyncio.Event()
+
+    async def wait_for_any(
+        self, aws: Collection[asyncio.Future[Any]], timeout: float,
+    ) -> set[asyncio.Future[Any]]:
+        done = await super().wait_for_any(aws, timeout)
+        self.polls_returned += 1
+        self.poll_bell.set()
+        return done
+
+    async def await_polls(self, n: int) -> None:
+        """Wait until *n* more abort polls have completed, counting rather than one-shot."""
+        target = self.polls_returned + n
+        while self.polls_returned < target:
+            self.poll_bell.clear()
+            await self.poll_bell.wait()
+
+
+class _SeedWalkHoldingClock(FakeClock):
+    """A ``FakeClock`` whose FIRST content probe, the seed walk, sets
+    ``walk_started`` and then stays in flight until ``walk_release`` is set, as
+    a long walk does on ``ProductionClock``'s worker thread while the event loop
+    stays free. Later probes answer at once.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.walk_started = asyncio.Event()
+        self.walk_release = asyncio.Event()
+
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        if not self.walk_started.is_set():
+            self.walk_started.set()
+            await self.walk_release.wait()
+        return await super().newest_content_mtime(root)
 
 
 def _dead_verify_clock() -> FakeClock:
@@ -724,6 +819,24 @@ def _cpu_burning_clock() -> FakeClock:
 def _cpu_idle_clock() -> FakeClock:
     """Lane time for a wedged verify: its process exists, its ticks never move."""
     return FakeClock(tick=_LANE_SECS_PER_READING, cpu_ticks=100, cpu_tick=0)
+
+
+def _no_verify_process(root: Path) -> int | None:
+    return None
+
+
+def _real_content_clock() -> ProductionClock:
+    """Production's clock with the real merge-worktree content probe and real time.
+
+    Its CPU fingerprint reads as no process under merge_wt, the truth for these scenes. The real
+    one walks every pid on the host per probe
+    (orchestrator/src/orchestrator/merge_lane/liveness.py::verify_tree_cpu_ticks), a cost set by
+    the host's process table and load rather than by the scene, which under a 0.2 s budget
+    dominated the scene's real-time window (task 12954).
+    """
+    return ProductionClock(
+        content_mtime=lambda: newest_content_mtime, cpu_ticks=lambda: _no_verify_process,
+    )
 
 
 def _coasting_remote_lease(never_release: asyncio.Event) -> Any:
@@ -768,7 +881,7 @@ async def _poll_for_lane_budgets(
     plain regression into a crashed worker nobody can read. The cap is two
     orders of magnitude above the ~10 polls a live driver needs.
     """
-    deadline = clock.mono + budgets * worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+    deadline = clock.mono + budgets * worker.timing_budgets.no_progress_budget_secs
     polls = 0
     while clock.mono < deadline and not verify_future.done():
         polls += 1
@@ -816,8 +929,8 @@ class _DispatchReturnsMidVerifyRemote:
     caller-owned and gates the (never reached) post-dispatch
     continuation; `on_dispatch_start`, if given, is called with no
     arguments at the very top of `run_merge_verify`, before the dispatch
-    flag goes live — used by the seed-ordering pin to capture state at
-    that exact point.
+    flag goes live — used by the seed-walk test to see the dispatch start
+    while the seed is still in flight.
     """
 
     name = 'remote-host'
@@ -851,6 +964,32 @@ class _DispatchReturnsMidVerifyRemote:
         return 0
 
 
+class _RemoteSeedScene(NamedTuple):
+    worker: MergeLane
+    item: RealMergeItem
+    lease: HostLease
+
+
+async def _remote_seed_scene(
+    git_ops: GitOps,
+    config: OrchestratorConfig,
+    clock: FakeClock,
+    runner: _DispatchReturnsMidVerifyRemote,
+    branch: str,
+) -> _RemoteSeedScene:
+    """A remote lease on a static merge worktree, driven by *runner*, on *clock*:
+    the scene the progress-watch seed tests share."""
+    from orchestrator.verify_runner import HostLease
+
+    _, item = await _make_merged_item(git_ops, config, branch, f'{branch}.py', 'x=1\n')
+    worker = make_lane(git_ops, asyncio.Queue(), clock=clock)
+    worker._register_owned_merge_worktree(item.merge_wt)
+    worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
+    return _RemoteSeedScene(
+        worker, item, HostLease(name='remote-host', runner=runner, is_local=False),
+    )
+
+
 @pytest.mark.asyncio
 class TestDeadInflightVerifyAborts:
     """VerifyDispatcher.run_inflight_verify LOCAL no-progress abort
@@ -874,8 +1013,8 @@ class TestDeadInflightVerifyAborts:
 
     task 2921 (load-robustness): the sub-1s budget tunables set by every
     test below (VERIFY_ABANDON_POLL_SECS=0.02,
-    INFLIGHT_VERIFY_PROGRESS_PROBE_SECS=0.02,
-    INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS=0.2) stay load-safe for the
+    no_progress_probe_secs=0.02,
+    no_progress_budget_secs=0.2) stay load-safe for the
     must-ABORT (positive) tests: host load only DELAYS a bounded, expected
     abort, it never turns a genuinely dead/coasting verify into a false
     non-abort. The must-NOT-abort test instead removes the real-time
@@ -888,11 +1027,19 @@ class TestDeadInflightVerifyAborts:
     comfortably under the 60s pytest default timeout).
     """
 
+    @pytest.mark.parametrize('timing_overrides', [
+        pytest.param(None, id='bare-lane-default-timing'),
+        pytest.param(
+            {'no_progress_budget_secs': 0.2, 'no_progress_probe_secs': 0.02},
+            id='budget-from-the-lane-timing',
+        ),
+    ])
     async def test_dead_local_verify_is_aborted_and_requeued_within_budget(
         self,
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        timing_overrides: dict[str, float] | None,
     ) -> None:
         from orchestrator.merge_lane.worker import InflightStatus
         from orchestrator.verify_runner import HostLease
@@ -901,6 +1048,7 @@ class TestDeadInflightVerifyAborts:
         # writes anything under merge_wt — zero content progress for the
         # no-progress budget to observe.
         never_release = asyncio.Event()
+        expected_timing = lane_timing(**(timing_overrides or {}))
 
         req, item = await _make_merged_item(
             git_ops, config, 'dead-verify-a', 'da.py', 'x=1\n',
@@ -912,6 +1060,7 @@ class TestDeadInflightVerifyAborts:
             verifier=FakeVerifier(hangs_until(never_release)),
             clock=_dead_verify_clock(),
             event_store=store,
+            timing=None if timing_overrides is None else expected_timing,
         )
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -946,7 +1095,7 @@ class TestDeadInflightVerifyAborts:
         ), f'expected a WARNING naming the task + no-progress budget, got: {caplog.text}'
 
         [abort] = _progress_aborts(store)
-        budget = worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = expected_timing.no_progress_budget_secs
         assert abort.pop('no_progress_secs') >= budget
         assert abort == {
             'task_id': req.task_id,
@@ -1338,7 +1487,6 @@ class TestDeadInflightVerifyAborts:
         VERIFY_ABANDON_POLL_SECS tick (10x more often than the no-progress budget elapses), so only
         an extreme multi-hundred-ms event-loop stall could produce a false abort.
         """
-        from orchestrator.merge_lane.worker import PRODUCTION_CLOCK
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
@@ -1348,16 +1496,15 @@ class TestDeadInflightVerifyAborts:
             git_ops, config, 'remote-crosscheck-real-write-a', 'rccrw.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # PRODUCTION_CLOCK, uniquely in this class: the REAL content-mtime
-        # probe walking the REAL merge worktree is this test's whole subject,
-        # so neither the probe nor the clock driving the budget may be faked —
-        # hence the rescaled sub-second budget below, and the real writes.
-        worker = make_lane(git_ops, q, clock=PRODUCTION_CLOCK)
+        # Production's own clock adapter: real monotonic time and the real content-mtime walk of
+        # merge_wt are this pair's subject; its CPU probe reports no process under merge_wt.
+        worker = make_lane(
+            git_ops, q, clock=_real_content_clock(),
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
+        )
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
 
         lease = HostLease(name='remote-host', runner=runner, is_local=False)
         progress_file = item.merge_wt / 'crosscheck-progress.txt'
@@ -1409,10 +1556,10 @@ class TestDeadInflightVerifyAborts:
         (orchestrator/src/orchestrator/merge_lane/no_progress_abort.py's module docstring says why).
 
         The seed-ordering pin is a separate concern, split into
-        test_remote_lease_content_mtime_seed_is_unconditional_before_first_dispatch_turn below, so
+        test_remote_lease_content_mtime_seed_is_unconditional_before_first_poll below, so
         this test stays a pure behavioural guard.
         """
-        from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, InflightStatus
+        from orchestrator.merge_lane.worker import InflightStatus
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
@@ -1422,16 +1569,16 @@ class TestDeadInflightVerifyAborts:
             git_ops, config, 'remote-crosscheck-no-progress-a', 'rccnp.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # PRODUCTION_CLOCK for the same reason as the positive twin above: the
-        # real probe reading the real static merge worktree is the subject, so
-        # the pair differ ONLY in whether anything writes to it.
+        # The positive twin's clock: production's adapter, real time and the real content walk of
+        # the static merge_wt, so the pair differ ONLY in whether anything writes to it.
         store = _RecordingEventStore()
-        worker = make_lane(git_ops, q, clock=PRODUCTION_CLOCK, event_store=store)
+        worker = make_lane(
+            git_ops, q, clock=_real_content_clock(), event_store=store,
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
+        )
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
 
         lease = HostLease(name='remote-host', runner=runner, is_local=False)
 
@@ -1461,7 +1608,7 @@ class TestDeadInflightVerifyAborts:
         assert abort['dispatch_seen_in_flight'] is True
         assert abort['strike'] == 1
 
-    async def test_remote_lease_content_mtime_seed_is_unconditional_before_first_dispatch_turn(
+    async def test_remote_lease_content_mtime_seed_is_unconditional_before_first_poll(
         self,
         git_ops: GitOps,
         config: OrchestratorConfig,
@@ -1469,61 +1616,87 @@ class TestDeadInflightVerifyAborts:
         """SEED PIN, split out from the negative twin above so each test pins one invariant (the twin's
         abort assertions hold via evidence B alone, independent of this one).
 
-        Proves the progress watch's content-mtime sample is seeded unconditionally at verify-task
-        creation — immediately after verify_task is created, before the poll loop's first `await`
-        — rather than lazily on the first probe. Otherwise an unseeded sample would hand a genuinely
-        coasting remote lease one free budget window the first time it probes.
+        Proves the progress watch's content-mtime sample is seeded unconditionally and answered
+        before the verify's first poll, rather than lazily on the first probe. Otherwise an
+        unseeded sample would hand a genuinely coasting remote lease one free budget window the
+        first time it probes.
 
-        `newest_content_mtime` is wrapped in a recorder that still delegates to the real
-        implementation, reusing the same real static merge worktree and abort semantics as the
-        negative twin. The stub records, at the very top of `run_merge_verify` (before the dispatch
-        flag even goes live), how many times the recorder had already been called —
-        `_run_inflight_verify` creates verify_task and runs the seed call entirely synchronously
-        before its first `await`, so `run_merge_verify` cannot get a turn on the event loop until
-        after the seed call has already happened, making "at least one recorded call at that point"
-        a direct pin of the unconditional seed.
+        The clock counts every content probe in its own `content_probes`, with the same
+        static-merge-worktree abort semantics as the negative twin, and records that count when
+        the abort poll first waits. Its probes really suspend, as `ProductionClock`'s thread hop
+        does, so the pin holds in production and not only on a fake that never yields.
         """
         from orchestrator.merge_lane.worker import InflightStatus
-        from orchestrator.verify_runner import HostLease
 
-        never_release = asyncio.Event()
-        clock = _dead_verify_clock()
-        seed_probes_at_dispatch_start: list[int] = []
-
-        def _on_dispatch_start() -> None:
-            # SEED PIN: record whether the seed already probed BEFORE this
-            # coroutine gets its first turn on the event loop.
-            seed_probes_at_dispatch_start.append(len(clock.content_probes))
-
-        runner = _DispatchReturnsMidVerifyRemote(
-            never_release, on_dispatch_start=_on_dispatch_start,
+        clock = _FirstPollCountingClock(tick=_LANE_SECS_PER_READING)
+        runner = _DispatchReturnsMidVerifyRemote(asyncio.Event())
+        scene = await _remote_seed_scene(
+            git_ops, config, clock, runner, 'remote-crosscheck-seed-pin-a',
         )
-
-        req, item = await _make_merged_item(
-            git_ops, config, 'remote-crosscheck-seed-pin-a', 'rcsp.py', 'x=1\n',
-        )
-        q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = make_lane(git_ops, q, clock=clock)
-        worker._register_owned_merge_worktree(item.merge_wt)
-
-        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-
-        lease = HostLease(name='remote-host', runner=runner, is_local=False)
 
         result = await asyncio.wait_for(
-            worker.verify_dispatch.run_inflight_verify(item, lease), timeout=15.0,
+            scene.worker.verify_dispatch.run_inflight_verify(scene.item, scene.lease), timeout=15.0,
         )
 
-        assert seed_probes_at_dispatch_start and seed_probes_at_dispatch_start[0] >= 1, (
-            f'the content-mtime sample must be seeded unconditionally at verify-task creation, '
-            f'strictly before run_merge_verify gets its first turn on the event loop — '
-            f'otherwise a remote lease is left with a None seed until the first probe, handing '
-            f'a genuinely coasting lease one free budget window; observed '
-            f'{seed_probes_at_dispatch_start!r} content probes at that point'
+        probes = clock.content_probes_at_first_poll
+        assert probes is not None and probes >= 1, (
+            f'the content-mtime sample must be seeded unconditionally and answered before the '
+            f'first poll of the verify -- otherwise a remote lease is left with a None seed until '
+            f'the first probe, handing a genuinely coasting lease one free budget window; observed '
+            f'{probes!r} content probes at the first poll'
         )
         # Sanity: the abort still lands exactly as it does in the negative
         # twin above (this test's clock must not change behaviour).
         assert result.status == InflightStatus.REQUEUED
+
+    async def test_seed_walk_in_flight_does_not_hold_back_the_verify_dispatch(
+        self,
+        git_ops: GitOps,
+        config: OrchestratorConfig,
+    ) -> None:
+        """A seed walk still in flight must not hold back the verify's dispatch (task 9492).
+
+        The seed only has to be answered before the first poll (the pin above). A walk of a large
+        merge worktree takes seconds, and minutes under host load, so seeding ahead of the launch
+        puts that walk on every verify's start path. Here the seed's content walk stays in flight
+        until the verify's dispatch has started; once released, the coasting lease is aborted as
+        in the negative twin.
+        """
+        from orchestrator.merge_lane.worker import InflightStatus
+
+        clock = _SeedWalkHoldingClock(tick=_LANE_SECS_PER_READING)
+        dispatch_started = asyncio.Event()
+        runner = _DispatchReturnsMidVerifyRemote(
+            asyncio.Event(), on_dispatch_start=dispatch_started.set,
+        )
+        scene = await _remote_seed_scene(
+            git_ops, config, clock, runner, 'remote-seed-walk-held-a',
+        )
+
+        run_task = asyncio.ensure_future(
+            scene.worker.verify_dispatch.run_inflight_verify(scene.item, scene.lease),
+        )
+        try:
+            await wait_responsive(
+                dispatch_started.wait(),
+                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label='the verify dispatch starts while the seed walk is still in flight',
+            )
+            assert clock.walk_started.is_set() and not clock.content_probes, (
+                'the seed walk must have started and still be in flight when the dispatch starts'
+            )
+
+            clock.walk_release.set()
+            result = await wait_responsive(
+                run_task, label='the coasting remote verify is aborted once the seed walk returns',
+            )
+            assert result.status == InflightStatus.REQUEUED
+        finally:
+            if not run_task.done():
+                run_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await run_task
+            clock.walk_release.set()
 
     # ── task 5290: the verify process tree's CPU time is progress too ──────
 
@@ -1762,7 +1935,7 @@ class TestRepeatedDeadVerifyBusyLoopCap:
         _assert_reason_restates(
             result2.outcome.reason,
             _progress_aborts(store)[-1],
-            f'{worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:g}s',
+            f'{worker.timing_budgets.no_progress_budget_secs:g}s',
             f'{worker.verify_dispatch.MAX_INFLIGHT_DEAD_VERIFY_ABORTS} consecutive',
             'local',
         )
@@ -2067,7 +2240,7 @@ class TestRepeatedDeadVerifyBusyLoopCap:
         _assert_reason_restates(
             result2.outcome.reason,
             _progress_aborts(store)[-1],
-            f'{worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:g}s',
+            f'{worker.timing_budgets.no_progress_budget_secs:g}s',
             f'{worker.verify_dispatch.MAX_INFLIGHT_DEAD_VERIFY_ABORTS} consecutive',
             'remote',
             'no dispatch seen in flight',
@@ -2154,6 +2327,17 @@ def _local_lease() -> Any:
     return HostLease(name='local', runner=fake_local, is_local=True)
 
 
+def _hang_that_starts_lane_time(clock: FakeClock) -> VerifyScript:
+    """A verify script that starts lane time only once its verify is in its hang."""
+
+    async def _hang(*_args: object, **_kwargs: object) -> VerifyResult:
+        clock.tick = _LANE_SECS_PER_READING
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable: nothing sets the hang event')
+
+    return delegates_to(_hang)
+
+
 async def _strike_dead_verifies(
     worker: Any,
     verifier: FakeVerifier,
@@ -2166,8 +2350,9 @@ async def _strike_dead_verifies(
 ) -> None:
     """Leave *task_id* with *strikes* real consecutive no-progress aborts.
 
-    Each strike is a verify that hangs on a moving lane clock until the
-    no-progress budget aborts and re-queues it; the re-queued request is
+    Each strike is a verify in its hang: lane time stands still until the
+    strike's verify is in its hang, then moves an hour per reading until the
+    no-progress budget aborts and re-queues it. The re-queued request is
     drained, and the clock, the abort-poll cadence and the verifier's record
     of what it verified are put back afterwards.
     """
@@ -2176,9 +2361,9 @@ async def _strike_dead_verifies(
     dispatcher = worker.verify_dispatch
     poll, tick = dispatcher.VERIFY_ABANDON_POLL_SECS, clock.tick
     dispatcher.VERIFY_ABANDON_POLL_SECS = 0.02
-    clock.tick = _LANE_SECS_PER_READING
     for strike in range(strikes):
-        verifier.then(hangs_until(asyncio.Event()))
+        clock.tick = 0.0
+        verifier.then(_hang_that_starts_lane_time(clock))
         req, item = await _make_merged_item(
             git_ops, config, f'{task_id}-strike-{strike}', f'strike{strike}.py',
             f's={strike}\n', task_id=task_id,
@@ -2190,10 +2375,65 @@ async def _strike_dead_verifies(
         assert result.status == InflightStatus.REQUEUED, result
         assert q.get_nowait() is req
     dispatcher.VERIFY_ABANDON_POLL_SECS, clock.tick = poll, tick
+    assert verifier.entered_count == strikes, (
+        'every strike must hang in its own verify, or its script is left for the next one'
+    )
     verifier.verified.clear()
     verifier.verify_calls.clear()
     verifier.entered_count = 0
     assert dispatcher.dead_verify_aborts(task_id) == strikes
+
+
+class _SlowToStartVerifier(FakeVerifier):
+    """A ``FakeVerifier`` whose verifies are slow to start, measured in abort polls.
+
+    ``ensure_disk_space`` is the first step of the launched verify task, so
+    holding it for *polls* completed abort polls is a verify a loaded host
+    has not yet brought to ``run_scoped``.
+    """
+
+    def __init__(self, clock: _PollCountingClock, polls: int) -> None:
+        super().__init__()
+        self.clock = clock
+        self.polls = polls
+        self.held = 0
+
+    async def ensure_disk_space(
+        self,
+        git_ops: Any,
+        merge_wt: Path,
+        min_free_bytes: int,
+        task_id: str,
+        keep_worktrees: Collection[Path] | None = None,
+    ) -> DiskGuardOutcome:
+        self.held += 1
+        await self.clock.await_polls(self.polls)
+        return await super().ensure_disk_space(
+            git_ops, merge_wt, min_free_bytes, task_id, keep_worktrees,
+        )
+
+
+@pytest.mark.asyncio
+class TestStrikeDeadVerifies:
+    """``_strike_dead_verifies`` lands each strike on a verify that is in its
+    hang (task 13846), however long the verify takes to get there."""
+
+    async def test_a_strike_lands_on_a_verify_however_slow_it_is_to_start(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        budget = lane_timing().no_progress_budget_secs
+        polls = math.ceil(budget / _LANE_SECS_PER_READING) + 1
+        clock = _PollCountingClock()
+        verifier = _SlowToStartVerifier(clock, polls)
+        q: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = make_lane(git_ops, q, verifier=verifier, clock=clock)
+
+        await _strike_dead_verifies(
+            worker, verifier, clock, q, git_ops, config, 'slow-start', 2,
+        )
+
+        assert verifier.held == 2
+        assert verifier.next_script('slow-start') is verifier.default
 
 
 def _held_lane_reset(warm_path: Path, holder_pgid: int) -> Any:
@@ -4103,27 +4343,26 @@ class TestDeadVerifyAbortSelfHealsEndToEnd:
         # the real `worker.run()` loop, whose heartbeat and reprobe loops sleep
         # on the clock port — a fake clock would spin them.  So the no-progress
         # budget below is crossed in real time, as in production.
+        # PROBE/BUDGET 0.2/2.0 (task 3927 amend, reviewer finding, robustness):
+        # raised from 0.02/0.2 (same 1:10 ratio) to address the
+        # gate.entered_count load-sensitivity at its root, not just its symptom.
+        # Under host CPU oversubscription the whole process can be descheduled
+        # for a stretch; too small a budget mistakes that scheduling stall for
+        # genuine verify no-progress and fires an extra abort before the
+        # just-redispatched call ever gets to run. 2.0s makes that far less
+        # likely while staying well inside the wait_responsive bound below — the
+        # first verify hangs forever, so the abort still fires promptly at the
+        # budget boundary.
         worker = make_lane(
             git_ops, q, escalation_queue=fake_eq,
             verifier=gate, clock=PRODUCTION_CLOCK,
+            timing=lane_timing(no_progress_budget_secs=2.0, no_progress_probe_secs=0.2),
         )
 
         # Same small instance-level constants step-5 uses — REAL wall clock,
         # no monkeypatched time.* — sized to stay well inside this class's
         # widened 180s per-test timeout (see the class decorator above).
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        # task 3927 amend (reviewer finding, robustness): PROBE/BUDGET raised
-        # 0.02/0.2 -> 0.2/2.0 (same 1:10 ratio) to address the gate.entered_count
-        # load-sensitivity at its root, not just its symptom. Under host CPU
-        # oversubscription the whole process can be descheduled for a
-        # stretch; too small a budget mistakes that scheduling stall for
-        # genuine verify no-progress and fires an extra abort before the
-        # just-redispatched call ever gets to run. 2.0s makes that far less
-        # likely while staying well inside the wait_responsive bound below — the
-        # first verify hangs forever, so the abort still fires promptly at
-        # the budget boundary.
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.2
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 2.0
 
         req = _make_request(branch, branch, wt, config)
 

@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -35,7 +35,10 @@ from typing import (
 from shared.git_async import run_git
 from shared.safe_io import atomic_write_text
 
+from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
+from orchestrator.cold_fallback import reporter_or_log_only
 from orchestrator.config import VerifyTaskHostPolicy
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
     CollapsedOverride,
     build_task_verify_spec,
@@ -106,6 +109,7 @@ class LocalVerifyPort(TaskVerifyPort, Protocol):
         event_store: EventStore | None = None,
         admission_plan: AdmissionPlan | None = None,
         verify_cache: CacheAccess | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult: ...
 
 
@@ -209,6 +213,12 @@ class DispatchDecision:
     red_confirmed_locally: RedConfirmation | None
     remote_wait_secs: float | None
     """Arrival to the remote turn, when the verify ran remote; else None."""
+    recorded_at: datetime
+    remote_runner: str | None = None
+    """The host whose remote verdict this attempt obtained, even when a local re-run was returned."""
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
     def __post_init__(self) -> None:
         if self.reason not in get_args(DispatchReason):
@@ -217,6 +227,16 @@ class DispatchDecision:
             )
         if self.remote_wait_secs is not None and self.remote_wait_secs < 0:
             raise ValueError(f'remote_wait_secs must be >= 0, got {self.remote_wait_secs!r}')
+        if self.recorded_at.utcoffset() != timedelta(0):
+            raise ValueError(f'recorded_at must be a UTC time, got {self.recorded_at!r}')
+        if self.remote_runner is None and (
+            self.host_lane or self.host_lane_kept or self.host_lane_note
+        ):
+            raise ValueError(
+                'a dispatch with no remote result carries no lane facts, got '
+                f'host_lane={self.host_lane!r}, host_lane_kept={self.host_lane_kept!r}, '
+                f'host_lane_note={self.host_lane_note!r}'
+            )
 
     @property
     def decision(self) -> Literal['remote', 'local']:
@@ -237,6 +257,11 @@ class DispatchDecision:
                 self.red_confirmed_locally.to_dict() if self.red_confirmed_locally else None
             ),
             'remote_wait_secs': self.remote_wait_secs,
+            'recorded_at': self.recorded_at.isoformat(),
+            'remote_runner': self.remote_runner,
+            'host_lane': self.host_lane,
+            'host_lane_kept': self.host_lane_kept,
+            'host_lane_note': self.host_lane_note,
         }
 
 
@@ -295,20 +320,29 @@ class _VerifyCall:
     event_store: EventStore | None
     verify_cache: CacheAccess | None
 
-    async def run(self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan) -> VerifyResult:
+    async def run(
+        self, port: LocalVerifyPort, *,
+        admission_plan: AdmissionPlan, dispatch_reason: DispatchReason | None,
+    ) -> VerifyResult:
         """Call *port* joined to the dispatcher's task-role verify cache (A3)."""
-        return await self._call(port, admission_plan, self.verify_cache)
+        return await self._call(port, admission_plan, self.verify_cache, dispatch_reason)
 
     async def run_outside_cache(
-        self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan,
+        self, port: LocalVerifyPort, *,
+        admission_plan: AdmissionPlan, dispatch_reason: DispatchReason | None,
     ) -> VerifyResult:
         """Call *port* with no verify cache, so its verdict is one it ran."""
-        return await self._call(port, admission_plan, None)
+        return await self._call(port, admission_plan, None, dispatch_reason)
 
     async def _call(
         self, port: LocalVerifyPort, admission_plan: AdmissionPlan, verify_cache: CacheAccess | None,
+        dispatch_reason: DispatchReason | None,
     ) -> VerifyResult:
-        return await port(
+        """Hand *port* *dispatch_reason* only when given; the ``local`` policy passes none."""
+        reason: dict[str, Any] = {}
+        if dispatch_reason is not None:
+            reason['dispatch_reason'] = dispatch_reason
+        result = await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
             attempt_id=self.attempt_id,
@@ -319,7 +353,12 @@ class _VerifyCall:
             event_store=self.event_store,
             verify_cache=verify_cache,
             admission_plan=admission_plan,
+            **reason,
         )
+        await observe_verify(
+            result.build_cache, VerifyOrigin(host=None, role='task', task_id=self.task_id, merge_commit=None),
+        )
+        return result
 
 
 @dataclass(frozen=True)
@@ -350,8 +389,19 @@ class _DecisionDraft:
     cross_check: CrossCheck | None = None
     red_confirmed_locally: RedConfirmation | None = None
     remote_wait_secs: float | None = None
+    remote_runner: str | None = None
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
-    def freeze(self) -> DispatchDecision:
+    def note_remote_result(self, host: str, result: VerifyResult) -> None:
+        """Capture the remote verdict's host and lane facts, which a local re-run keeps."""
+        self.remote_runner = host
+        self.host_lane = result.host_lane
+        self.host_lane_kept = result.host_lane_kept
+        self.host_lane_note = result.host_lane_note
+
+    def freeze(self, *, recorded_at: datetime) -> DispatchDecision:
         return DispatchDecision(
             runner=self.runner,
             reason=self.reason if self.reason is not None else 'dispatcher_error',
@@ -362,6 +412,11 @@ class _DecisionDraft:
             cross_check=self.cross_check,
             red_confirmed_locally=self.red_confirmed_locally,
             remote_wait_secs=self.remote_wait_secs,
+            recorded_at=recorded_at,
+            remote_runner=self.remote_runner,
+            host_lane=self.host_lane,
+            host_lane_kept=self.host_lane_kept,
+            host_lane_note=self.host_lane_note,
         )
 
 
@@ -399,7 +454,7 @@ def _infra_transient_unavailability(host: str, result: VerifyResult) -> RunnerUn
 
 
 async def _reap_remote(remote: asyncio.Future[VerifyResult]) -> None:
-    """Cancel a remote verify, which normally ends in RunnerUnavailable, and await its end."""
+    """Cancel a remote verify, which normally ends cancelled (VerifyCancelledByDispatcher), and await its end."""
     remote.cancel()
     await asyncio.wait({remote})
     if not remote.cancelled() and (exc := remote.exception()) is not None:
@@ -421,10 +476,12 @@ class _Left(enum.Enum):
 
 @dataclass(frozen=True)
 class _RemoteVerdict:
-    """The claiming attempt's verdict, with the policy read at its grant, which settles it."""
+    """The claiming attempt's verdict, with the policy read at its grant, which settles it,
+    and the host that returned it."""
 
     result: VerifyResult
     policy: TaskVerifyPolicy
+    host: str
 
 
 _AttemptOutcome = _RemoteVerdict | FallbackReason | Literal[_Left.LEFT]
@@ -496,7 +553,12 @@ class TaskVerifyDispatcher(DispatchRecords):
 
     Shared by every workflow of one orchestrator, so decisions are keyed by
     ``(task_id, attempt_id)`` and the policy is read on every call and at every
-    grant.  Each routed call leaves a dispatch sidecar beside its verify logs.
+    grant.  Each routed call leaves a dispatch sidecar beside its verify logs,
+    and each remote verdict's lane facts go to *lane_alarm*, which reports a
+    lane wanted and not obtained as a cold-build fallback (``cold_fallback.py``).
+    With none given, the alarm's reporter is unbound and only logs.  Every
+    verdict's build_cache facts, local or remote, go to the process observer
+    (``build_cache_observer.py``).
     """
 
     def __init__(
@@ -508,6 +570,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         run_local: LocalVerifyPort = run_scoped_verification,
         verify_cache: CacheAccess | None = None,
         priority_wiring: AdmissionPriorityWiring | None = None,
+        lane_alarm: DegradedLaneAlarm | None = None,
     ) -> None:
         self._pool = pool
         self._git_ops = git_ops
@@ -515,6 +578,9 @@ class TaskVerifyDispatcher(DispatchRecords):
         self._run_local = run_local
         self._verify_cache = verify_cache
         self._priority_wiring = priority_wiring
+        self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm(
+            reporter_or_log_only(None, project_root=git_ops.project_root),
+        )
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
         self._remote_verdicts = 0
@@ -540,14 +606,16 @@ class TaskVerifyDispatcher(DispatchRecords):
         policy = self._policy_of(config)
         if policy.host_policy == 'local':
             self._decisions.pop((task_id, attempt_id), None)
-            return await call.run(self._run_local, admission_plan=self._begin_plan(task_id))
+            return await call.run(
+                self._run_local, admission_plan=self._begin_plan(task_id), dispatch_reason=None,
+            )
         draft = _DecisionDraft(runner=self._pool.local_name)
         try:
             result = await self._dispatch(call, policy, draft)
         except Exception:
-            self._record(call, draft.freeze())
+            self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
             raise
-        self._record(call, draft.freeze())
+        self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
         return result
 
     def decision_for(self, task_id: str, attempt_id: int) -> DispatchDecision | None:
@@ -583,9 +651,10 @@ class TaskVerifyDispatcher(DispatchRecords):
         if isinstance(outcome, _RemoteVerdict):
             draft.reason = 'remote'
             draft.remote_wait_secs = race.remote_wait_secs
+            self._lane_alarm.observe(outcome.host, outcome.result, commit=draft.tip_sha or '')
             return await self._settle_remote(call, outcome.policy, outcome.result, draft)
         draft.reason = outcome
-        return await call.run(self._run_local, admission_plan=race.plan)
+        return await call.run(self._run_local, admission_plan=race.plan, dispatch_reason=outcome)
 
     async def _race(self, race: _Race, call: _VerifyCall, draft: _DecisionDraft) -> _RaceOutcome:
         """Queue *call* on every remote host's gate, then locally unless a turn came at once."""
@@ -595,9 +664,12 @@ class TaskVerifyDispatcher(DispatchRecords):
                 race.attempts[attempt] = host
             await asyncio.sleep(0)
             if race.claimed_by is None:
-                race.local = asyncio.ensure_future(
-                    call.run(self._run_local, admission_plan=race.plan),
-                )
+                # A remote claims only before the local plan is granted
+                # (_Race.try_claim), so a local run that records a leg was granted first.
+                race.local = asyncio.ensure_future(call.run(
+                    self._run_local, admission_plan=race.plan,
+                    dispatch_reason='local_granted_first',
+                ))
             return await self._await_race(race)
         finally:
             await asyncio.shield(_reap_race(race))
@@ -660,7 +732,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             return 'not_eligible'
         outcome = await self._run_remote(call, scope, host, draft)
         if isinstance(outcome, VerifyResult):
-            return _RemoteVerdict(outcome, policy)
+            return _RemoteVerdict(outcome, policy, host)
         return outcome
 
     async def _settle_remote(
@@ -675,11 +747,11 @@ class TaskVerifyDispatcher(DispatchRecords):
         if not (cross or confirm):
             return remote
         draft.runner = self._pool.local_name
-        draft.reason = 'cross_check' if cross else 'red_confirm'
+        draft.reason = parity = 'cross_check' if cross else 'red_confirm'
         # Outside the cache: a parity re-run checks the remote verdict by running
         # it, and a replayed green would check nothing.
         local = await call.run_outside_cache(
-            self._run_local, admission_plan=self._begin_plan(call.task_id),
+            self._run_local, admission_plan=self._begin_plan(call.task_id), dispatch_reason=parity,
         )
         if cross:
             draft.cross_check = CrossCheck(remote_passed=remote.passed, local_passed=local.passed)
@@ -692,7 +764,9 @@ class TaskVerifyDispatcher(DispatchRecords):
     ) -> VerifyResult:
         """Run local under a fresh plan, before any remote queueing."""
         draft.reason = reason
-        return await call.run(self._run_local, admission_plan=self._begin_plan(call.task_id))
+        return await call.run(
+            self._run_local, admission_plan=self._begin_plan(call.task_id), dispatch_reason=reason,
+        )
 
     async def _run_remote(
         self, call: _VerifyCall, scope: _TaskScope, host: str, draft: _DecisionDraft,
@@ -712,13 +786,13 @@ class TaskVerifyDispatcher(DispatchRecords):
             )
             remote = verifying = asyncio.ensure_future(runner.run_task_verify(
                 spec, task_id=call.task_id, archive_root=call.archive_root,
-                event_store=call.event_store,
+                event_store=call.event_store, base_sha=scope.base_sha, dispatch_reason='remote',
                 verify_cache=RemoteCache.of(
                     call.verify_cache.registry if call.verify_cache is not None else None,
                     call.config.verify_cache,
                 ),
             ))
-            return await self._remote_verdict(verifying, host, draft)
+            return await self._remote_verdict(verifying, host, draft, task_id=call.task_id)
         finally:
             if remote is not None and not remote.done():
                 await asyncio.shield(self._pool.cancel_in_flight(
@@ -727,7 +801,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             draft.lease_held_secs = time.monotonic() - started
 
     async def _remote_verdict(
-        self, remote: asyncio.Future[VerifyResult], host: str, draft: _DecisionDraft,
+        self, remote: asyncio.Future[VerifyResult], host: str, draft: _DecisionDraft, *, task_id: str,
     ) -> VerifyResult | FallbackReason:
         started = time.monotonic()
         try:
@@ -737,10 +811,14 @@ class TaskVerifyDispatcher(DispatchRecords):
             return 'runner_unavailable'
         finally:
             draft.remote_wall_secs = time.monotonic() - started
+        await observe_verify(
+            result.build_cache, VerifyOrigin(host=host, role='task', task_id=task_id, merge_commit=None),
+        )
         if not result.passed and result.category in INFRA_TRANSIENT_CATEGORIES:
             self._pool.mark_unavailable(host, _infra_transient_unavailability(host, result))
             return 'infra_transient'
         draft.runner = host
+        draft.note_remote_result(host, result)
         return result
 
     async def _scope_or_none(self, call: _VerifyCall) -> _TaskScope | None:
@@ -808,7 +886,7 @@ class TaskVerifyDispatcher(DispatchRecords):
 def _write_sidecar(
     archive_root: Path, task_id: str, attempt_id: int, decision: DispatchDecision,
 ) -> None:
-    stamp = datetime.now(UTC).strftime(_SIDECAR_STAMP_FMT)
+    stamp = decision.recorded_at.strftime(_SIDECAR_STAMP_FMT)
     path = archive_root / task_id / f'attempt-{attempt_id}.dispatch-{stamp}.json'
     try:
         atomic_write_text(

@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -14,16 +15,22 @@ import pytest
 import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
+from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
+    WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
+)
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
+from verify_host_roster_waived import with_waived
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = REPO_ROOT / 'scripts' / 'deploy'
 CONTRACT = DEPLOY / 'verify_host_contract.py'
 CLI_TIMEOUT = cli_timeout_from_env('VERIFY_HOST_CONTRACT_TEST_TIMEOUT')
+DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
 
 TABLE_IDS = [
     'network', 'os_and_user', 'time_zone_and_locale', 'toolchain', 'systemd', 'kernel',
@@ -33,6 +40,7 @@ TABLE_IDS = [
 PORTABLE_ARTIFACTS = [
     DEPLOY / 'verify_host_observe.py',
     DEPLOY / 'verify_host_contract.py',
+    DEPLOY / 'verify_host_reference.py',
     DEPLOY / 'check_verify_host.py',
     DEPLOY / 'provision_verify_host.sh',
     DEPLOY / 'verify-host-wrapper.template.sh',
@@ -54,6 +62,13 @@ def _contract() -> Any:
     return _load('verify_host_contract', CONTRACT)
 
 
+@pytest.fixture(scope='module', autouse=True)
+def _render_under_a_stand_in_daemon() -> Iterator[None]:
+    with stand_in_daemon(os.environ) as pid, pytest.MonkeyPatch.context() as patch:
+        patch.setenv(DAEMON_PID_ENV, str(pid))
+        yield
+
+
 def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(CONTRACT), *args],
@@ -68,16 +83,19 @@ P_HOST_CONFIG = """
 """
 
 
-def _roster(tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG) -> Path:
+def _roster(
+    tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG,
+    waived: dict[str, str] | None = None, wrapper_env: Mapping[str, str] | None = None,
+) -> Path:
     df = df if df is not None else str(tmp_path / 'host' / 'df')
+    if wrapper_env is None:
+        wrapper_env = {'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS': '600', 'SPACED': 'a b'}
     text = f"""\
 hosts:
   box:
     ssh_host: box-alias
     df_checkout_path: '{df}'
-    wrapper_env:
-      ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS: '600'
-      SPACED: 'a b'
+    wrapper_env: {json.dumps(dict(wrapper_env))}
     projects:
       p:
         git_remote: box
@@ -91,12 +109,14 @@ hosts:
           project_root: /srv/host/q
 """
     path = tmp_path / 'verify-hosts.yaml'
-    path.write_text(text)
+    path.write_text(with_waived(text, waived) if waived else text)
     return path
 
 
-def _render(tmp_path: Path, roster: Path, host: str = 'box', out: str = 'out') -> subprocess.CompletedProcess[str]:
-    return _run('render', host, '--roster', str(roster), '--out', str(tmp_path / out))
+def _render(
+    tmp_path: Path, roster: Path, host: str = 'box', out: str = 'out', env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run('render', host, '--roster', str(roster), '--out', str(tmp_path / out), env=env)
 
 
 def _rendered(tmp_path: Path, roster: Path, out: str = 'out') -> Path:
@@ -172,17 +192,58 @@ class TestRender:
     def test_the_wrapper_is_written(self, tmp_path: Path) -> None:
         assert (_rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh').is_file()
 
+    def test_the_reference_node_is_the_daemons_not_the_calling_shells(self, tmp_path: Path) -> None:
+        shell_bin = fake_tool(tmp_path / 'shell-bin', 'node', 'v26.14.0').parent
+        daemon_bin = fake_tool(tmp_path / 'daemon-bin', 'node', 'v22.23.4').parent
+        with stand_in_daemon({**os.environ, 'PATH': f'{daemon_bin}:{os.environ["PATH"]}'}) as daemon_pid:
+            env = {**os.environ, 'PATH': f'{shell_bin}:{os.environ["PATH"]}', DAEMON_PID_ENV: str(daemon_pid)}
+            proc = _render(tmp_path, _roster(tmp_path), env=env)
+        assert proc.returncode == 0, proc.stderr
+        assert _sourced(tmp_path / 'out' / 'host.env', 'REF_NODE_VERSION') == ['v22.23.4']
+        assert 'v22.23.4' in proc.stderr
+        assert 'v26.14.0' in proc.stderr
+
+    def test_without_the_reference_no_daemon_is_read_and_host_env_holds_no_ref_values(self, tmp_path: Path) -> None:
+        env = {**os.environ, DAEMON_PID_ENV: str(reaped_pid())}
+        proc = _run('render', 'box', '--roster', str(_roster(tmp_path)), '--out', str(tmp_path / 'out'),
+                    '--without-reference', env=env)
+        assert proc.returncode == 0, proc.stderr
+        host_env = tmp_path / 'out' / 'host.env'
+        assert 'REF_' not in host_env.read_text()
+        assert _sourced(host_env, 'PROJECT_IDS') == ['p', 'q']
+        assert (tmp_path / 'out' / 'p.yaml').is_file()
+
+
+def _installed_wrapper(tmp_path: Path, roster: Path) -> Path:
+    orchestrator = tmp_path / 'host' / 'df' / '.venv' / 'bin' / 'orchestrator'
+    orchestrator.parent.mkdir(parents=True)
+    orchestrator.write_text('#!/bin/sh\nexit 3\n')
+    orchestrator.chmod(0o755)
+    wrapper = _rendered(tmp_path, roster) / 'wrapper.sh'
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _logged_start_and_exit(tmp_path: Path) -> tuple[list[str], list[str]]:
+    lines = (tmp_path / 'state' / 'orchestrator' / 'wrapper.log').read_text().splitlines()
+    [start] = [line for line in lines if ' START ' in line]
+    [exit_] = [line for line in lines if ' EXIT ' in line]
+    return start.split(), exit_.split()
+
+
+NO_TIMEOUT_SET = pytest.mark.parametrize(
+    'ambient', [{}, {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: ''}], ids=['absent', 'empty'],
+)
+
 
 class TestTheRenderedWrapper:
     @pytest.fixture
     def wrapper(self, tmp_path: Path) -> Path:
-        orchestrator = tmp_path / 'host' / 'df' / '.venv' / 'bin' / 'orchestrator'
-        orchestrator.parent.mkdir(parents=True)
-        orchestrator.write_text('#!/bin/sh\nexit 3\n')
-        orchestrator.chmod(0o755)
-        wrapper = _rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh'
-        wrapper.chmod(0o755)
-        return wrapper
+        return _installed_wrapper(tmp_path, _roster(tmp_path))
+
+    @pytest.fixture
+    def wrapper_with_no_timeout_default(self, tmp_path: Path) -> Path:
+        return _installed_wrapper(tmp_path, _roster(tmp_path, wrapper_env={'SPACED': 'a b'}))
 
     @staticmethod
     def _call(tmp_path: Path, wrapper: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -235,6 +296,41 @@ class TestTheRenderedWrapper:
         ).stdout.splitlines()
         assert 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=900' in overridden
 
+    def test_the_start_and_exit_lines_name_the_watchdog_timeout_and_the_exit_line_its_rc(
+        self, tmp_path: Path, wrapper: Path,
+    ) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge')
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        assert 'watchdog_heartbeat_timeout_secs=600' in start
+        assert 'watchdog_heartbeat_timeout_secs=600' in exit_
+        assert 'rc=3' in exit_
+
+    def test_a_dispatched_timeout_is_the_one_logged(self, tmp_path: Path, wrapper: Path) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge', **{WATCHDOG_HEARTBEAT_TIMEOUT_ENV: '45.0'})
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        assert 'watchdog_heartbeat_timeout_secs=45.0' in start
+        assert 'watchdog_heartbeat_timeout_secs=45.0' in exit_
+
+    @NO_TIMEOUT_SET
+    def test_with_no_timeout_set_the_log_names_the_codes_derived_default(
+        self, tmp_path: Path, wrapper_with_no_timeout_default: Path, ambient: dict[str, str],
+    ) -> None:
+        self._call(tmp_path, wrapper_with_no_timeout_default, 'verify-merge', **ambient)
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        derived = f'watchdog_heartbeat_timeout_secs={float(WATCHDOG_HEARTBEAT_TIMEOUT_SECS)!r}'
+        assert derived in start
+        assert derived in exit_
+
+    @NO_TIMEOUT_SET
+    def test_the_logged_default_never_reaches_the_childs_environment(
+        self, tmp_path: Path, wrapper_with_no_timeout_default: Path, ambient: dict[str, str],
+    ) -> None:
+        child_env = self._call(
+            tmp_path, wrapper_with_no_timeout_default, ORCH_GATE_BIN='/usr/bin/env', **ambient,
+        ).stdout.splitlines()
+        timeout_lines = [line for line in child_env if line.startswith(f'{WATCHDOG_HEARTBEAT_TIMEOUT_ENV}=')]
+        assert timeout_lines == [f'{name}={value}' for name, value in ambient.items()]
+
 
 class TestRenderRefuses:
     def _refused(self, tmp_path: Path, roster: Path, host: str = 'box') -> str:
@@ -270,6 +366,25 @@ class TestRenderRefuses:
         roster = tmp_path / 'verify-hosts.yaml'
         roster.write_text('hosts: [unclosed\n')
         assert str(roster) in self._refused(tmp_path, roster)
+
+    def test_a_waiver_naming_no_requirement(self, tmp_path: Path) -> None:
+        message = self._refused(tmp_path, _roster(tmp_path, waived={'memry': 'typo'}))
+        assert all(word in message for word in ('box', 'memry'))
+
+    def test_an_unreadable_daemon_environment(self, tmp_path: Path) -> None:
+        proc = _render(tmp_path, _roster(tmp_path), env={**os.environ, DAEMON_PID_ENV: str(reaped_pid())})
+        assert proc.returncode == 1, (proc.stdout, proc.stderr)
+        assert DAEMON_PID_ENV in proc.stderr
+        assert 'Traceback' not in proc.stderr
+        out = tmp_path / 'out'
+        assert not out.exists() or not any(out.iterdir())
+
+
+def test_the_tracked_example_builds_a_host_spec_for_every_host() -> None:
+    roster = load_roster(REPO_ROOT / 'config' / 'verify-hosts.example.yaml')
+    assert roster.hosts
+    for name in roster.hosts:
+        _contract().HostSpec.from_roster(roster, name)
 
 
 class TestPins:
@@ -358,11 +473,12 @@ class Scene:
             'git_user_name': 'Verify Host', 'git_user_email': 'verify@example.invalid',
             'git_version': 'git version 2.43.0', 'bash_version': 'GNU bash, version 5.2.21',
             'flock_version': 'flock from util-linux 2.39.3', 'npm_version': '10.9.9',
+            'sqlite3_version': '3.45.1 2024-01-30',
             'uv_managed_python_313': '/opt/uv/python/cpython-3.13/bin/python3.13',
             'systemd_run_scope_rc': 0, 'linger': 'yes',
             'landlock_abi': 6, 'var_tmp_writable': True,
             'mem_available_kib': 32 * GIB_IN_KIB, 'swap_total_kib': 8 * GIB_IN_KIB,
-            'disk_free_gib': 100, 'sync_write_ms': 2.0,
+            'disk_free_gib': 100, 'sync_write_ms': 2.0, 'kernel_release': '7.0.0-44-generic',
             'checkouts': {root: {'exists': True, 'receive_deny_current_branch': 'updateInstead'} for root in roots},
             'df_orchestrator_executable': True,
             'wrapper_text': self.contract.render_wrapper(self.spec),
@@ -472,8 +588,9 @@ class TestToolchain:
     @pytest.mark.parametrize('change', [
         _set('environment.uv_version', '0.11.5'), _set('environment.node_version', 'v20.11.1'),
         _set('npm_version', None), _set('git_version', None), _set('flock_version', None),
-        _set('bash_version', None), _set('uv_managed_python_313', None),
-    ], ids=['uv_differs', 'node_major_differs', 'no_npm', 'no_git', 'no_flock', 'no_bash', 'no_python_313'])
+        _set('bash_version', None), _set('uv_managed_python_313', None), _set('sqlite3_version', None),
+    ], ids=['uv_differs', 'node_major_differs', 'no_npm', 'no_git', 'no_flock', 'no_bash', 'no_python_313',
+            'no_sqlite3'])
     def test_fails(self, scene: Scene, change: Any) -> None:
         assert scene.changed('toolchain', change) == 'fail'
 
@@ -491,7 +608,8 @@ class TestSystemd:
 class TestKernel:
     @pytest.mark.parametrize('change', [
         _set('landlock_abi', 1), _set('landlock_abi', -1), _set('var_tmp_writable', False),
-    ], ids=['landlock_abi_1', 'no_landlock', 'var_tmp_read_only'])
+        _set('kernel_release', '6.8.0-155-generic'), _set('kernel_release', 'unknown'),
+    ], ids=['landlock_abi_1', 'no_landlock', 'var_tmp_read_only', 'kernel_6_8', 'kernel_unparsed'])
     def test_fails(self, scene: Scene, change: Any) -> None:
         assert scene.changed('kernel', change) == 'fail'
 
@@ -500,6 +618,11 @@ class TestKernel:
         assert scene.changed('kernel', _set('landlock_abi', minimum - 1)) == 'fail'
         assert scene.changed('kernel', _set('landlock_abi', minimum)) == 'ok'
         assert f'Landlock ABI {minimum}' in scene.verdict('kernel').needed
+
+    def test_the_kernel_floor_is_inclusive(self, scene: Scene) -> None:
+        floor = '.'.join(map(str, scene.contract.MIN_KERNEL))
+        assert scene.changed('kernel', _set('kernel_release', f'{floor}.0-1-generic')) == 'ok'
+        assert f'kernel {floor} or newer' in scene.verdict('kernel').needed
 
 
 class TestMemory:
@@ -571,3 +694,83 @@ class TestPerHostYaml:
 class TestNoCredentials:
     def test_an_agent_credential_file_fails(self, scene: Scene) -> None:
         assert scene.changed('no_credentials', _set('credentials_present', True)) == 'fail'
+
+
+MEMORY_WAIVER = "ruled 2026-11-28 (esc-1), the operator's laptop"
+MEMORY_WAIVED = {'memory': MEMORY_WAIVER}
+WAIVED_ROSTER = with_waived(VERDICT_ROSTER, MEMORY_WAIVED)
+EVERY_HOST_ROW_FAILING = {
+    'os_and_user': _set('uid', 0),
+    'time_zone_and_locale': _set('environment.time_zone', 'UTC'),
+    'toolchain': _set('npm_version', None),
+    'systemd': _set('linger', 'no'),
+    'kernel': _set('var_tmp_writable', False),
+    'memory': _set('mem_available_kib', 19 * GIB_IN_KIB),
+    'disk': _set('disk_free_gib', 49),
+    'checkouts': _set('df_orchestrator_executable', False),
+    'wrapper': _set('wrapper_probe_stdout', 'usage: orchestrator'),
+    'per_host_yaml': _set('configs', {}),
+    'no_credentials': _set('credentials_present', True),
+}
+
+
+def _scene_in(tmp_path: Path, subdir: str, roster_text: str) -> Scene:
+    directory = tmp_path / subdir
+    directory.mkdir()
+    return Scene(directory, roster_text)
+
+
+class TestWaivers:
+    def test_a_waived_failing_row_reports_waived_with_its_reason_and_what_it_observed(self, tmp_path: Path) -> None:
+        short_of_memory = _set('mem_available_kib', 19 * GIB_IN_KIB)
+        verdicts = {}
+        for subdir, roster_text in (('plain', VERDICT_ROSTER), ('waived', WAIVED_ROSTER)):
+            scene = _scene_in(tmp_path, subdir, roster_text)
+            facts = scene.baseline()
+            short_of_memory(facts)
+            verdicts[subdir] = scene.verdict('memory', scene.observation(facts))
+        plain, waived = verdicts['plain'], verdicts['waived']
+        assert plain.verdict == 'fail'
+        assert plain.waiver_reason is None
+        assert waived.verdict == 'waived'
+        assert waived.waiver_reason == MEMORY_WAIVER
+        assert (waived.observed, waived.needed) == (plain.observed, plain.needed)
+
+    def test_a_waived_row_that_passes_stays_ok_without_a_reason(self, tmp_path: Path) -> None:
+        verdict = Scene(tmp_path, WAIVED_ROSTER).verdict('memory')
+        assert (verdict.verdict, verdict.waiver_reason) == ('ok', None)
+
+    def test_a_waived_row_that_warns_stays_warn(self, tmp_path: Path) -> None:
+        verdict = Scene(tmp_path, with_waived(UNSTATED_ROSTER, MEMORY_WAIVED)).verdict('memory')
+        assert (verdict.verdict, verdict.waiver_reason) == ('warn', None)
+
+    def test_with_every_row_failing_only_the_waived_row_turns_waived(self, tmp_path: Path) -> None:
+        scene = Scene(tmp_path, WAIVED_ROSTER)
+        facts = scene.baseline()
+        for change in EVERY_HOST_ROW_FAILING.values():
+            change(facts)
+        observation = scene.observation(facts, reachable=False, detail='timed out')
+        verdicts = {row.id: scene.verdict(row.id, observation) for row in scene.contract.REQUIREMENTS}
+        assert {row_id: verdict.verdict for row_id, verdict in verdicts.items()} == {
+            **dict.fromkeys(TABLE_IDS, 'fail'), 'memory': 'waived',
+        }
+        reasons = {row_id: verdict.waiver_reason for row_id, verdict in verdicts.items() if verdict.waiver_reason}
+        assert reasons == MEMORY_WAIVED
+
+    def test_a_waived_row_on_an_unobserved_host_still_fails(self, tmp_path: Path) -> None:
+        scene = Scene(tmp_path, WAIVED_ROSTER)
+        unobserved = scene.contract.Observation(
+            network=scene.contract.NetworkFacts(reachable=False, host_key_pinned=False, detail='timed out'),
+            host=None, unobserved_reason='the host is unreachable',
+        )
+        verdict = scene.verdict('memory', unobserved)
+        assert (verdict.verdict, verdict.waiver_reason) == ('fail', None)
+        assert verdict.observed == 'not observed: the host is unreachable'
+
+    @pytest.mark.parametrize(('verdict', 'reason'), [('fail', 'a reason'), ('ok', 'a reason'), ('waived', None)])
+    def test_a_verdict_carries_a_reason_exactly_when_it_is_waived(self, verdict: str, reason: str | None) -> None:
+        with pytest.raises(ValueError, match=f'verdict {verdict!r}'):
+            _contract().Verdict(verdict, 'observed', 'needed', reason)
+
+    def test_the_waived_map_reaches_the_host_spec(self, tmp_path: Path) -> None:
+        assert Scene(tmp_path, WAIVED_ROSTER).spec.waived == {'memory': MEMORY_WAIVER}

@@ -1,0 +1,18 @@
+{
+  "task_id": "3235",
+  "reason": "Review amendment (task 3235): alarm_phantom_finalize_head now wraps the escalation filing in its own try/except, mirroring request_ledger.py::_raise_stuck_alarm, so one failed filing cannot cost another phantom in the same sweep its alarm. The +1 cognitive is that net-additive guard.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py",
+      "baseline": 32,
+      "current": 33
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5047,
+      "current": 5048
+    }
+  ]
+}

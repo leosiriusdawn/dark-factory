@@ -1,0 +1,106 @@
+shadow-eval report: project demo, shapes implementer, architect, architect-consequence, end-to-end
+runs.db: <runs.db>
+n_min 3: a line with fewer pairs is UNDERPOWERED (provisional, PRD open question 2; not a power calculation)
+control: implementer-opus-xhigh-control
+window: every cell
+
+headline: each arm against the control (shadow_eval.control), over the tasks both scored
+shape        arm                                       against                         shared  Δ [95% CI]               var    $/outcome Δ [95% CI]            $/outcome arm   $/outcome against  credits/outcome arm  credits/outcome against  active min Δ  waited min Δ  tags
+-----------  ----------------------------------------  ------------------------------  ------  -----------------------  -----  ------------------------------  --------------  -----------------  -------------------  -----------------------  ------------  ------------  ---------------------
+implementer  glm-5.3-endpoint (subscription)           implementer-opus-xhigh-control  2       +0.000 [+0.000, +0.000]  0.000  -3.50 [-3.50, -3.50] [imputed]  0.50 [imputed]  4.00               3.00                 -                        +0.0 (n=2)    +0.0 (n=2)    HEADLINE,UNDERPOWERED
+implementer  glm-5.3-endpoint@one-step (subscription)  implementer-opus-xhigh-control  2       +0.000 [+0.000, +0.000]  0.000  -3.50 [-3.50, -3.50] [imputed]  0.50 [imputed]  4.00               3.00                 -                        +0.0 (n=2)    +0.0 (n=2)    HEADLINE,UNDERPOWERED
+implementer  kimi-k2-endpoint                          implementer-opus-xhigh-control  4       -0.250 [-0.750, +0.000]  0.250  -0.67 [-1.50, +6.00]            3.33            4.00               -                    -                        -5.0 (n=4)    +0.0 (n=4)    HEADLINE
+
+all-in cost per finished task: each candidate against the control (shadow_eval.control), over the tasks both scored
+price sheet: /sheets/eval-price-sheet.yaml
+escalation charge 10.00 x level-2 share 0.50 (2026-11-01 to 2026-12-01, n=8); verify 2.00/hour
+a task is finished by the arm's own usable pass or by the fallback: the control's all-in cost on that task plus the expected escalation charge; ratio = candidate over control, 90% bootstrap interval over tasks
+per arm: plan basis, then list basis, then what sits beside them; active time last
+candidate                                 control                         tasks  not shared  unmeasured  plan $/finished cand  plan $/finished ctl  plan ratio [90% CI]  plan below 1  list $/finished cand  list $/finished ctl  list ratio [90% CI]  list below 1  opus win (n)  sol win (n)  landed cand unmod/adapt/np/fail  landed ctl unmod/adapt/np/fail  active min/finished
+----------------------------------------  ------------------------------  -----  ----------  ----------  --------------------  -------------------  -------------------  ------------  --------------------  -------------------  -------------------  ------------  ------------  -----------  -------------------------------  ------------------------------  -------------------
+implementer-opus-xhigh-control            -                               4      0           0           1.54                  -                    -                    -             5.50                  -                    -                    -             -             -            -                                -                               15.0
+glm-5.3-endpoint (subscription)           implementer-opus-xhigh-control  2      2           0           0.71                  1.54                 0.46 [0.46, 0.46]    yes           1.17 [imputed]        5.50                 0.21 [0.21, 0.21]    yes           -             -            -                                -                               15.0
+glm-5.3-endpoint@one-step (subscription)  implementer-opus-xhigh-control  2      1           0           0.71                  1.54                 0.46 [0.46, 0.46]    yes           1.17 [imputed]        5.50                 0.21 [0.21, 0.21]    yes           -             -            -                                -                               15.0
+kimi-k2-endpoint                          implementer-opus-xhigh-control  4      0           0           5.09                  1.54                 3.30 [2.24, 5.43]    no            6.96                  5.50                 1.27 [0.79, 2.22]    no            1.00 (n=2)    0.50 (n=2)   -                                -                               13.8
+
+arm against arm: every other pair once, first name minus second, over the tasks both scored
+shape                  arm                                       against                                   shared  Δ [95% CI]               var    $/outcome Δ [95% CI]            $/outcome arm   $/outcome against  credits/outcome arm  credits/outcome against  active min Δ  waited min Δ  tags
+---------------------  ----------------------------------------  ----------------------------------------  ------  -----------------------  -----  ------------------------------  --------------  -----------------  -------------------  -----------------------  ------------  ------------  ------------
+implementer            glm-5.3-endpoint (subscription)           glm-5.3-endpoint@one-step (subscription)  1       +0.000                   -      +0.00 [imputed]                 0.50 [imputed]  0.50 [imputed]     3.00                 3.00                     +0.0 (n=1)    +0.0 (n=1)    UNDERPOWERED
+implementer            glm-5.3-endpoint (subscription)           kimi-k2-endpoint                          2       +0.000 [+0.000, +0.000]  0.000  -2.00 [-2.00, -2.00] [imputed]  0.50 [imputed]  2.50               3.00                 -                        +5.0 (n=2)    +0.0 (n=2)    UNDERPOWERED
+implementer            glm-5.3-endpoint@one-step (subscription)  kimi-k2-endpoint                          2       +0.500 [+0.000, +1.000]  0.500  -4.50 [-4.50, -2.00] [imputed]  0.50 [imputed]  5.00               3.00                 -                        +5.0 (n=2)    +0.0 (n=2)    UNDERPOWERED
+architect              architect-fable52-max                     architect-opus-max                        3       -0.333 [-1.000, +0.000]  0.333  +0.75 [+0.00, +3.00]            2.25            1.50               -                    -                        -             -             -
+architect-consequence  architect-fable52-max                     architect-opus-max                        2       -0.500 [-1.000, +0.000]  0.500  +2.25 [-1.00, +2.25]            6.50            4.25               -                    -                        +0.0 (n=2)    +0.0 (n=2)    UNDERPOWERED
+
+block completeness: a block is a task with a cell or an arm skip; each arm's missed blocks by why
+shape                  candidate                       blocks  complete  missing  cap_excluded  stuck  failed  lost_to_restarts  expired  in_flight  unreviewed  result_missing  no_credentials  credits_exhausted  no_cell
+---------------------  ------------------------------  ------  --------  -------  ------------  -----  ------  ----------------  -------  ---------  ----------  --------------  --------------  -----------------  -------
+implementer            glm-5.3-endpoint                4       1         2        0             1      0       0                 0        0          1           0               0               0                  0
+implementer            glm-5.3-endpoint@one-step       4       1         2        0             0      0       1                 0        0          0           0               1               0                  0
+implementer            implementer-opus-xhigh-control  4       1         0        0             0      0       0                 0        0          0           0               0               0                  0
+implementer            kimi-k2-endpoint                4       1         0        0             0      0       0                 0        0          0           0               0               0                  0
+architect              architect-fable52-max           4       3         1        1             0      0       0                 0        0          0           0               0               0                  0
+architect              architect-opus-max              4       3         0        0             0      0       0                 0        0          0           0               0               0                  0
+architect-consequence  architect-fable52-max           3       2         1        0             0      0       0                 0        0          0           0               0               0                  1
+architect-consequence  architect-opus-max              3       2         0        0             0      0       0                 0        0          0           0               0               0                  0
+end-to-end             kimi-k2-endpoint                2       2         0        0             0      0       0                 0        0          0           0               0               0                  0
+
+against production (secondary): each line paired against production's landed run on the same task
+shape                  candidate                       incumbent         pairs  unpaired  unreviewed  cap_excluded  stuck  expired  failed  lost to restarts  re-run  usable Δ [95% CI]        pair var  $/usable cand   $/usable inc  abandoned $  credits/usable cand  credits/usable inc  terminal_kind                             landed unmod/adapt/np/fail  iter/step        active min  waited min  tags
+---------------------  ------------------------------  ----------------  -----  --------  ----------  ------------  -----  -------  ------  ----------------  ------  -----------------------  --------  --------------  ------------  -----------  -------------------  ------------------  ----------------------------------------  --------------------------  ---------------  ----------  ----------  ------------
+implementer            glm-5.3-endpoint                claude-opus-high  2      0         1           0             1      0        0       0                 0       +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00          -            3.00                 -                   unmeasured:3                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
+implementer            glm-5.3-endpoint@one-step       claude-opus-high  2      0         0           0             0      0        0       1                 1       +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00          unmeasured   3.00                 -                   unmeasured:2                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
+implementer            implementer-opus-xhigh-control  claude-opus-high  4      0         0           0             0      0        0       0                 0       +0.000 [+0.000, +0.000]  0.000     4.00            5.00          -            -                    -                   unmeasured:4                              -                           1.50 (max 1.50)  15.0 (n=4)  5.0 (n=4)   CONTROL
+implementer            kimi-k2-endpoint                claude-opus-high  4      0         0           0             0      0        0       0                 1       -0.250 [-0.750, +0.000]  0.250     3.33            5.00          0.40         -                    -                   unmeasured:4                              -                           1.50 (max 1.50)  10.0 (n=4)  5.0 (n=4)   -
+architect-consequence  architect-fable52-max           claude-opus-high  2      0         0           0             0      0        0       0                 0       -0.500 [-1.000, +0.000]  0.500     6.50            5.00          -            -                    -                   declined:1,planned:2,leg1_cap_excluded:1  -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
+architect-consequence  architect-opus-max              claude-opus-high  3      0         0           0             0      0        0       0                 0       -0.333 [-1.000, +0.000]  0.333     6.75            5.00          -            -                    -                   declined:1,planned:3                      -                           1.50 (max 1.50)  15.0 (n=3)  5.0 (n=3)   -
+end-to-end             kimi-k2-endpoint                claude-opus-high  2      0         0           0             0      0        0       0                 0       -0.500 [-1.000, +0.000]  0.500     13.00           5.00          -            -                    -                   unmeasured:2                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
+
+architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged score; no production cost, since production's architect spend cannot be separated
+candidate              incumbent         settled  pairs  unpaired  cap_excluded  stuck  expired  failed  lost to restarts  re-run  planned Δ [95% CI]       pair var  plan_quality (n)  $/planned cand  abandoned $  credits/planned cand  terminal_kind         tags
+---------------------  ----------------  -------  -----  --------  ------------  -----  -------  ------  ----------------  ------  -----------------------  --------  ----------------  --------------  -----------  --------------------  --------------------  ----
+architect-fable52-max  claude-opus-high  3        3      0         1             0      0        0       0                 0       -0.333 [-1.000, +0.000]  0.333     0.80 (2)          2.25            -            -                     declined:1,planned:2  -
+architect-opus-max     claude-opus-high  4        4      0         0             0      0        0       0                 0       -0.250 [-0.750, +0.000]  0.250     0.80 (3)          2.00            -            -                     declined:1,planned:3  -
+
+per stratum: each line's own figures over one stratum's cells (repo/kind/path)
+shape                  candidate                       stratum              pairs  outcome Δ [95% CI]       pair var  $/outcome cand  $/outcome inc  tags
+---------------------  ------------------------------  -------------------  -----  -----------------------  --------  --------------  -------------  --------------------
+implementer            glm-5.3-endpoint                df/feature/full      2      +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00           UNDERPOWERED
+implementer            glm-5.3-endpoint                reify/bugfix/scoped  0      -                        -         -               -              UNDERPOWERED
+implementer            glm-5.3-endpoint@one-step       df/feature/full      2      +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00           UNDERPOWERED
+implementer            implementer-opus-xhigh-control  df/feature/full      3      +0.000 [+0.000, +0.000]  0.000     4.00            5.00           CONTROL
+implementer            implementer-opus-xhigh-control  reify/bugfix/scoped  1      +0.000                   -         4.00            5.00           CONTROL,UNDERPOWERED
+implementer            kimi-k2-endpoint                df/feature/full      3      -0.333 [-1.000, +0.000]  0.333     3.75            5.00           -
+implementer            kimi-k2-endpoint                reify/bugfix/scoped  1      +0.000                   -         2.50            5.00           UNDERPOWERED
+architect-consequence  architect-fable52-max           df/feature/full      2      -0.500 [-1.000, +0.000]  0.500     6.50            5.00           UNDERPOWERED
+architect-consequence  architect-opus-max              df/feature/full      3      -0.333 [-1.000, +0.000]  0.333     6.75            5.00           -
+end-to-end             kimi-k2-endpoint                df/feature/full      2      -0.500 [-1.000, +0.000]  0.500     13.00           5.00           UNDERPOWERED
+architect              architect-fable52-max           df/feature/full      3      -0.333 [-1.000, +0.000]  0.333     2.25            -              -
+architect              architect-opus-max              df/feature/full      4      -0.250 [-0.750, +0.000]  0.250     2.00            -              -
+
+all settled cells, referenced or not: usable over decided, unreviewed counted apart (the paired table above is the headline)
+shape                  candidate                       incumbent         settled  unreviewed  usable  usable/decided
+---------------------  ------------------------------  ----------------  -------  ----------  ------  --------------
+implementer            glm-5.3-endpoint                claude-opus-high  3        1           2       1.00
+implementer            glm-5.3-endpoint@one-step       claude-opus-high  2        0           2       1.00
+implementer            implementer-opus-xhigh-control  claude-opus-high  4        0           4       1.00
+implementer            kimi-k2-endpoint                claude-opus-high  4        0           3       0.75
+architect-consequence  architect-fable52-max           claude-opus-high  2        0           1       0.50
+architect-consequence  architect-opus-max              claude-opus-high  3        0           2       0.67
+end-to-end             kimi-k2-endpoint                claude-opus-high  2        0           1       0.50
+
+Blind side-by-side judging: each candidate against the control, by opus and by sol
+Pre-registered: plans/live-shadow-eval-prd.md §"Blind side-by-side judging (task 11771)"
+Win rate is the mean task score for the candidate (win 1, tie 0.5, loss 0) with a 95% bootstrap interval over tasks; agree counts pairs both judges measured. Figures only: no decision rule.
+swap check opus: 1 checked, 0 flips, 0 shifts, flip share 0% against a 10% ceiling, ok
+swap check sol: 1 checked, 0 flips, 0 shifts, flip share 0% against a 10% ceiling, ok
+unmeasured verdicts: 0; incomplete records: 0
+
+candidate         control                         tasks  opus W/L/T/U  opus win [95% CI]  sol W/L/T/U  sol win [95% CI]   opus-sol  agree     tags
+----------------  ------------------------------  -----  ------------  -----------------  -----------  -----------------  --------  --------  ----
+kimi-k2-endpoint  implementer-opus-xhigh-control  2      2/0/0/0       1.00 [1.00, 1.00]  0/0/2/0      0.50 [0.50, 0.50]  +0.50     0/2 (0%)  -
+
+the same, over pairs where both cells were usable (C4)
+candidate         control                         tasks  opus W/L/T/U  opus win [95% CI]  sol W/L/T/U  sol win [95% CI]   opus-sol  agree     tags
+----------------  ------------------------------  -----  ------------  -----------------  -----------  -----------------  --------  --------  ----
+kimi-k2-endpoint  implementer-opus-xhigh-control  2      2/0/0/0       1.00 [1.00, 1.00]  0/0/2/0      0.50 [0.50, 0.50]  +0.50     0/2 (0%)  -

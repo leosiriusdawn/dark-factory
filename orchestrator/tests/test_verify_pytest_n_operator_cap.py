@@ -21,12 +21,15 @@ Three facts this module pins, none of which any other test covers:
 3. The cap NEVER reaches ``merge`` — deliberately, because merge bypasses
    admission slot-counting and is latency-critical.
 
-RETUNE OR ROLLBACK IS EXACTLY TWO EDITS IN ONE COMMIT: the yaml value and
-``EXPECTED_COMMITTED_PYTEST_N`` below, which are two halves of one decision.
-Nothing else has to move — INCLUDING a rollback all the way to ``'auto'``.
-The role test derives its expectation from the LOADED config and asserts the
-NO-OP contract (no ``-n`` injected at all) whenever that value is the
-``''``/``'auto'`` sentinel, so both regimes stay covered and stay green.
+A ROLLBACK TO ``'auto'`` IS EXACTLY TWO EDITS IN ONE COMMIT: the yaml value
+and ``EXPECTED_COMMITTED_PYTEST_N`` below, which are two halves of one
+decision. The role test derives its expectation from the LOADED config and
+asserts the NO-OP contract (no ``-n`` injected at all) whenever that value is
+the ``''``/``'auto'`` sentinel, so both regimes stay covered and stay green. A
+retune to ANOTHER NUMERAL also moves the orchestrator and fused-memory addopts
+literal (task 3589), which
+``tests/scripts/test_merge_gate_parallelism_config.py::test_task_3589_members_pin_a_literal_worker_count_matching_the_cap``
+holds equal to a numeric knob.
 
 ``_load_committed_config`` is module-local rather than shared with
 ``test_warm_lane_bash_bucket_placement``: that copy takes no constructor
@@ -36,89 +39,33 @@ redirected at ``tmp_path``).
 
 from __future__ import annotations
 
-import shlex
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
 from _orch_helpers import admission_leg_for_cmd, admission_module_config
+from _verify_leg_argv import inner_pytest_argv
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import run_verification
+
+pytestmark = pytest.mark.medium
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 
 #: The value the committed yaml is expected to carry.
 #:
-#: TWO-EDIT RETUNE: to change or roll back the deployed cap, move this literal
-#: in the SAME COMMIT as the yaml value — they are two halves of one decision,
-#: and a commit moving only one of them is the failure this constant exists to
-#: make loud. Rolling back means setting BOTH to ``'auto'`` (or deleting the
-#: yaml key and setting this to ``'auto'``); the role tests below cover that
-#: no-op regime too, so no third edit is needed. Rationale for the value lives
-#: in the yaml comment block, not here.
+#: Move this literal in the SAME COMMIT as the yaml value — they are two halves
+#: of one decision, and a commit moving only one of them is the failure this
+#: constant exists to make loud. Rolling back means setting BOTH to ``'auto'``
+#: (or deleting the yaml key and setting this to ``'auto'``); the role tests
+#: below cover that no-op regime too, so no third edit is needed. A retune to
+#: another numeral is a third edit: the orchestrator and fused-memory addopts
+#: literal moves with it (see the module docstring). Rationale for the value
+#: lives in the yaml comment block, not here.
 EXPECTED_COMMITTED_PYTEST_N = '8'
-
-#: Bound on ``_inner_pytest_cmd``'s unwrap loop — high enough for every nesting
-#: verify.py can produce (nice tier around cpu-governance around the command),
-#: low enough that a pathological input fails the positive control below rather
-#: than spinning.
-_MAX_UNWRAP_DEPTH = 8
-
-
-def _inner_pytest_cmd(cmd: str) -> str:
-    """Unwrap the nice/bash-c wrapper(s) and return the INNER pytest command.
-
-    An active admission gate wraps the test leg as
-    ``<nice argv> /bin/bash -c <shlex.quote(cmd)>``, and EVERY role's nice tier
-    itself contains a literal ``-n`` (``nice -n 5`` for merge, ``nice -n 15
-    ionice -c2 -n7`` for task, ``nice -n 19`` for background — see
-    ``shared.verify_admission._NICE_TIERS``).
-
-    So asserting on ``-n`` against the WHOLE captured string is worthless in
-    both directions: it would pass vacuously for task/background off the
-    wrapper's own ``nice -n 15`` even if the cap never reached pytest at all,
-    and it would fail spuriously for merge off ``nice -n 5`` even though merge
-    is correctly un-capped. Every assertion below therefore runs against this
-    unwrapped inner command.
-
-    ``shlex.split(...)[-1]`` recovers one layer: the quoted inner command is
-    the final token of the wrapped form. This LOOPS rather than unwrapping
-    once, because verify.py can nest two layers — ``_govern_cpu_str`` wraps as
-    ``<governed exec> -- /bin/bash -c '<cmd>'`` and the nice tier then wraps
-    THAT again. Unwrapping once there would hand back the governed-exec string,
-    silently turning the merge assertion into a vacuous pass. (Today
-    ``_resolve_governed_exec_path`` returns None for a tmp worktree, so only
-    one layer is produced here — the loop is what keeps that an implementation
-    detail rather than a load-bearing assumption.) An unwrapped command
-    (admission inactive, or a role with no nice tier) has no ``/bin/bash -c``
-    and is returned as-is.
-    """
-    for _ in range(_MAX_UNWRAP_DEPTH):
-        if '/bin/bash -c ' not in cmd:
-            return cmd
-        inner = shlex.split(cmd)[-1]
-        if inner == cmd:  # not actually a wrapper — stop rather than spin
-            return cmd
-        cmd = inner
-    return cmd
-
-
-def _argv(inner_cmd: str) -> list[str]:
-    """Split the inner pytest command into argv TOKENS.
-
-    Every ``-n`` assertion below runs against tokens, never a substring of the
-    joined string: verify.py also injects ``--junitxml <path>`` into the test
-    leg, and that path is a tmp/worktree path whose text is outside this test's
-    control — a worktree or branch named e.g. ``df-nightly`` would make a
-    substring check for ``'-n'`` match the PATH and silently invert the
-    merge-role assertion. ``apply_pytest_numprocesses`` emits the flag as two
-    adjacent tokens (``'-n'``, ``<n>``) in both its structured and raw
-    branches, so tokens are also the exact shape being asserted about.
-    """
-    return shlex.split(inner_cmd)
 
 
 def _load_committed_config(
@@ -144,11 +91,15 @@ async def _captured_test_leg(
     config: OrchestratorConfig,
     worktree: Path,
     role: Literal['merge', 'task', 'background'],
-) -> str:
-    """Drive ``run_verification`` for *role* and return the INNER test-leg cmd.
+) -> list[str]:
+    """Drive ``run_verification`` for *role* and return the INNER test-leg argv.
 
-    Both guards below exist so that a drift in the leg-labelling heuristic or
-    in the wrapper nesting fails LOUDLY and legibly here, instead of surfacing
+    Unwrapped and positively controlled by ``_verify_leg_argv.inner_pytest_argv``,
+    whose docstring says why every ``-n`` assertion reads those tokens.
+
+    The leg-label guard below and that positive control exist so that a drift
+    in the leg-labelling heuristic or in the wrapper nesting fails LOUDLY and
+    legibly here, instead of surfacing
     downstream as an unintelligible ``RuntimeError: coroutine raised
     StopIteration`` or — worse — as a negative ``-n`` assertion passing
     vacuously against a string that was never pytest's argv at all.
@@ -176,15 +127,7 @@ async def _captured_test_leg(
         f'because the -n cap splices tokens between them).'
     )
 
-    inner = _inner_pytest_cmd(test_cmd)
-    tokens = shlex.split(inner)
-    assert 'pytest' in tokens and 'tests/' in tokens, (
-        f'unwrap did not recover the pytest argv for role={role!r}: got '
-        f'{tokens!r} from {test_cmd!r}. Without this positive control the '
-        f'negative "-n not in tokens" assertion for merge would pass '
-        f'vacuously against a wrapper string.'
-    )
-    return inner
+    return inner_pytest_argv(test_cmd)
 
 
 def test_committed_config_carries_the_operator_cap(monkeypatch):
@@ -220,7 +163,7 @@ async def test_committed_cap_reaches_task_and_background_roles(monkeypatch, tmp_
     worktree = tmp_path / 'wt'
     worktree.mkdir()
 
-    inner = await _captured_test_leg(config, worktree, role)
+    tokens = await _captured_test_leg(config, worktree, role)
 
     # Asserted against the LOADED config, never against
     # EXPECTED_COMMITTED_PYTEST_N, and BOTH regimes are covered: this stays a
@@ -229,7 +172,6 @@ async def test_committed_cap_reaches_task_and_background_roles(monkeypatch, tmp_
     # rather than three (a numeric-only assertion here would go red on
     # rollback, leaving the whole orchestrator suite failing).
     expected_n = config.verify_admission_pytest_n
-    tokens = _argv(inner)
 
     if expected_n in {'', 'auto'}:
         assert '-n' not in tokens, (
@@ -263,16 +205,16 @@ async def test_committed_cap_never_reaches_the_merge_role(monkeypatch, tmp_path)
     worktree = tmp_path / 'wt'
     worktree.mkdir()
 
-    # _captured_test_leg has already positively controlled that `inner` IS
+    # _captured_test_leg has already positively controlled that `tokens` IS
     # pytest's argv, so the negative assertion below cannot pass vacuously
     # against a wrapper string that merely happens to lack '-n'.
-    inner = await _captured_test_leg(config, worktree, 'merge')
+    tokens = await _captured_test_leg(config, worktree, 'merge')
 
-    tokens = _argv(inner)
     assert '-n' not in tokens, (
         f"merge's test leg must NEVER be -n-capped — it bypasses admission "
         f'slot-counting and is latency-critical — but the inner argv was '
-        f'{tokens!r}. (Closing this gap is task 3589\'s job, via the pyproject '
-        f'addopts layer, NOT this knob: verify.py gates the cap on '
+        f'{tokens!r}. (Merge\'s worker count is verify_env\'s '
+        f'PYTEST_XDIST_AUTO_NUM_WORKERS, which verify.py re-pins over an '
+        f'ini-literal -n (task 3589), NOT this knob: verify.py gates the cap on '
         f"role in {{'task','background'}}.)"
     )
