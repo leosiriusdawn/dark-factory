@@ -1,0 +1,200 @@
+"""End-to-end tests for delivering a task's memory hints into a dispatched briefing.
+
+Task 3254. Reconciliation attaches ``metadata.memory_hints.queries`` to some
+tasks. The executed prefix (``shared/src/shared/memory_hints.py``) is fired as
+extra searches after the templated query table, and what they recall that the
+block has not already shown renders under ``## Task Hints``. Every test drives
+a public prompt builder and answers the memory service at its one transport
+seam, :func:`_briefing_helpers.memory_transport`, so the real recall pipeline
+runs.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from _briefing_helpers import (
+    _result,
+    _search_arguments,
+    answering_by_query,
+    memory_transport,
+)
+from shared.briefing_queries import TASK_HINT, TASK_SEMANTIC, BriefingScope, queries_for
+
+from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.agents.memory_recall import MEMORY_SECTION_FAILURE_NOTICE, MemoryFailure
+from orchestrator.agents.related_tasks import RELATED_TASKS_HEADING
+
+_TASK_ID = '3254'
+_HINTS = (
+    'recall dedup of hint results against the context block',
+    'workflow relays hint queries to plan-scoped builders',
+    'shared prefix of executed memory hint queries',
+    'a fourth hint that is never executed',
+)
+_HINTS_HEADING = '## Task Hints'
+_TASK_CONTEXT_HEADING = f'## {TASK_SEMANTIC.section_title}'
+
+
+def _task(hints: tuple[str, ...] | None = _HINTS) -> dict[str, Any]:
+    metadata: dict[str, Any] = {'files': ['orchestrator/src/orchestrator/agents/memory_recall.py']}
+    if hints is not None:
+        metadata['memory_hints'] = {'entities': [f'Task {_TASK_ID}'], 'queries': list(hints)}
+    return {
+        'id': _TASK_ID,
+        'title': 'Deliver memory hints to dispatched agents',
+        'description': 'Recon writes hint queries that no agent reads.',
+        'metadata': metadata,
+    }
+
+
+def _table_queries(task: dict[str, Any]) -> list[str]:
+    return [query for _spec, query in queries_for(BriefingScope.from_task(task))]
+
+
+def _semantic_query(task: dict[str, Any]) -> str:
+    return dict(
+        (spec.slug, query) for spec, query in queries_for(BriefingScope.from_task(task))
+    )[TASK_SEMANTIC.slug]
+
+
+def _results(*entries: tuple[str, str]) -> dict:
+    return {'results': [_result(id_, content) for id_, content in entries]}
+
+
+def _label(query: str) -> str:
+    return f'**Hint:** {query}'
+
+
+def _context_block(prompt: str) -> str:
+    """The ``# Context`` block, which every builder puts ahead of related tasks and identity."""
+    memory_part = prompt.split('\n\n## Agent Identity', 1)[0]
+    return memory_part.split(f'\n\n{RELATED_TASKS_HEADING}', 1)[0]
+
+
+async def _architect_context(
+    briefing: BriefingAssembler, task: dict[str, Any], transport: AsyncMock,
+) -> str:
+    with memory_transport(transport):
+        return _context_block(await briefing.build_architect_prompt(task))
+
+
+@pytest.mark.asyncio
+class TestTaskScopedDispatchFiresHints:
+    """A task-scoped builder reads the hints off the task row it is handed."""
+
+    async def test_fires_the_executed_prefix_after_the_table_with_attribution(
+        self, briefing: BriefingAssembler,
+    ):
+        task = _task()
+        transport = answering_by_query({})
+
+        await _architect_context(briefing, task, transport)
+
+        table = _table_queries(task)
+        arguments = _search_arguments(transport)
+        assert [args['query'] for args in arguments] == [*table, *_HINTS[:3]]
+        for args in arguments[len(table):]:
+            # The attribution fused-memory/src/fused_memory/server/tools.py::search
+            # journals: each delivered hint execution is a journal row for this task.
+            assert args['limit'] == TASK_HINT.limit
+            assert args['caller_agent_id'] == f'claude-task-{_TASK_ID}-architect'
+            assert args['caller_task_id'] == _TASK_ID
+            assert 'stores' not in args and 'categories' not in args
+
+    async def test_renders_each_hint_under_a_task_hints_section_after_task_context(
+        self, briefing: BriefingAssembler,
+    ):
+        task = _task()
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            _HINTS[0]: _results(('h1', 'FIRST HINT FACT')),
+            _HINTS[1]: _results(('h2', 'SECOND HINT FACT')),
+            _HINTS[2]: _results(('h3', 'THIRD HINT FACT')),
+            _HINTS[3]: _results(('h4', 'NEVER FETCHED FACT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert _TASK_CONTEXT_HEADING in context
+        assert _HINTS_HEADING in context
+        assert context.index(_TASK_CONTEXT_HEADING) < context.index(_HINTS_HEADING)
+        hints_section = context[context.index(_HINTS_HEADING):]
+        for query, fact in zip(_HINTS[:3], ('FIRST', 'SECOND', 'THIRD'), strict=True):
+            assert _label(query) in hints_section
+            assert f'{fact} HINT FACT' in hints_section
+            # Each fact renders under its own hint's label.
+            assert hints_section.index(_label(query)) < hints_section.index(f'{fact} HINT FACT')
+        assert _label(_HINTS[3]) not in context
+        assert 'NEVER FETCHED FACT' not in context
+
+    async def test_results_already_shown_are_not_repeated(self, briefing: BriefingAssembler):
+        task = _task()
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            # A Task Context repeat beside one new fact.
+            _HINTS[0]: _results(('t1', 'TASK CONTEXT FACT'), ('h1', 'FIRST HINT FACT')),
+            # Only a repeat of the first hint's new fact.
+            _HINTS[1]: _results(('h1', 'FIRST HINT FACT')),
+            # Only a repeat of Task Context.
+            _HINTS[2]: _results(('t1', 'TASK CONTEXT FACT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert context.count('TASK CONTEXT FACT') == 1
+        assert context.count('FIRST HINT FACT') == 1
+        assert _label(_HINTS[0]) in context
+        assert _label(_HINTS[1]) not in context
+        assert _label(_HINTS[2]) not in context
+
+    async def test_no_hints_section_when_no_hint_adds_anything(
+        self, briefing: BriefingAssembler,
+    ):
+        task = _task()
+        repeat = _results(('t1', 'TASK CONTEXT FACT'))
+        transport = answering_by_query({
+            _semantic_query(task): repeat,
+            _HINTS[0]: repeat,
+            _HINTS[1]: repeat,
+            _HINTS[2]: {'results': []},
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert 'TASK CONTEXT FACT' in context
+        assert _HINTS_HEADING not in context
+
+    async def test_a_task_without_hints_fires_only_the_table(self, briefing: BriefingAssembler):
+        task = _task(hints=None)
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert [args['query'] for args in _search_arguments(transport)] == _table_queries(task)
+        assert 'TASK CONTEXT FACT' in context
+        assert _HINTS_HEADING not in context
+
+    async def test_a_failed_hint_search_is_named_and_the_rest_still_render(
+        self, briefing: BriefingAssembler,
+    ):
+        task = _task()
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            _HINTS[0]: ConnectionRefusedError('fused-memory is down'),
+            _HINTS[1]: _results(('h2', 'SECOND HINT FACT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert MEMORY_SECTION_FAILURE_NOTICE.format(
+            section=TASK_HINT.section_title, reason=MemoryFailure.TRANSPORT.value,
+        ) in context
+        assert 'TASK CONTEXT FACT' in context
+        assert _label(_HINTS[1]) in context
+        assert 'SECOND HINT FACT' in context
+        assert _label(_HINTS[0]) not in context

@@ -53,6 +53,7 @@ from orchestrator.agents.memory_recall import (
     parse_search_reply,
     render_context_block,
     render_entity_block,
+    render_hint_section,
     render_memory_results,
 )
 
@@ -1387,3 +1388,32 @@ class TestRenderContextBlockLiveTaskStatus:
             RecallTally(searches=searches), PROJECT,
         )
         assert LIVE_LABEL not in render_context_block(with_facts, PROJECT)
+
+
+class TestRenderHintSection:
+    """``render_hint_section``: one ``## Task Hints`` section, one label per hint that added something."""
+
+    def test_nothing_rendered_is_no_section(self):
+        pairs = [
+            ('first hint', MemoryQueryOutcome()),
+            ('second hint', MemoryQueryOutcome(failure=MemoryFailure.TRANSPORT)),
+        ]
+
+        assert render_hint_section(pairs) == ''
+        assert render_hint_section([]) == ''
+
+    def test_labels_each_hint_with_output_and_skips_the_rest(self):
+        pairs = [
+            ('first hint', MemoryQueryOutcome(rendered='- [a · b · mem0] FIRST')),
+            ('empty hint', MemoryQueryOutcome()),
+            ('third hint', MemoryQueryOutcome(rendered='- [a · b · mem0] THIRD')),
+        ]
+
+        section = render_hint_section(pairs)
+
+        assert section.startswith('## Task Hints\n\n')
+        assert 'memory_hints.queries' in section
+        assert '**Hint:** first hint\n\n- [a · b · mem0] FIRST' in section
+        assert '**Hint:** third hint\n\n- [a · b · mem0] THIRD' in section
+        assert 'empty hint' not in section
+        assert section.index('first hint') < section.index('third hint')
