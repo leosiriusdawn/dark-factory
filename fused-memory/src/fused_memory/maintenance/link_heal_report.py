@@ -33,7 +33,7 @@ class WritesWithheld(StrEnum):
 
     #: ``link_heal.writes`` is false.
     WRITES_OFF = 'writes_off'
-    #: The run was asked for with ``--dry-run``.
+    #: The run was asked for with ``--dry-run``; outranks :attr:`WRITES_OFF`.
     DRY_RUN = 'dry_run'
     #: No calibration of the adjudicator's model and prompt version exists.
     UNCALIBRATED = 'uncalibrated'

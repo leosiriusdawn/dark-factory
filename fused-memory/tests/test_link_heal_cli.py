@@ -1546,7 +1546,7 @@ class TestTheSweepThroughApplyAndStatus:
         workspace.write_config(link_heal={'writes': True})
         seed_sightings_created(harness, range(100, 102))
         env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
-        await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+        await sweep(env, workspace, capsys, '--project', DF)
         assert workspace.pending(RunSource.SWEEP) == 2
         workspace.calibrate_fake_adjudicator(passed=True)
 
@@ -1593,7 +1593,7 @@ class TestApplySweepNeedsWrites:
         workspace.write_config(link_heal={'writes': True})
         seed_sightings_created(harness, range(100, 102))
         env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
-        _code, planned = await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+        _code, planned = await sweep(env, workspace, capsys, '--project', DF)
 
         code, applied = await apply(env, workspace, capsys, '--sweep')
 

@@ -8,10 +8,12 @@ a dry run, and the exact model and prompt version the adjudicator asks under has
 a passing calibration, and its own plan run finished. At write time,
 ``link_heal_executor.py::run_apply`` re-checks that each sweep heal's verdict
 came from an adjudicator with a passing calibration, and withholds any other.
-Every run, writing or not, leaves its records in the ledger, one report on disk,
-its metric series and the rolling summary under the metrics root, and one info
-escalation naming the report and the summary, or naming why either could not be
-written.
+A ``--dry-run`` sweep's heals wait for an attended apply or a later non-dry-run
+sweep that re-examines their link, while a writes-off sweep's heals wait for the
+first writing run (PRD H1). Every run, writing or not, leaves its records in the
+ledger, one report on disk, its metric series and the rolling summary under the
+metrics root, and one info escalation naming the report and the summary, or
+naming why either could not be written.
 """
 
 from __future__ import annotations
@@ -121,10 +123,10 @@ class SweepSettings:
     def withheld(self, calibration: AdjudicatorCalibration) -> WritesWithheld | None:
         """Why this sweep may not write, given its adjudicator's *calibration*;
         ``None`` when it may."""
-        if not self.writes:
-            return WritesWithheld.WRITES_OFF
         if self.dry_run:
             return WritesWithheld.DRY_RUN
+        if not self.writes:
+            return WritesWithheld.WRITES_OFF
         if calibration.calibration is None:
             return WritesWithheld.UNCALIBRATED
         if not calibration.passed:
@@ -249,6 +251,7 @@ async def run_sweep(
         filer=filer if withheld is None else None,
         presence_projects=settings.presence_projects,
         max_adjudications=settings.max_adjudications,
+        dry_run=settings.dry_run,
     )
     ledger.record_sweep_window(
         plan.run_id, window, projects=settings.projects, complete=plan.counts.complete,

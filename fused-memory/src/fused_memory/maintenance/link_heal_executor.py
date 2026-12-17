@@ -903,6 +903,7 @@ async def run_adjudicator_plan(
     filer: EscapeFiler | None = None,
     presence_projects: Sequence[str] = (),
     max_adjudications: int | None = None,
+    dry_run: bool = False,
 ) -> RunReport:
     """A non-writing run of *source* planning heals from the link adjudicator's verdicts.
 
@@ -923,6 +924,10 @@ async def run_adjudicator_plan(
     pending heals whose adjudicator has no passing calibration (see
     :func:`_publish_plan`). The run row names the invocations-ledger run its
     adjudicator's calls were written under.
+
+    A *dry_run*'s newly staged heals are dry-run only: an unattended apply leaves
+    them until a non-dry-run run of *source* examines their link, while an
+    approved apply takes them.
     """
     reads = await read_links(
         store, census, projects, created_in, presence_projects=presence_projects,
@@ -932,7 +937,7 @@ async def run_adjudicator_plan(
     )
     run_id = ledger.start_run(
         source, writes=False, invocation_run_id=adjudicate.invocation_run_id,
-        projects=projects,
+        dry_run=dry_run, projects=projects,
     )
     new_ids = ledger.add_adjudications(run_id, adjudicated.records)
     ledger.reuse_adjudications(run_id, [row.adjudication_id for row in adjudicated.reused])
