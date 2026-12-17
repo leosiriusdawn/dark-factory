@@ -8464,15 +8464,17 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # The offline_lane_enabled START gate stays restart-only (unchanged).
         'git.offline_lane_commands',
         'git.offline_lane_legacy_numeric_enabled',
-        # Verify admission control (task 2390 T2; task 2394 T6 adds the
-        # seventh, `_pytest_n`) — all seven knobs are green-tier: an operator
-        # can retune slot counts / nice tiers / the -n cap / toggle the gate
-        # without a process restart. The admission gate's knobs (task 5628)
-        # are read at each grant (slots/order/promote/priority age) or each watch tick
-        # (alarm), so a reload applies to the next grant or tick.
+        # Verify admission control (tasks 2390, 2394, 5628). Every knob below
+        # is green-tier: slot counts, nice tiers, the -n cap, the gate toggle,
+        # and the gate's order, promotion, priority-age and alarm ages. The
+        # gate reads them at each grant or watch tick, and
+        # harness.py::Harness.reload_config re-offers queued turns at reload,
+        # so a raised slot count grants waiting legs at once. The slots dir,
+        # verify_admission_slots_dir, is restart-only (task 12399): both
+        # verify_admission_gate.py::gate_for and the shared.verify_admission
+        # flock slots key on it, so a hot change would split each in two.
         'verify_admission_enabled',
         'verify_admission_task_slots',
-        'verify_admission_slots_dir',
         'verify_admission_nice_merge',
         'verify_admission_nice_task',
         'verify_admission_nice_background',
