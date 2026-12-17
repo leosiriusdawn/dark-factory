@@ -47,15 +47,22 @@ from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
-from orchestrator.verify import _run_cmd, run_verification
+from orchestrator.verify import VerifyResult, _run_cmd, run_verification
 from orchestrator.verify_command_resources import (
     Capture,
     CommandCapture,
     CommandResources,
     allocate_command_capture,
+    command_resources_from_wire,
     resources_from_reading,
     watch_relocations,
     wrapped_command,
+)
+from orchestrator.verify_runner import (
+    result_from_dict,
+    result_from_json,
+    result_to_dict,
+    result_to_json,
 )
 
 pytestmark = pytest.mark.medium
@@ -332,6 +339,137 @@ class TestCommandResourcesInvariants:
         as_dict = {**_exit_record().to_dict(), 'cpu_usec': -4}
         with pytest.raises(ValueError, match='cpu_usec'):
             CommandResources.from_dict(as_dict)
+
+
+_LOGGER = 'orchestrator.verify_command_resources'
+
+
+def _relocated_record() -> CommandResources:
+    return _exit_record(
+        capture=Capture.RELOCATED,
+        capture_reason='work also ran in other scopes',
+        relocated_scopes=('run-a.scope', 'run-b.scope'),
+        leg='lint',
+    )
+
+
+def _own_warnings(caplog: pytest.LogCaptureFixture) -> list[int]:
+    return [r.levelno for r in caplog.records if r.name == _LOGGER and r.levelno >= logging.WARNING]
+
+
+class TestCommandResourcesFromWire:
+    def test_none_is_none(self):
+        assert command_resources_from_wire(None) is None
+
+    @pytest.mark.parametrize('container', [list, tuple])
+    def test_records_pass_through_unchanged(self, container):
+        records = (_exit_record(), _relocated_record())
+
+        decoded = command_resources_from_wire(container(records))
+
+        assert decoded == records
+        assert all(got is want for got, want in zip(decoded or (), records, strict=True))
+
+    @pytest.mark.parametrize(
+        'encode', [CommandResources.to_dict, dataclasses.asdict], ids=['to_dict', 'asdict']
+    )
+    def test_dicts_decode_to_equal_records(self, encode):
+        records = (_exit_record(), _relocated_record())
+
+        decoded = command_resources_from_wire([encode(r) for r in records])
+
+        assert decoded == records
+        assert all(isinstance(r.capture, Capture) for r in decoded or ())
+
+    @pytest.mark.parametrize(
+        ('spoil', 'named'),
+        [
+            pytest.param(lambda d: d.pop('oom_kills'), 'oom_kills', id='missing-key'),
+            pytest.param(lambda d: d.update(capture='bogus'), 'bogus', id='bogus-capture'),
+        ],
+    )
+    def test_an_undecodable_record_reads_unavailable_naming_the_error(
+        self, spoil, named, caplog
+    ):
+        bad = _exit_record().to_dict()
+        spoil(bad)
+        good = _relocated_record()
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            decoded = command_resources_from_wire([good.to_dict(), bad, good.to_dict()])
+
+        assert decoded is not None
+        assert (decoded[0], decoded[2]) == (good, good)
+        assert decoded[1].capture is Capture.UNAVAILABLE
+        assert 'did not decode' in decoded[1].capture_reason
+        assert named in decoded[1].capture_reason
+        assert _own_warnings(caplog) == [logging.WARNING]
+
+    @pytest.mark.parametrize('raw', [{'a': 1}, 'x', 7], ids=['mapping', 'string', 'int'])
+    def test_a_non_sequence_is_none_with_one_warning(self, raw, caplog):
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            decoded = command_resources_from_wire(raw)
+
+        assert decoded is None
+        assert _own_warnings(caplog) == [logging.WARNING]
+
+    def test_a_non_mapping_element_reads_unavailable(self, caplog):
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            decoded = command_resources_from_wire([7, _exit_record().to_dict()])
+
+        assert decoded is not None
+        assert decoded[0].capture is Capture.UNAVAILABLE
+        assert decoded[1] == _exit_record()
+        assert _own_warnings(caplog) == [logging.WARNING]
+
+
+def _verdict(command_resources: tuple[CommandResources, ...] | None = None) -> VerifyResult:
+    return VerifyResult(
+        passed=True,
+        test_output='',
+        lint_output='',
+        type_output='',
+        summary='green',
+        command_resources=command_resources,
+    )
+
+
+class TestOnTheVerifyResultWire:
+    def test_records_cross_typed_and_equal(self):
+        records = (_exit_record(), _relocated_record())
+
+        parsed = result_from_json(result_to_json(_verdict(command_resources=records)))
+
+        assert parsed.command_resources == records
+        assert all(isinstance(r, CommandResources) for r in parsed.command_resources or ())
+        assert all(isinstance(r.capture, Capture) for r in parsed.command_resources or ())
+
+    def test_dicts_are_rebuilt_at_construction(self):
+        records = (_exit_record(), _relocated_record())
+
+        fields = {**result_to_dict(_verdict()), 'command_resources': [r.to_dict() for r in records]}
+
+        verdict = result_from_dict(fields)
+
+        assert verdict.command_resources == records
+        assert all(isinstance(r, CommandResources) for r in verdict.command_resources or ())
+
+    def test_a_payload_without_the_key_parses_with_none(self):
+        wire = json.loads(result_to_json(_verdict(command_resources=(_exit_record(),))))
+        del wire['command_resources']
+
+        assert result_from_json(json.dumps(wire)).command_resources is None
+
+    def test_no_records_cross_as_no_records_not_as_none(self):
+        assert result_from_json(result_to_json(_verdict(command_resources=()))).command_resources == ()
+
+    def test_results_differing_only_in_records_compare_equal(self):
+        verdict = _verdict(command_resources=(_exit_record(),))
+
+        assert verdict == dataclasses.replace(verdict, command_resources=None)
+
+    def test_the_default_is_none(self):
+        assert _verdict().command_resources is None
 
 
 def _reading(tmp_path: Path, files: dict[str, str]) -> CgroupReading:
