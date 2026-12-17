@@ -556,6 +556,21 @@ class GraphMutations:
                 op.fail(outcome.error_type)
             elif outcome.failed:
                 op.fail('SplitEntityPartial')
+
+        # The lock is released: as in ensure_entity_node (guard 7) and
+        # reassign_edge, the storm count and the event pushes run outside it.
+        # Only a mint is counted, and only an edge that moved is announced.
+        if isinstance(outcome, SplitDone):
+            await self._record_entity_mint(project_id, agent_id)
+            for move in outcome.moved:
+                await self._events.emit(ReconciliationEvent(
+                    id=str(uuid_mod.uuid4()),
+                    type=EventType.memory_updated,
+                    source=EventSource.agent,
+                    project_id=project_id,
+                    timestamp=datetime.now(UTC),
+                    payload={'edge_uuid': move.edge_uuid, 'store': 'graphiti'},
+                ))
         return outcome.to_dict()
 
     async def _split_under_lock(

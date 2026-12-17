@@ -2177,6 +2177,24 @@ class MemoryService:
             expected_old_endpoint_uuid=expected_old_endpoint_uuid,
         )
 
+    async def split_entity(
+        self,
+        entity_uuid: str,
+        new_name: str,
+        edge_uuids: list[str],
+        *,
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        causation_id: str | None = None,
+        _source: str = 'mcp_tool',
+    ) -> dict:
+        return await self._graph_mutations.split_entity(
+            entity_uuid=entity_uuid, new_name=new_name, edge_uuids=edge_uuids,
+            project_id=project_id, agent_id=agent_id, session_id=session_id,
+            causation_id=causation_id, _source=_source,
+        )
+
     async def ensure_entity_node(
         self,
         name: str,
