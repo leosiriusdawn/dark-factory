@@ -661,6 +661,7 @@ single normative source for all of this; consult it rather than guessing.
 # HARD CONSTRAINT (b) -- no literal `{`/`}` braces. Role prompts reach this
 # only by plain `+` concatenation, which is brace-safe by construction, but
 # staying brace-free keeps it safe if a future splice site interpolates.
+# Filing shape: docs/task-authoring.md, "In-place memory amendments are not task-agent work".
 MEMORY_AMEND_ROUTING_RULE = """
 ### Amending an existing memory
 
@@ -673,9 +674,18 @@ flake to retry around or a permission to request.
 
 Instead, write a NEW memory with `add_memory` recording the correction, and
 — if you hold a task-filing tool — file a follow-up task for a curator
-sitting (`skills/curate-fused-memories`) to perform the amendment. If you
-cannot file tasks, escalate asking for one to be filed. Renaming yourself to
-a `curator-` agent_id to clear the gate is forbidden: that is
+sitting (`skills/curate-fused-memories`) to perform the amendment. File it as
+human-only curation, never as a normal task: its metadata carries
+`"execution_class": "decision"` and `""" + '"' + HUMAN_CURATOR_GATE_KEY + '": true`' + """, with
+`"files": []` and no follow-up items (an item must name a file). The submit
+boundary turns it into a gate the L2 watcher curates once its trigger has
+landed, so its description says it is curator-sitting work, says it edits no
+repository file, and names every memory id to amend. An agent follow-up
+already waits on its `spawned_from` task while that task is unfinished; when
+the amendment waits on a different task, name that task in `dependencies`.
+
+If you cannot file tasks, escalate asking for one to be filed. Renaming
+yourself to a `curator-` agent_id to clear the gate is forbidden: that is
 self-authorization for a silent-rewrite primitive. Stop, leave the record
 alone, and escalate. Full rule and cross-links: `docs/task-authoring.md`,
 section "In-place memory amendments are not task-agent work".
