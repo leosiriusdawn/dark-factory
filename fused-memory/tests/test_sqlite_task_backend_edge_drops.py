@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
 
 from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -188,7 +189,10 @@ async def test_a_passthrough_only_key_is_refused(
 
 @pytest.mark.asyncio
 async def test_a_payload_altering_a_stored_cancel_reason_is_refused(store: Store):
-    a = await store.held('a', {'cancel_reason': 'old text'})
+    a = await store.held('a')
+    # A pre-gate free-text reason, as a legacy row stores it: add_task in enforce mode refuses one.
+    stored = json.loads(store.stored_column(a, 'metadata'))
+    store.set_stored_column(a, 'metadata', json.dumps({**stored, 'cancel_reason': 'old text'}))
     before = await store.metadata(a)
 
     with pytest.raises(CancelReasonWriteAuthorityError):
@@ -235,7 +239,7 @@ async def test_a_malformed_hold_record_is_refused_in_enforce_mode(store: Store):
     a = await store.held('a')
     before = await store.metadata(a)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError):
         await store.backend.drop_edges_with_metadata(store.root, [
             EdgeDrop(task_id=a, depends_on=store.holder,
                      metadata={'followup_hold': {'holder': 'x', 'held_at': HELD_AT}}),

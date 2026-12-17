@@ -69,6 +69,7 @@ from fused_memory.backends.defect_records import (
     require_creation_floor,
 )
 from fused_memory.backends.defect_ref_lookup import require_refs_live
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.landed_files_index import (
     LandedFileHit,
     LandedFilesQuery,
@@ -344,6 +345,10 @@ def _format_task_id(task_id: int) -> str:
     return str(task_id)
 
 
+_CANDIDATE_KEY_FILE_KEYS: tuple[str, ...] = ('files', 'files_to_modify')
+"""The metadata keys ``candidate_key`` reads files from, in precedence order (:func:`_files_for_key`)."""
+
+
 def _files_for_key(metadata_raw: str | None) -> list[Any]:
     """Extract the files list used for ``candidate_key`` computation from a
     metadata JSON string.
@@ -370,9 +375,9 @@ def _files_for_key(metadata_raw: str | None) -> list[Any]:
         return []
     if not isinstance(parsed, dict):
         return []
-    raw_files = parsed.get('files')
-    if raw_files is None:
-        raw_files = parsed.get('files_to_modify')
+    raw_files = next(
+        (parsed[key] for key in _CANDIDATE_KEY_FILE_KEYS if parsed.get(key) is not None), None,
+    )
     return raw_files if isinstance(raw_files, list) else []
 
 
@@ -4020,6 +4025,81 @@ class SqliteTaskBackend:
             refreshed, deps, task_id=task_id, project_root=project_root,
             message=f'Task {task_id} updated',
         )
+
+    async def drop_edges_with_metadata(
+        self,
+        project_root: str,
+        drops: Sequence[EdgeDrop],
+        *,
+        tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        """See :meth:`TaskBackendProtocol.drop_edges_with_metadata`.
+
+        Every payload passes update_task's pre-connect floors before the unit
+        opens, and each row its in-transaction floors inside it, so a refusal
+        anywhere in the batch rolls the whole unit back. ``files`` and
+        ``files_to_modify`` are refused rather than re-keyed: this writer does
+        not recompute ``candidate_key`` (:func:`_files_for_key`).
+        """
+        if not drops:
+            return {}
+        tag = tag or DEFAULT_TAG
+        payloads: list[dict] = []
+        seen: set[int] = set()
+        for drop in drops:
+            if drop.task_id in seen:
+                raise ValueError(
+                    f'drop_edges_with_metadata: task {drop.task_id} is named twice in one batch',
+                )
+            seen.add(drop.task_id)
+            payload = dict(drop.metadata)
+            if moved := sorted(payload.keys() & set(_CANDIDATE_KEY_FILE_KEYS)):
+                raise ValueError(
+                    f'drop_edges_with_metadata: the payload for task {drop.task_id} carries '
+                    f'{moved}, which candidate_key derives from',
+                )
+            _refuse_passthrough_only_keys(payload, str(drop.task_id))
+            payloads.append(strip_machine_authored_metadata(
+                payload, project_root=project_root, tag=tag, task_id=drop.task_id,
+            ))
+
+        await self.ensure_connected()
+        async with self._write_unit(project_root) as conn:
+            for drop, payload in zip(drops, payloads, strict=True):
+                cursor = await conn.execute(
+                    'SELECT metadata FROM tasks WHERE tag = ? AND id = ?', (tag, drop.task_id),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    raise TaskNotFoundError(str(drop.task_id), tag=tag)
+                incoming = _strip_reserved_control_keys(
+                    payload, project_root=project_root, tag=tag, task_id=drop.task_id,
+                )
+                new_metadata = _merge_metadata(
+                    row['metadata'], json.dumps(incoming), mode='merge',
+                    project_root=project_root, tag=tag, task_id=drop.task_id,
+                )
+                stored_blob = coerce_task_metadata(row['metadata'])
+                written_blob = coerce_task_metadata(new_metadata)
+                _assert_status_owned_keys_unchanged(
+                    stored_blob, payload, written_blob, str(drop.task_id),
+                )
+                await self._validate_metadata_on_write(
+                    new_metadata, project_root=project_root, tag=tag, task_id=drop.task_id,
+                    incoming_keys=_keys_changed_by_write(stored_blob, incoming, written_blob),
+                )
+                await conn.execute(
+                    'UPDATE tasks SET metadata = ?, updated_at = ? WHERE tag = ? AND id = ?',
+                    (new_metadata, task_timestamp_now(), tag, drop.task_id),
+                )
+                await conn.execute(
+                    'DELETE FROM dependencies WHERE tag = ? AND task_id = ? AND depends_on = ?',
+                    (tag, drop.task_id, drop.depends_on),
+                )
+            remaining = await _fetch_dependencies(
+                conn.execute_fetchall, tag, [drop.task_id for drop in drops],
+            )
+        return {drop.task_id: remaining.get(drop.task_id, []) for drop in drops}
 
     async def apply_defect_events(
         self,
