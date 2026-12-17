@@ -76,8 +76,8 @@ class TestVerifyAdmissionTaskSlotsValidation:
 
 
 class TestVerifyAdmissionReloadDisposition:
-    """Every verify_admission knob is green-tier: hot-reloadable without a
-    process restart, mirroring the psi_admission submodel-group pattern.
+    """Every verify_admission knob but the slots dir is green-tier: hot-reloadable
+    without a process restart, mirroring the psi_admission submodel-group pattern.
     """
 
     @pytest.mark.parametrize(
@@ -85,7 +85,6 @@ class TestVerifyAdmissionReloadDisposition:
         [
             'verify_admission_enabled',
             'verify_admission_task_slots',
-            'verify_admission_slots_dir',
             'verify_admission_nice_merge',
             'verify_admission_nice_task',
             'verify_admission_nice_background',
@@ -127,9 +126,12 @@ class TestVerifyAdmissionSlotsDirReload:
     """task 2501: the per-project derived default must survive an
     apply_reload round-trip (model_validate(model_dump()) re-runs the
     idempotent _default_verify_admission_slots_dir validator against an
-    already-derived, non-empty value), and an explicit override must still
-    hot-apply — the field stays on the green-tier RELOADABLE_FIELDS
-    allowlist (I3 under reload).
+    already-derived, non-empty value).
+
+    task 12399: the slots dir is restart-only. gate_for keys the in-process
+    admission gate by it, and the shared.verify_admission flock slots live in
+    it, so hot-applying a new dir would split both into two pools that each
+    admit up to the slot count.
     """
 
     def test_reload_of_sibling_field_preserves_derived_default(self):
@@ -143,14 +145,20 @@ class TestVerifyAdmissionSlotsDirReload:
         assert live.verify_admission_slots_dir == before
         assert live.verify_admission_slots_dir != f'/tmp/df-verify-slots-{os.getuid()}'
 
-    def test_reload_applies_explicit_override(self):
+    @pytest.mark.defect('explore:20261202T072310:2')
+    def test_a_slots_dir_change_is_restart_required(self):
         live = OrchestratorConfig()
-        fresh2 = OrchestratorConfig(verify_admission_slots_dir='/data/x/slots')
+        before = live.verify_admission_slots_dir
 
-        report = apply_reload(live, fresh2)
+        report = apply_reload(live, OrchestratorConfig(verify_admission_slots_dir='/data/x/slots'))
 
-        assert 'verify_admission_slots_dir' in report['applied']
-        assert live.verify_admission_slots_dir == '/data/x/slots'
+        assert 'verify_admission_slots_dir' in report['restart_required']
+        assert 'verify_admission_slots_dir' not in report['applied']
+        assert live.verify_admission_slots_dir == before
+
+    @pytest.mark.defect('explore:20261202T072310:2')
+    def test_the_slots_dir_is_not_reloadable(self):
+        assert 'verify_admission_slots_dir' not in RELOADABLE_FIELDS
 
 
 class TestVerifyAdmissionOrderingKnobs:
