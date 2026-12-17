@@ -241,8 +241,8 @@ def _past_recovery_verdict(
         f'the DEFERRED reason, and for a failed run its error. `no pool '
         f'accounts resolved` is a config fault that never clears on its own '
         f"(check the unit's EnvironmentFile), and accounts named there with "
-        f'credentials rejected need operator action; only an all-capped pool '
-        f'is weather. '
+        f'credentials rejected need operator action; only an all-capped pool, '
+        f'or a reserve refusal with its release still ahead, is weather. '
         f'consecutive_barren_runs={state.consecutive_barren_runs}, '
         f'{_deferral_fact(state)}, '
         f'{_retry_backlog_fact(state)}, '

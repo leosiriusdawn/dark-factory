@@ -8737,8 +8737,9 @@ is how an operator ends up tuning the sampler for a crashed coder:
   `no pool accounts resolved` is a config fault that never clears on its own
   (task 5635), and accounts named with credentials rejected need operator
   action; see the pool exhaustions under "Legibility trickle accounts
-  (03:00)". Only an all-capped pool is weather, and then there is nothing to
-  do. The abandoned dates' sessions stay minable by the census within
+  (03:00)". Only an all-capped pool, or a reserve refusal with its release
+  (`deferral_release_at`) still ahead, is weather, and then there is nothing
+  to do. The abandoned dates' sessions stay minable by the census within
   `census.ledger_retention_days`. A failed streak takes precedence over this
   verdict, and this verdict takes precedence over the barren ones; it names no
   door and reports the carried `consecutive_barren_runs`.
