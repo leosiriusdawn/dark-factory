@@ -162,6 +162,10 @@ FORM_CASES: list[tuple[str, Mutation, str]] = [
      'lead_actions[0].children'),
     ('S1.decompose.json', _only_lead_action(_cancel_action({'105': 'keep'})),
      'lead_actions[0].children'),
+    ('S1.decompose.json', _drop('carrier'), 'carrier'),
+    ('S1.author.json', _set('carrier', 114), 'carrier'),
+    ('S1.decompose.json', _set('carrier', '114'), 'carrier'),
+    ('S1.decompose.json', _set('carrier', True), 'carrier'),
 ]
 
 
@@ -230,6 +234,7 @@ def test_a_decompose_return_consistent_with_the_store_is_accepted(reader: Any) -
     assert check.ok, check.rejections
     assert check.measured_at is not None
     assert [f.task_id for f in check.value.filed] == [101, 102]
+    assert check.value.carrier == 114
 
 
 def test_a_cancel_lead_action_carries_its_children_map(reader: Any) -> None:
