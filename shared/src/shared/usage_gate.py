@@ -10,6 +10,11 @@ uncap. If the uncap is premature, the retry loop in ``invoke_with_cap_retry``
 re-detects the cap on the next invocation.
 
 Works with 1 or N accounts — there is no separate "single-account" path.
+
+The account vocabulary lives in ``shared.account_state``, the capacity probe
+in ``shared.account_probe`` and the per-scope cap overlay in
+``shared.scope_caps`` (S20 ε, PRD D10); the partitions kept here, and why,
+are recorded in the task 9804 step-10 commit message (heuristic 14).
 """
 
 from __future__ import annotations
@@ -505,7 +510,7 @@ class UsageGate:
     already CAPPED that then also hits an auth failure (e.g. a concurrent
     caller's 403 on a token that gets revoked while the account is capped)
     stays CAPPED rather than demoting to AUTH_FAILED — see
-    ``_handle_auth_failure`` and ``_LEGAL_TRANSITIONS`` (CAPPED's only legal
+    ``_handle_auth_failure`` and ``shared.account_state._LEGAL_TRANSITIONS`` (CAPPED's only legal
     outbound edge is PROBING; CAPPED -> AUTH_FAILED is not legal). This is a
     deliberate choice, not a defect, but it does mean the two blocked
     reasons are not independently observable while an account is CAPPED.
@@ -2628,8 +2633,9 @@ class UsageGate:
         """Repeatedly probe an account until it uncaps.
 
         Uses exponential backoff: ``probe_interval_secs * 2^probe_count``,
-        capped at ``max_probe_interval_secs``.  The sleep duration is also
-        bounded by the time remaining until ``resets_at``.
+        capped at ``max_probe_interval_secs``.  When ``resets_at`` is known the
+        sleep is also bounded by the time remaining until it; when it is
+        unknown the loop sleeps the plain backoff.
 
         Fires a minimal Claude invocation (haiku, 1 turn) to verify the
         account actually has capacity.  Only uncaps the account on success.
@@ -2659,14 +2665,16 @@ class UsageGate:
                     '%.0fs (reset time unknown; NOT a usage cap)',
                     acct.name, sleep_for,
                 )
+            elif acct.resets_at is None:
+                # The cap's reset time is unknown: probe on the plain backoff,
+                # inventing no reset and reporting no countdown (task 9804).
+                sleep_for = interval
+                logger.info(
+                    'Account %s: reset time unknown — probe #%d in %.0fs (backoff)',
+                    acct.name, acct.probe_count + 1, sleep_for,
+                )
             else:
-                # --- unchanged cap path -------------------------------------
-                target = acct.resets_at
-                if target is None:
-                    target = datetime.now(UTC) + timedelta(hours=1)
-                    logger.warning(f'Account {acct.name}: no resets_at — defaulting to 1h')
-
-                remaining = max(0, (target - datetime.now(UTC)).total_seconds())
+                remaining = max(0, (acct.resets_at - datetime.now(UTC)).total_seconds())
                 sleep_for = min(interval, remaining) if remaining > 0 else 0
 
                 if sleep_for > 0:
