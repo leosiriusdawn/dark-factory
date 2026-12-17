@@ -9,6 +9,9 @@ flight when the throttle turned on are not the probe and do not count.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from unittest.mock import AsyncMock
+
 import pytest
 from _park_test_helpers import make_task
 from _scheduler_owner import Schedulers
@@ -32,18 +35,16 @@ class _Throttle:
         return self.on
 
 
-def _scheduler(schedulers: Schedulers, throttle: object | None) -> Scheduler:
+def _scheduler(schedulers: Schedulers, throttle: Callable[[], bool] | None) -> Scheduler:
     """A started Scheduler with six pending tasks on disjoint modules."""
-    callbacks = None if throttle is None else SchedulerCallbacks(
-        api_dispatch_throttle=throttle,  # type: ignore[arg-type]
-    )
+    callbacks = None if throttle is None else SchedulerCallbacks(api_dispatch_throttle=throttle)
     scheduler = schedulers.own(Scheduler(OrchestratorConfig(), callbacks=callbacks))
     scheduler.finish_startup()
-
-    async def _tasks(*_args: object, **_kwargs: object) -> list[dict]:
-        return [make_task(tid, 'medium', [f'pkg/mod_{tid}.py']) for tid in _TASK_IDS]
-
-    scheduler.get_tasks = _tasks  # type: ignore[method-assign]
+    scheduler.get_tasks = AsyncMock(
+        side_effect=lambda *_a, **_k: [
+            make_task(tid, 'medium', [f'pkg/mod_{tid}.py']) for tid in _TASK_IDS
+        ]
+    )
     return scheduler
 
 
@@ -134,3 +135,19 @@ async def test_a_raising_throttle_fails_open(schedulers: Schedulers) -> None:
     got = [await _acquire_id(scheduler) for _ in range(3)]
     assert None not in got
     assert len(set(got)) == 3
+
+
+async def test_a_previous_degradations_probe_is_not_this_ones(schedulers: Schedulers) -> None:
+    """A probe from an earlier trip still running when the gate re-trips is pre-trip work."""
+    throttle = _Throttle()
+    throttle.on = True
+    scheduler = _scheduler(schedulers, throttle)
+    old_probe = await _acquire_id(scheduler)
+    assert old_probe is not None
+
+    throttle.on = False
+    assert await _acquire_id(scheduler) is not None
+    throttle.on = True
+
+    assert await _acquire_id(scheduler) is not None, 'the re-trip admits its own probe'
+    assert await _acquire_id(scheduler) is None

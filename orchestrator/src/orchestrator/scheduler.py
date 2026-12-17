@@ -892,6 +892,11 @@ class SchedulerCallbacks:
     paired auto-eval task this tick: its partner is in flight, or the partner
     landed and this task is being closed found_on_main
     (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
+
+    ``api_dispatch_throttle()`` answers True while the provider is degraded
+    (``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.throttles_dispatch``);
+    dispatch is then held to one in-flight probe (PRD
+    plans/server-side-api-error-handling-prd.md decision 10: throttle, not halt).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -910,6 +915,7 @@ class SchedulerCallbacks:
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
     auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
+    api_dispatch_throttle: Callable[[], bool] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -1844,6 +1850,10 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # Tasks admitted while the provider-degradation throttle was on: the
+        # probes.  Liveness is this set intersected with _dispatched, which
+        # release() discards, so no dispatch-ending path can strand it.
+        self._api_probes: set[str] = set()
         # Claims held by nothing before them whose row _confirm_claim is still
         # re-reading; held_task_ids withholds them from the claimant lease.
         self._unconfirmed_claims: set[str] = set()
@@ -8865,6 +8875,10 @@ class Scheduler:
         the scope admits (the harness passes MAIN_HEALTH_FIX when only the
         reserved run slot is free).
 
+        While the provider is degraded (``api_dispatch_throttle``) it admits
+        one probe at a time: it returns ``None`` before reading any task while
+        a task admitted during the degradation is still dispatched.
+
         Returns ``None`` immediately when the scheduler is paused.
         The only work while paused is the priority lookup's pin re-read, at
         most once a minute, into a map of its own (not the tick's override
@@ -8896,6 +8910,19 @@ class Scheduler:
                 'acquire_next() short-circuit: warm-lane base hard-down latch engaged'
             )
             return None
+
+        api_throttled = self._api_dispatch_throttled()
+        if api_throttled:
+            self._api_probes &= self._dispatched
+            if self._api_probes:
+                logger.debug(
+                    'acquire_next() short-circuit: provider degraded, probe %s in flight',
+                    sorted(self._api_probes),
+                )
+                return None
+        else:
+            # Only dispatches admitted during THIS degradation are probes.
+            self._api_probes.clear()
 
         # Tick clock starts HERE, not at the phase loop: the get_tasks preamble
         # below is a real per-tick cost (an ~11.6MB MCP payload on this repo)
@@ -8989,6 +9016,8 @@ class Scheduler:
                 if r is not _CONTINUE:
                     terminal_phase = label
                     assignment = r.assignment
+                    if api_throttled and assignment is not None:
+                        self._api_probes.add(assignment.task_id)
                     return assignment
             return None
         finally:
@@ -8996,6 +9025,24 @@ class Scheduler:
             self._emit_tick_telemetry(
                 ctx, tick_started, phase_ms, terminal_phase, assignment, scope,
             )
+
+    def _api_dispatch_throttled(self) -> bool:
+        """Whether the provider-degradation throttle is on for this tick.
+
+        Fails OPEN: a raising callback is logged and read as not throttled, so
+        a policy bug can never halt dispatch.
+        """
+        throttle = self._callbacks.api_dispatch_throttle
+        if throttle is None:
+            return False
+        try:
+            return bool(throttle())
+        except Exception:
+            logger.warning(
+                'api_dispatch_throttle raised — dispatching unthrottled this tick',
+                exc_info=True,
+            )
+            return False
 
     def _settle_reserve_hold(self, ctx: TickContext) -> None:
         """Keep the tick's reserve holds for :attr:`last_tick_reserve_hold`, and record any as one event.
