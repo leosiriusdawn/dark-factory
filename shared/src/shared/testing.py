@@ -444,10 +444,16 @@ def _reopen(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
 
 
 def _check_reopen(gate: UsageGate, current: AccountSnapshot, phase: AccountPhase) -> None:
-    """Refuse a clock move with no known reset, or one that would reopen another cap too."""
+    """Refuse a clock move with no known reset, or one that would reopen another cap too.
+
+    The clock moves to the CAPPED account's own reset, or to the wall clock for
+    an account the route caps until now (an AVAILABLE account's stale reset,
+    left from an earlier cap, is overwritten by that cap and never read).
+    """
     if current.phase is AccountPhase.CAPPED and current.resets_at is None:
         raise _refused(current, phase, 'the clock reopens only a cap with a known reset')
-    instant = _reopen_instant(current.resets_at or datetime.now(UTC))
+    reset = current.resets_at if current.phase is AccountPhase.CAPPED else None
+    instant = _reopen_instant(reset or datetime.now(UTC))
     swept = [
         snap.name for snap in gate.account_snapshot()
         if snap.name != current.name and snap.phase is AccountPhase.CAPPED
