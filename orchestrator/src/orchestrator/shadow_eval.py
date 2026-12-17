@@ -45,6 +45,7 @@ from orchestrator.run_store import (
     ShadowCellQuery,
     ShadowStormRecord,
 )
+from orchestrator.shadow_budget import BudgetPricer, BudgetSpend
 from orchestrator.shadow_open_policy import (
     ArmInputs,
     BlockInputs,
@@ -190,11 +191,6 @@ def _runs_production_plan(shape: ShadowShape) -> bool:
     return _PLAN_SOURCE_BY_SHAPE.get(shape) is PlanSource.PRODUCTION
 
 
-def metered_spend(cells: Sequence[ShadowCell]) -> float:
-    """Real dollars only: a subscription arm's imputed ``cost_usd`` is not spend."""
-    return sum(cell.cost_usd for cell in cells if cell.cost_basis is CostBasis.METERED)
-
-
 def _task_id_of(task: Mapping[str, Any]) -> str:
     task_id = str(task['id']).strip()
     if not task_id:
@@ -225,11 +221,12 @@ def _landing_of(payload: Mapping[str, Any]) -> tuple[str, ShadowReference] | Non
 
 @dataclass(frozen=True)
 class _StormSnapshot:
-    """The store's view a storm evaluation reads: the pause row and the window's cells."""
+    """The store's view a storm evaluation reads: the pause row, the window's cells and their spend."""
 
     storm: ShadowStormRecord
     window: tuple[ShadowCell, ...]
     run_ends_newest_first: tuple[ShadowCell, ...]
+    spend: BudgetSpend
 
 
 class StewardLineages(Protocol):
@@ -330,7 +327,9 @@ class ShadowCoordinatorDeps:
     task record a transition opens cells from and a settle reads a
     cancellation from. Nor has ``read_production_plan``, production's plan
     read at the edge an implementer cell opens on: a default would claim a
-    plan source nobody wired. ``steward`` is ``None`` where no steward shape is
+    plan source nobody wired. Nor has ``budget_spend``, which counts the
+    storm window's spend for the daily budget: a default would claim a
+    pricing nobody wired. ``steward`` is ``None`` where no steward shape is
     wired, and every steward trigger then skips as ``shape_disabled``.
     """
 
@@ -345,6 +344,7 @@ class ShadowCoordinatorDeps:
     psi_config: PsiAdmissionConfig
     read_task: Callable[[str], Awaitable[TaskRead]]
     read_production_plan: Callable[[str], dict | None]
+    budget_spend: BudgetPricer
     resolve_candidate: Callable[[str], EvalConfig | None] = get_config_by_name
     steward: StewardShapeDeps | None = None
 
@@ -937,16 +937,27 @@ class ShadowCoordinator:
         )
 
     def _resource_facts(self) -> _ResourceFacts:
-        """The pause, the storm window's metered spend, isolation and the host, read once."""
+        """The pause, the storm window's model spend as the budget counts it, isolation and the host, read once."""
         store = self._deps.store
         storm = store.get_shadow_storm(self.project_id)
         since = storm_window_start(self._deps.clock(), storm.resumed_at)
+        window = store.find_shadow_cells(self._query(opened_since=since))
         return _ResourceFacts(
             paused=storm.paused,
             isolation_available=self._deps.isolation(),
-            spent_usd=metered_spend(store.find_shadow_cells(self._query(opened_since=since))),
+            spent_usd=self._window_spend(window).usd,
             host=self._host(),
         )
+
+    def _window_spend(self, cells: Sequence[ShadowCell]) -> BudgetSpend:
+        """The budget's figure over *cells*; a pricer that raises counts them at list dollars (INV-4)."""
+        try:
+            return self._deps.budget_spend(cells)
+        except Exception as exc:
+            logger.exception('shadow budget: the plan-basis pricer raised; counting at list dollars')
+            return BudgetSpend.all_at_list(
+                cells, f'the plan-basis pricer raised {type(exc).__name__}: {exc}',
+            )
 
     def _reopen_inputs(self, cell: ShadowCell, resources: _ResourceFacts) -> ReopenInputs:
         config = self._config
@@ -1505,7 +1516,7 @@ class ShadowCoordinator:
         ]
         ratios = await self._measured_ratios(ratio_guarded)
         facts = StormFacts(
-            spent_usd=metered_spend(snapshot.window),
+            spend=snapshot.spend,
             daily_budget_usd=self._config.daily_budget_usd,
             run_ends_newest_first=tuple(
                 RunEndedCell(cell.cell_id, cell.state) for cell in snapshot.run_ends_newest_first
@@ -1524,11 +1535,12 @@ class ShadowCoordinator:
         store = self._deps.store
         storm = store.get_shadow_storm(self.project_id)
         if storm.paused:
-            return _StormSnapshot(storm, (), ())
+            return _StormSnapshot(storm, (), (), BudgetSpend(()))
         since = storm_window_start(self._deps.clock(), storm.resumed_at)
+        window = tuple(store.find_shadow_cells(self._query(opened_since=since)))
         return _StormSnapshot(
             storm=storm,
-            window=tuple(store.find_shadow_cells(self._query(opened_since=since))),
+            window=window,
             run_ends_newest_first=tuple(store.find_shadow_cells(self._query(
                 states=_RUN_ENDED_STATES,
                 excluding_reasons=_OUTSIDE_STREAK_REASONS,
@@ -1536,6 +1548,7 @@ class ShadowCoordinator:
                 newest_first=True,
                 limit=threshold,
             ))),
+            spend=self._window_spend(window),
         )
 
     async def _measured_ratios(self, settled: Sequence[ShadowCell]) -> dict[str, CostRatioVerdict]:

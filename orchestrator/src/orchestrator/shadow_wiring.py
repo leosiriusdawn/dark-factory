@@ -15,7 +15,9 @@ dependencies to the run it lives in:
   production does;
 - production's plan on disk, read without being touched, by the coordinator
   at the PLAN -> EXECUTE edge;
-- the isolation probe, the host pressure sample and the escalation queue.
+- the isolation probe, the host pressure sample and the escalation queue;
+- the daily budget's plan-basis pricer, which reads the price sheet the
+  environment names (``evals/shadow_budget_pricing.py::budget_spend_pricer``).
 
 Imports point downward only; nothing here imports the harness.
 Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388, 5390, 5391 and 5820).
@@ -27,6 +29,7 @@ import asyncio
 import functools
 import json
 import logging
+import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,6 +45,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_budget_pricing import budget_spend_pricer
 from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_isolation import shadow_isolation_available
 from orchestrator.evals.shadow_runner import (
@@ -292,6 +296,7 @@ def build_shadow_coordinator(
         psi_config=config.psi_admission,
         read_task=scheduler.read_task,
         read_production_plan=production_plan_reader(git_ops),
+        budget_spend=budget_spend_pricer(config, os.environ),
         steward=None if steward is None else steward.deps,
     )
     try:
