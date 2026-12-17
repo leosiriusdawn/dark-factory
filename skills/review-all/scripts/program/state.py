@@ -1978,6 +1978,16 @@ def _carrier_parked_rejections(row: TaskRow) -> list[Rejection]:
         f'must be parked {statuses.MERGE_DEFERRED} under {key} until its PRD family lands')]
 
 
+def _carrier_family_rejections(ret: PrdReturn, row: TaskRow) -> list[Rejection]:
+    """A carrier lands this stream's PRD family, so its files name the stream's PRD."""
+    files = row.metadata.get('files')
+    if ret.prd_path is None or (isinstance(files, list) and ret.prd_path in files):
+        return []
+    return [_contradiction(
+        'carrier', f'task {row.task_id} carries files {files!r}, which do not name '
+        f'{ret.prd_path!r}; a carrier lands its own stream\'s PRD family')]
+
+
 def _unwired_root(row: TaskRow, batch: set[int], carrier: int) -> bool:
     """A batch task with no batch prerequisite that does not wait on the carrier."""
     return not batch.intersection(row.dependencies) and carrier not in row.dependencies
@@ -1995,14 +2005,15 @@ def _carrier_root_rejections(ret: PrdReturn, carrier: int, reads: _StoreReads) -
 
 
 def _carrier_rejections(ret: PrdReturn, reads: _StoreReads) -> list[Rejection]:
-    """The carrier is no program task, is parked, and every root of the batch waits on it."""
+    """The carrier is no program task, is parked, lands this PRD, and every batch root waits on it."""
     if ret.carrier is None:
         return []
     listed = _carrier_listed_rejections(ret)
     row = reads.task(ret.carrier)
     if row is None:
         return [*listed, _contradiction('carrier', f'task {ret.carrier} is absent from the store')]
-    return [*listed, *_carrier_parked_rejections(row), *_carrier_root_rejections(ret, ret.carrier, reads)]
+    return [*listed, *_carrier_parked_rejections(row), *_carrier_family_rejections(ret, row),
+            *_carrier_root_rejections(ret, ret.carrier, reads)]
 
 
 def _check_store(

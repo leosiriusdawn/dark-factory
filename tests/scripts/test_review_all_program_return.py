@@ -411,6 +411,15 @@ def test_an_unparked_carrier_is_a_contradiction(
                for reason in reasons), reasons
 
 
+def test_a_carrier_for_another_prd_family_is_a_contradiction(tmp_path: Path) -> None:
+    def retarget(tasks: dict[int, dict[str, Any]]) -> None:
+        tasks[114]['metadata']['files'] = list(tasks[115]['metadata']['files'])
+    check = _validate_on(_edited_store(tmp_path, retarget), _text('S1.decompose.json'))
+    reasons = _contradictions(check)['carrier']
+    assert any('114' in reason and 'plans/review-all-fixture-s1-prd.md' in reason
+               and 'plans/review-all-fixture-s2-prd.md' in reason for reason in reasons), reasons
+
+
 def test_a_root_not_wired_onto_the_carrier_is_a_contradiction(tmp_path: Path) -> None:
     def unwire(tasks: dict[int, dict[str, Any]]) -> None:
         tasks[101]['dependencies'] = []
