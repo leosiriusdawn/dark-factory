@@ -103,7 +103,9 @@ class _Scene:
         self.gate = ApiHealthGate(wall_clock=self.wall)
         self.policy = ApiHealthPolicy(self.gate, self.config, wall_clock=self.wall)
 
-    async def workflow(self, *, api_health: ApiHealthPolicy | None) -> TaskWorkflow:
+    async def workflow(
+        self, *, api_health: ApiHealthPolicy | None, with_steward: bool = True,
+    ) -> TaskWorkflow:
         git_repo = seed_repo(self.tmp_path / 'repo', GIT_REPO_SEED)
         git_ops = _make_git_ops(git_repo)
         workflow = build_workflow(
@@ -114,7 +116,7 @@ class _Scene:
             briefing=FakeBriefing(),
             mcp=FakeMcp(),
             escalation_queue=self.queue,
-            steward_factory=self.steward_cls,
+            steward_factory=self.steward_cls if with_steward else None,
             api_health=api_health,
         )
         worktree = await git_ops.create_worktree(TASK_ID)
@@ -213,3 +215,17 @@ async def test_no_policy_keeps_todays_behaviour(tmp_path: Path) -> None:
     outcome = await asyncio.wait_for(workflow._mark_blocked(REASON, api_error_status=529), BOUND)
     assert len(scene.steward_cls.instances) == 1
     assert outcome == WorkflowOutcome.REQUEUED
+
+
+async def test_nothing_is_deferred_when_no_steward_would_start(tmp_path: Path) -> None:
+    """With no steward factory there is no spawn to defer: the block ends as without a policy."""
+    baseline_scene = _Scene(tmp_path / 'baseline')
+    baseline = await baseline_scene.workflow(api_health=None, with_steward=False)
+    expected = await asyncio.wait_for(baseline._mark_blocked(REASON, api_error_status=529), BOUND)
+
+    scene = _Scene(tmp_path / 'degraded')
+    workflow = await scene.workflow(api_health=scene.policy, with_steward=False)
+    await scene.storm()
+
+    outcome = await asyncio.wait_for(workflow._mark_blocked(REASON, api_error_status=529), BOUND)
+    assert outcome == expected
