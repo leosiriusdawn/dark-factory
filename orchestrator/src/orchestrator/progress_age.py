@@ -229,6 +229,7 @@ def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> S
         agent_role=PROGRESS_AGE_ROLE,
         workflow_state=age.phase.value if age.phase is not None else None,
         evidence=_evidence(age, run_id, now),
+        target_task_id=age.task_id,
     )
 
 
