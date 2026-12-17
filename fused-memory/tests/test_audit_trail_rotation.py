@@ -13,13 +13,13 @@ from typing import Any, get_args
 
 import pytest
 from _code_writer_links import assert_writes_c5, subject_task
+from shared.memory_hints import HINT_QUERIES_EXECUTED
 from shared.task_metadata import parse_metadata
 
 from fused_memory import memory_metadata
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.audit_trail_rotation import (
     ARCHIVE_MAX_BYTES,
-    HINT_QUERIES_EXECUTED,
     HISTORY_KEEP,
     HISTORY_MAX,
     ROLLUP_KEY,

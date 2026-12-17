@@ -6,9 +6,10 @@ task and the clock) and executes the plan over two injected ports: an archive
 that must read back byte-identical before anything leaves the task, and a
 compare-and-swap commit.
 
-Import-light by design, like ``consolidation_gate.py``: stdlib, ``shared`` and
-the one ``context_assembler`` constant whose prefix it must never shed.  The
-interceptor imports this module, and the memory service is duck-typed.
+Import-light by design, like ``consolidation_gate.py``: stdlib and ``shared``,
+which also owns the executed hint-query prefix it must never shed
+(``shared/memory_hints.py::HINT_QUERIES_EXECUTED``).  The interceptor imports
+this module, and the memory service is duck-typed.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal, Protocol, get_args
 
+from shared.memory_hints import HINT_QUERIES_EXECUTED
 from shared.task_metadata import is_known_metadata_key
 from shared.task_statuses import TERMINAL
 
@@ -38,7 +40,6 @@ __all__ = [
     'ARCHIVE_AGENT_ID',
     'ARCHIVE_MAX_BYTES',
     'ARCHIVE_SOURCE',
-    'HINT_QUERIES_EXECUTED',
     'ROLLUP_KEY',
     'STANDING_INSTRUCTION',
     'AuditTrailArchive',
@@ -69,8 +70,6 @@ HISTORY_MAX = 2 * HISTORY_KEEP
 # so budget a conservative 2 bytes/token.
 ARCHIVE_MAX_BYTES = 16_000
 ROLLUP_KEY = 'audit_trail_rotation'
-# How many leading memory_hints queries a reconciliation run executes; rotation never sheds this prefix.
-HINT_QUERIES_EXECUTED = 3
 # The archive memory's blessed Mem0 'source'; it carries no 'kind' (KIND_REGISTRY is closed).
 ARCHIVE_SOURCE = 'audit_trail_rotation'
 # A recon-stage id, so reconciliation/internal_writers.py::is_internal_writer recognises it.
