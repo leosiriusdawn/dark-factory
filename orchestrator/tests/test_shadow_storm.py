@@ -9,6 +9,7 @@ test_shadow_storm_policy.py.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import sqlite3
 import threading
@@ -17,6 +18,7 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
+from _shadow_all_in_seed import RULES, SHEET, dispatch, usage
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -30,10 +32,15 @@ from _shadow_coordinator_doubles import (
     restarted,
     shadow_config,
 )
+from _shadow_report_seed import build_cell, write_result
 from shared.cost_store import CostStore
 
+from orchestrator.evals import configs
+from orchestrator.evals.price_sheet import PriceSheet
+from orchestrator.evals.shadow_budget_pricing import NoPlanBasis, price_window
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery, ShadowStormRecord
+from orchestrator.shadow_budget import BudgetPricer
 from orchestrator.shadow_storm_policy import COST_UNREADABLE_PAUSE, StormState, StormTrip
 from orchestrator.shadow_types import (
     CostBasis,
@@ -134,6 +141,48 @@ def _seed(
     rig.store.insert_shadow_cell(cell)
     rig.clock.advance(timedelta(minutes=1))
     return cell
+
+
+_NO_SHEET = NoPlanBasis('no eval price sheet at /nowhere/eval-price-sheet.yaml')
+
+
+def _priced_on(sheet: PriceSheet | NoPlanBasis) -> BudgetPricer:
+    return functools.partial(price_window, sheet=sheet, rules=RULES)
+
+
+def _budget_rig(tmp_path, costs, candidate: str, pricer: BudgetPricer) -> CoordinatorRig:
+    return build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(candidates=[candidate], daily_budget_usd=1.0),
+        budget_spend=pricer,
+    )
+
+
+def _write_roles(tmp_path, candidate: str, roles: dict[str, tuple[str, float, str]]):
+    """A real result recording *roles* (role -> model, list dollars, cost_source), as a cell's run writes one."""
+    template = build_cell(candidate=candidate, configured_model=roles['implementer'][0])
+    return write_result(
+        tmp_path / 'results', template,
+        role_usage={role: usage(dollars, source) for role, (_, dollars, source) in roles.items()},
+        dispatched_models={role: [dispatch(model)] for role, (model, _, _) in roles.items()},
+    )
+
+
+def _seat_result(tmp_path):
+    """0.6 list dollars, every role on the Claude seat: 0.072 on the fixture sheet."""
+    return _write_roles(tmp_path, _METERED_CANDIDATE, {
+        'implementer': ('sonnet', 0.3, 'cli'), 'reviewer': ('opus', 0.2, 'cli'),
+        'judge': ('sonnet', 0.1, 'cli'),
+    })
+
+
+def _glm_result(tmp_path):
+    """GLM implementer and debugger on the row's credits, an opus reviewer and the judge on the seat."""
+    return _write_roles(tmp_path, _SUBSCRIPTION_CANDIDATE, {
+        'implementer': (configs.GLM_MODEL, 0.2, 'price_table'),
+        'debugger': (configs.GLM_MODEL, 0.1, 'price_table'),
+        'reviewer': ('opus', 0.1, 'cli'), 'judge': ('sonnet', 0.1, 'cli'),
+    })
 
 
 async def _seed_production_cost(costs: CostStore, task_id: str, cost_usd: float) -> None:
@@ -273,27 +322,59 @@ class TestLostToRestartsIsOutsideTheStreak:
 
 
 class TestCostGuardsEscape:
-    @pytest.mark.parametrize(
-        'candidate,basis,expected',
-        [
-            (_METERED_CANDIDATE, CostBasis.METERED, [ShadowStormCause.DAILY_BUDGET]),
-            (_SUBSCRIPTION_CANDIDATE, CostBasis.SUBSCRIPTION, []),
-        ],
-        ids=['metered', 'subscription'],
-    )
     @pytest.mark.asyncio
-    async def test_the_daily_budget_counts_only_metered_dollars(
-        self, tmp_path, costs, candidate, basis, expected,
-    ):
-        rig = _storm_rig(tmp_path, costs, candidates=[candidate], daily_budget_usd=1.0)
-        rig.runner.default = completed(cost_usd=0.6)
+    async def test_seat_cells_count_their_plan_basis_dollars_under_the_cap(self, tmp_path, costs):
+        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(SHEET))
+        rig.runner.default = completed(result_path=_seat_result(tmp_path), cost_usd=0.6)
 
         opened = await _open_and_finish(rig, 'budget-a', 'budget-b')
 
         assert len(opened) == 2
-        assert [(cell.cost_usd, cell.cost_basis) for cell in _cells(rig)] == [(0.6, basis)] * 2
-        assert _causes(rig) == expected
-        assert rig.coordinator.storm_state().paused is bool(expected)
+        assert [cell.cost_usd for cell in _cells(rig)] == [0.6, 0.6]
+        assert _causes(rig) == []
+        assert rig.coordinator.storm_state().paused is False
+
+    @pytest.mark.asyncio
+    async def test_without_a_sheet_the_same_cells_trip_at_list_dollars_naming_why(self, tmp_path, costs):
+        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(_NO_SHEET))
+        rig.runner.default = completed(result_path=_seat_result(tmp_path), cost_usd=0.6)
+
+        await _open_and_finish(rig, 'budget-a', 'budget-b')
+
+        assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
+        [trip] = rig.escalator.trips
+        assert '1.20 USD at list dollars over 2 cells' in trip.detail
+        assert _NO_SHEET.reason in trip.detail
+        assert rig.coordinator.storm_state().paused is True
+
+    @pytest.mark.asyncio
+    async def test_credit_plan_cells_count_their_credits_and_trip(self, tmp_path, costs):
+        rig = _budget_rig(tmp_path, costs, _SUBSCRIPTION_CANDIDATE, _priced_on(SHEET))
+        rig.runner.default = completed(
+            result_path=_glm_result(tmp_path), cost_usd=0.4, cost_credits=60.0,
+        )
+
+        await _open_and_finish(rig, 'budget-a', 'budget-b')
+
+        assert [(cell.cost_basis, cell.cost_credits) for cell in _cells(rig)] == [
+            (CostBasis.SUBSCRIPTION, 60.0),
+        ] * 2
+        assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
+        assert rig.coordinator.storm_state().paused is True
+
+    @pytest.mark.asyncio
+    async def test_a_pricer_that_raises_still_trips_at_list_dollars(self, tmp_path, costs):
+        def broken(cells):
+            raise RuntimeError('pricer broke')
+
+        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, broken)
+        rig.runner.default = completed(result_path=_seat_result(tmp_path), cost_usd=0.6)
+
+        await _open_and_finish(rig, 'budget-a', 'budget-b')
+
+        assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
+        [trip] = rig.escalator.trips
+        assert 'RuntimeError' in trip.detail and 'pricer broke' in trip.detail
 
     @pytest.mark.parametrize(
         'candidate,expected',
