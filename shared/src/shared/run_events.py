@@ -1339,6 +1339,19 @@ class EventType(StrEnum):
     #                          # began; null for a plan with no priority lookup or no task (task 8261)
     #    legs: [verify_admission_record.py::AdmissionLeg.to_dict()]}
     verify_admission_plan = 'verify_admission_plan'
+    # verify_command_resources — one row per verify command run
+    #   (plans/per-consumer-resource-recording-prd.md C4, D8; task 10459), emitted
+    #   by the DISPATCHING orchestrator: for a local run when its scoped or full
+    #   verify returns (verify.py::_recorded_verify); for a remote run when
+    #   RemoteRunner parses its verdict, no-verdict included. task_id and role are
+    #   also first-class columns (role is the record's); phase 'verify'. About
+    #   4,000 rows a day (projection). Payload:
+    #   {runner,      # 'local', or the remote runner's name
+    #    task_id,     # the dispatcher's; null for a verify with none
+    #    merge_sha,   # the commit a remote merge verify ran; else null
+    #    request_id,  # the remote dispatch's; null for a local run
+    #    record}      # verify_command_resources.py::CommandResources.to_dict(), verbatim
+    verify_command_resources = 'verify_command_resources'
     # verify_admission_heartbeat — from the harness watch
     #   (verify_admission_watch.py::AdmissionWatch), once per tick and only
     #   while any waiter is queued. Payload:
