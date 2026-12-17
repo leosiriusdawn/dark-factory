@@ -25,6 +25,7 @@ from _scan_race_helpers import (
     unreadable_read_text,
 )
 from shared.durability import Durability, use_durability
+from shared.testing_fsync import record_fsyncs
 
 from escalation import archive
 from escalation.amendments import (
@@ -7180,46 +7181,27 @@ class TestSubmitDurability:
 
 
 class TestSubmitFsyncFollowsTheDurabilitySelection:
-    """submit()'s durable write fsyncs under the production FULL selection and skips
-    fsync under a test session's SCRATCH selection (shared/src/shared/durability.py).
+    """submit()'s durable write skips fsync under a test session's SCRATCH selection
+    (shared/src/shared/durability.py).
+
+    The other half, that it fsyncs the file and its directory under the production
+    FULL selection this suite runs with, is
+    TestSubmitDurability::test_submit_persists_born_at_l2_record_durably.
     """
-
-    @staticmethod
-    def _record_fsyncs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-        fds: list[int] = []
-        real_fsync = os.fsync
-
-        def recorder(fd: int) -> None:
-            fds.append(fd)
-            real_fsync(fd)
-
-        monkeypatch.setattr(os, 'fsync', recorder)
-        return fds
 
     def test_submit_under_scratch_makes_no_fsync_and_the_record_reads_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         queue = EscalationQueue(tmp_path / 'queue')
-        fsyncs = self._record_fsyncs(monkeypatch)
+        fsyncs = record_fsyncs(monkeypatch)
 
         with use_durability(Durability.SCRATCH):
             queue.submit(_make_escalation('esc-13893-1', task_id='13893'))
 
-        assert fsyncs == []
+        assert fsyncs.fds == []
         record = queue.get('esc-13893-1')
         assert record is not None
         assert record.task_id == '13893'
-
-    def test_submit_under_full_fsyncs_the_file_and_the_directory(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ):
-        queue = EscalationQueue(tmp_path / 'queue')
-        fsyncs = self._record_fsyncs(monkeypatch)
-
-        queue.submit(_make_escalation('esc-13893-2', task_id='13893'))
-
-        assert len(fsyncs) >= 2, f'expected the temp file and its directory to be fsynced, got {fsyncs}'
-        assert queue.get('esc-13893-2') is not None
 
 
 class TestResolveGrantedFiles:

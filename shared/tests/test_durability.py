@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from shared.durability import Durability, durable_fsync, selected_durability, use_durability
+from shared.testing_fsync import FsyncRecorder, record_fsyncs
 
 
 def test_production_durability_is_selected_by_default():
@@ -28,23 +29,9 @@ def test_a_raising_body_still_restores_the_selection():
     assert selected_durability() is Durability.FULL
 
 
-class _FsyncRecorder:
-    """Records each fd handed to ``os.fsync`` and delegates to the real call."""
-
-    def __init__(self) -> None:
-        self.fds: list[int] = []
-        self._real = os.fsync
-
-    def __call__(self, fd: int) -> None:
-        self.fds.append(fd)
-        self._real(fd)
-
-
 @pytest.fixture
-def fsyncs(monkeypatch: pytest.MonkeyPatch) -> _FsyncRecorder:
-    recorder = _FsyncRecorder()
-    monkeypatch.setattr(os, 'fsync', recorder)
-    return recorder
+def fsyncs(monkeypatch: pytest.MonkeyPatch) -> FsyncRecorder:
+    return record_fsyncs(monkeypatch)
 
 
 def _open_fd(tmp_path: Path) -> int:
@@ -53,7 +40,7 @@ def _open_fd(tmp_path: Path) -> int:
     return os.open(path, os.O_RDONLY)
 
 
-def test_durable_fsync_fsyncs_the_fd_once_under_full(tmp_path: Path, fsyncs: _FsyncRecorder):
+def test_durable_fsync_fsyncs_the_fd_once_under_full(tmp_path: Path, fsyncs: FsyncRecorder):
     fd = _open_fd(tmp_path)
     try:
         durable_fsync(fd)
@@ -62,7 +49,7 @@ def test_durable_fsync_fsyncs_the_fd_once_under_full(tmp_path: Path, fsyncs: _Fs
     assert fsyncs.fds == [fd]
 
 
-def test_durable_fsync_skips_the_fsync_under_scratch(tmp_path: Path, fsyncs: _FsyncRecorder):
+def test_durable_fsync_skips_the_fsync_under_scratch(tmp_path: Path, fsyncs: FsyncRecorder):
     fd = _open_fd(tmp_path)
     try:
         with use_durability(Durability.SCRATCH):

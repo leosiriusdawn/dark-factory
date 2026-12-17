@@ -9,15 +9,14 @@ values or real fsync calls opts back to FULL with ``production_durability``.
 
 from __future__ import annotations
 
-import os
 import sqlite3
-import stat
 from pathlib import Path
 
 import pytest
 from shared.safe_io import atomic_write_text
 from shared.sqlite_durability import DURABILITY_TRIAD, SCRATCH_TRIAD, active_triad
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+from shared.testing_fsync import FsyncRecorder, record_fsyncs
 
 
 def _store_connection_reads(db_path: Path) -> tuple[str, int]:
@@ -50,27 +49,18 @@ def test_a_production_durability_test_sees_the_production_triad(tmp_path: Path) 
 
 
 @pytest.fixture
-def fsyncs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The kind ('file' or 'dir') of every fd handed to ``os.fsync``; each call still reaches the real fsync."""
-    kinds: list[str] = []
-    real_fsync = os.fsync
-
-    def recorder(fd: int) -> None:
-        kinds.append('dir' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file')
-        real_fsync(fd)
-
-    monkeypatch.setattr(os, 'fsync', recorder)
-    return kinds
+def fsyncs(monkeypatch: pytest.MonkeyPatch) -> FsyncRecorder:
+    return record_fsyncs(monkeypatch)
 
 
-def test_an_unmarked_tests_durable_file_write_makes_no_fsync(tmp_path: Path, fsyncs: list[str]) -> None:
+def test_an_unmarked_tests_durable_file_write_makes_no_fsync(tmp_path: Path, fsyncs: FsyncRecorder) -> None:
     atomic_write_text(tmp_path / 'f', 'x', fsync=True)
-    assert fsyncs == []
+    assert fsyncs.kinds == []
 
 
 @pytest.mark.production_durability
 def test_a_production_durability_tests_durable_file_write_fsyncs_file_and_directory(
-    tmp_path: Path, fsyncs: list[str],
+    tmp_path: Path, fsyncs: FsyncRecorder,
 ) -> None:
     atomic_write_text(tmp_path / 'f', 'x', fsync=True)
-    assert fsyncs == ['file', 'dir']
+    assert fsyncs.kinds == ['file', 'dir']

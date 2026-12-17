@@ -663,20 +663,14 @@ class TestAtomicWriteDurability:
         """A test session's SCRATCH selection skips both fsyncs; the write still lands atomically."""
         from shared.durability import Durability, use_durability
         from shared.safe_io import atomic_write_text
+        from shared.testing_fsync import record_fsyncs
 
-        fsyncs: list[int] = []
-        real_fsync = os.fsync
-
-        def recorder(fd):
-            fsyncs.append(fd)
-            return real_fsync(fd)
-
-        monkeypatch.setattr(os, 'fsync', recorder)
+        fsyncs = record_fsyncs(monkeypatch)
         p = tmp_path / 'state.json'
         with use_durability(Durability.SCRATCH):
             atomic_write_text(p, 'payload', fsync=True)
 
-        assert fsyncs == []
+        assert fsyncs.fds == []
         assert p.read_text(encoding='utf-8') == 'payload'
         assert sorted(child.name for child in p.parent.iterdir()) == ['state.json']
 

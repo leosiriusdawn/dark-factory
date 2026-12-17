@@ -140,6 +140,7 @@ PURE_STDLIB_LEAVES = (
     'testing_code_writer_contract',
     'testing_fake_claude',
     'testing_fake_clock',
+    'testing_fsync',
     'testing_held_loop_clock',
     'testing_mcp_stub',
     'testing_own_time',
