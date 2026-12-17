@@ -10537,7 +10537,9 @@ def create_mcp_server(
         Args:
             project_root: Absolute path to project root
             prompt: Free text used only when ``title`` is omitted: its first
-                non-blank line (shortened to 200 characters) becomes the title
+                non-blank line (elided at
+                ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_PROMPT_TITLE_MAX``
+                characters) becomes the title
                 and the whole text the description, unless ``description`` is
                 given, in which case the rest of the prompt is not stored.
                 Ignored when ``title`` is given.  A submission without
@@ -11879,9 +11881,10 @@ def create_mcp_server(
         ``priority``, ``dependencies``) and ``metadata``.  Status is not
         writable here: a non-None ``status`` is refused with
         ``error == 'status_via_update_task'`` and nothing is written; change
-        status with ``set_task_status``. Each non-None field
-        overwrites the corresponding column; only ``details``/``prompt``
-        can APPEND, and only when ``append=True``. ``title``,
+        status with ``set_task_status``. Each non-None text, priority or
+        dependencies field overwrites its column; ``metadata`` merges per
+        ``metadata_mode``. Only ``details``/``prompt`` can APPEND, and only
+        when ``append=True``. ``title``,
         ``description`` and ``priority`` are REPLACE-ONLY, so combining any
         of them with ``append=True`` is REJECTED rather than silently
         overwriting what is already there (task 4039) — to EXTEND one of
