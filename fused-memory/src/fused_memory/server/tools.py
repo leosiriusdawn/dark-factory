@@ -55,7 +55,12 @@ from fused_memory.backends.task_projection import (
     InvalidTaskProjectionField,
     parse_task_projection,
 )
-from fused_memory.backends.task_rows_sql import window_count_error
+from fused_memory.backends.task_rows_sql import (
+    InvalidTaskOrder,
+    TaskOrder,
+    parse_task_order,
+    window_count_error,
+)
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import (
     DEFAULT_CONFIG_PATH,
@@ -1393,6 +1398,40 @@ def _validate_statuses(statuses: Any) -> dict[str, Any] | None:
         'error': f'statuses must be a list of status strings; got {statuses!r}',
         'error_type': 'ValidationError',
     }
+
+
+def _validate_task_ids(ids: Any) -> dict[str, Any] | None:
+    """Return a ValidationError payload unless ``ids`` is None or a list of str or int entries.
+
+    A bool is refused because ``int(True) == 1`` would silently fetch task 1,
+    and a bare string because it would be read character by character.
+    """
+    if ids is None:
+        return None
+    if not isinstance(ids, list):
+        return {
+            'error': f'ids must be a list of task id strings or ints; got {ids!r}',
+            'error_type': 'ValidationError',
+        }
+    for entry in ids:
+        if isinstance(entry, bool) or not isinstance(entry, str | int):
+            return {
+                'error': f'ids entries must be task id strings or ints; got {entry!r}',
+                'error_type': 'ValidationError',
+            }
+    return None
+
+
+def _parse_order_by(order_by: Any) -> TaskOrder | dict[str, Any]:
+    """The ``TaskOrder`` ``order_by`` names, or the INV-2 ValidationError payload."""
+    try:
+        return parse_task_order(order_by)
+    except InvalidTaskOrder as e:
+        return {
+            'error': str(e),
+            'error_type': 'ValidationError',
+            'allowed': list(e.allowed),
+        }
 
 
 def _validate_fields(fields: Any) -> dict[str, Any] | None:
@@ -9470,6 +9509,8 @@ def create_mcp_server(
         offset: int = 0,
         statuses: Any = None,
         fields: Any = None,
+        ids: Any = None,
+        order_by: Any = None,
     ) -> dict[str, Any]:
         """List all tasks in the project.
 
@@ -9477,28 +9518,29 @@ def create_mcp_server(
             project_root: Absolute path to project root
             tag: Tag context (optional)
             page_size: If provided, return at most this many tasks (must be a positive
-                integer), windowed in the store over the ascending-id population, with a
+                integer), windowed in the store over the population in ``order_by`` order, with a
                 ``pagination`` envelope.  When omitted (default), the full task list is
                 returned with no ``pagination`` key — backward-compatible behaviour for
                 the scheduler and all existing callers.
             offset: Zero-based index of the first task to return (default 0).  Only
                 meaningful when page_size is provided.
-            statuses: Opt-in status filter.  When omitted or None, the full unfiltered
-                task tree is returned (byte-identical to the current behaviour).  Pass a
-                list of status strings (e.g. ``['pending', 'in-progress']``) to restrict
-                results to matching tasks via a SQL ``status IN (...)`` predicate.  An
-                empty list (``[]``) is valid and returns no tasks.  A bare string is
-                rejected with a ValidationError.
+            statuses: Opt-in status filter.  None returns every status; a list of
+                status strings (e.g. ``['pending', 'in-progress']``) keeps matching tasks;
+                ``[]`` returns no tasks.  A bare string is a ValidationError.
             fields: Optional row projection.  None returns full rows, unchanged.  Each
                 entry is a top-level row key or ``metadata.<key>`` (key matching
                 ``[A-Za-z_][A-Za-z0-9_]*``); ``id`` is always returned, and a requested
                 metadata key absent on a task, or a requested row key the store's schema
                 lacks, is omitted.  An invalid entry is a ValidationError carrying
-                ``field`` and ``allowed``.  Composes with ``statuses`` and ``page_size``.
+                ``field`` and ``allowed``.
                 The row keys are ``backends/task_projection.py::TASK_ROW_KEYS``; among
                 them ``created_at`` is the filing time and ``created_at_source`` its
                 provenance, a ``shared/src/shared/task_created_at.py::CreatedAtSource``
                 value.
+            ids: Optional list of task ids (str or int) to fetch; unknown or non-numeric
+                ids are omitted, ``[]`` returns none, and rows follow ``order_by``.
+            order_by: ``'id'`` (default, ascending) or ``'updated_at_desc'`` (newest
+                first, ties by descending id); with ``page_size``, a bounded recency read.
         """
         # Input validation — early-exit before touching the interceptor.
         # Shared with get_statuses so both tools reject identical inputs
@@ -9512,6 +9554,17 @@ def create_mcp_server(
         _fields_error = _validate_fields(fields)
         if _fields_error is not None:
             return _fields_error
+        _ids_error = _validate_task_ids(ids)
+        if _ids_error is not None:
+            return _ids_error
+        order = _parse_order_by(order_by)
+        if isinstance(order, dict):
+            return order
+        for entry in ids or []:
+            _ticket_error = _reject_if_ticket_id('ids', entry)
+            if _ticket_error is not None:
+                return _ticket_error
+        task_ids = None if ids is None else [str(entry) for entry in ids]
 
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
@@ -9520,11 +9573,12 @@ def create_mcp_server(
         if page_size is None:
             result = await task_interceptor.get_tasks(
                 project_root=project_root, tag=tag, statuses=statuses, fields=fields,
+                ids=task_ids, order_by=order,
             )
         else:
             page = await task_interceptor.get_task_page(
                 project_root=project_root, tag=tag, statuses=statuses, fields=fields,
-                limit=page_size, offset=offset,
+                limit=page_size, offset=offset, ids=task_ids, order_by=order,
             )
             # auto_paginated deliberately omitted — get_tasks has no
             # auto-pagination concept (see _pagination_meta).
