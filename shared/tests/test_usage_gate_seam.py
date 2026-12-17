@@ -13,7 +13,7 @@ import pytest
 from _usage_gate_seam import BUDGET_ABORT, NOT_SERVED, SERVED, auth_rejected, cap_result
 
 from shared.account_probe import ProbeFinding, probe_verdict
-from shared.cli_invoke import parse_claude_cli_output
+from shared.cli_result import parse_claude_cli_output
 
 #: The exit code of ``shared.testing_fake_claude``'s fake after each answer.
 _FAKE_CLI_EXIT = 0
