@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from graphiti_core.errors import EdgeNotFoundError
+
+from fused_memory.backends.edge_detail import EdgeUuidNotUniqueError
 from fused_memory.backends.graphiti_client import (
     IdentityCaller,
     ReadCompleteness,
@@ -35,6 +38,15 @@ from fused_memory.reconciliation.standing_decision_writer import (
     expire_entity_standing_decision,
 )
 from fused_memory.services.agent_project_storm_counters import AgentProjectStormCounters
+from fused_memory.services.entity_split import (
+    EdgeMove,
+    EdgeRejection,
+    FailedMove,
+    RejectedEdge,
+    SplitDone,
+    SplitRefused,
+    plan_edge_move,
+)
 from fused_memory.services.journaled_ops import EventSink, journaled_backend_call, journaled_op
 from fused_memory.utils.async_utils import gather_collect
 
@@ -378,8 +390,8 @@ class GraphMutations:
         embedding round trip inside the lock, so its hold time matters too.
 
         GUARD 2 — EXACT-NAME PRE-READ under that lock, via the read-only
-        ``get_nodes_by_exact_name``. It is the mint's ONLY identity read: on 0
-        matches the wrapper calls ``_mint_entity_node``, which has no resolve
+        ``get_nodes_by_exact_name``, in ``_resolve_or_mint``. It is the mint's
+        ONLY identity read: on 0 matches it calls ``_mint_entity_node``, which has no resolve
         arm, so the irreversible >=2 COLLAPSE is unreachable from this tool by
         construction. The pre-read is therefore load-bearing — removing it
         would mint duplicates. 1 match short-circuits to a pure resolve with no
@@ -416,46 +428,9 @@ class GraphMutations:
             async with self._graphiti.bounded_identity_locks(
                 [project_id], caller=IdentityCaller.INTERACTIVE,
             ):
-                existing = await self._graphiti.get_nodes_by_exact_name(
-                    name, group_id=project_id,
-                )
-                if len(existing) >= 2:
-                    uuids = [n.get('uuid') for n in existing]
-                    result = {
-                        'status': 'refused',
-                        'error_type': 'EntityMintAmbiguousName',
-                        'error': (
-                            f'{len(existing)} Entity nodes already carry the name '
-                            f'{name!r} in project {project_id!r}, so this tool '
-                            'refuses to act. Collapsing them is irreversible and '
-                            'is deliberately NOT done here — adjudicate the '
-                            f'duplicates by hand. Conflicting uuids: {uuids!r}.'
-                        ),
-                        'name': name,
-                        'uuids': uuids,
-                    }
-                    op.fail(result['error_type'])
-                elif len(existing) == 1:
-                    # A pure resolve: no backend call, no write of any kind.
-                    result = {
-                        'status': 'resolved',
-                        'store': 'graphiti',
-                        'uuid': existing[0].get('uuid'),
-                        'minted': False,
-                        'name': name,
-                    }
-                else:
-                    # 0 matches observed under the lock we hold: the primitive's precondition.
-                    uuid = await self._graphiti._mint_entity_node(
-                        name, group_id=project_id, summary=summary,
-                    )
-                    result = {
-                        'status': 'minted',
-                        'store': 'graphiti',
-                        'uuid': uuid,
-                        'minted': True,
-                        'name': name,
-                    }
+                result = await self._resolve_or_mint(name, project_id=project_id, summary=summary)
+            if result['status'] == 'refused':
+                op.fail(result['error_type'])
             op.result_summary = result
 
         # GUARD 7, the MINT branch only, and only once the lock is released. A
@@ -465,6 +440,182 @@ class GraphMutations:
             await self._record_entity_mint(project_id, agent_id)
 
         return result
+
+    async def _resolve_or_mint(self, name: str, *, project_id: str, summary: str) -> dict:
+        """Resolve *name* to its one node, refuse on >=2, or mint it on 0; the caller holds the lock.
+
+        GUARD 2 of ``ensure_entity_node``: the exact-name pre-read is the mint's
+        ONLY identity read, so ``_mint_entity_node`` (which has no resolve arm)
+        runs only after 0 matches were observed under the same hold, and the
+        irreversible >=2 collapse is unreachable. >=2 returns a refusal value
+        naming the conflicting uuids and merges nothing; 1 is a pure resolve
+        with no write.
+
+        Raises:
+            RuntimeError: the caller does not hold *project_id*'s identity lock.
+        """
+        if not self._graphiti.identity_lock_held(project_id):
+            raise RuntimeError(
+                f'_resolve_or_mint: the identity lock of group {project_id!r} is not held; '
+                'the exact-name pre-read and the mint must run under one hold'
+            )
+        existing = await self._graphiti.get_nodes_by_exact_name(name, group_id=project_id)
+        if len(existing) >= 2:
+            uuids = [n.get('uuid') for n in existing]
+            return {
+                'status': 'refused',
+                'error_type': 'EntityMintAmbiguousName',
+                'error': (
+                    f'{len(existing)} Entity nodes already carry the name '
+                    f'{name!r} in project {project_id!r}, so this tool '
+                    'refuses to act. Collapsing them is irreversible and '
+                    'is deliberately NOT done here — adjudicate the '
+                    f'duplicates by hand. Conflicting uuids: {uuids!r}.'
+                ),
+                'name': name,
+                'uuids': uuids,
+            }
+        if len(existing) == 1:
+            # A pure resolve: no backend call, no write of any kind.
+            return {
+                'status': 'resolved',
+                'store': 'graphiti',
+                'uuid': existing[0].get('uuid'),
+                'minted': False,
+                'name': name,
+            }
+        # 0 matches observed under the lock we hold: the primitive's precondition.
+        uuid = await self._graphiti._mint_entity_node(name, group_id=project_id, summary=summary)
+        return {
+            'status': 'minted',
+            'store': 'graphiti',
+            'uuid': uuid,
+            'minted': True,
+            'name': name,
+        }
+
+    async def split_entity(
+        self,
+        entity_uuid: str,
+        new_name: str,
+        edge_uuids: Iterable[str],
+        *,
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        causation_id: str | None = None,
+        _source: str = 'mcp_tool',
+    ) -> dict:
+        """Mint *new_name* and move *entity_uuid*'s end of each listed edge onto it, losslessly.
+
+        One journaled ``split_entity`` op. The project's identity lock is held
+        once, here, across three phases, so a refusal writes nothing and no
+        other identity writer interleaves:
+
+        1. Read every requested edge (deduplicated, first-seen order) and
+           classify it with ``entity_split.py::plan_edge_move``. Any rejection
+           (not_found, duplicate_uuid, not_incident, self_loop) refuses the
+           whole split as ``SplitEntityInvalidEdges``, listing them all.
+        2. Resolve or mint *new_name* through ``_resolve_or_mint``. A name that
+           already resolves is refused (``SplitEntityNameExists``): a split
+           always mints, and moving edges onto an existing node is
+           reassign_edge's job. An ambiguous name passes the mint refusal on.
+        3. Move each edge with the BACKEND reassign_edge, guarded by
+           ``expected_old_endpoint_uuid=entity_uuid``. Inside the hold only
+           lock-free backend primitives run; the locking GraphMutations
+           wrappers would raise IdentityLockReentry. A failed move is
+           contained: the outcome is 'partial', journaled as
+           ``SplitEntityPartial``, and ``failed_edges`` says what to finish
+           with reassign_edge. Each move refreshes the summaries of the node
+           the edge left and the node it joined.
+
+        Returns:
+            ``entity_split.py::SplitDone.to_dict`` or ``SplitRefused.to_dict``.
+
+        Raises:
+            ValueError: *edge_uuids* is empty; nothing is locked, read or journaled.
+            IdentityLockBusy: the identity lock stayed held past the bound.
+        """
+        requested = list(dict.fromkeys(edge_uuids))
+        if not requested:
+            raise ValueError('split_entity: edge_uuids must name at least one edge')
+        async with self._journaled_op(
+            'split_entity',
+            {'entity_uuid': entity_uuid, 'new_name': new_name, 'edge_uuids': requested},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            async with self._graphiti.bounded_identity_locks(
+                [project_id], caller=IdentityCaller.INTERACTIVE,
+            ):
+                outcome = await self._split_under_lock(
+                    entity_uuid, new_name, requested, project_id=project_id,
+                )
+            op.result_summary = outcome.to_dict()
+            if isinstance(outcome, SplitRefused):
+                op.fail(outcome.error_type)
+            elif outcome.failed:
+                op.fail('SplitEntityPartial')
+        return outcome.to_dict()
+
+    async def _split_under_lock(
+        self, entity_uuid: str, new_name: str, edge_uuids: list[str], *, project_id: str,
+    ) -> SplitDone | SplitRefused:
+        """``split_entity``'s three phases; the caller holds *project_id*'s identity lock."""
+        moves: list[EdgeMove] = []
+        rejected: list[RejectedEdge] = []
+        for edge_uuid in edge_uuids:
+            try:
+                detail = await self._graphiti.get_edge_detail(edge_uuid, group_id=project_id)
+            except EdgeNotFoundError:
+                rejected.append(RejectedEdge(edge_uuid, EdgeRejection.NOT_FOUND))
+                continue
+            except EdgeUuidNotUniqueError:
+                rejected.append(RejectedEdge(edge_uuid, EdgeRejection.DUPLICATE_UUID))
+                continue
+            planned = plan_edge_move(entity_uuid, detail)
+            if isinstance(planned, RejectedEdge):
+                rejected.append(planned)
+            else:
+                moves.append(planned)
+        if rejected:
+            return SplitRefused(
+                'SplitEntityInvalidEdges',
+                f'{len(rejected)} of {len(edge_uuids)} edges cannot be moved off entity '
+                f'{entity_uuid}; nothing was written',
+                {'invalid_edges': [r.to_dict() for r in rejected]},
+            )
+
+        minted = await self._resolve_or_mint(new_name, project_id=project_id, summary='')
+        if minted['status'] == 'resolved':
+            return SplitRefused(
+                'SplitEntityNameExists',
+                f'an Entity node named {new_name!r} already exists ({minted["uuid"]}); a split '
+                'always mints a new node, so move edges onto an existing node with reassign_edge',
+                {'name': new_name, 'existing_uuid': minted['uuid']},
+            )
+        if minted['status'] == 'refused':
+            details = {k: v for k, v in minted.items() if k not in ('status', 'error', 'error_type')}
+            return SplitRefused(minted['error_type'], minted['error'], details)
+
+        new_uuid = minted['uuid']
+        moved: list[EdgeMove] = []
+        failed: list[FailedMove] = []
+        for move in moves:
+            try:
+                await self._graphiti.reassign_edge(
+                    move.edge_uuid, new_uuid, which_end=move.which_end, group_id=project_id,
+                    expected_old_endpoint_uuid=entity_uuid,
+                )
+            except Exception as exc:  # contained: the caller finishes it with reassign_edge
+                logger.warning(
+                    'split_entity: moving edge %s off %s failed: %s',
+                    move.edge_uuid, entity_uuid, exc,
+                )
+                failed.append(FailedMove(move.edge_uuid, move.which_end, type(exc).__name__, str(exc)))
+            else:
+                moved.append(move)
+        return SplitDone(entity_uuid, new_uuid, new_name, tuple(moved), tuple(failed))
 
     async def _record_entity_mint(
         self, project_id: str, agent_id: str | None,
