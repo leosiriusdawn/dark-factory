@@ -2,7 +2,8 @@
 
 Rows come from the shared runs.db read model (shared/src/shared/runs_read/), run on one snapshot per reader.
 Each payload model sees only its own field names, read from the decoded row's data, so no other key reaches it.
-A row the read model cannot decode refuses the read with a ValueError naming the row.
+A row the read model cannot decode refuses the read: its MalformedEventRow becomes an unreadable StoreReadError
+naming the row, so the events source degrades for the pass while the other sources still publish.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from pydantic import (
 )
 from shared.project_layout import runs_db
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
+from shared.runs_read.events import EventRow, MalformedEventRow, events_of_any_type, events_of_types
 from shared.runs_read.query import run_query
 from shared.runs_read.task_results import review_cycle_totals
 from shared.tasks_db_readonly import SqliteStore
@@ -42,7 +43,7 @@ from client_feed.contract import (
     Source,
     VerifyKind,
 )
-from client_feed.sources.store import read_only
+from client_feed.sources.store import StoreProblem, StoreReadError, read_only
 from client_feed.sources.task_id import task_id_of
 
 
@@ -231,9 +232,23 @@ def _validated(model: type[_ModelT], data: Mapping[str, object]) -> _ModelT | No
 
 @contextmanager
 def _runs_snapshot(root: Path) -> Iterator[sqlite3.Connection]:
-    """One snapshot of runs.db: every query a reader runs in the block reads the same store state."""
-    with read_only(root, runs_db(root), source=Source.EVENTS, store=SqliteStore.RUNS) as conn:
-        yield conn
+    """One snapshot of runs.db: every query a reader runs in the block reads the same store state.
+
+    A row the read model refuses to decode reads as an unreadable store whose detail names the row
+    (shared/src/shared/runs_read/events.py::MalformedEventRow), so the publisher degrades the events
+    source loudly rather than the whole pass crashing on it.
+    """
+    db_path = runs_db(root)
+    with read_only(root, db_path, source=Source.EVENTS, store=SqliteStore.RUNS) as conn:
+        try:
+            yield conn
+        except MalformedEventRow as exc:
+            raise StoreReadError(
+                source=Source.EVENTS,
+                relpath=db_path.relative_to(root),
+                problem=StoreProblem.UNREADABLE,
+                detail=str(exc),
+            ) from exc
 
 
 def _projected(row: EventRow) -> StreamEvent | SkippedRow | None:
@@ -357,11 +372,10 @@ def read_review_counts(
         cycles = run_query(conn, review_cycle_totals(list(by_text)))
     newest: dict[int, _ReviewCompleted] = {}
     for row in reviews:
-        task_id = by_text.get(row.task_id or '')
         parsed = _validated(_ReviewCompleted, row.data)
-        if task_id is not None and parsed is not None:
-            newest[task_id] = parsed
-    totals = {by_text[text]: total or 0 for text, total in cycles.items() if text in by_text}
+        if parsed is not None:
+            newest[by_text[row.task_id or '']] = parsed
+    totals = {by_text[text]: total or 0 for text, total in cycles.items()}
     return {
         task_id: _review_counts(newest.get(task_id), totals.get(task_id, 0)) for task_id in requested
     }

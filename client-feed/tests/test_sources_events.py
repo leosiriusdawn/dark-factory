@@ -291,11 +291,16 @@ class TestSkippedRows:
     def test_a_blob_that_is_not_json_refuses_the_read_naming_the_row(
         self, root: Path, runs: RunsDb
     ) -> None:
-        """The shared read model's decode refuses a corrupt row rather than skipping it (task 9895)."""
+        """The shared read model's decode refuses a corrupt row rather than skipping it (task 9895);
+        the refusal reads as an unreadable store whose detail names the row and no path."""
         row = runs.emit('merge_verify', at=at(0), task_id='7', data='not json')
 
-        with pytest.raises(ValueError, match=f'events row {row}'):
+        with pytest.raises(StoreReadError) as caught:
             read_all(root)
+
+        assert (caught.value.source, caught.value.problem) == (Source.EVENTS, StoreProblem.UNREADABLE)
+        assert caught.value.detail.startswith(f'events row {row}:')
+        assert str(root) not in caught.value.detail
 
     def test_a_non_boolean_passed_is_skipped(self, root: Path, runs: RunsDb) -> None:
         runs.emit('merge_verify', at=at(0), task_id='7', data={'passed': 1, 'merge_sha': SHA_A})
@@ -318,8 +323,11 @@ class TestSkippedRows:
         """The shared read model's decode refuses a corrupt row rather than skipping it (task 9895)."""
         row = runs.emit('phase_enter', at='yesterday', task_id='7', phase='plan')
 
-        with pytest.raises(ValueError, match=f'events row {row}'):
+        with pytest.raises(StoreReadError) as caught:
             read_all(root)
+
+        assert caught.value.problem is StoreProblem.UNREADABLE
+        assert caught.value.detail.startswith(f'events row {row}:')
 
     def test_an_offset_timestamp_reads_as_the_same_utc_instant(
         self, root: Path, runs: RunsDb

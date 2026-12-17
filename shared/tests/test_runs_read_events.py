@@ -13,7 +13,12 @@ from pathlib import Path
 import pytest
 
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
+from shared.runs_read.events import (
+    EventRow,
+    MalformedEventRow,
+    events_of_any_type,
+    events_of_types,
+)
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.query import Read, read_runs_db
 
@@ -149,7 +154,7 @@ def test_an_empty_payload_is_an_empty_mapping(tmp_path, payload):
 def test_a_payload_that_is_not_an_object_names_the_row(tmp_path):
     db = _db(tmp_path, [{"event_type": _STARTED, "data": "[1, 2]"}])
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(MalformedEventRow) as excinfo:
         read_runs_db(db, events_of_types([_STARTED]))
 
     assert "events row 1:" in str(excinfo.value)
@@ -229,7 +234,7 @@ def test_events_of_any_type_filters_on_window_tasks_and_cursor(tmp_path):
 def test_a_payload_that_is_not_json_names_the_row(tmp_path):
     db = _db(tmp_path, [{"event_type": _STARTED}, {"event_type": _STARTED, "data": "{not json"}])
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(MalformedEventRow) as excinfo:
         read_runs_db(db, events_of_types([_STARTED]))
 
     assert "events row 2:" in str(excinfo.value)
@@ -238,7 +243,7 @@ def test_a_payload_that_is_not_json_names_the_row(tmp_path):
 def test_a_timestamp_that_is_not_iso_names_the_row(tmp_path):
     db = _db(tmp_path, [{"event_type": _STARTED, "timestamp": "yesterday"}])
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(MalformedEventRow) as excinfo:
         read_runs_db(db, events_of_any_type())
 
     assert "events row 1:" in str(excinfo.value)

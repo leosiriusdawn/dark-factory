@@ -8,8 +8,10 @@ limit rules have one home:
   retired types included.
 
 A row whose data is not a JSON object, or whose timestamp
-``datetime.fromisoformat`` cannot parse, raises ValueError naming
-``events row <id>`` (INV-2); a decode error propagates (C5 D4).
+``datetime.fromisoformat`` cannot parse, raises :class:`MalformedEventRow`
+naming ``events row <id>`` (INV-2); a decode error propagates (C5 D4), and a
+consumer can catch exactly that case, as with
+shared/src/shared/runs_read/scheduler.py::MalformedSchedulerStateRow.
 
 Stdlib-only, plus shared.run_events for the vocabulary.
 """
@@ -33,6 +35,10 @@ from shared.runs_read.query import (
 
 _EVENT_TYPE_VALUES = frozenset(member.value for member in EventType)
 _COLUMNS = "id, timestamp, run_id, task_id, event_type, phase, data"
+
+
+class MalformedEventRow(ValueError):
+    """An events row whose data or timestamp cannot be decoded; the message names the row."""
 
 
 @dataclass(frozen=True)
@@ -62,7 +68,7 @@ def _timestamp(row_id: int, raw: str) -> datetime:
     try:
         return datetime.fromisoformat(raw)
     except (TypeError, ValueError) as exc:
-        raise ValueError(
+        raise MalformedEventRow(
             f"events row {row_id}: timestamp {raw!r} is not ISO-8601"
         ) from exc
 
@@ -71,9 +77,9 @@ def _payload(row_id: int, raw: str | None) -> Mapping[str, object]:
     try:
         parsed = json.loads(raw) if raw else {}
     except ValueError as exc:
-        raise ValueError(f"events row {row_id}: data is not JSON ({exc})") from exc
+        raise MalformedEventRow(f"events row {row_id}: data is not JSON ({exc})") from exc
     if not isinstance(parsed, dict):
-        raise ValueError(
+        raise MalformedEventRow(
             f"events row {row_id}: data is a JSON {type(parsed).__name__}, "
             "but the producer writes only objects"
         )
