@@ -88,11 +88,12 @@ from shared.task_statuses import TaskStatus
 from shared.task_transitions import ActorClass, is_legal_transition, outcome_allows_status
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import _FAMILY_TOOL_PREFIXES, ROLES, AgentRole
+from orchestrator.agents.roles import _FAMILY_TOOL_PREFIXES, LEAF_OWNER, ROLES, AgentRole
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig, TrialArms
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.module_charter import derive_modules
 from orchestrator.requeue_cause import RequeueCause
@@ -672,6 +673,76 @@ def _drive_simple_task_into_lock_conflict(
         simple_widens=True, conflict=conflict,
     )
     return workflow, scheduler
+
+
+def _leaf_owner_plan(files: list[str]) -> dict:
+    return {
+        **PLAN, '_schema_version': 1, 'files': files,
+        'steps': [{**step, 'status': 'done', 'commit': 'abc123'} for step in PLAN['steps']],
+    }
+
+
+def _wire_leaf_owner_run(
+    config: OrchestratorConfig,
+    git_ops: GitOps,
+    task_assignment: TaskAssignment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    leaf_plan_files: list[str] | None,
+    trial_arms: TrialArms = TrialArms.OFF,
+    task_id: str | None = None,
+    declare: bool = True,
+) -> tuple[TaskWorkflow, FakeScheduler, AgentStub, list[str], AsyncMock]:
+    """Wire a real run() for a task declaring ``execution_path: leaf_owner``.
+
+    The LEAF_OWNER session is recognised by its system prompt. With
+    *leaf_plan_files* it completes a plan over those files with every step
+    done; with None it writes nothing and gives up. Any architect that runs
+    widens into a lock conflict, as in :func:`_wire_simple_task_run`.
+    Returns the workflow, scheduler, stub, the ordered ``order`` log of
+    emitted event types and agent calls, and the verify mock.
+    """
+    stub = _WideningArchitectStub()
+    task_id = task_id or task_assignment.task_id
+    metadata = dict(task_assignment.task['metadata'])
+    if declare:
+        metadata['execution_path'] = 'leaf_owner'
+    assignment = replace(
+        task_assignment, task_id=task_id,
+        task={**task_assignment.task, 'id': task_id, 'metadata': metadata},
+    )
+    config = config.model_copy(update={'leaf_owner_path': LeafOwnerPathConfig(trial_arms=trial_arms)})
+    workflow, scheduler = _build_workflow(config, git_ops, assignment, stub)
+    scheduler.blast_radius_result = BlastRadiusResult(applied=False)
+    order: list[str] = []
+    event_store = MagicMock()
+    event_store.emit.side_effect = lambda event_type, *a, **kw: order.append(str(event_type))
+    workflow.event_store = event_store
+
+    async def _invoke(**kwargs: Any) -> AgentResult:
+        order.append('agent')
+        if kwargs['system_prompt'] != LEAF_OWNER.system_prompt:
+            return await stub.invoke_agent(**kwargs)
+        stub.calls.append('leaf_owner')
+        if leaf_plan_files is not None:
+            plan_path = agent_side_artifacts(kwargs['cwd']).artifact_path('plan.json')
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text(json.dumps(_leaf_owner_plan(leaf_plan_files), indent=2) + '\n')
+        return AgentResult(success=True, output='Leaf owned', cost_usd=3.0)
+
+    verify = AsyncMock(return_value=VerifyResult(
+        passed=True, test_output='OK', lint_output='', type_output='', summary='All checks passed',
+    ))
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', _invoke)
+    monkeypatch.setattr('orchestrator.workflow.run_scoped_verification', verify)
+    return workflow, scheduler, stub, order, verify
+
+
+def _path_selections(event_store: MagicMock) -> list[dict]:
+    return [
+        c.kwargs['data'] for c in event_store.emit.call_args_list
+        if c.args and c.args[0] == EventType.execution_path_selected
+    ]
 
 
 @pytest.mark.asyncio
@@ -2296,3 +2367,82 @@ class TestCapabilityWiringImportAssert:
             f"Expected no 'plan-tools' server wired (role.mcp_families=frozenset()) "
             f'but found one in mcp_config={mcp_config!r}.'
         )
+
+
+@pytest.mark.asyncio
+class TestLeafOwnerDispatch:
+    """The leaf-owner path through the public run() seam (task 5372)."""
+
+    async def test_a_leaf_owner_that_writes_no_plan_falls_through_to_the_architect(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=None,
+        )
+
+        report = await workflow.run()
+
+        assert stub.calls[:2] == ['leaf_owner', 'architect']
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.detail.startswith('Plan expansion blocked')
+
+    async def test_a_completed_leaf_owner_plan_skips_the_architect_and_reaches_verify(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=['lib.py'],
+        )
+
+        await workflow.run()
+
+        assert stub.calls[0] == 'leaf_owner'
+        assert 'architect' not in stub.calls
+        verify.assert_awaited()
+
+    async def test_the_odd_id_control_arm_runs_the_full_pipeline(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=['lib.py'],
+            trial_arms=TrialArms.TASK_ID_PARITY, task_id='43',
+        )
+
+        await workflow.run()
+
+        assert stub.calls[0] == 'architect'
+        assert 'leaf_owner' not in stub.calls
+        assert [(d['path'], d['reason'], d['trial_arm']) for d in _path_selections(workflow.event_store)] == [
+            ('pipeline', 'trial_control', 'pipeline'),
+        ]
+
+    async def test_one_selection_event_precedes_the_first_agent_call(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, _stub, order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=None,
+        )
+
+        await workflow.run()
+
+        assert _path_selections(workflow.event_store) == [{
+            'path': 'leaf_owner', 'reason': 'declared', 'trial_arm': None,
+            'declared_execution_path': 'leaf_owner',
+            'declared_files': task_assignment.task['metadata']['files'],
+        }]
+        assert order.index(str(EventType.execution_path_selected)) < order.index('agent')
+
+    async def test_an_undeclared_task_records_the_pipeline(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=None, declare=False,
+        )
+
+        await workflow.run()
+
+        assert stub.calls[0] == 'architect'
+        assert _path_selections(workflow.event_store) == [{
+            'path': 'pipeline', 'reason': 'undeclared', 'trial_arm': None,
+            'declared_execution_path': None,
+            'declared_files': task_assignment.task['metadata']['files'],
+        }]
