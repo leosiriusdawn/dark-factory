@@ -405,16 +405,6 @@ def _parse_lifecycle(data: Mapping[str, object]) -> tuple[PlanLifecycle, frozens
     return PlanLifecycle(**fields), frozenset(malformed)
 
 
-def plan_base_commit(plan: Mapping[str, object]) -> str | None:
-    """The main SHA *plan* was last validated against (plans/task-meta-task-keying-prd.md §M2); None when unstamped or malformed."""
-    return _parse_lifecycle(plan)[0].base_commit
-
-
-def plan_task_text_fp(plan: Mapping[str, object]) -> str | None:
-    """The task-text fingerprint *plan* was authored against; None when unstamped or malformed."""
-    return _parse_lifecycle(plan)[0].task_text_fp
-
-
 def _frozen(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({key: _frozen(item) for key, item in value.items()})
@@ -2137,6 +2127,35 @@ class TaskArtifacts:
                 session_id=session_id, at=now, task_text_fp=task_text_fp, base_commit=base_commit,
             )
             return self.write_plan_model(stamped, mutex_held=True)
+
+    def confirm_injected_plan(self) -> Plan:
+        """Confirm a PARTIAL plan.json as INJECTED, and return the confirmed Plan.
+
+        The single INJECTED confirmer: a plan the orchestrator handed in
+        rather than one an architect confirmed (plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3).
+        A plan that is already confirmed is returned unwritten, so its
+        confirmer and every byte on disk stay as they were.
+
+        Raises:
+            ValueError: if plan.json is missing or does not contain a 'steps' list.
+        """
+        with self.plan_mutex():
+            plan = self.read_plan_model()
+            if plan is None or not plan.steps:
+                raise ValueError(
+                    'confirm_injected_plan called before plan.json contains a valid plan '
+                    '(missing or empty steps). '
+                    'Ensure a complete plan is written before confirming it.'
+                )
+            if plan.state is not PlanState.PARTIAL:
+                return plan
+            confirmed = plan.confirmed(at=datetime.now(UTC).isoformat(), by=PlanConfirmation.INJECTED)
+            logger.info(
+                'confirm_injected_plan: confirmed the %s plan of task %r as %s (lifecycle markers present: %s)',
+                plan.state.value, plan.body.get('task_id'), PlanConfirmation.INJECTED.value,
+                list(plan.lifecycle.markers_present()),
+            )
+            return self.write_plan_model(confirmed, mutex_held=True)
 
     def validate_plan_owner(self, session_id: str) -> bool:
         """Return True if *session_id* owns plan.json.

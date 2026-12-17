@@ -130,8 +130,6 @@ from orchestrator.artifacts import (
     ZeroOutputEvidencePhase,
     iteration_entry_written_by_orchestrator,
     meta_root_for_worktree,
-    plan_base_commit,
-    plan_task_text_fp,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
@@ -6541,12 +6539,13 @@ class TaskWorkflow:
             existing_plan
             and existing_plan.get('steps')
             and existing_plan.get('_session_id')
-            and (revalidation_base := await self._revalidation_base(existing_plan))
+            and (revalidation_base := await self._revalidation_base(Plan.from_json(existing_plan)))
         ):
             # Done-step commits a rebase orphaned are remapped before either
             # the skip or the architect trusts them (task 4032).
             existing_plan = await self._reconciled_plan()
             before_plan = existing_plan
+            reconciled = Plan.from_json(existing_plan)
             current_main = await self.git_ops.get_main_sha()
             revalidation_changed_files = await self.git_ops.get_changed_files(
                 revalidation_base, current_main,
@@ -6559,7 +6558,7 @@ class TaskWorkflow:
                 self.task_id, revalidation_base[:12],
                 len(revalidation_changed_files), len(overlap),
             )
-            text_drift = self._check_plan_text_drift(existing_plan)
+            text_drift = self._check_plan_text_drift(reconciled)
 
             # ── Lever B: revalidation skip ────────────────────────────
             # When main has gained no changes that touch the plan's files,
@@ -6571,10 +6570,10 @@ class TaskWorkflow:
                 self.config.revalidation_skip_enabled
                 and not overlap
                 and text_drift is None
-                and await self._can_skip_revalidation(existing_plan)
+                and await self._can_skip_revalidation(reconciled)
             ):
                 skipped = await self._apply_revalidation_skip(
-                    existing_plan, current_main,
+                    reconciled, current_main,
                 )
                 if skipped is not None:
                     return skipped
@@ -7120,12 +7119,12 @@ class TaskWorkflow:
     def _current_task_text_fp(self) -> str:
         return task_text_fingerprint(self.task.get('description'), self.task.get('details'))
 
-    def _check_plan_text_drift(self, plan: dict) -> TaskTextDrift | None:
+    def _check_plan_text_drift(self, plan: Plan) -> TaskTextDrift | None:
         """The plan's task-text drift, or None when current or the gate is off; a drift is emitted."""
         if not self.config.plan_text_fp_gate_enabled:
             return None
         current_fp = self._current_task_text_fp()
-        plan_fp = plan_task_text_fp(plan)
+        plan_fp = plan.lifecycle.task_text_fp
         drift = task_text_drift(plan_fp, current_fp)
         if drift is TaskTextDrift.CURRENT:
             return None
@@ -7140,7 +7139,7 @@ class TaskWorkflow:
                     'drift': drift.value,
                     'plan_text_fp': plan_fp,
                     'task_text_fp': current_fp,
-                    'plan_session_id': str(plan.get('_session_id') or ''),
+                    'plan_session_id': plan.lifecycle.session_id or '',
                 },
             )
         return drift
@@ -7218,7 +7217,8 @@ class TaskWorkflow:
 
     def _stamped_task_text_fp(self) -> str | None:
         assert self.artifacts is not None
-        return plan_task_text_fp(self.artifacts.read_plan())
+        plan = self.artifacts.read_plan_model()
+        return plan.lifecycle.task_text_fp if plan is not None else None
 
     async def _stamp_authored_plan(self) -> None:
         """Provenance-stamp a plan just authored against ``self.task`` and the dispatch base, and mirror its text fingerprint."""
@@ -7245,9 +7245,9 @@ class TaskWorkflow:
             logger.warning('Task %s: plan_text_fp mirror write failed: %s', self.task_id, exc)
         self._mutable_task_metadata().update(mirror)
 
-    async def _revalidation_base(self, plan: dict) -> str | None:
+    async def _revalidation_base(self, plan: Plan) -> str | None:
         """The main SHA *plan* was last validated against, corroborated on main's history, else the prior dispatch's fork point (PRD task-meta-task-keying §M2)."""
-        stamped = plan_base_commit(plan)
+        stamped = plan.lifecycle.base_commit
         if stamped is None:
             return self._old_plan_base
         on_main = await self.git_ops.is_ancestor_checked(stamped, self.config.git.main_branch)
@@ -7267,7 +7267,7 @@ class TaskWorkflow:
             )
         return self._old_plan_base
 
-    async def _can_skip_revalidation(self, plan: dict) -> bool:
+    async def _can_skip_revalidation(self, plan: Plan) -> bool:
         """Lever B pre-flight checks for the revalidation skip.
 
         All checks must pass for the optimisation to apply. Conservative —
@@ -7277,17 +7277,17 @@ class TaskWorkflow:
         assert self.worktree is not None
         # Schema version must match — bumped schemas mean the architect
         # may need to refresh fields the orchestrator can't synthesise.
-        if plan.get('_schema_version') != PLAN_SCHEMA_VERSION:
+        if plan.lifecycle.schema_version != PLAN_SCHEMA_VERSION:
             logger.info(
                 'Task %s: revalidation skip declined — schema mismatch '
                 '(plan=%r, current=%r)',
                 self.task_id,
-                plan.get('_schema_version'),
+                plan.lifecycle.schema_version,
                 PLAN_SCHEMA_VERSION,
             )
             return False
         # Every plan file must still exist in the worktree.
-        for f in plan.get('files', []):
+        for f in plan.body.get('files', ()):
             if not (self.worktree / f).exists():
                 logger.info(
                     'Task %s: revalidation skip declined — plan file %r '
@@ -7296,7 +7296,7 @@ class TaskWorkflow:
                 )
                 return False
         # Plan provenance age bound.
-        created_at = plan.get('_created_at') or plan.get('_revalidated_at')
+        created_at = plan.lifecycle.created_at or plan.lifecycle.revalidated_at
         if created_at:
             try:
                 stamped = datetime.fromisoformat(str(created_at))
@@ -7333,7 +7333,7 @@ class TaskWorkflow:
                 self.task_id,
             )
             return False
-        if self._retired_reviews_since(plan_confirmed_at(plan)):
+        if self._retired_reviews_since(plan_confirmed_at(plan.to_json())):
             logger.info(
                 'Task %s: revalidation skip declined — review rounds retired '
                 'by a quarantine await the architect',
@@ -7368,7 +7368,7 @@ class TaskWorkflow:
         return replace(review, suggestions=tuple(in_scope))
 
     async def _apply_revalidation_skip(
-        self, plan: dict, current_main: str,
+        self, plan: Plan, current_main: str,
     ) -> WorkflowOutcome | None:
         """Lever B side-effect path. Returns PLANNED on success, or None to
         signal the caller should fall through to the architect path."""
@@ -7389,7 +7389,7 @@ class TaskWorkflow:
         # to expand the lock. Denial means a sibling task holds an
         # overlapping module — fall through to the architect path which
         # already handles the requeue case.
-        plan_files = plan.get('files', [])
+        plan_files = list(plan.body.get('files', ()))
         if not (scope := await self._reconcile_plan_scope(plan_files)).applied:
             logger.info(
                 'Task %s: revalidation skip declined — blast-radius '
@@ -7435,7 +7435,7 @@ class TaskWorkflow:
                 phase='plan',
                 data={
                     'reason': 'revalidation_skipped_no_overlap',
-                    'plan_session_id': str(plan.get('_session_id') or ''),
+                    'plan_session_id': plan.lifecycle.session_id or '',
                     'plan_files': plan_files,
                     'main_sha': current_main,
                 },
@@ -10667,7 +10667,8 @@ class TaskWorkflow:
             )
             stamped_fp = self._stamped_task_text_fp()
             assert self.artifacts is not None
-            stamped_base = plan_base_commit(self.artifacts.read_plan())
+            stamped_plan = self.artifacts.read_plan_model()
+            stamped_base = stamped_plan.lifecycle.base_commit if stamped_plan is not None else None
             await self._replan(reviews)
             # Re-stamp provenance — architect may have overwritten plan.json.
             # A review replan is not a validation against main: restore the
@@ -18820,9 +18821,8 @@ class TaskWorkflow:
         foreign_session = ''
         if self.artifacts is not None:
             try:
-                plan_path = self.artifacts.artifact_path('plan.json')
-                data = json.loads(plan_path.read_text())
-                foreign_session = data.get('_session_id') or ''
+                on_disk = self.artifacts.peek_plan_model()
+                foreign_session = (on_disk.lifecycle.session_id if on_disk is not None else None) or ''
             except Exception:
                 pass
 
