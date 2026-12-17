@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol
 
@@ -55,7 +56,7 @@ from shared.secret_env import (
 )
 from shared.sysprompt_digest import sysprompt_sha
 from shared.transcript import SCHEMA_OUTPUT_TOOL, assistant_turn_count
-from shared.usage_gate import UsageGate
+from shared.usage_gate import AccountVerdict, Decision, UsageGate
 from shared.vllm_bridge_route import bridge_upstream
 from shared.wait_ledger import SpanKind, waiting
 from shared.watchdog_bounds import (
@@ -608,6 +609,187 @@ async def _save_attempt_row(
         )
     except Exception:
         logger.warning('Failed to save invocation cost', exc_info=True)
+
+
+# ── The retry decision table (S20 C7) ───────────────────────────────────────
+#
+# invoke_with_cap_retry is an executor over `decide`: each attempt's one
+# Decision (from the slot's observe, or the ungated classification), the facts
+# the executor measured about the attempt, and the caller's policy map to ONE
+# Step. decide is pure: it reads no clock and touches no gate, so every row is
+# testable as a table (shared/tests/test_cap_retry_decision_table.py).
+
+
+@dataclass(frozen=True)
+class RetryClock:
+    """The two clocks the retry loop reads: ``monotonic`` for patience, ``sleep`` for waits.
+
+    :meth:`system` looks both up when it is called, so a test that patches
+    ``asyncio.sleep`` or ``time.monotonic`` is still honoured by a default clock.
+    """
+
+    monotonic: Callable[[], float]
+    sleep: Callable[[float], Awaitable[None]]
+
+    @classmethod
+    def system(cls) -> RetryClock:
+        return cls(monotonic=time.monotonic, sleep=asyncio.sleep)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RetryPolicy:
+    """The caller's retry policy, fixed for one ``invoke_with_cap_retry`` call."""
+
+    resume_on_cap_hit: bool
+    cap_wait_sanity_secs: float | None
+    max_cap_retries: int | None
+    num_accounts: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class AttemptFacts:
+    """What the executor measured about one dispatched attempt.
+
+    ``leases_account`` is ``_spends_leased_account``'s verdict for the call;
+    ``armed`` is whether this attempt ran a resume; ``cap_hits`` counts the cap
+    hits before it; ``elapsed_secs`` is measured from call start and
+    ``observed_at`` is the wall-clock time a backend's reset is compared with.
+    """
+
+    result: AgentResult
+    backend: str
+    gated: bool
+    leases_account: bool
+    armed: bool
+    cli_rejections_used: int
+    cap_hits: int
+    elapsed_secs: float
+    observed_at: datetime
+
+
+class FreshReason(StrEnum):
+    """Why a retry starts fresh; the executor's side effects key on it."""
+
+    AUTH_FAILOVER = 'auth_failover'
+    CLI_REJECTION = 'cli_rejection'
+    WEDGED_RESUME = 'wedged_resume'
+    RESUME_REJECTED = 'resume_rejected'
+
+
+class Then(StrEnum):
+    """What a cap wait re-dispatches once it is over."""
+
+    FRESH = 'fresh'
+    RESUME_IF_ELIGIBLE = 'resume_if_eligible'
+
+
+@dataclass(frozen=True)
+class Return:
+    """Return this attempt's result to the caller."""
+
+
+@dataclass(frozen=True)
+class RetryFresh:
+    """Re-dispatch now, fresh, for *reason*."""
+
+    reason: FreshReason
+
+
+@dataclass(frozen=True)
+class Wait:
+    """Wait *seconds* out, carry *cap_hits* forward, then re-dispatch per *then*."""
+
+    seconds: float
+    then: Then
+    cap_hits: int
+
+
+@dataclass(frozen=True)
+class GiveUp:
+    """The caller's cap patience is spent; *why* names the bound."""
+
+    why: str
+    cap_hits: int
+    elapsed_secs: float
+
+
+Step = Return | RetryFresh | Wait | GiveUp
+
+
+def _pool_cooldown_secs(hits: int, num_accounts: int) -> float:
+    """The pool cooldown after *hits* consecutive cap hits: doubles per full cycle, capped.
+
+    The doublings are clamped well past the cap, so a huge hit count cannot
+    overflow the float conversion.
+    """
+    full_cycles = min((hits - 1) // max(num_accounts, 1), 32)
+    return min(_CAP_HIT_COOLDOWN_SECS * 2**full_cycles, _MAX_CAP_COOLDOWN_SECS)
+
+
+def _patience_spent(hits: int, elapsed: float, policy: RetryPolicy) -> str | None:
+    """The spent bound, named, or None: the count bound first, then the wall clock."""
+    if policy.max_cap_retries is not None and hits >= policy.max_cap_retries:
+        return f'max cap-retries bound ({policy.max_cap_retries}) reached after {hits} retries'
+    if policy.cap_wait_sanity_secs is not None and elapsed > policy.cap_wait_sanity_secs:
+        return (
+            f'cap-wait sanity bound exceeded after {elapsed:.1f}s '
+            f'({hits} retries, {policy.num_accounts} account(s))'
+        )
+    return None
+
+
+def _wait_or_give_up(seconds: float, then: Then, hits: int, attempt: AttemptFacts, policy: RetryPolicy) -> Step:
+    why = _patience_spent(hits, attempt.elapsed_secs, policy)
+    if why is not None:
+        return GiveUp(why=why, cap_hits=hits, elapsed_secs=attempt.elapsed_secs)
+    return Wait(seconds=seconds, then=then, cap_hits=hits)
+
+
+def decide(decision: Decision, attempt: AttemptFacts, policy: RetryPolicy) -> Step:
+    """The one Step for one attempt; the first matching row wins (S20 C7)."""
+    outcome, verdict, result = decision.outcome, decision.verdict, attempt.result
+    # M: a required MCP server failed to connect; the caller owns resuming the session.
+    if result.failed_mcp_servers:
+        return Return()
+    # 0: a 401/403 on a call that spent no pool account rejects another credential.
+    if isinstance(outcome, AuthFailed) and not attempt.leases_account:
+        return Return()
+    # 1: the leased account's credential was rejected; fail over.
+    if verdict is AccountVerdict.AUTH_FAILED:
+        return RetryFresh(FreshReason.AUTH_FAILOVER)
+    # 2: a missing model fails the same way on every account.
+    if isinstance(outcome, ModelNotFound):
+        return Return()
+    # 3: the CLI rejected the call before any model turn; one free fresh retry.
+    if (
+        is_cli_invocation_rejected(result)
+        and attempt.cli_rejections_used < _MAX_CLI_INPUT_REJECTED_RETRIES
+    ):
+        return RetryFresh(FreshReason.CLI_REJECTION)
+    # 4: a resume that wedged with no output; re-resuming it repeats the hang.
+    if isinstance(outcome, ZeroOutputWedge) and attempt.armed:
+        return RetryFresh(FreshReason.WEDGED_RESUME)
+    # 5: a backend's own cap on a call that spends no pool account; wait its window.
+    if attempt.gated and isinstance(outcome, CapHit) and not attempt.leases_account:
+        hits = attempt.cap_hits + 1
+        seconds = _backend_window_wait_secs(outcome.resets_at, hits, attempt.observed_at)
+        return _wait_or_give_up(seconds, Then.FRESH, hits, attempt, policy)
+    # 6: the leased account is capped; cool down, then resume if eligible.
+    if verdict is AccountVerdict.CAPPED:
+        hits = attempt.cap_hits + 1
+        seconds = _pool_cooldown_secs(hits, policy.num_accounts)
+        return _wait_or_give_up(seconds, Then.RESUME_IF_ELIGIBLE, hits, attempt, policy)
+    # 7: a provider 5xx is not account-scoped; failing over adds load.
+    if isinstance(outcome, ServerError):
+        return Return()
+    # 8: a resume that timed out having made progress; the caller re-resumes it.
+    if attempt.armed and is_timed_out_with_progress(result):
+        return Return()
+    # 9: the CLI refused the armed resume before any model turn; nothing to keep.
+    if attempt.armed and is_resume_rejected(result):
+        return RetryFresh(FreshReason.RESUME_REJECTED)
+    # 10: served, an unattributed cap, a near-cap failure, anything else.
+    return Return()
 
 
 async def invoke_with_cap_retry(
