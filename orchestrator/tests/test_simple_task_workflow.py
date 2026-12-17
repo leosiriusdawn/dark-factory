@@ -987,7 +987,7 @@ async def test_committed_branch_work_reaches_the_leaf_owner_briefing(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_a_failing_committed_work_probe_degrades_to_none(tmp_path: Path):
+async def test_a_failing_committed_work_probe_degrades_to_no_commits(tmp_path: Path):
     f = _leaf(tmp_path, plan_to_write=_good_plan())
     f.detect_committed_work.side_effect = RuntimeError('committed-work probe failed')
 
