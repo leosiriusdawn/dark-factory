@@ -832,9 +832,22 @@ _RESULT_INVARIANTS = (
 construction and named in the ``ValueError`` that refuses a violation."""
 
 
+@dataclass(frozen=True)
+class _CoderDeferral:
+    """A capped coding batch that deferred the night, and the CODER_DEFERRED
+    alarm its pass may owe. ``clears_at`` is the instant the pool promised
+    the refusal lifts (``coder.RunResult.clears_at``), ``None`` when it named
+    none; :func:`_report_deferral` decides from it whether the alarm posts."""
+
+    summary: str
+    detail: str
+    clears_at: datetime | None
+
+
 @dataclass(frozen=True, kw_only=True)
 class _NightEnd:
-    """What a pass's stages established by the time the night ended."""
+    """What a pass's stages established by the time the night ended.
+    ``deferral`` is set iff the night was DEFERRED."""
 
     outcome: trickle_state.RunOutcome
     reason: str | None = None
@@ -844,6 +857,14 @@ class _NightEnd:
     rollback: unlanded.Rollback | None = None
     census: _CensusStep | None = None
     ledger: _LedgerWrite = _LedgerWrite(written=0, failed=0, error=None)
+    deferral: _CoderDeferral | None = None
+
+    def __post_init__(self) -> None:
+        if (self.deferral is not None) != (self.outcome is trickle_state.RunOutcome.DEFERRED):
+            raise ValueError(
+                f'_NightEnd invariant deferral-iff-deferred violated: '
+                f'outcome={self.outcome.value} deferral={self.deferral!r}'
+            )
 
 
 class _CensusStep(NamedTuple):
@@ -1064,12 +1085,17 @@ def _record_trickle_progress(
     Any other pass is folded once over the recorded predecessor; the
     barren-streak and completion-error-streak alarms are decided on that fold
     and raised BEFORE the same fold is written, and the record carries
-    whether each landed. Only a finished pass owes retries, taken from the
-    state it recorded.
+    whether each landed. A deferred pass of either kind decides its
+    CODER_DEFERRED alarm from that same recorded predecessor, before the
+    write (:func:`_report_deferral`). Only a finished pass owes retries,
+    taken from the state it recorded.
     """
     recorded_at = now if now is not None else datetime.now(UTC)
     retry_due: tuple[date, ...] = ()
     with _best_effort_recording(cfg.project_id, target_date):
+        prior = trickle_state.read_prior(cfg.project_id)
+        if end.deferral is not None:
+            _report_deferral(end.deferral, prior, at=recorded_at, raise_alarm=raise_alarm)
         if pass_kind is PassKind.RETRY:
             _record_retry(
                 cfg.project_id, target_date, end.outcome,
@@ -1082,10 +1108,9 @@ def _record_trickle_progress(
             applied=end.applied, commit_made=end.commit_made,
             census=end.census.observation if end.census is not None else None,
             recorded_at=recorded_at, pass_kind=pass_kind,
+            deferral_clears_at=end.deferral.clears_at if end.deferral is not None else None,
         )
-        night = trickle_state.fold_night(
-            trickle_state.read_prior(cfg.project_id), cfg.project_id, run
-        )
+        night = trickle_state.fold_night(prior, cfg.project_id, run)
         streak_landed = trickle_state.barren_escalation_due(night, max_barren_runs) and (
             _escalate_barren_streak(
                 cfg, night.state, target_date,
@@ -1106,6 +1131,34 @@ def _record_trickle_progress(
         if _finished_of(end.outcome):
             retry_due = trickle_state.due_retries(recorded, today=recorded_at.date())
     return retry_due
+
+
+def _report_deferral(
+    deferral: _CoderDeferral,
+    prior: trickle_state.TrickleState | None,
+    *,
+    at: datetime,
+    raise_alarm: _RaiseAlarm,
+) -> None:
+    """Raise the CODER_DEFERRED alarm iff :func:`trickle_state.deferral_escalation_due`
+    holds over *prior*, the record this pass folds over; otherwise journal the
+    deferral at WARNING as the self-clearing weather it is (task 14287).
+
+    Not posting is the point: the info-L0 router converts every trickle
+    note into a project task. A deferral whose streak outlived its promised
+    release posts with a summary naming that release."""
+    if trickle_state.deferral_escalation_due(prior, clears_at=deferral.clears_at, at=at):
+        standing = trickle_state.standing_deferral_release(prior)
+        summary = (
+            deferral.summary if deferral.clears_at is None or standing is None
+            else f"{deferral.summary}, past the pool's promised release {standing.isoformat()}"
+        )
+        raise_alarm(AlarmKind.CODER_DEFERRED, summary, deferral.detail)
+        return
+    logger.warning(
+        '%s -- %s; not escalated: the pool promised this deferral clears by itself at %s',
+        deferral.summary, deferral.detail, trickle_state.isoformat_or_none(deferral.clears_at),
+    )
 
 
 def _record_unloaded_night(
@@ -1185,6 +1238,7 @@ def _night_run(
     census: trickle_state.CensusObservation | None,
     recorded_at: datetime,
     pass_kind: PassKind,
+    deferral_clears_at: datetime | None = None,
 ) -> trickle_state.NightRun:
     return trickle_state.NightRun(
         target_date=target_date,
@@ -1197,6 +1251,7 @@ def _night_run(
         budget_suppressed=_budget_suppressed(sample),
         capped=_capped_of(outcome),
         scheduled=pass_kind is PassKind.SCHEDULED,
+        deferral_clears_at=deferral_clears_at,
     )
 
 
@@ -1685,8 +1740,10 @@ def _code_stage(
     *,
     raise_alarm: _RaiseAlarm,
 ) -> coder.RunResult | _NightEnd:
-    """Code every digest. A capped batch defers the night (task 4736); a
-    storm (>50% failed) fails it loud. Either leaves the codebook untouched."""
+    """Code every digest. A capped batch defers the night (task 4736) and
+    carries its deferral, whose alarm the pass's recording decides
+    (:func:`_report_deferral`); a storm (>50% failed) fails it loud. Either
+    leaves the codebook untouched."""
     with _coding_invoker(cfg, invoke) as coding_invoke:
         run = coder.code_digests(
             digests, cb, project=cfg.project_id, model=cfg.models.trickle,
@@ -1697,9 +1754,9 @@ def _code_stage(
             f'legibility trickle coder DEFERRED: {run.capped}/{run.total} '
             f'digests found no pool account with headroom'
         )
-        raise_alarm(AlarmKind.CODER_DEFERRED, summary, _joined_failures(run.failures))
         return _NightEnd(
             outcome=trickle_state.RunOutcome.DEFERRED, reason=summary, coder_status=run.status,
+            deferral=_CoderDeferral(summary, _joined_failures(run.failures), run.clears_at),
         )
     if run.status == coder.CodingStatus.FAILURE:
         summary = f'legibility trickle coder storm: {run.failed}/{run.total} digests failed'
