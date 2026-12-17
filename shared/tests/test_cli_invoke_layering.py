@@ -514,6 +514,8 @@ def test_moved_name_patchers_are_exactly_the_allowlist() -> None:
     assert not failures, '\n'.join(failures)
 
 
+def test_import_and_patch_owners_agree() -> None:
+    """A path in both allow-lists is owned by the same leaf in each."""
     split = sorted(
         path for path in set(IMPORT_ALLOWLIST) & set(PATCH_ALLOWLIST)
         if IMPORT_ALLOWLIST[path] != PATCH_ALLOWLIST[path]
