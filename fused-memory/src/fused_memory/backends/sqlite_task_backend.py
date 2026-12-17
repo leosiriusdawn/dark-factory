@@ -4190,14 +4190,12 @@ class SqliteTaskBackend:
             if stamp is None:
                 return {'id': task_id, 'stamped': False, 'cancel_reason': stored[CANCEL_REASON_KEY]}
             fields = stamp.fields(stamped_at=stamped_at, stamped_by=stamped_by)
-            new_metadata = _merge_metadata(
-                row['metadata'], json.dumps(fields),
-                mode='merge',
-                project_root=project_root, tag=tag, task_id=tid,
-            )
+            # Merge onto the blob judged above, not the raw column: a second decode
+            # with other rules (an empty string reads as {} here but is corrupt to
+            # _merge_metadata) would answer an untyped error the refusal never names.
             await conn.execute(
                 'UPDATE tasks SET metadata = ?, updated_at = ? WHERE tag = ? AND id = ?',
-                (new_metadata, task_timestamp_now(), tag, tid),
+                (json.dumps({**stored, **fields}), task_timestamp_now(), tag, tid),
             )
         return {
             'id': task_id,
@@ -5019,11 +5017,6 @@ def _assert_passthrough_only_keys(
             raise refusal(task_id)
 
 
-_STATUS_CLEARABLE_KEYS: frozenset[str] = (
-    frozenset({'deferral', CANCEL_REASON_KEY}) | GATE_EPISODE_STAMP_KEYS
-)
-
-
 def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:
     """*blob_json* with *keys* removed; returned unchanged when it is not a JSON object."""
     if not keys:
@@ -5057,6 +5050,9 @@ callers that carry the whole blob keep working.
 
 STATUS_OWNED_METADATA_KEYS: frozenset[str] = frozenset(_STATUS_OWNED_REFUSALS)
 """The key names of :data:`_STATUS_OWNED_REFUSALS`, for callers outside this backend."""
+
+_STATUS_CLEARABLE_KEYS: frozenset[str] = STATUS_OWNED_METADATA_KEYS | GATE_EPISODE_STAMP_KEYS
+"""Keys a status exit may clear: every status-owned key, plus the gate episode stamps."""
 
 
 def _key_slice(blob: dict | None, key: str) -> object:

@@ -242,6 +242,7 @@ async def test_submit_task_refuses_a_caller_cancel_reason(
 # --- the guarded migration seam: stamp_legacy_cancel_reason ---------------------------
 
 _MIGRATION = 'migrate-cancel-reasons'
+_EVENT_PEEK = 1000
 
 
 async def _stamp(stack: Stack, task_id: str) -> dict[str, Any]:
@@ -274,6 +275,7 @@ async def test_the_seam_stamps_a_legacy_record_and_moves_free_text_aside(stack: 
     assert record.kind == CancelReasonKind.LEGACY
     assert record.legacy_keys == ('x_cancel_reason', 'x_subsumed_by')
     assert record.stamped_by == _MIGRATION
+    assert result['moved'] == {'x_cancel_reason': 'subsumed by #8949'}
     metadata = await _metadata(stack, task_id)
     assert metadata['x_cancel_reason'] == 'subsumed by #8949'
     assert metadata['cancel_reason'] == result['cancel_reason']
@@ -311,6 +313,44 @@ async def test_the_seam_refuses_unreadable_metadata(stack: Stack) -> None:
     result = await _stamp(stack, task_id)
 
     _assert_refused(result, task_id, 'metadata_unreadable')
+
+
+@pytest.mark.asyncio
+async def test_the_seam_stamps_a_row_whose_metadata_column_is_empty(stack: Stack) -> None:
+    # The seam judges the row on the blob it decodes and writes from that same blob, so an
+    # empty column (which reads as {}) is stamped, never answered with an untyped corrupt-blob error.
+    task_id = await stack.seed('cancelled', 'empty column')
+    write_task_out_of_band(stack.root, task_id, metadata='')
+
+    result = await _stamp(stack, task_id)
+
+    assert result['success'] is True, result
+    assert result['stamped'] is True, result
+    assert parse_reason_record(result['cancel_reason']).legacy_keys == ()
+    assert await _metadata(stack, task_id) == {'cancel_reason': result['cancel_reason']}
+
+
+@pytest.mark.asyncio
+async def test_the_seam_emits_no_event(stack: Stack) -> None:
+    # The row's status does not change, so a stamp is not a task event: a migration run
+    # stamps hundreds of rows and must not flood reconciliation.
+    task_id = await _pre_gate_cancelled(stack)
+    before = await stack.event_buffer.peek_buffered(stack.project_id, _EVENT_PEEK)
+
+    result = await _stamp(stack, task_id)
+
+    assert result['stamped'] is True, result
+    after = await stack.event_buffer.peek_buffered(stack.project_id, _EVENT_PEEK)
+    assert [event.type for event in after] == [event.type for event in before]
+
+
+@pytest.mark.asyncio
+async def test_the_seam_answers_an_unknown_id_with_an_error(stack: Stack) -> None:
+    result = await _stamp(stack, '99999')
+
+    assert result['error_type'] == 'TaskmasterError', result
+    assert 'No tasks found for ID(s): 99999' in result['error'], result
+    assert 'stamped' not in result
 
 
 @pytest.mark.asyncio
