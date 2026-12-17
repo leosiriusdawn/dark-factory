@@ -5,12 +5,23 @@ over plain tmp directories. Each ``before_spawn`` makes ``agent-<n>`` and seeds
 it with kernel-format counter files, so a gate-cost test sees the real join
 (the runner's ``/bin/sh`` prefix writes the pid into a regular
 ``cgroup.procs`` file there) and the real reader, with no cgroupfs.
+
+``delegated_service_cgroup`` and ``DelegatedChildPlacement`` are the real
+side, for ``host``-class tests only: a transient ``systemd-run --user``
+service with ``Delegate=memory`` and ``DelegateSubgroup=holder`` (the PRD's
+measured ``delegate_probe2.sh`` layout), and a placement making its children
+there. Every refused step skips the test, naming the step.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import contextlib
+import subprocess
+import uuid
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+
+import pytest
 
 from shared.cgroup_placement import (
     AttemptResources,
@@ -111,4 +122,83 @@ class FakeCgroupPlacement:
             return self.after_returns  # type: ignore[return-value]
         reading = read_attempt_resources(placed.cgroup_dir, capture=CgroupCapture.EXIT)
         self.readings.append(reading)
+        return reading
+
+
+CGROUP_FS = Path('/sys/fs/cgroup')
+_SYSTEMD_CALL_TIMEOUT_SECS = 15
+
+
+def _systemd_step(step: str, argv: list[str]) -> str:
+    """Run one systemd call; skip the test naming *step* if it fails in any way."""
+    try:
+        done = subprocess.run(
+            argv, capture_output=True, text=True, timeout=_SYSTEMD_CALL_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.skip(f'{step} failed: {type(exc).__name__}: {exc}')
+    if done.returncode != 0:
+        pytest.skip(f'{step} exited {done.returncode}: {done.stderr.strip()!r}')
+    return done.stdout
+
+
+@contextlib.contextmanager
+def delegated_service_cgroup() -> Iterator[Path]:
+    """Yield the cgroup dir of a transient user service delegated the memory controller.
+
+    Skips (naming the step) when the host cannot start the unit, name its
+    cgroup, or enable ``+memory`` for its children: an agent shell under
+    Landlock is refused that write. The unit is stopped at exit.
+    """
+    unit = f'dftest10461-{uuid.uuid4().hex[:12]}'
+    started = False
+    try:
+        _systemd_step('systemd-run --user', [
+            'systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}',
+            '-p', 'Delegate=memory', '-p', 'DelegateSubgroup=holder',
+            '--', 'sleep', '300',
+        ])
+        started = True
+        control_group = _systemd_step('systemctl --user show ControlGroup', [
+            'systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', f'{unit}.service',
+        ]).strip()
+        if not control_group:
+            pytest.skip(f'systemctl --user show ControlGroup named no cgroup for {unit}')
+        service_dir = CGROUP_FS / control_group.lstrip('/')
+        try:
+            (service_dir / 'cgroup.subtree_control').write_text('+memory')
+        except OSError as exc:
+            pytest.skip(f'writing +memory to {service_dir}/cgroup.subtree_control failed: {exc}')
+        yield service_dir
+    finally:
+        if started:
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ['systemctl', '--user', 'stop', f'{unit}.service'],
+                    capture_output=True, timeout=_SYSTEMD_CALL_TIMEOUT_SECS,
+                )
+
+
+class DelegatedChildPlacement:
+    """A ``CgroupPlacement`` making ``agent-<n>`` children of a real delegated cgroup."""
+
+    def __init__(self, service_dir: Path) -> None:
+        self.service_dir = service_dir
+        self.placed: list[SpawnPlacement] = []
+
+    def before_spawn(self) -> SpawnPlacement:
+        child = self.service_dir / f'agent-{len(self.placed) + 1}'
+        try:
+            child.mkdir()
+        except OSError as exc:
+            pytest.skip(f'mkdir of {child} failed: {exc}')
+        placed = SpawnPlacement(cgroup_dir=child)
+        self.placed.append(placed)
+        return placed
+
+    def after_attempt(self, placed: SpawnPlacement) -> AttemptResources:
+        capture = CgroupCapture.LINGERING if joined_pids(placed.cgroup_dir) else CgroupCapture.EXIT
+        reading = read_attempt_resources(placed.cgroup_dir, capture=capture)
+        if capture is CgroupCapture.EXIT:
+            placed.cgroup_dir.rmdir()
         return reading
