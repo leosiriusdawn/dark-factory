@@ -756,9 +756,9 @@ and the verdict stands unrecorded.
   suite arms it.
 - **Floors.** Every reading must be at or above its floor, or the session
   stays on disk:
-  - tmpfs free space 4 GiB;
-  - `MemAvailable` 16 GiB;
-  - cgroup v2 memory headroom 8 GiB. That is the least, over the process's
+  - tmpfs free space 8 GiB;
+  - `MemAvailable` 32 GiB;
+  - cgroup v2 memory headroom 16 GiB. That is the least, over the process's
     cgroup and its ancestors, of the lower of `memory.max` and `memory.high`,
     minus `memory.current`. tmpfs pages are RAM charged to the leg's cgroup,
     so a small verify scope falls back rather than risk an OOM-killed leg.
