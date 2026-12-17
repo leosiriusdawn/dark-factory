@@ -95,7 +95,10 @@ def seeded_graphiti() -> MagicMock:
         for n in range(last_n)
     ])
     graphiti.get_episode_by_uuid = _answering(
-        lambda uuid, *, group_id: SimpleNamespace(content=f'body of {uuid} in {group_id}'),
+        lambda uuid, *, group_id: SimpleNamespace(
+            uuid=uuid, name=f'episode {uuid}', content=f'body of {uuid} in {group_id}',
+            created_at=None, source='text', group_id=group_id,
+        ),
     )
     graphiti.get_valid_edges_for_node = _answering(lambda uuid, *, group_id: [
         {'uuid': f'edge-of-{uuid}', 'fact': f'fact in {group_id}', 'name': 'RELATES_TO',
