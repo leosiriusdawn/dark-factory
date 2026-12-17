@@ -20,13 +20,12 @@ from pathlib import Path
 
 import pytest
 from collection_determinism import collected_node_ids, collection_divergence, serial_default_members
-from pytest_config_discovery import REPO_ROOT, discovered_pytest_configs
+from pytest_config_discovery import REPO_ROOT, ROOT_CONFIG_NAME, discovered_pytest_configs
 
 pytestmark = pytest.mark.whole_tree_guard
 
 # Measured: one collect-only of shared took 155 s at loadavg 250 on 32 cores.
 _COLLECTION_TIMEOUT_SECS = 1200
-_SPAWN_WAIT_SECS = _COLLECTION_TIMEOUT_SECS - 60
 
 _LISTING = (
     'tests/test_a.py::test_one\n'
@@ -96,7 +95,7 @@ class TestCollectionDivergence:
 class TestSerialDefaultMembers:
     def test_it_keeps_each_member_whose_addopts_apply_no_worker_count(self) -> None:
         configs = {
-            '.': {'addopts': "-m 'not large'"},
+            ROOT_CONFIG_NAME: {'addopts': "-m 'not large'"},
             'shared': {'addopts': "-m 'not large'"},
             'orchestrator': {'addopts': '-n 8 --dist loadgroup'},
             'escalation': {'addopts': '-n auto'},
@@ -108,7 +107,12 @@ class TestSerialDefaultMembers:
         assert list(serial_default_members(configs)) == ['shared', 'listed', 'bare']
 
     def test_the_root_is_never_a_member(self) -> None:
-        assert list(serial_default_members({'.': {}})) == []
+        assert list(serial_default_members({ROOT_CONFIG_NAME: {}})) == []
+
+    def test_an_addopts_that_will_not_tokenise_is_skipped_not_raised(self) -> None:
+        configs = {'broken': {'addopts': "-m 'not large"}, 'shared': {'addopts': "-m 'not large'"}}
+
+        assert list(serial_default_members(configs)) == ['shared']
 
 
 _SERIAL_DEFAULT_MEMBERS = list(serial_default_members(discovered_pytest_configs()))
@@ -138,7 +142,7 @@ def test_two_processes_collect_the_same_ordered_node_ids(member: str, tmp_path: 
     runs = [_collect(member, seed, tmp_path) for seed in ('1', '2')]
     try:
         for process, _stdout in runs:
-            process.wait(timeout=_SPAWN_WAIT_SECS)
+            process.wait()
     finally:
         for process, _stdout in runs:
             if process.poll() is None:

@@ -13,8 +13,8 @@ import shlex
 from collections.abc import Iterator, Mapping, Sequence
 
 from orchestrator.verify_cmd import applied_worker_count
+from pytest_config_discovery import ROOT_CONFIG_NAME
 
-_ROOT_CONFIG_NAME = '.'
 _END = '<end of list>'
 
 
@@ -58,18 +58,25 @@ def serial_default_members(configs: Mapping[str, Mapping[str, object]]) -> Itera
     """Each workspace member in *configs* whose ``addopts`` apply no xdist worker count.
 
     *configs* maps a member name to its ``[tool.pytest.ini_options]``, with
-    ``'.'`` naming the repo root, which is never yielded.
+    ``ROOT_CONFIG_NAME`` naming the repo root, which is never yielded. A member
+    whose ``addopts`` will not tokenise is not yielded either: whether it applies
+    a count is unknown, and pytest refuses to start that member on every run.
     """
     for member, ini_options in configs.items():
-        if member == _ROOT_CONFIG_NAME:
+        if member == ROOT_CONFIG_NAME:
             continue
-        if applied_worker_count(_addopts_tokens(ini_options.get('addopts'))) is None:
+        tokens = _addopts_tokens(ini_options.get('addopts'))
+        if tokens is not None and applied_worker_count(tokens) is None:
             yield member
 
 
-def _addopts_tokens(addopts: object) -> list[str]:
+def _addopts_tokens(addopts: object) -> list[str] | None:
+    """*addopts* as tokens: a string shlex-split, a list's strings kept; None when it will not tokenise."""
     if isinstance(addopts, str):
-        return shlex.split(addopts)
+        try:
+            return shlex.split(addopts)
+        except ValueError:
+            return None
     if isinstance(addopts, list):
         return [token for token in addopts if isinstance(token, str)]
     return []
