@@ -304,6 +304,8 @@ def _remove_plan(artifacts: TaskArtifacts) -> None:
 def _stamp_prior_session(wf: TaskWorkflow) -> None:
     assert wf.artifacts is not None
     plan = wf.artifacts.read_plan()
+    # Only a STAMPED plan is revalidated: confirmed, then stamped by its session.
+    plan.setdefault('_finalized_at', '2026-01-01T00:00:00+00:00')
     plan['_session_id'] = 'prior-session'
     wf.artifacts.write_plan(plan)
     wf._old_plan_base = 'base0000'

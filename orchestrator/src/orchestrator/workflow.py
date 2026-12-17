@@ -123,6 +123,7 @@ from orchestrator.architect_phase_verdict import (
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
     Plan,
+    PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
@@ -6481,169 +6482,132 @@ class TaskWorkflow:
                 )
                 await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
                 return WorkflowOutcome.REQUEUED
-            # Lock was stale and cleared.  Decide what to keep:
-            #  - provenance-stamped or finalized → a complete plan from a prior
-            #    session (e.g. blast-radius requeue) → keep for revalidation.
-            #  - has steps but not finalized → a prior session was interrupted
-            #    mid-build → keep the partial; the completion pass below finishes
-            #    it instead of re-planning from scratch.
-            #  - no steps, no provenance, not finalized → nothing recoverable →
-            #    delete.
-            existing = self.artifacts.read_plan()
-            if (
-                existing
-                and not existing.get('_session_id')
-                and not existing.get('_finalized_at')
-                and not existing.get('steps')
-            ):
-                plan_path = self.artifacts.artifact_path('plan.json')
-                if plan_path.exists():
-                    plan_path.unlink()
+            # Lock was stale and cleared.  A plan with steps is kept: the
+            # state dispatch below finishes a PARTIAL one, revalidates a
+            # STAMPED one and re-plans over anything else.  A SHELL plan has
+            # nothing recoverable, so it is deleted.
+            stale = self.artifacts.read_plan_model()
+            if stale is not None and stale.state is PlanState.SHELL:
+                self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
 
-        # ── Revalidation vs. fresh planning ──────────────────────────
-        # If a provenance-stamped plan already exists (blast-radius requeue),
-        # build a revalidation prompt with the diff of what changed on main
-        # so the architect can confirm, update, or recreate the plan.
+        # ── Dispatch on the plan's state (PRD S9 D2) ─────────────────
+        # PARTIAL: a prior session wrote steps but never confirmed them (cut
+        # off by a cap or a crash), so the completion pass finishes it.
+        # STAMPED with a base on main: revalidation, briefed with the diff of
+        # what changed on main since.  Anything else is planned afresh.
+        # *pre* is the plan before any architect pass of this phase.
         revalidation = False
         revalidation_changed_files: list[str] = []
         before_plan: dict | None = None
         text_drift: TaskTextDrift | None = None
         build_prompt: PromptBuilder
-        existing_plan = self.artifacts.read_plan()
-        finalized_before_invoke = existing_plan.get('_finalized_at')
-        if (
-            existing_plan
-            and existing_plan.get('steps')
-            and not existing_plan.get('_finalized_at')
-            and not existing_plan.get('_session_id')
-        ):
-            # ── Completion pass ───────────────────────────────────────
-            # A prior session wrote steps but never finalized the plan
-            # (it was cut off mid-build by a budget/turn cap or crash).
-            # Hand the partial back to the architect to finish rather than
-            # discard the work and re-plan from scratch.
-            logger.info(
-                'Task %s: resuming a partial plan (%d steps, not finalized) '
-                'via the completion pass',
-                self.task_id, len(existing_plan.get('steps', [])),
-            )
-            async def build_completion_prompt() -> str:
-                return await self.briefing.build_plan_completion_prompt(
-                    self.task, self._live_plan() or existing_plan,
-                    worktree=self.worktree,
-                    rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
+        existing = self.artifacts.read_plan_model()
+        pre = existing
+        match existing:
+            case Plan(state=PlanState.PARTIAL):
+                logger.info(
+                    'Task %s: resuming a partial plan (%d steps, not confirmed) '
+                    'via the completion pass',
+                    self.task_id, len(existing.steps),
                 )
-
-            build_prompt = build_completion_prompt
-        elif (
-            existing_plan
-            and existing_plan.get('steps')
-            and existing_plan.get('_session_id')
-            and (revalidation_base := await self._revalidation_base(Plan.from_json(existing_plan)))
-        ):
-            # Done-step commits a rebase orphaned are remapped before either
-            # the skip or the architect trusts them (task 4032).
-            existing_plan = await self._reconciled_plan()
-            before_plan = existing_plan
-            reconciled = Plan.from_json(existing_plan)
-            current_main = await self.git_ops.get_main_sha()
-            revalidation_changed_files = await self.git_ops.get_changed_files(
-                revalidation_base, current_main,
-            )
-            plan_file_set = set(existing_plan.get('files', []))
-            overlap = [f for f in revalidation_changed_files if f in plan_file_set]
-            logger.info(
-                'Task %s: revalidating existing plan from %s '
-                '(%d changed files, %d overlap with plan)',
-                self.task_id, revalidation_base[:12],
-                len(revalidation_changed_files), len(overlap),
-            )
-            text_drift = self._check_plan_text_drift(reconciled)
-
-            # ── Lever B: revalidation skip ────────────────────────────
-            # When main has gained no changes that touch the plan's files,
-            # the architect's revalidation pass is a near-certain no-op.
-            # Short-circuit by stamping _revalidated_at and advancing the
-            # plan's _base_commit ourselves, then return PLANNED. Falls through to
-            # the existing architect path on any pre-flight failure.
-            if (
-                self.config.revalidation_skip_enabled
-                and not overlap
-                and text_drift is None
-                and await self._can_skip_revalidation(reconciled)
+                build_prompt = self._completion_prompt_builder()
+            case Plan(state=PlanState.STAMPED) if (
+                revalidation_base := await self._revalidation_base(existing)
             ):
-                skipped = await self._apply_revalidation_skip(
-                    reconciled, current_main,
+                # Done-step commits a rebase orphaned are remapped before either
+                # the skip or the architect trusts them (task 4032).
+                existing_plan = await self._reconciled_plan()
+                before_plan = existing_plan
+                reconciled = Plan.from_json(existing_plan)
+                current_main = await self.git_ops.get_main_sha()
+                revalidation_changed_files = await self.git_ops.get_changed_files(
+                    revalidation_base, current_main,
                 )
-                if skipped is not None:
-                    return skipped
-                # Pre-flight check failed inside _apply_revalidation_skip
-                # (e.g. blast-radius lock denied) — fall through.
-
-            changed_files = revalidation_changed_files
-            confirmed_at = plan_confirmed_at(existing_plan)
-
-            async def build_revalidation_prompt() -> str:
-                return await self.briefing.build_revalidation_prompt(
-                    self.task, self._live_plan() or existing_plan, changed_files,
-                    worktree=self.worktree, text_drift=text_drift,
-                    rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
-                    retired_reviews=self._retired_reviews_since(confirmed_at),
+                plan_file_set = set(existing_plan.get('files', []))
+                overlap = [f for f in revalidation_changed_files if f in plan_file_set]
+                logger.info(
+                    'Task %s: revalidating existing plan from %s '
+                    '(%d changed files, %d overlap with plan)',
+                    self.task_id, revalidation_base[:12],
+                    len(revalidation_changed_files), len(overlap),
                 )
+                text_drift = self._check_plan_text_drift(reconciled)
 
-            build_prompt = build_revalidation_prompt
-            revalidation = True
-        else:
-            # include_prior_proposals=True only when an existing_plan fell
-            # through both the completion-pass and revalidation branches
-            # above (a genuine re-plan) — both of those branches require a
-            # truthy existing_plan, so bool(existing_plan) is False ONLY for
-            # a truly-fresh no-plan dispatch, keeping C-A1 anti-anchoring
-            # intact for first dispatch.
-            # bool(...), not `is not None`, is the correct discriminator:
-            # existing_plan is self.artifacts.read_plan() (line ~3071), which
-            # returns {} — never None — when plan.json is absent, so an
-            # `is not None` check would always be True and defeat the flag
-            # entirely. A present-but-empty {} plan carries no steps/session
-            # data to re-plan from either, so it is semantically equivalent
-            # to "no plan" and correctly falls to fresh-dispatch here too.
-            #
-            # committed_work (task 3033 / PRD §A1): surface every commit this
-            # branch already carries so a re-invoked architect can pre-satisfy
-            # already-implemented steps via mark_step_committed instead of
-            # re-planning them as pending.  Scoped to THIS branch of _plan by
-            # design decision — the completion-pass and revalidation branches
-            # above are deliberately left unchanged (both already show the
-            # architect its done steps, and the revalidation branch enforces
-            # their integrity via plan_descope.check_done_step_integrity,
-            # task 4032).  Inert on the common path: on a
-            # truly-fresh first dispatch HEAD == base_commit, so the detector
-            # returns [] and the briefing is byte-identical to today's.
-            #
-            # Belt-and-braces best-effort: the detector already swallows its own
-            # exceptions and returns [], but a failure here must NEVER sink
-            # PLAN, so the call site falls back to [] too.
-            include_prior_proposals = bool(existing_plan)
-
-            async def build_fresh_prompt() -> str:
-                try:
-                    committed_work = await self._detect_committed_branch_work()
-                except Exception:
-                    logger.warning(
-                        'Task %s: committed-branch-work detection raised at the '
-                        '_plan call site; briefing without it (task 3033)',
-                        self.task_id, exc_info=True,
+                # ── Lever B: revalidation skip ────────────────────────────
+                # When main has gained no changes that touch the plan's files,
+                # the architect's revalidation pass is a near-certain no-op.
+                # Short-circuit by stamping _revalidated_at and advancing the
+                # plan's _base_commit ourselves, then return PLANNED. Falls through to
+                # the existing architect path on any pre-flight failure.
+                if (
+                    self.config.revalidation_skip_enabled
+                    and not overlap
+                    and text_drift is None
+                    and await self._can_skip_revalidation(reconciled)
+                ):
+                    skipped = await self._apply_revalidation_skip(
+                        reconciled, current_main,
                     )
-                    committed_work = []
-                return await self.briefing.build_architect_prompt(
-                    self.task, worktree=self.worktree,
-                    include_prior_proposals=include_prior_proposals,
-                    committed_work=committed_work,
-                    rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
-                    retired_reviews=self._retired_reviews_since(None),
-                )
+                    if skipped is not None:
+                        return skipped
+                    # Pre-flight check failed inside _apply_revalidation_skip
+                    # (e.g. blast-radius lock denied) — fall through.
 
-            build_prompt = build_fresh_prompt
+                changed_files = revalidation_changed_files
+                confirmed_at = plan_confirmed_at(existing_plan)
+
+                async def build_revalidation_prompt() -> str:
+                    return await self.briefing.build_revalidation_prompt(
+                        self.task, self._live_plan() or existing_plan, changed_files,
+                        worktree=self.worktree, text_drift=text_drift,
+                        rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
+                        retired_reviews=self._retired_reviews_since(confirmed_at),
+                    )
+
+                build_prompt = build_revalidation_prompt
+                revalidation = True
+            case _:
+                # include_prior_proposals=True only when a plan fell through
+                # the completion-pass and revalidation cases above (a genuine
+                # re-plan); a truly-fresh no-plan dispatch keeps C-A1
+                # anti-anchoring intact.
+                #
+                # committed_work (task 3033 / PRD §A1): surface every commit this
+                # branch already carries so a re-invoked architect can pre-satisfy
+                # already-implemented steps via mark_step_committed instead of
+                # re-planning them as pending.  Scoped to THIS branch of _plan by
+                # design decision — the completion-pass and revalidation branches
+                # above are deliberately left unchanged (both already show the
+                # architect its done steps, and the revalidation branch enforces
+                # their integrity via plan_descope.check_done_step_integrity,
+                # task 4032).  Inert on the common path: on a
+                # truly-fresh first dispatch HEAD == base_commit, so the detector
+                # returns [] and the briefing is byte-identical to today's.
+                #
+                # Belt-and-braces best-effort: the detector already swallows its own
+                # exceptions and returns [], but a failure here must NEVER sink
+                # PLAN, so the call site falls back to [] too.
+                include_prior_proposals = existing is not None
+
+                async def build_fresh_prompt() -> str:
+                    try:
+                        committed_work = await self._detect_committed_branch_work()
+                    except Exception:
+                        logger.warning(
+                            'Task %s: committed-branch-work detection raised at the '
+                            '_plan call site; briefing without it (task 3033)',
+                            self.task_id, exc_info=True,
+                        )
+                        committed_work = []
+                    return await self.briefing.build_architect_prompt(
+                        self.task, worktree=self.worktree,
+                        include_prior_proposals=include_prior_proposals,
+                        committed_work=committed_work,
+                        rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
+                        retired_reviews=self._retired_reviews_since(None),
+                    )
+
+                build_prompt = build_fresh_prompt
 
         if before_plan is None:
             check = partial(self._validate_prerequisites_or_block, 'initial plan')
@@ -6662,7 +6626,9 @@ class TaskWorkflow:
 
         # Stamp provenance and acquire lock
         applied = await self._write_back_premise_corrections()
-        await self._stamp_architect_plan(finalized_before_invoke, applied=applied)
+        await self._stamp_architect_plan(
+            pre.lifecycle.confirmed_at if pre is not None else None, applied=applied,
+        )
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
@@ -6718,6 +6684,24 @@ class TaskWorkflow:
             f'{len(self.plan.get("steps", []))} steps'
         )
         return WorkflowOutcome.PLANNED
+
+    def _completion_prompt_builder(self) -> PromptBuilder:
+        """The completion pass's prompt builder: the architect finishes the PARTIAL plan on disk.
+
+        Each build renders the live plan; a plan that vanished from disk is
+        briefed as it stood when the builder was made.
+        """
+        began_with = self._live_plan()
+
+        async def build_completion_prompt() -> str:
+            assert self.worktree is not None
+            return await self.briefing.build_plan_completion_prompt(
+                self.task, self._live_plan() or began_with,
+                worktree=self.worktree,
+                rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
+            )
+
+        return build_completion_prompt
 
     async def _architect_prompt_unless_confirmed(
         self, build_prompt: PromptBuilder, plan_before_invoke: Plan | None,
