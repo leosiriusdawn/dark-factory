@@ -73,7 +73,7 @@ Fixed on BOTH layers (task 3484, steward decision at iteration 1), because
 either alone leaves a hole — raising the ceiling does not help an API error or
 a timeout, and a void class alone still burns a window on an avoidable abort:
 
-1. ``max_budget_usd`` is ``INVOCATION_COST_FLOOR_USD`` ($0.25 since S20 δ), far
+1. ``max_budget_usd`` is ``INVOCATION_COST_FLOOR_USD`` (since S20 δ), far
    above the observed worst case.
 2. ``format_run_evidence`` scores ANY non-cap ``r2.success is False`` as
    ``verdict='void_error'`` and records ``r2_subtype``.  ``not_preserved`` now

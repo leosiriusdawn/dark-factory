@@ -135,7 +135,8 @@ def require_non_blank_prompt(
     backend in ``orchestrator/agents/invoke.py``, which passes its own input
     argument).  The prompt is delivered solely on stdin — ``stdin_data =
     prompt.encode()``, pre-materialized into an unlinked temp file and handed
-    to the child as an already-open fd (task 3147; see ``_materialize_stdin``)
+    to the child as an already-open fd (task 3147; see
+    ``shared/src/shared/cli_invoke.py::_materialize_stdin``)
     — and a blank one is delivered just as happily as a real one.  The CLI
     then exits on argument validation with an opaque
     "Input must be provided either through stdin or as a prompt argument"
@@ -151,11 +152,15 @@ def require_non_blank_prompt(
     surfaces at the caller that built the blank prompt — with *context* naming
     it — instead of as an unattributable CLI error many layers away.
 
-    THE SINGLE raise site for "blank prompt" across this module, deliberately:
-    a caller that wants to defensively handle "I built a blank prompt" catches
-    ONE exception type, and it does not vary with an unrelated flag.  The
-    ``invoke_with_cap_retry`` resume branch — which previously raised its own
-    hand-rolled ``TypeError`` for the same caller bug — delegates here and
+    THE SINGLE raise site for "blank prompt" across both claude spawn paths
+    (``shared/src/shared/cli_invoke.py`` and
+    ``orchestrator/src/orchestrator/agents/invoke.py::_invoke_claude_with_sandbox``),
+    deliberately: a caller that wants to defensively handle "I built a blank
+    prompt" catches ONE exception type, and it does not vary with an
+    unrelated flag.  The resume branch of
+    ``shared/src/shared/cli_invoke.py::invoke_with_cap_retry`` — which
+    previously raised its own hand-rolled ``TypeError`` for the same caller
+    bug — delegates here and
     passes its resume-specific rationale as *detail* rather than forking the
     type.  *detail*, when given, is appended to the standard message.
 
@@ -227,7 +232,9 @@ def build_claude_argv(
     setting_sources: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Assemble the Claude CLI argv — the single source of truth shared by the
-    non-sandbox (``_invoke_claude``) and sandbox (``_invoke_claude_with_sandbox``)
+    non-sandbox (``shared/src/shared/cli_invoke.py::_invoke_claude``) and
+    sandbox
+    (``orchestrator/src/orchestrator/agents/invoke.py::_invoke_claude_with_sandbox``)
     invocation paths (task 2465 dedup).
 
     Builds the argv up to (but NOT including) any sandbox wrap, creating the
@@ -287,8 +294,9 @@ def build_claude_argv(
     _check_setting_sources(setting_sources)
     # argv[0] is RESOLVED here rather than left for the kernel to look up
     # against whatever PATH the spawning process inherited. This one site
-    # covers BOTH spawn paths — the sandbox and non-sandbox invocations here,
-    # and the orchestrator's, which reaches this same helper via
+    # covers BOTH spawn paths — the non-sandbox invocation in
+    # shared/src/shared/cli_invoke.py::_invoke_claude, and the orchestrator's
+    # sandboxed one, which reaches this same helper via
     # orchestrator/src/orchestrator/agents/invoke.py::_invoke_claude_with_sandbox.
     #
     # Fail-open: an unresolvable spec falls back to itself, so a caller that
@@ -443,8 +451,9 @@ def apply_spawn_env(env: dict[str, str], spawn_env: dict[str, str] | None) -> No
     """Merge spawn-identity vars into a subprocess env dict, in place.
 
     The single source of truth for the ``CLAUDE_SPAWN_*`` injection shared by
-    the non-sandbox (``_invoke_claude``) and sandbox
-    (``orchestrator.agents.invoke._invoke_claude_with_sandbox``) invocation
+    the non-sandbox (``shared/src/shared/cli_invoke.py::_invoke_claude``) and
+    sandbox
+    (``orchestrator/src/orchestrator/agents/invoke.py::_invoke_claude_with_sandbox``) invocation
     paths (task 2512 dedup — mirrors the ``build_claude_argv`` split above).
 
     When *spawn_env* is set, its truthy-valued keys (``CLAUDE_SPAWN_ROLE`` /
