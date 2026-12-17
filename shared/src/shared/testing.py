@@ -18,16 +18,43 @@ correctly so ``detect_cap_hit`` delegates to the configurable
 
 ``spec=UsageGate`` on the outer mock also catches attribute-name drift
 (e.g. typoing ``gate.active_account`` for ``gate.active_account_name``).
+
+**The observe bridge (S20 η, D13).** Production now asks the slot for one
+verdict per attempt, ``slot.observe(result) -> Decision``. The double's
+``observe`` classifies with the real ``classify_invocation`` and takes its
+verdict from the double's configured pre-η behaviour: an AuthFailed outcome
+is ``report``-ed, a failed result other than AuthFailed/ModelNotFound is
+offered to ``detect_cap_hit`` (a hit is CAPPED), and then ``confirm(cost)``
+runs, a no-op after a hit or a report. It therefore mirrors the pre-η
+per-arm gate calls, so a suite that configures caps through
+``gate.detect_cap_hit`` and asserts those calls keeps both. It deliberately
+does NOT mirror production's cost rule (cost added for every verdict); that
+is pinned on the real gate. The bridge exists until ο3 (task 9898) deletes it
+with ``detect_cap_hit``.
 """
 
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
-from shared.account_state import scope_for
+from shared.account_state import ACCOUNT_POOL_BACKENDS, scope_for
 from shared.config_models import UsageCapConfig
-from shared.invocation_outcome import OK, AuthFailed, CapHit, NearCap, auth_failure_reason
-from shared.usage_gate import InvokeSlot, UsageGate
+from shared.invocation_outcome import (
+    OK,
+    AuthFailed,
+    CapHit,
+    ModelNotFound,
+    NearCap,
+    auth_failure_reason,
+    classify_invocation,
+)
+from shared.usage_gate import (
+    AccountVerdict,
+    Decision,
+    InvokeSlot,
+    SlotAlreadySettled,
+    UsageGate,
+)
 
 __all__ = ['make_gate_mock']
 
@@ -74,6 +101,15 @@ def make_gate_mock(**overrides) -> MagicMock:
     was settled, matching the real ``UsageGate.invoke_slot`` behaviour.
     ``invoke_slot(work_class=...)`` forwards the class into ``before_invoke``
     only when given, and mirrors it onto ``slot.work_class`` (``None`` otherwise).
+    ``invoke_slot(model=...)`` derives ``slot.scope`` through ``scope_for``
+    against the ``scoped_cap_models`` override (default ``[]``, so ``None``).
+    ``observe(result)`` is the bridge described in the module docstring.
+    ``invoke_slot(leases_account=False)`` or a backend outside
+    ``ACCOUNT_POOL_BACKENDS`` gives an account-less double, as production
+    does: it calls ``check_session_budget()`` instead of awaiting
+    ``before_invoke``, carries ``token`` None and ``account_name`` ``''``,
+    returns ``NOT_ACCOUNT`` from ``observe``, and its ``confirm(cost)`` is
+    ``on_agent_complete(cost)`` only.
     """
     scope_config = UsageCapConfig(scoped_cap_models=overrides.pop('scoped_cap_models', []))
     gate = MagicMock(spec=UsageGate)
@@ -99,22 +135,33 @@ def make_gate_mock(**overrides) -> MagicMock:
         # CapHit/NearCap arms (task 4234) and the detect_cap_hit(...) proxy
         # (task 4969).
         _model = _kw.get('model')
+        _backend = _kw.get('backend', 'claude')
         _scope = (
             scope_for(_model, scope_config)
-            if _kw.get('backend', 'claude') == 'claude' and _model is not None else None
+            if _backend == 'claude' and _model is not None else None
+        )
+        _account_less = (
+            not _kw.get('leases_account', True) or _backend not in ACCOUNT_POOL_BACKENDS
         )
         _work_class = _kw.get('work_class')
         _reserve_kwargs = {} if _work_class is None else {'work_class': _work_class}
 
         async def _aenter_impl(*_args, **_akw):
-            token = await gate.before_invoke(scope=_scope, **_reserve_kwargs)
+            if _account_less:
+                gate.check_session_budget()
+                token = None
+            else:
+                token = await gate.before_invoke(scope=_scope, **_reserve_kwargs)
             slot = MagicMock(spec=InvokeSlot)
             slot.token = token
             # Mirror InvokeSlot.__init__: None → '' so tests can rely on
             # the same coercion as production code.
-            slot.account_name = gate.active_account_name or ''
+            slot.account_name = '' if _account_less else (gate.active_account_name or '')
             slot.scope = _scope
             slot.work_class = _work_class
+            slot.backend = _backend
+            slot.leases_account = not _account_less
+            slot.verdict = None
             slot._settled = False
 
             def _slot_detect_cap_hit(stderr, output, backend='claude'):
@@ -137,9 +184,35 @@ def make_gate_mock(**overrides) -> MagicMock:
             def _slot_confirm(cost_usd=0.0):
                 if slot._settled:
                     return
-                gate.confirm_account_ok(slot.token)
+                if not _account_less:
+                    gate.confirm_account_ok(slot.token)
                 gate.on_agent_complete(cost_usd)
                 slot._settled = True
+
+            def _slot_observe(result):
+                """The η bridge: production's one-verdict ``observe`` over the
+                double's pre-η per-arm calls (see the module docstring)."""
+                if slot._settled:
+                    raise SlotAlreadySettled(slot.account_name, str(slot.verdict))
+                outcome = classify_invocation(result, strict_confirm=True, backend=_backend)
+                if _account_less:
+                    verdict = AccountVerdict.NOT_ACCOUNT
+                elif isinstance(outcome, AuthFailed):
+                    slot.report(outcome)
+                    verdict = AccountVerdict.AUTH_FAILED
+                elif (
+                    not result.success
+                    and not isinstance(outcome, ModelNotFound)
+                    and slot.detect_cap_hit(result.stderr, result.output, _backend)
+                ):
+                    verdict = AccountVerdict.CAPPED
+                elif isinstance(outcome, OK):
+                    verdict = AccountVerdict.SERVED
+                else:
+                    verdict = AccountVerdict.NOT_ACCOUNT
+                slot.confirm(result.cost_usd)
+                slot.verdict = verdict
+                return Decision(outcome, verdict, slot.account_name, slot.scope)
 
             def _slot_settle():
                 slot._settled = True
@@ -185,12 +258,13 @@ def make_gate_mock(**overrides) -> MagicMock:
             slot.confirm = MagicMock(side_effect=_slot_confirm)
             slot.settle = MagicMock(side_effect=_slot_settle)
             slot.report = MagicMock(side_effect=_slot_report)
+            slot.observe = MagicMock(side_effect=_slot_observe)
             holder['slot'] = slot
             return slot
 
         async def _aexit_impl(*_args, **_kw):
             slot = holder['slot']
-            if slot is not None and not slot._settled:
+            if slot is not None and not slot._settled and not _account_less:
                 gate.release_probe_slot(slot.token)
             return None
 
