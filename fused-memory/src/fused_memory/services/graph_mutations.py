@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.graphiti_client import (
+    IdentityCaller,
     ReadCompleteness,
     read_all_valid_edges_checked,
     read_entity_nodes_checked,
@@ -114,12 +115,6 @@ class GraphMutations:
         signature, so every call site's keywords stay checked.
         """
         return functools.partial(journaled_op, self._write_journal)
-
-    def _bounded_identity_lock(self, group_id: str):
-        """``identity_lock`` with the MCP/reconciliation bound, read live per call."""
-        return self._graphiti.identity_lock(
-            group_id, timeout=self._config.identity_lock.acquire_timeout_seconds,
-        )
 
     async def update_edge(
         self,
@@ -321,7 +316,9 @@ class GraphMutations:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            async with self._bounded_identity_lock(project_id):
+            async with self._graphiti.bounded_identity_locks(
+                [project_id], caller=IdentityCaller.INTERACTIVE,
+            ):
                 result = await self._graphiti.reassign_edge(
                     edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
                 )
@@ -360,14 +357,15 @@ class GraphMutations:
         """Resolve an Entity node by exact name, MINTING one if none exists.
 
         Composes three ``backends/graphiti_client.py::GraphitiBackend``
-        primitives — ``identity_lock``, ``get_nodes_by_exact_name`` and
+        primitives — ``bounded_identity_locks``, ``get_nodes_by_exact_name`` and
         ``_mint_entity_node`` — under the two guards an MCP-reachable mint needs
         and the backend deliberately does not carry.
 
         GUARD 1 — BOUNDED IDENTITY LOCK. The pre-read and the mint run under
-        ``identity_lock`` with the ``identity_lock.acquire_timeout_seconds``
-        bound. On expiry ``IdentityLockBusy`` propagates, journaled as a failed
-        op, and the MCP layer renders it as a refusal. The mint makes an
+        ``bounded_identity_locks`` as an INTERACTIVE caller, bounded by
+        ``identity_lock.acquire_timeout_seconds``. On expiry ``IdentityLockBusy``
+        propagates, journaled as a failed op, and the MCP layer renders it as a
+        refusal. The mint makes an
         embedding round trip inside the lock, so its hold time matters too.
 
         GUARD 2 — EXACT-NAME PRE-READ under that lock, via the read-only
@@ -406,7 +404,9 @@ class GraphMutations:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            async with self._bounded_identity_lock(project_id):
+            async with self._graphiti.bounded_identity_locks(
+                [project_id], caller=IdentityCaller.INTERACTIVE,
+            ):
                 existing = await self._graphiti.get_nodes_by_exact_name(
                     name, group_id=project_id,
                 )
@@ -850,7 +850,9 @@ class GraphMutations:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            async with self._bounded_identity_lock(project_id):
+            async with self._graphiti.bounded_identity_locks(
+                [project_id], caller=IdentityCaller.INTERACTIVE,
+            ):
                 result = await self._graphiti.rename_entity_node(
                     entity_uuid, new_name, group_id=project_id,
                 )
@@ -1127,7 +1129,9 @@ class GraphMutations:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            async with self._bounded_identity_lock(project_id):
+            async with self._graphiti.bounded_identity_locks(
+                [project_id], caller=IdentityCaller.INTERACTIVE,
+            ):
                 result = await self._graphiti.merge_entities(
                     deprecated_uuid, surviving_uuid, group_id=project_id,
                 )
@@ -1257,7 +1261,9 @@ class GraphMutations:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            async with self._bounded_identity_lock(project_id):
+            async with self._graphiti.bounded_identity_locks(
+                [project_id], caller=IdentityCaller.INTERACTIVE,
+            ):
                 result = await self._graphiti.delete_entity(
                     entity_uuid, group_id=project_id, force=force,
                 )

@@ -224,6 +224,87 @@ The baseline is a report: nothing enforces it. How it is measured, the shape a
 future ratchet would freeze and the questions that ratchet needs ruled are in
 the JSON's `_README`.
 
+### The weekly cadence
+
+The offline-lane entry `cost-class-cadence` runs
+`scripts/cost_class_cadence.py --every-days 7` at main's head on every lane
+pass. It measures when the newest weekly baseline is seven days old, or when
+there is none. Otherwise it only offers again any growth not yet settled
+(below). It is a report. Leo's ruling of
+2026-12-13 on gate 8399 refuses no landing for it, and any future refusal
+would count tests per module × class, never seconds (Leo, 2026-12-06).
+
+A due run prices the lane worktree's tests by the main checkout's archive. It
+writes `cost-class-baseline-<date>.json` and `.md` under
+`<main checkout>/data/cost_class_baseline/`. They stay uncommitted, because a
+lane command cannot commit (`docs/quality-findings-contract.md` §13). The
+`.md` is the baseline summary, followed by "Since the previous baseline". The
+committed `orchestrator/tests/cost_class_baseline.json` stays task 8404's
+2026-12-05 snapshot.
+
+The previous baseline is the newest earlier record in that directory. Before
+there is one, it is the committed JSON: the first due run copies it into the
+history under its own date, and that copy is the previous. If the previous
+baseline cannot be read, the week's report says why and nothing is compared.
+A module whose growth has not yet settled is compared from that growth's own
+base instead (below).
+
+A cell, one module × class, is notable when it grew by at least 60 s per pass
+and by at least 10% of its previous case-seconds. Growth from a zero cell
+needs only the 60 s. Both thresholds are judgements, set as `GROWTH_FLOOR_S`
+and `GROWTH_SHARE` in `scripts/cost_class_growth.py`:
+
+- The floor keeps a small cell from firing on a few seconds (sampler `small`
+  is about 18 s).
+- The share keeps host-load noise from firing in a large cell (orchestrator
+  `medium` is about 12,700 s).
+
+A module with no timed test in the previous baseline is not compared, so an
+archive gap never reads as growth.
+
+Notable growth becomes a finding, one per verify module:
+
+- Its primary tag is `kind:cost-class-growth`, and its anchor is the module's
+  directory.
+- Its seconds are the summed notable growth. Its severity is therefore `low`
+  below 30 s, `medium` from 30 s and `high` from 300 s.
+- Its tests are the grown cells' costliest tests now.
+- At most 3 are filed per 144 hours, largest growth first. The window
+  bounds reviewer load. A not-due pass also files carried growth, so a
+  weekly run may find the window shut when carried growth was filed
+  mid-week. Its growth is then carried, and filed when the window reopens.
+  Nothing is lost, but filing can lag by days.
+- A finding whose every carrying task is done is filed again, with
+  `x_supersedes_task` naming the newest of those tasks. The weekly
+  re-measurement is the re-verification that contract §8 step 1c asks for.
+  Any other status still blocks it.
+
+A module's growth is measured from the newest baseline at which its growth
+settled: filed, keyed by a task, or dropped by the curator
+(`FilingState.settled`, contract §13). A dropped finding's key lapses one
+filing window (144 h) after the drop. The drop settles only the growth the
+curator saw. Growth measured later, while the drop still stands, reads "not
+yet filed", so it is carried and filed once the drop lapses rather than
+muted. Growth not yet settled is recorded with its base date in
+`<main checkout>/data/cost_class_baseline/unsettled-growth.json`. That covers
+growth over the cap, a shut window, a standing drop of earlier growth, an
+unanswered lookup, a ticket still open or freed for resubmission, and a
+filing that did not start. Such growth is
+offered again on every lane pass until it settles. At the next due run it is
+compared from its base, and the week's `.md` shows it in a "Growth not yet
+settled, since <date>" section.
+
+A run that offered growth and could not file it exits 3: the filing did not
+start or raised, or the task server did not answer the key lookup. So a
+lasting failure reaches the lane's red path. Exit 2 still means the cadence
+could not run. Exit 4 means the filing was answered but the growth not yet
+settled could not be rewritten to `unsettled-growth.json`.
+
+Since task 8398 moved `large` and `host` off the gate, the gate's junit no
+longer times them. Their weekly cells therefore read zero until the offline
+lane's junit is priced too (the `_README`'s open question (2)). A fall to zero
+is not growth.
+
 ## Not built yet
 
 - Task-role re-selection of touched large files. The taxonomy runs a `large`

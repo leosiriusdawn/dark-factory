@@ -65,6 +65,8 @@ from orchestrator.verify import _is_conftest as _legacy_is_conftest
 from orchestrator.verify import _is_test_file as _legacy_is_test_file
 from orchestrator.verify_cmd import (
     ToolKind,
+    applied_worker_count,
+    apply_pytest_numprocesses,
     parse_config_command,
     render,
     with_junitxml,
@@ -73,6 +75,7 @@ from orchestrator.verify_cmd import (
 from orchestrator.verify_plan import (
     FileKind,
     PlannedRun,
+    PytestSlotRewrite,
     ScopeKind,
     VerifyPlan,
     _is_conftest,
@@ -87,6 +90,7 @@ from orchestrator.verify_plan import (
     scope_prefix_to_keyword,
     with_artifact_consumer_modules,
 )
+from orchestrator.verify_selection import SelectionReason
 
 # The real config command strings this suite exercises live in
 # `_verify_config_corpus.py` (one definition site, shared with test_verify_cmd.py
@@ -419,6 +423,57 @@ class TestPlannedRun:
         assert d['scope_kind'] == 'skipped'
         assert d['reason'] == 'task-1852: bare-fallback data module, no real suite to run'
         json.dumps(d)  # D3: must not raise.
+
+
+class TestPytestSlotRewrite:
+    """Task 8400: one value type for every execution-layer rewrite of a pytest slot."""
+
+    @staticmethod
+    def _file_scoped_run() -> PlannedRun:
+        return PlannedRun(
+            module_prefix='.',
+            cmd=parse_config_command('pytest -q tests/test_old.py'),
+            scope_kind=ScopeKind.FILE_SCOPED,
+            reason='pytest: file-scoped to touched test file(s)',
+            scoped_targets=('tests/test_old.py',),
+            kept_by=(('tests/test_old.py', SelectionReason.TOUCHED_KEPT),),
+        )
+
+    def test_rewrite_without_targets_widens_to_full_suite(self):
+        run = self._file_scoped_run()
+        rewrite = PytestSlotRewrite('pytest: widened for a marker deselection')
+        assert rewrite.applied_to(run) == run.widened_to_full_suite('pytest: widened for a marker deselection')
+
+    def test_rewrite_with_targets_file_scopes_to_exactly_them(self):
+        run = self._file_scoped_run()
+        rewrite = PytestSlotRewrite(
+            'pytest: tests-only selection',
+            scoped_targets=('tests/test_a.py', 'tests/test_reader.py'),
+            kept_by=(
+                ('tests/test_a.py', SelectionReason.TOUCHED_KEPT),
+                ('tests/test_reader.py', SelectionReason.REPO_WIDE_KEPT),
+            ),
+        )
+        applied = rewrite.applied_to(run)
+        assert applied.scope_kind is ScopeKind.FILE_SCOPED
+        assert applied.reason == 'pytest: tests-only selection'
+        assert applied.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+        assert applied.kept_by == rewrite.kept_by
+        assert applied.module_prefix == run.module_prefix
+        assert applied.cmd == run.cmd
+
+    def test_kept_by_naming_an_unscoped_target_is_refused(self):
+        with pytest.raises(ValueError, match='kept_by') as raised:
+            PytestSlotRewrite(
+                'pytest: tests-only selection',
+                scoped_targets=('tests/test_a.py',),
+                kept_by=(('tests/test_stray.py', SelectionReason.REPO_WIDE_KEPT),),
+            )
+        assert 'tests/test_stray.py' in str(raised.value)
+
+    def test_reason_outside_the_pytest_slot_is_refused(self):
+        with pytest.raises(ValueError, match="'lint: oops'"):
+            PytestSlotRewrite('lint: oops')
 
 
 class TestVerifyPlan:
@@ -3377,7 +3432,7 @@ class TestVersionPinSurvivesPrefixScoping:
     ``test_verify.py::TestVersionPinSurvivesScoping``, which pins the same
     property on ``verify._scope_to_keyword``, this function's rendering.
 
-    Its own docstring states that *raw* "is ALWAYS truncated to everything up
+    Its docstring then stated that *raw* "is ALWAYS truncated to everything up
     to and including the first occurrence of *keyword* before being
     (re-)parsed", and that truncation was the byte-offset slice
     ``retained = head[: idx + len(keyword)]``, so it stripped a version pin.
@@ -3417,6 +3472,71 @@ class TestVersionPinSurvivesPrefixScoping:
         """
         cmd = scope_prefix_to_keyword('npx pyright-foo', 'pyright', [_ESC_3805_FILE])
         assert render(cmd) == f'npx pyright {_ESC_3805_FILE}'
+
+
+_ROOT_RUN_XDIST_TEST_COMMAND = (
+    'uv run --project shared pytest tests/scripts/ --tb=short -q --timeout=300 -n auto --dist loadgroup'
+)
+_ROOT_RUN_XDIST_FLAGS = ('--tb=short', '-q', '--timeout=300', '-n', 'auto', '--dist', 'loadgroup')
+_ROOT_RUN_FILES = ['tests/scripts/test_a.py', 'tests/scripts/test_b.py']
+
+
+class TestPytestScopingKeepsTheModulesFlags:
+    """Task 14032: a FILE_SCOPED pytest run is the module's own command, retargeted.
+
+    A root-run module whose pyproject addopts carry no ``-n`` gets its xdist
+    flags from argv alone, so truncating at ``pytest`` ran it serially.
+    """
+
+    def test_a_root_run_command_keeps_every_flag(self):
+        cmd = scope_prefix_to_keyword(_ROOT_RUN_XDIST_TEST_COMMAND, 'pytest', _ROOT_RUN_FILES)
+        assert (cmd.raw, cmd.tool, cmd.uv_project, cmd.cwd_rel) == (None, ToolKind.PYTEST, 'shared', None)
+        assert cmd.base_flags == _ROOT_RUN_XDIST_FLAGS
+        assert cmd.targets == tuple(_ROOT_RUN_FILES)
+        assert render(cmd) == (
+            'uv run --project shared pytest --tb=short -q --timeout=300 -n auto --dist loadgroup '
+            'tests/scripts/test_a.py tests/scripts/test_b.py'
+        )
+
+    def test_a_cwd_shifted_command_keeps_its_flags_and_promotes_its_project(self):
+        cmd = scope_prefix_to_keyword(
+            'uv run --directory mymod pytest tests/ --tb=short -q --timeout=300', 'pytest', ['mymod/tests/test_x.py'],
+        )
+        assert render(cmd) == 'uv run --project mymod pytest --tb=short -q --timeout=300 mymod/tests/test_x.py'
+
+    def test_the_task_role_worker_cap_wins_and_loadgroup_survives(self):
+        scoped = scope_prefix_to_keyword(_ROOT_RUN_XDIST_TEST_COMMAND, 'pytest', _ROOT_RUN_FILES)
+        capped = apply_pytest_numprocesses(scoped, '8')
+        assert ('--dist', 'loadgroup') in zip(capped.base_flags, capped.base_flags[1:], strict=False)
+        assert applied_worker_count(capped.base_flags) == '8'
+
+    def test_the_task_role_production_floor_keeps_the_modules_flags(self):
+        mc = ModuleConfig(
+            prefix='orchestrator',
+            test_command='uv run --directory orchestrator pytest tests/ -n auto --dist loadgroup',
+            lint_command='uv run --directory orchestrator ruff check src/',
+        )
+        reader, list_py_under = _guard_family_seams()
+        plan = derive_verify_plan(
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
+        )
+        run = _run_for(plan, 'orchestrator', 'pytest:')
+        assert run is not None
+        assert run.scope_kind is ScopeKind.FILE_SCOPED
+        assert run.cmd is not None
+        assert run.cmd.base_flags == ('-n', 'auto', '--dist', 'loadgroup')
+
+    def test_a_target_that_may_be_an_unbound_flags_value_truncates_as_before(self):
+        cmd = scope_prefix_to_keyword('uv run --project shared pytest tests/ --durations 10', 'pytest', ['a/test_x.py'])
+        assert render(cmd) == 'uv run --project shared pytest a/test_x.py'
+        assert cmd.targets == ('a/test_x.py',)
+        assert '10' not in render(cmd)
+
+    def test_a_cwd_shifted_config_file_flag_truncates_as_before(self):
+        cmd = scope_prefix_to_keyword(
+            'uv run --directory mymod pytest tests/ -c pyproject.toml', 'pytest', ['mymod/tests/test_x.py'],
+        )
+        assert render(cmd) == 'uv run --project mymod pytest mymod/tests/test_x.py'
 
 
 #: A repo-shaped tree: the root and two subprojects each carry pytest config.

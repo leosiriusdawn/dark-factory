@@ -19,8 +19,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from _canned_mcp import ByRoot, CannedMCP, _raw_row
 from _task_units import measured_unit
+from shared.built_on_edge import EdgeKind
 from shared.task_deferral import LegacyUnknownDeferral, record_to_json
-from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
+from shared.task_runtime_state import (
+    BuiltOnAttempt,
+    QueuedWorkEntry,
+    TaskRuntimeEntry,
+    TaskRuntimeSnapshot,
+)
 
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import UnitRowMemo, collect_tasks_with_counts
@@ -43,11 +49,17 @@ class _RuntimeProbe:
         return dict(self.answer)
 
 
-def _entry(task_id: int, *, loops: int, phase, started: str | None = STARTED) -> TaskRuntimeEntry:
+def _entry(
+    task_id: int, *, loops: int, phase, started: str | None = STARTED, queued_work: QueuedWorkEntry | None = None,
+) -> TaskRuntimeEntry:
     return TaskRuntimeEntry(
         task_id=task_id, has_worktree=True, loops=loops, attempts=1,
-        started=started, lane='_lane-1', phase=phase, lane_state='assigned',
+        started=started, lane='_lane-1', phase=phase, lane_state='assigned', queued_work=queued_work,
     )
+
+
+_BUILT_ON = BuiltOnAttempt(task_id='4', attempt=3, kind=EdgeKind.LOCK, state='sealed')
+_QUEUED_WORK = QueuedWorkEntry(built_on=(_BUILT_ON,), sealed_holders={'a.py': ('4',)}, merge_entry_wait=(_BUILT_ON,))
 
 
 @pytest.fixture()
@@ -146,6 +158,11 @@ EVERY_FIELD_GROUP_WIRE = {
     'lane_state': 'assigned',
     'runtime_offline': False,
     'runtime_status': 'ok',
+    'queued_work': {
+        'built_on': [{'task_id': '4', 'attempt': 3, 'kind': 'lock', 'state': 'sealed'}],
+        'sealed_holders': {'a.py': ['4']},
+        'merge_entry_wait': [{'task_id': '4', 'attempt': 3, 'kind': 'lock', 'state': 'sealed'}],
+    },
     'claimant_run_id': 'run-1/sess-1/pid=42',
     'heartbeat_at': '2026-11-22T11:59:00+00:00',
     'stranded': False,
@@ -188,7 +205,9 @@ async def test_a_reused_render_serialises_byte_identically(
         status_map={1: 'in-progress', 2: 'pending', 3: 'done'},
     )
     _serve(monkeypatch, {'alpha': alpha, 'beta': CannedMCP(status_map={5: 'done'})})
-    probe.answer = {'alpha': TaskRuntimeSnapshot(tasks=[_entry(1, loops=2, phase='EXECUTE')])}
+    probe.answer = {'alpha': TaskRuntimeSnapshot(
+        tasks=[_entry(1, loops=2, phase='EXECUTE', queued_work=_QUEUED_WORK)],
+    )}
 
     await collect_tasks_with_counts(dummy_client, alpha_config, resolve_external=True, now=NOW)
     snapshots = await collect_tasks_with_counts(
@@ -291,6 +310,7 @@ async def test_an_unmemoisable_unit_is_judged_at_each_render_clock(
 RUNTIME_PLACEHOLDERS = {
     'agent': None, 'loops': None, 'attempts': None, 'lane': None, 'phase': None,
     'lane_state': None, 'started': None, 'runtime_offline': False, 'runtime_status': 'ok',
+    'queued_work': None,
 }
 
 

@@ -17,23 +17,27 @@ from shared.merge_evidence import (
     CheckKind,
     Evidence,
     FailingChecks,
+    MergeEvidenceDecodeError,
     NoEvidence,
     VerdictFacts,
 )
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Kind
 from orchestrator.merge_lane.batch_state import (
     MAX_SKIPPED_ROWS,
     Alone,
     AloneReason,
     BatchState,
     BatchStateViolation,
+    ChangeRow,
     Conviction,
-    Kind,
     LapseReason,
     MemberTip,
     RebuildFailure,
+    RowChange,
+    read_change_row,
 )
 from orchestrator.merge_lane.culprit_scan import (
     FailureEvidence,
@@ -44,6 +48,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.verify_categories import FailureCategory
 
 _NOW = 1_800_000_000.0
 _CHECK = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_x.py::test_y')
@@ -416,6 +421,72 @@ class TestRowsPerChange:
 
         assert scene.changes() == ['alone', 'uncleared', 'cleared', 'blocked', 'landed', 'forgotten']
 
+    def test_each_row_reads_back_as_its_change_row(self, scene: Scene) -> None:
+        scene.state.verify_alone(['a'], red_set='o', reason=AloneReason.UNSCANNABLE, scanning=True)
+        scene.state.unclear(['b'], red_set='o', scanning=False)
+        scene.state.clear('c', 'tc')
+        scene.state.note_blocked('a')
+        scene.state.note_outcome('c', landed=True)
+        scene.state.forget('c')
+
+        assert [read_change_row(row) for row in scene.rows()] == [
+            ChangeRow(
+                RowChange.ALONE, kind=None, red_set='o', scanning=True, request_ids=('a',), tip=None,
+                observation_id=None, alone_reason=AloneReason.UNSCANNABLE,
+            ),
+            ChangeRow(
+                RowChange.UNCLEARED, kind=None, red_set='o', scanning=False, request_ids=('b',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.CLEARED, kind=Kind.NEW, red_set=None, scanning=None, request_ids=('c',), tip='tc',
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.BLOCKED, kind=Kind.NEW, red_set='o', scanning=None, request_ids=('a',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.LANDED, kind=Kind.NEW, red_set=None, scanning=None, request_ids=('c',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.FORGOTTEN, kind=None, red_set=None, scanning=None, request_ids=('c',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+        ]
+
+    def test_each_scan_and_conviction_row_reads_back_as_its_change_row(self, scene: Scene) -> None:
+        _convict_a(scene.state)
+        scene.state.conviction_applied('a')
+        scene.state.begin_scan(_scan('obs2', ('c', 'tc'), ('d', 'td')))
+        scene.state.apply_scan('obs2', _verdict({'c': MemberVerdict.CULPRIT, 'd': MemberVerdict.CLEARED}), {'c': _EVIDENCE})
+        scene.state.lapse_conviction('c', LapseReason.MOVED, 'tc-new')
+        scene.state.begin_scan(_scan('obs3', ('e', 'te')))
+        scene.state.abandon_scan('obs3')
+
+        rows = [read_change_row(row) for row in scene.rows()]
+
+        assert [(r.change, r.request_ids, r.tip, r.observation_id, r.alone_reason) for r in rows] == [
+            (RowChange.SCAN_BEGUN, ('a', 'b'), None, 'obs1', None),
+            (RowChange.SCAN_APPLIED, (), None, 'obs1', None),
+            (RowChange.CONVICTED, ('a',), None, None, None),
+            (RowChange.SCAN_BEGUN, ('c', 'd'), None, 'obs2', None),
+            (RowChange.SCAN_APPLIED, (), None, 'obs2', None),
+            (RowChange.LAPSED, ('c',), 'tc-new', None, None),
+            (RowChange.SCAN_BEGUN, ('e',), None, 'obs3', None),
+            (RowChange.SCAN_ABANDONED, (), None, 'obs3', None),
+        ]
+        assert [(r.kind, r.red_set, r.scanning) for r in rows] == [
+            (None, None, None), (None, None, None), (Kind.NEW, None, None), (None, None, None),
+            (None, None, None), (None, None, None), (None, None, None), (None, None, None),
+        ]
+
+    def test_a_malformed_row_is_refused_naming_its_field(self) -> None:
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_change_row({'change': 'landed', 'request_id': 'x'})
+        assert raised.value.field == 'kind'
+
 
 # ---------------------------------------------------------------------------
 # Part B: persistence (6.6)
@@ -549,6 +620,24 @@ class TestRebuild:
 
         assert report.ok
         assert _answers(second) == _answers(first)
+
+    @pytest.mark.parametrize('checkpoint_every', [1, 1000], ids=['checkpointed', 'tail_only'])
+    def test_a_conviction_with_a_failure_category_rebuilds_as_it_was_applied(
+        self, tmp_path: Path, checkpoint_every: int,
+    ) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                       checkpoint_every=checkpoint_every)
+        first.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
+        evidence = FailureEvidence(category=FailureCategory.TEST_FAILURE, cause_hint='assert', report='1 failed')
+        first.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': evidence})
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        assert second.rebuild({'a', 'b'}).ok
+
+        live, replayed = first.pending_convictions()['a'], second.pending_convictions()['a']
+        assert live == replayed
+        assert type(live.evidence.category) is type(replayed.evidence.category)
+        assert live.evidence.category == 'test_failure'
 
     def test_two_rebuilds_agree(self, tmp_path: Path) -> None:
         _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),

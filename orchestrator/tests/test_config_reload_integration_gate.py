@@ -167,11 +167,14 @@ class StubInvoke:
         env_overrides: dict[str, str] | None = None,
         spawn_env: dict[str, str] | None = None,
         startup_grace_secs: float = 120.0,
+        server_error_startup_grace_secs: float | None = None,
+        required_mcp_servers: frozenset[str] = frozenset(),
         working_idle_secs: float | None = None,
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        canon_root: str = '',
     ) -> AgentResult:
         self.calls.append({'model': model})
         return AgentResult(success=True, output='OK')

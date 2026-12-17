@@ -42,7 +42,7 @@ from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_runner import IncumbentImplementerUnresolved
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_eval import CellRequest, RunEnd
+from orchestrator.shadow_run_contract import CellRequest, RunEnd
 from orchestrator.shadow_scoring import consequence_leg_warranted
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowSubject
 

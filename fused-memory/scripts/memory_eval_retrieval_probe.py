@@ -1529,8 +1529,8 @@ def emit_series(series, root: str | Path, *, stamp: str | None = None) -> tuple[
 # D8's runner pattern minus every mutation: CONFIG_PATH from --config,
 # FusedMemoryConfig(), then
 # fused_memory/maintenance/_utils.py::maintenance_service(open_as=READS), which
-# opens and always closes the service. The full opening starts the durable
-# write queue and runs Graphiti startup maintenance, which repairs edges.
+# opens and always closes the service. The full opening opens the durable
+# queue's store, which is the reason this probe opens READS.
 # MemoryService rather than Mem0Backend because a retrieval probe MUST embed
 # its queries — unlike the census, which skips the embedder deliberately, this
 # one cannot.

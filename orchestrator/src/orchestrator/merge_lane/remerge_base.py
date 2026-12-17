@@ -10,6 +10,7 @@ dispatch applies it through :func:`dispatch_anchor`.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from collections.abc import Container, Sequence
 
@@ -34,11 +35,23 @@ def entry_commit(entry: InflightEntry) -> str | None:
 
 def entry_successor_base(entry: InflightEntry) -> str | None:
     """What a successor of *entry* stacks on: the chain tip when *entry*'s
-    dispatch chained links (task 7720), else *entry*'s own merge commit."""
+    dispatch chained links (task 7720), else *entry*'s own merge commit.
+
+    The answer is provisional while :func:`undecided_build` is set:
+    the own commit then stands in for a chain tip not yet built (task 12569).
+    """
     chain = entry.chain
     if chain is not None and chain.links:
         return chain.tip.strip() or None
     return entry_commit(entry)
+
+
+def undecided_build(entry: InflightEntry) -> asyncio.Future[None] | None:
+    """*entry*'s undone build decision while its planned chain is still
+    building, else None (task 12569).  The one definition of the window in
+    which :func:`entry_successor_base` answers provisionally."""
+    decided = entry.successor_base_decided
+    return decided if decided is not None and not decided.done() else None
 
 
 def entry_bases(entry: InflightEntry) -> frozenset[str]:
@@ -103,12 +116,13 @@ def _owner_refusal(
 
 def _newest_live_base(
     main_sha: str, dead_bases: Container[str], frontier: Sequence[InflightEntry],
-) -> RemergeBase:
-    """Walk *frontier* newest to oldest to the first entry with no refusal.
+) -> tuple[RemergeBase, InflightEntry | None]:
+    """Walk *frontier* newest to oldest to the first entry with no refusal:
+    its successor base, and that entry as the anchor's owner.
 
     With none, the reason is the newest refusal's, or NO_TIP when nothing
-    was refused.  A base equal to *main_sha* ends the walk: it and every
-    entry below it have landed.
+    was refused, and there is no owner.  A base equal to *main_sha* ends the
+    walk: it and every entry below it have landed.
     """
     newest_refusal: RemergeReason | None = None
     for at in reversed(range(len(frontier))):
@@ -119,9 +133,24 @@ def _newest_live_base(
             break
         refusal = _owner_refusal(at, main_sha, dead_bases, frontier)
         if refusal is None:
-            return RemergeBase(base, RemergeReason.LIVE_TIP)
+            return RemergeBase(base, RemergeReason.LIVE_TIP), frontier[at]
         newest_refusal = newest_refusal or refusal
-    return RemergeBase(None, newest_refusal or RemergeReason.NO_TIP)
+    return RemergeBase(None, newest_refusal or RemergeReason.NO_TIP), None
+
+
+def _anchor_and_owner(
+    main_sha: str,
+    dead_bases: Container[str],
+    frontier: Sequence[InflightEntry],
+    *,
+    permit_available: bool,
+) -> tuple[RemergeBase, InflightEntry | None]:
+    """:func:`choose_remerge_base`'s anchor, and the entry that owns it; no
+    owner when the anchor falls to main."""
+    anchor, owner = _newest_live_base(main_sha.strip(), dead_bases, frontier)
+    if anchor.speculative and not permit_available:
+        return RemergeBase(None, RemergeReason.NO_PERMIT), None
+    return anchor, owner
 
 
 def choose_remerge_base(
@@ -138,9 +167,9 @@ def choose_remerge_base(
     *frontier* is ordered oldest first.  A live tip still falls to main when
     no permit is available, since a stacked item must hold one.
     """
-    anchor = _newest_live_base(main_sha.strip(), dead_bases, frontier)
-    if anchor.speculative and not permit_available:
-        return RemergeBase(None, RemergeReason.NO_PERMIT)
+    anchor, _owner = _anchor_and_owner(
+        main_sha, dead_bases, frontier, permit_available=permit_available,
+    )
     return anchor
 
 
@@ -223,10 +252,16 @@ def claim_remerge_base(
 @dataclasses.dataclass(frozen=True)
 class DispatchAnchor:
     """The base policy's anchor for an item at dispatch, and whether the
-    item's tree lacks it, so the item is re-merged onto it first."""
+    item's tree lacks it, so the item is re-merged onto it first.
+
+    *tip_pending* is True while the anchor's owner is still building its
+    planned chain: ``anchor.tip`` is provisional, so the dispatch waits for
+    the build to decide (task 12569).
+    """
 
     anchor: RemergeBase
     restack: bool
+    tip_pending: bool = False
 
     def __post_init__(self) -> None:
         if self.restack and not self.anchor.speculative:
@@ -234,6 +269,16 @@ class DispatchAnchor:
                 'DispatchAnchor restacks only onto a speculative anchor; got '
                 f'reason={self.anchor.reason.value!r} tip={self.anchor.tip!r}',
             )
+        if self.tip_pending and not self.anchor.speculative:
+            raise ValueError(
+                'DispatchAnchor is pending only on a speculative anchor; got '
+                f'reason={self.anchor.reason.value!r} tip={self.anchor.tip!r}',
+            )
+
+
+def _owner_pending(owner: InflightEntry | None) -> bool:
+    """Whether the anchor's *owner* is still deciding its successor base."""
+    return owner is not None and undecided_build(owner) is not None
 
 
 def dispatch_anchor(
@@ -244,14 +289,17 @@ def dispatch_anchor(
     frontier: Sequence[InflightEntry],
     ledger: PermitLedger[SpecPermit],
 ) -> DispatchAnchor:
-    """Where *item* should be built at dispatch, and whether it must restack.
+    """Where *item* should be built at dispatch, whether it must restack, and
+    whether that anchor is still provisional.
 
     A permit counts as available when *item* still holds one or the ledger
-    has a free slot.  Pure: it never acquires.
+    has a free slot.  Refusals and the permit rule are applied before
+    pending is asked, so an item that cannot stack never waits.  Pure: it
+    never acquires.
     """
     permit_available = _live_permit(item.permit) is not None or ledger.slot_available > 0
-    anchor = choose_remerge_base(
+    anchor, owner = _anchor_and_owner(
         main_sha, dead_bases, frontier, permit_available=permit_available,
     )
     restack = anchor.tip is not None and not tree_contains(item.base_sha, anchor.tip, frontier)
-    return DispatchAnchor(anchor, restack)
+    return DispatchAnchor(anchor, restack, tip_pending=_owner_pending(owner))

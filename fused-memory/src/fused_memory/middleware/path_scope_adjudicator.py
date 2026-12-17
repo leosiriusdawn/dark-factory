@@ -44,12 +44,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import (
-    BUDGET_EXHAUSTED_SUBTYPE,
+from shared.cli_invoke import invoke_with_cap_retry, no_mcp_servers_config
+from shared.cli_result import (
     AgentResult,  # (re-exported for tests)
-    invoke_with_cap_retry,
+    CliSubtype,
     is_zero_output_timeout,
-    no_mcp_servers_config,
 )
 from shared.neutral_cwd import neutral_cli_cwd
 
@@ -395,7 +394,7 @@ class PathScopeAdjudicator:
             #       the ZOT breaker path;
             #   (b) zero-cost error_max_budget_usd from a schema-tool-denied
             #       pre-turn failure are NOT misclassified as a budget defect.
-            if agent_result.subtype == BUDGET_EXHAUSTED_SUBTYPE and agent_result.cost_usd > 0:
+            if agent_result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD and agent_result.cost_usd > 0:
                 misconfig_reason = (
                     f'budget-misconfig: error_max_budget_usd '
                     f'cost_usd={agent_result.cost_usd} turns={agent_result.turns} '

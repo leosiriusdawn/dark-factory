@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from collections.abc import Callable
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
@@ -64,6 +65,7 @@ from orchestrator.verify_cmd import (
     _split_at_unbalanced_close,
     _unspliceable_pytest_spans,
     apply_pytest_numprocesses,
+    apply_pytest_numprocesses_to_segments,
     cargo_scope,
     describe_dropped_clauses,
     govern_cpu,
@@ -72,6 +74,7 @@ from orchestrator.verify_cmd import (
     promote_cwd_to_project,
     render,
     reproject,
+    retargetable_pytest_parse,
     scope_to,
     serial_pytest,
     split_and_chain_segments,
@@ -552,6 +555,50 @@ class TestScopeTo:
         cmd = parse_config_command('uv run --project fused-memory pyright fused-memory/')
         scoped = scope_to(cmd, ['fused-memory/tests/test_pyright_gate_probe.py'])
         assert render(scoped) == 'uv run --project fused-memory pyright fused-memory/tests/test_pyright_gate_probe.py'
+
+
+class TestRetargetablePytestParse:
+    """retargetable_pytest_parse(raw): the parse the scoper may retarget with every flag kept, else None (task 14032)."""
+
+    @pytest.mark.parametrize('flag_and_value', [
+        '-r A', '--basetemp tmp', '--color yes', '--durations 10', '--import-mode importlib', '--log-level INFO',
+        '--capture fd',
+    ])
+    def test_a_target_after_an_unbound_flag_is_refused(self, flag_and_value: str):
+        assert retargetable_pytest_parse(f'uv run --project shared pytest tests/ {flag_and_value}') is None
+
+    @pytest.mark.parametrize('raw', [
+        'pytest -n auto tests/',
+        'pytest tests/ --durations=10 --import-mode=importlib',
+        'pytest tests/ -q',
+        'pytest tests/',
+    ])
+    def test_an_unambiguous_command_returns_its_parse(self, raw: str):
+        assert retargetable_pytest_parse(raw) == parse_config_command(raw)
+
+    @pytest.mark.parametrize('raw', [
+        'cd a && uv run pytest tests/ && cd ../b && uv run pytest tests/',
+        'mypy src/',
+    ], ids=['raw-retained-chain', 'opaque'])
+    def test_a_command_with_no_structured_pytest_parse_is_refused(self, raw: str):
+        assert retargetable_pytest_parse(raw) is None
+
+    @pytest.mark.parametrize('flag', [
+        '-c pyproject.toml', '-cpyproject.toml', '--config-file=pyproject.toml', '--rootdir=.', '--rootdir .',
+        '--confcutdir=.', '--ignore=tests/slow', '--ignore-glob=*slow*', '--basetemp=tmp', '--junitxml=out.xml',
+        '--log-file=log.txt', '--cov=src', '--cov-config=.coveragerc', '--cov-report=xml:cov.xml', '--html=r.html',
+    ])
+    def test_a_cwd_shifted_command_with_a_path_valued_flag_is_refused(self, flag: str):
+        assert retargetable_pytest_parse(f'uv run --directory mymod pytest tests/ {flag}') is None
+
+    def test_a_leading_cd_is_a_cwd_shift_too(self):
+        assert retargetable_pytest_parse('cd mymod && uv run pytest tests/ -c pyproject.toml') is None
+
+    def test_a_path_valued_flag_is_kept_with_no_cwd_shift(self):
+        raw = 'uv run --project shared pytest tests/scripts/ --ignore=tests/scripts/slow'
+        parsed = retargetable_pytest_parse(raw)
+        assert parsed == parse_config_command(raw)
+        assert parsed is not None and parsed.base_flags == ('--ignore=tests/scripts/slow',)
 
 
 class TestStripCwd:
@@ -3691,6 +3738,113 @@ class TestSplitAndChainSegmentsRefuses:
         good = split_and_chain_segments(ROOT_TEST_COMMAND)
         assert good is not None
         assert len(good) == len(_EXPECTED_ROOT_TEST_SEGMENTS)
+
+
+class TestApplyPytestNumprocessesToSegments:
+    """``-n <n>`` appended in place to the chain segments a selector picks (task 3589).
+
+    The merge history leg is one unsegmented ``&&`` chain, so its ini-literal
+    segments are re-pinned here, one by one, while every other byte stays put.
+    """
+
+    HISTORY_SHAPED = (
+        "uv run --directory a pytest tests/ -m 'x and not y' --timeout=300"
+        ' && uv run --directory b pytest tests/ --timeout=300'
+        ' && uv run --directory c pytest tests/'
+    )
+
+    @staticmethod
+    def _selects_a_and_c(segment: ChainSegment) -> bool:
+        return segment.command.startswith(('uv run --directory a ', 'uv run --directory c '))
+
+    @staticmethod
+    def _selects_all_recording(offered: list[ChainSegment]) -> Callable[[ChainSegment], bool]:
+        def selects(segment: ChainSegment) -> bool:
+            offered.append(segment)
+            return True
+
+        return selects
+
+    def test_only_the_selected_segments_gain_the_flag(self):
+        result = apply_pytest_numprocesses_to_segments(
+            self.HISTORY_SHAPED, '16', self._selects_a_and_c,
+        )
+
+        assert result == (
+            "uv run --directory a pytest tests/ -m 'x and not y' --timeout=300 -n 16"
+            ' && uv run --directory b pytest tests/ --timeout=300'
+            ' && uv run --directory c pytest tests/ -n 16'
+        )
+
+    def test_cd_clauses_are_folded_and_never_offered(self):
+        seen: list[str] = []
+
+        def selects(segment: ChainSegment) -> bool:
+            seen.append(segment.cwd_rel)
+            return segment.cwd_rel == 'b'
+
+        result = apply_pytest_numprocesses_to_segments(
+            'cd a && pytest tests/ && cd ../b && pytest tests/', '16', selects,
+        )
+
+        assert result == 'cd a && pytest tests/ && cd ../b && pytest tests/ -n 16'
+        assert seen == ['a', 'b']
+
+    def test_a_selector_that_picks_nothing_keeps_the_chain(self):
+        assert apply_pytest_numprocesses_to_segments(
+            self.HISTORY_SHAPED, '16', lambda _segment: False,
+        ) == self.HISTORY_SHAPED
+
+    @pytest.mark.parametrize(
+        'raw',
+        [
+            pytest.param('pytest tests/', id='single-command'),
+            pytest.param('pytest a ; pytest b', id='semicolon'),
+            pytest.param('pytest a || pytest b', id='or-chain'),
+            pytest.param('FOO=1 && pytest a && pytest b', id='assignment-clause'),
+        ],
+    )
+    def test_a_chain_segmentation_refuses_is_kept_unasked(self, raw):
+        offered: list[ChainSegment] = []
+
+        result = apply_pytest_numprocesses_to_segments(
+            raw, '16', self._selects_all_recording(offered),
+        )
+
+        assert result == raw
+        assert offered == []
+
+    @pytest.mark.parametrize('n', ['', 'auto'])
+    def test_no_literal_count_keeps_the_chain_unasked(self, n):
+        offered: list[ChainSegment] = []
+
+        result = apply_pytest_numprocesses_to_segments(
+            self.HISTORY_SHAPED, n, self._selects_all_recording(offered),
+        )
+
+        assert result == self.HISTORY_SHAPED
+        assert offered == []
+
+    def test_the_segment_structure_is_kept(self):
+        def structure(raw: str) -> list[tuple[str, str]]:
+            segments = split_and_chain_segments(raw)
+            assert segments is not None, raw
+            return [(segment.cwd_rel, segment.label) for segment in segments]
+
+        result = apply_pytest_numprocesses_to_segments(
+            self.HISTORY_SHAPED, '16', self._selects_a_and_c,
+        )
+
+        assert structure(result) == structure(self.HISTORY_SHAPED)
+
+    def test_a_subshell_segment_takes_the_flag_inside_its_group(self):
+        result = apply_pytest_numprocesses_to_segments(
+            '( cd x && pytest tests/ ) && pytest tests/',
+            '16',
+            lambda segment: segment.command.startswith('('),
+        )
+
+        assert result == '( cd x && pytest tests/ -n 16 ) && pytest tests/'
 
 
 class TestSplitAndChainSegmentsLiveConfigDrift:

@@ -390,6 +390,19 @@ test or config patches later.
 | `_HEARTBEAT_POLL_S` | merge_lane/liveness.py | How often the worker heartbeat loop wakes (30.0 s); moved out of the worker, task 5036 |
 | `_MERGE_AHEAD_BOUND` | merge_lane/liveness.py | Max counted (non-speculative, non-train) items in the verifier queue at once (= 1; Mechanism 1, task 1646); moved out of the worker, task 5036 |
 
+### 7.5a merge_lane/finalize_head_liveness.py — phantom finalize-head backstop (task 3235)
+
+Detection only: nothing is retired and no Future is resolved. An escalation whose task_id starts
+with `__merge_phantom_finalize_head__` (followed by the request_id) was filed from here.
+
+| Symbol | Location | Description |
+|--------|----------|-------------|
+| `assess_finalize_head()` | merge_lane/finalize_head_liveness.py | Evidence that a finalize-head candidate is a phantom: no `_finalize_inflight` call for it is running (`_finalize_running`), its pending verify/gate task is dead, its verify is past `LaneTimingBudgets.no_progress_budget_secs` (the lane's no-progress budget), and every worktree it advertises is gone from disk and git's registry |
+| `PhantomHeadMonitor` | merge_lane/finalize_head_liveness.py | Confirms a phantom only after `PHANTOM_FINALIZE_HEAD_CONFIRM_SECS` of continuous observation, once per episode |
+| `alarm_phantom_finalize_head()` | merge_lane/finalize_head_liveness.py | WARNING plus an L1 `merge_request_stuck` escalation keyed `__merge_phantom_finalize_head__<request_id>`, plus an `escalation_created` event |
+| `_check_phantom_finalize_heads()` | merge_lane/worker.py | The heartbeat sweep: assesses every candidate and alarms on confirmed ones; runs in `_maybe_log_queue_heartbeat` before the depth gate |
+| `_finalize_head_candidates()` | merge_lane/worker.py | The single derivation of a finalize-head candidate (an `InflightEntry` in `_live_items`, absent from `_inflight`, not TERMINAL), shared by `_finalizing_head_entry` and the sweep |
+
 ### 7.6 suffix_graph.py — SuffixConflictTracker (conflict graph + bounce state) (MQ-refactor task δ)
 
 The two-layer suffix-conflict machinery — the `SuffixConflictGraph` immutable conflict-graph
@@ -480,12 +493,14 @@ API as one-statement delegators.
 | `select_train_members()` / `line_ranges_stackable()` | merge_lane/train_selection.py | Select a mutually-stackable train subset, capped at `max_members` (moved from `workflow.py`) |
 | `MergeIntake` | merge_lane/intake_buffers.py | Sole writer of the lane buffers, the redispatch park and the `SuffixConflictTracker` |
 | `IntakeLifecycle` | merge_lane/intake_buffers.py | Frozen port of the five lifecycle-registry operations the intake drives |
-| `MergeIntake.buffer_owned_request()` | merge_lane/intake_buffers.py | Register at QUEUED, advance to LANE_BUFFERED, buffer and journal a fresh request; coalesces a re-entrant drain |
+| `MergeIntake.buffer_owned_request()` | merge_lane/intake_buffers.py | Register at QUEUED, advance to LANE_BUFFERED, buffer a fresh request and re-admit it to the journal (idempotent); coalesces a re-entrant drain |
 | `MergeIntake.drain_into_lanes()` | merge_lane/intake_buffers.py | Non-blocking queue drain; returns whether it consumed the shutdown sentinel |
 | `MergeIntake.pop_next_pickable()` / `MergeIntake.pool_order()` | merge_lane/intake_buffers.py | The one pick from the lane buffers, in `merge_pool.order` (`merge_lane/pool_order.py`): lane priority, then the clique-minimal item by aging key under `arrival`, or the first pickable by task priority under `priority` |
 | `MergeIntake.take_buffered()` / `restore_buffered()` | merge_lane/intake_buffers.py | δ chain-link walk: take a buffered link by task id, put it back at its exact slot |
 | `MergeIntake.request_redispatch()` / `next_redispatch()` | merge_lane/intake_buffers.py | Park an item for re-dispatch (back, or front with `front=True`) and pop the next one |
-| `MERGE_WORKER_SHUTDOWN_REASON` | merge_lane/intake_buffers.py | Shutdown reason whose `blocked` outcome keeps a request in the durable journal |
+| `MERGE_WORKER_SHUTDOWN_REASON` | merge_lane/queue_store.py | Shutdown reason whose `blocked` outcome keeps a request in the durable journal |
+| `JournaledMergeQueue` / `MergeQueueStore.admit()` | merge_lane/queue_store.py | The harness's merge queue journals each request it accepts, at its put (task 4839); `admit` removes the record at a terminal that does not survive a restart |
+| `survives_restart()` | merge_lane/queue_store.py | Whether a settled request comes back on the next start: a shutdown outcome or a non-operator cancel does; every other terminal drops its journal record |
 | `HaltState` | merge_lane/halt.py | Lane halts, their owners and the operator halt |
 | `TipRelation` / `classify_tip_relation()` / `resolve_divergent()` | merge_lane/tip_relation.py | Topological relation of two branch tips (SAME / SUPERSET / SUBSET / DIVERGENT); a DIVERGENT pair is resolved by patch-id content comparison |
 | `AttachAction` / `decide_attach_action()` / `resolve_attach_action()` | merge_lane/tip_relation.py | What a new submission for an already in-flight branch does (COALESCE / RESNAPSHOT / ATTACH_AND_CHAIN / ATTACH_CONTAINMENT) |

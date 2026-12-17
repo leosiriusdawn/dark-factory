@@ -1472,6 +1472,7 @@ async def apply_auto_verdict(
         topic=topic,
         canonical_content=canonical_content,
         retain_ids=to_tag,
+        group_ids=verdict.retain_ids,
         category=category,
         agent_id=agent_id,
         run_id=run_id,

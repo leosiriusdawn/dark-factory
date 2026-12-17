@@ -31,26 +31,24 @@ drifts up or down under an unchanged bound is never raised twice.
 from __future__ import annotations
 
 import argparse
-import functools
 import json
 import math
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
-from dashboard.config import DashboardConfig
+import mcp_servers
 from junit_case_marks import CaseMarks, Unresolved
+from mcp_servers import ToolCall
 from orchestrator.config import load_config
 from orchestrator.verify_plan import FileKind, classify_file
 from shared.junit_cases import CaseOutcome, JunitCase
-from shared.mcp_post import mcp_server_base
-from shared.mcp_session import SyncMcpSession
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
@@ -86,7 +84,6 @@ __all__ = [
     'Report',
     'RunConfig',
     'RunResult',
-    'ToolCall',
     'WorstRow',
     'judge_anchors',
     'judge_legs',
@@ -174,6 +171,8 @@ class GreenRun:
     summary_path: str
     cmd: str
     role: str | None
+    # The remote runner that ran the leg (scripts/verify_budget_census.py::RecordPath.runner), None for this host.
+    runner: str | None
 
 
 @dataclass(frozen=True)
@@ -453,7 +452,7 @@ def _is_green_test(command: object) -> bool:
 
 
 def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenRun]:
-    """Per wanted infix, the longest green ``test`` command of any record, any role and any command."""
+    """Per wanted infix, the longest green ``test`` command of any record, any role, any runner and any command."""
     wanted = frozenset(infixes)
     worst: dict[str, GreenRun] = {}
     for record in corpus.records:
@@ -475,6 +474,7 @@ def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenR
                 summary_path=str(record.where.path),
                 cmd=str(command.get('cmd', '')),
                 role=record.role,
+                runner=record.where.runner,
             )
     return worst
 
@@ -524,9 +524,6 @@ STAMP_PATH = 'data/timeout-headroom-selfcheck/state.json'
 DRY_RUN_COMMAND = 'uv run --no-sync --project shared python scripts/timeout_headroom_selfcheck.py --dry-run'
 ESCALATION_TIMEOUT_SECS = 30
 _UNRESOLVED_EXAMPLES = 20
-
-ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
-"""One MCP tool call: tool name and arguments in, the unwrapped result out."""
 
 
 class FailureStage(StrEnum):
@@ -704,7 +701,11 @@ def _anchor_line(report: AnchorReport) -> str:
 
 
 def _leg_line(report: LegReport) -> str:
-    worst = 'no green run' if report.worst_run is None else f'W {report.worst_run.seconds:.2f}s'
+    run = report.worst_run
+    worst = (
+        'no green run' if run is None
+        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner})'
+    )
     held = report.held_ceiling
     holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
     return (
@@ -871,7 +872,9 @@ def _body(finding: Finding) -> _Body:
         ),
         observation=(
             f'green test command took {green.seconds:.2f}s in task {green.task_id} attempt '
-            f'{green.attempt} (role {green.role}): {green.cmd}'
+            f'{green.attempt} (role {green.role})'
+            + ('' if green.runner is None else f' on runner {green.runner}')
+            + f': {green.cmd}'
         ),
         ref=green.summary_path,
     )
@@ -945,18 +948,10 @@ def read_leg_facts(project_root: Path) -> LegFacts:
 
 def escalation_url(project_root: Path) -> str:
     """The escalation server's MCP URL from *project_root*'s orchestrator config, or a CONFIG failure."""
-    config = DashboardConfig(project_root=project_root)
-    url = config.escalation_urls.get(config.project_root.name)
-    if url is None:
-        raise SelfcheckFailure(
-            FailureStage.CONFIG, f'{config.project_root} configures no escalation server (escalation.port)'
-        )
-    return url
-
-
-def _call_tool(base_url: str, tool: str, arguments: dict[str, object], *, timeout: float) -> dict:
-    with SyncMcpSession(base_url, client_name=AGENT_ROLE, timeout=timeout) as session:
-        return session.call_tool(tool, arguments)
+    try:
+        return mcp_servers.escalation_url(project_root)
+    except mcp_servers.EscalationUnconfigured as exc:
+        raise SelfcheckFailure(FailureStage.CONFIG, str(exc)) from exc
 
 
 def _no_escalation(tool: str, arguments: dict[str, object]) -> Mapping[str, object]:
@@ -965,8 +960,13 @@ def _no_escalation(tool: str, arguments: dict[str, object]) -> Mapping[str, obje
 
 def build_ports(project_root: Path, *, escalation_mcp_url: str | None) -> Ports:
     """The escalation server over the real transport; None takes the project's configured URL."""
-    base = mcp_server_base(escalation_mcp_url or escalation_url(project_root))
-    return Ports(escalation=functools.partial(_call_tool, base, timeout=ESCALATION_TIMEOUT_SECS))
+    return Ports(
+        escalation=mcp_servers.tool_call(
+            escalation_mcp_url or escalation_url(project_root),
+            client_name=AGENT_ROLE,
+            timeout=ESCALATION_TIMEOUT_SECS,
+        )
+    )
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -170,6 +170,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'write_triage.judge_api_url',
     'write_triage.judge_api_key',
     'write_triage.judge_timeout_seconds',
+    'write_triage.judge_max_attempts',
+    'write_triage.judge_retry_base_delay_seconds',
     'write_triage.judge_candidate_count',
     'write_triage.judge_reasoning_effort',
     'write_triage.judge_field_chars',
@@ -229,9 +231,11 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # NOTE the bar gates on a SELF-REPORTED agent_id, so it deters misuse by
     # cooperating callers rather than enforcing a security boundary.
     'entity_mint.allowed_agent_prefixes',
-    # Read live per call by MemoryService and cross_graph_move and passed as
-    # the timeout argument to GraphitiBackend.identity_lock (task 9194).
+    # All three identity-lock bounds are read live per call by
+    # GraphitiBackend.bounded_identity_locks (tasks 9194, 13035).
     'identity_lock.acquire_timeout_seconds',
+    'identity_lock.maintenance_acquire_timeout_seconds',
+    'identity_lock.maintenance_max_hold_seconds',
     # Mint-path storm-alarm knobs, read live off the shared config by
     # MemoryService.ensure_entity_node and passed INTO StormCounter.record() on
     # every call, for exactly the reason spelled out for the mem0_update storm
@@ -322,6 +326,23 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'link_heal.max_adjudications_per_run',
     'link_heal.calibration_kappa_margin',
     'link_heal.calibration_min_project_items',
+    # ---- The overtaken-claim adjudicator (task 12466;
+    # plans/fused-recall-relations-and-routes-prd.md C7) ----
+    # The consumer is fused-memory/scripts/overtaken_claims.py, which loads
+    # config at each run start. ``writes`` reloads whole, as curator.janitor
+    # does: only curator.pack_sweep is descended leaf by leaf.
+    'overtaken_claims.projects',
+    'overtaken_claims.writes',
+    'overtaken_claims.adjudicator_model',
+    'overtaken_claims.shard_size',
+    'overtaken_claims.field_chars',
+    'overtaken_claims.shard_failure_streak',
+    'overtaken_claims.max_adjudications_per_run',
+    'overtaken_claims.rejudge_after_days',
+    'overtaken_claims.max_write_attempts',
+    'overtaken_claims.unclear_share_ceiling',
+    'overtaken_claims.share_alarm_min_verdicts',
+    'overtaken_claims.backlog_alarm_runs',
     # The held-follow-up packing sweep (task 8452). PackSweep reads
     # self._config.curator.pack_sweep off the shared FusedMemoryConfig at every
     # tick and before every sleep, and captures nothing at construction
@@ -334,12 +355,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'curator.pack_sweep.max_packs_per_run',
     'curator.pack_sweep.max_judge_calls_per_run',
     'curator.pack_sweep.write_failure_streak',
-    # The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md
-    # §4.14). Read per call by middleware/cancel_children_gate.py::enforce_reader off the
-    # interceptor's config, which server/main.py constructs from the same FusedMemoryConfig
-    # instance memory_service.config holds; never captured by value. Restart-only would make
-    # task 8147's flip wait for a redeploy.
-    'cancel_children.enforce',
+    # The cancel-reason gate's enforce flag (task 8264; docs/task-authoring.md §9). Read per
+    # call by middleware/cancel_reason_gate.py::enforce_reader off the interceptor's config,
+    # which server/main.py constructs from the same FusedMemoryConfig instance
+    # memory_service.config holds; never captured by value. Restart-only would make the flip
+    # follow-up, and turning it back off, wait for a redeploy.
+    'cancel_reason.enforce',
 })
 
 # The nested submodels (``section.submodel``) whose own leaves are reloaded one by

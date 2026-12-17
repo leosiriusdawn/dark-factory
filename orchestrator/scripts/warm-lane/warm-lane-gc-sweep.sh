@@ -12,7 +12,7 @@
 # The on-demand dark-factory ε path (disk-guard check → reclaim → requeue on low disk)
 # is separate; this wrapper is the BACKGROUND sweep that keeps the pool lean.
 #
-# Fail-open: if the warm-lane mount (worktree_base / --mount) does not exist,
+# Fail-open: if the warm-lane worktrees dir (worktree_base / --mount) does not exist,
 # warn on stderr and exit 0 — the timer must degrade quietly on a cold host or
 # before the loopback mount is provisioned (inv.6 cold-fallback philosophy).
 #
@@ -66,8 +66,10 @@
 #                      passes as str(self.worktree_base) to warm-lane scripts
 #                      (git_ops.py _run_warm_lane_gc_reclaim line 1401); NOT
 #                      the XFS mount point.  Forwarded verbatim to gc.sh --mount.
-#                      Default: /home/leo/src/warm-lanes/worktrees or
-#                      $REIFY_WARM_LANE_GC_SWEEP_MOUNT.
+#                      Default: $REIFY_WARM_LANE_WORKTREES, else
+#                      $REIFY_WARM_LANE_MOUNT/worktrees; no built-in path — the
+#                      installed unit passes --mount. Nothing resolved is a
+#                      wiring error (exit 2), not a fail-open skip.
 #   --gc-script PATH   Path to warm-lane-gc.sh (default: sibling warm-lane-gc.sh;
 #                      overridable for hermetic tests via $REIFY_WARM_LANE_GC_SWEEP_GC_SCRIPT).
 #   --df CMD           df command override (default: df; env:
@@ -95,13 +97,18 @@
 # Exit codes:
 #   0  — Sweep attempted or skipped (fail-open).
 #   1  — Runtime error propagated from gc.sh.
-#   2  — Usage/WIRING error: unknown flag, non-integer --critical-free-gib, an
+#   2  — Usage/WIRING error: unknown flag, no worktrees dir resolved (no
+#        --mount, REIFY_WARM_LANE_WORKTREES or REIFY_WARM_LANE_MOUNT), a retired
+#        worktrees env name set (any name in WARM_LANE_WORKTREES_RETIRED,
+#        scripts/lib_warm_lane_worktrees.sh), non-integer --critical-free-gib, an
 #        unknown REIFY_WARM_LANE_GC_SWEEP_MODE, or a missing sibling library
-#        (scripts/lib_live_refs.sh — an incomplete deployment, which no retry
-#        fixes). Matches warm-lane-gc.sh's taxonomy.
+#        (scripts/lib_live_refs.sh or scripts/lib_warm_lane_worktrees.sh — an
+#        incomplete deployment, which no retry fixes). Matches
+#        warm-lane-gc.sh's taxonomy.
 #
 # Env knobs:
-#   REIFY_WARM_LANE_GC_SWEEP_MOUNT               — default --mount
+#   REIFY_WARM_LANE_WORKTREES                    — default --mount (else
+#                                                  $REIFY_WARM_LANE_MOUNT/worktrees)
 #   REIFY_WARM_LANE_GC_SWEEP_GC_SCRIPT           — default --gc-script
 #   REIFY_WARM_LANE_GC_SWEEP_DF                  — default --df
 #   REIFY_WARM_LANE_GC_SWEEP_CRITICAL_FREE_GIB   — default --critical-free-gib
@@ -139,12 +146,26 @@ fi
 # shellcheck source=scripts/lib_live_refs.sh
 source "$SCRIPT_DIR/lib_live_refs.sh"
 
+# The worktrees-dir input contract (env default, the retired alias names),
+# shared with warm-lane-gc.sh (task 14277); same fail-loud rule, ordered after
+# the guard above so A4 still names lib_live_refs.sh (E5 pins this one).
+if [ ! -f "$SCRIPT_DIR/lib_warm_lane_worktrees.sh" ]; then
+    echo "warm-lane-gc-sweep.sh: ERROR — scripts/lib_warm_lane_worktrees.sh not found next to warm-lane-gc-sweep.sh" >&2
+    exit 2
+fi
+# shellcheck source=scripts/lib_warm_lane_worktrees.sh
+source "$SCRIPT_DIR/lib_warm_lane_worktrees.sh"
+
 # ── log helpers (all write to stderr) ──────────────────────────────────────────
 _warn() { printf '[warm-lane-gc-sweep] WARN:  %s\n' "$*" >&2; }
 _info() { printf '[warm-lane-gc-sweep] INFO:  %s\n' "$*" >&2; }
 
 # ── usage ───────────────────────────────────────────────────────────────────────
 _usage() {
+    # The retired names render from the lib's array, their one home.
+    local retired sep=$',\n         '
+    printf -v retired "%s${sep}" "${WARM_LANE_WORKTREES_RETIRED[@]}"
+    retired="${retired%"$sep"}"
     cat >&2 <<EOF
 Usage: $(basename "$0") [--mount DIR] [--gc-script PATH] [--df CMD] [--critical-free-gib N]
 
@@ -155,7 +176,9 @@ Usage: $(basename "$0") [--mount DIR] [--gc-script PATH] [--df CMD] [--critical-
 
   Options:
     --mount DIR        Warm-lane WORKTREES base dir — NOT the XFS mount point
-                       (default: /home/leo/src/warm-lanes/worktrees).
+                       (default: \$REIFY_WARM_LANE_WORKTREES, else
+                       \$REIFY_WARM_LANE_MOUNT/worktrees; no built-in path —
+                       the installed unit passes --mount).
     --gc-script PATH   Path to warm-lane-gc.sh (default: sibling warm-lane-gc.sh).
     --df CMD           df command override (default: df). Hermetic-test seam.
     --critical-free-gib N
@@ -169,9 +192,12 @@ Usage: $(basename "$0") [--mount DIR] [--gc-script PATH] [--df CMD] [--critical-
   Exit codes:
     0  — Sweep attempted or skipped (fail-open on missing mount).
     1  — Runtime error from gc.sh.
-    2  — Usage/wiring error: unknown flag, non-integer --critical-free-gib,
-         an unknown REIFY_WARM_LANE_GC_SWEEP_MODE, or a missing sibling
-         scripts/lib_live_refs.sh.
+    2  — Usage/wiring error: unknown flag, no worktrees dir resolved,
+         non-integer --critical-free-gib, an unknown
+         REIFY_WARM_LANE_GC_SWEEP_MODE, a missing sibling
+         scripts/lib_live_refs.sh or scripts/lib_warm_lane_worktrees.sh, or
+         any of these retired worktrees env names set:
+         ${retired}.
 
   Env: REIFY_WARM_LANE_GC_SWEEP_MODE=full (default) | trash-and-emergency.
        trash-and-emergency invokes warm-lane-gc.sh only when the floor engages
@@ -276,7 +302,7 @@ _reap_stale_trash() {
 }
 
 # ── defaults ───────────────────────────────────────────────────────────────────
-MOUNT="${REIFY_WARM_LANE_GC_SWEEP_MOUNT:-/home/leo/src/warm-lanes/worktrees}"
+MOUNT="$(warm_lane_worktrees_resolve "${REIFY_WARM_LANE_WORKTREES:-}" "${REIFY_WARM_LANE_MOUNT:-}")"
 GC_SCRIPT="${REIFY_WARM_LANE_GC_SWEEP_GC_SCRIPT:-$SCRIPT_DIR/warm-lane-gc.sh}"
 DF="${REIFY_WARM_LANE_GC_SWEEP_DF:-df}"
 CRITICAL_FREE_GIB="${REIFY_WARM_LANE_GC_SWEEP_CRITICAL_FREE_GIB:-2}"
@@ -310,6 +336,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Both input-contract checks come before any other validation and before the
+# trash reaper, so a refused or unresolved invocation acts on nothing.
+warm_lane_worktrees_refuse_retired || exit 2
+# Nothing resolved is a misconfigured caller, not a cold host: fail-open below
+# covers only a resolved dir that does not exist.
+if [ -z "$MOUNT" ]; then
+    _warn "No warm-lane worktrees dir: pass --mount DIR or set REIFY_WARM_LANE_WORKTREES (or REIFY_WARM_LANE_MOUNT, whose worktrees/ is used)."
+    _warn "Run '$(basename "$0") --help' for usage."
+    exit 2
+fi
+
 # Validate --critical-free-gib is a non-negative integer (misconfiguration is
 # a wiring bug, not transient pressure — exit 2 so it's loud rather than
 # silently comparing against a bogus floor). Mirrors warm-lane-disk-guard.sh's
@@ -332,9 +369,9 @@ case "$MODE" in
         exit 2 ;;
 esac
 
-# ── fail-open: skip if mount dir does not exist ────────────────────────────────
+# ── fail-open: skip if the worktrees dir does not exist ────────────────────────
 if [ ! -d "$MOUNT" ]; then
-    _warn "warm-lane mount dir does not exist: $MOUNT — skipping GC sweep (fail-open)"
+    _warn "warm-lane worktrees dir does not exist: $MOUNT — skipping GC sweep (fail-open)"
     exit 0
 fi
 

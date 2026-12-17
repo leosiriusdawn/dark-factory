@@ -58,6 +58,7 @@ from orchestrator.merge_lane.types import (
     ItemLifecycleState,
     MergeRequest,
     NoHost,
+    ParkedDispatch,
     RemergeBase,
     RemergeReason,
     SpecPermit,
@@ -853,7 +854,7 @@ async def _dead_based_straggler(
     return straggler, permit
 
 
-async def _dispatch(worker: SpeculativeMergeWorker, item: RealMergeItem) -> InflightEntry | NoHost:
+async def _dispatch(worker: SpeculativeMergeWorker, item: RealMergeItem) -> InflightEntry | ParkedDispatch:
     return await worker.verify_dispatch.dispatch(item)
 
 
@@ -863,7 +864,7 @@ def _the_row(store: _LateArrivalFakeEventStore, event_type: EventType) -> dict[s
     return rows[0]['data']
 
 
-def _replacement(entry: InflightEntry | NoHost) -> RealMergeItem:
+def _replacement(entry: InflightEntry | ParkedDispatch) -> RealMergeItem:
     assert isinstance(entry, InflightEntry), entry
     assert isinstance(entry.item, RealMergeItem), entry.item
     return entry.item

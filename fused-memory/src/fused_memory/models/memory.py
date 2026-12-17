@@ -14,6 +14,7 @@ from fused_memory.models.enums import (
     QueryType,
     SourceStore,
 )
+from fused_memory.utils.referent_resolution import DeclaredLink
 
 
 class EpisodeStatus(StrEnum):
@@ -65,6 +66,10 @@ class MemoryResult(BaseModel):
     # rank, so `relevance_score` is not meaningful for it. Always present in model_dump()
     # so consumers can read it unconditionally.
     topic_anchored: bool = False
+    # COMPUTED RETRIEVAL STATE, never on the wire: the task links this hit's writer declared
+    # (a note's stored declaration, or the union over a graph hit's provenance episodes).
+    # Readers meet them once, as task_facts.tasks[].links keyed by result id.
+    declared_links: tuple[DeclaredLink, ...] = Field(default=(), exclude=True)
 
 
 class HitAttribution(TypedDict):
@@ -193,6 +198,9 @@ class AddMemoryResponse(BaseModel):
     # Set when category was not supplied and the classifier returned a default
     # rather than a classification.
     classification_fallback: ClassificationFallback | None = None
+    # Declared file links the write could not keep: file links live only on a
+    # note, and this write was classified to a store that keeps none.
+    file_links_not_recorded: list[str] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def _each_store_has_one_outcome(self) -> 'AddMemoryResponse':
@@ -221,6 +229,16 @@ class AddMemoryResponse(BaseModel):
             return Mem0WriteState.PENDING_RETRY
         return Mem0WriteState.NOT_LANDED
 
+    @property
+    def reached_a_store(self) -> bool:
+        """Whether any store holds or durably owns this write, so re-running it would duplicate it."""
+        return bool(
+            self.memory_ids
+            or self.stores_written
+            or self.stores_queued
+            or self.stores_pending_retry
+        )
+
 
 _NO_STORE_ERRORS: Mapping[SourceStore, str] = MappingProxyType({})
 
@@ -233,6 +251,7 @@ def render_add_memory_message(
     store_errors: Mapping[SourceStore, str] = _NO_STORE_ERRORS,
     mem0_pending_retry: str | None = None,
     classification_fallback: ClassificationFallback | None = None,
+    file_links_not_recorded: Sequence[str] = (),
 ) -> str:
     """The one renderer of add_memory's ``message`` from the reply's fields, ``store_errors`` included; no code should parse its output."""
     outcomes = [
@@ -257,6 +276,11 @@ def render_add_memory_message(
         msg += f' [mem0_pending_retry: {mem0_pending_retry}]'
     if classification_fallback is not None:
         msg += f' [classification_fallback: {classification_fallback.value}]'
+    if file_links_not_recorded:
+        msg += (
+            f' [file links not recorded: {list(file_links_not_recorded)} — the write was '
+            'classified to a store that keeps no note; pass a notes category or dual_write=True]'
+        )
     return msg
 
 

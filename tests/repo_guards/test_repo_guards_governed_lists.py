@@ -73,7 +73,7 @@ CONFIG_DIR_ARCHIVAL_EXCEPTIONS = governed_exceptions(
     'being archived first, either by design or as a recorded gap.',
     _occurrence_keys((site['path'], site['qualname']) for site in _UNARCHIVED_CONFIG_DIR_SITES),
     default=Policy('inv12-config-dir-unarchived-by-design'),
-    default_covers=4,
+    default_covers=5,
 )
 
 
@@ -84,7 +84,6 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
     'justification until it is offloaded.',
     _occurrence_keys(row[:3] for row in loop_blocking_allowlist.AUDITED_SITES),
     dispositions={
-        'fused-memory/src/fused_memory/mcp_tools/scheduler_state.py::read_scheduler_events::14947dd93734': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._invoke_curator::2be781b317a0': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/server/main.py::run_server::91313b9744f3': Debt(TaskRef(10518)),
         'fused-memory/src/fused_memory/server/main.py::run_server::8a884f86a26c': Debt(TaskRef(7572)),

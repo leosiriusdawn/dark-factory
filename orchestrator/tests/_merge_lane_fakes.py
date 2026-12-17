@@ -101,18 +101,22 @@ from orchestrator.merge_lane.reverify_gate_decision import GateClearance
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
+    InflightEntry,
     InflightVerifyResult,
+    LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
     RemergeBase,
     RemergeReason,
     SpeculativeItem,
+    package_default_lane_timing,
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_runner import RunnerUnavailable
 
 
@@ -185,6 +189,29 @@ def main_health_probe_spawned(outcome: MergeOutcome) -> bool:
     return MAIN_HEALTH_PROBE_PENDING_NOTE in outcome.reason
 
 
+def pinned_batch_size(size: int, **leaves: Any) -> MergeEvidenceConfig:
+    """Merge-evidence settings under which every batch the rule plans has up to *size* members.
+
+    plans/merge-pool-batches-prd.md 6.5 B2: with both start defect rates 0 and
+    ``fit_rates`` false the batch is as large as the caps and the waiting
+    requests allow, before and after a red batch, so ``max_fresh`` and
+    ``max_total`` of *size* pin it. *leaves* are any further
+    ``MergeEvidenceConfig`` fields the scene needs.
+    """
+    return MergeEvidenceConfig(
+        start_defect_rate=0, start_cleared_defect_rate=0, fit_rates=False,
+        max_fresh=size, max_total=size, **leaves,
+    )
+
+
+def lane_timing(**overrides: float) -> LaneTimingBudgets:
+    """A bare lane's timing budgets with *overrides*, e.g. a sub-second no-progress budget.
+
+    Direct construction checks no INV-16 ordering, so a scene can pin small or equal values.
+    """
+    return dataclasses.replace(package_default_lane_timing(), **overrides)
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:
@@ -255,6 +282,7 @@ class ScopedVerifyCall:
     task_id: str | None
     worktree: Path
     module_configs: tuple[Any, ...]
+    task_files: tuple[str, ...] | None = None
 
 
 def passes(summary: str = 'fake verify passed') -> VerifyScript:
@@ -416,6 +444,7 @@ class FakeVerifier:
         task_id = options.get('task_id')
         self.verify_calls.append(ScopedVerifyCall(
             task_id=task_id, worktree=worktree, module_configs=tuple(module_configs),
+            task_files=tuple(task_files) if task_files is not None else None,
         ))
         self._note_entry(task_id)
         script = self.next_script(task_id)
@@ -498,7 +527,7 @@ class FakeRemoteRunner:
     *cancel_rc*. ``live`` is set while a verify runs, as ``RemoteRunner``'s
     in-flight id is; ``cancels`` records whether each remote cancel found a
     verify still live to abort, and ``clean_probes`` counts clean-probes.
-    ``reap_idle_gates`` is the no-op a running lane's reprobe loop calls on
+    ``launch_remote_reapers`` is the no-op a running lane's reprobe loop calls on
     every remote. With *gate_tree_repo* a passing verify reports the tree of
     the merge commit it verified, resolved in that repository, as the tree
     its type gate passed on; without one it reports none.
@@ -542,7 +571,7 @@ class FakeRemoteRunner:
         self.cancels.append(self.live)
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         return None
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
@@ -860,7 +889,14 @@ class VerifyTasks:
         self._made: list[VerifyTask | GateTask] = []
 
     def pending(self) -> VerifyTask:
-        task = pending_verify_task()
+        """A verify that never completes."""
+        task = asyncio.create_task(_never_verifies())
+        self._made.append(task)
+        return task
+
+    def held(self, release: asyncio.Event, result: InflightVerifyResult) -> VerifyTask:
+        """A verify still running until *release* is set, then returning *result*."""
+        task = asyncio.create_task(_verdict_after(release, result))
         self._made.append(task)
         return task
 
@@ -895,15 +931,14 @@ class VerifyTasks:
             await asyncio.wait(self._made)
 
 
-def pending_verify_task() -> VerifyTask:
-    """A verify that never completes.  Outside :class:`VerifyTasks`, the
-    leaked-task drain (conftest.py::_drain_leaked_tasks) cancels it."""
-    return asyncio.create_task(_never_verifies())
-
-
 async def _never_verifies() -> InflightVerifyResult:
     await asyncio.Event().wait()
     raise AssertionError('a pending verify never completes')
+
+
+async def _verdict_after(release: asyncio.Event, result: InflightVerifyResult) -> InflightVerifyResult:
+    await release.wait()
+    return result
 
 
 async def _never_clears() -> MergeOutcome | GateClearance:
@@ -926,6 +961,24 @@ async def verifies() -> AsyncIterator[VerifyTasks]:
     await made.close()
 
 
+def inflight_entry(item: SpeculativeItem, *, verify_task: VerifyTask | None) -> InflightEntry:
+    """An in-flight entry for *item*, holding no lease or merge worktree.
+
+    verify_task=verifies.pending() → a verify that never completes, so the
+        entry is frozen and its verify is alive; the ``verifies`` fixture
+        cancels it at teardown.
+    verify_task=None → a passthrough entry, excluded from the frozen prefix by
+        §5.3 definition.
+    """
+    return InflightEntry(
+        item=item,
+        lease=None,
+        verify_task=verify_task,
+        merge_wt=None,
+        was_speculative=False,
+    )
+
+
 class RecordingEscalations:
     """The escalation queue a lane files through, recording instead of filing.
 
@@ -933,15 +986,19 @@ class RecordingEscalations:
     injected ``escalation_queue`` -- ``make_id`` and ``submit`` -- plus the
     ``has_open_l1`` dedup probe the lane asks before filing. Every submitted
     ``Escalation`` lands in ``filed`` in order; ``open_it`` makes the next
-    probe report a prior open L1.
+    probe report a prior open L1. With *open_once_filed* the probe also
+    reports an L1 this queue has filed under the task id as still open.
     """
 
-    def __init__(self, *, open_l1: bool = False) -> None:
+    def __init__(self, *, open_l1: bool = False, open_once_filed: bool = False) -> None:
         self.open_l1 = open_l1
+        self.open_once_filed = open_once_filed
         self.filed: list[Any] = []
 
     def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
-        return self.open_l1
+        return self.open_l1 or (
+            self.open_once_filed and any(e.task_id == task_id and e.level == 1 for e in self.filed)
+        )
 
     def make_id(self, task_id: str) -> str:
         return f'esc-{task_id}-{len(self.filed) + 1}'
@@ -995,7 +1052,7 @@ class PendingRequest(Protocol):
 
 
 class LaneStoppedBeforeBarrier(AssertionError):
-    """The lane's ``run()`` ended before it reached the barrier named *label*."""
+    """The task driving the lane ended before it reached the barrier named *label*."""
 
     def __init__(self, label: str) -> None:
         super().__init__(f'{label}: the lane stopped before reaching the barrier')
@@ -1003,7 +1060,7 @@ class LaneStoppedBeforeBarrier(AssertionError):
 
 
 class LaneStoppedBeforeResolving(AssertionError):
-    """The lane's ``run()`` ended before it resolved request *task_id*."""
+    """The task driving the lane ended before it resolved request *task_id*."""
 
     def __init__(self, task_id: str) -> None:
         super().__init__(f'the lane stopped before resolving request {task_id!r}')
@@ -1036,19 +1093,23 @@ _CONDITION_RECHECK_SECS = 0.05
 
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
-    """A lane's ``run()`` task, as ``running_lane`` yields it."""
+    """The task driving a lane: its ``run()`` as ``running_lane`` yields it, or a harness drive.
 
-    task: asyncio.Task[None]
+    A harness drive is lane work a test runs directly, such as
+    ``_merge_queue_harness.py::drive_verify_and_advance``.
+    """
+
+    task: asyncio.Task[object]
 
     async def outcome(
         self, request: PendingRequest, *, timeout: float | None = 120.0,
     ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
-        Watches the ``run()`` task while waiting, so a lane that stops first
-        fails at once instead of surfacing as a timeout. With ``timeout=None``
-        it reads no clock, and a lane that stays alive without resolving
-        *request* is a real hang, left to the per-test timeout.
+        Watches the task driving the lane while waiting, so a lane that stops
+        first fails at once instead of surfacing as a timeout. With
+        ``timeout=None`` it reads no clock, and a lane that stays alive without
+        resolving *request* is a real hang, left to the per-test timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
@@ -1068,8 +1129,8 @@ class LaneRun:
     ) -> None:
         """Return once *barrier* is set, reading no clock.
 
-        Fails at once if the lane's ``run()`` ends first, or if a request in
-        *unresolved* is resolved first. A lane that stays alive without
+        Fails at once if the task driving the lane ends first, or if a request
+        in *unresolved* is resolved first. A lane that stays alive without
         reaching the barrier is a real hang, left to the per-test timeout.
         """
         watched = tuple(unresolved)
@@ -1095,8 +1156,8 @@ class LaneRun:
     ) -> None:
         """Return once *condition* holds, reading no deadline.
 
-        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the
-        lane's ``run()`` ends or a request in *unresolved* is resolved; like
+        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the task
+        driving the lane ends or a request in *unresolved* is resolved; like
         ``reaches``, it fails at once if either happens while the condition is
         false. It is for lane state no Event marks, a state the lane holds
         until the test moves it on. A lane that stays alive without the
@@ -1118,7 +1179,7 @@ class LaneRun:
             raise RequestResolvedBeforeBarrier(label, resolved.task_id, _resolution(resolved.result))
 
     def _raise_if_stopped(self, stopped: AssertionError) -> None:
-        """Once ``run()`` has ended, raise its own exception, or else *stopped*."""
+        """Once ``self.task`` has ended, raise its own exception, or else *stopped*."""
         if self.task.done():
             self.task.result()
             raise stopped
@@ -1309,7 +1370,8 @@ class TreeScanRunner:
     checks ``culprit_scan.live_checks`` names from those runs, as ``run_scan``
     does -- each member: a member's files are its own tree's, or the root's
     plus its tip's, and a member with neither tree gets the NO_TREE run
-    ``run_scan`` gives it, asking the answer nothing. Records each run's
+    ``run_scan`` gives it, asking the answer nothing. A failing tree's
+    evidence carries a red verify's ``FailureCategory``. Records each run's
     ``(scan, tree_budget_secs, concurrency)`` in ``runs`` and every call in
     ``calls`` (``'reclaim'`` or ``'run:<observation id>'``). ``running`` is
     the asyncio task of the run in progress; ``entered`` is set when a run
@@ -1375,7 +1437,9 @@ class TreeScanRunner:
         confirm = {c: confirm_from.get(c, CheckStatus.PASS) for c in failed}
         labels = ', '.join(str(c.test_id or c.module) for c in failed)
         failure = (
-            FailureEvidence(category='test_failure', cause_hint=f'{name}: {labels}', report=f'{name} failed {labels}')
+            FailureEvidence(
+                category=FailureCategory.TEST_FAILURE, cause_hint=f'{name}: {labels}', report=f'{name} failed {labels}',
+            )
             if failed and said.evidence else None
         )
         return TreeRun(tree=name, statuses=statuses, confirm=confirm, failure=failure, secs=1.0,

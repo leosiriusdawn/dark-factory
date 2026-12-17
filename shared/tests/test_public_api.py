@@ -18,6 +18,7 @@ class TestTopLevelImports:
             AgentResult,
             AgentVerdict,
             AllAccountsCappedException,
+            CliSubtype,
             CostStore,
             IllegalTransitionError,
             ProbeSpawnError,
@@ -44,6 +45,8 @@ class TestTopLevelImports:
         )
 
         assert AgentResult is not None
+        # S20 β: the subtype vocabulary is public from the top level.
+        assert CliSubtype.ERROR_MAX_BUDGET_USD == 'error_max_budget_usd'
         assert invoke_claude_agent is not None
         assert invoke_with_cap_retry is not None
         assert is_zero_output_timeout is not None
@@ -93,40 +96,63 @@ class TestModuleLevelAll:
 
         assert hasattr(cli_invoke, '__all__'), 'cli_invoke must define __all__'
         assert set(cli_invoke.__all__) == {
+            # The transitional alias of CliSubtype.ERROR_MAX_BUDGET_USD; ο3
+            # (task 9898) deletes it.
             'BUDGET_EXHAUSTED_SUBTYPE',
             'CAP_HIT_RESUME_PROMPT',
             'CRASH_RECOVERY_RESUME_PROMPT',
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
-            'AgentFailureClass',
-            'AgentFailureKind',
-            'AgentResult',
             'PromptBuilder',
             'AllAccountsCappedException',
-            'TranscriptEvidence',
-            'build_failure_message',
-            'classify_agent_failure',
-            'classify_cap_kill',
             'claude_binary_spec',
+            'invoke_claude_agent',
+            'invoke_with_cap_retry',
+            'require_non_blank_prompt',
+            'resolve_claude_binary',
+        }
+
+    def test_transcript_all(self):
+        from shared import transcript
+
+        assert set(transcript.__all__) == {
+            'TranscriptEvidence',
+            'content_blocks',
             'count_transcript_turns',
             'detect_ended_awaiting_background',
             'detect_resumable_progress',
             'detect_transcript_model_id',
             'ended_awaiting_background_for_session',
-            'invoke_claude_agent',
-            'invoke_with_cap_retry',
-            'is_cli_invocation_rejected',
-            'is_server_error_status',
-            'is_timed_out_with_progress',
-            'is_zero_output_timeout',
             'note_unreadable_transcript',
             'read_transcript_records',
-            'require_non_blank_prompt',
-            'resolve_claude_binary',
             'resumable_progress_for_session',
             'transcript_evidence',
             'transcript_evidence_for_session',
             'transcript_exists',
             'transcript_model_id_for_session',
+            'transcript_path',
+        }
+
+    def test_cli_result_all(self):
+        from shared import cli_result
+
+        assert set(cli_result.__all__) == {
+            'AgentResult',
+            'CliSubtype',
+            'classify_cap_kill',
+            'is_cli_invocation_rejected',
+            'is_server_error_status',
+            'is_timed_out_with_progress',
+            'is_zero_output_timeout',
+        }
+
+    def test_agent_failure_all(self):
+        from shared import agent_failure
+
+        assert set(agent_failure.__all__) == {
+            'AgentFailureClass',
+            'AgentFailureKind',
+            'build_failure_message',
+            'classify_agent_failure',
         }
 
     def test_usage_gate_all(self):
@@ -210,21 +236,26 @@ class TestInitAllCompleteness:
     def test_init_all_covers_all_module_symbols(self):
         import shared
         from shared import (
+            agent_failure,
             agent_result,
             async_sqlite_base,
             cli_invoke,
+            cli_result,
             config_models,
             cost_store,
             locking,
             mcp_idempotency,
             safe_io,
             sqlite_sync_base,
+            transcript,
             usage_gate,
         )
 
         union = (
             set(agent_result.__all__)
+            | set(agent_failure.__all__)
             | set(cli_invoke.__all__)
+            | set(cli_result.__all__)
             | set(usage_gate.__all__)
             | set(config_models.__all__)
             | set(cost_store.__all__)
@@ -233,6 +264,7 @@ class TestInitAllCompleteness:
             | set(mcp_idempotency.__all__)
             | set(safe_io.__all__)
             | set(sqlite_sync_base.__all__)
+            | set(transcript.__all__)
         )
         assert set(shared.__all__) == union, (
             f'shared.__all__ must equal union of submodule __all__.\n'
@@ -243,22 +275,27 @@ class TestInitAllCompleteness:
     def test_no_private_symbols_in_any_all(self):
         import shared
         from shared import (
+            agent_failure,
             agent_result,
             async_sqlite_base,
             cli_invoke,
+            cli_result,
             config_models,
             cost_store,
             locking,
             mcp_idempotency,
             safe_io,
             sqlite_sync_base,
+            transcript,
             usage_gate,
         )
 
         for module, name in [
             (shared, 'shared'),
             (agent_result, 'agent_result'),
+            (agent_failure, 'agent_failure'),
             (cli_invoke, 'cli_invoke'),
+            (cli_result, 'cli_result'),
             (usage_gate, 'usage_gate'),
             (config_models, 'config_models'),
             (cost_store, 'cost_store'),
@@ -267,6 +304,7 @@ class TestInitAllCompleteness:
             (mcp_idempotency, 'mcp_idempotency'),
             (safe_io, 'safe_io'),
             (sqlite_sync_base, 'sqlite_sync_base'),
+            (transcript, 'transcript'),
         ]:
             private = [s for s in module.__all__ if s.startswith('_')]
             assert private == [], (

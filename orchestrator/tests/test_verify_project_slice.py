@@ -17,7 +17,7 @@ from _fake_systemd_run import fake_systemd_run as fake_systemd_run
 from _real_project_slice import RealProjectSlice
 from _real_project_slice import real_project_slice as real_project_slice
 
-from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_verification
 
 pytestmark = pytest.mark.medium
@@ -38,10 +38,10 @@ def _module_config(test_command: str = _TEST_CMD) -> ModuleConfig:
     )
 
 
-def _scoped_config() -> OrchestratorConfig:
+def _scoped_config(worktree: Path) -> OrchestratorConfig:
     return OrchestratorConfig(
         verify_use_cgroup_scope=True,
-        fused_memory=FusedMemoryConfig(project_id='my-proj'),
+        project_root=worktree.parent / 'my-proj',
     )
 
 
@@ -70,7 +70,7 @@ class TestScopeSpawnCarriesProjectSlice:
         self, fake_systemd_run, worktree, role, weight,
     ):
         result = await run_verification(
-            worktree, _scoped_config(), module_config=_module_config(),
+            worktree, _scoped_config(worktree), module_config=_module_config(),
             max_retries=0, role=role,
         )
         assert result.passed, result.summary
@@ -87,7 +87,7 @@ class TestScopeSpawnCarriesProjectSlice:
         (worktree / 'a').mkdir()
         (worktree / 'b').mkdir()
         result = await run_verification(
-            worktree, _scoped_config(),
+            worktree, _scoped_config(worktree),
             module_config=_module_config('cd a && true x && cd ../b && true y'),
             max_retries=0, role='task', segment_chained_test=True,
         )
@@ -103,7 +103,7 @@ class TestScopeSpawnCarriesProjectSlice:
     async def test_scope_off_spawns_no_scope(self, fake_systemd_run, worktree):
         config = OrchestratorConfig(
             verify_use_cgroup_scope=False,
-            fused_memory=FusedMemoryConfig(project_id='my-proj'),
+            project_root=worktree.parent / 'my-proj',
         )
         result = await run_verification(
             worktree, config, module_config=_module_config(), max_retries=0, role='task',
@@ -138,7 +138,7 @@ class TestRealScopeProjectSlice:
             pytest.skip('systemd user scopes under a slice unavailable on this host')
         config = OrchestratorConfig(
             verify_use_cgroup_scope=True,
-            fused_memory=FusedMemoryConfig(project_id=real_project_slice.project_id),
+            project_root=real_project_slice.project_root,
         )
         module_config = ModuleConfig(
             prefix='pkg',

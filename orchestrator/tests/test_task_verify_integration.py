@@ -360,10 +360,17 @@ class TestHarnessDispatcher:
             assert all(
                 Path(path).is_relative_to(scene.archive_root) for path in result.archive_log_paths
             )
+            module_summary = f'attempt-1.remote-{LAPTOP}.{MODULE}.summary-*.json'
             assert _matches(
                 scene.archived_files(),
-                'attempt-1.dispatch-*.json', f'attempt-1.remote-{LAPTOP}.pass-summary-*.json',
+                'attempt-1.dispatch-*.json', f'attempt-1.remote-{LAPTOP}.pass-summary-*.json', module_summary,
             ), scene.archived_files()
+            (record_name,) = fnmatch.filter(scene.archived_files(), module_summary)
+            record = json.loads((scene.archive_root / scene.task_id / record_name).read_text())
+            assert record['role'] == 'task'
+            (test_command,) = (c for c in record['commands'] if c['label'] == 'test')
+            assert test_command['rc'] == 0
+            assert isinstance(test_command['duration_secs'], int | float)
             assert scene.unwound(), scene.turns()
 
     @pytest.mark.parametrize('ineligible', ['other_module', 'force_workspace'])
@@ -657,8 +664,7 @@ class TestHostHealthWithTheMergeWorker:
             since_recovery = len(scene.laptop.calls)
             scene.laptop.publish_connect_fails = False
             scene.laptop.ensure = Ensure()
-            if not skew:
-                scene.laptop.healthy = True
+            scene.laptop.healthy = True
             await scene.until(
                 lambda: not scene.laptop_row()['quarantined'], what='the sweep to readmit the laptop',
             )

@@ -265,12 +265,16 @@ def _command(label: str, duration: object, *, rc: object = 0, timed_out: object 
     return {'label': label, 'cmd': cmd, 'rc': rc, 'timed_out': timed_out, 'duration_secs': duration}
 
 
-def _record(infix: str, *commands: dict, task_id: str = '9000', role: str | None = 'merge') -> Record:
+def _record(
+    infix: str, *commands: dict, task_id: str = '9000', role: str | None = 'merge', runner: str | None = None,
+) -> Record:
+    qualifier = '' if runner is None else f'.remote-{runner}'
     where = RecordPath(
-        path=Path(f'/archive/{task_id}/attempt-1.{infix}.summary-20261120T145849Z.json'),
+        path=Path(f'/archive/{task_id}/attempt-1{qualifier}.{infix}.summary-20261120T145849Z.json'),
         task_id=task_id,
         attempt=1,
         module_prefix=infix,
+        runner=runner,
         role=None,
         corpus='archive',
         archived_at='20261120T145849Z',
@@ -306,6 +310,27 @@ def test_the_worst_green_leg_is_the_longest_passing_untimed_out_test_command() -
     assert worst['shared'].role == 'task'
 
 
+@pytest.mark.parametrize(
+    ('local_secs', 'laptop_secs', 'expected'),
+    [(300.0, 900.0, (900.0, 'laptop')), (900.0, 300.0, (900.0, None))],
+    ids=['remote-worst', 'local-worst'],
+)
+def test_the_worst_green_leg_names_the_runner_that_ran_it(
+    local_secs: float, laptop_secs: float, expected: tuple[float, str | None],
+) -> None:
+    corpus = Corpus(
+        records=(
+            _record('orchestrator', _command('test', local_secs), task_id='1', role='task'),
+            _record('orchestrator', _command('test', laptop_secs), task_id='2', role='task', runner='laptop'),
+        ),
+        skipped=(),
+    )
+
+    worst = selfcheck.worst_green_legs(corpus, ['orchestrator'])
+
+    assert (worst['orchestrator'].seconds, worst['orchestrator'].runner) == expected
+
+
 # ---------------------------------------------------------------------------
 # judge_legs
 # ---------------------------------------------------------------------------
@@ -320,6 +345,7 @@ def _green(infix: str, seconds: float) -> selfcheck.GreenRun:
         summary_path=f'/archive/9000/attempt-1.{infix}.summary-20261120T145849Z.json',
         cmd='pytest',
         role='merge',
+        runner=None,
     )
 
 
@@ -549,11 +575,12 @@ def _write_scan_timings(task_dir: Path, seconds: float, *, floor_secs: float | N
     )
 
 
-def _leg_summary(root: Path, *, infix: str, seconds: float, cmd: str) -> None:
+def _leg_summary(root: Path, *, infix: str, seconds: float, cmd: str, runner: str | None = None) -> None:
     task_dir = root / 'data' / 'verify-logs' / '9000'
     task_dir.mkdir(parents=True, exist_ok=True)
     command = {'label': 'test', 'rc': 0, 'timed_out': False, 'duration_secs': seconds, 'cmd': cmd}
-    (task_dir / f'attempt-1.{infix}.summary-20261120T145849Z.json').write_text(
+    qualifier = '' if runner is None else f'.remote-{runner}'
+    (task_dir / f'attempt-1{qualifier}.{infix}.summary-20261120T145849Z.json').write_text(
         json.dumps({'commands': [command]}), encoding='utf-8'
     )
 
@@ -695,6 +722,26 @@ def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path)
     assert finding.record()['evidence']['prefix'] == 'tests/scripts'
 
 
+@pytest.mark.parametrize(('runner', 'named'), [('laptop', True), (None, False)], ids=['remote', 'local'])
+def test_a_leg_breach_escalation_names_the_runner_of_its_worst_green_run(
+    tmp_path: Path, runner: str | None, named: bool
+) -> None:
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
+    _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts', runner=runner)
+    escalations = _minting(tmp_path)
+    legs = selfcheck.LegFacts(budgets={'tests/scripts': 100}, ceilings={'tests/scripts': _SWEEP})
+
+    result = _selfcheck_run(root, escalations, legs=legs)
+
+    assert result.ok, result.failure
+    (args,) = [args for tool, args in escalations.calls if tool == 'escalate_info']
+    evidence = args['evidence']
+    assert isinstance(evidence, list)
+    (entry,) = evidence
+    assert ('on runner laptop' in entry['observation']) is named
+    assert entry['observation'].endswith(': pytest tests/scripts')
+
+
 def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> None:
     root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
     _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')
@@ -708,6 +755,29 @@ def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> 
     assert 'holds longer 1440s' in judged
     (unjudged,) = [line for line in lines if line.startswith('leg cockpit:')]
     assert 'no anchored ceiling' in unjudged
+
+
+@pytest.mark.parametrize(
+    ('laptop_secs', 'expected_runner', 'expected_label'),
+    [(900.0, 'laptop', 'W 900.00s (laptop)'), (None, None, 'W 300.00s (local)')],
+    ids=['remote-worst', 'local-worst'],
+)
+def test_the_dry_run_report_names_the_runner_of_each_legs_worst_run(
+    tmp_path: Path, laptop_secs: float | None, expected_runner: str | None, expected_label: str,
+) -> None:
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
+    _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')
+    if laptop_secs is not None:
+        _leg_summary(root, infix='tests_scripts', seconds=laptop_secs, cmd='pytest tests/scripts', runner='laptop')
+    legs = selfcheck.LegFacts(budgets={'tests/scripts': 100}, ceilings={'tests/scripts': _LONGER})
+
+    result = _selfcheck_run(root, _Escalations(), dry_run=True, legs=legs)
+
+    assert result.report is not None, result.failure
+    (leg,) = result.report.legs
+    assert leg.record()['worst_run']['runner'] == expected_runner
+    (line,) = [line for line in result.lines() if line.startswith('leg tests/scripts:')]
+    assert expected_label in line
 
 
 def test_a_breach_whose_slot_has_history_is_skipped_and_reported(tmp_path: Path) -> None:

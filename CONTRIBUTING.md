@@ -133,9 +133,8 @@ verify-cache key covers only that member, its closure and root-level blobs
 such a guard inside a member suite could pass on a stale cached result. The
 module config declares `verify_cache: never` instead, so every merge gate runs
 it in full; `tests/scripts/test_repo_guards_module_placement.py` pins this
-placement from outside the module. At task role a leg runs only its own
-family, so a diff confined to one member does not run these gates
-(`docs/task-role-pytest-floor.md`).
+placement from outside the module. A task verify of a production diff in a
+registered module also runs this module in full (`docs/task-role-pytest-floor.md`).
 
 Every gate there that walks the Python tree takes the session-scoped
 `first_party_tree` fixture (`tests/repo_guards/conftest.py`), which parses
@@ -553,11 +552,12 @@ above and still be correctly rejected against it.
   consumes the stash stack as part of its own bookkeeping — a stash you
   push can be popped out from under you by an unrelated concurrent
   process. Park WIP as commits on a branch instead.
-- If you must commit directly to `main` under contention (rare — prefer
-  §1(b)'s worktree + merge-queue flow), use
-  `git commit --only <path> [<path> ...]`, never a bare `git commit`, so
-  you don't sweep up unrelated staged/dirty state some concurrent process
-  left behind.
+- A direct commit to `main` is for a red-main fix only; everything else,
+  docs included, lands through §1(b)'s worktree + merge-queue flow (the
+  rule's home is CLAUDE.md §"Working in the main checkout"). A red-main fix
+  commits with `git commit --only <path> [<path> ...]`, hooks running, never
+  a bare `git commit`, so it does not sweep up unrelated staged/dirty state
+  some concurrent process left behind.
 - **Merge via `/merge-queue`**, not raw `git merge --no-ff`, whenever the
   orchestrator might be running. `hooks/pre-merge-commit` actively blocks a
   direct merge commit on `main` outside the merge worker's own

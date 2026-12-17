@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,14 +29,16 @@ from _merge_lane_fakes import (
     lane_scene_config,
     no_tree,
     passes,
+    pinned_batch_size,
     running_lane,
     worktree_tree,
 )
 
-from orchestrator.config import DepthRow, MergeDeepConfig
-from orchestrator.event_store import EventType
+from orchestrator.config import MergeDeepConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.verify import VerifyResult
 
 __all__ = [
@@ -44,6 +46,7 @@ __all__ = [
     'HoldingTreeVerifier',
     'Running',
     'batch_rows',
+    'chain_depth_reasons',
     'chain_items',
     'deep_scene',
     'first_call',
@@ -78,15 +81,20 @@ def deep_scene(
     tmp_path: Path, *, chain_cap: int = 4, advance_fails_at: int | None = None, **overrides: Any,
 ) -> RestartScene:
     """A scene whose head chains up to *chain_cap* items, every verify on the local host;
-    with *advance_fails_at*, that advance of main answers ``cas_failed``."""
+    with *advance_fails_at*, that advance of main answers ``cas_failed``.
+
+    A *chain_cap* of 2 or more pins every batch at *chain_cap* items
+    (``pinned_batch_size``) unless *overrides* name ``merge_evidence``.
+    """
     repo = seed_repo(tmp_path / 'repo', README_SEED)
     deep = MergeDeepConfig(
         chain_cap=chain_cap, chain_build_timeout_secs=300.0,
-        chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, chain_cap)],
+        chain_reservation_timeout_secs=1e9,
     )
     config = lane_scene_config(
         repo, INTAKE_GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
-        merge_verify_min_free_disk_bytes=0, merge_deep=deep, **overrides,
+        merge_verify_min_free_disk_bytes=0, merge_deep=deep,
+        **{**_pinned_size(chain_cap), **overrides},
     )
     assert config.merge_deep.model_dump() == deep.model_dump(), 'an operational yaml reached the scene config'
     git_ops = (
@@ -97,6 +105,10 @@ def deep_scene(
         git_ops=git_ops, config=config,
         events_db=tmp_path / 'events.db', journal=tmp_path / 'merge_queue.json',
     )
+
+
+def _pinned_size(chain_cap: int) -> dict[str, Any]:
+    return {'merge_evidence': pinned_batch_size(chain_cap)} if chain_cap >= 2 else {}
 
 
 async def task_request(scene: RestartScene, name: str, **fields: Any) -> MergeRequest:
@@ -147,17 +159,22 @@ class Running:
         for request in requests:
             self.queue.put_nowait(request)
 
+    async def submit(self, events: EventStore, *requests: MergeRequest) -> None:
+        """Enqueue *requests* as the harness does: each writes its merge_queued row now, its merge_finalized row when it resolves."""
+        for request in requests:
+            await enqueue_merge_request(self.queue, request, events)
+
 
 @contextlib.asynccontextmanager
 async def running(
     scene: RestartScene, verifier: TreeKeyedVerifier, *, run_id: str = 'first',
-    speculation_depth: int = 1, **lane_kwargs: Any,
+    speculation_depth: int = 1, remote_runners: Sequence[Any] = (), **lane_kwargs: Any,
 ) -> AsyncIterator[Running]:
-    """A first-process lane over *scene*, local host only, run for the block."""
+    """A first-process lane over *scene*, run for the block: local host only unless given *remote_runners*."""
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = scene.lane(
         queue, run_id=run_id, verifier=verifier, speculation_depth=speculation_depth,
-        remote_runners=[], **lane_kwargs,
+        remote_runners=list(remote_runners), **lane_kwargs,
     )
     async with running_lane(lane) as run:
         yield Running(lane, queue, run)
@@ -176,6 +193,14 @@ def chain_items(scene: RestartScene, task_id: str) -> list[int]:
     """The ``chain_items`` of every verify *task_id* owned, from every run, in order."""
     return [
         row['data']['chain_items'] for row in _rows(scene, EventType.merge_verify)
+        if row['task_id'] == task_id
+    ]
+
+
+def chain_depth_reasons(scene: RestartScene, task_id: str) -> list[dict[str, Any] | None]:
+    """The ``chain_depth_reason`` of every verify *task_id* owned, from every run, in order."""
+    return [
+        row['data']['chain_depth_reason'] for row in _rows(scene, EventType.merge_verify)
         if row['task_id'] == task_id
     ]
 

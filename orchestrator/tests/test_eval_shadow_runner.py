@@ -37,7 +37,12 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
-from orchestrator.evals.shadow_cell import ShapeNotWired, cell_diff_path, keep_cell_tip
+from orchestrator.evals.shadow_cell import (
+    ShapeNotWired,
+    cell_diff_path,
+    cell_kept_fixture_path,
+    keep_cell_tip,
+)
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
@@ -48,7 +53,7 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_eval import CellRequest, RunEnd, ShadowRunner
+from orchestrator.shadow_run_contract import CellRequest, RunEnd, ShadowRunner
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowSubject
 
 pytestmark = pytest.mark.medium
@@ -1096,6 +1101,20 @@ async def test_a_workflow_cell_keeps_its_final_tip_and_diff_past_its_release(
     assert diff.parent == run.result_path.parent
     assert diff.read_text() == _git(rig.repo, 'diff', rig.base_sha, tip).stdout
     assert _CANDIDATE_CHANGE in diff.read_text()
+    kept = cell_kept_fixture_path(run.result_path)
+    assert kept.parent == run.result_path.parent
+    fixture = json.loads(kept.read_text())
+    assert fixture['task_definition'] == {
+        'title': str(request.task.get('title') or ''),
+        'description': str(request.task.get('description') or ''),
+        'details': str(request.task.get('details') or ''),
+    }
+    if arm == 'implementer':
+        assert request.plan is not None
+        assert [step['id'] for step in fixture['plan']['steps']] == [step['id'] for step in request.plan['steps']]
+        assert [step['description'] for step in fixture['plan']['steps']] == [
+            step['description'] for step in request.plan['steps']
+        ]
 
 
 async def _refuse_to_keep(*_args: Any, **_kwargs: Any) -> str:
@@ -1128,3 +1147,4 @@ async def test_a_diff_that_cannot_be_written_leaves_no_tip_ref(rig: _Rig, tmp_pa
 
     ref = _git(rig.repo, 'rev-parse', '--verify', '--quiet', 'refs/dark-factory/shadow-cell-tips/cell-x', check=False)
     assert (ref.returncode, ref.stdout) == (1, '')
+    assert not cell_kept_fixture_path(tmp_path / 'result.json').exists()

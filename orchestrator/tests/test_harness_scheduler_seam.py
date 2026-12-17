@@ -53,7 +53,8 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow import WorkflowOutcome
 

@@ -401,13 +401,18 @@ class SlotWaitRow:
 
 @dataclass(frozen=True)
 class InvocationRow:
-    """One call on the reserve account, from the invocations table."""
+    """One attempt of a call on the reserve account, from the invocations table.
+
+    ``returned`` marks the attempt that stands for its call: a call is counted
+    once, by that attempt, while its dollars cover every attempt.
+    """
 
     store: str
     project_id: str
     model: str
     cost_usd: float
     completed_at: datetime
+    returned: bool
 
     @property
     def allowance_usd(self) -> float:
@@ -436,15 +441,27 @@ def read_account_events(conn: sqlite3.Connection, store: Store, lower: datetime)
     ]
 
 
+def returned_attempt_sql_sync(conn: sqlite3.Connection) -> str:
+    """The SQL that keeps a call's returned attempt: 'returned = 1', or '1' on a table older than the column.
+
+    A local copy of shared/src/shared/invocation_attempts.py::returned_attempt_sql_sync, pinned to it by
+    scripts/tests/test_allowance_reserve_report.py.
+    """
+    columns = {row[0] for row in conn.execute("SELECT name FROM pragma_table_info('invocations')")}
+    return 'returned = 1' if 'returned' in columns else '1'
+
+
 def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower: datetime) -> list[InvocationRow]:
     rows = conn.execute(
-        'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at FROM invocations '
-        'WHERE account_name = ? AND completed_at >= ?',
+        f'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at, {returned_attempt_sql_sync(conn)} '
+        'FROM invocations WHERE account_name = ? AND completed_at >= ?',
         (account, lower.isoformat()),
     ).fetchall()
     return [
-        InvocationRow(store.label, project_id, model, float(cost_usd or 0.0), parse_instant(completed_at))
-        for project_id, model, cost_usd, completed_at in rows
+        InvocationRow(
+            store.label, project_id, model, float(cost_usd or 0.0), parse_instant(completed_at), bool(returned)
+        )
+        for project_id, model, cost_usd, completed_at, returned in rows
     ]
 
 
@@ -860,21 +877,28 @@ class Tally:
     usd: float = 0.0
     unknown: int = 0
 
-    def add(self, cost_usd: float | None) -> Tally:
+    def add(self, cost_usd: float | None, *, counted: bool = True) -> Tally:
+        """Add one row's dollars; count it as a call only when *counted*."""
+        calls = self.calls + 1 if counted else self.calls
         if cost_usd is None:
-            return Tally(self.calls + 1, self.usd, self.unknown + 1)
-        return Tally(self.calls + 1, self.usd + cost_usd, self.unknown)
+            return Tally(calls, self.usd, self.unknown + 1)
+        return Tally(calls, self.usd + cost_usd, self.unknown)
 
     def __str__(self) -> str:
         unknown = f' ({self.unknown} with no recorded cost)' if self.unknown else ''
         return f'{plural(self.calls, "call")}, {usd(self.usd)}{unknown}'
 
 
-def tally_by(rows: Iterable[Row], key: Callable[[Row], str], cost: Callable[[Row], float | None]) -> dict[str, Tally]:
-    """A tally per key, sorted by key."""
+def tally_by(
+    rows: Iterable[Row],
+    key: Callable[[Row], str],
+    cost: Callable[[Row], float | None],
+    counted: Callable[[Row], bool] = lambda _row: True,
+) -> dict[str, Tally]:
+    """A tally per key, sorted by key; a row adds a call only when *counted*."""
     tallies: dict[str, Tally] = defaultdict(Tally)
     for row in rows:
-        tallies[key(row)] = tallies[key(row)].add(cost(row))
+        tallies[key(row)] = tallies[key(row)].add(cost(row), counted=counted(row))
     return dict(sorted(tallies.items()))
 
 
@@ -905,7 +929,12 @@ def render_limit(report: Report, week: Week) -> str:
 
 
 def render_spend_by_project(report: Report, week: Week) -> list[str]:
-    tallies = tally_by(report.invocations(week), key=lambda row: row.project_id, cost=lambda row: row.cost_usd)
+    tallies = tally_by(
+        report.invocations(week),
+        key=lambda row: row.project_id,
+        cost=lambda row: row.cost_usd,
+        counted=lambda row: row.returned,
+    )
     return render_tallies(f'Recorded spend on {report.account} by project (dollars as billed):', tallies)
 
 
@@ -915,6 +944,7 @@ def render_spend_by_window(report: Report, week: Week) -> list[str]:
         (row for row in report.invocations(week) if row.completed_at >= week.release_at),
         key=lambda row: row.project_id,
         cost=lambda row: row.cost_usd,
+        counted=lambda row: row.returned,
     )
     return [
         *render_tallies(

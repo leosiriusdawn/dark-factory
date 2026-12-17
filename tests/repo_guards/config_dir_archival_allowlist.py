@@ -47,7 +47,7 @@ legitimately constructs two, and each copy in the tree must be matched by a
 copy here, so a third added to an already-listed function still trips the gate.
 
 The same drift argument applies to the PROSE below, which is why it names
-functions (``GitOps.cleanup_worktree``, ``TaskWorkflow._invoke``,
+functions (``GitOps.cleanup_worktree``, ``TaskWorkflow._invoke_session``,
 ``gc_run_config_dir``) rather than ``file.py:1234``. Line citations in an
 earlier revision of this file had already rotted into unrelated code by the
 first review pass — a stale pointer in a record whose entire value is being
@@ -202,7 +202,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
         ),
         'disposition': ARCHIVED,
         'archives_in': (
-            ('orchestrator/src/orchestrator/workflow.py', 'TaskWorkflow._invoke'),
+            ('orchestrator/src/orchestrator/workflow.py', 'TaskWorkflow._invoke_session'),
             ('orchestrator/src/orchestrator/git_ops.py', 'GitOps.cleanup_worktree'),
             (
                 'orchestrator/src/orchestrator/workflow.py',
@@ -211,7 +211,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
         ),
         'rationale': (
             'The main per-task config dir (~:2390). Covered three ways as of '
-            'task 3619. The TaskWorkflow._invoke producer hook archives each '
+            'task 3619. The TaskWorkflow._invoke_session producer hook archives each '
             'finished session; GitOps.cleanup_worktree\'s teardown backstop '
             'sweeps the whole dir at cold worktree removal; and '
             'TaskWorkflow._archive_then_cleanup_config_dir archives at the '
@@ -382,6 +382,29 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             'task 6203 these sessions landed in the host ~/.claude/projects. '
             'The one rmtree is the no-lease skip, which deletes an empty dir '
             'no session ever wrote to.'
+        ),
+    },
+    {
+        'path': 'orchestrator/src/orchestrator/harness.py',
+        'qualname': 'Harness._run_watcher_rotation',
+        'destroyed_by': (
+            'nothing: the fixed durable dir '
+            'data/orchestrator/claude-config-escalation-watcher-auto carries no '
+            '-<pid> suffix (so config_dir.py::sweep_stale_pid_dirs never '
+            'reclaims it), sets no cleanup_at_exit, and no caller runs '
+            'TaskConfigDir.cleanup on it'
+        ),
+        'disposition': UNARCHIVED_BY_DESIGN,
+        'rationale': (
+            'The escalation-watcher-auto rotation\'s config dir (task 3986), '
+            'paired with a pre-allocated UUID session_id so run_cli_subprocess '
+            'can read the transcript (model_id, transcript_turns, '
+            'ended_awaiting_background, startup-wedge fast-kill). Like '
+            'scripts/sitting/nightly_prepare.py::run, nothing destroys it, so '
+            'its transcripts are retained in place under gitignored data/ '
+            'rather than archived; the invocations row\'s session_id addresses '
+            'them. Its growth falls under the transcript-retention rethink '
+            '(task 12379). Operator ruling esc-3986-15 (2026-12-13).'
         ),
     },
 )

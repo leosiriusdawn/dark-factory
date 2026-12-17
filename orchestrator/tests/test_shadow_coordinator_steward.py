@@ -48,7 +48,8 @@ from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.event_store import EventType
 from orchestrator.mcp.escalation_recorder import RecorderNeverServed
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import StewardShapeDeps, runner_raised_reason
+from orchestrator.shadow_eval import StewardShapeDeps
+from orchestrator.shadow_run_contract import runner_raised_reason
 from orchestrator.shadow_steward import load_steward_result, steward_arm_config
 from orchestrator.shadow_types import (
     ReferenceKind,
@@ -607,7 +608,7 @@ class TestLifetime:
         assert rig.workspace.removed == [lineage_dir]
 
     async def test_a_give_up_queued_behind_the_lineage_when_it_ends_still_settles(self, tmp_path, costs):
-        rig = _build(tmp_path, costs, max_concurrent=4)
+        rig = _build(tmp_path, costs)
         rig.agent.block = asyncio.Event()
         first = rig.file_l0()
         rig.coord.coordinator.notify_steward_l0(rig.l0(first, production_mode='fresh_per_l0'))

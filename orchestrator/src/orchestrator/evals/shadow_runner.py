@@ -5,7 +5,7 @@ implementer; consequence leg 2 runs the candidate architect's plan with the
 incumbent implementer; the end-to-end shape has the candidate plan live and
 execute its own plan. Each runs in its own worktree.
 
-All three implement ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
+All three implement ``shadow_run_contract.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
 tasks 5388, 5390 and 5391). A cell is prepared and released through
 ``evals/shadow_cell.py`` and run through ``run_shadow_eval``, or
 ``run_shadow_end_to_end`` for the end-to-end shape. No runner holds state
@@ -57,7 +57,7 @@ from orchestrator.evals.shadow_cell import (
     release_cell,
 )
 from orchestrator.evals.shadow_invocation import run_shadow_end_to_end, run_shadow_eval
-from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
 

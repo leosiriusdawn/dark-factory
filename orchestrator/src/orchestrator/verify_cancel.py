@@ -1030,8 +1030,12 @@ HEARTBEAT_INTERVAL_SECS: float = 5.0
 #: ``verify_runner.py::RemoteRunner`` sends.
 #: Unclamped by choice: a ``max(env, derived)`` clamp reddens that file's 60s wedge
 #: detector, and the override is an operator's only mid-incident lever.
-#: A host's held override is a roster value (task 5577, ruled 2026-09-21).  Reversing it
-#: is gated on task 5764's 90 s measurement, which sets the runner leaf, not the host.
+#: esc-5764-5 (Leo, 2026-12-14) ended the laptop's 600 s hold (task 5577, ruled
+#: 2026-09-21) after task 5764 found a leftover-process-group rate of 0 over about 345
+#: laptop dispatches at 90 s, against about 0.6% at 600 s.  That 90 s was sent by the
+#: laptop's ``watchdog_heartbeat_timeout_secs`` leaf in the private roster (task 5746),
+#: not read from this constant.  A host whose roster entry sets that leaf or a
+#: ``wrapper_env`` default runs that value, so retuning the inputs above does not move it.
 WATCHDOG_HEARTBEAT_TIMEOUT_SECS: float = (
     WATCHDOG_TRANSPORT_HEADROOM * SSH_TRANSPORT_DEAD_PEER_SECS
 )

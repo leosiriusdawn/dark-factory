@@ -15,6 +15,7 @@ import pytest
 
 from df_access_classes import Connection, PathAccess, PathAccessKind, Row, UnixSocket
 from df_observation_file import (
+    COLLECTION,
     FORMAT,
     ChildAccess,
     ChildObservation,
@@ -116,7 +117,7 @@ TESTS = tuple(
     for index, outcome in enumerate(Outcome)
 )
 LOADS = (
-    LoadObservation(MODULE, 'collection', 'gw0', frozenset({FunctionId('pkg/mod.py', '<module>', 1)}),
+    LoadObservation(MODULE, COLLECTION, 'gw0', frozenset({FunctionId('pkg/mod.py', '<module>', 1)}),
                     (ObservedAccess(EVERY_ACCESS[2], MODULE, Row.TRACKED_DIRECTORY_LISTING),), (), CHILDREN[1:2]),
     LoadObservation(UNHASHED_MODULE, TESTS[0].nodeid, 'gw0', frozenset(), (), UNPLACED[1:], ()),
     LoadObservation(PACKAGE, TESTS[1].nodeid, 'gw0', frozenset(), (ObservedAccess(EVERY_ACCESS[0], PACKAGE, None),),
@@ -232,6 +233,14 @@ def test_a_child_whose_reason_disagrees_with_its_trace_is_refused_on_reading_nam
 
 def test_the_file_is_named_for_its_worker(tmp_path: Path) -> None:
     assert observation_path(tmp_path, 'gw3') == tmp_path / 'observations-gw3.jsonl'
+
+
+def test_a_load_at_collection_is_written_with_the_collection_sentinel(tmp_path: Path) -> None:
+    path = _write(tmp_path)
+    lines = path.read_text(encoding='utf-8').splitlines()
+
+    assert json.loads(lines[1])['triggered_in'] == 'collection'
+    assert read_observation_file(path).loads[0].triggered_in == COLLECTION
 
 
 def test_another_format_number_is_refused_naming_the_file_and_both_numbers(tmp_path: Path) -> None:

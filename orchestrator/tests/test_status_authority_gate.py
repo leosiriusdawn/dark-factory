@@ -46,6 +46,7 @@ from _orch_helpers import (
     wire_clear_claim_then_set_status,
     wire_scheduler_liveness_mock,
 )
+from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.action_effects import ACTION_EFFECTS, ANY, effect_for
 from escalation.models import Escalation
 
@@ -309,7 +310,7 @@ class TestB4AbandonCancelledCloseOnlyNoOp:
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason={'kind': 'moot', 'note': ABANDON_REASON_NOTE},
         )
 
     async def test_close_only_no_set_task_status_call(self, harness: Harness) -> None:

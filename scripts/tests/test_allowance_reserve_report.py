@@ -4,14 +4,17 @@ read from stores the real producers wrote."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import warnings
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -35,6 +38,8 @@ from allowance_reserve_report_fixtures import (
 )
 from orchestrator.event_store import EventType
 from shared.account_reserve import ReserveEvent
+from shared.cost_store import CostStore
+from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.project_layout import runs_db
 from shared.testing_reserve import DEFAULT_RESERVE_BLOCK
 
@@ -53,6 +58,19 @@ class TestLocalCopies:
 
     def test_store_path_is_the_project_layouts(self, tmp_path: Path):
         assert report.project_store(tmp_path) == runs_db(tmp_path)
+
+    def test_returned_attempt_predicate_is_the_shared_one(self, make_runs_db):
+        async def migrate(path: Path) -> None:
+            async with CostStore(path):
+                pass
+
+        legacy = make_runs_db(name='legacy.db')
+        migrated = make_runs_db(name='migrated.db')
+        asyncio.run(migrate(migrated))
+
+        for path in (legacy, migrated):
+            with closing(sqlite3.connect(path)) as conn:
+                assert report.returned_attempt_sql_sync(conn) == returned_attempt_sql_sync(conn), path
 
     def test_default_calendar_is_the_shipped_default_block(self):
         calendar = report.DEFAULT_CALENDAR
@@ -193,6 +211,94 @@ class TestStoreActiveInWeek:
         assert not _reading([_config('invalid', T - timedelta(days=1))]).active_in(WEEK)
         assert not _reading([_config('active', WEEK.end)]).active_in(WEEK)
 
+
+
+# One invocations row per attempt (S20 ζ): a call is counted by the attempt it
+# returned, and its dollars cover every attempt.
+
+RESERVE = report.DEFAULT_CALENDAR.account
+# Completed inside WEEK and after its release_at, so both spend tallies see them.
+AFTER_RELEASE = WEEK.release_at + timedelta(hours=6)
+
+
+def _pre_attempt_store(make_runs_db, name: str) -> Path:
+    """A runs.db at the pre-ζ invocations shape this reader reads: model_id but no attempt columns."""
+    path = make_runs_db(name=name)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute('ALTER TABLE invocations ADD COLUMN model_id TEXT')
+    return path
+
+
+# Project alpha's one call on the reserve, as three attempts: 0.5 and 0.25 discarded, 1.25 returned.
+# The keyword arguments of the save_invocation_attempts fixture (scripts/tests/conftest.py).
+ALPHA_CALL = {
+    'model': 'opus',
+    'task_id': 't1',
+    'invocation_id': 'inv-1',
+    'attempts': [
+        (
+            cost_usd,
+            (AFTER_RELEASE + timedelta(minutes=attempt, seconds=-1)).isoformat(),
+            (AFTER_RELEASE + timedelta(minutes=attempt)).isoformat(),
+        )
+        for attempt, cost_usd in ((1, 0.5), (2, 0.25), (3, 1.25))
+    ],
+    'role': 'implementer',
+    'project_id': 'alpha',
+    'account_name': RESERVE,
+    'run_id': 'run-a1',
+}
+
+
+def _seed_legacy_calls(path: Path, costs: Sequence[float]) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        for minute, cost_usd in enumerate(costs):
+            completed_at = (AFTER_RELEASE + timedelta(minutes=minute)).isoformat()
+            conn.execute(
+                'INSERT INTO invocations (run_id, project_id, account_name, model, role, cost_usd, '
+                'started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                ('run-b1', 'beta', RESERVE, 'opus', 'implementer', cost_usd, completed_at, completed_at),
+            )
+
+
+def _invocations_report(*paths: Path) -> report.Report:
+    readings = []
+    for path in paths:
+        store = report.Store(path.name, path)
+        with report.read_only(store) as conn:
+            rows = report.read_invocations(conn, store, RESERVE, WEEK.start - report.SQL_SLACK)
+        readings.append(dataclasses.replace(_reading([]), store=store, invocations=tuple(rows)))
+    return dataclasses.replace(_report_of(readings[0]), readings=tuple(readings))
+
+
+class TestCallsAreReturnedAttempts:
+    def test_three_attempts_of_one_call_are_one_call_costing_all_three(
+        self, make_runs_db, save_invocation_attempts,
+    ):
+        path = _pre_attempt_store(make_runs_db, 'alpha.db')
+        save_invocation_attempts(path, **ALPHA_CALL)
+
+        rep = _invocations_report(path)
+
+        assert report.render_spend_by_project(rep, WEEK)[1:] == ['  alpha: 1 call, $2.00']
+        assert report.render_spend_by_window(rep, WEEK)[-1] == '  alpha: 1 call, $2.00'
+        assert f'recorded spend on {RESERVE} $2.00 ' in report.render_limit(rep, WEEK)
+
+    def test_an_unmigrated_store_still_counts_every_row_as_a_call(
+        self, make_runs_db, save_invocation_attempts,
+    ):
+        migrated = _pre_attempt_store(make_runs_db, 'alpha.db')
+        save_invocation_attempts(migrated, **ALPHA_CALL)
+        unmigrated = _pre_attempt_store(make_runs_db, 'beta.db')
+        _seed_legacy_calls(unmigrated, (0.5, 0.75))
+
+        rep = _invocations_report(migrated, unmigrated)
+
+        assert report.render_spend_by_project(rep, WEEK)[1:] == [
+            '  alpha: 1 call, $2.00',
+            '  beta: 2 calls, $1.25',
+        ]
+        assert f'recorded spend on {RESERVE} $3.25 ' in report.render_limit(rep, WEEK)
 
 
 USAGE_ERROR = 2

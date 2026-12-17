@@ -417,6 +417,12 @@ class TestDefaults:
         assert config.timeouts.startup_grace_secs == 120.0
 
     @pytest.mark.usefixtures("code_default_config")
+    def test_server_error_startup_grace_secs_default_is_900(self):
+        """The C5 pre-turn-1 bound for a run whose transcript proves startup completed."""
+        config = OrchestratorConfig()
+        assert config.timeouts.server_error_startup_grace_secs == 900.0
+
+    @pytest.mark.usefixtures("code_default_config")
     def test_verify_cold_command_timeout_secs_from_defaults_yaml(self):
         """verify_cold_command_timeout_secs is loaded from defaults.yaml (expected 5400)."""
         config = OrchestratorConfig()
@@ -2303,7 +2309,7 @@ class TestCpuGovernConfig:
 class TestStarvationWatchdogConfig:
     """Tests for StarvationWatchdogConfig nested config + OrchestratorConfig attachment.
 
-    Mirrors the FairnessConfig / nested-config test pattern:
+    Follows the nested-config test pattern:
       (a) defaults — bare OrchestratorConfig() exposes starvation_watchdog sub-object
           with the expected default values.
       (b) full yaml override — a project config with a top-level starvation_watchdog
@@ -2658,7 +2664,7 @@ class TestParkBackfillConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'alongside fairness.skip_threshold in the scheduler-tuning slice)'
+            'in the scheduler-tuning slice)'
         )
 
 
@@ -2826,7 +2832,7 @@ class TestTransientRequeueBackoffConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'in the # Scheduler tuning slice alongside fairness.skip_threshold)'
+            'in the # Scheduler tuning slice)'
         )
 
     @pytest.mark.usefixtures("code_default_config")
@@ -3185,11 +3191,11 @@ class TestConfigReload:
         'effort.reviewer',
         'timeouts.steward',
         'timeouts.startup_grace_secs',
+        'timeouts.server_error_startup_grace_secs',
         'backends.merger',
         'unblock_auto.enabled',
         'steward_completion_timeout',
         'steward_lifetime_budget',
-        'fairness.skip_threshold',
         'starvation_watchdog.idle_secs',
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
@@ -3944,6 +3950,17 @@ class TestProgressExtensionConfig:
 
         assert defaults['max_progress_resume_iterations'] == 20
         assert config.max_progress_resume_iterations == defaults['max_progress_resume_iterations']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_defaults_yaml_round_trips_server_error_startup_grace_secs(self):
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+
+        assert defaults['timeouts']['server_error_startup_grace_secs'] == 900
+        assert (
+            config.timeouts.server_error_startup_grace_secs
+            == defaults['timeouts']['server_error_startup_grace_secs']
+        )
 
 
 class TestPriceEntry:
@@ -5162,3 +5179,19 @@ class TestWarmLaneDfPreferredScripts:
         }
         assert report['restart_required'] == {}
         assert held.warm_lane_df_preferred_scripts == ['warm-lane-gc.sh']
+
+
+class TestMergeRejoinConfig:
+    """``merge_rejoin.max_wait_secs`` bounds how long a rejoin stamp's hold waits for dispatch (plans/one-merge-request-per-task-prd.md D19)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_wait_is_six_hours(self) -> None:
+        assert OrchestratorConfig().merge_rejoin.max_wait_secs == 21600
+
+    @pytest.mark.parametrize('bad', [0, -1, -21600])
+    def test_a_wait_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'merge_rejoin': {'max_wait_secs': bad}})
+
+    def test_the_wait_is_green_tier_reloadable(self) -> None:
+        assert 'merge_rejoin.max_wait_secs' in RELOADABLE_FIELDS

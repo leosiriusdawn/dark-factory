@@ -604,19 +604,24 @@ class TestEachOpeningOnARealService:
     """FULL opens the journal and the queue store; READS and NONE open no queue store."""
 
     @pytest.mark.asyncio
-    async def test_full_opens_the_journal_and_the_queue_store_and_runs_no_worker(
+    async def test_full_leaves_in_flight_and_pending_rows_untouched_and_runs_no_worker(
         self, graphiti, mock_config,
     ):
+        """PRD ε row 16, the 6293 tripwire: a FULL opening over a folder holding
+        another process's in_flight and pending rows neither recovers the
+        in_flight rows nor drains anything, and runs no graph maintenance."""
         from fused_memory.maintenance._utils import maintenance_service
 
-        await seed_queue_store(mock_config.queue.data_dir, pending=2)
+        await seed_queue_store(mock_config.queue.data_dir, pending=2, in_flight=2)
 
         async with maintenance_service(config=mock_config) as (_, service):
             assert _journal_db(mock_config)
             graphiti.initialize.assert_awaited_once()
             counts = await poll_until_stable(lambda: _queue_counts(service), settle=0.3)
-            assert counts == {'pending': 2}
+            assert counts == {'pending': 2, 'in_flight': 2}
             assert durable_queue_worker_tasks() == []
+            graphiti.add_episode.assert_not_awaited()
+            graphiti.run_startup_maintenance.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_reads_opens_no_queue_store_and_cannot_start(self, graphiti, mock_config):
@@ -625,7 +630,8 @@ class TestEachOpeningOnARealService:
         async with maintenance_service(
             config=mock_config, open_as=ServiceOpen.READS,
         ) as (_, service):
-            graphiti.initialize.assert_awaited_once_with(skip_maintenance=True)
+            graphiti.initialize.assert_awaited_once_with()
+            graphiti.run_startup_maintenance.assert_not_awaited()
             with pytest.raises(RuntimeError):
                 await service.durable_queue.get_stats()
             with pytest.raises(RuntimeError):

@@ -43,6 +43,7 @@ from _offline_lane_red_path_fixtures import (
     offered,
     promote_to_level_2,
     reload_git,
+    stall_episode_saves,
     sync_storm_window,
 )
 from escalation.categories import EscalationCategory
@@ -386,7 +387,7 @@ async def test_scenario_34_a_restart_between_the_ledger_write_and_the_episode_sa
     lane = await RedPathLane.open(tmp_path, monkeypatch)
     held = await lane.advance(RED_A, RED_A)
 
-    with lane.fail_episode_saves() as save_attempted:
+    with stall_episode_saves() as save_attempted:
         await lane.rerun(GREEN_A, until=save_attempted)
     [item] = lane.due()
     assert (item.test_id, item.head) == (A, held.head)

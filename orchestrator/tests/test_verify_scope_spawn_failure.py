@@ -28,7 +28,7 @@ from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _real_project_slice import RealProjectSlice
 from _real_project_slice import real_project_slice as real_project_slice
 
-from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
@@ -190,17 +190,17 @@ class TestRefusalReasonDoesNotMatter:
 
 
 async def _verify_test_leg_only(
-    worktree: Path, test_command: str, *, project_id: str = '', **run_kwargs,
+    worktree: Path, test_command: str, *, project_root: Path | None = None, **run_kwargs,
 ) -> VerifyResult:
     """A scoped role='task' verify of module ``pkg`` with no lint or type leg;
-    *project_id*, when given, names the project slice its scope spawns under
-    (empty derives it from ``project_root``, as the config does)."""
+    *project_root*, when given, is the project whose slice its scope spawns under."""
+    config = (
+        OrchestratorConfig(verify_use_cgroup_scope=True) if project_root is None
+        else OrchestratorConfig(verify_use_cgroup_scope=True, project_root=project_root)
+    )
     return await run_verification(
         worktree,
-        OrchestratorConfig(
-            verify_use_cgroup_scope=True,
-            fused_memory=FusedMemoryConfig(project_id=project_id),
-        ),
+        config,
         module_config=ModuleConfig(
             prefix='pkg', test_command=test_command,
             lint_command=None, type_check_command=None,
@@ -332,7 +332,7 @@ class TestRealLauncher:
         self, worktree, real_project_slice: RealProjectSlice,
     ):
         result = await _verify_test_leg_only(
-            worktree, 'exit 3', project_id=real_project_slice.project_id,
+            worktree, 'exit 3', project_root=real_project_slice.project_root,
         )
         assert result.passed is False
         assert result.category != FailureCategory.ENV_TRANSIENT, result.summary

@@ -153,9 +153,11 @@ def tracked_config(monkeypatch) -> FusedMemoryConfig:
     return FusedMemoryConfig()
 
 
-class TestTrackedConfigShipsTheSweepWithWritesOff:
-    def test_the_sweep_ships_with_writes_off(self, tracked_config):
-        assert tracked_config.link_heal.writes is False
+class TestTrackedConfigShipsTheSweepWithWritesOn:
+    def test_the_sweep_ships_with_writes_on(self, tracked_config):
+        # Leo ruled the flip on 2026-11-16 (esc-9407-1, "9407 go") after calibration
+        # 44579c3c passed and dry-run backlog 62c63cc6 was reviewed (task 6192).
+        assert tracked_config.link_heal.writes is True
 
     def test_the_sweep_ships_with_the_default_adjudication_cap(self, tracked_config):
         assert tracked_config.link_heal.max_adjudications_per_run == 200

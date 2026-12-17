@@ -32,6 +32,7 @@ from shared.scheduler_state import (
     PinQueueEntry,
     RequeueCooldown,
     SchedulerStateSnapshot,
+    StartFirstEntry,
     read_scheduler_state_checked,
 )
 
@@ -42,6 +43,7 @@ _SNAPSHOT_KEYS = {
     'pin_reservations',
     'effective_priorities',
     'pin_queue',
+    'start_first_queue',
     'overrides',
     'current_holders',
     'held_by_task',
@@ -86,6 +88,9 @@ def _populated() -> SchedulerStateSnapshot:
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
         effective_priorities={'T3': 'high'},
         pin_queue=(PinQueueEntry(task_id='P', order=1),),
+        start_first_queue=(
+            StartFirstEntry(task_id='R', kind='waiting_for_start', waiting_since=_INSTALLED_AT),
+        ),
         overrides={
             'T1': OverrideRecord(
                 boost_tier='high',
@@ -137,6 +142,7 @@ class TestEmpty:
             'pin_reservations': {},
             'effective_priorities': {},
             'pin_queue': [],
+            'start_first_queue': [],
             'overrides': {},
             'current_holders': {},
             'held_by_task': {},
@@ -186,6 +192,11 @@ class TestWireShape:
 
     def test_pin_queue(self) -> None:
         assert _populated().to_json()['pin_queue'] == [{'task_id': 'P', 'order': 1}]
+
+    def test_start_first_queue(self) -> None:
+        assert _populated().to_json()['start_first_queue'] == [
+            {'task_id': 'R', 'kind': 'waiting_for_start', 'waiting_since': _INSTALLED_AT},
+        ]
 
     def test_override_record(self) -> None:
         assert _populated().to_json()['overrides'] == {
@@ -664,6 +675,42 @@ class TestCheckedReaderRow:
             record.levelno == logging.WARNING and 'malformed' in record.getMessage()
             for record in caplog.records
         )
+
+    def test_a_runs_db_that_is_not_a_database_serves_the_snapshot_and_names_the_refusal(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_snapshot(tmp_path, _paused_snapshot('halted', 'operator'))
+        path = runs_db(tmp_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'these bytes are not an sqlite database, not even close' * 40)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert (view.is_paused, view.pause_reason, view.pause_class) == (True, 'halted', 'operator')
+        assert view.pause_row is None
+        assert view.pause_disagreement is False
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
+        ]
+        assert len(warnings) == 1
+        assert str(path.resolve()) in warnings[0]
+        assert 'TaskDbUnreadable' in warnings[0]
+
+    def test_a_runs_db_that_is_a_directory_serves_the_snapshot_and_warns_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_snapshot(tmp_path, _paused_snapshot('halted', 'operator'))
+        runs_db(tmp_path).mkdir(parents=True)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert (view.is_paused, view.pause_reason, view.pause_class) == (True, 'halted', 'operator')
+        assert view.pause_row is None
+        assert view.pause_disagreement is False
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
+        ]
+        assert len(warnings) == 1
 
     def test_the_reader_never_creates_runs_db(self, tmp_path: Path) -> None:
         _write_snapshot(tmp_path, _paused_snapshot())

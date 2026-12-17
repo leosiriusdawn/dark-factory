@@ -24,7 +24,6 @@ _SKIP_REASON_VALUES = {
     'isolation_unavailable',
     'budget_exhausted',
     'credits_exhausted',
-    'concurrency_full',
     'host_saturated',
     'shape_disabled',
     'already_open',

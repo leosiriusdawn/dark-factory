@@ -42,16 +42,18 @@ async def _verify(verifier: FakeVerifier, task_id: str) -> VerifyResult:
 
 class TestFakeVerifierRecordsEachScopedVerify:
     @pytest.mark.asyncio
-    async def test_each_call_records_task_id_worktree_and_module_configs_in_order(self):
+    async def test_each_call_records_task_id_worktree_module_configs_and_task_files_in_order(self):
         verifier = FakeVerifier()
         m1, m2 = object(), object()
 
         await verifier.run_scoped(Path('wt-a'), None, [m1, m2], task_id='a')
-        await verifier.run_scoped(Path('wt-b'), None, [], task_id='b')
+        await verifier.run_scoped(Path('wt-b'), None, [], task_files=['x.py'], task_id='b')
 
         assert verifier.verify_calls == [
             ScopedVerifyCall(task_id='a', worktree=Path('wt-a'), module_configs=(m1, m2)),
-            ScopedVerifyCall(task_id='b', worktree=Path('wt-b'), module_configs=()),
+            ScopedVerifyCall(
+                task_id='b', worktree=Path('wt-b'), module_configs=(), task_files=('x.py',),
+            ),
         ]
         assert verifier.verified == ['a', 'b']
 
@@ -513,11 +515,15 @@ async def _raises_boom() -> None:
     raise RuntimeError('boom')
 
 
+async def _drive_returns_false() -> bool:
+    return False
+
+
 @contextlib.asynccontextmanager
 async def _lane_run(
-    run: Callable[[], Coroutine[Any, Any, None]] = _runs_until_cancelled,
+    run: Callable[[], Coroutine[Any, Any, object]] = _runs_until_cancelled,
 ) -> AsyncIterator[LaneRun]:
-    """A ``LaneRun`` around a stand-in ``run()`` task; by default one that never ends."""
+    """A ``LaneRun`` around a stand-in task driving the lane; by default one that never ends."""
     task = asyncio.create_task(run())
     try:
         yield LaneRun(task)
@@ -575,8 +581,8 @@ class TestLaneRunReachesABarrier:
     """``LaneRun.reaches``: wait, with no clock, for a barrier the lane must reach.
 
     It fails at once on the two states from which the barrier can no longer be
-    reached in order: the lane's ``run()`` ended, or a request that must still
-    be pending was resolved.
+    reached in order: the task driving the lane ended, or a request that must
+    still be pending was resolved.
     """
 
     @pytest.mark.asyncio
@@ -627,10 +633,15 @@ class TestLaneRunReachesABarrier:
         assert is_its_outcome(raised.value.outcome)
         assert isinstance(raised.value, AssertionError)
 
+    @pytest.mark.parametrize(
+        'driver', [_returns, _drive_returns_false], ids=['lane-run', 'harness-drive'],
+    )
     @pytest.mark.asyncio
-    async def test_a_lane_whose_run_returns_first_fails_naming_the_barrier(self):
+    async def test_a_lane_whose_driving_task_returns_first_fails_naming_the_barrier(
+        self, driver: Callable[[], Coroutine[Any, Any, object]],
+    ):
         barrier = asyncio.Event()
-        async with _lane_run(_returns) as run:
+        async with _lane_run(driver) as run:
             with _leaves_no_task_pending():
                 with pytest.raises(LaneStoppedBeforeBarrier) as raised:
                     await run.reaches(barrier, label='H under way', unresolved=(_request('H'),))
@@ -650,8 +661,8 @@ class TestLaneRunReachesABarrier:
 class TestLaneRunUntil:
     """``LaneRun.until``: wait, with no deadline, until a condition on lane state holds.
 
-    It fails at once on the same two states as ``reaches``: the lane's ``run()``
-    ended, or a request that must still be pending was resolved.
+    It fails at once on the same two states as ``reaches``: the task driving the
+    lane ended, or a request that must still be pending was resolved.
     """
 
     @pytest.mark.asyncio
@@ -788,7 +799,7 @@ class TestLaneRunUntil:
 
 
 class TestLaneRunOutcome:
-    """``LaneRun.outcome`` watches the lane's ``run()`` while it waits for a request."""
+    """``LaneRun.outcome`` watches the task driving the lane while it waits for a request."""
 
     @_OUTCOME_WAITS
     @pytest.mark.asyncio

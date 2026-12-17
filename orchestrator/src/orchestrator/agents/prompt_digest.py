@@ -50,7 +50,7 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
         _B.build_context_complete_reviewer_prompt,
     ),
     'judge': (_B.build_completion_judge_prompt,),
-    'merger': (_B.build_merger_prompt,),
+    'merger': (_B.build_merger_prompt, _B.build_paused_replay_prompt),
     'simple_task': (_B.build_simple_task_prompt,),
     'steward': (_B.build_steward_initial_prompt, _B.build_steward_continuation_prompt),
     'resettled_adjudicator': (build_resettled_adjudicator_prompt,),

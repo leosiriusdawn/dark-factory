@@ -37,7 +37,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled, WorkflowOutcome
@@ -431,3 +432,26 @@ async def test_a_host_stall_before_the_claimant_clear_bound_arms_does_not_stall_
 ):
     monkeypatch.setattr(rig.scheduler, 'get_statuses', _terminal_statuses_after_a_host_stall(HOST_STALL))
     await _force_release_past_a_stranded_claimant_clear(rig, monkeypatch, bound=BARRIER - HOST_STALL / 2)
+
+
+@virtual_clock_test
+async def test_force_release_also_releases_the_lane_by_task_id(rig: _Rig, monkeypatch: pytest.MonkeyPatch):
+    """The lane the task id holds is released with the slot, though run() never finishes (task 5153, A3 residue)."""
+    release_lane = AsyncMock(return_value=True)
+    monkeypatch.setattr(rig.harness.git_ops, 'release_lane_for_terminal_task', release_lane)
+    workflow, wedge = rig.wedged_in_cleanup()
+    sem = asyncio.Semaphore(0)
+    assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
+    try:
+        with _built_workflows(workflow):
+            slot = rig.launch(sem)
+            await rig.wait_wedged(wedge)
+            await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS)
+
+            assert not slot.done(), 'the slot must still be wedged: the lane was released by the force-release'
+            release_lane.assert_awaited_once_with(TID)
+
+            await rig.scan(3)
+            release_lane.assert_awaited_once_with(TID)
+    finally:
+        await rig.retire()

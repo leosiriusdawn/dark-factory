@@ -1,0 +1,18 @@
+{
+  "task_id": "5148",
+  "reason": "Net-additive test coverage: the new TestStaleBaseReverify class in orchestrator/tests/test_verify_phase_rebase.py drives TaskWorkflow._verify_debugfix_loop, the same entry point this file's existing loop tests already call five times, to prove the stale-base re-verify happens once, before any debugger, and only when rebase_before_verify is on. The loop has no public entry narrower than TaskWorkflow.run(), so the one added private read is the call itself.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_verify_phase_rebase.py",
+      "baseline": 15,
+      "current": 16
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6074,
+      "current": 6075
+    }
+  ]
+}

@@ -19,6 +19,7 @@ bracket can still balance after the output parse truncates it.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -29,7 +30,13 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from shared.verify_admission import nice_prefix
 
-from orchestrator.offline_lane_records import EndedBy, Leg, ProbeResult, RunRecord
+from orchestrator.offline_lane_records import (
+    FIRST_LINE_MAX_CHARS,
+    EndedBy,
+    Leg,
+    ProbeResult,
+    RunRecord,
+)
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
@@ -61,8 +68,14 @@ NUMERIC_CONFIRM_IDS_EXIT = 100
 # run-offline-deep.sh merges stderr into stdout, so a malformed invocation
 # floods the numeric confirm's id list with this text.
 _VERIFY_USAGE_MARKER_RE = re.compile(r'^\s*(?:Usage|Options):\s*$|^\s*verify\.sh:\s*ERROR\b')
+# An import failure's exception line (task 14066): at column 0 as Python's
+# top-level traceback prints it, or behind pytest's ``E   `` prefix as a
+# conftest that cannot load prints it (rc=4, with no FAILED or ERROR line).
+_IMPORT_ERROR_LINE_RE = re.compile(r'^(?:E   )?((?:ModuleNotFoundError|ImportError): .*?)\s*$')
 
 _T = TypeVar('_T')
+
+logger = logging.getLogger(__name__)
 
 
 class ConfirmMode(StrEnum):
@@ -76,6 +89,7 @@ class UnconfirmableReason(StrEnum):
     DETECT_SIGNAL_ENDED = 'detect_signal_ended'
     DETECT_TIMED_OUT = 'detect_timed_out'
     DETECT_RED_NAMED_NO_TEST = 'detect_red_named_no_test'
+    DETECT_IMPORT_ERROR = 'detect_import_error'
     ID_FAILED_ROUND_TRIP = 'id_failed_round_trip'
     CONFIRM_SIGNAL_ENDED = 'confirm_signal_ended'
     CONFIRM_TIMED_OUT = 'confirm_timed_out'
@@ -293,6 +307,32 @@ async def _first_not_failing_in_junit(ids: Sequence[str], detect: RunRecord, cwd
     return next((node_id for node_id in ids if node_id not in failing), None)
 
 
+def _first_import_error_line(output_path: Path) -> str | None:
+    """The first import-error exception line in *output_path*, capped; read line by line, as detect logs reach a gigabyte."""
+    with output_path.open(encoding='utf-8', errors='replace') as output:
+        for line in output:
+            match = _IMPORT_ERROR_LINE_RE.match(line)
+            if match is not None:
+                return match.group(1)[:FIRST_LINE_MAX_CHARS]
+    return None
+
+
+async def _named_no_test(detect: RunRecord) -> Unconfirmable:
+    """Why a red detection naming no test is unconfirmable, naming the import error it printed when it printed one."""
+    output_path = Path(detect.output_path)
+    try:
+        line = await asyncio.to_thread(_first_import_error_line, output_path)
+    except OSError as exc:
+        logger.warning(
+            'offline-lane: %s detect run head=%s: could not read %s for an import error: %s',
+            detect.command, detect.head[:12], output_path, exc,
+        )
+        line = None
+    if line is None:
+        return Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, str(detect.returncode))
+    return Unconfirmable(UnconfirmableReason.DETECT_IMPORT_ERROR, f'exit {detect.returncode}: {line}')
+
+
 def _as_pytest_failures(record: RunRecord) -> tuple[PytestFailure, ...]:
     return tuple(
         PytestFailure(failure.node, FailureKind(failure.kind), failure.first_line)
@@ -401,10 +441,11 @@ async def _confirm_generic(
     if plan.refused_id is not None:
         return Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, plan.refused_id)
     launched = await runner(
-        [*nice_prefix('background'), *plan.argv],
+        plan.argv,
         cwd=run_cwd,
         output_format=OutputFormat.PYTEST,
         junit_path=plan.junit_path,
+        nice=nice_prefix('background'),
     )
     return _compared(mode, detect, launched.record)
 
@@ -425,6 +466,7 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
         cwd=worktree,
         output_format=OutputFormat.OPAQUE,
         junit_path=None,
+        nice=nice_prefix('background'),
     )
     record = launched.record
     unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
@@ -448,6 +490,7 @@ async def _confirm_infra(
         cwd=worktree,
         output_format=OutputFormat.INFRA,
         junit_path=None,
+        nice=(),
     )
     return _compared(ConfirmMode.INTERSECTED, detect, launched.record)
 
@@ -462,7 +505,7 @@ async def confirm(
     if unfinished is not None:
         return unfinished
     if target.leg is not Leg.NUMERIC and not detect.failures:
-        return Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, str(detect.returncode))
+        return await _named_no_test(detect)
     if target.command is not None:
         return await _confirm_generic(target.command, target.worktree, detect, runner)
     if target.leg is Leg.NUMERIC:

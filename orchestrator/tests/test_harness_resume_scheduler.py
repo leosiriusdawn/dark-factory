@@ -65,15 +65,6 @@ def _sentinel_esc(status: str = 'resolved', resolved_by: str = 'interactive') ->
     )
 
 
-async def _wait_until(predicate, timeout: float = 1.0) -> None:
-    """Poll *predicate* (cheap, no-arg) until true or timeout, yielding the loop."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() >= deadline:
-            return
-        await asyncio.sleep(0.02)
-
-
 class TestForceResumeScheduler:
     """Harness.force_resume_scheduler — the structured wrapper the MCP tool calls."""
 
@@ -166,7 +157,9 @@ class TestClassScopedResume:
         assert result['cleared'] is True
         assert result['active_holds'] == ['cost_ceiling']
         assert harness.scheduler.is_paused is True
-        view = read_scheduler_state_checked(tmp_path, now=datetime.now(UTC))
+        view = await asyncio.to_thread(
+            read_scheduler_state_checked, tmp_path, now=datetime.now(UTC),
+        )
         assert view.pause_class == 'cost_ceiling'
         assert [hold.pause_class for hold in view.active_holds] == ['cost_ceiling']
         assert [cls for cls, _, _ in _rows(harness)] == [PauseClass.COST_CEILING]
@@ -352,7 +345,9 @@ class TestAutoResumeOnEscalationResolve:
         )
 
     @pytest.mark.asyncio
-    async def test_off_loop_resolve_still_resumes(self, tmp_path: Path) -> None:
+    async def test_off_loop_resolve_still_resumes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """REGRESSION (2026-05-29): callback fires off the loop → resume still fires.
 
         Reproduces the sync-MCP-tool path: resolve_issue runs on a FastMCP
@@ -366,10 +361,24 @@ class TestAutoResumeOnEscalationResolve:
         harness._loop = asyncio.get_running_loop()
         await harness.pause_scheduler('watcher_crashloop: off-loop burst', PauseClass.WATCHER_GUARD)
 
+        # The off-loop resume keeps no handle, so wait for the real method to
+        # return: it is still flushing the scheduler snapshot after is_paused clears.
+        finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        real_resume = harness.resume_scheduler
+
+        async def resume_then_signal(pause_class: PauseClass) -> bool:
+            try:
+                return await real_resume(pause_class)
+            finally:
+                if not finished.done():
+                    finished.set_result(None)
+
+        monkeypatch.setattr(harness, 'resume_scheduler', resume_then_signal)
+
         # Run the callback on a worker thread — no event loop in that thread.
         await asyncio.to_thread(harness._on_escalation_resolved, _sentinel_esc())
 
-        await _wait_until(lambda: not harness.scheduler.is_paused)
+        await asyncio.wait_for(finished, timeout=1.0)
         assert harness.scheduler.is_paused is False, (
             'Off-loop resolve must still resume via run_coroutine_threadsafe'
         )

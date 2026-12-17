@@ -189,6 +189,26 @@ class TestDocsGate:
         assert (run.scope_kind, run.cmd, run.scoped_targets) == (ScopeKind.SKIPPED, None, ())
         assert run.reason.startswith('pytest: docs_gate:')
 
+    def test_a_root_run_modules_guard_run_keeps_its_xdist_and_timeout_flags(self) -> None:
+        guard = 'tests/scripts/test_scripts_guard.py'
+        root_run = ModuleConfig(
+            prefix='tests/scripts',
+            test_command='uv run --project shared pytest tests/scripts/ --tb=short -q --timeout=300 -n auto --dist loadgroup',
+        )
+        plan = narrow_gate_plan(
+            MergeGateResolution.DOCS, ['README.md'], [root_run],
+            list_pkg_tests=lambda prefix: [guard] if prefix == 'tests/scripts' else [],
+            worktree_reader=_reader({guard: _GUARD_SOURCE}),
+            global_commands=NarrowGlobalCommands(), workspace_crates={},
+        )
+
+        run = _run(plan, 'tests/scripts', 'pytest')
+        assert (run.scope_kind, run.scoped_targets) == (ScopeKind.FILE_SCOPED, (guard,))
+        assert run.cmd is not None
+        for kept in ('-n', 'auto', '--dist', 'loadgroup', '--tb=short', '-q', '--timeout=300'):
+            assert kept in run.cmd.base_flags
+        assert run.cmd.targets == (guard,)
+
     def test_a_narrowed_selection_wholly_deselected_by_the_modules_marker_is_skipped(self) -> None:
         reader = _reader({
             'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,

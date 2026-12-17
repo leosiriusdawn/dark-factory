@@ -14,14 +14,15 @@ INV-13).
 
 ``read_scheduler_state_checked`` is the one cross-checked reader of the pause
 fact: it serves the snapshot as a cache over the runs.db ``scheduler_state``
-row, which is that fact's home.
+row, which is that fact's home. The row is read through the runs.db read
+model, shared/src/shared/runs_read/scheduler.py::scheduler_state_rows, so the
+reader blocks on sqlite and must run off the event loop.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,6 +41,8 @@ from pydantic import (
 
 from shared.built_on_edge import EdgeKind
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
+from shared.runs_read.query import Absent, Unreadable, read_runs_db
+from shared.runs_read.scheduler import MalformedSchedulerStateRow, scheduler_state_rows
 
 __all__ = [
     'BuiltOnRecord',
@@ -53,6 +56,7 @@ __all__ = [
     'PinQueueEntry',
     'RequeueCooldown',
     'SchedulerStateSnapshot',
+    'StartFirstEntry',
     'read_scheduler_state_checked',
 ]
 
@@ -81,6 +85,16 @@ class PinQueueEntry(BaseModel):
 
     task_id: str
     order: int | None = None
+
+
+class StartFirstEntry(BaseModel):
+    """A restored hold that waits for a start: ``kind`` is the wire value of ``orchestrator/src/orchestrator/restored_hold.py::RestoredHoldKind`` and ``waiting_since`` the ISO-8601 time it began waiting."""
+
+    model_config = _RECORD_CONFIG
+
+    task_id: str
+    kind: str
+    waiting_since: str
 
 
 class OverrideRecord(BaseModel):
@@ -161,7 +175,9 @@ class SchedulerStateSnapshot(BaseModel):
     holders into writers and sealed holders exactly as the producer's count does
     (plans/start-on-queued-work-prd.md section 5.1), and ``built_on`` lists each
     task's edges. ``successor_of`` maps a task built on exactly one attempt by a
-    dependency edge to that attempt's task.
+    dependency edge to that attempt's task. ``start_first_queue`` lists the
+    restored holds that wait for a start, in the order the start-first phase
+    tries them; a member the next pass's gates refuse is still listed.
 
     Frozen means no field can be reassigned. The mappings are plain dicts that
     validation copies from its input, so a snapshot never aliases its producer's
@@ -176,6 +192,7 @@ class SchedulerStateSnapshot(BaseModel):
     pin_reservations: Mapping[str, ParkRecord] = Field(default_factory=dict)
     effective_priorities: Mapping[str, str] = Field(default_factory=dict)
     pin_queue: tuple[PinQueueEntry, ...] = ()
+    start_first_queue: tuple[StartFirstEntry, ...] = ()
     overrides: Mapping[str, OverrideRecord] = Field(default_factory=dict)
     current_holders: Mapping[str, str] = Field(default_factory=dict)
     held_by_task: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
@@ -292,22 +309,20 @@ class _PauseRowsRead:
     rows: tuple[PauseRow, ...] = ()
 
 
-_PAUSE_ROWS_OLDEST_FIRST = (
-    'SELECT project_id, pause_reason, pause_at, pause_class FROM scheduler_state '
-    'ORDER BY pause_at'
-)
-
-
 def read_scheduler_state_checked(root: StrPath, *, now: datetime) -> CheckedSchedulerState:
     """The scheduler state of the project at *root*, its pause verdict cross-checked.
 
     The snapshot is read from ``scheduler_state.json`` and the pause row from
-    runs.db, opened read-only so the reader never creates or writes it. When
-    the row is readable and the snapshot is unreadable or disagrees with it,
-    the row's verdict is served. Unreadable inputs are logged, never raised.
+    runs.db through shared/src/shared/runs_read/scheduler.py::scheduler_state_rows,
+    opened read-only so the reader never creates or writes it. When the row is
+    readable and the snapshot is unreadable or disagrees with it, the row's
+    verdict is served. Unreadable inputs are logged, never raised.
+
+    It blocks on sqlite: call it off the event loop (asyncio.to_thread).
 
     Raises:
         ValueError: *now* is naive.
+        RuntimeError: called on a thread running an event loop (INV-8).
     """
     if now.tzinfo is None:
         raise ValueError(f'now must be timezone-aware; got naive {now.isoformat()!r}')
@@ -354,33 +369,39 @@ def _read_snapshot(path: Path) -> CheckedSchedulerState | None:
 
 
 def _read_pause_rows(path: Path) -> _PauseRowsRead:
-    if not path.exists():
-        return _PauseRowsRead(readable=False)
     try:
-        conn = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
-        try:
-            found = conn.execute(_PAUSE_ROWS_OLDEST_FIRST).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        logger.warning('runs.db %s pause row is unreadable: %s', path, exc)
+        result = read_runs_db(path, scheduler_state_rows())
+    except MalformedSchedulerStateRow as exc:
+        logger.warning('runs.db %s pause row is malformed: %s', path, exc)
         return _PauseRowsRead(readable=False)
+    if isinstance(result, Absent):
+        return _PauseRowsRead(readable=False)
+    if isinstance(result, Unreadable):
+        logger.warning(
+            'runs.db %s pause row is unreadable (%s): %s',
+            result.path, result.error_type, result.reason,
+        )
+        return _PauseRowsRead(readable=False)
+    found = result.value
     if not found:
         return _PauseRowsRead(readable=True)
-    by_project: dict[str, list[tuple[Any, ...]]] = {}
-    for project_id, *fields in found:
-        by_project.setdefault(project_id, []).append(tuple(fields))
-    if len(by_project) > 1:
+    project_ids = list(dict.fromkeys(found_row.project_id for found_row in found))
+    if len(project_ids) > 1:
         logger.warning(
             'runs.db %s holds pause rows for several project_ids %s; serving the latest, '
             'though the orchestrator restores and clears only the rows keyed on its configured project_id',
-            path, list(by_project),
+            path, project_ids,
         )
-    latest_project = found[-1][0]
+    latest_project = found[0].project_id
     try:
         rows = tuple(
-            PauseRow(reason=reason, pause_at=pause_at, pause_class=pause_class)
-            for reason, pause_at, pause_class in by_project[latest_project]
+            PauseRow(
+                reason=found_row.pause_reason,
+                pause_at=found_row.pause_at,
+                pause_class=found_row.pause_class,
+            )
+            for found_row in reversed(found)
+            if found_row.project_id == latest_project
         )
     except ValidationError as exc:
         logger.warning('runs.db %s pause row is malformed: %s', path, exc)

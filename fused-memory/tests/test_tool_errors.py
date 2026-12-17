@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _hermetic_task_stack import hermetic_task_stack
 
-from fused_memory.backends.graphiti_client import IdentityLockBusy
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import TaskmasterError
 from fused_memory.embedder.width import (
     ContainerFamily,
@@ -151,7 +151,7 @@ async def test_malformed_task_id_logs_one_warning_without_traceback(caplog):
 async def test_identity_lock_busy_renders_as_a_structured_refusal(caplog):
     """Lock contention is expected traffic (task 9194): every MCP tool renders
     IdentityLockBusy as one refusal shape, logged as one WARNING line."""
-    busy = IdentityLockBusy('dark_factory', 0.25)
+    busy = IdentityLockBusy('dark_factory', 0.25, holder_pid=4242)
 
     @mcp_tool_errors()
     async def h():
@@ -166,6 +166,7 @@ async def test_identity_lock_busy_renders_as_a_structured_refusal(caplog):
         'error_type': 'IdentityLockBusy',
         'group_id': 'dark_factory',
         'waited_s': 0.25,
+        'holder_pid': 4242,
     }
     matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
     assert len(matched) == 1

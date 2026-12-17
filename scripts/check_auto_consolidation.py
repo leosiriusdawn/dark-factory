@@ -73,7 +73,7 @@ from shared.project_layout import (
     reconciliation_escalation_queue_dir,
     reconciliation_ledger_db,
 )
-from shared.sqlite_readonly import connect_readonly
+from shared.tasks_db_readonly import connect_readonly
 
 EXIT_PASS = 0
 EXIT_FAIL = 1

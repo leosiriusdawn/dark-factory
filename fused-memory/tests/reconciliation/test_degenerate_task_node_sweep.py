@@ -33,9 +33,9 @@ from falkordb.asyncio.graph import AsyncGraph
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
     GraphitiBackend,
-    IdentityLockBusy,
     NodeNotFoundError,
 )
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
@@ -425,7 +425,7 @@ class TestSweepDegenerateTaskNodesLockBusy:
             [{'uuid': 'node-2', 'created_at': 100, 'edge_count': 0}],
         ])
         memory_service.delete_entity = AsyncMock(
-            side_effect=IdentityLockBusy('test_project', 5.0),
+            side_effect=IdentityLockBusy('test_project', 5.0, holder_pid=4242),
         )
 
         stats = await sweep_degenerate_task_nodes(

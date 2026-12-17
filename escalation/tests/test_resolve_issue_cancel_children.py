@@ -25,7 +25,6 @@ from escalation.abandon_children import (
     PreflightVerdict,
     Refused,
     UnverifiedCause,
-    WouldRefuse,
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -180,21 +179,11 @@ class TestPreflightRefusal:
 
 @pytest.mark.asyncio
 class TestPreflightPasses:
-    async def test_observe_mode_resolves_and_reports_the_would_refuse(self, queue, tmp_path):
-        head, _ = _l2(queue)
-        probe = _answering(WouldRefuse(UNDISPOSITIONED))
-
-        result = await _abandon(_server(queue, tmp_path, _harness(probe)), head.id)
-
-        assert 'code' not in result
-        assert result['cancel_children_would_refuse'] == UNDISPOSITIONED
-        assert _status(queue, head.id) == 'dismissed'
-
     async def test_the_record_persists_what_the_human_decided(self, queue, tmp_path):
         head, member = _l2(queue)
         probe = _answering(Clear())
 
-        result = await _abandon(
+        await _abandon(
             _server(queue, tmp_path, _harness(probe)), head.id,
             children=CHILDREN, superseded_by=[30],
         )
@@ -208,7 +197,6 @@ class TestPreflightPasses:
             '13': {'action': 'keep', 'reason': None},
         }
         assert archived.superseded_by == [30]
-        assert 'cancel_children_would_refuse' not in result
         cascaded = queue.get(member.id)
         assert cascaded is not None and cascaded.status == 'dismissed'
         assert cascaded.children is None

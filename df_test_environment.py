@@ -28,6 +28,7 @@ _UV_ASKED_DIRS = (
     ('UV_CACHE_DIR', ('cache', 'dir')),
 )
 _UV_CONFIG_FILE = 'UV_CONFIG_FILE'
+_RUSTUP_HOME = 'RUSTUP_HOME'
 _UV_ANSWER_TIMEOUT_SECONDS = 60
 _GIT_CONFIG_NAMES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM')
 #: pytest's tmpdir plugin keeps the session factory here; its tmp_path_factory fixture and xdist read it too.
@@ -65,8 +66,9 @@ def empty_home_requested(environ: Mapping[str, str]) -> bool:
 
 
 def toolchain_dirs(environ: Mapping[str, str]) -> dict[str, str]:
-    """uv's managed interpreters, cache and user config as the unmasked *environ* resolves them,
-    under the names uv reads, so ``uv run`` inside a masked test still finds them (A7.7)."""
+    """uv's managed interpreters, cache and user config, and rustup's home, as the unmasked
+    *environ* resolves them, under the names each tool reads, so ``uv run`` and ``cargo``
+    inside a masked test still find them (A7.7)."""
     names = (*(name for name, _ in _UV_ASKED_DIRS), _UV_CONFIG_FILE)
     found = {name: environ[name] for name in names if name in environ}
     found.update(_asked_uv_dirs(environ, [entry for entry in _UV_ASKED_DIRS if entry[0] not in found]))
@@ -74,6 +76,9 @@ def toolchain_dirs(environ: Mapping[str, str]) -> dict[str, str]:
         config_file = _uv_user_config_file(environ)
         if config_file is not None:
             found[_UV_CONFIG_FILE] = str(config_file)
+    rustup_home = _rustup_home(environ)
+    if rustup_home is not None:
+        found[_RUSTUP_HOME] = str(rustup_home)
     return found
 
 
@@ -113,6 +118,16 @@ def _uv_user_config_file(environ: Mapping[str, str]) -> Path | None:
     return config_file if config_file.is_file() else None
 
 
+def _rustup_home(environ: Mapping[str, str]) -> Path | None:
+    """rustup's home as rustup finds it: a non-empty RUSTUP_HOME, else an existing .rustup
+    under an absolute HOME."""
+    if environ.get(_RUSTUP_HOME):
+        return Path(environ[_RUSTUP_HOME])
+    home = _absolute_dir(environ, 'HOME')
+    rustup_home = home / '.rustup' if home else None
+    return rustup_home if rustup_home is not None and rustup_home.is_dir() else None
+
+
 def _absolute_dir(environ: Mapping[str, str], name: str) -> Path | None:
     path = Path(environ.get(name, ''))
     return path if path.is_absolute() else None
@@ -146,7 +161,7 @@ class _TempWorkdirs:
 @dataclasses.dataclass(frozen=True)
 class HomeMask:
     """An empty home, an empty XDG config home and an empty git config file under one root,
-    plus the uv locations the unmasked environment had."""
+    plus the uv and rustup locations the unmasked environment had."""
 
     root: Path
     home: Path
@@ -159,7 +174,7 @@ class HomeMask:
 
     @classmethod
     def create(cls, environ: Mapping[str, str]) -> HomeMask:
-        """A fresh mask over *environ*, keeping the uv locations it resolves."""
+        """A fresh mask over *environ*, keeping the uv and rustup locations it resolves."""
         toolchain = toolchain_dirs(environ)
         root = Path(tempfile.mkdtemp(prefix='df-test-home-'))
         mask = cls(root, root / 'home', root / 'config', root / 'gitconfig', toolchain)

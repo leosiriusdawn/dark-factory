@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import sqlite3
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -34,29 +35,27 @@ from _shadow_coordinator_doubles import (
     glm_subscription_config,
     make_task,
     metered_native_config,
+    minimax_metered_config,
     shadow_config,
 )
 from shared.cost_store import CostStore
+from shared.psi import PsiSample
 
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
-from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import (
-    CREDIT_WINDOW,
-    CellEndReason,
-    CellRunOutcome,
-    HostVerdict,
-    RunEnd,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-    cost_basis_of,
-    run_end_change,
-    sample_point,
-    shape_admits,
+from orchestrator.run_store import (
+    CellChange,
+    RunStore,
+    ShadowCell,
+    ShadowCellInputs,
+    ShadowCellQuery,
 )
+from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
+from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of
+from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
     CostBasis,
@@ -390,18 +389,6 @@ async def test_a_capped_run_is_cap_excluded_without_retry(tmp_path, costs, end, 
     assert (ended['data']['state'], ended['data']['reason']) == ('cap_excluded', reason)
 
 
-def test_a_stuck_run_is_cap_excluded_as_stuck_keeping_its_cost_and_served_model():
-    outcome = CellRunOutcome(
-        end=RunEnd.STUCK, cost_usd=1.25, cost_credits=40.0, served_model='glm-5.3',
-    )
-
-    change = run_end_change(outcome, datetime(2026, 12, 11, tzinfo=UTC))
-
-    assert change.state is _S.CAP_EXCLUDED
-    assert change.reason == CellEndReason.STUCK.value == 'stuck'
-    assert (change.cost_usd, change.cost_credits, change.served_model) == (1.25, 40.0, 'glm-5.3')
-
-
 @pytest.mark.asyncio
 async def test_a_stuck_run_neither_extends_nor_breaks_the_failure_streak(tmp_path, costs):
     rig = build_coordinator(tmp_path, costs, config=shadow_config(failure_streak_pause=2))
@@ -507,7 +494,7 @@ async def test_on_phase_never_raises_on_a_malformed_task(tmp_path, costs):
 
 
 @pytest.mark.asyncio
-async def test_shutdown_fails_a_running_cell_before_releasing_it(tmp_path, costs):
+async def test_shutdown_releases_a_running_cell_and_leaves_it_held(tmp_path, costs):
     rig = build_coordinator(tmp_path, costs)
     rig.runner.script(ShadowShape.IMPLEMENTER, 'claude-sonnet-max', block=asyncio.Event())
 
@@ -518,54 +505,285 @@ async def test_shutdown_fails_a_running_cell_before_releasing_it(tmp_path, costs
     await asyncio.wait_for(rig.coordinator.aclose(), timeout=5)
 
     cell = _only_cell(rig)
-    assert cell.state is _S.FAILED
-    assert cell.reason == 'cancelled_at_shutdown'
-    assert len(_ended_events(rig)) == 1
+    assert (cell.state, cell.run_id) == (_S.RUNNING, RUN_ID)
+    assert _ended_events(rig) == []
     assert rig.runner.released_cell_ids() == [cell.cell_id]
 
 
-class _OverlappingSnapshots:
-    """An isolation probe whose first call waits up to a second for a concurrent second call.
+# Three implementer-role arms, one block per sampled PLAN exit.
+_SLATE = [
+    metered_native_config().name,
+    glm_subscription_config().name,
+    minimax_metered_config().name,
+]
 
-    The probe runs inside the open snapshot, so two openers that are not
-    serialised both take their snapshot before either inserts its cell.
-    """
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._calls = 0
-        self._second_arrived = threading.Event()
+def _block_rig(tmp_path, costs, *, names: list[str] | None = None, **kwargs) -> CoordinatorRig:
+    return build_coordinator(
+        tmp_path, costs, config=shadow_config(candidates=list(names or _SLATE)), **kwargs,
+    )
 
-    def __call__(self) -> bool:
-        with self._lock:
-            self._calls += 1
-            first = self._calls == 1
-        if first:
-            self._second_arrived.wait(timeout=1.0)
-        else:
-            self._second_arrived.set()
-        return True
+
+def _skips(rig: CoordinatorRig) -> list[tuple[str, str]]:
+    """Every skip as (candidate, reason), sorted."""
+    return sorted(
+        (row['data']['candidate'], row['data']['reason'])
+        for row in rig.events_of(EventType.shadow_cell_skipped)
+    )
+
+
+def _seed_cell(
+    rig: CoordinatorRig,
+    *,
+    task_id: str,
+    candidate: str,
+    state: ShadowCellState,
+    cost_usd: float = 0.0,
+    reason: str | None = None,
+) -> None:
+    """Store a metered implementer cell already in *state*, opened and ended now."""
+    now = rig.clock.now()
+    rig.store.insert_shadow_cell(ShadowCell(
+        cell_id=f'seed-{task_id}-{candidate}',
+        project_id=PROJECT_ID,
+        task_id=task_id,
+        shape=ShadowShape.IMPLEMENTER,
+        candidate=candidate,
+        incumbent=INCUMBENTS[ShadowShape.IMPLEMENTER],
+        stratum=('df', 'feature', 'full'),
+        base_sha='a' * 40,
+        state=state,
+        cost_basis=CostBasis.METERED,
+        configured_model='sonnet',
+        plan_source=PlanSource.PRODUCTION,
+        reason=reason,
+        cost_usd=cost_usd,
+        run_id=RUN_ID,
+        opened_at=now,
+        running_at=now,
+        run_ended_at=now,
+        settle_deadline=now + timedelta(hours=168),
+    ))
+
+
+def _over_the_psi_threshold() -> tuple[PsiAdmissionConfig, PsiSample]:
+    gate = PsiAdmissionConfig(enabled=True, mem_full_avg10=10.0)
+    sample = PsiSample(cpu_some10=0.0, mem_some10=0.0, mem_full10=95.0, io_some10=0.0, read_ok=True)
+    return gate, sample
 
 
 @pytest.mark.asyncio
-async def test_concurrent_triggers_never_open_past_max_concurrent(tmp_path, costs):
-    rig = build_coordinator(
+async def test_a_sampled_task_opens_every_candidate_of_the_shape_as_one_block(tmp_path, costs):
+    rig = _block_rig(tmp_path, costs)
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    cells = _cells(rig)
+    assert sorted(opened) == sorted(cell.cell_id for cell in cells)
+    assert sorted(cell.candidate for cell in cells) == sorted(_SLATE)
+    assert {cell.shape for cell in cells} == {ShadowShape.IMPLEMENTER}
+    assert rig.events_of(EventType.shadow_cell_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_a_block_is_decided_from_one_snapshot(tmp_path, costs):
+    probes: list[None] = []
+    host_reads: list[None] = []
+
+    def isolation_probe() -> bool:
+        probes.append(None)
+        return True
+
+    def read_host_sample() -> PsiSample:
+        host_reads.append(None)
+        return calm_sample()
+
+    rig = _block_rig(
         tmp_path, costs,
-        config=shadow_config(max_concurrent=1),
-        isolation_probe=_OverlappingSnapshots(),
+        isolation_probe=isolation_probe,
+        read_host_sample=read_host_sample,
+        psi_config=PsiAdmissionConfig(enabled=True),
     )
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert len(opened) == len(_SLATE)
+    assert (len(probes), len(host_reads)) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_saturated_host_opens_no_arm_of_the_block(tmp_path, costs):
+    gate, saturated = _over_the_psi_threshold()
+    rig = _block_rig(tmp_path, costs, psi_config=gate)
+    rig.host[0] = saturated
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert opened == []
+    assert _cells(rig) == []
+    assert _skips(rig) == sorted((name, 'host_saturated') for name in _SLATE)
+
+
+@pytest.mark.asyncio
+async def test_metered_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, costs):
+    rig = _block_rig(tmp_path, costs)
+    _seed_cell(
+        rig, task_id='another-task', candidate='claude-sonnet-max',
+        state=_S.AWAITING_REFERENCE, cost_usd=rig.config.daily_budget_usd,
+    )
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert opened == []
+    assert [cell.task_id for cell in _cells(rig)] == ['another-task']
+    assert _skips(rig) == sorted((name, 'budget_exhausted') for name in _SLATE)
+
+
+@pytest.mark.asyncio
+async def test_a_blank_credential_drops_only_its_own_arm(tmp_path, costs):
+    blank = blank_token_endpoint_config()
+    configs = {
+        config.name: config
+        for config in (metered_native_config(), glm_subscription_config(), blank)
+    }
+    rig = _block_rig(tmp_path, costs, candidates=configs)
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert len(opened) == 2
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(
+        name for name in _SLATE if name != blank.name
+    )
+    assert _skips(rig) == [(blank.name, 'no_credentials')]
+
+
+@pytest.mark.asyncio
+async def test_a_credits_exhausted_hold_drops_only_the_held_arm(tmp_path, costs):
+    held = glm_subscription_config().name
+    rig = _block_rig(tmp_path, costs)
+    _seed_cell(
+        rig, task_id='another-task', candidate=held,
+        state=_S.CAP_EXCLUDED, reason='credits_exhausted',
+    )
+    rig.clock.advance(CREDIT_WINDOW - timedelta(minutes=1))
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert len(opened) == 2
+    assert sorted(cell.candidate for cell in _cells(rig) if cell.task_id == '11756') == sorted(
+        name for name in _SLATE if name != held
+    )
+    assert _skips(rig) == [(held, 'credits_exhausted')]
+
+
+@pytest.mark.asyncio
+async def test_re_entry_opens_nothing_new_even_for_a_candidate_added_since(tmp_path, costs):
+    late = EvalConfig('late-joiner', 'claude', 'opus', 'high')
+    configs = {
+        config.name: config
+        for config in (metered_native_config(), glm_subscription_config(), minimax_metered_config(), late)
+    }
+    rig = _block_rig(tmp_path, costs, candidates=configs)
+    task = make_task('11756')
+
+    first = await _plan_exit(rig, task)
+    await rig.coordinator.join()
+    rig.config.candidates.append(late.name)
+    second = await _plan_exit(rig, task)
+    await rig.coordinator.join()
+
+    assert len(first) == len(_SLATE)
+    assert second == []
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(_SLATE)
+    assert _skips(rig) == sorted((name, 'already_open') for name in [*_SLATE, late.name])
+
+
+@pytest.mark.asyncio
+async def test_concurrent_exits_of_one_task_open_one_block(tmp_path, costs):
+    # The probe runs inside each opener's snapshot. Without the lock both
+    # snapshots are taken before any insert, and the unique-key backstop alone
+    # would still produce the same already_open skips; the counts tell them apart.
+    cells_at_snapshot: list[int] = []
+
+    def isolation_probe() -> bool:
+        cells_at_snapshot.append(len(_cells(rig)))
+        return True
+
+    rig = _block_rig(tmp_path, costs, isolation_probe=isolation_probe)
     release_runs = asyncio.Event()
-    rig.runner.script(ShadowShape.IMPLEMENTER, 'claude-sonnet-max', block=release_runs)
+    for name in _SLATE:
+        rig.runner.script(ShadowShape.IMPLEMENTER, name, block=release_runs)
+    task = make_task('11756')
+
+    opened = await asyncio.gather(_plan_exit(rig, task), _plan_exit(rig, task))
+    release_runs.set()
+    await rig.coordinator.join()
+
+    assert cells_at_snapshot == [0, len(_SLATE)]
+    assert sorted(len(ids) for ids in opened) == [0, len(_SLATE)]
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(_SLATE)
+    assert _skips(rig) == sorted((name, 'already_open') for name in _SLATE)
+
+
+class _SecondInsertLocked(RunStore):
+    """A store whose second shadow-cell insert fails as a busy database does."""
+
+    def __init__(self, db_path: Path) -> None:
+        super().__init__(db_path)
+        self.inserts = 0
+
+    def insert_shadow_cell(
+        self, cell: ShadowCell, *, inputs: ShadowCellInputs | None = None,
+    ) -> None:
+        self.inserts += 1
+        if self.inserts == 2:
+            raise sqlite3.OperationalError('database is locked')
+        super().insert_shadow_cell(cell, inputs=inputs)
+
+
+@pytest.mark.asyncio
+async def test_an_arm_inserted_before_a_failed_insert_is_still_announced_and_driven(
+    tmp_path, costs,
+):
+    store = _SecondInsertLocked(tmp_path / 'runs.db')
+    rig = _block_rig(tmp_path, costs, store=store)
+
+    await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    cell = _only_cell(rig)
+    assert cell.candidate == _SLATE[0]
+    assert cell.state is _S.AWAITING_REFERENCE
+    assert [request.cell.cell_id for request in rig.runner.prepared] == [cell.cell_id]
+    assert [row['data']['cell_id'] for row in rig.events_of(EventType.shadow_cell_opened)] == [
+        cell.cell_id,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_exits_of_different_tasks_each_open_their_whole_block(tmp_path, costs):
+    rig = _block_rig(tmp_path, costs)
+    release_runs = asyncio.Event()
+    for name in _SLATE:
+        rig.runner.script(ShadowShape.IMPLEMENTER, name, block=release_runs)
 
     opened = await asyncio.gather(
-        _plan_exit(rig, make_task('5387')), _plan_exit(rig, make_task('5388')),
+        _plan_exit(rig, make_task('11756')), _plan_exit(rig, make_task('11757')),
     )
     release_runs.set()
     await rig.coordinator.join()
 
-    assert sorted(len(ids) for ids in opened) == [0, 1]
-    assert len(_cells(rig)) == 1
-    assert _skip_reasons(rig) == ['concurrency_full']
+    assert [len(ids) for ids in opened] == [len(_SLATE), len(_SLATE)]
+    assert sorted((cell.task_id, cell.candidate) for cell in _cells(rig)) == sorted(
+        (task_id, name) for task_id in ('11756', '11757') for name in _SLATE
+    )
+    assert rig.events_of(EventType.shadow_cell_skipped) == []
 
 
 @pytest.mark.parametrize(
@@ -597,7 +815,7 @@ async def test_a_worktree_whose_cell_was_lost_is_still_released(tmp_path, costs)
         rig.store.advance_shadow_cell(
             request.cell.cell_id,
             expected=_S.SAMPLED,
-            change=CellChange(_S.FAILED, rig.clock.now(), reason='orphaned_by_restart'),
+            change=CellChange(_S.FAILED, rig.clock.now(), reason='lost_to_restarts'),
         )
 
     rig.runner.script(
@@ -608,7 +826,7 @@ async def test_a_worktree_whose_cell_was_lost_is_still_released(tmp_path, costs)
     await rig.coordinator.join()
 
     cell = _only_cell(rig)
-    assert (cell.state, cell.reason) == (_S.FAILED, 'orphaned_by_restart')
+    assert (cell.state, cell.reason) == (_S.FAILED, 'lost_to_restarts')
     assert rig.runner.ran == []
     assert rig.runner.released_cell_ids() == [cell.cell_id]
 
@@ -641,12 +859,11 @@ async def test_a_raising_release_leaves_the_cell_outcome_standing(tmp_path, cost
 
 @pytest.mark.asyncio
 async def test_should_open_is_repeatable_and_writes_nothing(tmp_path, costs):
-    rig = build_coordinator(tmp_path, costs)
+    rig = _block_rig(tmp_path, costs)
     task = make_task('5387')
-    candidate = metered_native_config()
 
-    first = await rig.coordinator.should_open(task, ShadowShape.IMPLEMENTER, candidate)
-    second = await rig.coordinator.should_open(task, ShadowShape.IMPLEMENTER, candidate)
+    first = await rig.coordinator.should_open(task, ShadowShape.IMPLEMENTER)
+    second = await rig.coordinator.should_open(task, ShadowShape.IMPLEMENTER)
 
     assert first == second
     assert first.open is True
@@ -835,7 +1052,7 @@ async def test_without_the_consequence_shape_a_planned_leg_opens_no_leg_two(tmp_
 
 
 @pytest.mark.asyncio
-async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, costs, monkeypatch):
+async def test_shutdown_during_the_leg_two_open_leaves_leg_two_held(tmp_path, costs, monkeypatch):
     rig = _consequence_rig(tmp_path, costs)
     _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
     loop = asyncio.get_running_loop()
@@ -863,8 +1080,7 @@ async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, co
 
     [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
     assert [request.cell.shape for request in rig.runner.prepared] == [ShadowShape.ARCHITECT]
-    assert (leg_two.state, leg_two.reason) == (_S.FAILED, 'cancelled_at_shutdown')
-    assert not any(cell.state.held_by_run for cell in _cells(rig))
+    assert (leg_two.state, leg_two.run_id) == (_S.SAMPLED, RUN_ID)
 
 
 def _mixed_role_rig(tmp_path, costs, *extra: str) -> CoordinatorRig:
@@ -927,33 +1143,26 @@ async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path
     ])
 
 
-def _leg_two_resampled_out_task(seed: int) -> tuple[dict, float]:
-    """A task and a rate that sample leg 1 in and would sample leg 2 out on its own point."""
-    for number in range(5390, 7390):
-        task = make_task(str(number))
-        stratum = live_stratum(task, project=PROJECT_ID)
-        leg_one, leg_two = (
-            sample_point(task['id'], _ARCHITECT_CANDIDATE, shape, stratum, seed)
-            for shape in (ShadowShape.ARCHITECT, ShadowShape.ARCHITECT_CONSEQUENCE)
-        )
-        if leg_one < leg_two:
-            return task, leg_two
-    raise AssertionError('no task in range samples leg 1 in and leg 2 out')
-
-
 @pytest.mark.asyncio
 async def test_leg_two_inherits_leg_ones_sampling_below_full_rate(tmp_path, costs):
-    seed = shadow_config().seed
-    task, rate = _leg_two_resampled_out_task(seed)
+    # Leg 1 is sampled in at rate 1.0; the rate then drops to 0.0 while leg 1
+    # runs, so a leg 2 drawn afresh would be sampled out. It inherits leg 1's draw.
     rig = build_coordinator(tmp_path, costs, config=shadow_config(
         shapes=[ShadowShape.ARCHITECT_CONSEQUENCE],
         candidates=[_ARCHITECT_CANDIDATE],
-        sample_rate=rate,
-        seed=seed,
+        sample_rate=1.0,
     ))
-    _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
 
-    [leg_one_id] = await _plan_entry(rig, task)
+    def drop_the_rate(_request) -> None:
+        rig.config.sample_rate = 0.0
+
+    rig.runner.script(
+        ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE,
+        outcome=completed(plan=_CANDIDATE_PLAN, terminal_kind='planned', plan_steps=3),
+        after_prepare=drop_the_rate,
+    )
+
+    [leg_one_id] = await _plan_entry(rig, make_task('5390'))
 
     [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
     assert leg_two.parent_cell_id == leg_one_id
@@ -1060,24 +1269,6 @@ async def test_an_unlisted_end_to_end_candidate_is_refused_before_the_isolation_
         (row['data']['reason'], row['data']['candidate'])
         for row in rig.events_of(EventType.shadow_cell_skipped)
     ] == [('shape_disabled', unlisted)]
-
-
-_ADMITTED_ROLES = {
-    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
-    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
-    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
-    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
-    ShadowShape.STEWARD: {RoleUnderTest.STEWARD},
-}
-
-
-_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
-
-
-@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
-@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
-def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
-    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
 
 
 @pytest.mark.asyncio

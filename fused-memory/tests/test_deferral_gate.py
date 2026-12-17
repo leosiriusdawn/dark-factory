@@ -695,6 +695,23 @@ async def _stamped_at(stack: Stack, task_id: str) -> str:
 
 
 @pytest.mark.asyncio
+async def test_a_moved_record_refusal_says_how_to_recover(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'row 9 remedy')
+    await _enter(stack, task_id, _until_condition('row 9 remedy first'))
+    s1 = await _stamped_at(stack, task_id)
+    await _enter(stack, task_id, _until_condition('row 9 remedy second'))
+
+    moved = await stack.call(
+        'set_task_status', id=task_id, status='pending', expected_stamped_at=s1,
+    )
+
+    assert moved['error'] == 'deferral_changed', moved
+    hint = moved.get('hint', '')
+    assert 'get_task' in hint, moved
+    assert 'expected_stamped_at' in hint and 'current_stamped_at' in hint, moved
+
+
+@pytest.mark.asyncio
 async def test_cas_refuses_a_moved_record_and_replays_success(stack: Stack) -> None:
     task_id = await stack.seed('pending', 'row 9 cas')
     await _enter(stack, task_id, _until_condition('row 9 first'))
@@ -876,6 +893,7 @@ async def test_commit_refuses_a_non_planning_hold(stack: Stack, target_status: s
 
     assert result['success'] is False, result
     _assert_invalid(_per_id(result)[held], held, 'not_planning_hold', 'deferral.kind')
+    assert 'set_task_status' in _per_id(result)[held]['hint'], result
     held_row = await stack.read(held)
     assert held_row['status'] == 'deferred'
     assert held_row['metadata']['deferral'] == stored

@@ -38,7 +38,7 @@ orchestrator eval-shadow report [--shape implementer|architect|architect-consequ
 — prints, per candidate and shape, the **paired** delta against the incumbent over the
 cells settled so far: pair count, the shape's primary outcome with a bootstrap CI, cost per
 usable outcome, the decline split (`terminal_kind`), and the cap-excluded / unreferenced /
-expired counts. Every line traces to rows in one record store; nothing is derived from
+expired counts, then a secondary all-settled line of usable over every settled cell. Every line traces to rows in one record store; nothing is derived from
 transcripts or logs.
 
 **Named consumers (G1):**
@@ -205,7 +205,7 @@ memory write.
 
 | Shape | Trigger | Candidate runs… | Shared with production | Primary outcome (paired vs production) |
 |---|---|---|---|---|
-| `implementer` | the PLAN → working-phase edge on the production task (`shadow_eval.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
+| `implementer` | the PLAN → working-phase edge on the production task (`shadow_open_policy.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
 | `architect` | `phase_enter(PLAN)` | the architect, live, plan-only | base, briefing | `terminal_kind` split, `plan_quality` (judge, secondary) |
 | `architect-consequence` | as `architect`, then on the candidate plan | leg 1: candidate architect; leg 2: the **incumbent** implementer on the candidate's plan | base, implementer | leg-2 `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd`; judge secondary |
 | `end-to-end` | `phase_enter(PLAN)` | candidate architect **and** candidate implementer | base | as `implementer`, plus $/done |
@@ -217,7 +217,7 @@ implementer; only the plan differs.
 **Amended 2026-11-25 (Leo, task 5388). The implementer trigger is an edge, not the first
 `phase_exit(PLAN)`.** The workflow reports every raw state-machine move to the coordinator as
 `notify_transition(task_id, prev, new)` and applies no shadow policy. The coordinator's pure
-`shadow_eval.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
+`shadow_open_policy.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
 stays the one map from an edge to a shape. Two moves are therefore not exits of PLAN:
 - the task-start PLAN → PLAN self-move, which re-enters PLAN, so the raw first
   `phase_exit(PLAN)` opens nothing;
@@ -246,12 +246,14 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
 
 `sampled → opened → running → awaiting_reference → settled | cap_excluded | expired | failed`
 
-1. **Sample.** On the trigger event, `should_open(task, candidate, shape)` hashes
-   `(task_id, candidate, shape, seed)` against `sample_rate` within the task's stratum
-   (`task_sampler.py::classify_kind / classify_path / repo_of_project`), then checks the
-   daily USD cap, `max_concurrent`, the host `saturated()` gate and the candidate's
-   own key presence. Every negative decision is a `shadow_cell_skipped` event with a
-   reason (INV-11).
+1. **Sample.** On the trigger event, the block decision `should_open(task, shape)` hashes
+   `(task_id, seed)` against `sample_rate`: one draw per task (decision 8). It then checks,
+   once for the block, the pause, the base sha, isolation, the daily USD cap and the host
+   `saturated()` gate. Each candidate of the shape is an arm of the block; only the
+   candidate's own facts (a resolvable name, its key presence, a credits-exhausted hold)
+   drop one arm. The task's stratum (`task_sampler.py::classify_kind / classify_path /
+   repo_of_project`) is recorded on each cell for the report. Every negative decision is a
+   `shadow_cell_skipped` event with a reason, one per candidate (INV-11).
 2. **Open.** Write the `shadow_cells` row, build the live fixture, create the detached eval
    worktree at `branch_base_sha` via `snapshots.py::create_eval_worktree`, passing
    `task_id=f"shadow_{task}_{cell_id}"` — already the fixture `id` of contract C3, so the
@@ -269,6 +271,11 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
    production run that ends blocked or cancelled settles nothing: a drain or hard cancel at
    shutdown, or a block later unblocked. Such a task is routinely re-dispatched and lands;
    of 666 cancelled runs counted for task 5388's plan amendment, 631 were shutdown cancels.
+   A train landing is a landing too (task 7995): a coalesced or declared train member named in
+   `train_merged.member_task_ids` under `merge_commit_sha`, or an attributed solo passer
+   (`verdict` `attributed`, `merge_sha`), read by
+   `event_store.py::EventStore.latest_train_landing`. It has no live notice, so the
+   `settle_observed` sweep or the completion catch-up settles it; the newest landing wins.
    A cell whose task neither lands nor is cancelled expires at `settle_deadline`.
 5. **Settle.** Score per shape (contract C4), write `settled_at`, save the `EvalResult`,
    emit `shadow_cell_settled`. A cell whose production task has no terminal event by
@@ -412,6 +419,205 @@ Kept different from production on purpose, and the same for every arm, the contr
 included: the judge runs after each iteration, and memory and escalation tools are off
 (decision 9).
 
+### Production's landed tests (task 11772) — pre-registered 2026-12-13
+
+This procedure was fixed on 2026-12-13, before any result existed. The code points here for
+every parameter below; a change to one is a change to this section first.
+
+Leo's ruling, 2026-11-25: "Yes" to running production's landed tests against each
+candidate's code. His reasoning, stated ahead of any results:
+
+> "If the tests are to a specified interface, then they should be reasonably portable across
+> implementations. If they're intrusive, then they almost certainly won't be. I'm inclined to
+> say now, ahead of any results, that it's permissible for a blinded LLM to fix up the tests so
+> that their spirit is preserved but their details are aligned with the details of the
+> implementation being tested, if necessary."
+
+The procedure, as the task states it:
+
+1. **Population.** Sampled tasks whose production run landed (merge_finalized done, or a train
+   landing). For each arm with a finished cell, the control included, take the test files
+   production's landed change added or modified.
+
+   *Amended 2026-12-13 (task 7995), before any result for the class existed: until that task
+   no cell settled on a train landing.* Named rule `train_union_reference`: a landed cell is
+   skipped, and counted under that reason, when its `reference_sha` is the merge of a train
+   landing that names other tasks: a coalesced or declared train member, the tip included,
+   whether the tip settled through `merge_finalized` or `train_merged`. That merge's
+   first-parent diff, which `evals/landed_test_trees.py::landed_test_files` reads, is the whole
+   train's change, so it would carry co-members' tests no arm implemented. An attributed solo
+   passer's `merge_sha` is its own landing and stays in. The read is
+   `orchestrator/src/orchestrator/event_store.py::EventStore.latest_train_landing`
+   (`TrainLanding.spans_other_tasks`).
+2. **Step one, unmodified.** Put those test files into a copy of the arm's final tree,
+   replacing the arm's own versions of the same files, and run them once. Per test: pass, fail,
+   or cannot run (collection, import or signature error).
+3. **Step two, adapted**, only for tests that cannot run or that fail. A blinded adapter (an LLM
+   that sees the production tests and the arm's code, with no model name, candidate name or
+   review artifact) may change HOW a test reaches the code: imports, names, call signatures,
+   fixtures and setup. It may NOT change WHAT a test asserts: expected values, the behaviour
+   checked, or the cases covered. It must output, per test, one of: adapted (with the exact
+   edit and why), not portable (the test reaches an internal that this implementation does not
+   have; say which), or left as is (the failure is a real behavioural difference).
+4. **No iterating to green.** The adapter may re-run to clear collection, import and signature
+   errors only. Once a test runs, its result stands; the adapter never edits a test in response
+   to an assertion failure.
+5. **The same treatment for every arm.** The control goes through exactly the same two steps,
+   by the same adapter, blind. Production's tests were written beside an opus implementation,
+   so they are likely to fit the opus control and the Fable arms more closely than other
+   families; unmodified and adapted results are reported separately so that effect is visible.
+6. **Audit.** A second blinded reader from another model family (gpt-6.2-sol through codex on
+   the ChatGPT login, never the API key) checks a sample of adapted tests against the originals
+   and marks any whose assertion was weakened. The weakened share is reported; above a stated
+   share the adapted column is reported as unreliable.
+7. **Sanity.** Adapted tests must still fail on the base commit wherever the originals did; a
+   test that passes on the base commit after adaptation has been hollowed out and is discarded
+   and counted.
+8. **Report**, per arm against the control on the same tasks: share of production's tests
+   passing unmodified; share passing after adaptation; share not portable; share failing as a
+   real behavioural difference. Not portable is never counted as a failure.
+
+**Pilot first.** Before running it on the whole campaign, steps 1 to 8 run on the first 10
+landed sampled tasks, reporting how many production tests ran unmodified per arm, how many
+needed adaptation, how many were not portable, and the audit's weakened share. Leo decides
+from the pilot whether the check is worth running on everything.
+
+The parameters the task left open, fixed here:
+
+- **Population.** Implementer-shape cells (the shape the control runs in) settled with
+  `reference_kind=landed` and a kept `tip_sha`. A task's landed change is the first-parent diff
+  `reference_sha^1..reference_sha`: every task, train members included, lands as its own
+  `Merge task/<id> into main` commit. "First N landed tasks" means tasks ordered by their
+  earliest landed cell's `settled_at`. The pilot is literally the first 10 such tasks; a task
+  whose landed change carries no test file still counts as one of them and is reported as
+  such. A task whose base commit fails to provision also counts: it is reported by id and
+  makes the report incomplete. It writes no record, so the next run checks it again. Cells
+  with no kept tip or no result path are counted, never dropped.
+- **Test files.** Files the landed change added or modified that sit under a `tests` or `test`
+  directory, or are named `conftest.py`, `test_*.py` or `*_test.py`, are overlaid, replacing
+  the arm's versions. Tests are the pytest functions in the `test_*.py` and `*_test.py` files:
+  module-level `test_*` functions and `test_*` methods of `Test*` classes; a function's
+  parametrizations count as one test. Non-Python test files are counted as unsupported: this
+  check runs pytest only.
+- **Outcomes.** Pass. Cannot run: a junit error (collection or setup), a skip, an unreported
+  id, an `ImportError`/`ModuleNotFoundError` raised in the test, or a `TypeError` from Python
+  call binding (a missing or unexpected argument, a wrong positional count, multiple values for
+  one argument). Fail: everything else, split into assertion failures (`AssertionError`, a
+  rewritten `assert`, pytest's `Failed:`) and other errors. A **harness gap** is a test skipped
+  both on the base commit and in the arm's unmodified run: it never started, for a reason
+  outside the code, so no edit to how it reaches the code can start it. It is never offered to
+  the adapter and is counted apart, outside every share. An unreported id is never a harness
+  gap: the node-id runner reports each test of a file that fails to collect (a module-scope
+  import of a renamed name, the case the adapter exists for) as an unreported id with no detail
+  (measured 2026-12-13). A test the project's pytest `addopts` deselect (`large`, `host`)
+  therefore stays "cannot run" and is offered, though no edit can start it; clearing the marker
+  filter instead would run `host` tests, which touch the deployed machine. *(Amended
+  2026-12-13, before any result existed, on review.)*
+- **Adapter.** A Claude opus agent at effort high, in a blinded copy of the arm's tree: the
+  tree is exported into an opaque directory and re-initialised as a fresh one-commit repo with
+  a neutral author and message. It has read-only tools and no MCP, and is never told the
+  model, candidate, cell or any review artifact. Round 1 offers tests that cannot run or failed
+  with a non-assertion error, never a harness gap. An assertion failure is never offered ("the
+  adapter never edits a test in response to an assertion failure"). Later rounds, at most 3
+  rounds in all, offer only tests still unable to run. A test's first run that is not "cannot
+  run" freezes its result. Each round shows the offered tests' files and every other Python file
+  the landed change overlaid (`conftest.py`, helpers), and the adapter may edit any of them:
+  "fixtures and setup" often live there. *(Amended 2026-12-13, before any result existed, on
+  review: the first version offered the test files alone.)*
+- **Blinding.** What each reader is handed is blinded: no request carries the model, candidate
+  or cell, and the adapter's working directory is a blinded tree. The filesystem is not
+  confined. The adapter's read-only tools accept absolute paths, and the OS sandbox confines
+  writes only. Its tree sits under `<project_root>-eval-worktrees/landed-tests/`, beside that
+  root's `agent-transcripts/` and eval fixture worktrees, which can name candidates. codex loads
+  the MCP servers in `~/.codex/config.toml`.
+  Neither reader is told to look outside its directory. *(Stated 2026-12-13 on review, before
+  any result: the first version called the blinding structural, which overstated it.)*
+- **Sanity.** Every task's original production tests also run once on the base commit. Each
+  adapted test runs on the base again with every file as it stood when the test was re-run in
+  the arm. An adapted test that passes on the base where the original did not pass is hollowed:
+  discarded and counted.
+- **Audit.** gpt-6.2-sol on codex under the ChatGPT login: the codex child's `OPENAI_API_KEY`,
+  `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are stripped. It is blinded the same way. It audits
+  a stable 50% hash sample of adapted tests (sha256 of task id, cell id and test id), so a
+  later, wider run re-uses every pilot audit. Each audited test is shown with its own file and
+  every support file the adapter changed by its round, original beside adapted. Weakened tests
+  are rejected. When more than 10% of measured audits are weakened the adapted column is
+  reported UNRELIABLE; an adapted column with no measured audit is UNAUDITED. An unmeasured
+  audit is never read as clean.
+- **Report.** Per arm against the control (`shadow_eval.consequence_implementer`, the
+  incumbent implementer control, unless `--control` names another), on the tasks both have
+  records for: shares of production's tests, harness gaps excluded, passing unmodified, passing after adaptation
+  (unmodified plus accepted adaptations, with the adaptation-only share beside it), not
+  portable, and behavioural failure. Still-cannot-run, hollowed, weakened and
+  adapter-unmeasured tests are counted apart, as are harness gaps, beside the count of tests that already pass on
+  the base. Not portable is never a failure. Pilot figures per arm: tests that ran unmodified,
+  tests the adapter adapted, tests not portable, and the audit's weakened share.
+- **Records.** Each arm's record is stored beside its cell's result as
+  `<result stem>.landed-tests.json`. A run is resumable: an arm whose record is complete is
+  skipped unless forced. A record that is unmeasured (its tree failed to provision), holds a
+  test the adapter left unmeasured, or cannot be read is checked again on the next run, as a
+  missing one is, so a transient failure is never sticky. The audit fills only missing or
+  unmeasured marks.
+
+### Blind side-by-side judging (task 11771) — pre-registered 2026-12-15
+
+This procedure was fixed on 2026-12-15, before any code or result existed. The code points here
+for every parameter below; a change to one is a change to this section first.
+
+Leo's ruling, 2026-11-25: blind side-by-side judging of each candidate's change against the
+control's, by opus and by "GPT Sol 6.2 as the other judge". Two judges from two model families
+are asked the same question, so a family's bias toward its own kind shows as a gap between them.
+
+- **Population.** Implementer-shape cells (the shape the control runs in) whose run finished:
+  state `awaiting_reference`, `settled` or `expired`. A `cap_excluded` or `failed` run did not
+  finish, and is not judged. Each judged cell must have a kept `tip_sha`, a `result_path`, the
+  kept diff (`<result stem>.diff`, task 11768) and the kept fixture (`<result stem>.fixture.json`,
+  kept from this task on). Each candidate cell pairs with the control's cell on the same task.
+  The control is `shadow_eval.control` unless `--control` names another. A cell lacking any of
+  these, or whose task has no such control cell, is counted under a named skip reason
+  (`no_control`, `no_tip`, `no_result_path`, `inputs_missing`), never dropped. "First N tasks"
+  are ordered by the control cell's `run_ended_at`, then task id.
+- **Inputs.** The task text (the fixture's `task_definition` title, description and details)
+  and production's plan come from the control cell's kept fixture, with the plan's `task_id`
+  dropped. The two diffs are the kept ones. A cell is never re-run.
+- **Blinding.** The judge sees only an `evals/judge.py::PairwiseCase`: task text, plan, diff A
+  and diff B. No request type has a field for a model, candidate, cell, cost, timing or review
+  artifact. Every text goes through `judge.py::strip_metadata` with the generic model-family
+  pattern, plus every registered EvalConfig name and model (`configs.py::registered_configs`)
+  and both cells' candidate, `configured_model` and `served_model`. The candidate is A when
+  `int(sha256(task_id NUL candidate NUL judge))` is even, otherwise B. What each judge is handed
+  is blinded; the filesystem is not confined. codex loads the MCP servers in
+  `~/.codex/config.toml`, and Claude runs with its tools disallowed. Neither judge is told to
+  look outside its prompt.
+- **Judges.** (1) opus at effort xhigh on the claude backend (the Anthropic pool), with no
+  tools, no MCP and no setting sources, answering through `JUDGE_SCHEMA`. (2) gpt-6.2-sol at
+  effort xhigh through codex on the ChatGPT login: `OPENAI_API_KEY`, `CODEX_API_KEY` and
+  `CODEX_ACCESS_TOKEN` are stripped from the codex child, and it runs in a fresh empty git
+  repo. Never the API key. Each has a $5 budget per call. The brief asks which change better
+  does the task, judged against `docs/code-quality.md`, which is rendered into the system
+  prompt by `agents/code_quality.py::guidance`, citing heuristics by name. The answer is a
+  winner (A, B or tie), a confidence in 0..1, and the reasons. Each judge's verdict is
+  recorded separately. An unmeasured verdict is never a tie.
+- **Swap check.** A stable 25% sha256 sample of (task_id, candidate) pairs is re-judged by EACH
+  judge in the opposite order. The sample is shared, so both judges' flip rates are measured on
+  the same pairs. A **flip** is the two verdicts naming opposite winners. A tie against a winner
+  is a **shift**, counted apart. A judge whose flips exceed 10% of its measured swap checks is
+  reported UNRELIABLE. A judge with verdicts but no measured swap check is UNCHECKED. Its
+  figures stay visible but tagged, never silently used. The control-against-itself variant is
+  not built: shadow_cells' unique key allows one control cell per task and shape, so two
+  control diffs never exist.
+- **Report.** Per candidate against the control, side by side per judge: wins, losses, ties and
+  unmeasured, and a win rate (the mean per-task score: win 1, tie ½, loss 0) with a 95%
+  percentile-bootstrap interval over tasks (`evals/paired_stats.py::bootstrap_mean_ci`). Also
+  the opus-minus-sol win-rate gap (where a family bias shows), the agreement rate over
+  comparisons both judges measured, and the same table restricted to pairs where both cells'
+  C4 verdict was usable. No decision rule (Leo's ruling): the report informs his decision and
+  makes none.
+- **Records.** Each pair's record is stored beside the candidate's result as
+  `<candidate result stem>.judgements.json`. A measured verdict is kept. An unmeasured verdict
+  or a missing swap check is judged again by the next run. A record naming another control
+  cell is replaced. `--force` re-judges everything.
+
 ## Resolved design decisions
 
 1. **(Leo) Live paired shadow replaces the frozen corpus as the capability instrument.**
@@ -429,6 +635,22 @@ included: the judge runs after each iteration, and memory and escalation tools a
    production does not land, the cell is scored on what does not need a reference
    (verify gates, review outcome, plan structure, `terminal_kind`) and tagged
    `reference_kind=none`; it is never scored as a pass or a fail by default.
+
+   *Amended 2026-12-13 (task 7995).*
+   (a) A run's `CANCELLED`/`BLOCKED` is not the task's end (Life of a cell, step 4: 631 of
+   666 cancelled runs were shutdown cancels), so only a cancelled task record settles `none`.
+   (b) Reference validity for the paired lines: no landing class is excluded, including a
+   landing on another base or after a re-plan. The pairing reads only that production landed
+   (`evals/shadow_report.py::_PRODUCTION_USABLE_ON_A_PAIR`), never the landed diff. Such a
+   landing is production's actual outcome as decision 5 defines it, and holding the plan and
+   base fixed is the incumbent control's job (Leo's 2026-11-25 ruling in decision 12).
+   (c) The one consumer that reads the reference diff, the landed-test check, excludes a
+   union-train reference by the named rule `train_union_reference` (§"Production's landed
+   tests (task 11772)", item 1).
+   (d) Measured sizes (Open question 4): of the 1,030 implementer entries of
+   2026-10-18..2026-11-17, 23.2% landed after a blocked or cancelled run, 22.8% after a
+   re-plan and 12.8% through a union train; in 2026-11-06..2026-12-05 the shares are 27.8%,
+   28.8% and 0%. Gate 5393 may rule a further named exclusion if a class is large.
 5. **Pairing is within task.** Every report statistic is a paired difference
    (candidate cell minus production's own metrics for the same task, read through the two
    accessors leaf α builds — `RunStore.get_task_outcome` over `task_results` for the outcome
@@ -472,12 +694,46 @@ included: the judge runs after each iteration, and memory and escalation tools a
 
    A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
    re-sampled.
-7. **Load policy.** A cell counts as a dispatch for the PSI/runqueue gate: it is opened
-   only when `saturated()` is false and `shadow_eval.max_concurrent` has a free slot
-   (default 1). It never pre-empts a production dispatch.
-8. **Sampling is deterministic and stratified.** `should_open` is a pure function of
-   `(task_id, candidate, shape, stratum, seed, sample_rate)`, so a cut is reproducible
-   and both projects' coordinators agree without coordination.
+7. **Load policy. Amended 2026-11-25 (Leo, task 11756).** When a task is sampled, every
+   candidate runs on it. There are no cell slots: the whole slate opens at once. Leo's
+   reason: an extra agent is a small load; the large part is the verify, and verify
+   admission already manages that.
+   - **The host gate, once per block.** A block opens only when `saturated()` is false,
+     decided once for the block from one snapshot.
+   - **No pre-emption, equal competition.** A cell never pre-empts a production
+     dispatch, and its verify takes its turn in the same queue as production task
+     verifies. Leo: "I'd like them to compete equally. The new host will at least verify
+     the production tasks."
+   - **A cell's config is production's,** derived by `model_copy` under three override
+     layers: `evals/profile.py::EVAL_PROFILE`, `evals/runner.py::build_eval_orch_config`,
+     and `evals/shadow_invocation.py::build_shadow_orch_config`'s `sandbox.enabled`.
+     None of the three names an admission key, so
+     `verify_admission_gate.py::gate_for`, keyed by the resolved slots dir, hands a cell
+     production's gate.
+   - **A cell verifies as a task.** `evals/shadow_invocation.py::SHADOW_PROFILE` gives a
+     cell `verify.py::run_scoped_verification` with role `'task'`, not the `'background'`
+     class.
+   - **Cell verifies stay local-only.** `task_verify_dispatch.py::TaskVerifyDispatcher` is
+     constructed only in `harness.py`, so no cell reaches the remote verify host.
+8. **Sampling is one deterministic draw per task. Amended 2026-11-25 (Leo, task 11756).**
+   - **The draw.** `shadow_open_policy.py::sample_point` is sha256 over `(task_id, seed)`,
+     compared with `sample_rate`. It is the same in every process and on every
+     re-dispatch, so a cut is reproducible and both projects' coordinators agree without
+     coordination.
+   - **What is not in the key.** Candidate, shape and stratum are not. The stratum is a
+     recorded column for the report only, because it never stratified anything.
+   - **A block per shape.** A sampled task opens a block of every candidate of each
+     triggered shape.
+   - **Block gates.** Shape disabled, paused, already open, sampled out, no base sha,
+     isolation unavailable, daily budget and host saturated are decided once per
+     (task, shape) and apply to every arm.
+   - **Arm gates.** Only the per-candidate gates (unknown candidate, no credentials,
+     credits exhausted) drop one arm, each with its own `shadow_cell_skipped` (INV-11).
+   - **Consequence leg 2** inherits its leg 1's draw.
+   - **The control arm.** `shadow_eval.control` names the incumbent control arm the report
+     compares with (task 5392). It runs as an ordinary arm of every block.
+   - **Incomplete blocks.** A `cap_excluded` arm still leaves a block incomplete
+     (decision 6 stands).
 9. **Isolation is a hard prerequisite, owned upstream.** Dispatching leaves depend on
    4757 (strict MCP + no live-store writes) and 3096 (eval-lane escalation containment).
    Until both land, the coordinator refuses to open cells and says so
@@ -760,11 +1016,54 @@ state carries a non-empty `reason`; `settle_deadline` is never NULL and `owner` 
 soft-cancels every in-flight task, so an abandoned claim is the common case, not an edge
 (INV-6 `status-matches-liveness`).
 
+> **As built (task 11773).** An interrupted cell is re-run, not lost. Where this differs from
+> the invariant above, this note is authoritative.
+>
+> - **A shutdown releases worktrees and leaves held cells held.** `aclose` cancels every drive
+>   and releases its worktree, but writes no end: the next start's `reconcile_on_start` owns
+>   every held row of a gone run, whether that run stopped gracefully or was killed.
+> - **On start each held cell of a gone run is re-opened in place**
+>   (`run_store.py::RunStore.reopen_shadow_cell`, the lifecycle's one backward edge, a CAS
+>   back to `sampled`). The fresh attempt runs from scratch, from the same `base_sha` and the
+>   task record and plan frozen at open, in table `shadow_cell_inputs`
+>   (`run_store.py::RunStore.shadow_cell_inputs`), written in the insert's transaction, in a
+>   new worktree, with the old worktree released first. A re-run reads no live task record:
+>   production's planning architect may have corrected or retitled it since the cell opened,
+>   and a re-run handed that text would no longer be paired with production's run. The row keeps `opened_at` and
+>   `settle_deadline`, so a landing made while the cell was interrupted settles it at once.
+>   The re-open skips the per-task gates (sampling, already-open, base) and respects
+>   `shadow_eval` `enabled`/shapes, the pause, isolation, the daily budget and the host
+>   (`shadow_open_policy.py::decide_reopen`), then the candidate's arm gates, credentials and
+>   recent credit exhaustion (`shadow_open_policy.py::decide_arm`): a re-run that fails at the
+>   provider would feed the failure streak, which restarts must not.
+> - **Some cells end `failed` with reason `lost_to_restarts`:** one interrupted by three
+>   restarts, a steward cell (its comparison context does not survive the process), one whose
+>   re-run is refused, and one whose candidate no longer resolves, or whose task record or
+>   required plan was not kept at open. Its
+>   `shadow_cell_ended` event names why. The rules and their order have one home:
+>   `orchestrator/src/orchestrator/shadow_restart_policy.py`. The reasons
+>   `orphaned_by_restart` and `cancelled_at_shutdown` are retired; nothing writes them.
+> - **The row records `attempts` and the abandoned attempts' spend**
+>   (`abandoned_cost_usd`, `abandoned_cost_credits`), apart from `cost_usd`, which stays the
+>   finishing attempt's own. NULL means unmeasured: an interrupted run reports no spend. A
+>   cell lost to restarts abandoned its final attempt too, so even a first attempt records
+>   its abandoned spend as NULL.
+> - **Cells lost to restarts are outside the failure streak:** they neither extend nor break
+>   it, as a cap-excluded run does not.
+> - **The report (C5) shows per line** `lost to restarts` (split from `failed`, as `stuck` is
+>   from `cap_excluded`), `re-run` (cells with more than one attempt) and `abandoned $`
+>   (`unmeasured` while any re-run or lost cell's spend is NULL).
+> - Reclaiming the detached worktrees of cells that end `lost_to_restarts` stays with
+>   task 7529.
+
 **What a workflow cell produced is kept (task 11768).** Before its worktree is released,
 the cell's final tip is kept under `refs/dark-factory/shadow-cell-tips/<cell_id>`, outside
 `refs/heads`, so no branch listing, reaper or merge lane sees it. `git diff <base_sha> <tip>`
 is written beside the result JSON (`evals/shadow_cell.py::cell_diff_path`), and the tip's sha
-is the row's `tip_sha`, so the ref is found without loading the result. Keeping the tip is
+is the row's `tip_sha`, so the ref is found without loading the result. The cell's fixture
+(the task text and production's plan it was handed) is also kept beside the result as
+`<result stem>.fixture.json` (`evals/shadow_cell.py::cell_kept_fixture_path`, task 11771),
+written before the ref, so a `tip_sha` implies both the diff and the inputs are kept. Keeping the tip is
 best-effort: a failure is logged at ERROR and leaves `tip_sha` NULL, and never fails a
 measured cell. **Retention:** nothing prunes these refs or diffs before gate task 5393 rules
 on the campaign. Removing them is a deliberate action taken after that ruling.
@@ -776,10 +1075,12 @@ class ShadowCoordinator:
     def __init__(self, config: ShadowEvalConfig, store: RunStore, events: EventStore,
                  runner: ShadowRunner, clock: Callable[[], datetime], seed: int) -> None: ...
 
-    def should_open(self, task: dict, shape: str, candidate: EvalConfig) -> OpenDecision:
-        """Pure. Returns OpenDecision(open: bool, reason: str). Reasons are a closed
-        vocabulary: sampled_out | no_credentials | isolation_unavailable | budget_exhausted |
-        credits_exhausted | concurrency_full | host_saturated | shape_disabled | already_open."""
+    def should_open(self, task: dict, shape: str) -> OpenDecision:
+        """Pure. Returns OpenDecision(open: bool, reason: str) for the shape's block.
+        Reasons are a closed vocabulary: sampled_out | isolation_unavailable |
+        budget_exhausted | host_saturated | shape_disabled | already_open. The arm reasons
+        no_credentials and credits_exhausted are reported per arm by the open path, not
+        here."""
 
     async def on_phase(self, task_id: str, phase: str, entering: bool) -> list[str]:
         """Harness-side hook: called for every phase_enter/phase_exit. Opens cells whose
@@ -803,6 +1104,13 @@ class ShadowCoordinator:
         """paused: bool, reason: str | None — read by the harness before each on_phase."""
 ```
 
+> **As built (task 11773).** `reconcile_on_start` returns `RestartSweep(reopened, lost)`: it
+> re-opens and re-drives each re-runnable held cell of a gone run, and ends every other one
+> `failed` with reason `lost_to_restarts`, never `orphaned_by_restart`. The C1 note above
+> under the invariants gives the rules; `shadow_restart_policy.py` is their one home. This
+> also supersedes the task-5387 note's `aclose()` bullet below: a shutdown leaves held cells
+> held for this sweep, and `cancelled_at_shutdown` is retired.
+
 Ordering invariants: `on_phase` for a task is idempotent per `(task, shape, candidate)`;
 `on_merge_finalized` and `expire` are the **only** writers of `settled_at`; a cell whose
 run fails writes `failed` before any settle can occur. Errors inside a cell never propagate
@@ -817,13 +1125,19 @@ cell with the exception class in `reason`).
 >   in `deps` has no default.
 > - **`on_phase(task, phase: WorkflowState, entering)`** takes the task record, because the
 >   open decision needs the stratum and `branch_base_sha`.
-> - **`should_open` is async:** it gathers a store snapshot (`OpenInputs`). The pure part is
->   `shadow_eval.py::decide_open`. Two skip reasons were added: `unknown_candidate` and
->   `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
+> - **`should_open(task, shape)` is async:** it reads one store snapshot into one
+>   `BlockInputs` and returns the block decision, `shadow_open_policy.py::decide_block`. The
+>   open path, `shadow_eval.py::ShadowCoordinator._open_block`, also reads one `ArmInputs`
+>   per arm once the block is admitted, for `shadow_open_policy.py::decide_arm`, which
+>   reports `no_credentials` and `credits_exhausted` per arm (task 11756).
+>   Two skip reasons were added: `unknown_candidate` and `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
 >   its skip carries `resolver_error`.
-> - **The open snapshot and the insert share one lock** per coordinator, so `max_concurrent`
->   is a hard limit. The daily cap counts dollars already spent, so runs in flight can
->   overshoot it by their own cost before the budget storm guard pauses.
+> - **A block's snapshot, decision and inserts share one lock** per coordinator, so a block's
+>   decision and its inserts are atomic: a concurrent opener of the same block reads it as
+>   already open (task 11756). The daily cap still counts dollars already spent, so runs in
+>   flight can overshoot it by their own cost until the budget storm guard pauses. Skips and
+>   `shadow_cell_opened` events are emitted after the lock is released. A cell already
+>   inserted is still announced and driven when a later arm's insert raises.
 > - **A runner has three stages:** `ShadowRunner.prepare`, `run`, `release`. So `opened` and
 >   `running` are real states. `release` is called exactly once for every worktree that
 >   `prepare` returned, on every exit.
@@ -843,15 +1157,17 @@ cell with the exception class in `reason`).
 >     row 5 needs. Per task it reads the event store once and the live record at most once.
 >     An absent record (a deleted task) is not a cancellation: its cells expire;
 >   - a late-reference catch-up when a run completes. It settles the cell against a landing
->     recorded since the cell opened, read from the event store, else `reference_kind=none`
+>     recorded since the cell opened, read from the event store (the sweep and the catch-up
+>     both read `merge_finalized` and `train_merged`), else `reference_kind=none`
 >     when the task's live record is `cancelled`. It never reads a run outcome from
 >     `task_results`.
 > - **Who writes `settled_at`:** only a transition into `settled`/`expired`
 >   (`ShadowCellState.stamps_settled_at`, enforced in `run_store.py::RunStore.advance_shadow_cell`),
 >   whose only callers are the settle path and `expire`. This structural rule replaces the
 >   list of writer names in the ordering invariants above.
-> - **Only `done`/`done_wip_recovery` with a `merge_sha` is a landing.** `superseded` and the
->   retryable merge states settle nothing.
+> - **A landing is `done`/`done_wip_recovery` with a `merge_sha`, or a train landing**
+>   (task 7995, `EventStore.latest_train_landing`). `superseded` and the retryable merge states
+>   settle nothing on their own; a superseded train member settles on its train's landing.
 > - **`expire(now)` returns `ExpireSweep(expired, deferred)`,** capped at `EXPIRE_BATCH_LIMIT`.
 > - **The storm pause is durable:** it is the `shadow_storm` row in runs.db, and the open
 >   gate reads that row. `storm_state()` returns an advisory `StormState(paused, cause,
@@ -937,17 +1253,180 @@ tag it omits the dollar figure rather than printing it bare); `terminal_kind` sp
 (contract: a line whose `pairs < n_min` is printed with an `UNDERPOWERED` tag, not hidden).
 Machine form: `--json` emits the same rows, `cost_basis` included so a machine consumer can also
 tell a measured cost from a modelled one. Each workflow cell's result JSON also carries
-`active_secs`, `waited_secs` and `verify_wall_secs` (task 11768); the report does not show
-them yet, and they are carried for report task 5392.
+`active_secs`, `waited_secs` and `verify_wall_secs` (task 11768). Each `eval-shadow report` line also carries
+its cells' landed-test shares, and `orchestrator eval-shadow landed-tests` prints the
+per-arm-vs-control view of §"Production's landed tests (task 11772)".
+
+All-settled section (task 7995), printed after the paired table, which stays the headline.
+Its title is "all settled cells, referenced or not: usable over decided, unreviewed counted
+apart (the paired table above is the headline)" and its columns are `shape`, `candidate`,
+`incumbent`, `settled`, `unreviewed`, `usable` and `usable/decided`; the full report holds
+every shape's lines in one table, so each row names its shape. It counts every
+readable settled cell of the line, referenced or not, by C4's verdict; its rate is usable
+over decided, where decided is settled minus unreviewed. `--json` carries it on each line as
+`all_settled` `{settled, unreviewed, usable, usable_rate}`.
+
+**The full report (task 5392).** `orchestrator eval-shadow report` with no `--shape` reports
+the four phase shapes (implementer, architect, architect-consequence, end-to-end); `--shape`
+narrows it to one, and `--shape steward` still prints the steward view. Its sections, in order:
+
+1. headline: each arm against `shadow_eval.control`;
+2. all-in cost per finished task (implementer; "All-in cost per finished task (task 11779)"
+   below);
+3. arm against arm;
+4. block completeness;
+5. against production (the paired table above), where the control's own line is
+   control-against-production;
+6. architect (leg 1);
+7. per stratum;
+8. all settled;
+9. side-by-side judging (implementer, §"Blind side-by-side judging (task 11771)").
+
+`orchestrator eval-shadow consequence-view --candidate <architect> --against <architect>` is
+the Fable-as-architect gate view. Both commands take `--running-from`, `--running-before` and
+`--served-model`, and both exit 1 when incomplete. `--served-model` keeps a consequence chain by
+its leg 1's model, because the incumbent implementer serves every leg 2. The steward shape
+refuses all three options, since its view reads no window. The machine form of both, and of the
+judging dict `eval-shadow judge --json` prints, lives only in
+`orchestrator/src/orchestrator/evals/shadow_report.schema.json`. The `UNDERPOWERED` tag stays
+the one home of the `n_min` comparison
+(`orchestrator/src/orchestrator/evals/shadow_figures.py::is_underpowered`); the arm comparisons
+and the consequence view carry it too.
+
+#### All-in cost per finished task (task 11779)
+
+The measure the adoption gate reads (Leo's rulings, 2026-11-25): what production would pay
+per finished task with each candidate as the implementer, against the control
+(`shadow_eval.control`), printed right after the headline, implementer shape only. The view
+states facts; **it makes no adopt decision** and prints no adopt wording.
+
+**Population.** A candidate's line covers the tasks where it and the control both have a
+decided scored cell (settled, readable, usable or not usable by C4): the headline's population,
+one definition in `evals/shadow_arms.py::scored_by_arm`. Tasks with an unreviewed or unsettled
+cell, or no control cell, are counted in `not shared`; a task whose cell lacks an input
+(`role_usage`, `dispatched_models`, or `verify_wall_secs` when a sheet was read) is counted in
+`unmeasured` with its cell id and left out of the figures, never priced as zero. The control's
+own line covers all of its scored tasks and carries no ratio.
+
+**The formula.** For an arm on task `t`, with `E` the escalation charge and `s` the level-2
+share (both from the price sheet):
+
+    direct(arm, t)      = sum over the cell's workflow roles, except the eval judge, of that
+                          role's price on the basis + verify_wall_secs / 3600 x verify price
+    control_all_in(t)   = direct(control, t)
+                          + [control not usable on t] x (direct(control, t) + E x s)
+    arm_all_in(t)       = direct(arm, t)
+                          + [arm not usable on t] x (control_all_in(t) + E x s)
+    all-in per finished task = sum over shared t of all_in(t) / N
+
+Every shared task counts once: it is finished by the arm's own usable pass or by the fallback.
+A failed cell's redo is the control's all-in cost on the same task plus the expected escalation
+charge (`E` per implementer-caused level-2 escalation, times the share that reaches level 2).
+Applied to the control itself that rule would recurse without end on a task the incumbent
+fails, so the control's base case charges its failure one more control run plus `E x s`, and the
+redo is taken to finish. A candidate that fails where the control also failed therefore pays for
+the control's failure too.
+
+**Excluded, and why.** The eval judge's spend (role `judge`,
+`evals/metrics.py::CANDIDATE_WORKFLOW_ROLES[RoleUnderTest.JUDGE]`) is an instrument cost the
+eval adds to every arm alike (§"Production's conditions (task 11768)"), not something production
+would pay. Abandoned attempts are restarts of the eval coordinator, reported in their own
+column, not the model's work. Every production workflow role the cell ran (implementer,
+debugger, reviewer and any other) is included.
+
+**Two bases, side by side on every line.**
+
+- *List basis*: each role's recorded list dollars (`EvalMetrics.role_usage[role].cost_usd`)
+  plus the verify term. A role whose `cost_source` is `unpriced_proxy` has no list price, so
+  the cell is unpriced on this basis. A role whose `cost_source` is `mixed` across more than one
+  dispatched model is unpriced too, on both bases, since the blend may hide an `unpriced_proxy`
+  share; on one model `mixed` only blends cache-rate variants and keeps its price. A subscription arm's list dollars are modelled and carry
+  `[imputed]` where printed (decision 16).
+- *Plan basis*: what the operator's purchases make each role cost. How a role's model is bought
+  is decided by ordered rules over tracked tables, never by a candidate's name
+  (`evals/shadow_cell_pricing.py::purchase_of`):
+  1. a credit-tariff model (`evals/credits.py::CREDIT_TARIFFS`): the row's `cost_credits` x the
+     plan's dollars per credit, counted once per cell;
+  2. a metered endpoint model (`evals/configs.py::CANDIDATE_ENDPOINT_PRICES`): pay as you go,
+     at its metered (list) dollars;
+  3. a codex-backend candidate model (`evals/configs.py::codex_pi_candidates`): the ChatGPT
+     login, list dollars x weekly login price / measured weekly capacity in list dollars, and
+     unpriced while that capacity is unmeasured. Codex arms are taken to run on the ChatGPT
+     login; a cell cannot show which codex credential served it;
+  4. a model with its own weekly limit (`shared/usage_gate.py::scope_for` over
+     `usage_cap.scoped_cap_models`, i.e. Fable): the Claude seat at the scoped rate, list dollars
+     x weekly seat price / the scoped weekly limit. Caveat: this rule keys on the scoping
+     config, which is also an enforcement kill switch (`[]` disables scoping). With scoping
+     disabled, a Fable model in `routing.allowed_models` falls to rule 5 and is priced at the general
+     seat rate, under-pricing it on the plan basis although what the subscription costs has not
+     changed; read a plan-basis Fable figure with scoping disabled as a floor;
+  5. a model in `routing.allowed_models`: the Claude seat, list dollars x (monthly seat price x
+     currency rate x 12/52 / weekly limit in list dollars);
+  6. anything else: unpriced, naming the model.
+
+  A role dispatched on models bought differently is unpriced, naming the role.
+
+**The unpriced rule.** One unpriced cell makes that line's basis unpriced; the report prints
+`unpriced: <reason>` in that basis's columns, never a partial figure. The other basis is
+unaffected.
+
+**The ratio.** Candidate over control, `sum(arm_all_in) / sum(control_all_in)` over the shared
+tasks (equal to the ratio of the per-finished-task means, since both are over the same `N`),
+with a 90% percentile bootstrap interval resampling tasks (`evals/paired_stats.py::
+bootstrap_ratio_of_sums`, seeded like its siblings). The `below 1` column says `yes` exactly
+when the interval's upper end is below 1. Beside both bases the line carries the blind
+side-by-side judging record against the control (task 11771) and both arms' landed-test shares
+(task 11772), both over the line's own cells on its measured tasks; a record that cannot be read
+is named in the machine form (`judging_unreadable`, `landed_unreadable`) and marks its column
+`[N unreadable]`, never shrinking it silently. Active minutes per finished task, by the same
+fallback rule, come last.
+
+**The price sheet.** Prices are instance-specific, so they live outside the repo in a private
+YAML: `$ORCH_EVAL_PRICE_SHEET`, else `$XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml`,
+else `~/.config/orchestrator/eval-price-sheet.yaml` (the directory resolved once, in
+`orchestrator/operator_config_home.py`, shared with the verify-host roster); `orchestrator
+eval-shadow report --price-sheet PATH` overrides both for one run. Its schema is
+`evals/price_sheet.py`'s; `config/eval-price-sheet.example.yaml` shows its shape with
+placeholder prices, and a test loads that example so the two cannot drift. The report has no
+built-in prices, and reads the sheet only when the implementer shape is in the report:
+
+- *missing sheet*: the plan basis is unavailable, with the reason naming the path; the list basis
+  prints model spend plus fallback only, flagged partial, saying the verify and escalation terms
+  are excluded because no sheet was read;
+- *malformed sheet* (an unknown key, a non-positive price, a share outside [0, 1], an unordered
+  window, an unknown credit plan, an empty or non-mapping document): an error naming the file
+  and field, no report printed. It is never read as missing.
+
+The section's preamble prints the sheet path it read, the escalation charge, the level-2 share
+with its window and population, and the verify price. `--json` carries it as `all_in` (null for
+a shape other than implementer); its one home is `evals/shadow_report.schema.json`.
+
+**The level-2 share, measured** (read-only, 2026-12-16, from the main checkout's
+`data/orchestrator/runs.db` and `data/escalations/`): **0.25 = 5 / 20**, window 2026-11-16
+(inclusive) to 2026-12-16 (exclusive). Method:
+
+- population: `dark_factory` rows of `task_results` with `execute_iterations > 0` (the
+  implementer ran) and `outcome` `blocked` or `escalated`, `completed_at` in the window, one
+  count per task id. `block_phase` cannot isolate an implementer failure (most `dark_factory`
+  blocked rows since 2026-11-01 have `block_phase` plan, merge or NULL), so `execute_iterations`
+  stands in for it;
+- numerator: those tasks with an escalation record (`data/escalations/*.json` and its dated
+  `archive/` subdirectories) for that `task_id` whose `category` is `task_failure` or
+  `review_issues` and that reached level 2: its own `level` is 2, or its id is in the `members`
+  of a level-2 record.
+
+The population is small, so the share is coarse; re-measure it the same way and copy the
+result, with its window, into the private sheet. The example sheet carries this measured value.
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
-`enabled` (default **false**), `sample_rate` (0..1, per candidate override map),
+`enabled` (default **false**), `sample_rate` (0..1, the probability a task is sampled),
 `shapes` (enabled set), `candidates` (list of `EvalConfig` names, optionally
-`<name>@<variant>`), `end_to_end_candidates`,
+`<name>@<variant>`), `end_to_end_candidates`, `control` (default none; the incumbent
+control arm, which must be listed in `candidates`, decision 8),
 `consequence_implementer` (`implementer-opus-xhigh-control` — the `EvalConfig` name of the
 incumbent implementer consequence leg 2 runs, resolved when the leg runs),
-`max_concurrent` (1), `daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
+`daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
 semantics, but **[S2]** *not* its reload tier: that field is restart-only, so `shadow_eval`
 is made green-tier by an explicit `_submodel_leaf_paths('shadow_eval', ShadowEvalConfig)`
 entry in `config.py::RELOADABLE_FIELDS`),
@@ -955,13 +1434,15 @@ entry in `config.py::RELOADABLE_FIELDS`),
 `n_min` (12, provisional — see Open questions), `seed`,
 `stuck_active_hours` (24.0; a workflow cell's active-time budget, decision 6, which the
 config refuses when it is shorter than `config.py::production_work_limit_secs`).
+The retired keys `max_concurrent` (decision 7) and `candidate_sample_rates` (decision 8)
+are rejected when the config loads (task 11756).
 
 ## Boundary-test sketch (H) — the integration-gate signal
 
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
 | 1 | Implementer cell opens on PLAN exit | `enabled`, candidate sampled in, plan.json present, isolation landed | one `shadow_cells` row `opened`, its `worktree_path` set to a **detached** eval worktree at `branch_base_sha`; fixture `plan` equal to plan.json as it stood at the PLAN → EXECUTE edge, with its items reopened |
-| 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` event |
+| 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` per candidate of the block |
 | 3 | Isolation not landed | 4757 or 3096 absent (probe: invocation kwargs lack `strict_mcp_config=True`) | no cell; `skipped(reason=isolation_unavailable)`; coordinator `storm_state.paused=False` |
 | 4 | Production lands | cell `awaiting_reference`; `merge_finalized(state=done, merge_sha=X)` | cell `settled`, `reference_kind=landed`, `reference_sha=X`; result JSON path set; one `shadow_cell_settled` |
 | 5 | Production blocks and is cancelled | cell awaiting; `merge_finalized` never fires; task status `cancelled` observed in its live record, by the `settle_observed` sweep or the completion catch-up | cell `settled`, `reference_kind=none`, `composite_score=None` |
@@ -1156,9 +1637,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   > - **Leg 2** runs through `orchestrator/src/orchestrator/evals/shadow_runner.py::ConsequenceShadowRunner`,
   >   with the incumbent named by `orchestrator/src/orchestrator/config.py::ShadowEvalConfig.consequence_implementer`.
   > - **A candidate opens only the shapes that put its `EvalConfig.role` under test**
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits`).
   > - **Leg 2 is not re-sampled:** it inherits leg 1's draw
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::_sampled_out`).
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::_sampled_out`).
   > - **The consequence report line's `terminal_kind` split** is taken over the candidate's leg-1
   >   population, joined to leg 2 by `parent_cell_id`
   >   (`orchestrator/src/orchestrator/evals/shadow_report.py::_leg_one_terminal_kinds`).
@@ -1192,9 +1673,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   candidate's model, backend and effort. Pairing a candidate with an incumbent for the other
   >   role is the consequence instrument, not this one.
   > - **The admitted roles** are implementer and architect; a judge-role candidate opens no
-  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits`).
   > - **An unlisted candidate is refused by the open gate**
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::_shape_disabled`): every shape offers every
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::_shape_disabled`): every shape offers every
   >   candidate to the gate, so the refusal is a named `shadow_cell_skipped`, never a silent no-op.
   > - **The architect candidate's endpoint env** reaches the cell's architect through
   >   `role_env_overrides['architect']`, layered in
@@ -1211,6 +1692,35 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   change date on `running_at` (decision 12). **Signal:** the report over a seeded multi-shape store matches a
   committed golden output rendered from that store (INV-10 tier 1: it executes the renderer);
   `--json` validates against a committed schema. Prereqs: ζ, η.
+
+  > **As built (task 5392, 2026-12-16).** Where this bullet and the code differ, the code is authoritative.
+  >
+  > - **Layering, each layer importing only downward:** per-cell reads
+  >   (`orchestrator/src/orchestrator/evals/shadow_cell_readings.py::read_shape_cells`), the
+  >   figures every view prints (`orchestrator/src/orchestrator/evals/shadow_figures.py`), lines
+  >   against production (`orchestrator/src/orchestrator/evals/shadow_report.py::summarise_against_production`),
+  >   arm against arm (`orchestrator/src/orchestrator/evals/shadow_arms.py::compare_arms`), the
+  >   consequence view (`orchestrator/src/orchestrator/evals/shadow_consequence_view.py::read_consequence_view`)
+  >   and the one composer (`orchestrator/src/orchestrator/evals/shadow_full_report.py::read_full_report`).
+  > - **The architect line** (`orchestrator/src/orchestrator/evals/shadow_report.py::ArchitectLine`)
+  >   takes `planned` as its primary outcome, with `plan_quality` secondary. It has no production
+  >   cost column, because production's architect spend cannot be separated from its other spend
+  >   (ticket `tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C`).
+  > - **Decision 12's split** is delivered as filter options, not as separate segment axes:
+  >   `orchestrator/src/orchestrator/evals/shadow_cell_readings.py::CellWindow`, set by
+  >   `--running-from`, `--running-before` and `--served-model`.
+  > - **A block** is a task with a cell or an arm skip of the shape. Each arm's missed blocks are
+  >   counted by one `orchestrator/src/orchestrator/evals/shadow_arms.py::BlockGap`, with
+  >   `lost_to_restarts` a gap of its own. A cell of the arm on the task decides the gap over any
+  >   arm skip (`orchestrator/src/orchestrator/evals/shadow_arms.py::block_completeness`).
+  > - **The consequence view's cost is all-in per chain**
+  >   (`orchestrator/src/orchestrator/evals/shadow_consequence_view.py::ArmChain`): every leg-1
+  >   and leg-2 cell's spend, declines and ended cells included, over the usable leg-2 outcomes.
+  >   Abandoned spend (task 11773) is shown beside it and never folded into it.
+  > - **The incumbent cost-per-usable divisor** was already numerically right: on a pair,
+  >   production is usable, so the count of pairs equals production's usable outcomes. Both
+  >   sides now go through `orchestrator/src/orchestrator/evals/shadow_figures.py::cost_per_outcome`,
+  >   so the two columns are one quantity by construction rather than by coincidence.
 
 **Phase 4 — operator gates and companion corrections**
 
@@ -1248,6 +1758,28 @@ and resolving the escalation re-runs the check and re-escalates.
   has no README, and a one-line marker does not justify creating one). **Signal:** the four
   documents carry the dated pointers; no restated contract (INV-9). Prereqs: ε2.
 
+**Later additions**
+
+- **Production's landed tests** *(task **11772**, after task 11768)*. The pre-registered check
+  of §"Production's landed tests (task 11772)", in five modules under
+  `orchestrator/src/orchestrator/evals/`: `landed_test_records.py` (typed values and the one
+  disposition rule), `landed_test_trees.py` (landed test files, test ids, blinded trees),
+  `landed_test_llm.py` (the blinded adapter and auditor), `landed_test_check.py` (the
+  procedure) and `landed_test_report.py` (the per-arm-vs-control report). **Signal:** for a
+  seeded task, a candidate that renamed one function fails production's test unmodified and
+  passes after an adaptation whose recorded edit changes only the call; an adaptation that
+  changes an expected value is rejected by the sanity or audit step.
+- **Blind side-by-side judging** *(task **11771**, after tasks 11768 and 11772)*. The
+  pre-registered procedure of §"Blind side-by-side judging (task 11771)", in
+  `orchestrator/src/orchestrator/evals/`: `judge.py` (the one blinded pairwise judge, with its
+  opus and codex seats), `chatgpt_login.py` (codex on the ChatGPT login in an empty repo),
+  `shadow_judge_records.py` (typed records and the order and swap-sample rules),
+  `shadow_judging.py` (population, blinded cases and the resumable run) and
+  `shadow_judge_report.py` (the per-candidate-vs-control report), run by
+  `orchestrator eval-shadow judge`. **Signal:** no judge prompt carries a model or candidate
+  name, and the implementer-shape `eval-shadow report` prints each candidate's opus and sol
+  tallies and the judges' agreement.
+
 ## Out of scope
 
 - **Any production routing change.** A favourable report is evidence for a flip task
@@ -1260,7 +1792,8 @@ and resolving the escalation re-runs the check and re-escalates.
   depends on nor closes it (Leo may re-disposition it once κ1/κ2 run).
 - **vLLM / self-hosted serving**, the LME programme, the memory-eval programme.
 - **Dashboard panels** for shadow cells — a follow-up once θ2's `--json` exists.
-- **A shadow reviewer or judge shape.** The judge OFAT axis stays offline.
+- **A shadow reviewer or judge shape.** The judge OFAT axis stays offline. The side-by-side
+  judging of task 11771 is not a shape: it judges finished cells' stored artifacts offline.
 
 ## Open questions
 
@@ -1277,7 +1810,8 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 2. **`n_min` calibration.** 12 pairs is a screen floor chosen for legibility, not a power
    calculation — **confirmed unchanged by Leo at decompose**. **Suggested resolution:** θ2
    prints the observed pair variance so κ2's ruling can state the power it had; recalibrate in a
-   follow-up.
+   follow-up. **θ2 (task 5392) now prints it**: the `pair var` / `var` columns, and `variance`
+   on every paired difference in `orchestrator/src/orchestrator/evals/shadow_report.schema.json`.
 3. ~~**Where the coordinator reads production's paired metrics.**~~ **RESOLVED** — and the
    substrate was mis-stated when the question was written **[S1]**. The invocation ledger is
    `shared/src/shared/cost_store.py::CostStore`'s `invocations` table, not part of
@@ -1287,6 +1821,22 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 4. **Settle-deadline default.** 168 h assumes production lands within a week; long
    `merge-deferred` holds may exceed it. **Suggested resolution:** keep 168 h, count
    `expired` in the report, revisit after κ2.
+
+   **Expected yield (measured 2026-12-13, task 7995).** Population: tasks whose first
+   `phase_enter` execute fell in the window; a task pairs when it lands, directly or through a
+   train, within 168 h of that entry.
+
+   | window (UTC, end exclusive) | n | paired | all-settled | pre-5388 rule | cells per 12 pairs (now / pre-5388) | landed after 168 h (median) | union-train share |
+   |---|---|---|---|---|---|---|---|
+   | 2026-10-18 – 2026-11-18 | 1,030 | 0.875 | 0.876 | 0.643 | 14 / 19 | 8.3% (199.7 h) | 12.8% |
+   | 2026-11-06 – 2026-12-06 | 1,179 | 0.965 | 0.966 | 0.687 | 13 / 18 | 1.2% (259.1 h) | 0% |
+
+   No landing in either window was an attributed solo passer. Without train landings, which
+   the settle rule did not read before task 7995, the first window's paired yield is 0.747.
+   Gate 5393 sizes the campaign from the paired yield. Script:
+   `plans/live-shadow-eval-settle-yield-2026-12/measure_yield.py`, run as
+   `.venv/bin/python -I plans/live-shadow-eval-settle-yield-2026-12/measure_yield.py
+   --window-start 2026-11-06 --window-end 2026-12-06`.
 5. ~~**Cross-project report aggregation.**~~ **RESOLVED** in θ1, task 5389: per-project
    `orchestrator eval-shadow report --config <project yaml>`, no merged view; the reasoning
    is in the θ1 CLI commit message.
@@ -1297,4 +1847,6 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 7. **One-step bound values.** The per-invocation `max_turns`/`budget_usd` under
    `one-step` and the iteration `slack`. **Suggested resolution:** turns and budget at
    one third of the whole-plan role defaults, slack of 3; ν records the chosen values
-   with their basis and θ2 reports iterations-per-step so κ2 can recalibrate.
+   with their basis and θ2 reports iterations-per-step so κ2 can recalibrate. **θ2 (task 5392)
+   now prints it**: the `iter/step` column, and `iterations_per_step` on each line in
+   `orchestrator/src/orchestrator/evals/shadow_report.schema.json`.

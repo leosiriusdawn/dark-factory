@@ -113,8 +113,8 @@ fi
 # ── code-quality render check (ALL BRANCHES, staged-scoped) ──────────
 #
 # roles.py renders the packaged code-quality doc at import through
-# code_quality.py::render, and a docs-only commit straight to main never meets
-# the merge gate's test of it. So whenever this commit stages either file, the
+# code_quality.py::render, and a commit straight to main (a red-main fix) never
+# meets the merge gate's test of it. So whenever this commit stages either file, the
 # STAGED doc is rendered with the STAGED renderer. NO `|| true` on the filter,
 # for the same reason as the ratchet filter above.
 code_quality_inputs=(

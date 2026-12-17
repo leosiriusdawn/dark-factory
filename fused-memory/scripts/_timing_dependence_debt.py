@@ -31,10 +31,12 @@
 # 1,881 in 443.  Task 11733 removed that sleep, and with it that file's entry.
 # Task 10941 deleted the per-workflow claimant heartbeat loop and its reaper, and
 # with them test_workflow_claimant.py's entry and one _orch_helpers.py site.
+# Task 5741 moved _drain_leaked_tasks' literal wait out of conftest.py into
+# orchestrator/tests/_leaked_task_drain.py, so conftest.py dropped from 3 to 2.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
-    'orchestrator/tests/test_merge_queue.py': 32,
+    'orchestrator/tests/test_merge_queue.py': 25,
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,
     'orchestrator/tests/test_deterministic_runner.py': 29,
@@ -97,7 +99,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_queue_orphan_reaper.py': 4,
     'orchestrator/tests/test_orch_helpers_wait_responsive.py': 4,
     'orchestrator/tests/test_session_lease_shared_host.py': 1,
-    'orchestrator/tests/test_shadow_coordinator.py': 4,
+    'orchestrator/tests/test_shadow_coordinator.py': 3,
     'orchestrator/tests/test_steward.py': 4,
     'orchestrator/tests/test_task_verify_host_race.py': 4,
     'orchestrator/tests/test_verify_plan_latch.py': 4,
@@ -105,7 +107,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_workflow_resume_attribution.py': 4,
     'orchestrator/tests/_orch_helpers.py': 2,
     'orchestrator/tests/_task_verify_integration_rig.py': 3,
-    'orchestrator/tests/conftest.py': 3,
+    'orchestrator/tests/conftest.py': 2,
     'orchestrator/tests/test_decision_cli_write.py': 3,
     'orchestrator/tests/test_eval_bootstrap_smoke.py': 3,
     'orchestrator/tests/test_harness_lifecycle_registry.py': 3,
@@ -138,7 +140,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_lane_relane.py': 2,
     'orchestrator/tests/test_merge_lane_vacated_entry_census.py': 2,
     'orchestrator/tests/test_merge_queue_chain_intact.py': 2,
-    'orchestrator/tests/test_merge_queue_deep_reservation.py': 2,
+    'orchestrator/tests/test_merge_queue_deep_reservation.py': 1,
     'orchestrator/tests/test_merge_queue_invariant_integration_gate.py': 2,
     'orchestrator/tests/test_merge_queue_main_health.py': 2,
     'orchestrator/tests/test_merge_queue_rebased_landing_dead_base.py': 2,
@@ -231,7 +233,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_admission_wiring.py': 1,
     'orchestrator/tests/test_verify_chain_budget_on_loop_clock.py': 1,
     'orchestrator/tests/test_verify_env.py': 1,
-    'orchestrator/tests/test_verify_host_skew_bench.py': 1,
     'orchestrator/tests/test_verify_plan_integration.py': 1,
     'orchestrator/tests/test_verify_project_slice.py': 1,
     'orchestrator/tests/test_verify_scope_cpu_weight.py': 1,
@@ -331,7 +332,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_planned_episode_registry.py': 1,
     'fused-memory/tests/test_pre_done_hook.py': 1,
     'fused-memory/tests/test_project_scope.py': 1,
-    'fused-memory/tests/test_reindex.py': 1,
     'fused-memory/tests/test_resolve_ticket_vocabulary.py': 1,
     'fused-memory/tests/test_run_write_triage_population_arms.py': 1,
     'fused-memory/tests/test_scheduler_state_tools.py': 1,
@@ -432,9 +432,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_quality_sampler.py': 1,
     'dashboard/tests/test_tab_tasks_deferral.py': 1,
     'dashboard/tests/test_task_prose.py': 1,
-    'dashboard/tests/test_tasks_census_projection.py': 1,
     'dashboard/tests/test_tasks_read_record.py': 1,
-    'dashboard/tests/test_tasks_terminal_answer.py': 1,
     # escalation/tests
     'escalation/tests/test_server_chokepoint.py': 31,
     'escalation/tests/test_queue.py': 19,

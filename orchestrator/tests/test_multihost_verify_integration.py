@@ -56,7 +56,7 @@ import logging
 import math
 import time
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, assert_type
 from unittest.mock import AsyncMock, MagicMock
@@ -895,7 +895,7 @@ def _make_liveness_config(
     """OrchestratorConfig with merge_verify_cold_command_timeout_secs set.
 
     Setting both cold-tier fields to the given value ensures
-    _resolve_verify_timeout returns exactly cold_timeout_secs regardless of
+    verify_budget.resolve_verify_timeout returns exactly cold_timeout_secs regardless of
     any bundled defaults.yaml override.
     """
     return OrchestratorConfig(
@@ -2511,7 +2511,10 @@ class TestTwoHostFalseGreenCapstone:
         result = await runner.run_merge_verify(
             'mergesha_cap', spec, task_id='2822', archive_root=tmp_path,
         )
-        assert result == pass_result
+        # The verdict is unchanged; archive_log_paths names the pass-summary
+        # archived below (task 8927).
+        assert replace(result, archive_log_paths=[]) == pass_result
+        assert [Path(path).parent for path in result.archive_log_paths] == [tmp_path / '2822']
 
         # fix (a), transport half: the shipped ssh payload carries the full profile.
         ssh_argvs = [a for a in captured_argvs if a and a[0] == 'ssh']

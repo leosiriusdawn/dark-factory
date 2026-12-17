@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _git_fixtures import seed_repo
+from _orch_helpers import HermeticMcpSession
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -226,6 +227,8 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     assert harness._lifecycle is not None
     harness._lifecycle.start_all = AsyncMock()
     harness._lifecycle.stop_all = AsyncMock()
+    # Startup step 1c0a reads rejoin stamps through the Scheduler.
+    harness.scheduler._mcp_session = HermeticMcpSession()
 
     harness._dismiss_stale_escalations = AsyncMock()
     harness._rehydrate_merge_halt = AsyncMock()

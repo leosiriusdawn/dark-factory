@@ -513,7 +513,10 @@ of date: task 10210 anchors it at the checkout.
 
 1. **The poll interval** for the cross-process try. The proposal is 5 ms with ±50% jitter; the measured
    handoff p50 was 4.8 ms at 5 ms. Decide in β.
-2. **Phase B's chunk unit**: specs per acquisition, or a time budget checked between specs. Decide in δ
-   after the rehearsal.
+2. **Phase B's chunk unit**: specs per acquisition, or a time budget checked between specs. **Decided
+   in δ (task 13037): a time budget checked between specs.** A chunk's first spec always runs; each
+   further spec starts only while the hold's elapsed time plus the slowest spec so far is within
+   `identity_lock.maintenance_max_hold_seconds`. Rule and safety argument:
+   `fused-memory/src/fused_memory/maintenance/cross_graph_move.py::recreate_subgraph_relationships`.
 3. **Whether `scoped_namespace` is a `ContextVar` or a module variable.** Either meets C1. The choice
    depends on how the suite's event loops inherit context. Decide in β.

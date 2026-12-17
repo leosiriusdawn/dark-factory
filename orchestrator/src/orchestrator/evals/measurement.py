@@ -44,7 +44,7 @@ _EVAL_HARNESS_PROJECT = 'dark_factory'
 """The eval harness is dark-factory's instrument, so its LLM calls are
 dark-factory sessions whichever repository's fixture they grade. It names the
 same project as dark-factory-orchestrator.yaml's ``fused_memory.project_id``,
-which nothing derives:
+derived from the operational project_root's basename:
 orchestrator/tests/test_eval_spawn_identity.py::test_eval_calls_file_under_the_operational_project_id
 checks it."""
 
@@ -58,6 +58,8 @@ class MeasurementStage(StrEnum):
     SYNTHESIZER = 'synthesizer'
     LABEL_PROPOSER = 'label_proposer'
     WORKFLOW = 'workflow'
+    LANDED_TEST_ADAPTER = 'landed_test_adapter'
+    LANDED_TEST_AUDITOR = 'landed_test_auditor'
 
 
 def _eval_role(stage: MeasurementStage) -> str:

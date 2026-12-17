@@ -27,6 +27,7 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from committed_git_repo import committed_repo
 from dashboard.project_dbs import TASKS_DB_REL_PATH
 from git_repo_probe import git
+from orchestrator.config import GitConfig
 from orchestrator.git_ops import PROTECTED_PREFIXES, classify_worktree_entry
 from verify_host_hygiene import SERVICE_MANAGER_COMM, Kind, ScopeMember, scope_is_orphaned
 
@@ -315,6 +316,33 @@ def with_unreadable_signals(mirror: Mirror) -> tuple[Path, Path]:
     _age(looped)
     _age(broken)
     return looped, broken
+
+
+def test_worktree_dir_moves_the_scanned_base(mirror, tmp_path):
+    moved = mirror.repo / "wt"
+    moved.mkdir()
+    for name in ("_merge-12345678", "_merge-23456789"):
+        _plain_dir(moved / name)
+        _age(moved / name)
+    owner = _spawn(["sleep", "600"], cwd=tmp_path)
+    mirror.children.append(owner)
+    records = moved / ".merge_verify_pgids"
+    records.mkdir()
+    (records / "req3").write_text(str(owner.pid))
+    (records / "req3.worktree").write_text(str(moved / "_merge-23456789"))
+
+    result = run(mirror, "--repo", str(mirror.repo), "--worktree-dir", "wt",
+                 "--class", "merge-worktree", "--apply")
+
+    assert result.returncode == 0, result.stderr
+    table = verdicts(result.stdout)
+    assert set(table) == {"_merge-12345678", "_merge-23456789"}
+    assert action_reason(table, "_merge-12345678") == ("merge-worktree", "reclaimed", "stale")
+    assert not (moved / "_merge-12345678").exists()
+    assert action_reason(table, "_merge-23456789") == ("merge-worktree", "keep", "pgid-live")
+    assert (moved / "_merge-23456789").is_dir()
+    assert all(str(mirror.base) not in line for line in verdict_lines(result.stdout))
+    assert mirror.wt("_merge-aaaaaaaa").exists()
 
 
 @pytest.mark.parametrize("apply", [False, True], ids=["report", "apply"])
@@ -644,14 +672,24 @@ def test_host_mode_forwards_apply(mirror):
     ssh = install_shim(mirror, "fakessh", FAKE_SSH)
 
     remote = run(mirror, "--host", "fakehost", "--repo", str(mirror.repo), *WORKTREE_CLASSES,
-                 "--apply", SSH=str(ssh))
+                 "--worktree-dir", ".worktrees", "--apply", SSH=str(ssh))
 
     assert remote.returncode == 0, remote.stderr
-    assert "--apply" in (mirror.state / "ssh.argv").read_text().splitlines()[4:]
+    forwarded = (mirror.state / "ssh.argv").read_text().splitlines()[4:]
+    assert "--apply" in forwarded
+    assert forwarded[forwarded.index("--worktree-dir") + 1] == ".worktrees"
     table = verdicts(remote.stdout)
     for name in APPLY_RECLAIMS:
         assert table[name][1:3] == ("reclaimed", "stale"), name
         assert not mirror.wt(name).exists(), name
+
+
+def test_host_mode_forwards_a_non_default_worktree_dir():
+    ns = hygiene.build_parser().parse_args(["--host", "h", "--worktree-dir", "wt"])
+
+    args = hygiene.forwarded_args(ns)
+
+    assert args[args.index("--worktree-dir") + 1] == "wt"
 
 
 def test_host_mode_relays_ssh_failure(mirror):
@@ -738,6 +776,7 @@ def test_mirrored_orchestrator_facts_match_their_homes(tmp_path):
     lane = base / "_merge-abcdef12"
 
     assert hygiene.TASK_STORE_REL_PATH == TASKS_DB_REL_PATH
+    assert GitConfig().worktree_dir == hygiene.WORKTREE_BASE_NAME
     assert verify_cancel.pgid_dir(base) == base / hygiene.PGID_DIR_NAME
     assert hygiene.worktree_record_path(pgid_file) == verify_cancel.worktree_path_file(pgid_file)
     assert hygiene.lane_lock_path(lane) == verify_cancel.lane_lock_path(lane)

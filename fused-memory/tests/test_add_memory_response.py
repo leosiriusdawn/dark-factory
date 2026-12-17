@@ -42,6 +42,47 @@ class TestMem0WriteState:
         assert response.mem0_write_state is Mem0WriteState.NOT_LANDED
 
 
+class TestReachedAStore:
+    @pytest.mark.parametrize(
+        'response',
+        [
+            AddMemoryResponse(memory_ids=['m1']),
+            AddMemoryResponse(stores_queued=[SourceStore.graphiti]),
+            AddMemoryResponse(
+                stores_queued=[SourceStore.graphiti],
+                store_errors={SourceStore.mem0: 'boom'},
+            ),
+            AddMemoryResponse(stores_pending_retry=[SourceStore.mem0]),
+            AddMemoryResponse(stores_written=[SourceStore.mem0]),
+        ],
+        ids=[
+            'has-an-id',
+            'graphiti-queued-mem0-failed',
+            'graphiti-queued-beside-a-mem0-error',
+            'mem0-pending-retry',
+            'a-store-written',
+        ],
+    )
+    def test_a_write_some_store_holds_or_owns_reached_one(self, response) -> None:
+        assert response.reached_a_store is True
+
+    @pytest.mark.parametrize(
+        'response',
+        [
+            AddMemoryResponse(),
+            AddMemoryResponse(
+                store_errors={SourceStore.graphiti: 'x', SourceStore.mem0: 'y'}
+            ),
+            AddMemoryResponse.model_validate(
+                {'error': 'x', 'error_type': 'ValidationError'}
+            ),
+        ],
+        ids=['empty-default', 'both-legs-errored', 'a-gate-rejection-dict'],
+    )
+    def test_a_write_no_store_holds_reached_none(self, response) -> None:
+        assert response.reached_a_store is False
+
+
 class TestTheStateIsNotOnTheWire:
     def test_model_dump_carries_only_the_declared_fields(self) -> None:
         dumped = AddMemoryResponse(

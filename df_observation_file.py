@@ -199,10 +199,14 @@ class TestObservation:
     children: tuple[ChildObservation, ...]
 
 
+#: The triggered_in of a load that happened at collection, when no test item's protocol was open.
+COLLECTION = 'collection'
+
+
 @dataclass(frozen=True)
 class LoadObservation:
     """What one load of a module ran, accessed and started, the item it happened in (or
-    'collection'), and the xdist worker it happened on."""
+    COLLECTION), and the xdist worker it happened on."""
 
     owner: ModuleOwner | PackageOwner
     triggered_in: str

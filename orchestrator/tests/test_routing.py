@@ -23,6 +23,7 @@ from shared.config_models import AccountConfig, UsageCapConfig
 import orchestrator.routing as routing_module
 from orchestrator.cli import main
 from orchestrator.config import (
+    DEFAULT_ALLOWED_MODELS,
     RELOADABLE_FIELDS,
     BackendsConfig,
     ModelsConfig,
@@ -33,7 +34,6 @@ from orchestrator.config import (
 )
 from orchestrator.evals.reviewer_trial.variants import VARIANT_FABLE51_SOLO
 from orchestrator.routing import (
-    DEFAULT_ALLOWED_MODELS,
     DEFAULT_PROBE_BUDGET_USD,
     FABLE_CANDIDATE_MODEL,
     ProbeReport,
@@ -44,9 +44,9 @@ from orchestrator.routing import (
 
 @pytest.mark.usefixtures("code_default_config")
 class TestRoutingConfigDefaults:
-    """RoutingConfig is attached to OrchestratorConfig with the routing.py
-    allowlist default (mirrors the ModelsConfig/PsiAdmissionConfig submodel
-    pattern, config.py:141/473)."""
+    """RoutingConfig is attached to OrchestratorConfig with the
+    config.DEFAULT_ALLOWED_MODELS allowlist default (mirrors the
+    ModelsConfig/PsiAdmissionConfig submodel pattern)."""
 
     def test_default_allowed_models_attached_on_orchestrator_config(self):
         cfg = OrchestratorConfig()

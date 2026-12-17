@@ -1,7 +1,9 @@
 """Builds one run's shadow coordinator from production's own effect boundaries.
 
-``shadow_eval.py`` owns every shadow policy. This module only binds the
-coordinator's dependencies to the run it lives in:
+The shadow policy lives in ``shadow_open_policy.py``,
+``shadow_storm_policy.py`` and ``shadow_scoring.py``, and the coordinator that
+applies it in ``shadow_eval.py``. This module only binds the coordinator's
+dependencies to the run it lives in:
 - the run's stores;
 - one runner per shape behind ``ShadowRunnerByShape``: the implementer
   shape, consequence leg 1 (the architect shape), consequence leg 2 and the
@@ -52,16 +54,10 @@ from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.routing import RoutingDecision, resolve_route
 from orchestrator.routing_dispatch import route_inputs_for
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
-from orchestrator.shadow_eval import (
-    CellRequest,
-    CellRunOutcome,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-    ShadowRunner,
-    StewardShapeDeps,
-    StormTrip,
-)
+from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
+from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 

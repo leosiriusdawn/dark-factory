@@ -37,8 +37,15 @@ DELIBERATE, never reported:
   first run).
 - ``GitOps.acquire_spec_lane`` with no spec pool configured.
 - The remote arm of ``merge_lane/liveness.py::acquire_chain_build_lane``.
-- ``merge_lane/liveness.py::drift_check_lane`` with no pool. With a pool it
-  defers the drift check and never builds cold.
+- ``merge_lane/liveness.py::drift_check_lane`` with no pool. With a pool and
+  no persistent merge lane it defers the drift check and never builds cold.
+- ``merge_lane/liveness.py::drift_check_lane`` on the persistent
+  ``_merge-verify`` lane whose own ``target/`` is absent. That run is the
+  lane's first build, like a local merge verify's first run there or the
+  OPERATIONS.md "Rebuilding the warm base" procedure. The lane is never
+  seeded, because a seeded build root cannot be promoted: reify's
+  ``evict-dirty-target-units.py`` ``require_real_mtimes`` refuses the seed's
+  2020-01-01 stamp.
 - ``merge_lane/shadow.py::_run_cold_shadow_verify_suite`` and
   ``merge_lane/shadow.py::_run_cold_shadow_verify``.
 - ``merge_lane/liveness.py::_acquire_warm_verify_worktree`` when the inv.6

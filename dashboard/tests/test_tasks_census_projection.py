@@ -13,12 +13,14 @@ so the real ``fetch_tasks`` / ``fetch_statuses`` / unit cache run underneath.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _canned_mcp import ByRoot, CannedMCP, _raw_row
+from _data_js_node import run_data_js_driver
 from shared.task_statuses import ACTIVE
 
 pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
@@ -393,18 +395,12 @@ class TestCensusProjectionEndpoint:
 # The two halves meet: the URL the real client polls, served by the real endpoint
 # ---------------------------------------------------------------------------
 
-# The REAL client, in index.html's order and with no `document`, so data.js
-# loads inert (dashboard/tests/js/_data_loader.mjs::loadDataJs records why).
+# The REAL client, run by dashboard/tests/_data_js_node.py::run_data_js_driver.
 # `url` prints the /tasks url pollSetFor polls on the Scheduler tab; `apply`
 # runs a served body through the real refreshOne under endpointsFor's /tasks
 # key specs and prints what the rail reads back: censusOver(DF_DATA, null).
 _CENSUS_CLIENT = r"""
-const fs = require('fs');
-const path = require('path');
-const [redux, mode, url] = process.argv.slice(1);
-globalThis.window = { dispatchEvent() {} };
-for (const name of ['poll_scope.js', 'endpoint_staleness.js', 'datum.js']) require(path.join(redux, name));
-const api = require(path.join(redux, 'data.js'));
+const [mode, url] = args;
 for (const name of ['task_vocab.js', 'task_snapshot.js']) require(path.join(redux, name));
 const TASKS = '/api/v2/dashboard/tasks';
 if (mode === 'url') {
@@ -426,22 +422,7 @@ if (mode === 'url') {
 
 
 def _census_client(mode: str, url: str = '', body: dict | None = None):
-    import json
-    import subprocess
-    from pathlib import Path
-
-    from _dashboard_helpers import node_path
-
-    redux = Path(__file__).parent.parent / 'src' / 'dashboard' / 'static' / 'redux'
-    result = subprocess.run(
-        [node_path(), '-e', _CENSUS_CLIENT, str(redux), mode, url],
-        input=json.dumps(body or {}), capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 0, (
-        f'the client driver exited {result.returncode}\n'
-        f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
-    )
-    return json.loads(result.stdout)
+    return run_data_js_driver(_CENSUS_CLIENT, mode, url, stdin=json.dumps(body or {}))
 
 
 @pytest.mark.large

@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -750,6 +751,37 @@ class ScriptedPressure:
         return HostStallSnapshot(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
 
 
+@contextlib.contextmanager
+def stall_episode_saves() -> Iterator[asyncio.Event]:
+    """Inside, an episode save stalls on its executor thread until the context exits, then raises ``OSError``.
+
+    Enter it on the loop's thread.  The yielded event is set, through the loop, when a save
+    is attempted.  A drive held until then stops the worker with that save still in flight,
+    as a restart would.  A save made on the loop's own thread would freeze the loop, so it
+    raises ``AssertionError`` at once instead.
+    """
+    attempted = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    released = threading.Event()
+
+    def stalled_save(store: EpisodeStore, record: CommandRecord) -> None:
+        if threading.get_ident() == loop_thread:
+            raise AssertionError(
+                'stall_episode_saves: a save on the loop thread would deadlock the loop; saves must run off-loop',
+            )
+        loop.call_soon_threadsafe(attempted.set)
+        released.wait()
+        raise OSError(f'the test refuses to save the episodes of {record.command}')
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(EpisodeStore, 'save', stalled_save)
+        try:
+            yield attempted
+        finally:
+            released.set()
+
+
 class RedPathLane:
     """One real offline-lane worker over a seeded repo, a stub test runner, a fake task store, a real queue and a fake clock."""
 
@@ -842,23 +874,6 @@ class RedPathLane:
     def restart(self) -> None:
         """A process restart: a fresh worker, holding nothing in memory, over the same stores, git, queue and clock."""
         self.worker = self.build_worker()
-
-    @contextlib.contextmanager
-    def fail_episode_saves(self) -> Iterator[asyncio.Event]:
-        """Inside, every episode save raises ``OSError``; the yielded event is set when one is attempted.
-
-        The engine saves off the loop, so the event is set through the loop.
-        """
-        attempted = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def refused_save(store: EpisodeStore, record: CommandRecord) -> None:
-            loop.call_soon_threadsafe(attempted.set)
-            raise OSError(f'the test refuses to save the episodes of {record.command}')
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(EpisodeStore, 'save', refused_save)
-            yield attempted
 
     def build_worker(self) -> OfflineLaneWorker:
         return OfflineLaneWorker(

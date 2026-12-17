@@ -11,8 +11,8 @@ a passing probe — is sticky until an operator clear or a restart.  A
 
 The worker is real and so are its HostAllocator and escalation queue; the
 remote is a fake whose health and ensure-gate answers the test sets.  The
-reprobe tick is driven through ``HostQuarantine.sweep``, the one call
-``_reprobe_loop`` makes.
+reprobe tick is driven through the worker's public ``sweep_verify_hosts``,
+what its reprobe loop runs each interval.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.remote_gate import GateIdentity, GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import WORKER_DEATH_SUMMARY_MARKER, VerifyResult
@@ -73,7 +74,7 @@ class _Remote:
     async def cancel_verify(self) -> int:
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         self.reaps += 1
 
     async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:
@@ -116,7 +117,7 @@ class _Scene:
             remote_runners=self.remotes, deployed_sha=TEST_DEPLOYED_SHA,
             verify_hosts=hosts,
         )
-        self.allocator = self.worker._ensure_host_allocator(OrchestratorConfig(
+        self.allocator = self.worker.ensure_host_allocator(OrchestratorConfig(
             project_root=tmp_path,
             verify_host_unreachable_escalate_after_n=3,
             verify_host_unreachable_escalate_after_secs=600.0,
@@ -130,7 +131,7 @@ class _Scene:
 
     async def tick(self, *, advance: float = 120.0) -> None:
         self.clock.time += advance
-        await self.worker._host_quarantine.sweep(self.clock.now())
+        await self.worker.sweep_verify_hosts()
 
     def host(self) -> dict[str, Any]:
         [entry] = [h for h in self.worker.snapshot()['hosts'] if h['name'] == _HOST]
@@ -146,6 +147,13 @@ class _Scene:
 @pytest.fixture
 def scene(tmp_path: Path) -> _Scene:
     return _Scene(tmp_path)
+
+
+async def _start_and_stop(worker: SpeculativeMergeWorker) -> None:
+    running = asyncio.create_task(worker.run())
+    await asyncio.sleep(0)
+    await worker.stop()
+    await running
 
 
 def _spec() -> MergeVerifySpec:
@@ -342,19 +350,63 @@ async def test_a_restarted_process_resolves_the_skew_l1s_its_predecessor_left_op
     ]
 
     restarted = _Scene(tmp_path, hosts=hosts)
-    running = asyncio.create_task(restarted.worker.run())
-    try:
-        for _ in range(500):
-            if not restarted.open_l1s():
-                break
-            await asyncio.sleep(0.01)
-    finally:
-        await restarted.worker.stop()
-        await running
+    await _start_and_stop(restarted.worker)
 
     assert restarted.open_l1s() == []
     restarted.bench('gate')
     assert restarted.host()['sticky'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_process_resolves_the_unreachable_l1s_its_predecessor_left_open(
+    tmp_path: Path,
+):
+    """A restart resets the transport bench too; the resolution names the restart, not a recovery."""
+    hosts = (_HOST, 'desktop')
+    before = _Scene(tmp_path, hosts=hosts)
+    for host in hosts:
+        for _ in range(3):
+            before.bench('transport', host=host)
+    sentinels = ['__verify_host_unreachable__desktop', f'__verify_host_unreachable__{_HOST}']
+    assert sorted(esc.task_id for esc in before.open_l1s()) == sentinels
+    assert {esc.category for esc in before.open_l1s()} == {'verify_host_unreachable'}
+
+    restarted = _Scene(tmp_path, hosts=hosts)
+    await _start_and_stop(restarted.worker)
+
+    assert restarted.open_l1s() == []
+    for sentinel in sentinels:
+        [record] = restarted.escalations.get_by_task(sentinel)
+        assert record.status == 'resolved'
+        assert record.resolved_by == 'orchestrator-verify-host-monitor'
+        resolution = record.resolution or ''
+        assert 'restart' in resolution
+        assert not [e for e in RecoveryEvidence if e.value in resolution]
+    assert restarted.events.of(EventType.verify_host_recovered) == []
+
+
+@pytest.mark.asyncio
+async def test_a_queue_error_on_one_host_leaves_the_restart_sweep_of_the_others_and_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    hosts = ('desktop', _HOST)
+    before = _Scene(tmp_path, hosts=hosts)
+    for host in hosts:
+        for _ in range(3):
+            before.bench('transport', host=host)
+
+    restarted = _Scene(tmp_path, hosts=hosts)
+    get_by_task = restarted.escalations.get_by_task
+
+    def failing_for_desktop(task_id: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id.endswith('__desktop'):
+            raise OSError('escalation store unreadable')
+        return get_by_task(task_id, *args, **kwargs)
+
+    monkeypatch.setattr(restarted.escalations, 'get_by_task', failing_for_desktop)
+    await _start_and_stop(restarted.worker)
+
+    assert [esc.task_id for esc in restarted.open_l1s()] == ['__verify_host_unreachable__desktop']
 
 
 @pytest.mark.asyncio

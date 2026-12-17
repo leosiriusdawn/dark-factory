@@ -13,7 +13,7 @@ see `OPERATIONS.md` once you're up and running.
 | Python 3.13 (pinned in `.python-version`) | The workspace targets `>=3.11,<4`; 3.13 is the pin every subproject is developed/tested against. |
 | [`uv`](https://astral.sh/uv/) | Manages the `uv` workspace (`cockpit`, `dashboard`, `escalation`, `fused-memory`, `orchestrator`, `sampler`, `shared`) and per-project virtualenvs. Install: `curl -LsSf https://astral.sh/uv/install.sh \| sh`. |
 | Docker + Compose v2 | Runs FalkorDB and Qdrant, the two backing stores. |
-| Node 22+ | Needed for the Playwright MCP server and for `npx pyright` (the type-check command dark-factory itself uses). That pyright is version-pinned by the repo-root `package.json` / `package-lock.json`; run `npm ci` once at the repo root so the bare `npx pyright` resolves the pin instead of fetching whatever is current. Every cold verify worktree does that itself, via `verify_cold_preprovision_command`. |
+| Node 22+ | Needed for `npx pyright` (the type-check command dark-factory itself uses). That pyright is version-pinned by the repo-root `package.json` / `package-lock.json`; run `npm ci` once at the repo root so the bare `npx pyright` resolves the pin instead of fetching whatever is current. Every cold verify worktree does that itself, via `verify_cold_preprovision_command`. |
 | [Claude Code CLI](https://www.npmjs.com/package/@anthropic-ai/claude-code) | `npm install -g @anthropic-ai/claude-code`, then `claude` once interactively to complete OAuth login. |
 | `bubblewrap` | Optional per-agent sandboxing primitive. Degrades gracefully if absent — see "Status & known limitations" in `README.md`. |
 | [rustup](https://rustup.rs) (`cargo`) and [`tokei`](https://github.com/XAMPPRocky/tokei) | Needed only for the nightly quality snapshot of a Cargo project (`OPERATIONS.md` §"Nightly quality snapshot (03:45)"): the Rust instrument runs `cargo metadata` and tokei from `~/.cargo/bin`. Install rustup, then `cargo install --locked tokei`. Its lizard comes from `uv sync --all-packages`. |
@@ -303,24 +303,24 @@ start it explicitly the first time. Once running:
 
 ## 8. Skill wiring
 
-Dark Factory's operator workflows are Claude Code **skills**, and there are
-two independent wiring mechanisms — know both, because `setup-host.sh` only
-completes one of them fully:
+Dark Factory's operator workflows are wired by `setup-host.sh` §8 as
+whole-directory symlinks under **`~/.claude/skills/<name>`** (a `SKILL.md`
+plus its `references/` and `scripts/` living together in one folder). Using
+directory symlinks everywhere lets tools that share `~/.claude/skills`
+(such as Codex via `~/.agents/skills` and Antigravity via
+`~/.gemini/config/skills`) discover every operator skill from a single
+source.
 
-1. **`~/.claude/commands/*.md` symlinks** — the classic slash-command
-   mechanism, one symlink per `SKILL.md` (plus a `*-references` directory
-   symlink for skills that have one). `setup-host.sh` §9 wires: `orchestrate`,
-   `reflect`, `unblock`, `unblock-low-risk`, `review`, `review-briefing`,
-   `escalation-watcher`, `recon-escalation-watcher`, `merge-queue`, `spawn`,
-   `study`, `do`, `census`, `warm`. This step is idempotent — safe to re-run
-   after pulling skill changes.
-2. **`~/.claude/skills/<name>/` symlinks** — the newer, self-contained Skill
-   directory mechanism (a `SKILL.md` plus `references/`/`scripts/` living
-   together in one folder, matched as a directory rather than a single
-   file). `setup-host.sh` §8 wires these this way: `factory-init`,
-   `prd`, `hotspot-survey`, `review-all`, `cancel-with-children`.
+`setup-host.sh` §8 wires: `cancel-with-children`, `census`,
+`curate-fused-memories`, `do`, `escalation-watcher`, `factory-init`,
+`hotspot-survey`, `merge-queue`, `orchestrate`, `prd`,
+`recon-escalation-watcher`, `reflect`, `review`, `review-all`,
+`review-briefing`, `spawn`, `study`, `team`, `unblock`,
+`unblock-low-risk`, `warm`. It also removes any legacy `~/.claude/commands/`
+symlinks that pointed into `skills/` so Claude Code does not surface
+duplicate slash commands, while leaving non-dark-factory files untouched.
 
-Both are idempotent `ln -sfn` symlinks back into this repo's `skills/`
+Each symlink is an idempotent `ln -sfn` back into this repo's `skills/`
 directory, so a `git pull` here is picked up immediately — no re-run needed
 unless a *new* skill is added (then re-run `setup-host.sh`, or symlink it
 yourself: `ln -sfn <dark-factory>/skills/<name> ~/.claude/skills/<name>`).
@@ -329,11 +329,9 @@ all — `escalation-watcher-auto` and `unblock-auto` are sub-agent-only,
 launched internally by the orchestrator and by `/escalation-watcher`
 respectively.
 
-Confirm the wiring landed, from the checkout root. The second line lists
-every skill directory linked into this checkout:
+Confirm the wiring landed, from the checkout root:
 
 ```bash
-ls -la ~/.claude/commands/ | grep -E 'orchestrate|review|unblock|reflect|merge-queue'
 ls -la ~/.claude/skills/ | grep -F -- "-> $PWD/skills/"
 ```
 
@@ -628,7 +626,17 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   `wrapper_env` defaults, logs a START and an EXIT line (to
   `~/.local/state/orchestrator/wrapper.log`, rolled to `wrapper.log.1` once it
   passes 4 MiB, so it stays bounded), and runs the
-  Dark-Factory checkout's venv entry point.
+  Dark-Factory checkout's venv entry point. Both log lines name
+  `watchdog_heartbeat_timeout_secs=<v>`, the window that call ran with: the
+  dispatched value, else the `wrapper_env` default, else the code's derived
+  default (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`,
+  rendered in). A value that is not a positive number is logged as given,
+  though that call ran with the derived default
+  (`orchestrator/src/orchestrator/cli.py::_env_float`). The EXIT line also
+  carries `rc=<rc>`. A host's log gains the
+  field at its next `provision_verify_host.sh <host>` run; until then
+  `check_verify_host.py`'s wrapper row reports the installed wrapper as
+  differing from a fresh render.
   **The shim contract (task 6565).** The run line is
   `"${ORCH_GATE_BIN:-<df_checkout_path>/.venv/bin/orchestrator}" "$@"`.
   The dispatcher prefixes every remote `orchestrator` call with
@@ -792,18 +800,20 @@ there.
 file by `orchestrator/src/orchestrator/verify_spec_shared.py::apply_spec_to_host_config`,
 the one apply path since task 6667. It sets only
 `merge_verify_workspace`, `merge_verify_breadth`, the three verify
-commands (when the spec carries a `global_verify_command` — see below),
-the module set (the task-4536 `_module_configs` overwrite), and
+commands (see below), the module set (the task-4536 `_module_configs`
+overwrite), the task-7465 keys `scope_cargo` and
+`git.merge_config_only_full_gate_globs`, the merge-role `verify_cache`
+mode (set only when the spec ships a cache view), and
 `verify_cold_preprovision_command`: a non-empty dispatcher value replaces
 this file's, an empty one leaves this file's in force. It also merges
 `verify_env` (see below). Every other verify-behaviour key comes from
-**this file** and is genuinely load-bearing: `project_root`, the `git.*`
-block, `verify_env`, and the full timeout/concurrency/admission/cgroup
+**this file** and is genuinely load-bearing: `project_root`, the rest of
+the `git.*` block, `verify_env`, and the full timeout/concurrency/admission/cgroup
 surface — `verify_command_timeout_secs`, `verify_cold_command_timeout_secs`,
 `merge_verify_cold_command_timeout_secs`, `verify_timeout_retries`,
 `concurrent_verify`, `max_concurrent_module_verifies`, the
-`verify_admission_*` and `verify_clock_stop_*` families, `cpu_governance`,
-and `scope_cargo`. A `verify_cold_preprovision_command` here is a fallback
+`verify_admission_*` and `verify_clock_stop_*` families, and
+`cpu_governance`. A `verify_cold_preprovision_command` here is a fallback
 only, honoured when the dispatcher ships `''` (an unconfigured or
 pre-6127 dispatcher). Scheduler, routing, budget, and escalation sections are the
 genuinely inert ones for this subcommand and can be left at whatever
@@ -818,9 +828,9 @@ here.**
   commands travel inside the `MergeVerifySpec` the workstation sends with
   every dispatch, reconstructed remotely by `run_merge_verify_on_worktree`.
 - A project with **zero** registered module configs is *not* a fallback
-  case: whenever the dispatcher has a global `test_command`/
-  `lint_command`/`type_check_command` set, `build_merge_verify_spec`
-  ships it as the spec's `global_verify_command` — the fix for the
+  case: `build_merge_verify_spec` ships the dispatcher's global
+  `test_command`/`lint_command`/`type_check_command` as the spec's
+  `global_verify_command` on every spec (task 7467) — the fix for the
   fidelity hole behind incident 966f23a6 (INV-1, task 2883) — and
   `run_merge_verify_on_worktree` applies it *over* the reconstructed
   remote config.
@@ -831,13 +841,10 @@ even drift loudly, it just silently does nothing: an operator who edits
 this file to change the remote gate observes no change, because the
 dispatch always wins.
 
-The one honest edge case: `global_verify_command` is sourced only when
-the dispatcher *has* a global command set. A project with neither module
-configs nor globals ships no commands in the spec at all — but such a
-project has no gate of its own on the workstation either, so commands set
-here would make the remote run a gate the workstation itself never runs.
-That's divergence from the workstation, not a legitimate fallback;
-"don't restate" holds regardless.
+A dispatcher with no global commands ships an empty set, which clears
+this file's, so the remote fails loud (`merge_no_evidence`) exactly where
+the workstation does. This file's commands apply only to a spec from a
+pre-7467 dispatcher during a rolling deploy, so "don't restate" holds.
 
 **`verify_env` behaves differently from the three commands above: the
 spec merges into it rather than replacing it, on either branch.** Since
@@ -1052,7 +1059,9 @@ Four operator-facing facts:
   their own binary answers the handshake for their commit, are never written
   after that, and are reaped when idle for 7 days (leftover trash after 1 day)
   by a detached sweep launched at most hourly per orchestrator process (never against a benched host: unreachable, skew or divergence) that touches only a root carrying the
-  `.dark-factory-gate-root` marker. The dispatcher emits `runner_stale` then
+  `.dark-factory-gate-root` marker. The same hourly launch also reclaims the
+  `_merge-*` worktrees that remote verifies left when they died (OPERATIONS.md,
+  "Verify-host disk hygiene"). The dispatcher emits `runner_stale` then
   `runner_synced` (kind `gate_checkout`) when it had to build one.
 
 For the environment-parity checklist between a workstation and a laptop

@@ -5,7 +5,7 @@ otherwise-successful ``claude --print`` run ended its turn while a background
 task it started was still pending, and downgrade ``success``→failure so existing
 non-success handling retries/resumes instead of proceeding on a half-done tree.
 What counts as a launch is defined once, by the contract in
-``shared.cli_invoke.detect_ended_awaiting_background``'s docstring.
+``shared.transcript.detect_ended_awaiting_background``'s docstring.
 
 A session reaps by calling a background-management tool named in
 ``_BACKGROUND_REAP_TOOLS``, by issuing any tool_use whose input references the
@@ -44,12 +44,12 @@ from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
     SubprocessResult,
-    _content_blocks,
-    _iter_result_texts,
     classify_agent_failure,
+    parse_claude_output,
+)
+from shared.transcript import (
     detect_ended_awaiting_background,
     ended_awaiting_background_for_session,
-    parse_claude_output,
 )
 
 # ── Fixture builders ────────────────────────────────────────────────────────
@@ -1725,41 +1725,3 @@ class TestDetectorTotalityAndTokenHygiene:
         ]
         assert detect_ended_awaiting_background(records) is True
 
-
-class TestContentBlockNestingSeam:
-    """``_content_blocks`` is the SINGLE expression of the transcript
-    content-nesting tolerance rule (amendment, task 3639) — previously
-    duplicated verbatim between ``_iter_result_texts`` and the detector, so a
-    CLI nesting change had to be fixed in two places and only one was covered
-    by the ``nested=True/False`` parametrization.
-    """
-
-    @pytest.mark.parametrize('record', [
-        None,
-        'not-a-dict',
-        {},
-        {'message': 'not-a-dict'},
-        {'message': {'content': 'not-a-list'}},
-        {'content': 'not-a-list'},
-        {'message': {}, 'content': None},
-    ])
-    def test_malformed_records_yield_no_blocks(self, record: object) -> None:
-        assert _content_blocks(record) == []
-
-    def test_both_nestings_resolve(self) -> None:
-        blocks = [{'type': 'tool_use', 'name': 'Bash'}]
-        assert _content_blocks({'message': {'content': blocks}}) is blocks
-        assert _content_blocks({'content': blocks}) is blocks
-
-    def test_message_nesting_wins_over_flat(self) -> None:
-        """Precedence matches the real CLI shape (message first)."""
-        nested = [{'type': 'tool_use', 'name': 'A'}]
-        flat = [{'type': 'tool_use', 'name': 'B'}]
-        assert _content_blocks({'message': {'content': nested}, 'content': flat}) is nested
-
-    def test_result_text_extraction_shares_the_seam(self) -> None:
-        """``_iter_result_texts`` reads both nestings through the same helper."""
-        block = {'type': 'tool_result', 'content': 'hello'}
-        assert list(_iter_result_texts({'message': {'content': [block]}})) == ['hello']
-        assert list(_iter_result_texts({'content': [block]})) == ['hello']
-        assert list(_iter_result_texts({'content': 'not-a-list'})) == []

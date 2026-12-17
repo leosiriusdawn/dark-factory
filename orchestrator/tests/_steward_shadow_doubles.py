@@ -37,7 +37,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.steward_shadow import StewardL0Outcome, StewardL0Run
 from orchestrator.mcp.escalation_recorder import SERVER_NAME, mark_served, record_call
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_eval import RunEnd
+from orchestrator.shadow_run_contract import RunEnd
 from orchestrator.shadow_steward import StewardCellResult
 from orchestrator.shadow_types import (
     CostBasis,

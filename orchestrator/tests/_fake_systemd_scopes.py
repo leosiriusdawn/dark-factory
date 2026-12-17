@@ -23,6 +23,7 @@ widens the merge-time verify to the whole owning-package suite.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import select
 import shlex
@@ -155,9 +156,43 @@ def fresh_unit() -> str:
     return verify_scope_unit_name(FAKE_SCOPE_TAG, uuid.uuid4().hex[:12])
 
 
-def orphan_command(pidfile: Path) -> str:
-    """A ``sleep 300`` that escapes its spawner's /proc tree but stays in the scope's group."""
-    return f'( sleep 300 >/dev/null 2>&1 & echo $! > {shlex.quote(str(pidfile))} )'
+def orphan_command(pidfile: Path, *, spawner_gate: Path | None = None) -> str:
+    """A ``sleep 300`` that escapes its spawner's /proc tree but stays in the scope's group.
+
+    With *spawner_gate*, a fifo, the spawner exits, and so lets the orphan escape,
+    only once something opens that fifo for writing.
+    """
+    gate = f'; : < {shlex.quote(str(spawner_gate))}' if spawner_gate is not None else ''
+    return f'( sleep 300 >/dev/null 2>&1 & echo $! > {shlex.quote(str(pidfile))}{gate} )'
+
+
+def spawner_gate_release(gate: Path) -> Callable[[], bool]:
+    """A wait predicate releasing the spawner blocked on *gate* (see orphan_command).
+
+    It opens the fifo for writing and answers False only while no reader holds it,
+    then True from the releasing call onward, so a wait that re-checks its
+    predicate (_verify_task_cli.py::wait_for_child) still sees it released.
+    """
+    released = False
+
+    def release() -> bool:
+        nonlocal released
+        released = released or _try_open_for_writing(gate)
+        return released
+
+    return release
+
+
+def _try_open_for_writing(fifo: Path) -> bool:
+    """Open and close *fifo* for writing; False only when no reader holds it (ENXIO)."""
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno != errno.ENXIO:
+            raise
+        return False
+    os.close(fd)
+    return True
 
 
 def launch_scope(unit: str, command: str) -> None:

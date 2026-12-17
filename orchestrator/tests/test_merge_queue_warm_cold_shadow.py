@@ -17,6 +17,7 @@ from _harness_store_paths import point_harness_stores_at
 from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
+    give_lane_timing_inputs,
     make_placeholder_future,
     pydantic_spec,
     wait_responsive,
@@ -1933,6 +1934,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         config.max_concurrent_tasks = 2
         config.project_root = tmp_path
         point_harness_stores_at(config, tmp_path)
+        give_lane_timing_inputs(config)
         config.git = GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',
@@ -1992,6 +1994,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         config.max_concurrent_tasks = 2
         config.project_root = tmp_path
         point_harness_stores_at(config, tmp_path)
+        give_lane_timing_inputs(config)
         config.git = GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',

@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import yaml
 from _graph_access_fake import FakeGraphAccess
 from qdrant_client.models import Distance, VectorParams
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
@@ -28,7 +27,6 @@ from fused_memory.embedder.width import ContainerFamily
 from fused_memory.embedder.width_guard import EmbedderWidthGuard, UnknownBackoff
 from fused_memory.embedder.width_probes import ProbeOutcome, WidthProbeResult
 from fused_memory.embedder.width_sweep import SweepStatus, WidthSweep
-from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
 
 WIDTH = 768
 ROOTED = 'alpha_proj'
@@ -49,16 +47,15 @@ MISMATCH = WidthProbeResult(ProbeOutcome.MISMATCH, live=1536)
 UNKNOWN = WidthProbeResult(ProbeOutcome.UNKNOWN, cause='TimeoutError: slow')
 
 
-def _project_root(parent: Path, dirname: str, project_id: str) -> Path:
-    root = parent / dirname
+def _project_root(parent: Path, project_id: str) -> Path:
+    root = parent / project_id
     root.mkdir()
-    (root / ORCHESTRATOR_CONFIG_NAME).write_text(yaml.safe_dump({'project_id': project_id}))
     return root
 
 
 @pytest.fixture
 def registry(tmp_path) -> ProjectRegistry:
-    return ProjectRegistry(primary_root=str(_project_root(tmp_path, 'alpha-checkout', ROOTED)))
+    return ProjectRegistry(primary_root=str(_project_root(tmp_path, ROOTED)))
 
 
 @pytest.fixture
@@ -405,8 +402,8 @@ class TestEmbedderIdentityStatus:
 
 class TestLiveRegistryShape:
     def test_a_registry_from_project_root_and_known_roots_round_trips(self, tmp_path, monkeypatch):
-        primary = _project_root(tmp_path, 'primary', ROOTED)
-        extras = [_project_root(tmp_path, f'extra{i}', f'extra_{i}') for i in range(3)]
+        primary = _project_root(tmp_path, ROOTED)
+        extras = [_project_root(tmp_path, f'extra_{i}') for i in range(3)]
         monkeypatch.setenv('PROJECT_ROOT', str(primary))
         monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, ','.join(str(root) for root in extras))
 

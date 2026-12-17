@@ -36,11 +36,10 @@ from orchestrator.shadow_types import ShadowShape
 _FULL_BLOCK = {
     'enabled': True,
     'sample_rate': 0.25,
-    'candidate_sample_rates': {'glm-5.3-endpoint': 0.5},
     'shapes': ['implementer', 'architect-consequence'],
     'candidates': ['glm-5.3-endpoint', 'kimi-endpoint@one-step'],
     'end_to_end_candidates': ['kimi-endpoint@one-step'],
-    'max_concurrent': 2,
+    'control': 'glm-5.3-endpoint',
     'daily_budget_usd': 25.0,
     'settle_deadline_hours': 72.0,
     'failure_streak_pause': 3,
@@ -56,11 +55,10 @@ class TestDefaults:
         cfg = ShadowEvalConfig()
         assert cfg.enabled is False
         assert cfg.sample_rate == 0.0
-        assert cfg.candidate_sample_rates == {}
         assert cfg.shapes == []
         assert cfg.candidates == []
         assert cfg.end_to_end_candidates == []
-        assert cfg.max_concurrent == 1
+        assert cfg.control is None
         assert cfg.daily_budget_usd == 50.0
         assert cfg.settle_deadline_hours == 168.0
         assert cfg.failure_streak_pause == 5
@@ -86,8 +84,6 @@ class TestValidation:
         [
             ({'sample_rate': -0.1}, 'sample_rate'),
             ({'sample_rate': 1.1}, 'sample_rate'),
-            ({'candidates': ['c'], 'candidate_sample_rates': {'c': 1.5}}, 'candidate_sample_rates'),
-            ({'max_concurrent': 0}, 'max_concurrent'),
             ({'daily_budget_usd': -1}, 'daily_budget_usd'),
             ({'settle_deadline_hours': 0}, 'settle_deadline_hours'),
             ({'failure_streak_pause': 0}, 'failure_streak_pause'),
@@ -96,7 +92,8 @@ class TestValidation:
             ({'shapes': ['reviewer']}, 'shapes'),
             ({'candidates': ['']}, 'candidates'),
             ({'candidates': ['c'], 'end_to_end_candidates': ['ghost']}, 'ghost'),
-            ({'candidates': ['c'], 'candidate_sample_rates': {'phantom': 0.5}}, 'phantom'),
+            ({'candidates': ['c'], 'control': 'ghost'}, 'ghost'),
+            ({'control': ''}, 'control'),
             ({'consequence_implementer': ''}, 'consequence_implementer'),
             ({'stuck_active_hours': 0}, 'stuck_active_hours'),
         ],
@@ -111,16 +108,9 @@ class TestValidation:
         assert cfg.shapes == [ShadowShape.IMPLEMENTER]
         assert cfg.shapes[0] is ShadowShape.IMPLEMENTER
 
-
-class TestSampleRateFor:
-    def test_the_override_wins_else_the_block_rate(self):
-        cfg = ShadowEvalConfig(
-            sample_rate=0.1,
-            candidates=['a', 'b'],
-            candidate_sample_rates={'a': 0.9},
-        )
-        assert cfg.sample_rate_for('a') == 0.9
-        assert cfg.sample_rate_for('b') == 0.1
+    def test_a_listed_control_is_accepted(self):
+        cfg = ShadowEvalConfig(candidates=['a', 'b'], control='a')
+        assert cfg.control == 'a'
 
 
 @pytest.mark.parametrize('leaf', list(ShadowEvalConfig.model_fields))
@@ -186,6 +176,34 @@ class TestStuckLimitCoversProduction:
         shortfall = stuck_limit_shortfall(config)
         assert shortfall is not None
         assert 'pkg/orchestrator.yaml:verify_command_timeout_secs=100000' in shortfall
+
+
+class TestRetiredKeys:
+    """The keys the one-draw, no-slot redesign retired are refused by name, not ignored (task 11756)."""
+
+    @pytest.mark.parametrize(
+        'key,value', [('max_concurrent', 2), ('candidate_sample_rates', {})],
+    )
+    def test_a_retired_key_is_refused_naming_it_and_the_prd(self, key, value):
+        with pytest.raises(ValidationError) as excinfo:
+            ShadowEvalConfig.model_validate({key: value})
+
+        message = str(excinfo.value)
+        assert f'shadow_eval.{key}' in message
+        assert 'retired' in message
+        assert 'plans/live-shadow-eval-prd.md' in message
+
+    def test_load_config_refuses_a_project_yaml_still_setting_one(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tmp_path))
+        path = tmp_path / 'dark-factory-orchestrator.yaml'
+        path.write_text(yaml.safe_dump({
+            'project_root': str(tmp_path), 'shadow_eval': {'max_concurrent': 2},
+        }))
+
+        with pytest.raises(ValidationError, match='max_concurrent'):
+            load_config(path)
 
 
 def _write_yaml(tmp_path: Path, block: dict) -> Path:

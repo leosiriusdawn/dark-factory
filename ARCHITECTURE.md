@@ -368,22 +368,25 @@ fire-and-forget follow-up tasks via `submit_task` as they work.
 
 ### 3.3 Scheduler tick
 
-`Scheduler.acquire_next()` runs a **23-phase pipeline** every tick
+`Scheduler.acquire_next()` runs a **28-phase pipeline** every tick
 (`orchestrator/src/orchestrator/scheduler.py`, `_TICK_PHASE_ORDER`):
 
 ```
-backfill_dep_status → backfill_terminal_dep_records → stale_sweep →
-cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
-delivered_check_gate → drain_park_eviction → park_gc → stamp_milestone →
-override_snapshot_gc → compute_priorities → reserve_now → override_diff →
-build_candidates → landed_outbox_gate → already_landed_gate → starvation →
-empty_candidate_gate → psi_gate → select_pins → select_timed_gates →
-select_scored
+backfill_dep_status → unfinished_dep_graph → backfill_terminal_dep_records →
+stale_sweep → cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
+delivered_check_gate → queued_work_reads → drain_park_eviction → park_gc →
+stamp_milestone → override_snapshot_gc → compute_priorities → reserve_now →
+override_diff → build_candidates → landed_outbox_gate → already_landed_gate →
+auto_eval_pair_gate → starvation → empty_candidate_gate → psi_gate →
+select_main_health_fix → select_start_first → select_pins →
+select_timed_gates → select_scored
 ```
 
 The first phase that short-circuits ends the tick early; otherwise
-`select_pins`/`select_timed_gates`/`select_scored` produce the next
-`TaskAssignment`. A deterministic predicate or pure gate whose milestone has
+`select_main_health_fix`/`select_start_first`/`select_pins`/`select_timed_gates`/`select_scored`
+produce the next `TaskAssignment`. The main-health-fix pin is started first,
+then a task whose restored hold waits for a start (a rejoin), ahead of every
+other pin (OPERATIONS.md §"Start-first step"). A deterministic predicate or pure gate whose milestone has
 opened dispatches ahead of the tier-scored candidates
 (`orchestrator/src/orchestrator/timed_gates.py`). A task
 becomes dispatch-eligible only once every dependency gate is satisfied:
@@ -402,9 +405,11 @@ becomes dispatch-eligible only once every dependency gate is satisfied:
 - **Milestones** (`metadata.milestone`) — a `dated` or `delayed` time gate,
   independent of `task_kind`.
 
-Beyond dependency gates, a live-claimant check, a dispatch cooldown, and
-fairness/starvation logic (skip-threshold parking for repeatedly-passed-over
-tasks) all factor into whether a ready task is actually selected. Eligible
+Beyond dependency gates, a live-claimant check, a dispatch cooldown, the
+starvation watchdog (which counts a repeatedly-passed-over top's skips and can
+auto-pin it), and operator pins and `reserve_now` parks all factor into
+whether a ready task is actually selected. No skip count installs a park on
+its own: the skip-earned automatic reservation was retired (task 12326). Eligible
 tasks are scored by
 `score = TIER_BASE[priority] + min(age_alpha·age + cpm_beta·log1p(transitive_dependents), TIER_WIDTH-1)` —
 tier-bucketed so priority dominates, with age and downstream fan-out

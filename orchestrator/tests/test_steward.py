@@ -17,6 +17,7 @@ from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation import archive
 from escalation.queue import EscalationQueue
+from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
 
@@ -34,6 +35,7 @@ from orchestrator.workflow_types import (
     StewardInterrupted,
     StewardReescalatedL1,
     StewardResolved,
+    WorkflowState,
 )
 
 pytestmark = pytest.mark.medium
@@ -1523,6 +1525,67 @@ class TestStewardTimeoutKillRecovery:
             f'expected ended_awaiting_background key PRESENT; got {data!r}'
         )
         assert data['ended_awaiting_background'] is False
+
+    async def _handle_with_cap_retry_result(self, steward, mock_config, result):
+        """Drive ``_handle_escalation`` with ``invoke_with_cap_retry`` stubbed.
+
+        Patching ``invoke_agent`` would run the real cap-retry loop, which
+        re-stamps resumed / sysprompt_sha / cap_hit_resume_session_ids at its
+        exit, so the stub sits one level higher.
+        """
+        mock_config.steward_max_attempts = 2
+        mock_config.timeouts.steward = 900.0
+        esc = _make_escalation(id='esc-42-1')
+        steward.escalation_queue.get.return_value = _make_escalation(
+            id='esc-42-1', status='pending',
+        )
+        steward.event_store = MagicMock()
+        with patch(
+            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        ) as mock_loop:
+            mock_loop.return_value = result
+            await steward._handle_escalation(esc)
+        return steward.event_store.emit
+
+    @staticmethod
+    def _cap_hit_resume_calls(emit_mock):
+        return [
+            c for c in emit_mock.call_args_list
+            if c.args and c.args[0] == EventType.cap_hit_resume
+        ]
+
+    async def test_invocation_end_records_resume_provenance(self, steward, mock_config):
+        """The steward's invocation_end carries the same resume provenance keys
+        as workflow._invoke's (task 3986), so one runs.db query covers both."""
+        emit = await self._handle_with_cap_retry_result(steward, mock_config, AgentResult(
+            success=True, output='done', cost_usd=0.5, session_id='st-1',
+            resumed=True, sysprompt_sha='ef' * 32,
+            permission_denied_tools=('Bash', 'Bash'),
+            cap_hit_resume_session_ids=('st-1',),
+        ))
+
+        data = _sole_invocation_end_data(emit)
+        assert data['resumed'] is True
+        assert data['session_id'] == 'st-1'
+        assert data['sysprompt_sha'] == 'ef' * 32
+        assert data['permission_denials'] == {'Bash': 2}
+
+        calls = self._cap_hit_resume_calls(emit)
+        assert len(calls) == 1, f'expected one cap_hit_resume emit; got {emit.call_args_list!r}'
+        assert calls[0].kwargs['task_id'] == steward.task_id
+        assert calls[0].kwargs['role'] == 'steward'
+        assert calls[0].kwargs['phase'] == WorkflowState.ESCALATED.value
+        assert calls[0].kwargs['data'] == {'role': 'steward', 'session_ids': ['st-1'], 'count': 1}
+
+    async def test_fresh_invocation_emits_no_cap_hit_resume(self, steward, mock_config):
+        emit = await self._handle_with_cap_retry_result(
+            steward, mock_config, AgentResult(success=True, output='done'),
+        )
+
+        assert self._cap_hit_resume_calls(emit) == []
+        data = _sole_invocation_end_data(emit)
+        assert data['resumed'] is False
+        assert data['permission_denials'] == {}
 
     async def test_invocation_end_event_timed_out_true_via_stderr_fallback(
         self, steward, mock_config,

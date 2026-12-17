@@ -68,6 +68,7 @@ from df_access_classes import (
     classify,
 )
 from df_observation_file import (
+    COLLECTION,
     FORMAT,
     ChildAccess,
     ChildObservation,
@@ -97,8 +98,6 @@ TOOL_IDS = (3, 4)
 #: The code objects a window saw, keyed by identity: equal code objects from two files must both stay.
 _Codes = dict[int, CodeType]
 
-#: Where a load happened when no item's protocol was open.
-COLLECTION = 'collection'
 #: Every kind of intercepted call that reaches outside the process's memory: all but a sleep.
 ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset(get_args(interception.Call)) - {interception.Sleep}
 _NOT_A_WORKER = 'master'

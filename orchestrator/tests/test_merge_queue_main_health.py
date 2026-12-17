@@ -38,6 +38,8 @@ from orchestrator.verify_runner import (
 )
 from orchestrator.workflow import _normalize_cause_hint
 
+pytestmark = pytest.mark.medium
+
 MAIN_SHA = 'cafecafe1234567890deadbeef'
 
 COMPILE_ERROR_RESULT = VerifyResult(

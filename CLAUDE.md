@@ -273,6 +273,35 @@ scratch tree. So inspect a checkout you do not own through `git -C` or
 absolute paths rather than `cd`-ing into it. The full rule's single home is
 `orchestrator/src/orchestrator/agents/bash_cwd_guidance.py::DELETED_CWD_GUIDANCE`.
 
+### Probing a model or a data file
+
+A field name or a nesting you have not read is a guess, and a wrong guess costs
+a failed run. Measured forms: `AttributeError: 'DeliveredCheck' object has no
+attribute 'name'`; a `KeyError` on a key that a `LIKE` matched deeper in the
+JSON; `json.loads` on a value that is already a dict. Ask the structure before
+writing the probe.
+
+<!-- model-shape-lookup:begin
+     EXECUTED by tests/scripts/test_describe_shape_convention.py. Degrade it
+     into a hand-written `python -c` probe and that guard goes red. -->
+- **Model shape**: `python scripts/describe_shape.py model shared.capability_manifest:DeliveredCheck`
+<!-- model-shape-lookup:end -->
+
+<!-- data-shape-lookup:begin
+     EXECUTED by tests/scripts/test_describe_shape_convention.py. Degrade it
+     into a hand-written `python -c` probe and that guard goes red. -->
+- **Data shape**: `python scripts/describe_shape.py data <file>`
+<!-- data-shape-lookup:end -->
+
+`model` takes `<module>:<Name>` and imports it, so it needs an interpreter that
+has the workspace installed (the checkout's `.venv/bin/python`, see "Locating
+installed code"). It lists the fields of a pydantic model (with its `extra=`
+policy), dataclass, NamedTuple or TypedDict. `data` needs only the standard
+library. It reads one JSON document, JSONL, or `-` for stdin (so sqlite rows
+can be piped in), and gives each path's value types and `present K/N` for each
+key. `--depth` (default 1) and `--path` drill in, and each elided subtree names
+the `--path` that expands it.
+
 ## Memory Usage
 
 ### When to read memory
@@ -313,7 +342,7 @@ add_memory(content="Task 3127 moved retries into the caller because they hid lat
 Always pass these parameters on write operations:
 - **`project_id`**: `"dark_factory"`
 - **`agent_id`**: descriptive identifier, e.g. `"claude-interactive"`, `"claude-task-7"`, `"reconciliation-stage-1"`
-- **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected.
+- **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected. A task entry may add a `relation` word and a note may declare the files it describes; when to use each is in `/memory` (`.claude/commands/memory.md`).
 
 ## Task Routing
 
@@ -474,9 +503,17 @@ The `project_root` checkout (`/home/leo/src/dark-factory`) is **machine-operated
 — the merge worker, the startup reconciler, and git hooks all act on it
 directly, not just interactive agents.
 
-- For a direct-to-main commit under contention, use `git commit --only <path>`
-  (not a bare `git commit`) so you don't sweep up unrelated staged/dirty state
-  from a concurrent process.
+- **Docs reach main through the merge queue**, from a branch in a worktree,
+  never written in the main checkout: a session lands them with
+  `/merge-queue`, a script with
+  `scripts/_merge_queue_landing.py::land_files`. The queue puts a docs-only
+  request in the docs lane by itself; a caller never asks for it. Config
+  files (`dark-factory-orchestrator.yaml`, `fused-memory/config/config.yaml`)
+  keep their own deploy route. A direct commit to main is for a **red-main
+  fix only**, and the next four bullets are its guidance.
+- A red-main fix commits with `git commit --only <path>` (not a bare
+  `git commit`), hooks running, so it does not sweep up unrelated
+  staged/dirty state from a concurrent process.
 - `pre-commit` runs the merge gate's module checks **only for modules with
   staged `.py` changes**, plus `root:type` for a staged repo-root `.py`
   (`hooks/project-checks` via
@@ -496,11 +533,11 @@ directly, not just interactive agents.
   stdout *and* stderr). The merge worker therefore **stands off** for up to
   `git.merge_park_lock_grace_seconds` (default 300s, matching the pre-commit
   budget above) whenever `project_root` has main checked out and the index
-  lock is held: a docs-direct-commit-on-main now merely *delays* a merge
+  lock is held: a red-main fix committed on main merely *delays* a merge
   instead of halting the queue, and no operator rescue is needed for this
   case. If the grace still expires, that one merge is blocked per-task (see
   `park_lock_contended` in `OPERATIONS.md`) — the queue keeps running.
-- A direct-to-main commit may land while a merge verify is in flight; it
+- A red-main fix committed on main may land while a merge verify is in flight; it
   costs that merge one full re-verify, about what the same change would pay
   going through the merge queue (INV-1 runs the full gate on a docs-only
   merge). However disjoint the files, the re-verify is forced:
@@ -509,7 +546,7 @@ directly, not just interactive agents.
   `merge_verify_breadth: "full"` (a whole-tree gate), and drift the queue did
   not itself land green (commit `fa95988c8e`). A train pays the same price:
   it re-verifies its rebased tip, then lands (task 5070), so a moved main no
-  longer derails a train. Batch direct commits rather than landing a burst:
+  longer derails a train. Batch red-main fixes rather than landing a burst:
   each one restarts the in-flight merge's re-verify, and more than
   `MAX_CAS_RETRIES` (5) in one flight blocks that merge. What the lane must
   never do is jam tasks in a hard-to-notice way; one extra verify is

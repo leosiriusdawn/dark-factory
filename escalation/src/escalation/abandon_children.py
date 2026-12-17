@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 from pydantic import ValidationError
 from shared.cancel_dispositions import (
@@ -19,6 +19,8 @@ from shared.cancel_dispositions import (
     CancelChildrenInvalidReason,
     CancelChildrenRefusalCode,
     CancelChildrenView,
+    CancelReason,
+    CancelReasonKind,
     ChildDispositionVariant,
     ChildKey,
     ChildRelation,
@@ -40,6 +42,7 @@ from escalation.models import Escalation, EvidenceEntry, cascade_resolved_by
 
 __all__ = [
     'ABANDON_ACTION',
+    'ABANDON_REASON_NOTE',
     'AbandonDispositions',
     'Clear',
     'PreflightVerdict',
@@ -47,7 +50,6 @@ __all__ = [
     'TaskCancelArgs',
     'UnverifiedCause',
     'ViewUnavailable',
-    'WouldRefuse',
     'cascade_layers',
     'cascade_task_args',
     'cascade_task_ids',
@@ -160,14 +162,7 @@ class Refused:
     payload: Mapping[str, Any]
 
 
-@dataclass(frozen=True)
-class WouldRefuse:
-    """Observe mode: the abandon proceeds, reporting the refusal enforce would return."""
-
-    payload: Mapping[str, Any]
-
-
-PreflightVerdict = Clear | Refused | WouldRefuse
+PreflightVerdict = Clear | Refused
 
 
 def _refusal(
@@ -282,7 +277,7 @@ def _unknown(
 
 def _undispositioned(
     parent: CancelChildrenView, dispositions: AbandonDispositions, cascade: frozenset[int]
-) -> Refused | WouldRefuse | None:
+) -> Refused | None:
     defaulted_keep = [
         row.key for row in parent.children
         if row.named_superseder and row.key not in dispositions.child_keys
@@ -304,7 +299,7 @@ def _undispositioned(
         external_dependents_checked=parent.external_dependents_checked,
         skill=CANCEL_CHILDREN_SKILL,
     )
-    return Refused(payload) if parent.enforce else WouldRefuse(payload)
+    return Refused(payload)
 
 
 def preflight_verdict(
@@ -316,8 +311,7 @@ def preflight_verdict(
 ) -> PreflightVerdict:
     """Whether the gate would refuse the abandon's cancels: one verdict, first refusal wins.
 
-    cascade is every task the abandon cancels, head included; each must have a view. Only
-    undispositioned follows the view's enforce flag, as it does at the gate.
+    cascade is every task the abandon cancels, head included; each must have a view.
     """
     read: dict[int, CancelChildrenView] = {}
     for task in sorted(cascade):
@@ -345,9 +339,14 @@ def preflight_verdict(
     return Clear()
 
 
+ABANDON_REASON_NOTE: Final = 'abandoned through resolve_issue(action=abandon)'
+
+
 @dataclass(frozen=True)
 class TaskCancelArgs:
-    """The cancel-with-children arguments of one task's cancel; an empty field sends nothing."""
+    """The cancel-with-children arguments of one task's cancel; an empty field sends nothing.
+    The cancel's own reason is always sent: superseded_by when there are superseders, else
+    moot (docs/task-authoring.md §9)."""
 
     children: dict[str, dict[str, Any]] | None = None
     superseded_by: list[int] | None = None
@@ -360,7 +359,13 @@ class TaskCancelArgs:
             'superseded_by': self.superseded_by,
             'co_cancelled': self.co_cancelled,
         }
-        return {name: value for name, value in fields.items() if value}
+        sent = {name: value for name, value in fields.items() if value}
+        return {**sent, 'cancel_reason': self._reason().model_dump(mode='json', exclude_defaults=True)}
+
+    def _reason(self) -> CancelReason:
+        if self.superseded_by:
+            return CancelReason(kind=CancelReasonKind.SUPERSEDED_BY)
+        return CancelReason(kind=CancelReasonKind.MOOT, note=ABANDON_REASON_NOTE)
 
     @classmethod
     def from_record(cls, escalation: Escalation) -> TaskCancelArgs:

@@ -16,6 +16,12 @@ from typing import Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
 
+from fused_memory.backends.landed_files_index import (
+    LandedFilesQuery,
+    LandedFilesResult,
+    Landing,
+    MergedCompletion,
+)
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
@@ -127,6 +133,18 @@ class TaskBackendProtocol(Protocol):
         """Status, title, dependencies and done provenance of *ids*; see plans/live-task-facts-at-recall-prd.md C1."""
         ...
 
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """Tasks whose merges landed on *query*'s paths, ranked; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
+
+    async def unindexed_merged_completions(
+        self, project_root: str,
+    ) -> list[MergedCompletion]:
+        """Merged done tasks whose completion's landing is not recorded; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
+
     async def get_statuses(
         self,
         project_root: str,
@@ -169,6 +187,10 @@ class TaskBackendProtocol(Protocol):
         ...
 
     # ── Mutations ──────────────────────────────────────────────────────
+
+    async def record_landed_files(self, project_root: str, landing: Landing) -> int:
+        """Record *landing* and its paths (a landing with no path is still recorded), returning the path rows new to the index; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
 
     async def set_task_status(
         self,

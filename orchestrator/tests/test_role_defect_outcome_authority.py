@@ -1,7 +1,8 @@
-"""Which dispatched roles' ``allowed_tools`` grant the two defect-record tools.
+"""Which dispatched roles' tool lists grant or deny the two defect-record tools.
 
-No role grants ``record_defect_outcome``; ``declare_defect`` is granted to
-exactly the roles that declare a defect off the planning path.
+No role in ``ROLES`` grants ``record_defect_outcome`` and every one denies it;
+``declare_defect`` is granted to exactly the roles that declare a defect off
+the planning path.
 
 Authority over a defect's proof and ruling is by tool exposure
 (``plans/defect-tests-prd.md`` decision 7): fused-memory has no authenticated
@@ -18,9 +19,11 @@ form, so the guard over ``ROLES`` is not vacuous.
 DEBUGGER, STEWARD and SIMPLE_TASK (leaf ε). ARCHITECT declares through the plan
 instead, and reviewers, judges and the merger never declare.
 
-This pins the grant half only. ``allowed_tools`` is a permission allow list,
-so a session that mounts fused-memory can still reach the tool; denying it
-takes a ``disallowed_tools`` entry, which no role carries yet.
+``allowed_tools`` is a permission allow list, so the denial is a
+``disallowed_tools`` entry on every role in ``ROLES``
+(``orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE``),
+which removes the tool from a claude-backend session (the codex backend drops
+MCP deny specs); the deny test pins it.
 """
 
 from fnmatch import fnmatchcase
@@ -28,9 +31,12 @@ from fnmatch import fnmatchcase
 import pytest
 
 from orchestrator.agents.roles import ROLES
-from orchestrator.defect_record_writes import DECLARE_DEFECT_TOOL
+from orchestrator.defect_record_writes import (
+    DECLARE_DEFECT_TOOL,
+    RECORD_DEFECT_OUTCOME_TOOL,
+)
 
-RECORD_DEFECT_OUTCOME = 'mcp__fused-memory__record_defect_outcome'
+RECORD_DEFECT_OUTCOME = 'mcp__fused-memory__' + RECORD_DEFECT_OUTCOME_TOOL
 DECLARE_DEFECT = 'mcp__fused-memory__' + DECLARE_DEFECT_TOOL
 
 #: The roles that declare defects, closures and retirements off the planning path.
@@ -87,6 +93,22 @@ def test_no_role_grants_record_defect_outcome() -> None:
         f'scripts/prove_defect.py and client-feed file-defects (client-feed/src/client_feed/filer.py), '
         f'but these (role, allowed_tools entry) pairs grant it: '
         f'{grants}'
+    )
+
+
+def test_every_role_denies_record_defect_outcome() -> None:
+    assert ROLES
+    undenied = sorted(
+        name for name, role in ROLES.items()
+        if RECORD_DEFECT_OUTCOME not in role.disallowed_tools
+    )
+    assert not undenied, (
+        f'{RECORD_DEFECT_OUTCOME} is reserved for the orchestrator workflow, '
+        f'scripts/prove_defect.py and client-feed file-defects '
+        f'(plans/defect-tests-prd.md decision 7), but these roles do not carry it '
+        f'in disallowed_tools: {undenied}. allowed_tools is a permission allow '
+        f'list; under bypassPermissions only a disallowed_tools entry removes an '
+        f'MCP tool from the session.'
     )
 
 

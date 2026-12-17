@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 from test_liveness_boundary_gate import _write_transcript
 
-from shared.cli_invoke import (
+from shared.transcript import (
     TranscriptEvidence,
     count_transcript_turns,
     transcript_evidence,

@@ -1,0 +1,30 @@
+{
+  "task_id": "4839",
+  "reason": "Fixes a regression the step-2 commit of task 4839 introduced: the journal record of a request_id is now owned by the Future admitted under it most recently (an ownership check in _settle_admitted), so a recovered request whose crashed worker never settled the original Future is still removed at its terminal; MergeIntake._reclaim_journal_record re-admits the live request before a coalesced twin is resolved, so the twin cannot remove the live original's record.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 69,
+      "current": 71
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py",
+      "baseline": 99,
+      "current": 100
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py::MergeQueueStore::_settle_admitted",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5812,
+      "current": 5815
+    }
+  ]
+}
