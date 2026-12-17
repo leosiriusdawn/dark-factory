@@ -18,7 +18,7 @@ import re
 import shutil
 import weakref
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -32,7 +32,14 @@ from _stage1_figures_fixtures import (
     plain_pass_at,
     write_merge_verifies,
 )
-from _stage1_report_fixtures import PassSpec, memo_beside, observed_load, observed_test, path_access
+from _stage1_report_fixtures import (
+    PassSpec,
+    budget_spent_after,
+    memo_beside,
+    observed_load,
+    observed_test,
+    path_access,
+)
 from df_access_classes import Row
 from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
 
@@ -209,14 +216,14 @@ class Scene:
     def commit(self, name: str) -> str:
         return self.repo.commit_on_main({f'docs/{name}.txt': f'{name}\n'}, name)
 
-    def advance(self, limits: KeyingLimits) -> KeyingRun:
+    def advance(self, limits: KeyingLimits, budget: RunBudget | None = None) -> KeyingRun:
         return advance(
             self.store.passes(), self.runs_db, self.repo.lane, self.repo.checkout, GitCli(self.repo.checkout), limits,
-            now=NOW, main_ref=self.main_ref,
+            now=NOW, main_ref=self.main_ref, budget=budget or RunBudget.unbounded(),
         )
 
-    def progress(self, limits: KeyingLimits) -> KeyingProgress:
-        found = self.advance(limits)
+    def progress(self, limits: KeyingLimits, budget: RunBudget | None = None) -> KeyingProgress:
+        found = self.advance(limits, budget)
         assert isinstance(found, KeyingProgress), found
         return found
 
@@ -326,6 +333,52 @@ class TestBoundedRuns:
 
         assert isinstance(progress.events, MergeVerifies)
         assert [verify.merge_sha for verify in progress.events.verifies] == [two.a, two.b, two.c]
+
+    def test_a_spent_budget_keys_no_unit_computes_no_landing_and_says_why(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        budget = budget_spent_after(0)
+
+        stopped = two.scene.progress(_limits(), budget)
+
+        assert two.scene.keyed() == set()
+        assert two.scene.stamps() == {}
+        assert (stopped.units_keyed, stopped.landings_computed) == (0, 0)
+        assert stopped.stopped == budget.ran_out('every due unit and landing was done')
+        unbounded = two.scene.progress(_limits())
+        assert (stopped.units_remaining, stopped.landings_remaining) == (
+            unbounded.units_keyed, unbounded.landings_computed,
+        )
+
+    def test_a_unit_cut_part_way_through_its_sample_read_stores_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        run_dir = observed_pass_at(scene.store, PassSpec(observations={
+            MODULE: [observed_test(NODE_T, functions=[TEST_T, F])],
+            'beta': [observed_test('tests/test_b.py::test_b')],
+        }), h0, T0)
+        write_merge_verifies(scene.runs_db, [])
+        modules_read: list[str] = []
+        real = keying_run.read_run
+
+        def watched(stored: StoredPass, run: PassRun, module: str) -> tuple[ObservationFile, ...] | str:
+            modules_read.append(module)
+            return real(stored, run, module)
+
+        monkeypatch.setattr(keying_run, 'read_run', watched)
+        progress = scene.progress(_limits(), budget_spent_after(2))
+
+        assert modules_read == [MODULE]
+        assert (progress.units_keyed, progress.units_remaining) == (0, 1)
+        assert scene.keyed() == set()
+        assert not record_path(scene.repo.checkout, run_dir).exists()
+
+    def test_a_run_with_time_left_says_nothing_stopped_it_though_units_remain(self, tmp_path: Path) -> None:
+        progress = _two_passes(tmp_path).scene.progress(_limits(units=2))
+
+        assert progress.units_remaining > 0
+        assert progress.stopped is None
 
 
 @pytest.mark.medium
@@ -1400,6 +1453,16 @@ class TestFigureLines:
         assert _carries(body, f'landings remaining: {progress.landings_remaining}')
         assert _carries(body, 'could not be read')
         assert _carries(body, NOT_IN_REPO)
+
+    def test_the_keying_block_says_why_keying_stopped_only_when_it_did(self, tmp_path: Path) -> None:
+        figures = _figures(_two_passes(tmp_path).scene)
+        progress = figures.progress
+        assert isinstance(progress, KeyingProgress)
+        reason = budget_spent_after(0).ran_out('every due unit and landing was done')
+        stopped = replace(figures, progress=replace(progress, stopped=reason))
+
+        assert not _carries(_sections(list(figure_lines(figures)))[KEYING_HEADING], 'keying stopped')
+        assert _carries(_sections(list(figure_lines(stopped)))[KEYING_HEADING], f'keying stopped: {reason}')
 
     def test_the_limits_block_states_each_limit(self, tmp_path: Path) -> None:
         figures = _figures(_two_passes(tmp_path).scene)
