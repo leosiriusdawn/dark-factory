@@ -261,6 +261,14 @@ class TwoPasses:
     h1: str
     c: str
 
+    @property
+    def every_pair(self) -> set[tuple[str, str]]:
+        """Every (pass directory, commit) a run that keys every due unit leaves keyed."""
+        return {
+            (self.p1.name, self.h0), (self.p1.name, self.a), (self.p1.name, self.b), (self.p1.name, self.h1),
+            (self.p2.name, self.h1), (self.p2.name, self.c),
+        }
+
 
 def _two_passes(tmp_path: Path, *, extra_verifies: Sequence[MergeVerifyRow] = ()) -> TwoPasses:
     scene = Scene.create(tmp_path)
@@ -300,10 +308,7 @@ class TestBoundedRuns:
             seen = now_held
 
         assert [len(batch) for batch in added] == [2, 2, 2]
-        assert seen == {
-            (two.p1.name, two.h0), (two.p1.name, two.a), (two.p1.name, two.b), (two.p1.name, two.h1),
-            (two.p2.name, two.h1), (two.p2.name, two.c),
-        }
+        assert seen == two.every_pair
 
     def test_once_none_remain_a_run_keys_none_and_rewrites_no_record(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
@@ -380,6 +385,26 @@ class TestBoundedRuns:
 
         assert progress.units_remaining > 0
         assert progress.stopped is None
+
+    def test_a_run_with_time_left_says_nothing_stopped_it_though_its_landing_limit_left_landings(
+        self, tmp_path: Path,
+    ) -> None:
+        progress = _two_passes(tmp_path).scene.progress(_limits(landings=1))
+
+        assert (progress.units_remaining, progress.landings_computed) == (0, 1)
+        assert progress.landings_remaining > 0
+        assert progress.stopped is None
+
+    def test_a_budget_spent_once_every_unit_is_keyed_computes_no_landing_and_says_why(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        budget = budget_spent_once(lambda: two.scene.keyed() == two.every_pair)
+
+        progress = two.scene.progress(_limits(), budget)
+
+        assert two.scene.keyed() == two.every_pair
+        assert (progress.units_remaining, progress.landings_computed) == (0, 0)
+        assert progress.landings_remaining > 0
+        assert progress.stopped == budget.ran_out('every due unit and landing was done')
 
 
 @pytest.mark.medium
