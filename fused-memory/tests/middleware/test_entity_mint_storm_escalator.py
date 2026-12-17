@@ -199,16 +199,17 @@ def test_every_mint_recording_method_journals_a_counted_operation():
             continue
         if node.name == '_record_entity_mint':
             continue
-        attrs = [
-            n for n in ast.walk(node)
+        calls = [
+            (n.func.attr, n.args) for n in ast.walk(node)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
         ]
-        if not any(c.func.attr == '_record_entity_mint' for c in attrs):
+        if not any(attr == '_record_entity_mint' for attr, _ in calls):
             continue
         recorders[node.name] = {
-            c.args[0].value for c in attrs
-            if c.func.attr == '_journaled_op' and c.args
-            and isinstance(c.args[0], ast.Constant)
+            args[0].value for attr, args in calls
+            if attr == '_journaled_op' and args
+            and isinstance(args[0], ast.Constant)
+            and isinstance(args[0].value, str)
         }
 
     assert set(recorders) == {'ensure_entity_node', 'split_entity'}, recorders
