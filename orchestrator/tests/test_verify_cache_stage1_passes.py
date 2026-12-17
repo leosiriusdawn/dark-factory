@@ -17,7 +17,7 @@ from _stage1_report_fixtures import (
     Flags,
     PassSpec,
     audit_pass,
-    budget_spent_after,
+    budget_spent_once,
     fixture_phase,
     header,
     memo_beside,
@@ -25,6 +25,7 @@ from _stage1_report_fixtures import (
     observed_pass,
     observed_test,
     path_access,
+    spent_budget,
     write_observations,
 )
 from df_access_classes import PathAccess, Row
@@ -485,7 +486,7 @@ class TestBudget:
         self, store: ObservationStore,
     ) -> None:
         run_dir = observed_pass(store, _one_test_pass())
-        budget = budget_spent_after(0)
+        budget = spent_budget()
         delivered: list[ModuleObservations] = []
         failure = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
         assert isinstance(failure, ReadFailure), failure
@@ -499,8 +500,8 @@ class TestBudget:
         self, store: ObservationStore,
     ) -> None:
         run_dir = observed_pass(store, _one_test_pass())
-        budget = budget_spent_after(1)
         delivered: list[ModuleObservations] = []
+        budget = budget_spent_once(lambda: bool(delivered))
         failure = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
         assert isinstance(failure, ReadFailure), failure
         assert [module.module for module in delivered] == ['alpha']
@@ -517,8 +518,8 @@ class TestBudget:
         tables = _one_test_pass(started_at=STARTED + timedelta(hours=1))
         observed_pass(store, tables)
         tables_modules = len(tables.observations)
-        budget = budget_spent_after(tables_modules)
         delivered: list[ModuleObservations] = []
+        budget = budget_spent_once(lambda: len(delivered) == tables_modules)
         read = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
         assert isinstance(read, ReadPasses), read
         assert len(delivered) == tables_modules
@@ -583,8 +584,9 @@ class TestMemo:
         _flagging_pass(store, 0, 4.0)
         tables = _tables_pass(store, 1)
         _read(store)
-        budget = budget_spent_after(len(tables.observations))
-        read = read_store(store, _drop, memo=memo, budget=budget)
+        delivered: list[ModuleObservations] = []
+        budget = budget_spent_once(lambda: len(delivered) == len(tables.observations))
+        read = read_store(store, delivered.append, memo=memo, budget=budget)
         assert isinstance(read, ReadPasses), read
         assert read.flagged_seconds == {MEMOISED: 4.0}
         assert read.unknown_seconds == ()

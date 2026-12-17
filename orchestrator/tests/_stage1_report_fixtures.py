@@ -7,10 +7,9 @@ says whether it holds the home switch, is built through git. Imports no test mod
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from itertools import count
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -232,14 +231,23 @@ def commit_home_switch_guard(repo: Path) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
-def budget_spent_after(checks: int) -> RunBudget:
-    """A budget whose first *checks* clock readings fall one second before its deadline and every later one on it."""
-    readings = count()
+def budget_spent_once(event: Callable[[], bool]) -> RunBudget:
+    """A budget whose clock reads one second before its deadline until a reading finds *event()* true, and its
+    deadline at that reading and every later one. A test ties the cut to what the run has done, such as a module
+    delivered, never to how many times the run checks its budget."""
+    happened = False
 
     def clock() -> datetime:
-        return BUDGET_DEADLINE - timedelta(seconds=1) if next(readings) < checks else BUDGET_DEADLINE
+        nonlocal happened
+        happened = happened or event()
+        return BUDGET_DEADLINE if happened else BUDGET_DEADLINE - timedelta(seconds=1)
 
     return RunBudget(BUDGET_DEADLINE, clock)
+
+
+def spent_budget() -> RunBudget:
+    """A budget already spent at its first check."""
+    return budget_spent_once(lambda: True)
 
 
 def memo_beside(store: ObservationStore) -> FlaggedSecondsMemo:

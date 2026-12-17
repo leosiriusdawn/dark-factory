@@ -37,7 +37,6 @@ from _stage1_report_fixtures import (
     STARTED,
     Flags,
     PassSpec,
-    budget_spent_after,
     child,
     child_read,
     commit_home_switch_guard,
@@ -46,6 +45,7 @@ from _stage1_report_fixtures import (
     observed_pass,
     observed_test,
     path_access,
+    spent_budget,
 )
 from click.testing import CliRunner, Result
 from df_access_classes import Row
@@ -364,7 +364,7 @@ class TestStates:
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
         observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
-        budget = budget_spent_after(0)
+        budget = spent_budget()
         status = await run_report(_inputs(layout, server_url, budget=budget))
         lines = capsys.readouterr().out.splitlines()
         assert status == EXIT_COULD_NOT_READ

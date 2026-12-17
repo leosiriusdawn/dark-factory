@@ -34,11 +34,12 @@ from _stage1_figures_fixtures import (
 )
 from _stage1_report_fixtures import (
     PassSpec,
-    budget_spent_after,
+    budget_spent_once,
     memo_beside,
     observed_load,
     observed_test,
     path_access,
+    spent_budget,
 )
 from df_access_classes import Row
 from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
@@ -336,7 +337,7 @@ class TestBoundedRuns:
 
     def test_a_spent_budget_keys_no_unit_computes_no_landing_and_says_why(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
-        budget = budget_spent_after(0)
+        budget = spent_budget()
 
         stopped = two.scene.progress(_limits(), budget)
 
@@ -367,7 +368,7 @@ class TestBoundedRuns:
             return real(stored, run, module)
 
         monkeypatch.setattr(keying_run, 'read_run', watched)
-        progress = scene.progress(_limits(), budget_spent_after(2))
+        progress = scene.progress(_limits(), budget_spent_once(lambda: bool(modules_read)))
 
         assert modules_read == [MODULE]
         assert (progress.units_keyed, progress.units_remaining) == (0, 1)
@@ -1458,7 +1459,7 @@ class TestFigureLines:
         figures = _figures(_two_passes(tmp_path).scene)
         progress = figures.progress
         assert isinstance(progress, KeyingProgress)
-        reason = budget_spent_after(0).ran_out('every due unit and landing was done')
+        reason = spent_budget().ran_out('every due unit and landing was done')
         stopped = replace(figures, progress=replace(progress, stopped=reason))
 
         assert not _carries(_sections(list(figure_lines(figures)))[KEYING_HEADING], 'keying stopped')

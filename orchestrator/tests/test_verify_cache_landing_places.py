@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from _scene_git import commit
 from _stage1_figures_fixtures import FixtureRepo
-from _stage1_report_fixtures import budget_spent_after
+from _stage1_report_fixtures import budget_spent_once, spent_budget
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.graph_parts import MemoizedParts, PartStore
@@ -47,6 +49,27 @@ def repo(tmp_path: Path) -> FixtureRepo:
 
 def _parts(tmp_path: Path) -> MemoizedParts:
     return MemoizedParts(PartStore(tmp_path / 'parts.db'))
+
+
+@dataclass
+class _DiffWatchingGit:
+    """*cli*'s landing reads, noting the commit of each landing it is asked to diff."""
+
+    cli: GitCli
+    diffed: list[str] = field(default_factory=list)
+
+    def first_parent(self, commit: str, limit: int) -> tuple[str, ...] | None:
+        return self.cli.first_parent(commit, limit)
+
+    def changed_paths(self, a: str, b: str) -> frozenset[str] | None:
+        self.diffed.append(b)
+        return self.cli.changed_paths(a, b)
+
+    def tree_entries(self, commit: str) -> Mapping[str, str] | None:
+        return self.cli.tree_entries(commit)
+
+    def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None:
+        return self.cli.blobs(ids)
 
 
 class TestLandings:
@@ -235,7 +258,7 @@ class TestAdvance:
         main = tmp_path / 'main'
 
         found = advance_landings(
-            GitCli(repo.checkout), _parts(tmp_path), main, base, two, limit=5, now=NOW, budget=budget_spent_after(0),
+            GitCli(repo.checkout), _parts(tmp_path), main, base, two, limit=5, now=NOW, budget=spent_budget(),
         )
 
         assert (found.computed, found.remaining) == (0, 2)
@@ -248,9 +271,11 @@ class TestAdvance:
         one = repo.commit_on_main({'a.txt': '1'}, 'one')
         two = repo.commit_on_main({'a.txt': '2'}, 'two')
         main = tmp_path / 'main'
+        watched = _DiffWatchingGit(GitCli(repo.checkout))
 
         found = advance_landings(
-            GitCli(repo.checkout), _parts(tmp_path), main, base, two, limit=5, now=NOW, budget=budget_spent_after(1),
+            watched, _parts(tmp_path), main, base, two, limit=5, now=NOW,
+            budget=budget_spent_once(lambda: bool(watched.diffed)),
         )
 
         assert (found.computed, found.remaining) == (1, 1)
