@@ -58,14 +58,13 @@ def acting_records(head: Escalation, candidates: Sequence[Escalation]) -> list[E
 def ruled_task_ids(
     disposition: str, head: Escalation, candidates: Sequence[Escalation],
 ) -> list[str]:
-    """The distinct store tasks a teardown *disposition* ruled on *head* acts on, in record order."""
-    if not is_sentinel_subject(head.task_id):
-        return [head.task_id]
-    seen: dict[str, None] = {}
-    for record in acting_records(head, candidates):
-        if (task := ruling_target(record, disposition)) is not None:
-            seen.setdefault(task)
-    return list(seen)
+    """The distinct store tasks a teardown *disposition* ruled on *head* acts on: the head's own first, then each pending member's.
+
+    Those are the records ``orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved`` tears down.
+    """
+    records = [head, *(r for r in candidates if r.id != head.id)]
+    targets = (ruling_target(record, disposition) for record in records)
+    return list(dict.fromkeys(task for task in targets if task is not None))
 
 
 def sentinel_ruling_refusal(

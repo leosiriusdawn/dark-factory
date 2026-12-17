@@ -2768,7 +2768,10 @@ def create_server(
         the action leads to a *next dispatch* (``resume`` / ``restart``), the
         resolver best-effort pre-increments the task's
         ``metadata.routing.routing_tier`` via
-        ``harness.pre_increment_routing_tier(rec.task_id)``, so that the next
+        ``harness.pre_increment_routing_tier``: resume bumps ``rec.task_id``;
+        restart bumps each task in
+        ``escalation/src/escalation/ruling_target.py::ruled_task_ids``, so an
+        L2 restart bumps every member's task. Each bumped task's next
         dispatch routes its executor one ladder rung stronger (the
         ``retry-tier-up`` policy rule fires at ``routing_tier >= 1``). It is a
         soft telemetry hint: the write is delegated to the harness (which owns
@@ -3220,9 +3223,10 @@ def create_server(
         # dismiss actions (abandon/close_only) fall through this guard (no
         # next dispatch to consume the bump).
         #
-        # A restart bumps the tasks it acted on (task 14098): on a sentinel-subject
-        # record those are its targets, never the sentinel id. Resume keeps the
-        # record's own id; its sentinel fall-through is task 5501's.
+        # A restart bumps every task it acts on (task 14098): the record's own
+        # task, each pending member's, and a sentinel record's target, never a
+        # sentinel id. Resume keeps rec.task_id; its sentinel fall-through is
+        # task 5501's.
         if escalate_model and action in ('resume', 'restart') and harness is not None:
             bump = getattr(harness, 'pre_increment_routing_tier', None)
             if callable(bump):
