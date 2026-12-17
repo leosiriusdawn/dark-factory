@@ -24,8 +24,11 @@ from fused_memory.backends.task_projection import parse_task_projection
 from fused_memory.backends.task_rows_sql import (
     SQLITE_INTEGER_MAX,
     TASK_COLUMNS,
+    InvalidTaskOrder,
+    TaskOrder,
     TaskWindow,
     metadata_object_doc,
+    parse_task_order,
     task_rows_query,
 )
 from fused_memory.config.schema import TaskmasterConfig
@@ -84,13 +87,17 @@ def _put(
     created_at: str | None = None,
     created_at_source: str | None = None,
     tag: str = 'master',
+    updated_at: str = '2026-12-05T00:00:00Z',
 ) -> None:
     with contextlib.closing(sqlite3.connect(tasks_db(root))) as conn, conn:
         conn.execute(
             'INSERT INTO tasks (tag, id, title, status, metadata, updated_at,'
             ' created_at, created_at_source)'
-            " VALUES (?, ?, ?, ?, ?, '2026-12-05T00:00:00Z', ?, ?)",
-            (tag, task_id, f'task {task_id}', status, metadata, created_at, created_at_source),
+            ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                tag, task_id, f'task {task_id}', status, metadata, updated_at,
+                created_at, created_at_source,
+            ),
         )
 
 
@@ -347,3 +354,82 @@ def test_the_largest_window_binds(root):
 def test_an_empty_statuses_list_is_rejected():
     with pytest.raises(ValueError, match='statuses'):
         task_rows_query(tag='master', statuses=[], projection=None, window=None)
+
+
+# ── (i) ordering ──────────────────────────────────────────────────────
+
+
+def test_parse_task_order_maps_the_wire_values_to_members():
+    assert parse_task_order(None) is TaskOrder.ID
+    assert parse_task_order('id') is TaskOrder.ID
+    assert parse_task_order('updated_at_desc') is TaskOrder.UPDATED_AT_DESC
+
+
+@pytest.mark.parametrize('value', ['updatedAt', 'ID', 'updated_at', '', 5, ['id']])
+def test_parse_task_order_rejects_anything_else_naming_it_and_the_allowed_values(value):
+    with pytest.raises(InvalidTaskOrder) as caught:
+        parse_task_order(value)
+
+    assert isinstance(caught.value, ValueError)
+    assert repr(value) in str(caught.value)
+    for member in TaskOrder:
+        assert member.value in str(caught.value)
+    assert caught.value.value == value
+    assert caught.value.allowed == tuple(member.value for member in TaskOrder)
+
+
+# id -> (updated_at, status); 2 and 5 share a timestamp.
+_RECENCY_SEED = {
+    1: ('2026-12-03T00:00:00.000Z', 'done'),
+    2: ('2026-12-09T00:00:00.000Z', 'pending'),
+    3: ('2026-12-01T00:00:00.000Z', 'done'),
+    4: ('2026-12-11T00:00:00.000Z', 'done'),
+    5: ('2026-12-09T00:00:00.000Z', 'done'),
+    6: ('2026-12-05T00:00:00.000Z', 'pending'),
+}
+_RECENCY_ORDER = [4, 5, 2, 6, 1, 3]
+
+
+def _seed_recency(root: str) -> None:
+    for task_id, (updated_at, status) in _RECENCY_SEED.items():
+        _put(root, task_id, status=status, updated_at=updated_at)
+    _put(root, 7, status='done', updated_at='2026-12-31T00:00:00.000Z', tag='other')
+
+
+def test_recency_order_is_updated_at_descending_with_ties_by_descending_id(root):
+    _seed_recency(root)
+
+    everything = _run(root, order=TaskOrder.UPDATED_AT_DESC)
+    done = _run(root, order=TaskOrder.UPDATED_AT_DESC, statuses=['done'])
+
+    assert [row['id'] for row in everything] == _RECENCY_ORDER
+    assert [row['id'] for row in done] == [
+        task_id for task_id in _RECENCY_ORDER if _RECENCY_SEED[task_id][1] == 'done'
+    ]
+
+
+@pytest.mark.parametrize(('limit', 'offset'), [(1, 0), (2, 1), (3, 3), (10, 0)])
+def test_a_recency_window_is_the_slice_of_the_recency_ordered_population(root, limit, offset):
+    _seed_recency(root)
+    population = [
+        row['id'] for row in _run(root, order=TaskOrder.UPDATED_AT_DESC, statuses=['done'])
+    ]
+
+    rows = _run(
+        root, order=TaskOrder.UPDATED_AT_DESC, statuses=['done'],
+        window=TaskWindow(limit=limit, offset=offset),
+    )
+
+    assert [row['id'] for row in rows] == population[offset:offset + limit]
+    assert {row['total'] for row in rows} == {len(population)}
+
+
+def test_a_recency_window_past_the_end_yields_one_total_row_with_null_id(root):
+    _seed_recency(root)
+
+    row = _only(_run(
+        root, order=TaskOrder.UPDATED_AT_DESC, window=TaskWindow(limit=5, offset=6),
+    ))
+
+    assert row['id'] is None
+    assert row['total'] == 6
