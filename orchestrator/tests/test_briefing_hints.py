@@ -198,3 +198,71 @@ class TestTaskScopedDispatchFiresHints:
         assert _label(_HINTS[1]) in context
         assert 'SECOND HINT FACT' in context
         assert _label(_HINTS[0]) not in context
+
+
+_PLAN = {
+    'task_id': _TASK_ID,
+    'title': 'Deliver memory hints to dispatched agents',
+    'files': ['orchestrator/src/orchestrator/agents/memory_recall.py'],
+    'steps': [],
+}
+"""plan.json carries no hints: the workflow relays them as a builder keyword."""
+
+_RELAYED = _HINTS[:2]
+
+
+async def _implementer(briefing: BriefingAssembler, **kwargs: Any) -> str:
+    return await briefing.build_implementer_prompt(_PLAN, task_id=_TASK_ID, **kwargs)
+
+
+async def _debugger(briefing: BriefingAssembler, **kwargs: Any) -> str:
+    return await briefing.build_debugger_prompt('FAILED test_x', _PLAN, task_id=_TASK_ID, **kwargs)
+
+
+_PLAN_SCOPED = [
+    pytest.param(_implementer, 'implementer', id='implementer'),
+    pytest.param(_debugger, 'debugger', id='debugger'),
+]
+
+
+@pytest.mark.asyncio
+class TestPlanScopedDispatchFiresRelayedHints:
+    """A plan-scoped builder never sees the task row, so it fires only the hints it is handed."""
+
+    @pytest.mark.parametrize(('build', 'role'), _PLAN_SCOPED)
+    async def test_relayed_hints_fire_with_the_role_attribution_and_render(
+        self, briefing: BriefingAssembler, build, role: str,
+    ):
+        transport = answering_by_query({
+            _RELAYED[0]: _results(('h1', 'FIRST HINT FACT')),
+            _RELAYED[1]: _results(('h2', 'SECOND HINT FACT')),
+        })
+
+        with memory_transport(transport):
+            context = _context_block(await build(briefing, hint_queries=_RELAYED))
+
+        table = [query for _spec, query in queries_for(BriefingScope.from_plan(_PLAN))]
+        arguments = _search_arguments(transport)
+        assert [args['query'] for args in arguments] == [*table, *_RELAYED]
+        for args in arguments[len(table):]:
+            assert args['caller_agent_id'] == f'claude-task-{_TASK_ID}-{role}'
+            assert args['caller_task_id'] == _TASK_ID
+            assert args['limit'] == TASK_HINT.limit
+        hints_section = context[context.index(_HINTS_HEADING):]
+        assert _label(_RELAYED[0]) in hints_section and 'FIRST HINT FACT' in hints_section
+        assert _label(_RELAYED[1]) in hints_section and 'SECOND HINT FACT' in hints_section
+
+    @pytest.mark.parametrize(('build', 'role'), _PLAN_SCOPED)
+    async def test_without_relayed_hints_the_searches_are_unchanged(
+        self, briefing: BriefingAssembler, build, role: str,
+    ):
+        transport = answering_by_query({})
+
+        with memory_transport(transport):
+            context = _context_block(await build(briefing))
+
+        table = [query for _spec, query in queries_for(BriefingScope.from_plan(_PLAN))]
+        arguments = _search_arguments(transport)
+        assert [args['query'] for args in arguments] == table
+        assert {args['caller_agent_id'] for args in arguments} == {f'claude-task-{_TASK_ID}-{role}'}
+        assert _HINTS_HEADING not in context
