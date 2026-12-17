@@ -1823,7 +1823,9 @@ async def _replay_to_the_limit(
     """Orphan *ticket_id* *limit* times, recovering it and requeueing the replay after each."""
     for replay in range(1, limit + 1):
         assert await recover() == OrphanedPendingRecovery(failed_ids=(), reparked_ids=(ticket_id,))
-        assert (await store.get(ticket_id))['orphan_replays'] == replay
+        row = await store.get(ticket_id)
+        assert row is not None
+        assert row['orphan_replays'] == replay
         assert await store.requeue_awaiting_curation(ticket_id) is True
 
 
@@ -1916,6 +1918,7 @@ async def test_a_restart_past_the_replay_limit_fails_the_row_as_retries_exhauste
 
         assert recovery == OrphanedPendingRecovery(failed_ids=(tid,), reparked_ids=())
         row = await store.get(tid)
+        assert row is not None
         assert (row['status'], row['reason'], row['orphan_replays'], row['next_attempt_at']) == (
             'failed', 'server_restart_retries_exhausted', 2, None,
         )
@@ -1933,6 +1936,7 @@ async def test_a_dead_worker_past_the_replay_limit_fails_the_row_as_retries_exha
 
         assert recovery == OrphanedPendingRecovery(failed_ids=(tid,), reparked_ids=())
         row = await store.get(tid)
+        assert row is not None
         assert (row['status'], row['reason'], row['orphan_replays'], row['next_attempt_at']) == (
             'failed', 'worker_dead_retries_exhausted', 2, None,
         )
@@ -1952,6 +1956,7 @@ async def test_a_zero_replay_limit_fails_every_orphan_at_once(tmp_path):
         assert recovery == OrphanedPendingRecovery(failed_ids=(requeued, never_deferred), reparked_ids=())
         for tid in (requeued, never_deferred):
             row = await store.get(tid)
+            assert row is not None
             assert (row['status'], row['reason'], row['orphan_replays']) == (
                 'failed', 'server_restart_retries_exhausted', 0,
             ), tid
@@ -2019,11 +2024,15 @@ async def test_a_legacy_db_gains_orphan_replays(tmp_path):
     store = TicketStore(db_path)
     await store.initialize()
     try:
-        assert (await store.get('tkt_legacy'))['orphan_replays'] == 0
+        legacy = await store.get('tkt_legacy')
+        assert legacy is not None
+        assert legacy['orphan_replays'] == 0
         assert await store.recover_pending_on_startup() == OrphanedPendingRecovery(
             failed_ids=(), reparked_ids=('tkt_legacy',),
         )
-        assert (await store.get('tkt_legacy'))['orphan_replays'] == 1
+        replayed = await store.get('tkt_legacy')
+        assert replayed is not None
+        assert replayed['orphan_replays'] == 1
     finally:
         await store.close()
 
