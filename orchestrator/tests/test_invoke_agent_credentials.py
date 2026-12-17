@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 from shared.secret_env import is_secret_env_name
 
 from orchestrator.agents.invoke import invoke_agent
@@ -115,7 +115,7 @@ async def _dispatch(
             cwd=workdir,
             model='opus',
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             sandbox_modules=sandbox_modules,
             oauth_token=SELECTED_TOKEN,
             env_overrides=env_overrides,
@@ -216,7 +216,7 @@ async def _dispatch_backend(
         backend=backend,
         model='m',
         max_turns=1,
-        max_budget_usd=0.01,
+        max_budget_usd=INVOCATION_COST_FLOOR_USD,
         timeout_seconds=30,
         oauth_token=oauth_token,
         env_overrides=env_overrides,

@@ -830,6 +830,32 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
         click.echo(line)
 
 
+def _require_probe_budget_at_floor(
+        ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
+    """Refuse a ``--budget-usd`` below the invocation cost floor at parse time.
+
+    Past this point a sub-floor budget would make every pair's argv build raise
+    ``InvocationBudgetBelowFloor``, which ``routing.probe_models`` records as
+    'invoke_error' -- an artifact that reads as unavailability, written with
+    exit 0.  The comparison is the floor's one definition,
+    ``shared/src/shared/claude_argv.py::require_budget_at_floor``.
+    """
+    if value is None:
+        return None
+    from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
+
+    try:
+        require_budget_at_floor(value)
+    except InvocationBudgetBelowFloor as exc:
+        raise click.BadParameter(
+            f'{value} is below the invocation cost floor of {exc.floor_usd} USD '
+            f'(INVOCATION_COST_FLOOR_USD); the claude CLI would end every probe '
+            f'turn before it did useful work.',
+            ctx=ctx, param=param,
+        ) from exc
+    return value
+
+
 @main.command('probe-models')
 @pass_config()
 @click.option('--models', 'models_csv', default=None,
@@ -840,12 +866,15 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
               help='Where to write the rendered probe artifact YAML (default: '
                    'routing.DEFAULT_PROBE_ARTIFACT_PATH, i.e. config/model-availability.yaml).')
 @click.option('--budget-usd', 'budget_usd',
-              type=click.FloatRange(min=0.0, min_open=True),
+              type=float,
               default=None,
+              callback=_require_probe_budget_at_floor,
               help='Per-invocation USD ceiling for each probe turn (default: '
-                   'routing.DEFAULT_PROBE_BUDGET_USD). Must exceed one turn of the '
-                   'most expensive probed model — undershooting it reports '
-                   'budget_too_low, not unavailability.')
+                   'routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the '
+                   'invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) '
+                   '— a lower value is rejected before any probe runs — and must '
+                   'exceed one turn of the most expensive probed model: undershooting '
+                   'that reports budget_too_low, not unavailability.')
 def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path: Path | None,
                  budget_usd: float | None):
     """Probe every configured pool account x candidate model for availability
@@ -887,7 +916,7 @@ def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path
 
     click.echo(f'Wrote model availability artifact to {out_path}')
 
-    # A POSITIVE but mis-sized ceiling passes the parse-time FloatRange check
+    # An at-floor but mis-sized ceiling passes the parse-time floor check
     # and still yields an artifact that is uniformly and plausibly wrong, so
     # the artifact alone cannot be the only signal: an operator who never
     # opens the YAML would read exit 0 as evidence the models are available.

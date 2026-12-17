@@ -104,9 +104,21 @@ class TestModuleLevelAll:
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
             'PromptBuilder',
             'AllAccountsCappedException',
-            'claude_binary_spec',
             'invoke_claude_agent',
             'invoke_with_cap_retry',
+        }
+
+    def test_claude_argv_all(self):
+        from shared import claude_argv
+
+        assert set(claude_argv.__all__) == {
+            'INVOCATION_COST_FLOOR_USD',
+            'InvocationBudgetBelowFloor',
+            'apply_spawn_env',
+            'build_claude_argv',
+            'claude_binary_spec',
+            'no_mcp_servers_config',
+            'require_budget_at_floor',
             'require_non_blank_prompt',
             'resolve_claude_binary',
         }
@@ -239,6 +251,7 @@ class TestInitAllCompleteness:
             agent_failure,
             agent_result,
             async_sqlite_base,
+            claude_argv,
             cli_invoke,
             cli_result,
             config_models,
@@ -254,6 +267,7 @@ class TestInitAllCompleteness:
         union = (
             set(agent_result.__all__)
             | set(agent_failure.__all__)
+            | set(claude_argv.__all__)
             | set(cli_invoke.__all__)
             | set(cli_result.__all__)
             | set(usage_gate.__all__)
@@ -278,6 +292,7 @@ class TestInitAllCompleteness:
             agent_failure,
             agent_result,
             async_sqlite_base,
+            claude_argv,
             cli_invoke,
             cli_result,
             config_models,
@@ -294,6 +309,7 @@ class TestInitAllCompleteness:
             (shared, 'shared'),
             (agent_result, 'agent_result'),
             (agent_failure, 'agent_failure'),
+            (claude_argv, 'claude_argv'),
             (cli_invoke, 'cli_invoke'),
             (cli_result, 'cli_result'),
             (usage_gate, 'usage_gate'),

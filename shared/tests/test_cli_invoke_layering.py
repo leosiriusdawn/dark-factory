@@ -1,11 +1,14 @@
-"""The layering guard of the CLI result and transcript leaves (S20 β and γ; PRD B3 and B17).
+"""The layering guard of the CLI result, transcript and argv leaves (S20 β, γ and δ; PRD B3 and B17).
 
 The result leaf (``shared.cli_result``), the invocation classifier
 (``shared.invocation_outcome``), the failure projection
-(``shared.agent_failure``) and the transcript leaf (``shared.transcript``) sit
-BELOW ``shared.cli_invoke``: importing any of them must not load it.  Nor may a module of that set hide an import of a
+(``shared.agent_failure``), the transcript leaf (``shared.transcript``) and the
+argv leaf (``shared.claude_argv``) sit BELOW ``shared.cli_invoke``: importing
+any of them must not load it.  Nor may a module of that set hide an import of a
 first-party module inside a function body, which is how the old
-cli_invoke <-> invocation_outcome cycle stayed out of sight.
+cli_invoke <-> invocation_outcome cycle stayed out of sight.  The argv leaf
+also sits beside, not above, the result and transcript leaves (D7): it loads
+neither.
 
 B17 governs the transitional re-export block in ``shared.cli_invoke`` (D8):
 every name in it resolves to its new home's identical object, and the files
@@ -69,6 +72,9 @@ LOWER_MODULES = (
     'shared.agent_failure',
     'shared.transcript',
     'shared.transcript_archive',
+    'shared.claude_argv',
+    # usage_gate imports the binary spec from the argv leaf since S20 δ.
+    'shared.usage_gate',
 )
 
 #: The modules whose function bodies may not import a first-party module.
@@ -79,12 +85,13 @@ NO_FUNCTION_LOCAL_IMPORT_MODULES = (
     'shared.cli_invoke',
     'shared.transcript',
     'shared.transcript_archive',
+    'shared.claude_argv',
 )
 
 #: (file name, imported module) pairs still imported inside a function, each
-#: with the task that hoists it.  cli_invoke's import of usage_gate cannot go
-#: module-level while usage_gate imports cli_invoke at module top (until δ);
-#: ε hoists it.  The table only shrinks: an entry that no longer occurs fails.
+#: with the task that hoists it.  usage_gate no longer imports cli_invoke
+#: (S20 δ), so cli_invoke's import of usage_gate can go module-level; ε
+#: hoists it.  The table only shrinks: an entry that no longer occurs fails.
 FUNCTION_LOCAL_EXCEPTIONS: dict[tuple[str, str], Owner] = {
     ('cli_invoke.py', 'shared.usage_gate'): EPSILON,
 }
@@ -147,6 +154,23 @@ def test_importing_a_lower_module_does_not_load_cli_invoke(module: str) -> None:
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == 'False', (
         f'importing {module} loads shared.cli_invoke: it must sit below it'
+    )
+
+
+#: The result and transcript modules the argv leaf must not load (D7).
+ARGV_LEAF_FORBIDDEN = ('shared.cli_result', 'shared.invocation_outcome', 'shared.transcript')
+
+
+def test_the_argv_leaf_loads_no_result_or_transcript_module() -> None:
+    probe = (
+        'import sys, shared.claude_argv; '
+        f'print(sorted(m for m in {ARGV_LEAF_FORBIDDEN!r} if m in sys.modules))'
+    )
+    completed = run_on_own_time([sys.executable, '-c', probe], budget=_PROBE_OWN_TIME_BUDGET_SECS)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == '[]', (
+        f'importing shared.claude_argv loads {completed.stdout.strip()}: '
+        'the argv leaf imports neither the result nor the transcript leaf'
     )
 
 
@@ -249,10 +273,19 @@ MOVED: dict[str, str] = {
     'TranscriptEvidence': 'shared.transcript.TranscriptEvidence',
     'transcript_evidence': 'shared.transcript.transcript_evidence',
     'transcript_evidence_for_session': 'shared.transcript.transcript_evidence_for_session',
+    # S20 δ: the argv leaf
+    'claude_binary_spec': 'shared.claude_argv.claude_binary_spec',
+    'resolve_claude_binary': 'shared.claude_argv.resolve_claude_binary',
+    'build_claude_argv': 'shared.claude_argv.build_claude_argv',
+    'no_mcp_servers_config': 'shared.claude_argv.no_mcp_servers_config',
+    'apply_spawn_env': 'shared.claude_argv.apply_spawn_env',
+    'require_non_blank_prompt': 'shared.claude_argv.require_non_blank_prompt',
 }
 
 #: The modules the block's redundant-alias imports come from.
-HOME_MODULES = frozenset({'shared.cli_result', 'shared.agent_failure', 'shared.transcript'})
+HOME_MODULES = frozenset({
+    'shared.cli_result', 'shared.agent_failure', 'shared.transcript', 'shared.claude_argv',
+})
 
 #: Files still importing a moved name through shared.cli_invoke (an import,
 #: or attribute access on a module alias), keyed by repo-relative path.
@@ -276,11 +309,13 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/test_cap_retry_session_start.py': XI1,
     'shared/tests/test_cap_scan_successful_output.py': XI1,
     'shared/tests/test_capacity_skip.py': XI1,
+    'shared/tests/test_claude_executable.py': XI1,
     'shared/tests/test_cli_input_rejected.py': XI1,
     'shared/tests/test_cli_invoke.py': XI1,
     'shared/tests/test_cli_invoke_agentic_turns.py': XI1,
     'shared/tests/test_cli_invoke_background.py': XI1,
     'shared/tests/test_cli_invoke_integration.py': XI1,
+    'shared/tests/test_cli_invoke_mcp_scope_forwarding.py': XI1,
     'shared/tests/test_cli_invoke_parse_output.py': XI1,
     'shared/tests/test_cli_invoke_sandbox_wrap.py': XI1,
     'shared/tests/test_cli_invoke_session_cost.py': XI1,
@@ -299,6 +334,7 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/test_resume_rejection.py': XI1,
     'shared/tests/test_server_error.py': XI1,
     'shared/tests/test_startup_completion_fixtures.py': XI1,
+    'shared/tests/test_sysprompt_digest.py': XI1,
     'shared/tests/test_transcript_archive.py': XI1,
     'shared/tests/test_usage_gate.py': XI1,
     'shared/tests/test_usage_gate_exhaustive.py': XI1,
@@ -311,6 +347,7 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'fused-memory/src/fused_memory/maintenance/link_adjudicator.py': XI2,
     'fused-memory/src/fused_memory/maintenance/overtaken_claim_adjudicator.py': XI2,
     'fused-memory/src/fused_memory/middleware/pack_judge.py': XI2,
+    'fused-memory/src/fused_memory/middleware/path_scope_adjudicator.py': XI2,
     'fused-memory/src/fused_memory/models/invocation_ledger.py': XI2,
     'fused-memory/src/fused_memory/reconciliation/agent_loop.py': XI2,
     'fused-memory/src/fused_memory/reconciliation/judge.py': XI2,
@@ -336,22 +373,31 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'fused-memory/tests/test_pack_judge.py': XI2,
     'fused-memory/tests/test_pack_sweep.py': XI2,
     'fused-memory/tests/test_path_scope_adjudicator.py': XI2,
+    'fused-memory/tests/test_recon_amend_tool_advertisement.py': XI2,
     'fused-memory/tests/test_targeted.py': XI2,
     'fused-memory/tests/test_task_curator_timeout_evidence.py': XI2,
     'scripts/legibility/session_runner.py': XI2,
+    'scripts/probe_dontask_git_write_bypass.py': XI2,
     'scripts/review_model_admission.py': XI2,
     'scripts/sitting/nightly_prepare.py': XI2,
+    'scripts/tests/conftest.py': XI2,
+    'scripts/tests/test_legibility_nightly.py': XI2,
+    'scripts/tests/test_legibility_session_runner.py': XI2,
+    'scripts/tests/test_sitting_nightly_prepare.py': XI2,
+    'tests/scripts/test_claude_binary_isolation.py': XI2,
     # orchestrator tests no wave-2 task holds, and the zcode/mimo backends (ξ3)
     'orchestrator/src/orchestrator/agents/mimo_backend.py': XI3,
     'orchestrator/src/orchestrator/agents/zcode_backend.py': XI3,
     'orchestrator/tests/_amendment_delivery_scene.py': XI3,
     'orchestrator/tests/_architect_eval_harness.py': XI3,
+    'orchestrator/tests/_dispatch_argv.py': XI3,
     'orchestrator/tests/_eval_reader_doubles.py': XI3,
     'orchestrator/tests/_eval_refusal.py': XI3,
     'orchestrator/tests/_info_l0_router_fixtures.py': XI3,
     'orchestrator/tests/_steward_helpers.py': XI3,
     'orchestrator/tests/_steward_shadow_doubles.py': XI3,
     'orchestrator/tests/_task_verify_red_scene.py': XI3,
+    'orchestrator/tests/test_agent_cli_guard.py': XI3,
     'orchestrator/tests/test_api_outage_phase1_integration_gate.py': XI3,
     'orchestrator/tests/test_api_outage_phase2_integration_gate.py': XI3,
     'orchestrator/tests/test_eval_architect.py': XI3,
@@ -487,8 +533,11 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
 
 #: Files still patching a moved name through shared.cli_invoke.  None was
 #: measured when the block landed; S20 γ's transcript names added two, which
-#: ξ1 repoints once θ's runner seam lands.
+#: ξ1 repoints once θ's runner seam lands, and S20 δ's argv names one more.
 PATCH_ALLOWLIST: dict[str, Owner] = {
+    # Intercepts _invoke_claude's build_claude_argv call, which resolves the
+    # name in cli_invoke's globals until θ moves _invoke_claude.
+    'shared/tests/test_cli_input_rejected.py': XI1,
     # Patches startup_complete_for_session at the runner's call site.
     'shared/tests/test_watchdog_two_regime_grace.py': XI1,
     # Spies on the runner's direct read_transcript_records reads to tell the

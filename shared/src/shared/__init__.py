@@ -31,6 +31,17 @@ if TYPE_CHECKING:
         apply_wal_pragmas,
         connect_daemon,
     )
+    from shared.claude_argv import (
+        INVOCATION_COST_FLOOR_USD,
+        InvocationBudgetBelowFloor,
+        apply_spawn_env,
+        build_claude_argv,
+        claude_binary_spec,
+        no_mcp_servers_config,
+        require_budget_at_floor,
+        require_non_blank_prompt,
+        resolve_claude_binary,
+    )
     from shared.cli_invoke import (
         BUDGET_EXHAUSTED_SUBTYPE,
         CAP_HIT_RESUME_PROMPT,
@@ -38,11 +49,8 @@ if TYPE_CHECKING:
         PROGRESS_TIMEOUT_RESUME_PROMPT,
         AllAccountsCappedException,
         PromptBuilder,
-        claude_binary_spec,
         invoke_claude_agent,
         invoke_with_cap_retry,
-        require_non_blank_prompt,
-        resolve_claude_binary,
     )
     from shared.cli_result import (
         AgentResult,
@@ -124,6 +132,16 @@ _SYMBOL_MODULE: dict[str, str] = {
     'apply_full_durability_pragmas': 'async_sqlite_base',
     'apply_wal_pragmas': 'async_sqlite_base',
     'connect_daemon': 'async_sqlite_base',
+    # shared.claude_argv
+    'INVOCATION_COST_FLOOR_USD': 'claude_argv',
+    'InvocationBudgetBelowFloor': 'claude_argv',
+    'apply_spawn_env': 'claude_argv',
+    'build_claude_argv': 'claude_argv',
+    'claude_binary_spec': 'claude_argv',
+    'no_mcp_servers_config': 'claude_argv',
+    'require_budget_at_floor': 'claude_argv',
+    'require_non_blank_prompt': 'claude_argv',
+    'resolve_claude_binary': 'claude_argv',
     # shared.cli_invoke
     # The transitional alias of CliSubtype.ERROR_MAX_BUDGET_USD; ο3 (task
     # 9898) deletes it with cli_invoke's re-export block.
@@ -133,11 +151,8 @@ _SYMBOL_MODULE: dict[str, str] = {
     'PROGRESS_TIMEOUT_RESUME_PROMPT': 'cli_invoke',
     'PromptBuilder': 'cli_invoke',
     'AllAccountsCappedException': 'cli_invoke',
-    'claude_binary_spec': 'cli_invoke',
     'invoke_claude_agent': 'cli_invoke',
     'invoke_with_cap_retry': 'cli_invoke',
-    'require_non_blank_prompt': 'cli_invoke',
-    'resolve_claude_binary': 'cli_invoke',
     # shared.cli_result
     'AgentResult': 'cli_result',
     'classify_cap_kill': 'cli_result',
@@ -268,6 +283,10 @@ __all__ = [
     'PromptBuilder',
     'AllAccountsCappedException',
     'TranscriptEvidence',
+    'INVOCATION_COST_FLOOR_USD',
+    'InvocationBudgetBelowFloor',
+    'apply_spawn_env',
+    'build_claude_argv',
     'build_failure_message',
     'classify_agent_failure',
     'classify_cap_kill',
@@ -284,7 +303,9 @@ __all__ = [
     'is_server_error_status',
     'is_timed_out_with_progress',
     'is_zero_output_timeout',
+    'no_mcp_servers_config',
     'read_transcript_records',
+    'require_budget_at_floor',
     'require_non_blank_prompt',
     'resolve_claude_binary',
     'resumable_progress_for_session',

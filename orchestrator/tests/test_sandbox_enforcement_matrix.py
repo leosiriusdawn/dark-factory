@@ -47,6 +47,7 @@ import pytest
 from _markup_helpers import INVOKE_CLOSER, closer, param_opener
 from _markup_journal_reader import journal_lines
 from escalation.queue import EscalationQueue
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.project_layout import escalation_queue_dir, markup_guard_journal_dir
 from shared.sandbox.landlock import (
     _reset_probe as _landlock_reset_probe,
@@ -1079,7 +1080,7 @@ class TestLandlockSandboxedConflictedMerge:
 
             result = await invoke_agent(
                 prompt='resolve', system_prompt='s', cwd=worktree, model='opus',
-                max_turns=1, max_budget_usd=0.01, timeout_seconds=60,
+                max_turns=1, max_budget_usd=INVOCATION_COST_FLOOR_USD, timeout_seconds=60,
                 sandbox_modules=[], sandbox_extras=extras,
             )
 
