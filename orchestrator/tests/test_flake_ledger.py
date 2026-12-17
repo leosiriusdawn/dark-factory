@@ -486,8 +486,7 @@ class TestFailureEvidence:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
 
         e = FailureEvidence(kind=EvidenceKind.failed, first_line='AssertionError: x')
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, e).first_line = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, e, 'first_line', 'other')
 
     def test_record_dir_defaults_to_none(self) -> None:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
@@ -1935,8 +1934,7 @@ class TestDebtContext:
     def test_is_frozen(self) -> None:
         import dataclasses
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, _lane_context()).command = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, _lane_context(), 'command', 'other')
 
     def test_debt_trigger_has_exactly_four_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
