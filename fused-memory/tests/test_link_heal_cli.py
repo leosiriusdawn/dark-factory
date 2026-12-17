@@ -16,7 +16,8 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -56,7 +57,12 @@ from fused_memory.maintenance.link_heal_executor import (
     CALIBRATION_ANCHOR,
     RUN_REPORT_ANCHOR,
     SHARE_STOP,
+    SOURCE_FLAGS,
     RunReport,
+    approve_command,
+    pending_plan_command,
+    plan_sha256,
+    render_plan_document,
     undo_command,
 )
 from fused_memory.maintenance.link_heal_ledger import (
@@ -157,10 +163,10 @@ class Workspace:
         finally:
             ledger.close()
 
-    def pending(self, source: RunSource) -> int:
+    def pending(self, source: RunSource, projects: Sequence[str] | None = None) -> int:
         ledger = LinkHealLedger(self.ledger_path)
         try:
-            return len(ledger.pending_actions(source))
+            return len(ledger.pending_actions(source, projects))
         finally:
             ledger.close()
 
@@ -338,6 +344,49 @@ class TestStatus:
         assert NO_WRITING_RUN in out.splitlines()
         assert str(workspace.ledger_path) in out
         assert not workspace.ledger_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_status_leaves_the_ledger_byte_identical(self, harness, workspace, capsys):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 2), capsys)
+        before = workspace.ledger_path.read_bytes()
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        assert workspace.ledger_path.read_bytes() == before
+
+    @pytest.mark.asyncio
+    async def test_an_outdated_ledger_is_refused_and_left_alone(self, harness, workspace, capsys):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 1), capsys)
+        conn = sqlite3.connect(workspace.ledger_path)
+        try:
+            conn.execute('ALTER TABLE runs DROP COLUMN dry_run')
+            conn.execute('ALTER TABLE runs DROP COLUMN projects_json')
+            conn.commit()
+        finally:
+            conn.close()
+        before = workspace.ledger_path.read_bytes()
+
+        code = await run_cli(env, workspace, 'status')
+
+        assert code == 2
+        assert 'runs.dry_run' in capsys.readouterr().err
+        assert workspace.ledger_path.read_bytes() == before
+
+    @pytest.mark.asyncio
+    async def test_a_scoped_plan_is_pending_now_while_another_project_holds_heals(
+        self, harness, workspace, capsys,
+    ):
+        seed_sightings_created(harness, range(100, 102))
+        seed_sightings_created(harness, range(200, 202), project=REIFY)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', REIFY)
+        await sweep(env, workspace, capsys, '--project', DF)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        assert PENDING_NOW in latest_plan_line(status_lines(capsys), RunSource.SWEEP)
 
     @pytest.mark.asyncio
     async def test_a_plan_run_is_listed_as_non_writing(self, harness, workspace, capsys):
@@ -684,6 +733,27 @@ class TestTheUndoCommandOperatorsAreShown:
         args = cli.build_parser().parse_args(arguments)
 
         assert (args.command, args.run) == ('undo', self.RUN_ID)
+
+
+class TestTheScopedCommandsOperatorsAreShown:
+    @pytest.mark.parametrize('source', list(SOURCE_FLAGS))
+    def test_the_pending_plan_command_parses_as_a_scoped_status(self, source):
+        _script, *arguments = shlex.split(pending_plan_command(source, (DF, REIFY)))
+
+        args = cli.build_parser().parse_args(arguments)
+
+        assert args.command == 'status'
+        assert args.pending_plan is not None
+        assert (args.source, args.projects) == (source, [DF, REIFY])
+
+    @pytest.mark.parametrize('source', list(SOURCE_FLAGS))
+    def test_the_approve_command_parses_as_a_scoped_approved_apply(self, source):
+        _script, *arguments = shlex.split(approve_command(source, (DF,), 'a' * 64))
+
+        args = cli.build_parser().parse_args(arguments)
+
+        assert args.command == 'apply'
+        assert (args.source, args.projects, args.approved_plan_sha) == (source, [DF], 'a' * 64)
 
 
 class TestExitCodes:
@@ -1607,6 +1677,24 @@ class TestApplySweepNeedsWrites:
         assert applied['counts']['applied'] == 0
 
     @pytest.mark.asyncio
+    async def test_an_unattended_apply_leaves_the_heals_of_a_dry_run_sweep(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+        workspace.calibrate_fake_adjudicator(passed=True)
+
+        code, applied = await apply(env, workspace, capsys, '--sweep')
+
+        assert code == 0
+        assert applied['counts']['applied'] == 0
+        assert workspace.pending(RunSource.SWEEP) == 2
+        assert applied['counts']['left_dry_run_only'] == {DF: 2}
+        assert harness.mem0.write_count == 0
+
+    @pytest.mark.asyncio
     async def test_the_writes_leaf_does_not_govern_an_attended_adjudicator_apply(
         self, harness, workspace, capsys,
     ):
@@ -1637,3 +1725,154 @@ class TestTheNewCommandsHoldTheLock:
         assert code == 2
         assert str(os.getpid()) in capsys.readouterr().err
         assert workspace.runs() == []
+
+
+def pending_plan_sha(lines: list[str]) -> str:
+    (line,) = [line for line in lines if line.startswith('pending_plan_sha256 ')]
+    return line.split()[1]
+
+
+class TestTheScopedApply:
+    @pytest.mark.asyncio
+    async def test_an_approval_covers_only_the_named_projects(self, harness, workspace, capsys):
+        workspace.write_config(link_heal={'writes': True, 'projects': [DF]})
+        seed_sightings_created(harness, range(100, 102))
+        seed_sightings_created(harness, range(200, 202), project=REIFY)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF, '--project', REIFY)
+        workspace.calibrate_fake_adjudicator(passed=True)
+        status = ('status', '--pending-plan', '--sweep', '--project', DF)
+        assert await run_cli(env, workspace, *status) == 0
+        scoped = pending_plan_sha(status_lines(capsys))
+        assert await run_cli(env, workspace, *status, '--project', REIFY) == 0
+        unscoped = pending_plan_sha(status_lines(capsys))
+        assert scoped != unscoped
+
+        code = await run_cli(
+            env, workspace, 'apply', '--sweep', '--project', DF, '--approved-plan-sha', unscoped,
+        )
+
+        assert code == 2
+        err = capsys.readouterr().err
+        assert unscoped in err
+        assert scoped in err
+        assert harness.mem0.write_count == 0
+
+        code, applied = await apply(
+            env, workspace, capsys, '--sweep', '--project', DF, '--approved-plan-sha', scoped,
+        )
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+        assert applied['counts']['left_out_of_scope'] == {REIFY: 2}
+        assert workspace.pending(RunSource.SWEEP, [REIFY]) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_apply_with_no_project_drains_the_configured_projects(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': True, 'projects': [DF]})
+        seed_sightings_created(harness, range(100, 102))
+        seed_sightings_created(harness, range(200, 202), project=REIFY)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--project', DF, '--project', REIFY)
+        workspace.calibrate_fake_adjudicator(passed=True)
+
+        code, applied = await apply(env, workspace, capsys, '--sweep')
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+        assert applied['counts']['left_out_of_scope'] == {REIFY: 2}
+        assert workspace.pending(RunSource.SWEEP, [DF]) == 0
+        assert workspace.pending(RunSource.SWEEP, [REIFY]) == 2
+
+
+def scoped_pending(workspace: Workspace, source: RunSource, projects: list[str]):
+    ledger = LinkHealLedger(workspace.ledger_path)
+    try:
+        return ledger.pending_actions(source, projects)
+    finally:
+        ledger.close()
+
+
+class TestStatusPendingPlan:
+    @pytest.mark.asyncio
+    async def test_the_printed_sha_is_accepted_and_the_ledger_is_untouched(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(max_actions_per_run=1, link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 103))
+        workspace.calibrate_fake_adjudicator(passed=True)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        _code, report = await sweep(env, workspace, capsys, '--project', DF)
+        assert workspace.pending(RunSource.SWEEP, [DF]) == 2
+        before = workspace.ledger_path.read_bytes()
+
+        code = await run_cli(env, workspace, 'status', '--pending-plan', '--sweep', '--project', DF)
+
+        assert code == 0
+        assert workspace.ledger_path.read_bytes() == before
+        lines = status_lines(capsys)
+        sha = pending_plan_sha(lines)
+        for heading in ('by project: ', 'by action: ', 'by basis source: ', 'dry_run_only: '):
+            assert len([line for line in lines if line.startswith(heading)]) == 1, heading
+        assert f'approve: {approve_command(RunSource.SWEEP, (DF,), sha)}' in lines
+
+        code, applied = await apply(
+            env, workspace, capsys, '--sweep', '--project', DF, '--approved-plan-sha', sha,
+        )
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_path_receives_the_pending_plan_document(self, harness, workspace, capsys):
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--project', DF)
+        out = workspace.root / 'pending-plan.json'
+
+        code = await run_cli(
+            env, workspace, 'status', '--pending-plan', str(out), '--sweep', '--project', DF,
+        )
+
+        assert code == 0
+        lines = status_lines(capsys)
+        written = out.read_bytes()
+        assert written == render_plan_document(scoped_pending(workspace, RunSource.SWEEP, [DF]))
+        assert pending_plan_sha(lines) == plan_sha256(written)
+        assert f'document: {out}' in lines
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_sweeps_heals_are_counted_as_dry_run_only(
+        self, harness, workspace, capsys,
+    ):
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+
+        assert await run_cli(
+            env, workspace, 'status', '--pending-plan', '--sweep', '--project', DF,
+        ) == 0
+
+        (line,) = [line for line in status_lines(capsys) if line.startswith('dry_run_only: ')]
+        assert line.startswith('dry_run_only: 2')
+
+    @pytest.mark.asyncio
+    async def test_a_scope_without_pending_plan_is_refused(self, harness, workspace, capsys):
+        code = await run_cli(env_for(harness, workspace), workspace, 'status', '--project', DF)
+
+        assert code == 2
+        assert '--pending-plan' in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_no_ledger_prints_that_nothing_has_written_and_creates_none(
+        self, harness, workspace, capsys,
+    ):
+        code = await run_cli(
+            env_for(harness, workspace), workspace, 'status', '--pending-plan', '--sweep',
+        )
+
+        assert code == 0
+        assert NO_WRITING_RUN in status_lines(capsys)
+        assert not workspace.ledger_path.exists()
