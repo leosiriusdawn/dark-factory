@@ -186,7 +186,7 @@ class TestScopeAwareSelection:
         now = datetime.now(UTC)
         set_scope_cap(a, resets_at=now + timedelta(hours=1), capped_at=now)
 
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             # scope threaded into selection → leases the fable-headroom account.
             assert slot.account_name == 'b'
 

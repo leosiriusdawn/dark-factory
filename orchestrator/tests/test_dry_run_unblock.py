@@ -1971,7 +1971,7 @@ class _ForcedCapUsageGate:
     def __init__(self) -> None:
         self.work_classes: list = []
 
-    def invoke_slot(self, scope=None, *, park=True, max_wait_secs=None, work_class=None):
+    def invoke_slot(self, *, work_class=None, **_kw):
         self.work_classes.append(work_class)
         return _ForcedCapSlot()
 

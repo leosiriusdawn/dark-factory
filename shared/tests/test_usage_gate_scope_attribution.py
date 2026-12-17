@@ -300,7 +300,7 @@ class TestInvokeSlotScope:
         acct = gate._accounts[0]
         target = datetime(2026, 5, 1, 18, 0, tzinfo=UTC)
 
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             assert slot.scope == SCOPE
             slot.report(CapHit(resets_at=target, reason='x'))
 
@@ -313,7 +313,7 @@ class TestInvokeSlotScope:
         gate = make_gate(['a'])
         acct = gate._accounts[0]
 
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             assert slot.detect_cap_hit(CAP_STDERR, '') is True
 
         assert acct.scope_caps[SCOPE].capped is True
@@ -468,7 +468,7 @@ class TestScopedCapHitReleasesProbeSlot:
         """
         acct = gate._accounts[0]
         acct.probing = True
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
             assert gate._open.is_set() is False
             gen_at_claim = acct.generation

@@ -125,7 +125,7 @@ async def _scope_exhausted_gate(
     now = datetime.now(UTC)
     resets = [now + delta for delta in resets_in]
     for resets_at in resets:
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             slot.report(CapHit(resets_at=resets_at, reason='test cap'))
     assert not gate.is_paused, (
         'fixture must leave the fleet open, or this is the all-capped park'
@@ -609,7 +609,7 @@ class TestScopedParkIsVisible:
         repoll_secs = 0.002
         monkeypatch.setattr(usage_gate_mod, '_SCOPE_WAIT_REPOLL_CEIL_SECS', repoll_secs)
         gate = make_gate(['a', 'b'], wait_for_reset=False)
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             slot.report(CapHit(
                 resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
             ))
@@ -734,7 +734,7 @@ class TestScopedParkIsVisible:
                 reason='test cap',
             ))
         for _ in range(2):
-            async with gate.invoke_slot(scope=SCOPE) as slot:
+            async with gate.invoke_slot(model=SCOPE) as slot:
                 slot.report(CapHit(
                     resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
                 ))

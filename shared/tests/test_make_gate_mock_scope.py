@@ -1,7 +1,8 @@
 """Contract tests for scope-forwarding fidelity in ``shared.testing.make_gate_mock``.
 
-Pins that the ``invoke_slot()`` double forwards the ``scope`` supplied to
-``invoke_slot(scope=...)`` into every gate call production
+Pins that the ``invoke_slot()`` double forwards the ``scope`` it derives from
+``invoke_slot(model=...)`` (against the mock's ``scoped_cap_models``, as the
+real gate derives it against its config) into every gate call production
 ``UsageGate.invoke_slot`` / ``InvokeSlot`` forward it into —
 ``before_invoke``, ``report()``'s CapHit/NearCap dispatch arms (task 4234),
 and ``detect_cap_hit`` (task 4969).
@@ -30,10 +31,10 @@ SCOPE = 'claude-fable-5'
 
 
 async def test_report_cap_hit_forwards_scope_to_handle_cap_detected():
-    gate = make_gate_mock()
+    gate = make_gate_mock(scoped_cap_models=[SCOPE])
     resets_at = datetime(2026, 7, 8, 12, 0, tzinfo=UTC)
 
-    async with gate.invoke_slot(scope=SCOPE) as slot:
+    async with gate.invoke_slot(model=SCOPE) as slot:
         slot.report(CapHit(resets_at=resets_at, reason='cap'))
 
     assert gate._handle_cap_detected.call_args.kwargs['scope'] == SCOPE
@@ -49,27 +50,27 @@ async def test_report_cap_hit_forwards_none_scope_when_unscoped():
 
 
 async def test_report_near_cap_forwards_scope_to_handle_near_cap_warning():
-    gate = make_gate_mock()
+    gate = make_gate_mock(scoped_cap_models=[SCOPE])
 
-    async with gate.invoke_slot(scope=SCOPE) as slot:
+    async with gate.invoke_slot(model=SCOPE) as slot:
         slot.report(NearCap(reason='close to limit'))
 
     assert gate._handle_near_cap_warning.call_args.kwargs['scope'] == SCOPE
 
 
 async def test_invoke_slot_forwards_scope_to_before_invoke():
-    gate = make_gate_mock()
+    gate = make_gate_mock(scoped_cap_models=[SCOPE])
 
-    async with gate.invoke_slot(scope=SCOPE) as slot:
+    async with gate.invoke_slot(model=SCOPE) as slot:
         slot.confirm()
 
     assert gate.before_invoke.call_args.kwargs['scope'] == SCOPE
 
 
 async def test_detect_cap_hit_forwards_scope_to_gate():
-    gate = make_gate_mock()
+    gate = make_gate_mock(scoped_cap_models=[SCOPE])
 
-    async with gate.invoke_slot(scope=SCOPE) as slot:
+    async with gate.invoke_slot(model=SCOPE) as slot:
         slot.detect_cap_hit('err', 'out')
 
     assert gate.detect_cap_hit.call_args.kwargs['scope'] == SCOPE

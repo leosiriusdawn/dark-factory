@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+from shared.account_state import scope_for
+from shared.config_models import UsageCapConfig
 from shared.invocation_outcome import OK, AuthFailed, CapHit, NearCap, auth_failure_reason
 from shared.usage_gate import InvokeSlot, UsageGate
 
@@ -73,6 +75,7 @@ def make_gate_mock(**overrides) -> MagicMock:
     ``invoke_slot(work_class=...)`` forwards the class into ``before_invoke``
     only when given, and mirrors it onto ``slot.work_class`` (``None`` otherwise).
     """
+    scope_config = UsageCapConfig(scoped_cap_models=overrides.pop('scoped_cap_models', []))
     gate = MagicMock(spec=UsageGate)
     gate.account_count = overrides.pop('account_count', 1)
     gate.before_invoke = overrides.pop('before_invoke', AsyncMock(return_value='tok'))
@@ -87,14 +90,19 @@ def make_gate_mock(**overrides) -> MagicMock:
 
     def _make_invoke_slot_cm(*_a, **_kw):
         holder: dict = {'slot': None}
-        # Prod now calls invoke_slot(scope=...) (PRD task β). Captured here
-        # (not via _aenter_impl's own **_kw, which __aenter__ is called with
-        # no args) and mirrored onto the slot so a caller can read
-        # slot.scope. Forwarded into before_invoke() below for scope-aware
-        # account selection (PRD task γ, task 2857) and from the slot into
-        # report()'s CapHit/NearCap arms (task 4234) and the
-        # detect_cap_hit(...) proxy (task 4969).
-        _scope = _kw.get('scope')
+        # Prod calls invoke_slot(model=..., backend=...) (S20 D12) and the gate
+        # derives the scope. Derived here the same way, against the mock's
+        # `scoped_cap_models` (default [], so a mock suite's scope is None),
+        # and mirrored onto the slot so a caller can read slot.scope.
+        # Forwarded into before_invoke() below for scope-aware account
+        # selection (PRD task γ, task 2857) and from the slot into report()'s
+        # CapHit/NearCap arms (task 4234) and the detect_cap_hit(...) proxy
+        # (task 4969).
+        _model = _kw.get('model')
+        _scope = (
+            scope_for(_model, scope_config)
+            if _kw.get('backend', 'claude') == 'claude' and _model is not None else None
+        )
         _work_class = _kw.get('work_class')
         _reserve_kwargs = {} if _work_class is None else {'work_class': _work_class}
 

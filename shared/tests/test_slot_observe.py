@@ -194,6 +194,8 @@ class TestUnattributedCap:
 # ── (e) auth ────────────────────────────────────────────────────────────────
 
 
+# medium: an auth failure starts the gate's background re-probe sleep.
+@pytest.mark.medium
 class TestAuthFailed:
     @pytest.mark.parametrize('status', [401, 403])
     async def test_auth_rejection_fails_the_account(self, status: int) -> None:
@@ -257,6 +259,8 @@ _EVERY_RESULT = [
 ]
 
 
+# medium: an auth failure starts the gate's background re-probe sleep.
+@pytest.mark.medium
 class TestCostForEveryVerdict:
     @pytest.mark.parametrize('result', _EVERY_RESULT)
     async def test_cumulative_cost_grows_by_exactly_the_attempt_cost(self, result) -> None:

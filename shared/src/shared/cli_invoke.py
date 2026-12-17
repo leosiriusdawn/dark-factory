@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol
 
-from shared.account_state import ACCOUNT_POOL_BACKENDS, PoolFrozen, scope_for
+from shared.account_state import ACCOUNT_POOL_BACKENDS, PoolFrozen
 from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_result import (
@@ -1055,18 +1055,6 @@ async def invoke_with_cap_retry(
                 )
                 _reset_for_fresh_retry(invoke_kwargs, original_prompt)
         else:
-            # Derive this invocation's cap scope once (PRD task β, write half of
-            # boundary B1): the invoked model when it is a scoped-cap model, else
-            # None (the general scope). Scoped ONLY for the claude backend
-            # (decision 7 "claude-backend scope only"): a non-claude backend
-            # (codex/gemini) never touches the OAuth account pool's model-scoped
-            # caps, satisfying B8 (account-level caps are scoped separately, by
-            # _spends_leased_account).
-            # getattr(...,'_config',None) is None for a spec'd MagicMock gate and
-            # scope_for(m, <no config>) is None, so every existing mock-based suite
-            # derives scope None → byte-equivalent.
-            _cfg = getattr(usage_gate, '_config', None)
-            scope = scope_for(model, _cfg) if (backend == 'claude' and _cfg is not None) else None
             spends_leased_account = _spends_leased_account(backend, invoke_kwargs)
             while True:
                 # An exit stack rather than `async with invoke_slot(...) as slot`, so
@@ -1081,7 +1069,9 @@ async def invoke_with_cap_retry(
                     try:
                         slot = await slot_exit.enter_async_context(
                             usage_gate.invoke_slot(
-                                scope=scope,
+                                model=model,
+                                backend=backend,
+                                leases_account=spends_leased_account,
                                 park=park_on_frozen_pool,
                                 max_wait_secs=park_allowance,
                                 **slot_kwargs,
