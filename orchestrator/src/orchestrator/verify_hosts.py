@@ -211,6 +211,11 @@ class HostPool:
     def note_readmitted(self, host: str, config: OrchestratorConfig) -> None:
         self.gate(host).redispatch(self.policy(host, config))
 
+    def redispatch_all(self, config: OrchestratorConfig) -> None:
+        """Re-offer every host gate's free turns under *config*'s current policy."""
+        for host in self._hosts:
+            self.gate(host).redispatch(self.policy(host, config))
+
     def mark_unavailable(self, host: str, exc: RunnerUnavailable) -> None:
         self._on_unavailable(host, exc)
 

@@ -400,7 +400,7 @@ from orchestrator.trip_escalation import (
     TripVerdict,
 )
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
-from orchestrator.verify import IncarnationStart
+from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
@@ -13172,6 +13172,11 @@ class Harness:
         """The merge lane's readmission hook: re-offer *name* to the task pool's waiters."""
         self._host_pool.note_readmitted(name, self.config)
 
+    def _redispatch_verify_admission(self) -> None:
+        """Re-offer the free turns of every admission gate this process owns (a config reload)."""
+        redispatch_admission(self.config)
+        self._host_pool.redispatch_all(self.config)
+
     async def _note_merge_all(
         self, task_id: str, base_sha: str, head_sha: str
     ) -> None:
@@ -19971,6 +19976,10 @@ class Harness:
           synchronously with no interleaved await, so coroutine readers of
           ``self.config`` never observe a torn multi-field state. Its internal I5
           hybrid re-validation + rollback is relied upon as-is (not re-wrapped here).
+        * Admission re-offer — in that same turn, every verify admission gate this
+          process owns (the local gate and each remote-host gate) re-offers its
+          free turns, so a raised ``verify_admission_task_slots`` grants queued
+          legs at once instead of at the next arrival or departure.
         * config_path injection — ``apply_reload``'s return dict intentionally omits
           ``config_path``; this method supplies it from ``ORCH_CONFIG_PATH``.
         * I7 audit — every call (success or failure) is recorded as a
@@ -20015,6 +20024,7 @@ class Harness:
             return _load_failure_report(str(exc))
 
         report = apply_reload(self.config, fresh)
+        self._redispatch_verify_admission()
         report['config_path'] = config_path
         # Surface the freshly-loaded config's unknown-key census (task 2989) so
         # the reload MCP tool reports phantom keys pydantic silently dropped.

@@ -129,6 +129,7 @@ from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.tree_removal import remove_tree
 from orchestrator.uv_run_sync_flags import peel_uv_run_sync_flags
 from orchestrator.verify_admission_gate import (
+    AdmissionGate,
     AdmissionGrant,
     AdmissionPlan,
     AdmissionPolicy,
@@ -8389,6 +8390,15 @@ def admission_policy(config: OrchestratorConfig) -> AdmissionPolicy:
     )
 
 
+def redispatch_admission(config: OrchestratorConfig) -> None:
+    """Re-offer the local admission gate's free turns under *config*'s current policy."""
+    _local_admission_gate(config).redispatch(admission_policy(config))
+
+
+def _local_admission_gate(config: OrchestratorConfig) -> AdmissionGate:
+    return gate_for(Path(config.verify_admission_slots_dir))
+
+
 @contextlib.asynccontextmanager
 async def _admission_slot(
     role: str, config: OrchestratorConfig, request: AdmissionRequest | None,
@@ -8416,7 +8426,7 @@ async def _admission_slot(
             f'a gated verify role reaches the admission gate only with an AdmissionRequest: '
             f'role={role!r} came without one',
         )
-    gate = gate_for(Path(config.verify_admission_slots_dir))
+    gate = _local_admission_gate(config)
     async with gate.admit(request, lambda: admission_policy(config)) as grant:
         _mark_plan_granted(grant.request)
         report_pick(grant)
