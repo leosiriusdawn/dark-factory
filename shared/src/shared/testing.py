@@ -31,7 +31,8 @@ per-arm gate calls, so a suite that configures caps through
 ``gate.detect_cap_hit`` and asserts those calls keeps both. It deliberately
 does NOT mirror production's cost rule (cost added for every verdict); that
 is pinned on the real gate. The bridge exists until ο3 (task 9898) deletes it
-with ``detect_cap_hit``.
+with ``detect_cap_hit``; ``make_gate_mock(verdicts=[...])``, which states each
+observe's verdict directly, is the configuration that survives it.
 """
 
 from __future__ import annotations
@@ -116,6 +117,16 @@ def make_gate_mock(**overrides) -> MagicMock:
     ``invoke_slot(model=...)`` derives ``slot.scope`` through ``scope_for``
     against the ``scoped_cap_models`` override (default ``[]``, so ``None``).
     ``observe(result)`` is the bridge described in the module docstring.
+
+    ``verdicts=[...]`` (an iterable of ``AccountVerdict``) configures observe
+    directly instead: each observe on an account-leasing slot takes the next
+    verdict, returns ``Decision(classify_invocation(result), verdict,
+    slot.account_name, slot.scope)``, adds ``result.cost_usd`` through
+    ``on_agent_complete`` for every verdict (production's cost rule) and
+    settles the slot, never consulting ``detect_cap_hit`` or ``report``. An
+    account-less slot still answers ``NOT_ACCOUNT`` without consuming one. An
+    observe past the last verdict fails with an ``AssertionError`` naming the
+    attempt, and passing ``detect_cap_hit=`` too raises ``ValueError``.
     ``invoke_slot(leases_account=False)`` or a backend outside
     ``ACCOUNT_POOL_BACKENDS`` gives an account-less double, as production
     does: it calls ``check_session_budget()`` instead of awaiting
@@ -124,6 +135,16 @@ def make_gate_mock(**overrides) -> MagicMock:
     ``on_agent_complete(cost)`` only.
     """
     scope_config = UsageCapConfig(scoped_cap_models=overrides.pop('scoped_cap_models', []))
+    verdicts = overrides.pop('verdicts', None)
+    if verdicts is not None and 'detect_cap_hit' in overrides:
+        raise ValueError(
+            'make_gate_mock: pass verdicts= or detect_cap_hit=, not both: '
+            'each is a source of observe verdicts'
+        )
+    # Per-gate, not per-slot: one gate serves every attempt of a call.
+    configured = None if verdicts is None else list(verdicts)
+    verdict_queue = None if configured is None else iter(configured)
+    observed = {'attempts': 0}
     gate = MagicMock(spec=UsageGate)
     gate.account_count = overrides.pop('account_count', 1)
     gate.before_invoke = overrides.pop('before_invoke', AsyncMock(return_value='tok'))
@@ -201,9 +222,34 @@ def make_gate_mock(**overrides) -> MagicMock:
                 gate.on_agent_complete(cost_usd)
                 slot._settled = True
 
+            def _slot_observe_configured(result):
+                """``verdicts=`` mode: the next configured verdict, with
+                production's every-verdict cost rule."""
+                assert configured is not None and verdict_queue is not None
+                if slot._settled:
+                    raise SlotAlreadySettled(slot.account_name, slot.verdict)
+                outcome = classify_invocation(result, strict_confirm=True, backend=_backend)
+                if _account_less:
+                    verdict = AccountVerdict.NOT_ACCOUNT
+                else:
+                    observed['attempts'] += 1
+                    try:
+                        verdict = next(verdict_queue)
+                    except StopIteration:
+                        raise AssertionError(
+                            f'make_gate_mock: observe for attempt {observed["attempts"]} '
+                            f'but only {len(configured)} verdicts were configured'
+                        ) from None
+                gate.on_agent_complete(result.cost_usd)
+                slot.verdict = verdict
+                slot._settled = True
+                return Decision(outcome, verdict, slot.account_name, slot.scope)
+
             def _slot_observe(result):
                 """The η bridge: production's one-verdict ``observe`` over the
                 double's pre-η per-arm calls (see the module docstring)."""
+                if configured is not None:
+                    return _slot_observe_configured(result)
                 if slot._settled:
                     raise SlotAlreadySettled(slot.account_name, slot.verdict)
                 outcome = classify_invocation(result, strict_confirm=True, backend=_backend)
