@@ -5349,8 +5349,8 @@ class SpeculativeMergeWorker:
         # bare-worker tests green).
         self._reprobe_interval_s: float = 120.0
         # β worker-lifetime host allocator (one slot per host, config-selected order: verify_host_policy).
-        # None until first _ensure_host_allocator(config) call — lazily built
-        # because config arrives per-MergeRequest, not at __init__ time.
+        # None until built from a config: by the harness at worker start
+        # (ensure_host_allocator, task 6670), or else by the first MergeRequest.
         self._host_allocator: HostAllocator | None = None
         # The docs-lane request whose landing waits for the local verify host, shown as awaiting_host.
         self._docs_awaiting_host: str | None = None
@@ -6400,10 +6400,13 @@ class SpeculativeMergeWorker:
     def _ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator:
         """Lazily build and cache the worker-lifetime HostAllocator.
 
-        Called on first use (config arrives per-MergeRequest; not available at
-        __init__ time).  The allocator is built once and reused for the worker's
-        lifetime so RemoteRunner instances are CACHED — enabling the
-        ``_last_pushed_main_sha`` dedup across consecutive calls.
+        Built on first use.  Normally that is the harness at worker start:
+        ``Harness._start_merge_worker`` calls :meth:`ensure_host_allocator`
+        with its config when a deployed sha is set (task 6670).  Failing that,
+        it is built lazily from the first MergeRequest's config; config is not
+        an ``__init__`` argument.  The allocator is built once and reused for
+        the worker's lifetime so RemoteRunner instances are CACHED — enabling
+        the ``_last_pushed_main_sha`` dedup across consecutive calls.
 
         Stable cwd: objects are shared across worktrees so the merge-sha push
         is valid from ``git_ops.project_root`` regardless of which worktree
@@ -6412,9 +6415,10 @@ class SpeculativeMergeWorker:
         Caching assumption: ``config.enabled_verify_runners`` (and therefore
         the resolved remote set) is assumed stable for the worker's lifetime.
         If a later MergeRequest carries a different runner list the cached
-        allocator silently uses the first-seen set — this is acceptable because
-        worker lifetime maps to a single scheduler dispatch session, within
-        which runner configuration does not change.
+        allocator silently keeps the set it was first built from, which may be
+        the harness's config rather than a MergeRequest's — this is acceptable
+        because worker lifetime maps to a single scheduler dispatch session,
+        within which runner configuration does not change.
 
         None-safe: when ``git_ops`` has no ``project_root`` the allocator is
         built transiently (no cache) with an empty remote list so that a later
