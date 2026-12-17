@@ -280,11 +280,10 @@ class AdmissionGate:
     ) -> AsyncIterator[AdmissionGrant]:
         """Wait for this request's turn, then hold it for the body of the ``async with``.
 
-        *policy* is read at every dispatch, so a reloaded slot count or order
-        applies to the very next grant; a reload also calls ``redispatch``, so
-        a raised slot count grants queued waiters at once. The wait is a
-        verify-slot wait on any bound ``shared.wait_ledger`` ledger; holding
-        the turn is not.
+        *policy* is read at every dispatch, so a changed slot count or order
+        applies to the very next grant, and ``redispatch`` runs that dispatch
+        when nothing arrives or departs. The wait is a verify-slot wait on any
+        bound ``shared.wait_ledger`` ledger; holding the turn is not.
         """
         role_class(request.role)
         waiter = _Waiter(
@@ -327,7 +326,7 @@ class AdmissionGate:
 
     def redispatch(self, policy: AdmissionPolicy) -> None:
         """Re-run the dispatch for a change that is neither an arrival nor a
-        departure: a host readmission, or a config reload that raises the slots."""
+        departure, such as a policy that now offers more slots."""
         self._dispatch(policy)
 
     def _leave(self, waiter: _Waiter, policy: Callable[[], AdmissionPolicy]) -> None:

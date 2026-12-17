@@ -212,7 +212,7 @@ class HostPool:
         self.gate(host).redispatch(self.policy(host, config))
 
     def redispatch_all(self, config: OrchestratorConfig) -> None:
-        """Re-offer every host gate's free turns under *config*'s current policy (a config reload)."""
+        """Re-offer every host gate's free turns under *config*'s current policy."""
         for host in self._hosts:
             self.gate(host).redispatch(self.policy(host, config))
 
