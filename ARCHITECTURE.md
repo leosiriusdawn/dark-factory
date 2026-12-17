@@ -247,7 +247,7 @@ default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
 default off and are not enabled for this project.
 
 An OS-level write sandbox for the implementer, debugger, simple_task,
-architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
+leaf_owner, architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
 `agents/sandbox_dispatch.py`). The shipped default stays off; a project
 enables it with a `sandbox:` block (this fleet's convention is to pin
 `backend: landlock`), and one that declares none inherits `enabled: false`
@@ -450,16 +450,25 @@ For a normal task, `TaskWorkflow._drive()`
    the architect creates the plan, the iterations link until the first
    iteration is logged. A ghost-loop check (`_recover_if_already_merged`) sends an already-landed
    branch straight to `done`.
-2. **Simple-task fast path (optional).** If `metadata.complexity == 'simple'`
-   and no hard-blocker token vetoes it (`migration`, `architecture`,
-   `integration test`, `design ... new`, `implement ... new feature`) and
-   `metadata.force_full_path` isn't set, `_run_simple_task()` runs: **one**
-   Sonnet agent (role `simple_task`) explores, plans, implements, and
-   commits in a single session. Success falls through to VERIFY; any other
-   verdict ends the dispatch there — done, blocked, or a requeue when the
-   plan's file scope needs a module lock another task holds. Only a give-up
-   (no plan, no step marked done, agent failure) discards the plan and runs
-   the full architect path instead.
+2. **Single-session paths (optional).** `_select_execution_path()` adapts the
+   task to `orchestrator/execution_path.py::select_execution_path`, the one
+   place the precedence lives, and every dispatch records its choice as an
+   `execution_path_selected` event. Two declarations can take a single
+   session instead of PLAN and EXECUTE:
+   `metadata.execution_path == 'leaf_owner'` runs one Opus agent (role
+   `leaf_owner`) on the full task record, and `metadata.complexity ==
+   'simple'` runs one Sonnet agent (role `simple_task`), unless a
+   hard-blocker token (`migration`, `architecture`, `integration test`,
+   `design ... new`, `implement ... new feature`) vetoes it.
+   `metadata.force_full_path` and the other runtime vetoes force the full
+   path for both. `_run_single_session()` then runs the chosen role, which
+   explores, plans, implements and commits in one session. Success falls
+   through to VERIFY. Any other verdict ends the dispatch there: done,
+   blocked, or a requeue when the plan's file scope needs a module lock
+   another task holds. Only a give-up (no plan, no step marked done, agent
+   failure) discards the plan and runs the full architect path instead. A
+   give-up at the turn or budget cap also stamps the path's
+   `metadata.routing` saturation flag, so later dispatches skip it.
 3. **PLAN.** `architect` explores the codebase, verifies its premises, and
    builds a step-by-step TDD plan (alternating test-step, implementation-
    step) via plan-tools (`create_plan`/`add_plan_step`/`confirm_plan`).
@@ -826,8 +835,8 @@ most for reasoning about safety:
   (`_mark_blocked`, `_finalise_merged_done`, `DeterministicRunner`) — no
   other agent can unilaterally declare a task's fate.
 - **`sandboxed=True`** is set on `implementer`, `debugger`, `simple_task`,
-  `architect`, `reviewer_comprehensive` and `judge` (the last three since
-  task 3262). For those roles it is an OS-enforced write boundary in
+  `leaf_owner`, `architect`, `reviewer_comprehensive` and `judge` (the last
+  three since task 3262, `leaf_owner` since task 5372). For those roles it is an OS-enforced write boundary in
   every project that enables the sandbox (Landlock; census:
   `docs/sandbox-fleet-status.md`), not just a scope declaration. §9 lists
   what it does not cover.
@@ -844,6 +853,7 @@ most for reasoning about safety:
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
 | `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
+| `leaf_owner` | Leaf-owner path (`execution_path='leaf_owner'`) | One session plans, implements and self-checks a band leaf; sandboxed | opus / max / $25 / 200 (4 h absolute cap, `invocation_timeout_by_role`) |
 | `module_tagger` (retired) | None: deleted by task 4523 (`plans/module-tagger-retirement-prd.md`) | Formerly predicted `metadata.files` for module-lock prediction; the name survives only in historical `runs.db` invocation rows and old `model_overrides` pins | — |
 | `unblock_auto` (skill-level) | `/unblock-low-risk`, watcher dry-run | Read-only, risk-labelled fix proposal | sonnet / high / $5 / 50 / 1200s |
 | `escalation-watcher-auto` (skill-level) | L1 rotations | Triage loop over pending escalations; rotates on a time/count limit | sonnet / high / $40 per rotation / 400 turns |
@@ -1213,8 +1223,8 @@ capture (crashes, startup, stack traces).
 Being direct about what's built but not (yet) turned on, so you don't assume
 a defense is active when it isn't:
 
-- **The OS sandbox confines writes only, and only for six roles.**
-  `implementer`, `debugger`, `simple_task`, `architect`,
+- **The OS sandbox confines writes only, and only for seven roles.**
+  `implementer`, `debugger`, `simple_task`, `leaf_owner`, `architect`,
   `reviewer_comprehensive` and `judge` run under Landlock in
   projects that enable it (the census lists which; a project without a
   `sandbox:` block runs them unconfined), with the whole worktree as their
