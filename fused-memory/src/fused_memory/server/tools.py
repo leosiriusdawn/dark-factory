@@ -5845,9 +5845,12 @@ def create_mcp_server(
         active is the same predicate get_entity filters on, so active false
         means get_entity leaves this edge out. Use this before concluding
         anything about node identity from an edge's absence in get_entity.
+        To move node X's end with reassign_edge, pass which_end='source' or
+        'target', whichever side has uuid X.
 
         Args:
-            edge_uuid: Full 36-character UUID of the edge; a prefix is refused
+            edge_uuid: UUID of the edge. The server expands a prefix naming
+                exactly one id to that full uuid; otherwise pass the full uuid
             project_id: Project scope (required)
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)

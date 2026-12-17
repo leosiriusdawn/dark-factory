@@ -43,7 +43,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'get_curator_state': 1250,
         'get_cycle_summary_presence': 3500,
         'get_dead_letters': 750,
-        'get_edge_by_uuid': 750,
+        'get_edge_by_uuid': 1000,
         'get_entity': 2500,
         'get_entity_by_uuid': 1250,
         'get_episodes': 750,
