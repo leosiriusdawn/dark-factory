@@ -323,8 +323,7 @@ class TestRedispatchAll:
         assert laptop.snapshot().depth == 0
         assert desk.snapshot().holders == ()
         release.set()
-        async with asyncio.timeout(5):
-            await asyncio.gather(*legs)
+        await asyncio.gather(*legs)
         benched.cancel()
         with pytest.raises(asyncio.CancelledError):
             await benched

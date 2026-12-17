@@ -282,10 +282,21 @@ def _make_reload_harness(tmp_path: Path, monkeypatch) -> tuple[Harness, Path]:
     return harness, config_path
 
 
-async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
-    async with asyncio.timeout(timeout):
-        while not predicate():
-            await asyncio.sleep(0.005)
+_SETTLE_YIELDS = 1000
+
+
+async def _settle(predicate: Callable[[], bool], *, label: str) -> None:
+    """Yield the event loop until *predicate* holds.
+
+    Every leg this file waits on runs on the test's own loop, so a count of
+    zero-length yields bounds the wait and no clock does: a predicate that
+    never holds fails here by *label*, whatever the host load.
+    """
+    for _ in range(_SETTLE_YIELDS):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f'{label}: still false after {_SETTLE_YIELDS} loop yields')
 
 
 class TestReloadReoffersQueuedTurns:
@@ -309,22 +320,22 @@ class TestReloadReoffersQueuedTurns:
                 await release.wait()
 
         legs = [asyncio.create_task(leg('H'))]
-        await _until(lambda: len(gate.snapshot().holders) == 1)
+        await _settle(lambda: entered['H'].is_set(), label='H holds the only slot')
         legs += [asyncio.create_task(leg(task_id)) for task_id in ('W1', 'W2')]
         try:
-            await _until(lambda: gate.snapshot().depth == 2)
+            await _settle(lambda: gate.snapshot().depth == 2, label='W1 and W2 queue')
 
             _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=3)
             report = await harness.reload_config()
 
             assert report['applied']['verify_admission_task_slots'] == {'old': 1, 'new': 3}
-            async with asyncio.timeout(5):
-                await entered['W1'].wait()
-                await entered['W2'].wait()
+            await _settle(
+                lambda: entered['W1'].is_set() and entered['W2'].is_set(),
+                label='the reload grants W1 and W2 a turn',
+            )
             assert not release.is_set()
             assert [h.request.task_id for h in gate.snapshot().holders] == ['H', 'W1', 'W2']
             assert gate.snapshot().depth == 0
         finally:
             release.set()
-            async with asyncio.timeout(5):
-                await asyncio.gather(*legs, return_exceptions=True)
+            await asyncio.gather(*legs, return_exceptions=True)
