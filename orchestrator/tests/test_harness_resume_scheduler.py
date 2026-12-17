@@ -321,7 +321,7 @@ class TestAutoResumeOnEscalationResolve:
 
     @pytest.mark.asyncio
     async def test_resolve_sentinel_when_not_paused_is_noop(self, tmp_path: Path) -> None:
-        """Gate on is_paused: a resolution arriving post-resume schedules nothing."""
+        """Gate on the held releasable classes: with none held, a resolution schedules nothing."""
         harness, _ = _make_harness(tmp_path)
         assert harness.scheduler.is_paused is False
 

@@ -247,6 +247,7 @@ from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalatio
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
+    classes_released_by_pause_escalation,
     policy_for,
 )
 from orchestrator.proc_supervision import EscalationSpec
@@ -1617,6 +1618,10 @@ def task_report_from_run(
         charter_class=terminal_report.charter_class,
         merge_sha=terminal_report.merge_sha,
     )
+
+
+def _released_by_pause_escalation_names() -> str:
+    return ', '.join(c.value for c in classes_released_by_pause_escalation())
 
 
 def _repend_while_paused_note(task_id: str, pause_reason: str) -> str:
@@ -3476,10 +3481,14 @@ class Harness:
                             ):
                                 logger.warning(
                                     'Scheduler paused — idling (no active '
-                                    'tasks). reason=%r  Resolve the L1 '
-                                    'escalation / resume_scheduler() to '
-                                    'continue.',
+                                    'tasks). held=%s oldest reason=%r  '
+                                    'Resolving the scheduler-pause L1 '
+                                    'releases only the automatic holds (%s); '
+                                    'an operator hold needs '
+                                    "resume_scheduler(pause_class='operator').",
+                                    [c.value for c in self.scheduler.active_holds.classes()],
                                     self.scheduler.pause_reason,
+                                    _released_by_pause_escalation_names(),
                                 )
                                 self._last_paused_idle_log = now
                             await asyncio.sleep(_PAUSED_IDLE_POLL_SECS)
@@ -8752,7 +8761,7 @@ class Harness:
                     'The process stays alive and idles; the escalation MCP server '
                     'remains reachable. Investigate why work was parked, then '
                     'resolve this escalation to release the automatic holds '
-                    '(cost_ceiling, no_landings, watcher_guard) in-process (no '
+                    f'({_released_by_pause_escalation_names()}) in-process (no '
                     'restart needed). An operator hold is released only by '
                     "resume_scheduler with pause_class='operator'."
                 ),
@@ -19884,8 +19893,7 @@ class Harness:
         persists the pause to runs.db (survives restart), and emits
         ``scheduler_paused`` — but does NOT file an auto-resumable scheduler-pause
         L1 (``file_escalation=False``).  A deliberate operator halt should not
-        notify the operator of their own action, and an auto-watcher resolving
-        that L1 would silently undo the halt.  Reversed by
+        notify the operator of their own action.  Reversed by
         ``force_resume_scheduler`` / ``resume_scheduler``.
 
         ``pause_class`` defaults to the operator MCP tool's class; automatic
@@ -20043,8 +20051,8 @@ class Harness:
         ``file_escalation`` defaults True for every automatic trip
         (cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
-        operator of their own action is noise, and worse — the auto-watcher /
-        unblock-low-risk skill could resolve that L1 and silently undo the halt.
+        operator of their own action is noise.  Resolving the L1 never releases
+        an operator hold (``PausePolicy.released_by_pause_escalation``).
 
         Called directly by sibling tasks (cost-ceiling 1323).
         """

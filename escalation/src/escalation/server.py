@@ -5625,14 +5625,14 @@ def create_server(
         None) and persists the pause to runs.db, so the halt survives a restart.
 
         Unlike an automatic park-stop / cost-ceiling / EWA trip, this does NOT
-        file an auto-resumable scheduler-pause L1: notifying the operator of their
-        own deliberate halt is noise, and an auto-watcher resolving that L1 would
-        silently undo the halt.  Reversed by resume_scheduler.
+        file a scheduler-pause L1: notifying the operator of their own
+        deliberate halt is noise.  Reversed by resume_scheduler.
 
         Operator-only: this tool appears in no agent role's allow-list, so
         autonomous orchestrator agents cannot call it.  ``reason`` is required for
-        audit.  Returns ``{halted, was_paused, prior_reason, reason}`` (or an
-        ``error`` when the server is running standalone with no harness wired).
+        audit.  Returns ``{halted, was_paused, prior_reason, prior_pause_class,
+        reason, requested_pause_class, active_holds}`` (or an ``error`` when the
+        server is running standalone with no harness wired).
         """
         if harness is None:
             return {

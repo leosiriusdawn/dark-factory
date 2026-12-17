@@ -165,6 +165,11 @@ def policy_for(pause_class: PauseClass | str) -> PausePolicy:
     return PAUSE_POLICY[member]
 
 
+def classes_released_by_pause_escalation() -> tuple[PauseClass, ...]:
+    """The classes a resolved scheduler-pause L1 releases, in enum order."""
+    return tuple(c for c in PauseClass if PAUSE_POLICY[c].released_by_pause_escalation)
+
+
 def stored_pause_class(value: str | None) -> PauseClass:
     """The class of a persisted hold; a NULL or unrecognised value reads as operator.
 

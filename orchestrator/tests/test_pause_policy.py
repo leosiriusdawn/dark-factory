@@ -11,6 +11,7 @@ from orchestrator.pause_policy import (
     PausePolicy,
     Rehydration,
     Retestability,
+    classes_released_by_pause_escalation,
     policy_for,
     stored_pause_class,
 )
@@ -121,6 +122,16 @@ class TestPolicyTable:
             and policy_for(c).predicate_retestable is Retestability.NO
         }
         assert blind_halters == {PauseClass.WATCHER_GUARD}
+
+
+class TestClassesReleasedByPauseEscalation:
+    def test_is_exactly_the_rows_whose_column_is_true(self):
+        assert classes_released_by_pause_escalation() == (
+            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS, PauseClass.WATCHER_GUARD,
+        )
+
+    def test_never_includes_operator(self):
+        assert PauseClass.OPERATOR not in classes_released_by_pause_escalation()
 
 
 class TestRequireMayHalt:
