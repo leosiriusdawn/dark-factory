@@ -347,3 +347,90 @@ async def test_a_returned_budget_abort_records_its_ceiling(tmp_path):
     (row,) = _invocation_rows(db_path)
     assert (row['capped'], row['capped_reason'], row['returned']) == (1, 'budget', 1)
     assert row['invocation_id']
+
+
+# ── B6b: the ungated path runs the same executor ────────────────────────────
+
+
+def _cli_rejected() -> AgentResult:
+    """A pre-turn CLI rejection: no prompt reached the CLI, nothing was billed."""
+    return AgentResult(
+        success=False,
+        output='',
+        subtype='error_cli_input_rejected',
+        stderr=(
+            'Error: Input must be provided either through stdin or as a prompt '
+            'argument when using --print\n'
+        ),
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=2_100,
+    )
+
+
+async def test_b6b_ungated_attempts_are_classified_once_each_by_the_loop(tmp_path):
+    db_path = tmp_path / 'runs.db'
+    cli = scripted_invoke(_cli_rejected(), AgentResult(success=True, output='done', cost_usd=0.3))
+    async with CostStore(db_path) as store:
+        with (
+            patch(
+                'shared.usage_gate.classify_invocation', wraps=classify_invocation,
+            ) as gate_spy,
+            patch(
+                'shared.cli_invoke.classify_invocation', wraps=classify_invocation,
+            ) as loop_spy,
+        ):
+            result = await invoke_with_cap_retry(
+                None, 'b6b', invoke_fn=cli, prompt='the task',
+                cost_store=store, run_id='run-1',
+            )
+
+    assert result.success is True
+    assert (gate_spy.call_count, loop_spy.call_count) == (0, 2)
+    assert len(cli.calls) == 2
+    assert cli.calls[1]['prompt'] == 'the task'
+    assert 'resume_session_id' not in cli.calls[1]
+    rows = _invocation_rows(db_path)
+    assert len({r['invocation_id'] for r in rows}) == 1
+    assert rows[0]['invocation_id']
+    assert [r['attempt'] for r in rows] == [1, 2]
+    assert [r['returned'] for r in rows] == [0, 1]
+
+
+async def test_b6b_ungated_rejected_resume_retries_fresh():
+    """C7 rows 4/8/9 apply ungated: a resume the CLI refused retries fresh."""
+    cli = scripted_invoke(
+        measured_resume_rejection('sess-crashed'),
+        AgentResult(success=True, output='done', cost_usd=0.3),
+    )
+    result = await invoke_with_cap_retry(
+        None, 'b6b-resume', invoke_fn=cli, prompt='the task',
+        resume_session_id='sess-crashed',
+    )
+
+    assert result.success is True
+    assert len(cli.calls) == 2
+    assert cli.calls[0]['resume_session_id'] == 'sess-crashed'
+    assert 'resume_session_id' not in cli.calls[1]
+    assert cli.calls[1]['prompt'] == 'the task'
+    assert result.resume_fallbacks == 1
+    assert result.resume_fallback_session_ids == ('sess-crashed',)
+
+
+async def test_b6b_an_ungated_cap_is_returned_with_an_account_row():
+    cost_store = make_mock_cost_store()
+    cli = scripted_invoke(
+        AgentResult(success=False, output=_CAP_TEXT, cost_usd=0.2, turns=1),
+        AgentResult(success=True, output='done', cost_usd=0.3),
+    )
+    with patch(_SLEEP_PATCH, new_callable=AsyncMock) as sleep:
+        result = await invoke_with_cap_retry(
+            None, 'b6b-cap', invoke_fn=cli, prompt='the task', cost_store=cost_store,
+        )
+
+    assert result.success is False
+    assert len(cli.calls) == 1
+    sleep.assert_not_awaited()
+    row = cost_store.save_invocation.await_args.kwargs
+    assert (row['capped'], row['capped_reason'], row['returned']) == (True, 'account', True)
+    assert row['attempt'] == 1
