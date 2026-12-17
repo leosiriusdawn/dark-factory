@@ -214,6 +214,7 @@ async def _file_stalls(h: Harness, live_tasks, *task_ids: str) -> list[Escalatio
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium  # the teardown's real slot-clear poll sleeps 0.05s
 class TestARulingOnAStallRecord:
     async def test_a_restart_acts_on_the_real_task(self, harness, live_tasks, live_workflow):
         [l1] = await _file_stalls(harness, live_tasks, TID)

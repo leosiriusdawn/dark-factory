@@ -40,6 +40,7 @@ from escalation.models import (
     cascade_parent_id,
 )
 from escalation.pins import classify_pins
+from escalation.ruling_target import ruling_target
 from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
@@ -18138,9 +18139,19 @@ class Harness:
                 escalation.id, escalation.task_id, cascade_head.id,
             )
             return
+        # A record under a sentinel names no store task: the teardown acts on
+        # its target_task_id, or on nothing (task 14098). The resolve_issue
+        # gate refuses such rulings first; this covers in-process resolves.
+        task_id = ruling_target(escalation, effect.workflow_disposition)
+        if task_id is None:
+            logger.info(
+                'escalation %s: %s on sentinel subject %s acts on no task',
+                escalation.id, action, escalation.task_id,
+            )
+            return
         self._schedule_coro_threadsafe(
             self._action_teardown_and_set_status(
-                escalation.task_id, effect.target_status, action,
+                task_id, effect.target_status, action,
                 escalation_id=escalation.id,
                 recut=(
                     self._restart_recut_ruling(escalation, parent)
@@ -18151,7 +18162,7 @@ class Harness:
                 ),
             ),
             label=(
-                f'action-teardown task {escalation.task_id} '
+                f'action-teardown task {task_id} '
                 f'action={action} target={effect.target_status}'
             ),
         )
