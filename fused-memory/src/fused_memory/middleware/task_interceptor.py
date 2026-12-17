@@ -74,7 +74,7 @@ from fused_memory.backends.task_backend_types import (
     TaskFactsRow,
     TaskPageResult,
 )
-from fused_memory.backends.task_rows_sql import TaskOrder
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.config.schema import CuratorConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import (

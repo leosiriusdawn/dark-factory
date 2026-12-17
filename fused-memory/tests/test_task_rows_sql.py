@@ -20,15 +20,13 @@ from shared.project_layout import tasks_db
 from shared.task_store_schema import TASK_STORE_DDL
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.backends.task_projection import parse_task_projection
 from fused_memory.backends.task_rows_sql import (
     SQLITE_INTEGER_MAX,
     TASK_COLUMNS,
-    InvalidTaskOrder,
-    TaskOrder,
     TaskWindow,
     metadata_object_doc,
-    parse_task_order,
     task_rows_query,
 )
 from fused_memory.config.schema import TaskmasterConfig
@@ -357,25 +355,6 @@ def test_an_empty_statuses_list_is_rejected():
 
 
 # ── (i) ordering ──────────────────────────────────────────────────────
-
-
-def test_parse_task_order_maps_the_wire_values_to_members():
-    assert parse_task_order(None) is TaskOrder.ID
-    assert parse_task_order('id') is TaskOrder.ID
-    assert parse_task_order('updated_at_desc') is TaskOrder.UPDATED_AT_DESC
-
-
-@pytest.mark.parametrize('value', ['updatedAt', 'ID', 'updated_at', '', 5, ['id']])
-def test_parse_task_order_rejects_anything_else_naming_it_and_the_allowed_values(value):
-    with pytest.raises(InvalidTaskOrder) as caught:
-        parse_task_order(value)
-
-    assert isinstance(caught.value, ValueError)
-    assert repr(value) in str(caught.value)
-    for member in TaskOrder:
-        assert member.value in str(caught.value)
-    assert caught.value.value == value
-    assert caught.value.allowed == tuple(member.value for member in TaskOrder)
 
 
 # id -> (updated_at, status); 2 and 5 share a timestamp.

@@ -16,7 +16,7 @@ import pytest
 from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
 from shared.project_layout import tasks_db
 
-from fused_memory.backends.task_rows_sql import TaskOrder
+from fused_memory.backends.task_order import TaskOrder
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -112,6 +112,21 @@ async def test_a_recency_page_is_the_window_of_the_unpaged_read_on_both_seams(
             )
 
             assert page == {'tasks': unpaged[offset:offset + limit], 'total': len(unpaged)}
+
+
+@pytest.mark.asyncio
+async def test_a_paged_ids_read_windows_only_the_listed_members_on_both_seams(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        ids = await _seed(stack)
+        listed = [ids[0], ids[1], ids[3], ids[4], '999999']
+
+        for seam in _seams(stack):
+            page = await seam.get_task_page(
+                stack.root, ids=listed, order_by=TaskOrder.UPDATED_AT_DESC, limit=2, offset=1,
+            )
+
+            assert _ids_of(page) == _recency(ids, listed[:4])[1:3]
+            assert page['total'] == 4
 
 
 @pytest.mark.asyncio
@@ -249,6 +264,21 @@ async def test_the_tool_fetches_explicit_members(tmp_path: Path):
         assert 'project_id' in result
         assert _ids_of(narrowed) == sorted([second, ids[3]], key=int)
         assert all(set(task) == {'id', 'status'} for task in narrowed['tasks'])
+
+
+@pytest.mark.asyncio
+async def test_the_tool_pages_an_ids_read_counting_only_the_listed_members(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        ids = await _seed(stack)
+        listed = [ids[0], ids[1], ids[3], ids[4], '999999']
+        unpaged = _ids_of(await _tool(stack, ids=listed, order_by='updated_at_desc'))
+
+        page = await _tool(stack, ids=listed, page_size=2, offset=1, order_by='updated_at_desc')
+
+        assert unpaged == _recency(ids, listed[:4])
+        assert _ids_of(page) == unpaged[1:3]
+        assert page['pagination']['total'] == 4
+        assert page['pagination']['has_more'] is True
 
 
 @pytest.mark.asyncio

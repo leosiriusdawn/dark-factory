@@ -51,16 +51,16 @@ from fused_memory.backends.metadata_lookup import (
     InvalidMetadataLookupError,
     validate_metadata_query,
 )
+from fused_memory.backends.task_order import (
+    InvalidTaskOrder,
+    TaskOrder,
+    parse_task_order,
+)
 from fused_memory.backends.task_projection import (
     InvalidTaskProjectionField,
     parse_task_projection,
 )
-from fused_memory.backends.task_rows_sql import (
-    InvalidTaskOrder,
-    TaskOrder,
-    parse_task_order,
-    window_count_error,
-)
+from fused_memory.backends.task_rows_sql import window_count_error
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import (
     DEFAULT_CONFIG_PATH,

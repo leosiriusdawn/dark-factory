@@ -111,6 +111,7 @@ from fused_memory.backends.task_backend_types import (
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.backends.task_projection import (
     SCHEMA_OPTIONAL_ROW_KEYS,
     TaskProjection,
@@ -118,7 +119,6 @@ from fused_memory.backends.task_projection import (
 )
 from fused_memory.backends.task_rows_sql import (
     TASK_COLUMNS,
-    TaskOrder,
     TaskWindow,
     metadata_object_doc,
     task_rows_query,

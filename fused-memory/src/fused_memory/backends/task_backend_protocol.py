@@ -37,7 +37,7 @@ from fused_memory.backends.task_backend_types import (
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
-from fused_memory.backends.task_rows_sql import TaskOrder
+from fused_memory.backends.task_order import TaskOrder
 
 
 @runtime_checkable
@@ -85,7 +85,7 @@ class TaskBackendProtocol(Protocol):
         """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``.
 
         ``ids`` narrows to those tasks, an unknown or non-numeric id omitted;
-        ``order_by`` is ``fused_memory/backends/task_rows_sql.py::TaskOrder``.
+        ``order_by`` is ``fused_memory/backends/task_order.py::TaskOrder``.
         """
         ...
 

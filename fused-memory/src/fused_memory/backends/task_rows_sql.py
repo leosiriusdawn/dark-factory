@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any
 
+from fused_memory.backends.task_order import TaskOrder
 from fused_memory.backends.task_projection import TaskProjection
 
 TASK_COLUMNS: tuple[str, ...] = (
@@ -66,41 +66,12 @@ class TaskWindow:
                 raise ValueError(error)
 
 
-class TaskOrder(StrEnum):
-    """The order get_tasks returns rows in; each value is its wire spelling."""
-
-    ID = 'id'
-    UPDATED_AT_DESC = 'updated_at_desc'
-
-
 # The id tiebreak makes every order total, so consecutive windows tile with
 # no gap and no duplicate even where updated_at values are shared.
 _ORDER_TERMS: dict[TaskOrder, tuple[str, ...]] = {
     TaskOrder.ID: ('id',),
     TaskOrder.UPDATED_AT_DESC: ('updated_at DESC', 'id DESC'),
 }
-
-
-class InvalidTaskOrder(ValueError):
-    """An ``order_by`` value that names no ``TaskOrder``."""
-
-    def __init__(self, value: object) -> None:
-        self.value = value
-        self.allowed: tuple[str, ...] = tuple(member.value for member in TaskOrder)
-        super().__init__(
-            f'cannot order by {value!r}: order_by must be one of {list(self.allowed)}',
-        )
-
-
-def parse_task_order(value: object) -> TaskOrder:
-    """The ``TaskOrder`` a wire ``order_by`` names; ``None`` is ``TaskOrder.ID``."""
-    if value is None:
-        return TaskOrder.ID
-    if isinstance(value, str):
-        for member in TaskOrder:
-            if member.value == value:
-                return member
-    raise InvalidTaskOrder(value)
 
 
 def _order_by(order: TaskOrder, prefix: str = '') -> str:
