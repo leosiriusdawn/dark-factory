@@ -47,6 +47,7 @@ from shared.runs_read.scheduler import MalformedSchedulerStateRow, scheduler_sta
 __all__ = [
     'BuiltOnRecord',
     'CheckedSchedulerState',
+    'HoldRecord',
     'HolderRoles',
     'MalformedSnapshotError',
     'OverrideRecord',
@@ -148,12 +149,24 @@ class BuiltOnRecord(BaseModel):
     kind: EdgeKind
 
 
+class HoldRecord(BaseModel):
+    """One active scheduler hold; ``pause_class`` is NULL on a legacy runs.db row."""
+
+    model_config = _RECORD_CONFIG
+
+    pause_class: str | None
+    reason: str
+    held_since: str
+
+
 class SchedulerStateSnapshot(BaseModel):
     """``parks`` maps each owner to the modules it tops; ``park_stacks`` maps each
     module to its whole stack, bottom to top, as open entry records; ``lock_depth``
     is the depth the producer normalises lock keys to. ``pause_class`` is the wire
     value of ``orchestrator/src/orchestrator/pause_policy.py::PauseClass`` (shared
-    cannot import orchestrator), ``None`` when not paused. ``held_by_task`` maps
+    cannot import orchestrator), ``None`` when not paused. ``active_holds`` is the
+    full hold set, oldest first; ``pause_reason`` and ``pause_class`` are the
+    oldest hold's. ``held_by_task`` maps
     each holding task to its sorted lock keys and names every holder of a shared
     key, while ``current_holders`` names one holder per key, for display.
     ``holder_limits`` maps each held key to the producer lock table's holder
@@ -191,6 +204,7 @@ class SchedulerStateSnapshot(BaseModel):
     is_paused: bool = False
     pause_reason: str | None = None
     pause_class: str | None = None
+    active_holds: tuple[HoldRecord, ...] = ()
     requeue_cooldowns: Mapping[str, RequeueCooldown] = Field(default_factory=dict)
     snapshot_at: AwareDatetime | None = None
 
@@ -288,9 +302,11 @@ class CheckedSchedulerState(SchedulerStateSnapshot):
 
 
 @dataclass(frozen=True)
-class _PauseRowRead:
+class _PauseRowsRead:
+    """One project's pause rows, oldest first; empty when nothing is paused."""
+
     readable: bool
-    row: PauseRow | None = None
+    rows: tuple[PauseRow, ...] = ()
 
 
 def read_scheduler_state_checked(root: StrPath, *, now: datetime) -> CheckedSchedulerState:
@@ -311,25 +327,29 @@ def read_scheduler_state_checked(root: StrPath, *, now: datetime) -> CheckedSche
     if now.tzinfo is None:
         raise ValueError(f'now must be timezone-aware; got naive {now.isoformat()!r}')
     snapshot = _read_snapshot(scheduler_state_json(root))
-    row_read = _read_pause_row(runs_db(root))
+    rows_read = _read_pause_rows(runs_db(root))
+    oldest = rows_read.rows[0] if rows_read.rows else None
     served = snapshot if snapshot is not None else CheckedSchedulerState()
     disagreement = (
         snapshot is not None
-        and row_read.readable
-        and snapshot.is_paused != (row_read.row is not None)
+        and rows_read.readable
+        and snapshot.is_paused != (oldest is not None)
     )
     update: dict[str, Any] = {
         'snapshot_age_s': (
             (now - served.snapshot_at).total_seconds() if served.snapshot_at is not None else None
         ),
-        'pause_row': row_read.row,
+        'pause_row': oldest,
         'pause_disagreement': disagreement,
     }
-    if row_read.readable and (snapshot is None or disagreement):
-        row = row_read.row
-        update['is_paused'] = row is not None
-        update['pause_reason'] = row.reason if row is not None else None
-        update['pause_class'] = row.pause_class if row is not None else None
+    if rows_read.readable and (snapshot is None or disagreement):
+        update['is_paused'] = oldest is not None
+        update['pause_reason'] = oldest.reason if oldest is not None else None
+        update['pause_class'] = oldest.pause_class if oldest is not None else None
+        update['active_holds'] = tuple(
+            HoldRecord(pause_class=row.pause_class, reason=row.reason, held_since=row.pause_at)
+            for row in rows_read.rows
+        )
     return served.model_copy(update=update)
 
 
@@ -348,35 +368,42 @@ def _read_snapshot(path: Path) -> CheckedSchedulerState | None:
         return None
 
 
-def _read_pause_row(path: Path) -> _PauseRowRead:
+def _read_pause_rows(path: Path) -> _PauseRowsRead:
     try:
         result = read_runs_db(path, scheduler_state_rows())
     except MalformedSchedulerStateRow as exc:
         logger.warning('runs.db %s pause row is malformed: %s', path, exc)
-        return _PauseRowRead(readable=False)
+        return _PauseRowsRead(readable=False)
     if isinstance(result, Absent):
-        return _PauseRowRead(readable=False)
+        return _PauseRowsRead(readable=False)
     if isinstance(result, Unreadable):
         logger.warning(
             'runs.db %s pause row is unreadable (%s): %s',
             result.path, result.error_type, result.reason,
         )
-        return _PauseRowRead(readable=False)
+        return _PauseRowsRead(readable=False)
     found = result.value
     if not found:
-        return _PauseRowRead(readable=True)
-    if len(found) > 1:
+        return _PauseRowsRead(readable=True)
+    project_ids = list(dict.fromkeys(found_row.project_id for found_row in found))
+    if len(project_ids) > 1:
         logger.warning(
             'runs.db %s holds pause rows for several project_ids %s; serving the latest, '
-            'though the orchestrator restores and clears only the row keyed on its configured project_id',
-            path, [found_row.project_id for found_row in found],
+            'though the orchestrator restores and clears only the rows keyed on its configured project_id',
+            path, project_ids,
         )
-    latest = found[0]
+    latest_project = found[0].project_id
     try:
-        row = PauseRow(
-            reason=latest.pause_reason, pause_at=latest.pause_at, pause_class=latest.pause_class,
+        rows = tuple(
+            PauseRow(
+                reason=found_row.pause_reason,
+                pause_at=found_row.pause_at,
+                pause_class=found_row.pause_class,
+            )
+            for found_row in reversed(found)
+            if found_row.project_id == latest_project
         )
     except ValidationError as exc:
         logger.warning('runs.db %s pause row is malformed: %s', path, exc)
-        return _PauseRowRead(readable=False)
-    return _PauseRowRead(readable=True, row=row)
+        return _PauseRowsRead(readable=False)
+    return _PauseRowsRead(readable=True, rows=rows)

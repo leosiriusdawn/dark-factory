@@ -11,6 +11,7 @@ from orchestrator.pause_policy import (
     PausePolicy,
     Rehydration,
     Retestability,
+    classes_released_by_pause_escalation,
     policy_for,
     stored_pause_class,
 )
@@ -57,6 +58,7 @@ def _policy(
     may_halt: bool = True,
     persisted: bool = True,
     bound: Bound = Bound.UNBOUNDED,
+    released_by_pause_escalation: bool = False,
 ) -> PausePolicy:
     return PausePolicy(
         pause_class=pause_class,
@@ -66,6 +68,7 @@ def _policy(
         rehydration=rehydration,
         live_recovery=live_recovery,
         bound=bound,
+        released_by_pause_escalation=released_by_pause_escalation,
     )
 
 
@@ -91,13 +94,18 @@ class TestPolicyTable:
                 live_recovery=LiveRecovery.NOT_APPLICABLE,
                 bound=Bound.NOT_APPLICABLE,
             ),
-            _policy(PauseClass.COST_CEILING, Retestability.YES),
+            _policy(
+                PauseClass.COST_CEILING, Retestability.YES, released_by_pause_escalation=True,
+            ),
             _policy(
                 PauseClass.NO_LANDINGS,
                 Retestability.PARTIAL,
                 live_recovery=LiveRecovery.OWN_EVIDENCE,
+                released_by_pause_escalation=True,
             ),
-            _policy(PauseClass.WATCHER_GUARD, Retestability.NO),
+            _policy(
+                PauseClass.WATCHER_GUARD, Retestability.NO, released_by_pause_escalation=True,
+            ),
             _policy(PauseClass.OPERATOR, Retestability.NOT_APPLICABLE),
         ],
         ids=lambda policy: policy.pause_class.value,
@@ -114,6 +122,16 @@ class TestPolicyTable:
             and policy_for(c).predicate_retestable is Retestability.NO
         }
         assert blind_halters == {PauseClass.WATCHER_GUARD}
+
+
+class TestClassesReleasedByPauseEscalation:
+    def test_is_exactly_the_rows_whose_column_is_true(self):
+        assert classes_released_by_pause_escalation() == (
+            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS, PauseClass.WATCHER_GUARD,
+        )
+
+    def test_never_includes_operator(self):
+        assert PauseClass.OPERATOR not in classes_released_by_pause_escalation()
 
 
 class TestRequireMayHalt:

@@ -333,7 +333,7 @@ class TestTheStoredEwaIsEvidenceOnly:
         await harness._load_persisted_scheduler_pause()
 
         assert harness.scheduler.is_paused is False
-        assert run_store.load_scheduler_pause(project_id) is None
+        assert run_store.load_scheduler_pauses(project_id) == []
         assert harness._restored_pause_reason is None
         assert harness._ewa_value == 0.0
         [event] = query_events(event_store, 'scheduler_pause_restored')
@@ -354,6 +354,5 @@ class TestTheStoredEwaIsEvidenceOnly:
         await _tripping_step(harness)
 
         assert harness._ewa_value != 5.0
-        row = run_store.load_scheduler_pause(harness.config.fused_memory.project_id)
-        assert row is not None
+        [row] = run_store.load_scheduler_pauses(harness.config.fused_memory.project_id)
         assert row['ewa_value'] == 5.0

@@ -247,6 +247,7 @@ from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalatio
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
+    classes_released_by_pause_escalation,
     policy_for,
 )
 from orchestrator.proc_supervision import EscalationSpec
@@ -1619,6 +1620,10 @@ def task_report_from_run(
     )
 
 
+def _released_by_pause_escalation_names() -> str:
+    return ', '.join(c.value for c in classes_released_by_pause_escalation())
+
+
 def _repend_while_paused_note(task_id: str, pause_reason: str) -> str:
     return (
         f'{REPEND_WHILE_PAUSED_MARKER} task {task_id} is pending, but dispatch is '
@@ -2083,9 +2088,9 @@ class Harness:
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
-        # Class of a persisted hold that startup declined, whose prior run's
+        # Classes of persisted holds that startup declined, whose prior run's
         # pause L1 is dismissed once the escalation queue exists.
-        self._declined_pause_class: PauseClass | None = None
+        self._declined_pause_classes: tuple[PauseClass, ...] = ()
 
         # Digest + EWA trip counters (task 1327 AFK hardening).
         # Delegated to _init_digest_state() so test helpers can call the same
@@ -3476,10 +3481,14 @@ class Harness:
                             ):
                                 logger.warning(
                                     'Scheduler paused — idling (no active '
-                                    'tasks). reason=%r  Resolve the L1 '
-                                    'escalation / resume_scheduler() to '
-                                    'continue.',
+                                    'tasks). held=%s oldest reason=%r  '
+                                    'Resolving the scheduler-pause L1 '
+                                    'releases only the automatic holds (%s); '
+                                    'an operator hold needs '
+                                    "resume_scheduler(pause_class='operator').",
+                                    [c.value for c in self.scheduler.active_holds.classes()],
                                     self.scheduler.pause_reason,
+                                    _released_by_pause_escalation_names(),
                                 )
                                 self._last_paused_idle_log = now
                             await asyncio.sleep(_PAUSED_IDLE_POLL_SECS)
@@ -8751,8 +8760,10 @@ class Harness:
                     f'Reason: {reason}\n\n'
                     'The process stays alive and idles; the escalation MCP server '
                     'remains reachable. Investigate why work was parked, then '
-                    'resolve this escalation / call resume_scheduler() to resume '
-                    'dispatch in-process (no restart needed).'
+                    'resolve this escalation to release the automatic holds '
+                    f'({_released_by_pause_escalation_names()}) in-process (no '
+                    'restart needed). An operator hold is released only by '
+                    "resume_scheduler with pause_class='operator'."
                 ),
                 suggested_action='investigate_and_resume_scheduler',
                 level=1,
@@ -9412,7 +9423,8 @@ class Harness:
                     f'= {self._no_landings_breaker.disk_free_floor_bytes // (1024**3)} GiB).  '
                     'Anti-flap: after auto-resume a fresh full window of flat+falling '
                     'samples is required to re-trip.\n\n'
-                    'force_resume_scheduler() remains the manual override if neither '
+                    "force_resume_scheduler(pause_class='no_landings') remains the "
+                    'manual override if neither '
                     'condition fires (e.g. disk is recovering slowly but has not yet '
                     'crossed the floor, and no new landings are occurring).'
                 ),
@@ -9483,8 +9495,9 @@ class Harness:
 
         * ``action='halt'``:  ``force_halt_scheduler(reason,
           PauseClass.NO_LANDINGS)`` + ``_file_no_landings_info_escalation(trip)``
-        * ``action='resume'``: ``force_resume_scheduler(reason)`` +
-          ``_resolve_no_landings_info_escalation(trip)``
+        * ``action='resume'``: ``force_resume_scheduler(reason,
+          PauseClass.NO_LANDINGS)`` + ``_resolve_no_landings_info_escalation(trip)``,
+          which releases only the breaker's own hold
 
         No-op when ``_merge_worker`` is None (bare harness / unit tests).
         Fail-open on ``OSError`` from ``shutil.disk_usage`` so a transient
@@ -9492,9 +9505,9 @@ class Harness:
         Mirrors ``_run_main_tip_sweep`` as the single-pass testable entry point.
 
         **Reconciliation (suggestion 2):** if the breaker thinks it is tripped
-        but the scheduler is no longer paused (an operator or another path
-        resumed it externally), the breaker is reset so it re-arms trip
-        detection rather than silently stopping guard.
+        but its NO_LANDINGS hold is gone (an operator or another path released
+        it, whatever other holds remain), the breaker is reset so it re-arms
+        trip detection rather than silently stopping guard.
 
         **Idle-queue guard (suggestion 3):** when the merge queue is confirmed
         empty (``snapshot['depth'] == 0``) and the breaker is not already
@@ -9516,14 +9529,16 @@ class Harness:
 
         landings_total: int = metrics['landings_total']
 
-        # Reconcile breaker state with actual scheduler state.  If something
-        # outside the breaker (operator call, another auto-resume path) un-paused
-        # the scheduler while the breaker still thinks it is tripped, the breaker
-        # would silently stop evaluating trip conditions.  Detect and reset it so
-        # guard re-arms for the next full window.
-        if self._no_landings_breaker.is_tripped and not self.scheduler.is_paused:
+        # Reconcile breaker state with its own hold.  If something outside the
+        # breaker released NO_LANDINGS while the breaker still thinks it is
+        # tripped, the breaker would silently stop evaluating trip conditions.
+        # Detect and reset it so guard re-arms for the next full window.
+        if (
+            self._no_landings_breaker.is_tripped
+            and PauseClass.NO_LANDINGS not in self.scheduler.active_holds
+        ):
             logger.info(
-                'No-landings breaker: scheduler was externally resumed — re-arming'
+                'No-landings breaker: its hold was externally released — re-arming'
             )
             self._no_landings_breaker.reset()
             self._resolve_no_landings_info_escalation()  # best-effort cleanup
@@ -9602,7 +9617,9 @@ class Harness:
             )
             self._file_no_landings_info_escalation(trip)
         elif trip.action == 'resume':
-            await self.force_resume_scheduler(reason=trip.reason)
+            await self.force_resume_scheduler(
+                reason=trip.reason, pause_class=PauseClass.NO_LANDINGS,
+            )
             self._resolve_no_landings_info_escalation(trip)
 
     # ------------------------------------------------------------------
@@ -10341,13 +10358,13 @@ class Harness:
         exists, so it only captures ``_restored_pause_reason``; this helper is
         called once the queue is up.  ``has_open_l1`` makes it a no-op when the
         prior run's L1 survived the restart, so the operator sees a single
-        persistent L1 across the Restart=on-failure loop.  A hold startup
-        declined instead has its prior run's L1 dismissed
-        (``_dismiss_declined_pause_escalations``).
+        persistent L1 across the Restart=on-failure loop.  When startup
+        declined a hold, the prior run's L1 is first dismissed
+        (``_dismiss_declined_pause_escalations``, a no-op while any hold is
+        held), then any re-asserted holds are announced.
         """
-        if self._declined_pause_class is not None:
-            self._dismiss_declined_pause_escalations(self._declined_pause_class)
-            return
+        if self._declined_pause_classes:
+            self._dismiss_declined_pause_escalations(self._declined_pause_classes[0])
         if self._restored_pause_reason is None:
             return
         self._file_scheduler_pause_escalation(
@@ -10358,8 +10375,8 @@ class Harness:
         """Dismiss the pause L1 a declined hold left announcing a halt that is not held.
 
         Left open, it would swallow the next real halt's L1 through the
-        uncategorised ``has_open_l1`` dedup, and resolving it would resume
-        that unrelated halt.  Dismissing resumes nothing.  When a halt is held
+        uncategorised ``has_open_l1`` dedup, and resolving it would release
+        the automatic holds held by then.  Dismissing resumes nothing.  When a halt is held
         again by now, its filing already deduped against this L1, so the L1
         stays.  Best-effort, like every other pause filing.
         """
@@ -17909,31 +17926,30 @@ class Harness:
                 'Merge queue un-halted: halt owner %s resolved', escalation.id,
             )
 
-        # Auto-resume a paused scheduler when its pause L1 resolves.  This is
-        # the documented resume path — the L1's own detail text says "resolve
-        # this escalation / call resume_scheduler()" — but it was never wired,
-        # so resolving the L1 cleared the marker while the scheduler stayed
-        # parked and kept logging "Scheduler paused — idling" (2026-05-29 reify
-        # incident).  Gated on is_paused so a resolution arriving after a manual
-        # resume_scheduler() (or for a stale already-resolved sentinel) is a
-        # no-op.  The queue delivers this callback on the orchestrator loop
-        # (deliver_on), so _schedule_coro_threadsafe takes its on-loop branch
-        # here; its off-loop branch serves a registrant that passed no loop.
-        # Resume only on 'resolved' — 'dismissed' means the operator abandoned
-        # the pause.
+        # Resolving the pause L1 releases the automatic holds its policy row
+        # names; an operator hold is never released by an L1 resolution (PRD
+        # decision 5).  The queue delivers this callback on the orchestrator
+        # loop (deliver_on), so _schedule_coro_threadsafe takes its on-loop
+        # branch here; its off-loop branch serves a registrant that passed no
+        # loop.  Release only on 'resolved' — 'dismissed' means the operator
+        # abandoned the pause.
         if (
             escalation.task_id == self._SCHEDULER_PAUSE_SENTINEL
             and escalation.status == 'resolved'
-            and self.scheduler.is_paused
         ):
-            logger.info(
-                'scheduler-pause escalation %s resolved — auto-resuming '
-                'scheduler dispatch', escalation.id,
+            released = tuple(
+                cls for cls in self.scheduler.active_holds.classes()
+                if policy_for(cls).released_by_pause_escalation
             )
-            self._schedule_coro_threadsafe(
-                self.resume_scheduler(),
-                label=f'auto-resume-scheduler (via {escalation.id})',
-            )
+            if released:
+                logger.info(
+                    'scheduler-pause escalation %s resolved — releasing holds %s',
+                    escalation.id, [cls.value for cls in released],
+                )
+                self._schedule_coro_threadsafe(
+                    self._release_holds(released),
+                    label=f'auto-resume-scheduler (via {escalation.id})',
+                )
 
         # Unified action dispatch — β (task 1620).
         # _resolve_escalation_action maps the escalation to a canonical action
@@ -19829,39 +19845,42 @@ class Harness:
         logger.warning('Operator-halted merge queue (reason=%r)', reason)
         return {'halted': True, 'reason': reason}
 
-    async def force_resume_scheduler(self, reason: str) -> dict[str, Any]:
-        """Operator/watcher escape hatch: resume a paused scheduler in-process.
+    async def force_resume_scheduler(
+        self, reason: str, pause_class: PauseClass | str = PauseClass.OPERATOR,
+    ) -> dict[str, Any]:
+        """Operator/watcher escape hatch: release one pause class's hold in-process.
 
-        Backs the ``resume_scheduler`` escalation MCP tool.  Mirrors
-        ``force_unhalt_merge_queue``: a structured-return, audit-logged wrapper
-        over the existing ``resume_scheduler()`` (which clears the in-memory
-        pause, clears the persisted pause in runs.db, and emits
-        ``scheduler_resumed``).
+        Backs the ``resume_scheduler`` escalation MCP tool, which forwards the
+        class as a string; the mirror of ``force_halt_scheduler``.  Dispatch
+        resumes only when no hold of any class remains, so ``resumed`` is True
+        only then, while ``cleared`` reports whether *pause_class* was held.
+        Works without an open escalation, and always clears *pause_class*'s
+        runs.db row so a stale one cannot re-pause on restart.
 
-        Unlike resolving the scheduler-pause L1 (which now auto-resumes via
-        ``_on_escalation_resolved``), this works even when the pause has no open
-        escalation — the orphan case (escalation dismissed, or filing failed).
-
-        Idempotent: reports ``resumed=False`` when nothing was paused, but
-        still calls ``resume_scheduler()`` so a stale runs.db pause row can't
-        resurrect the pause on the next restart.  ``reason`` is required for
-        audit.
+        Returns ``{resumed, cleared, was_paused, pause_class, prior_reason,
+        active_holds, reason}``, or ``{resumed: False, error}`` naming the valid
+        classes when *pause_class* is unknown, changing nothing.
         """
+        try:
+            cls = policy_for(pause_class).pause_class
+        except ValueError as exc:
+            return {'resumed': False, 'error': str(exc)}
         was_paused = self.scheduler.is_paused
-        prior_reason = self.scheduler.pause_reason
-        prior_class = self.scheduler.pause_class
-        prior_pause_class = prior_class.value if prior_class else None
-        await self.resume_scheduler()
+        prior = self.scheduler.active_holds.get(cls)
+        cleared = await self.resume_scheduler(cls)
+        surviving = [held.value for held in self.scheduler.active_holds.classes()]
         logger.warning(
-            'force_resume_scheduler: was_paused=%s prior_reason=%r '
-            'prior_pause_class=%s by_reason=%r',
-            was_paused, prior_reason, prior_pause_class, reason,
+            'force_resume_scheduler: pause_class=%s cleared=%s prior_reason=%r '
+            'still_held=%s by_reason=%r',
+            cls, cleared, prior.reason if prior else None, surviving, reason,
         )
         return {
-            'resumed': was_paused,
+            'resumed': cleared and not surviving,
+            'cleared': cleared,
             'was_paused': was_paused,
-            'prior_reason': prior_reason,
-            'prior_pause_class': prior_pause_class,
+            'pause_class': cls.value,
+            'prior_reason': prior.reason if prior else None,
+            'active_holds': surviving,
             'reason': reason,
         }
 
@@ -19874,8 +19893,7 @@ class Harness:
         persists the pause to runs.db (survives restart), and emits
         ``scheduler_paused`` — but does NOT file an auto-resumable scheduler-pause
         L1 (``file_escalation=False``).  A deliberate operator halt should not
-        notify the operator of their own action, and an auto-watcher resolving
-        that L1 would silently undo the halt.  Reversed by
+        notify the operator of their own action.  Reversed by
         ``force_resume_scheduler`` / ``resume_scheduler``.
 
         ``pause_class`` defaults to the operator MCP tool's class; automatic
@@ -19883,9 +19901,8 @@ class Harness:
 
         ``reason`` is required for audit.  Returns
         ``{halted, was_paused, prior_reason, prior_pause_class, reason,
-        requested_pause_class}``.  The in-memory pause is first-wins, so when
-        ``was_paused`` the scheduler stays held under the prior class, not the
-        requested one.
+        requested_pause_class, active_holds}``; ``prior_*`` describe the oldest
+        hold before this call.
         """
         was_paused = self.scheduler.is_paused
         prior_reason = self.scheduler.pause_reason
@@ -19904,6 +19921,7 @@ class Harness:
             'prior_pause_class': prior_pause_class,
             'reason': reason,
             'requested_pause_class': pause_class.value,
+            'active_holds': [held.value for held in self.scheduler.active_holds.classes()],
         }
 
     # ------------------------------------------------------------------ #
@@ -20014,9 +20032,9 @@ class Harness:
     ) -> None:
         """Pause the scheduler so acquire_next() returns None until resumed.
 
-        1. Delegates to ``scheduler.pause(reason, pause_class)`` (idempotent
-           in-memory state; refuses a class whose policy forbids halting).
-        2. If the class's policy persists, saves the hold via
+        1. Delegates to ``scheduler.pause(reason, pause_class)`` (first-wins per
+           class; refuses a class whose policy forbids halting).
+        2. If the class is newly held and its policy persists, saves the hold via
            ``RunStore.save_scheduler_pause`` (best-effort) with its class and
            the live ``_ewa_value`` (task 4559).  The value is recorded for
            EVERY class as operator evidence, never as a trip flag: the
@@ -20033,21 +20051,22 @@ class Harness:
         ``file_escalation`` defaults True for every automatic trip
         (cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
-        operator of their own action is noise, and worse — the auto-watcher /
-        unblock-low-risk skill could resolve that L1 and silently undo the halt.
+        operator of their own action is noise.  Resolving the L1 never releases
+        an operator hold (``PausePolicy.released_by_pause_escalation``).
 
         Called directly by sibling tasks (cost-ceiling 1323).
         """
         policy = policy_for(pause_class)
-        self.scheduler.pause(reason, pause_class)
+        now = datetime.now(UTC)
+        newly_held = self.scheduler.pause(reason, pause_class, held_since=now)
         logger.warning('Scheduler paused (%s): %s', pause_class, reason)
 
-        if policy.persisted and self._run_store and self._run_id:
+        if newly_held and policy.persisted and self._run_store and self._run_id:
             try:
                 self._run_store.save_scheduler_pause(
                     project_id=self.config.fused_memory.project_id,
                     reason=reason,
-                    pause_at_iso=datetime.now(UTC).isoformat(),
+                    pause_at_iso=now.isoformat(),
                     set_by_run_id=self._run_id,
                     ewa_value=self._ewa_value,  # task 4559 — evidence, every class
                     pause_class=pause_class,
@@ -20071,36 +20090,48 @@ class Harness:
 
         await self._flush_scheduler_snapshot()
 
-    async def resume_scheduler(self) -> None:
-        """Clear the scheduler pause so acquire_next() resumes dispatching.
+    async def resume_scheduler(self, pause_class: PauseClass) -> bool:
+        """Release *pause_class*'s hold, in memory and in runs.db.
 
-        1. Delegates to ``scheduler.resume()`` (idempotent).
-        2. Clears persistence via ``RunStore.clear_scheduler_pause`` (best-effort).
-        3. Emits ``EventType.scheduler_resumed`` (best-effort).
-        4. Logs INFO.
-        5. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
-           after the runs.db clear, so steps 1-4 run without yielding.
+        The runs.db row is cleared even when the class was not held in memory,
+        so a divergent row cannot re-pause on restart.  ``scheduler_resumed``
+        is emitted only when the last hold goes, i.e. when dispatch resumes;
+        a partial release emits ``scheduler_hold_cleared`` with the surviving
+        classes.  Flushes scheduler_state.json last, after the runs.db clear.
+
+        Returns:
+            True when *pause_class* was held.
         """
-        # Snapshot the class BEFORE resume() clears it.
-        prior_class = self.scheduler.pause_class
-        self.scheduler.resume()
-        logger.info('Scheduler resumed.')
+        cleared = self.scheduler.resume(pause_class)
 
         if self._run_store:
             try:
                 self._run_store.clear_scheduler_pause(
-                    self.config.fused_memory.project_id,
+                    self.config.fused_memory.project_id, pause_class,
                 )
             except Exception:
                 logger.warning('resume_scheduler: failed to clear persisted pause', exc_info=True)
 
-        if self.event_store:
-            self.event_store.emit(
-                EventType.scheduler_resumed,
-                data={'pause_class': prior_class.value if prior_class else None},
-            )
+        surviving = [held.value for held in self.scheduler.active_holds.classes()]
+        if cleared and self.event_store:
+            if surviving:
+                self.event_store.emit(
+                    EventType.scheduler_hold_cleared,
+                    data={'pause_class': pause_class.value, 'active_holds': surviving},
+                )
+            else:
+                logger.info('Scheduler resumed.')
+                self.event_store.emit(
+                    EventType.scheduler_resumed,
+                    data={'pause_class': pause_class.value},
+                )
 
         await self._flush_scheduler_snapshot()
+        return cleared
+
+    async def _release_holds(self, pause_classes: tuple[PauseClass, ...]) -> None:
+        for pause_class in pause_classes:
+            await self.resume_scheduler(pause_class)
 
     async def _flush_scheduler_snapshot(self) -> None:
         """Force a best-effort scheduler_state.json write; never raises.
@@ -20114,101 +20145,116 @@ class Harness:
             logger.warning('failed to flush the scheduler state snapshot', exc_info=True)
 
     async def _load_persisted_scheduler_pause(self) -> None:
-        """Restore scheduler pause state from runs.db on restart.
+        """Restore every persisted hold from runs.db on restart.
 
         Called once from ``Harness.run()`` after the RunStore is initialised.
-        If a pause record exists, the scheduler is paused in-memory using
-        ``scheduler.pause()`` directly — NOT ``pause_scheduler()`` — so that
-        no duplicate persistence write or event emission occurs (the row is
-        already on disk from the prior run that set it).
-
-        Logs a WARNING with the persisted reason and pause_at so the operator
-        is alerted on startup.  Any failure is caught and logged but never
-        blocks startup.
+        Each row is re-asserted through ``scheduler.pause()`` directly — NOT
+        ``pause_scheduler()`` — so nothing is re-persisted or re-announced, and
+        its ``pause_at`` becomes the hold's ``held_since``.  Each row is
+        isolated: one that fails to restore is logged and skipped, never
+        failing the whole restore open.
 
         Each class's policy decides through ``_reassert_restored_pause``: a
         class that may no longer halt, such as a legacy ewa_rate or park_stop
         row, is declined and its row cleared (its prior run's L1 is dismissed
-        once the queue exists, ``_file_restored_pause_escalation``), and a NULL
-        or unrecognised stored class reads as operator and re-asserts (PRD open
-        question 3).  The stored ``ewa_value`` is evidence only, reported on the
-        event, never seeded.
+        once the queue exists, ``_file_restored_pause_escalation``).  A NULL or
+        unrecognised stored class reads as operator and re-asserts (PRD open
+        question 3).  One ``scheduler_pause_restored`` event per row, declined
+        rows first, because readers take ``reasserted=false`` as the pause
+        ending.  The stored ``ewa_value`` is evidence only, never seeded.
         """
-        if not self._run_store:
+        run_store = self._run_store
+        if not run_store:
             return
         try:
-            record = self._run_store.load_scheduler_pause(
+            records = run_store.load_scheduler_pauses(
                 self.config.fused_memory.project_id,
             )
-            if record:
-                reason = record.get('reason', '<unknown reason>')
-                pause_at = record.get('pause_at', '<unknown time>')
-                restored_from_run_id = record.get('set_by_run_id', '<unknown>')
-                pause_class = record['pause_class']
-                logger.warning(
-                    'Scheduler pause persisted from prior run — restoring. '
-                    'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
-                    '(call Harness.resume_scheduler() to clear)',
-                    reason,
-                    pause_class,
-                    pause_at,
-                    restored_from_run_id,
-                )
-                ewa_value = record.get('ewa_value')
-                threshold = self.config.digest_ewa_threshold
-                reassert, disposition = self._reassert_restored_pause(
-                    reason, pause_class,
-                )
-
-                if reassert:
-                    # Stash the reason so run() can file the L1 escalation once
-                    # the escalation queue exists (this runs at line ~492, before
-                    # _start_escalation_server creates _escalation_queue).  See
-                    # _file_restored_pause_escalation.
-                    self._restored_pause_reason = reason
-                else:
-                    # Do NOT set _restored_pause_reason — no L1 may be filed for
-                    # a halt that is not being re-asserted.
-                    self._declined_pause_class = pause_class
-                    try:
-                        self._run_store.clear_scheduler_pause(
-                            self.config.fused_memory.project_id,
-                        )
-                    except Exception:
-                        # A clear failure must not break startup; the row simply
-                        # survives to be re-evaluated on the next restart.
-                        logger.warning(
-                            '_load_persisted_scheduler_pause: failed to clear the '
-                            'stale pause row', exc_info=True,
-                        )
-
-                # Emit a distinct event so the timeline self-documents
-                # cross-run continuity.  Operators querying the event log
-                # for a run that starts with dispatch halted can see WHY
-                # without having to cross-reference the previous run_id.
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.scheduler_pause_restored,
-                        data={
-                            'reason': reason,
-                            'pause_class': pause_class.value,
-                            'pause_at': pause_at,
-                            'restored_from_run_id': restored_from_run_id,
-                            'reasserted': reassert,
-                            'ewa_value': ewa_value,
-                            'ewa_threshold': threshold,
-                            'disposition': disposition,
-                        },
-                    )
         except Exception:
             logger.warning(
                 '_load_persisted_scheduler_pause: failed to read pause state',
                 exc_info=True,
             )
+            records = []
+        declined_events: list[dict[str, Any]] = []
+        reasserted_events: list[dict[str, Any]] = []
+        for record in records:
+            try:
+                event = self._restore_persisted_hold(run_store, record)
+            except Exception:
+                logger.warning(
+                    '_load_persisted_scheduler_pause: failed to restore row %r',
+                    record, exc_info=True,
+                )
+                continue
+            (reasserted_events if event['reasserted'] else declined_events).append(event)
+        self._declined_pause_classes = tuple(
+            PauseClass(event['pause_class']) for event in declined_events
+        )
+        if reasserted_events:
+            self._restored_pause_reason = '; '.join(
+                f"{event['pause_class']}: {event['reason']}" for event in reasserted_events
+            )
+        if self.event_store:
+            for event in (*declined_events, *reasserted_events):
+                self.event_store.emit(EventType.scheduler_pause_restored, data=event)
         await self._flush_scheduler_snapshot()
 
+    def _restore_persisted_hold(
+        self, run_store: RunStore, record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Re-assert or decline one persisted row; return its restore-event payload.
+
+        An unparseable ``pause_at`` holds from now instead, failing safe toward
+        keeping the halt (PRD §6 invariant 3).
+        """
+        reason = record['reason']
+        pause_at = record['pause_at']
+        pause_class: PauseClass = record['pause_class']
+        restored_from_run_id = record['set_by_run_id']
+        logger.warning(
+            'Scheduler pause persisted from prior run — restoring. '
+            'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
+            '(call Harness.resume_scheduler(pause_class) to clear)',
+            reason, pause_class, pause_at, restored_from_run_id,
+        )
+        try:
+            held_since = datetime.fromisoformat(pause_at)
+            if held_since.tzinfo is None:
+                raise ValueError(f'naive pause_at {pause_at!r}')
+        except (TypeError, ValueError):
+            logger.warning(
+                'Persisted %s hold has an unreadable pause_at %r; holding it from now',
+                pause_class, pause_at,
+            )
+            held_since = datetime.now(UTC)
+        reassert, disposition = self._reassert_restored_pause(
+            reason, pause_class, held_since,
+        )
+        if not reassert:
+            try:
+                run_store.clear_scheduler_pause(
+                    self.config.fused_memory.project_id, pause_class,
+                )
+            except Exception:
+                # The row survives to be re-evaluated on the next restart.
+                logger.warning(
+                    '_load_persisted_scheduler_pause: failed to clear the '
+                    'stale %s pause row', pause_class, exc_info=True,
+                )
+        return {
+            'reason': reason,
+            'pause_class': pause_class.value,
+            'pause_at': pause_at,
+            'restored_from_run_id': restored_from_run_id,
+            'reasserted': reassert,
+            'ewa_value': record.get('ewa_value'),
+            'ewa_threshold': self.config.digest_ewa_threshold,
+            'disposition': disposition,
+        }
+
     def _reassert_restored_pause(
-        self, reason: str, pause_class: PauseClass,
+        self, reason: str, pause_class: PauseClass, held_since: datetime,
     ) -> tuple[bool, str]:
         """Re-assert a persisted hold, declining one whose class may no longer halt.
 
@@ -20217,7 +20263,7 @@ class Harness:
         class stopped halting is retired instead of failing the whole restore.
         """
         try:
-            self.scheduler.pause(reason, pause_class)
+            self.scheduler.pause(reason, pause_class, held_since=held_since)
         except HaltNotPermittedError:
             logger.warning(
                 'Scheduler pause NOT re-asserted: pause class %s may not halt '

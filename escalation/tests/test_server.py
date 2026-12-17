@@ -6820,6 +6820,72 @@ class TestOperatorHaltTools:
         assert 'reason' in result['error']
         assert called == [], 'harness must NOT be invoked on an empty reason'
 
+    # ── resume_scheduler ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _resume_stub(
+        reply: dict[str, Any] | None = None,
+    ) -> tuple[types.SimpleNamespace, list[tuple[str, str]]]:
+        calls: list[tuple[str, str]] = []
+
+        async def _force_resume(reason: str, *, pause_class: str) -> dict[str, Any]:
+            calls.append((reason, pause_class))
+            return reply if reply is not None else {'resumed': True, 'reason': reason}
+
+        return types.SimpleNamespace(force_resume_scheduler=_force_resume), calls
+
+    async def test_resume_scheduler_registered(self, tmp_path: Path) -> None:
+        server: Any = create_server(EscalationQueue(tmp_path / 'esc'))
+        assert await server.get_tool('resume_scheduler') is not None
+
+    async def test_resume_scheduler_standalone_returns_wired_error(
+        self, tmp_path: Path,
+    ) -> None:
+        server = create_server(EscalationQueue(tmp_path / 'esc'))  # no harness wired
+        result = await call_tool(server, 'resume_scheduler', reason='all clear')
+        assert result['resumed'] is False
+        assert 'standalone' in result['error']
+
+    async def test_resume_scheduler_rejects_empty_reason(self, tmp_path: Path) -> None:
+        stub_harness, calls = self._resume_stub()
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
+
+        result = await call_tool(server, 'resume_scheduler', reason='  ')
+
+        assert result == {'resumed': False, 'error': 'reason is required for audit'}
+        assert calls == [], 'harness must NOT be invoked on an empty reason'
+
+    async def test_resume_scheduler_defaults_to_the_operator_class(
+        self, tmp_path: Path,
+    ) -> None:
+        stub_harness, calls = self._resume_stub()
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
+
+        await call_tool(server, 'resume_scheduler', reason='  all clear  ')
+
+        assert calls == [('all clear', 'operator')]
+
+    @pytest.mark.parametrize(
+        'reply',
+        [
+            {'resumed': True, 'cleared': True, 'pause_class': 'watcher_guard'},
+            {'resumed': False, 'error': "'bogus' is not a pause class"},
+        ],
+        ids=['cleared', 'harness-error'],
+    )
+    async def test_resume_scheduler_forwards_an_explicit_class_and_returns_the_reply(
+        self, tmp_path: Path, reply: dict[str, Any],
+    ) -> None:
+        stub_harness, calls = self._resume_stub(reply)
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
+
+        result = await call_tool(
+            server, 'resume_scheduler', reason='guard cleared', pause_class='watcher_guard',
+        )
+
+        assert calls == [('guard cleared', 'watcher_guard')]
+        assert result == reply
+
 
 @pytest.mark.asyncio
 class TestReloadConfigTool:
