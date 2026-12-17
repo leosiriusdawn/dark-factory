@@ -21,6 +21,7 @@ by ``derive_modules`` and fall back to the synthetic ``task-<id>`` lock).
 
 from __future__ import annotations
 
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -59,7 +60,7 @@ def _owners(scheduler: Scheduler, module: str) -> list[str]:
 
 
 def _tasks(w: ParkWorld) -> list[dict]:
-    return w.scheduler.get_tasks.return_value  # type: ignore[attr-defined]
+    return cast(AsyncMock, w.scheduler.get_tasks).return_value
 
 
 def _replace(w: ParkWorld, *tasks: dict) -> None:
