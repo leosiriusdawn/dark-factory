@@ -5684,6 +5684,16 @@ class CheckRun:
             'resources': None if self.resources is None else self.resources.to_dict(),
         }
 
+    def command_resources(self) -> tuple[CommandResources, ...]:
+        """The C4 record of each command this check ran in this pass: its own, or each
+        executed segment's; () when skipped or carried over."""
+        if self.cmd is None or self.carried_over:
+            return ()
+        if self.segments is not None:
+            executed = [seg['resources'] for seg in self.segments if seg.get('resources') is not None]
+            return command_resources_from_wire(executed) or ()
+        return () if self.resources is None else (self.resources,)
+
 
 @dataclass
 class VerifyAttempt:
