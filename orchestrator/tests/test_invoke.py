@@ -22,11 +22,11 @@ from shared.cli_invoke import (
     SubprocessResult,
     invoke_with_cap_retry,
 )
-from shared.invocation_outcome import CapHit
+from shared.invocation_outcome import CapHit, classify_invocation
 from shared.process_cost import ProcessCostBasis
 from shared.testing_fake_claude import install_fake_claude_cli
 from shared.testing_resume_rejection import measured_resume_rejection
-from shared.usage_gate import AccountLease, InvokeSlot
+from shared.usage_gate import AccountLease, AccountVerdict, Decision, InvokeSlot
 
 from orchestrator.agents.invoke import (
     _invoke_claude_with_sandbox,
@@ -108,6 +108,19 @@ def _make_slot(*, token='token-a', account_name='acct-a', cap_hit=False):
     slot.detect_cap_hit = MagicMock(return_value=cap_hit)
     slot.confirm = MagicMock()
     slot.settle = MagicMock()
+
+    def _observe(result):
+        # S20 η: the loop asks the slot for one verdict per attempt.
+        outcome = classify_invocation(result, strict_confirm=True)
+        if cap_hit and not result.success:
+            verdict = AccountVerdict.CAPPED
+        elif result.success:
+            verdict = AccountVerdict.SERVED
+        else:
+            verdict = AccountVerdict.NOT_ACCOUNT
+        return Decision(outcome, verdict, account_name, None)
+
+    slot.observe = MagicMock(side_effect=_observe)
     return slot
 
 

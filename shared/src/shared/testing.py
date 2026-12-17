@@ -5,16 +5,13 @@ tests. Use it anywhere a real gate would be overkill.
 
 **Why a helper and not bare ``MagicMock(spec=UsageGate)``.**  Since
 commit 065e95a4c9, ``shared.cli_invoke.invoke_with_cap_retry`` routes every
-invocation through ``async with usage_gate.invoke_slot() as slot:`` and then
-calls ``slot.detect_cap_hit(...)``, ``slot.confirm(...)``, ``slot.settle()``.
+invocation through ``async with usage_gate.invoke_slot() as slot:`` and, since
+S20 η, asks the slot for one verdict per attempt with ``slot.observe(result)``.
 A bare ``MagicMock()`` (or even ``MagicMock(spec=UsageGate)``) leaves
-``slot.detect_cap_hit`` auto-wired to a child ``MagicMock`` that returns a
-truthy ``MagicMock`` on every call. The retry loop therefore believes every
-invocation is a cap hit and runs ~19 real ``asyncio.sleep`` calls with
-exponential backoff (5→10→20→40→80→160→300, capped) — about 45 minutes
-before raising ``AllAccountsCappedException``. This helper wires the slot
-correctly so ``detect_cap_hit`` delegates to the configurable
-``gate.detect_cap_hit`` mock (default: returns ``False``).
+``slot.observe`` auto-wired to a child ``MagicMock`` whose "Decision" carries
+no real verdict, so the retry loop cannot tell a cap from a success. This
+helper wires the slot correctly: its ``observe`` takes the verdict from the
+configurable ``gate.detect_cap_hit`` mock (default: returns ``False``).
 
 ``spec=UsageGate`` on the outer mock also catches attribute-name drift
 (e.g. typoing ``gate.active_account`` for ``gate.active_account_name``).

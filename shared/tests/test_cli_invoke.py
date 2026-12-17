@@ -2541,8 +2541,9 @@ class TestInvokeWithCapRetryOutcomeRouting:
     Each test asserts both (1) the caller-visible routing behaviour is
     unchanged, and (2) the routing decision is actually driven by
     ``classify_invocation`` via a ``wraps=`` spy on
-    ``shared.cli_invoke.classify_invocation``, the module-level binding
-    invoke_with_cap_retry reads. Assertion (2) was RED
+    ``shared.testing.classify_invocation``, the binding the gate double's
+    ``observe`` reads: since S20 η the slot classifies each attempt once and
+    the loop never does. Assertion (2) was RED
     today — invoke_with_cap_retry does not call classify_invocation at all
     yet (auth/wedge/heuristic routing reads AgentResult fields directly, and
     the cap path delegates to ``slot.detect_cap_hit`` on a *mocked* gate here,
@@ -2566,7 +2567,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   return_value=result) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.cli_invoke.classify_invocation',
+            patch('shared.testing.classify_invocation',
                   wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
@@ -2577,7 +2578,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
         assert got is result
         assert got.success is False
         assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
+            "the slot's observe must classify the result via "
             'classify_invocation so CliLocalError precedence applies'
         )
 
@@ -2637,7 +2638,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[auth_failed, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.cli_invoke.classify_invocation',
+            patch('shared.testing.classify_invocation',
                   wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
@@ -2647,7 +2648,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
         gate._handle_auth_failure.assert_called_once()
         mock_sleep.assert_not_awaited()
         assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
+            "the slot's observe must classify the result via "
             'classify_invocation so AuthFailed is derived from it'
         )
 
@@ -2667,7 +2668,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[wedge, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            patch('shared.cli_invoke.classify_invocation',
+            patch('shared.testing.classify_invocation',
                   wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(
@@ -2680,7 +2681,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
         assert second.kwargs.get('resume_session_id') is None
         assert second.kwargs.get('prompt') == 'real-prompt'
         assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
+            "the slot's observe must classify the result via "
             'classify_invocation so ZeroOutputWedge is derived from it'
         )
 

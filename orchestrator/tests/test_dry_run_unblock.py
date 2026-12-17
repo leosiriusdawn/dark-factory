@@ -35,9 +35,11 @@ from shared.cli_invoke import (
     classify_agent_failure,
 )
 from shared.config_dir import TaskConfigDir
+from shared.invocation_outcome import CapHit
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_elision import ends_in_elided
+from shared.usage_gate import AccountVerdict, Decision
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
@@ -1952,6 +1954,14 @@ class _ForcedCapSlot:
 
     def confirm(self, cost_usd):
         pass
+
+    def observe(self, result):
+        return Decision(
+            CapHit(resets_at=None, reason='forced'),
+            AccountVerdict.CAPPED,
+            self.account_name,
+            None,
+        )
 
 
 class _ForcedCapUsageGate:

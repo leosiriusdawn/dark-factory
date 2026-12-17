@@ -21,6 +21,7 @@ from _usage_gate_test_helpers import make_gate as _shared_make_gate
 from _usage_gate_test_helpers import scripted_invoke
 
 import shared.cli_invoke as cli_invoke_module
+import shared.usage_gate as usage_gate_module
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import (
@@ -2838,40 +2839,40 @@ class TestInvokeFnParameter:
         assert kw['model'] == 'sonnet'
 
     @pytest.mark.parametrize(
-        ('backend', 'expected_detect_calls'),
+        ('backend', 'expected_token'),
         [
-            ('claude', ['claude']),
-            ('pi', ['pi']),
-            ('codex', []),
-            ('gemini', []),
+            ('claude', 'fake-token-a'),
+            ('pi', 'fake-token-a'),
+            ('codex', None),
+            ('gemini', None),
         ],
     )
-    async def test_only_pool_backends_reach_detect_cap_hit(
-        self, backend, expected_detect_calls,
+    async def test_only_pool_backends_lease_and_the_slot_classifies_once(
+        self, backend, expected_token,
     ):
-        """A backend that spends the leased Claude token forwards itself to
-        slot.detect_cap_hit; codex and gemini never ask the Claude pool's
-        detector, because their caps are not that account's."""
+        """A backend that spends the leased Claude token runs on a leased
+        slot; codex and gemini run account-less, because their caps are not
+        that account's. Either way the slot classifies the attempt once, for
+        its own backend.
+
+        Rewritten for S20 η: it spied on gate.detect_cap_hit, which the loop
+        no longer calls (the slot's observe replaced it)."""
         gate = make_gate(['a'])
-        detect_calls: list[str] = []
-        orig_detect = gate.detect_cap_hit
-
-        def spy(stderr, result_text, backend='claude', oauth_token=None, scope=None):
-            detect_calls.append(backend)
-            return orig_detect(
-                stderr, result_text, backend, oauth_token=oauth_token, scope=scope,
-            )
-
-        gate.detect_cap_hit = spy  # type: ignore[assignment]
-
         result = make_result(
             success=False, cost_usd=0.1, duration_ms=6000, turns=2,
         )
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result):
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as inv,
+            patch(
+                'shared.usage_gate.classify_invocation',
+                wraps=usage_gate_module.classify_invocation,
+            ) as classify,
+        ):
             await invoke_with_cap_retry(
                 gate, 'lbl', backend=backend, prompt='hi',
             )
-        assert detect_calls == expected_detect_calls
+        assert [c.kwargs['backend'] for c in classify.call_args_list] == [backend]
+        assert inv.call_args.kwargs['oauth_token'] == expected_token
 
     async def test_default_invoke_fn_is_claude(self):
         """When invoke_fn is omitted, invoke_claude_agent is used."""

@@ -113,8 +113,9 @@ class TestFullFailoverLifecycle:
         assert gate._accounts[2].capped is False
         # Result has account_name set
         assert result.account_name == 'C'
-        # Cumulative cost tracked
-        assert gate.cumulative_cost == 1.23
+        # Cumulative cost tracked: every attempt's cost joins the session tally,
+        # the two capped attempts' included (S20 η, C2), so 0.5 + 0.5 + 1.23.
+        assert gate.cumulative_cost == pytest.approx(2.23)
 
     async def test_all_cap_then_first_uncaps_via_timer(self):
         """A caps -> B caps -> C caps -> all blocked -> A uncaps -> A succeeds."""
@@ -915,7 +916,16 @@ class TestCapHitHasOneWriter:
         async with CostStore(tmp_path / 'runs.db') as store:
             gate = make_gate(['A', 'B'], cost_store=store)
             try:
-                await _invoke_until_first_detection(gate, store, near_cap_stderr, tmp_path)
+                # A near-cap failure is the attempt's own failure (S20 η, D5):
+                # returned after one dispatch, never waited out as a cap.
+                cli = AsyncMock(return_value=make_cap_result(stderr=near_cap_stderr))
+                result = await invoke_with_cap_retry(
+                    gate, 'lbl', invoke_fn=cli,
+                    cost_store=store, run_id='run-1', project_id='proj',
+                    prompt='work', system_prompt='sys', cwd=tmp_path,
+                )
+                assert result.success is False
+                assert cli.await_count == 1
 
                 near_caps = await _await_account_events(store, start, end, 'near_cap')
 
