@@ -16,7 +16,8 @@ from typing import Any
 import pytest
 
 from shared.api_health import ApiHealthReporter
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, is_cli_invocation_rejected
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, is_cli_invocation_rejected
 from shared.invocation_outcome import OK, InvocationOutcome, ServerError
 
 _LABEL = 'Task 7 [implementer]'

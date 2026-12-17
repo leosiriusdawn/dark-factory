@@ -21,6 +21,7 @@ from typing import IO, TYPE_CHECKING, Any, Protocol
 
 from shared.account_state import ACCOUNT_POOL_BACKENDS, PoolFrozen
 from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
+from shared.api_health import ApiHealthReporter
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_result import (
     CliSubtype,
@@ -31,6 +32,7 @@ from shared.cost_store import CapReason
 from shared.invocation_outcome import (
     AuthFailed,
     CapHit,
+    InvocationOutcome,
     ModelNotFound,
     ServerError,
     ZeroOutputWedge,
@@ -886,6 +888,7 @@ async def invoke_with_cap_retry(
     work_class: WorkClassSource | None = None,
     on_session_start: Callable[[str], None] | None = None,
     clock: RetryClock | None = None,
+    api_health: ApiHealthReporter | None = None,
     **invoke_kwargs,
 ) -> AgentResult:
     """Invoke an agent, retrying on usage-cap hits with account failover.
@@ -1081,6 +1084,18 @@ async def invoke_with_cap_retry(
 
     *clock* supplies the loop's ``monotonic`` and ``sleep`` (``RetryClock``);
     ``None`` is the system clock, looked up per call.
+
+    *api_health*, when given, is the provider-health breaker's reporter
+    (``shared/src/shared/api_health.py::ApiHealthReporter``; PRD
+    ``plans/server-side-api-error-handling-prd.md`` C4/C1, "Phase 3 adds:
+    report to ApiHealthGate").  EVERY dispatched attempt's classified outcome
+    (``Decision.outcome``) is reported, not only the returned one, because
+    C4's rate denominator is completed invocations.  The report carries
+    *task_id* (``''`` becomes ``None``, so a task-less caller never fakes
+    failure breadth), the attempt's account and *role*.  An attempt whose
+    gate handler raised, or a retry the prompt builder declined, was never
+    classified and is not reported.  A reporter that raises is logged at
+    WARNING and never fails the invocation.
     """
     model = invoke_kwargs.get('model', 'opus')
     original_prompt = invoke_kwargs.get('prompt', '')
@@ -1342,6 +1357,14 @@ async def invoke_with_cap_retry(
                     )
                 raise
 
+        await _report_attempt_outcome(
+            api_health,
+            decision.outcome,
+            task_id=task_id or None,
+            account=account_name,
+            role=role,
+            label=label,
+        )
         now = clock.monotonic()
         facts = AttemptFacts(
             result=result,
@@ -1469,6 +1492,33 @@ async def invoke_with_cap_retry(
     result.sysprompt_sha = last_sysprompt_sha
     result.cap_hit_resume_session_ids = tuple(cap_hit_resume_session_ids)
     return result
+
+
+async def _report_attempt_outcome(
+    api_health: ApiHealthReporter | None,
+    outcome: InvocationOutcome,
+    *,
+    task_id: str | None,
+    account: str,
+    role: str,
+    label: str,
+) -> None:
+    """Report one classified attempt to the provider-health breaker, if wired.
+
+    The breaker is fleet-wide and the executor is every invocation's choke
+    point, so a reporter bug must never fail an invocation: any ``Exception``
+    is logged at WARNING, naming *label*, and swallowed.  Cancellation
+    (``CancelledError``, a ``BaseException``) still propagates.
+    """
+    if api_health is None:
+        return
+    try:
+        await api_health.report(outcome, task_id=task_id, account=account, role=role)
+    except Exception as exc:
+        logger.warning(
+            f'{label}: reporting {outcome!r} to the provider-health gate failed — '
+            f'the invocation is unaffected: {exc!r}'
+        )
 
 
 def _require_endpoint_is_sole_route(oauth_token: str | None, env_overrides: dict[str, str] | None) -> None:
