@@ -277,6 +277,27 @@ class TestBuild:
 
         assert _skip_reasons(event_store) == [ShadowSkipReason.SAMPLED_OUT.value]
 
+    @pytest.mark.parametrize('with_sheet', [True, False], ids=['sheet', 'conftest-absent-sheet'])
+    async def test_the_budget_window_is_priced_from_the_sheet_the_env_names(
+        self, tmp_path, project_root, run_store, event_store, costs, monkeypatch, with_sheet,
+    ):
+        if with_sheet:
+            monkeypatch.setenv(PRICE_SHEET_ENV, str(write_sheet_file(tmp_path)))
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(
+            enabled=True, shapes=[ShadowShape.IMPLEMENTER], daily_budget_usd=1.0,
+        ))
+        built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
+        assert built is not None
+        run_store.insert_shadow_cell(_awaiting_seat_cell(tmp_path, list_usd=1.5))
+
+        await built.expire(datetime.now(UTC))
+
+        state = built.storm_state()
+        if with_sheet:
+            assert state.paused is False
+        else:
+            assert (state.paused, state.cause) == (True, ShadowStormCause.DAILY_BUDGET)
+
 
 def _git_worktree(tmp_path: Path) -> Path:
     """A real checkout with one commit, standing in for production's task worktree."""
@@ -305,28 +326,6 @@ async def _production_steward_route(config: OrchestratorConfig, task: dict) -> R
         task_id=str(task['id']),
         task_metadata=task.get('metadata'),
     )
-
-
-    @pytest.mark.parametrize('with_sheet', [True, False], ids=['sheet', 'conftest-absent-sheet'])
-    async def test_the_budget_window_is_priced_from_the_sheet_the_env_names(
-        self, tmp_path, project_root, run_store, event_store, costs, monkeypatch, with_sheet,
-    ):
-        if with_sheet:
-            monkeypatch.setenv(PRICE_SHEET_ENV, str(write_sheet_file(tmp_path)))
-        config = _config(project_root, shadow_eval=ShadowEvalConfig(
-            enabled=True, shapes=[ShadowShape.IMPLEMENTER], daily_budget_usd=1.0,
-        ))
-        built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
-        assert built is not None
-        run_store.insert_shadow_cell(_awaiting_seat_cell(tmp_path, list_usd=1.5))
-
-        await built.expire(datetime.now(UTC))
-
-        state = built.storm_state()
-        if with_sheet:
-            assert state.paused is False
-        else:
-            assert (state.paused, state.cause) == (True, ShadowStormCause.DAILY_BUDGET)
 
 
 def _awaiting_seat_cell(tmp_path: Path, *, list_usd: float) -> ShadowCell:
