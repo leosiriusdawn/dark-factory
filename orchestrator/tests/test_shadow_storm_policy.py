@@ -119,12 +119,9 @@ def _ended(cell_id: str, state: ShadowCellState) -> RunEndedCell:
     return RunEndedCell(cell_id=cell_id, state=state)
 
 
-def _spend(plan_usd: float, list_usd: float = 0.0, reason: str = 'no eval price sheet') -> BudgetSpend:
-    """A window of one plan-basis cell of *plan_usd* and, when *list_usd* is set, one list-dollar cell."""
-    cells = [CellSpend('plan-cell', plan_usd, SpendBasis.PLAN)]
-    if list_usd:
-        cells.append(CellSpend('list-cell', list_usd, SpendBasis.LIST, reason))
-    return BudgetSpend(tuple(cells))
+def _spend(plan_usd: float) -> BudgetSpend:
+    """A window of one plan-basis cell of *plan_usd*."""
+    return BudgetSpend((CellSpend('plan-cell', plan_usd, SpendBasis.PLAN),))
 
 
 _CALM = StormFacts(
