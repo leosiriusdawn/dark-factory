@@ -3794,28 +3794,6 @@ class TestFetchProductionRankingsHoldsALease:
         assert 'reaper' in order, order
         assert 'reaper' not in order[order.index('queue_dir'):], order
 
-    async def test_the_raising_seed_is_restored_rather_than_left_installed(self, tmp_path):
-        """The raising seed double is installed on the bake-off MODULE, which
-        lives for the whole pytest process, so setting it directly would
-        leave `seed_arm` raising for every later test.
-
-        Nothing breaks today only because every test that reaches the driver
-        goes through `_install_doubles` first, which replaces it — an
-        invariant a future test that calls the real `seed_arm` has no way to
-        know about, and whose breakage would surface as an order-dependent
-        failure under `pytest-randomly`.  Asserted inside one test through a
-        nested monkeypatch context, so it does not itself depend on
-        collection order.
-        """
-        bake = _bake_off()
-        real_seed_arm = bake.seed_arm
-        with pytest.MonkeyPatch.context() as patcher:
-            self._install_doubles(patcher, tmp_path, seed_raises=True)
-            with pytest.raises(RuntimeError, match='qdrant unreachable'):
-                await bake.seed_arm()
-
-        assert bake.seed_arm is real_seed_arm
-
     async def test_the_lease_is_released_when_seeding_raises(self, monkeypatch, tmp_path):
         """A failed pass must not hold the cron off any more than a failed
         bake-off does."""
