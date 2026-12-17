@@ -2,7 +2,7 @@
 
 A test that reaches ``gate._<name>`` pins the gate's implementation instead of
 its behaviour. The gate has a public test seam (``account_snapshot``,
-``shared.testing.drive_to`` / ``claim_probe``, ``InvokeSlot.observe``, cost
+``shared.testing.drive_to`` / ``claim_probe`` / ``snapshot_of``, ``InvokeSlot.observe``, cost
 rows), and the reaches still in the tree are counted per test file in
 ``usage_gate_private_reach_baseline.json``. A count may fall and never rise.
 
@@ -112,8 +112,8 @@ def test_no_test_file_reaches_further_into_the_gate_than_its_baseline() -> None:
         + '\n'.join(
             f'  {path}: baseline {baseline.counts.get(path, 0)}, now '
             f'{current.enumeration.counts[path]}. Move the test onto the public seam '
-            '(account_snapshot, shared.testing.drive_to / claim_probe, InvokeSlot.observe, '
-            'cost rows); never raise the baseline.'
+            '(account_snapshot, shared.testing.drive_to / claim_probe / snapshot_of, '
+            'InvokeSlot.observe, cost rows); never raise the baseline.'
             + (
                 ' A path with no baseline row is new: a renamed or split file counts as one, '
                 'so migrate its reaches before moving them.'

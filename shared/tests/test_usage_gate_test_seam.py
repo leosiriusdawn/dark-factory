@@ -12,7 +12,6 @@ Every gate here is real (``_usage_gate_test_helpers.make_gate``: reset-wait off,
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 import operator
@@ -22,11 +21,18 @@ from unittest.mock import AsyncMock
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate, make_mock_cost_store
 
+import shared.testing
 from shared.account_state import AccountPhase, AccountSnapshot, AccountState, PoolFrozen
 from shared.cli_result import AgentResult
-from shared.testing import claim_probe, drive_to
+from shared.testing import (
+    claim_probe,
+    drive_to,
+    let_tasks_run,
+    observe_alone,
+    snapshot_of,
+)
 from shared.testing_reserve import PROTECTED, RESERVE_ACCOUNT, ReserveClock, reserve_gate
-from shared.usage_gate import InvokeSlot, UsageGate
+from shared.usage_gate import AccountVerdict, InvokeSlot, UsageGate
 
 _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 
@@ -58,8 +64,7 @@ async def _account_events(store: AsyncMock, event_type: str) -> list[tuple[str, 
 
     Gate events are fire-and-forget tasks, so the loop is given a few turns to run them first.
     """
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await let_tasks_run()
     return [
         (call.kwargs['account_name'], json.loads(call.kwargs['details']))
         for call in store.save_account_event.call_args_list
@@ -392,6 +397,79 @@ class TestClaimProbe:
         assert "'a'" in str(refused.value)
         assert 'claim_probe' in str(refused.value)
         assert gate.account_snapshot() == before
+
+
+class TestSnapshotOf:
+    """``shared.testing.snapshot_of`` reads one account's state by name."""
+
+    def test_it_reads_the_named_accounts_snapshot(self) -> None:
+        gate = make_gate(['a', 'b'])
+        reset = _future_minute()
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=reset)
+
+        b = snapshot_of(gate, 'b')
+
+        assert b == next(snap for snap in gate.account_snapshot() if snap.name == 'b')
+        assert (b.phase, b.resets_at) == (AccountPhase.CAPPED, reset)
+        assert snapshot_of(gate, 'a').phase is AccountPhase.AVAILABLE
+
+    def test_it_is_a_copy_a_later_edge_does_not_change(self) -> None:
+        gate = make_gate(['a', 'b'])
+        before = snapshot_of(gate, 'a')
+
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+
+        assert before.phase is AccountPhase.AVAILABLE
+
+    def test_an_unknown_account_is_refused_naming_the_roster(self) -> None:
+        gate = make_gate(['a', 'b'])
+
+        with pytest.raises(LookupError) as refused:
+            snapshot_of(gate, 'zz')
+
+        assert "'zz'" in str(refused.value)
+        assert str(list(gate.account_names)) in str(refused.value)
+
+    def test_it_is_part_of_the_public_surface(self) -> None:
+        assert 'snapshot_of' in shared.testing.__all__
+
+
+class TestObserveAlone:
+    """``shared.testing.observe_alone`` observes one result on a slot leasing the named account."""
+
+    def test_the_named_account_takes_the_verdict_and_no_other_does(self) -> None:
+        gate = make_gate(['a', 'b'])
+
+        decision = observe_alone(gate, 'b', _cap_result())
+
+        assert (decision.verdict, decision.account_name) == (AccountVerdict.CAPPED, 'b')
+        assert snapshot_of(gate, 'b').phase is AccountPhase.CAPPED
+        assert snapshot_of(gate, 'a').phase is AccountPhase.AVAILABLE
+
+    def test_a_cap_on_a_scoped_slot_caps_the_scope_not_the_account(self) -> None:
+        gate = make_gate(['a'])
+
+        decision = observe_alone(gate, 'a', _cap_result(), scope=SCOPE)
+
+        assert (decision.verdict, decision.scope) == (AccountVerdict.CAPPED, SCOPE)
+        snap = snapshot_of(gate, 'a')
+        assert snap.phase is AccountPhase.AVAILABLE
+        assert snap.scope_caps[SCOPE].capped
+
+    def test_an_account_the_gate_will_not_lease_is_refused_naming_it(self) -> None:
+        gate = make_gate(['a', 'b'])
+        drive_to(gate, 'b', AccountPhase.CAPPED)
+        before = gate.account_snapshot()
+
+        with pytest.raises(ValueError, match="'b' could not be leased alone"):
+            observe_alone(gate, 'b', _cap_result())
+
+        assert gate.account_snapshot() == before  # nothing was observed on 'a' instead
+
+    def test_it_and_the_loop_helpers_are_part_of_the_public_surface(self) -> None:
+        public = set(shared.testing.__all__)
+
+        assert {'observe_alone', 'let_tasks_run', 'pass_a_clock_tick', 'TaskWatch'} <= public
 
 
 _FLAG_PHASES = {
