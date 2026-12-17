@@ -20,6 +20,7 @@ import subprocess
 import uuid
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -119,7 +120,7 @@ class FakeCgroupPlacement:
         if self.raise_after is not None:
             raise self.raise_after
         if self.after_returns is not None:
-            return self.after_returns  # type: ignore[return-value]
+            return cast(AttemptResources, self.after_returns)
         reading = read_attempt_resources(placed.cgroup_dir, capture=CgroupCapture.EXIT)
         self.readings.append(reading)
         return reading

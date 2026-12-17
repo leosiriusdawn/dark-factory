@@ -1063,7 +1063,7 @@ async def invoke_with_cap_retry(
     # still apply.
     leases_account = _spends_leased_account(backend, invoke_kwargs)
     slot_kwargs = {} if work_class is None else {'work_class': work_class}
-    placement_kwargs = {} if placement is None else {'placement': placement}
+    placement_kwargs: dict[str, Any] = {} if placement is None else {'placement': placement}
     while True:
         # An exit stack rather than `async with invoke_slot(...) as slot`,
         # so the handler below covers slot ENTRY only.

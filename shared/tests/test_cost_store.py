@@ -7,7 +7,7 @@ import contextlib
 import logging
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import aiosqlite
@@ -2073,7 +2073,7 @@ class TestInvocationsResourceColumns:
         db = tmp_path / 'costs.db'
         async with CostStore(db) as store:
             with pytest.raises(TypeError, match='AttemptResources'):
-                await store.save_invocation(**_invocation_kwargs(), resources='exit')
+                await store.save_invocation(**_invocation_kwargs(), resources=cast(Any, 'exit'))
 
         assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
 

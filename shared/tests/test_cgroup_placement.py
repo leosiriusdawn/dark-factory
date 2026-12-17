@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -76,7 +77,7 @@ def _measured(**overrides: object) -> AttemptResources:
         'io_stall_some_usec': 7,
     }
     fields.update(overrides)
-    return AttemptResources(**fields)  # type: ignore[arg-type]
+    return AttemptResources(**cast(Any, fields))
 
 
 class TestCgroupCapture:
@@ -118,7 +119,7 @@ class TestAttemptResourcesInvariants:
 
     @pytest.mark.parametrize('field', _MEASUREMENTS)
     def test_an_unavailable_record_carries_no_measurement(self, field):
-        fields = {name: None for name in _MEASUREMENTS}
+        fields: dict[str, Any] = {name: None for name in _MEASUREMENTS}
         fields[field] = 9
         with pytest.raises(ValueError, match=field):
             AttemptResources(
@@ -136,7 +137,7 @@ class TestAttemptResourcesInvariants:
     def test_the_record_is_frozen(self):
         record = _measured()
         with pytest.raises(dataclasses.FrozenInstanceError):
-            record.cpu_usec = 5  # type: ignore[misc]
+            cast(Any, record).cpu_usec = 5
 
     def test_unavailable_builds_the_measurement_free_record(self):
         record = AttemptResources.unavailable('before_spawn raised OSError')
@@ -230,12 +231,12 @@ class TestSpawnPlacement:
         placed = SpawnPlacement(cgroup_dir=tmp_path, env={'A': 'b'})
         assert placed.env['A'] == 'b'
         with pytest.raises(TypeError):
-            placed.env['A'] = 'c'  # type: ignore[index]
+            cast(Any, placed.env)['A'] = 'c'
 
     @pytest.mark.parametrize('env', [{1: 'b'}, {'A': 2}, {'A': None}])
     def test_env_refuses_non_str_keys_or_values(self, tmp_path, env):
         with pytest.raises(ValueError, match='env'):
-            SpawnPlacement(cgroup_dir=tmp_path, env=env)  # type: ignore[arg-type]
+            SpawnPlacement(cgroup_dir=tmp_path, env=cast(Any, env))
 
 
 class TestResourceColumns:
@@ -264,4 +265,4 @@ class TestResourceColumns:
     @pytest.mark.parametrize('bad', ['exit', {'cgroup_capture': 'exit'}, 0])
     def test_a_non_record_raises_type_error(self, bad):
         with pytest.raises(TypeError):
-            resource_column_values(bad)  # type: ignore[arg-type]
+            resource_column_values(cast(Any, bad))

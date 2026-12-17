@@ -171,6 +171,7 @@ class TestACustomInvokeFn:
     async def test_without_a_placement_no_placement_kwarg_is_passed(self, tmp_path: Path):
         invoke_fn, _ = await _with_invoke_fn(tmp_path)
 
+        assert invoke_fn.await_args is not None
         assert 'placement' not in invoke_fn.await_args.kwargs
 
     async def test_the_row_records_the_results_reading(self, tmp_path: Path):
