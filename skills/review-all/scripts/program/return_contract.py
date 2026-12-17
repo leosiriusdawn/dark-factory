@@ -39,7 +39,12 @@ class ExampleIdentity:
     options: tuple[str, ...] = ('<option A>', '<option B>')
 
 
-def _sibling_path(prd_path: str, suffix: str) -> str:
+MANIFEST_SUFFIX = '.capability-manifest.md'
+SIDECAR_SUFFIX = '.capability-manifest.yaml'
+
+
+def family_path(prd_path: str, suffix: str) -> str:
+    """The PRD family member beside *prd_path*: its stem plus *suffix* (MANIFEST_SUFFIX or SIDECAR_SUFFIX)."""
     prd = PurePosixPath(prd_path)
     return str(prd.with_name(prd.stem + suffix))
 
@@ -54,8 +59,8 @@ _EXAMPLES: Mapping[str, _Builder] = types.MappingProxyType({
     'session': lambda i: {'kind': str(i.session.kind), 'title': i.session.title},
     'item': lambda i: i.item,
     'prd_path': lambda i: i.prd_path,
-    'manifest_path': lambda i: _sibling_path(i.prd_path, '.capability-manifest.md'),
-    'sidecar_path': lambda i: _sibling_path(i.prd_path, '.capability-manifest.yaml'),
+    'manifest_path': lambda i: family_path(i.prd_path, MANIFEST_SUFFIX),
+    'sidecar_path': lambda i: family_path(i.prd_path, SIDECAR_SUFFIX),
     'commits': lambda i: [],
     'open_questions': lambda i: [{
         'id': 'Q1', 'question': '<a design-level question the PRD cannot settle alone>',
