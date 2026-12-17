@@ -3,15 +3,18 @@
 The sandboxed path builds its own argv through ``build_claude_argv`` and never
 reaches ``shared.cli_invoke._invoke_claude``, so the floor must hold there on
 its own: a future re-fork of that argv build that drops the check fails here.
+Both paths raise the same error, so each case also asserts which path it took:
+the sandboxed path consults ``resolve_active_backend`` exactly once, and the
+unsandboxed path never consults it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD, InvocationBudgetBelowFloor
@@ -31,37 +34,47 @@ class _RecordingRunner:
 
 
 @contextmanager
-def _bwrap_identity_sandbox() -> Iterator[None]:
-    """Reach the sandboxed branch through public sandbox_dispatch names only."""
+def _bwrap_identity_sandbox() -> Iterator[MagicMock]:
+    """Offer the sandboxed branch through public sandbox_dispatch names only.
+
+    Yields the ``resolve_active_backend`` mock, whose call count shows whether
+    invoke_agent took the sandboxed branch: it is consulted only there, and
+    answering ``'bwrap'`` keeps invoke_agent on that branch.
+    """
     with (
-        patch('orchestrator.agents.sandbox_dispatch.resolve_active_backend', return_value='bwrap'),
+        patch(
+            'orchestrator.agents.sandbox_dispatch.resolve_active_backend',
+            return_value='bwrap',
+        ) as resolve_backend,
         patch(
             'orchestrator.agents.sandbox_dispatch.wrap_command',
             side_effect=lambda cmd, *args, **kwargs: cmd,
         ),
     ):
-        yield
+        yield resolve_backend
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('sandbox_modules', 'dispatch_context'),
+    ('sandbox_modules', 'backend_consultations'),
     [
-        pytest.param(None, nullcontext, id='unsandboxed'),
-        pytest.param(['shared'], _bwrap_identity_sandbox, id='sandboxed'),
+        pytest.param(None, 0, id='unsandboxed'),
+        pytest.param(['shared'], 1, id='sandboxed'),
     ],
 )
 async def test_a_sub_floor_budget_is_refused_before_any_spawn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sandbox_modules: list[str] | None,
-    dispatch_context: Callable[[], AbstractContextManager[None]],
+    backend_consultations: int,
 ) -> None:
     for var in ('DF_AGENT_CPU_NICE', 'DF_AGENT_CPU_GOVERN'):
         monkeypatch.delenv(var, raising=False)
     runner = _RecordingRunner()
 
-    with dispatch_context(), pytest.raises(InvocationBudgetBelowFloor) as excinfo:
+    with _bwrap_identity_sandbox() as resolve_backend, pytest.raises(
+        InvocationBudgetBelowFloor,
+    ) as excinfo:
         await invoke_agent(
             prompt='hi',
             system_prompt='s',
@@ -73,6 +86,7 @@ async def test_a_sub_floor_budget_is_refused_before_any_spawn(
             runner=runner,
         )
 
+    assert resolve_backend.call_count == backend_consultations
     assert excinfo.value.floor_usd == INVOCATION_COST_FLOOR_USD
     assert str(INVOCATION_COST_FLOOR_USD) in str(excinfo.value)
     assert runner.calls == []
