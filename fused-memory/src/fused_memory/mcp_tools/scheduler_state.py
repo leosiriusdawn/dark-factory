@@ -243,9 +243,6 @@ class _SchedulerEventsRequestRefused(ValueError):
     """The MCP inputs name no valid request; the message names every bad value."""
 
 
-_EVENT_TYPE_VALUES = frozenset(member.value for member in EventType)
-
-
 def _parse_scheduler_events_request(
     since: str | None, limit: int, event_types: list[str] | None,
 ) -> _SchedulerEventsRequest:
@@ -255,9 +252,15 @@ def _parse_scheduler_events_request(
     all collected into one message.
     """
     problems: list[str] = []
-    unknown = sorted({t for t in event_types or [] if t not in _EVENT_TYPE_VALUES})
+    chosen: dict[EventType, None] = {}
+    unknown: set[str] = set()
+    for name in event_types or []:
+        try:
+            chosen[EventType(name)] = None
+        except ValueError:
+            unknown.add(name)
     if unknown:
-        problems.append(f'event_types names no EventType member: {unknown}')
+        problems.append(f'event_types names no EventType member: {sorted(unknown)}')
     parsed_since: datetime | None = None
     if since is not None:
         try:
@@ -271,8 +274,7 @@ def _parse_scheduler_events_request(
         problems.append(f'limit must be an integer of at least 1, got {limit!r}')
     if problems:
         raise _SchedulerEventsRequestRefused('; '.join(problems))
-    chosen = tuple(dict.fromkeys(EventType(t) for t in event_types or []))
-    return _SchedulerEventsRequest(types=chosen, since=parsed_since, limit=limit)
+    return _SchedulerEventsRequest(types=tuple(chosen), since=parsed_since, limit=limit)
 
 
 def _events_query(request: _SchedulerEventsRequest) -> RunsQuery[list[EventRow]]:
@@ -295,13 +297,12 @@ def _runs_db_unreadable_envelope(unreadable: Unreadable) -> dict[str, Any]:
 
 
 def _event_wire(row: EventRow) -> dict[str, Any]:
-    event_type = row.event_type
     return {
         'id': row.id,
         'timestamp': row.timestamp.isoformat(),
         'run_id': row.run_id,
         'task_id': row.task_id,
-        'event_type': event_type.value if isinstance(event_type, EventType) else event_type,
+        'event_type': str(row.event_type),
         'data': dict(row.data),
     }
 
