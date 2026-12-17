@@ -39,7 +39,9 @@ file.
   - The gate-delta re-verify, task 6661, reuses this gate's command set on a
     rebased tree (see
     [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661)).
-  - Direct-to-main docs commits continue until migration task 8260 lands.
+  - Direct-to-main docs commits ended when migration task 8260 landed: docs
+    reach main through the merge queue, and a direct commit is for a red-main
+    fix only (CLAUDE.md §"Working in the main checkout").
 
 ## The two classes
 

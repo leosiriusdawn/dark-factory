@@ -513,6 +513,25 @@ class TestLandingGate:
             mod.load_config(_write(tmp_path, text))
 
 
+class TestLandingRoute:
+    """``landing`` picks how a run lands its writes: ``direct`` (a scoped
+    commit in the main checkout) by default, or ``merge_queue`` (a landing
+    through the target's merge queue from a generation worktree)."""
+
+    def test_absent_landing_defaults_to_direct(self, tmp_path):
+        cfg = mod.load_config(_write(tmp_path, MINIMAL_YAML))
+        assert cfg.landing is mod.LandingRoute.DIRECT
+
+    def test_merge_queue_landing_loads(self, tmp_path):
+        cfg = mod.load_config(_write(tmp_path, MINIMAL_YAML + 'landing: merge_queue\n'))
+        assert cfg.landing is mod.LandingRoute.MERGE_QUEUE
+
+    def test_unknown_landing_fails_naming_the_field(self, tmp_path):
+        with pytest.raises(ValidationError) as raised:
+            mod.load_config(_write(tmp_path, MINIMAL_YAML + 'landing: push\n'))
+        assert 'landing' in str(raised.value)
+
+
 class TestFullConfigOverridesDefaults:
     """A fully-populated §7.4 YAML round-trips every explicit value."""
 
@@ -807,3 +826,7 @@ class TestShippedDarkFactoryConfig:
         # shared.transcript_archive.
         cfg = mod.load_config(self.SHIPPED_CONFIG_PATH)
         assert cfg.agent_transcript_roots == ['data/orchestrator/agent-transcripts']
+
+    def test_shipped_config_lands_through_the_merge_queue(self):
+        cfg = mod.load_config(self.SHIPPED_CONFIG_PATH)
+        assert cfg.landing is mod.LandingRoute.MERGE_QUEUE

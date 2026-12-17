@@ -209,15 +209,15 @@ travels with the orchestrator, never with the operated repo;
 Consequences for an editor of this file:
 
 - Editing a rendered section changes dispatched prompt content, even in a
-  docs-only commit. On every branch, pre-commit renders a staged edit to this
+  docs-only change. Every edit reaches main through the merge queue, whose
+  full gate runs the shape test in `orchestrator/tests/test_code_quality.py`
+  (heuristic numbering, bullet-list shape, tokens the prompt scanners
+  forbid). On every branch, pre-commit also renders a staged edit to this
   file or to `code_quality.py` with
   `scripts/check_staged_code_quality_render.py`, wired in
   `hooks/project-checks`, and refuses a commit that would make `roles.py`
-  raise at import. The fuller shape test in
-  `orchestrator/tests/test_code_quality.py` (heuristic numbering, bullet-list
-  shape, tokens the prompt scanners forbid) runs only at the merge gate. A
-  direct commit to main is checked for import safety, not for shape, so send
-  structural edits through the merge queue.
+  raise at import; a red-main fix committed straight to main gets only that
+  import-safety check.
 - Rendered sections must read correctly in any operated repo, and stay
   brace-free, because the block reaches a `str.format()` template.
 - Keep the rendered headings. A renamed or removed one raises at orchestrator
