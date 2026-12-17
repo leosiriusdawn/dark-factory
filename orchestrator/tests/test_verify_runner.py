@@ -42,6 +42,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
@@ -7071,7 +7072,7 @@ def _make_env_drift_pool(*, local_output=None, remote_output=None, remote_raises
             return True
 
         async def env_probe_run(self):
-            return self.probe_run
+            return EnvProbeSeam(self.probe_run, home=None)
 
     remote_fake = _FakeRemote()
 

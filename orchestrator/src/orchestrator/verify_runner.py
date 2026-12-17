@@ -87,7 +87,12 @@ from orchestrator.drift_conclusion import (
     conclude,
     divergence_escalation,
 )
-from orchestrator.env_probe_seam import ProbeRun, home_relative
+from orchestrator.env_probe_seam import (
+    EnvProbeSeam,
+    ProbeRun,
+    ProjectRoots,
+    home_relative,
+)
 from orchestrator.event_store import EventType
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
@@ -1252,6 +1257,10 @@ _SSH_TRANSPORT_ERROR_RC = 255
 # REMOTE side, so this is never passed through shlex.quote.
 REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
 
+# The env-probe master open, which also learns the remote $HOME.  Like the
+# prelude above, it is never shlex-quoted: $HOME must expand remotely.
+_ENV_PROBE_OPEN_CMD = 'printf %s "$HOME"'
+
 # How much of a failed ensure's stderr (git and uv output included) its
 # RunnerUnavailable keeps: the cause is at the end, and the message reaches an L1.
 _ENSURE_STDERR_TAIL_CHARS = 1500
@@ -1750,6 +1759,7 @@ class RemoteRunner:
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
         outcomes_db: Path | None = None,
+        project_roots: ProjectRoots | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
@@ -1767,6 +1777,8 @@ class RemoteRunner:
         self._cwd = cwd
         self._config_path = config_path
         self._main_branch = main_branch
+        # Env probes only: re-roots the local project root onto this host's checkout.
+        self._project_roots = project_roots
         # The remote Dark-Factory repository gate checkouts are cloned from;
         # _git_remote/_cwd are the PROJECT checkout the verified sha travels to.
         self._df_remote_checkout = df_remote_checkout
@@ -2949,10 +2961,16 @@ class RemoteRunner:
         except Exception:
             return False  # fail-safe: stay PARKED on any transport error
 
-    async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]:
-        """Open (or reuse) the probe ssh master, then return a run adapter for it.
+    async def env_probe_run(self) -> EnvProbeSeam:
+        """Open (or reuse) the probe ssh master, then return a probe seam for it.
 
-        The adapter has :func:`capture_env_fingerprint`'s ``(argv, *, cwd=None)
+        The open also learns the remote ``$HOME`` (``seam.home``; None when the
+        reply is empty, relative or ``/``), so capture can compare probe values
+        home-relative.  ``seam.run`` re-roots any argv element that is the local
+        project root, or a path under it, onto this runner's remote checkout
+        (``project_roots``); without one the argv is sent verbatim.
+
+        The seam's run has :func:`capture_env_fingerprint`'s ``(argv, *, cwd=None)
         -> (rc, stdout, stderr)`` shape and dispatches each probe as::
 
             ssh <_SSH_PROBE_OPTS> <host> <REMOTE_TOOL_PATH_PRELUDE> <shlex-joined argv>
@@ -2963,7 +2981,7 @@ class RemoteRunner:
         prelude (task 7097) puts ``~/.local/bin`` on the non-login shell's PATH,
         as for RemoteRunner's own remote ``uv sync``.
 
-        THE OPEN IS ITS OWN AWAITED STEP.  ``ssh ... true`` establishes the
+        THE OPEN IS ITS OWN AWAITED STEP.  ``ssh ... printf`` establishes the
         master under its own ``_SSH_PROBE_TIMEOUT_SECS`` bound before any probe
         runs.  Folded into the first adapter call, open plus probe could exceed
         that bound and race the longer ``_PROBE_TIMEOUT_SECS`` that
@@ -2985,8 +3003,10 @@ class RemoteRunner:
         both hosts compares equal while a tool missing on one side is the real
         finding this detector exists to produce.
         """
-        await self._probe_ssh('true')
-        return self._run_env_probe
+        rc, stdout, _ = await self._probe_ssh(_ENV_PROBE_OPEN_CMD)
+        home = stdout.strip()
+        usable = rc == 0 and posixpath.isabs(home) and home != '/'
+        return EnvProbeSeam(run=self._run_env_probe, home=home if usable else None)
 
     async def _run_env_probe(
         self,
@@ -2994,6 +3014,8 @@ class RemoteRunner:
         *,
         cwd: str | Path | None = None,
     ) -> tuple[int, str, str]:
+        if self._project_roots is not None:
+            argv = self._project_roots.rebase(argv)
         remote_cmd = ' '.join(shlex.quote(a) for a in argv)
         return await self._probe_ssh(f'{REMOTE_TOOL_PATH_PRELUDE} {remote_cmd}')
 
@@ -4544,8 +4566,9 @@ class DriftDetector:
             {'toolchain', 'sccache_reachable'} & selected_dimensions
         )
         try:
+            remote_seam = await probe_run()
             remote_fp = await capture_env_fingerprint(
-                await probe_run(),
+                remote_seam.run,
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )

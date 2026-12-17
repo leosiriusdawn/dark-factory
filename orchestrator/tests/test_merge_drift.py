@@ -56,6 +56,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from orchestrator import verify
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.drift_conclusion import DriftLeg
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import (
     GitOps,
@@ -1985,7 +1986,7 @@ class _EnvScene:
     def build(cls, tmp_path: Path, *, remote_output: dict, probes: Any = _ENV_PROBE_CONFIG) -> _EnvScene:
         scene = _DriftScene.build(tmp_path, verify_env_probes=probes)
         remote_seam = _make_env_probe_seam(remote_output)
-        scene.remote.env_probe_run = AsyncMock(return_value=remote_seam)
+        scene.remote.env_probe_run = AsyncMock(return_value=EnvProbeSeam(remote_seam, home=None))
         return cls(scene, _make_env_probe_seam(_LOCAL_PROBE_OUTPUT), remote_seam)
 
     def seams(self) -> Any:

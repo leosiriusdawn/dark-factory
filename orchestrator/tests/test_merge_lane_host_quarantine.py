@@ -24,6 +24,7 @@ from _merge_lane_fakes import FakeClock
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.types import RecoveryEvidence
@@ -55,7 +56,7 @@ class _RemoteWithoutProbeClean:
         self.power_reads = 0
         self.during_next_power_read: Callable[[], Awaitable[None]] | None = None
 
-    async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]:
+    async def env_probe_run(self) -> EnvProbeSeam:
         if not self.power_reachable:
             raise RunnerUnavailable('ssh true failed')
 
@@ -66,7 +67,7 @@ class _RemoteWithoutProbeClean:
                 await during()
             return 0, self.power_supply, ''
 
-        return run
+        return EnvProbeSeam(run, home=None)
 
     async def health(self) -> bool:
         self.probes.append('health')
