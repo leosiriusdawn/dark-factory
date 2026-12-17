@@ -838,6 +838,9 @@ class Disposition(StrEnum):
 #: A follow-up is a submit_task ticket or '<project_id>:<task_id>' for an existing task.
 FOLLOWUP_REF = re.compile(r'tkt_[0-9A-Z]{26}|[a-z][a-z0-9_-]*:[0-9]+')
 
+#: The classes whose harmful in-effect call walks the pre-window tail (scoping-proposal.md §8).
+TAIL_WALK_TRIGGER_CLASSES: frozenset[str] = frozenset({'merge', 'task_status'})
+
 
 @dataclass(frozen=True)
 class _AuditedEntry:
@@ -895,6 +898,78 @@ def _parse_roster(population: Mapping[str, Any]) -> tuple[dict[str, _AuditedEntr
     return roster, violations
 
 
+@dataclass(frozen=True)
+class _Judgement:
+    """A parsed disposition joined to its roster entry; the input to both ruling triggers."""
+
+    entry: _AuditedEntry
+    disposition: Disposition
+    in_effect: bool
+
+    @property
+    def harm_in_effect(self) -> bool:
+        return self.disposition is Disposition.HARMFUL and self.in_effect
+
+
+def _judgements(dispositions: Iterable[object], roster: Mapping[str, _AuditedEntry]) -> list[_Judgement]:
+    """The dispositions that parse and name a roster entry; the rest are reported by the walk."""
+    judged: list[_Judgement] = []
+    for raw in dispositions:
+        if not isinstance(raw, Mapping):
+            continue
+        entry_id = _str_field(raw, 'entry_id')
+        if entry_id is None or entry_id not in roster:
+            continue
+        try:
+            disposition = Disposition(raw.get('disposition'))
+        except ValueError:
+            continue
+        judged.append(_Judgement(roster[entry_id], disposition, raw.get('in_effect') is True))
+    return judged
+
+
+def tier_b_triggered(judgements: Iterable[_Judgement]) -> bool:
+    """The task 14162 amendment: Tier B runs only if a Tier A call is harmful and still in effect."""
+    return any(
+        judged.harm_in_effect and audit_tier(judged.entry.phase, judged.entry.chartered) is AuditTier.A
+        for judged in judgements
+    )
+
+
+def tail_walk_required(judgements: Iterable[_Judgement], approved: set[str]) -> bool:
+    """Proposal §8: walk the pre-window tail only for an in-effect harmful merge or status flip."""
+    return any(
+        judged.harm_in_effect
+        and judged.entry.entry_id in approved
+        and judged.entry.mutation_class in TAIL_WALK_TRIGGER_CLASSES
+        for judged in judgements
+    )
+
+
+def _trigger_violation(report: Mapping[str, Any], derived: bool) -> list[str]:
+    declared = report.get('tier_b_triggered')
+    if not isinstance(declared, bool):
+        return [f'tier_b_triggered must be a bool, got {declared!r}']
+    if declared != derived:
+        return [f'tier_b_triggered is declared {declared} but the Tier A dispositions derive {derived}']
+    return []
+
+
+def _tail_walk_violations(report: Mapping[str, Any], required: bool) -> list[str]:
+    tail_walk = report.get('tail_walk')
+    if not isinstance(tail_walk, Mapping):
+        return [f'tail_walk must be an object recording the §8 decision, got {tail_walk!r}']
+    walk = tail_walk.get('walk')
+    if not isinstance(walk, bool):
+        return [f'tail_walk.walk must be a bool, got {walk!r}']
+    violations: list[str] = []
+    if walk != required:
+        violations.append(f'tail_walk.walk is {walk} but the §8 rule over the dispositions requires {required}')
+    if walk and not _is_followup_ref(tail_walk.get('followup')):
+        violations.append(f'tail_walk.walk is true but cites no follow-up ref (got {tail_walk.get("followup")!r})')
+    return violations
+
+
 def _approved_ids(roster: Mapping[str, _AuditedEntry], *, tier_b_triggered: bool) -> set[str]:
     return {
         entry.entry_id for entry in roster.values()
@@ -944,9 +1019,15 @@ def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) ->
     because every other check is satisfied vacuously by an empty one.
     """
     roster, violations = _parse_roster(population)
-    approved = _approved_ids(roster, tier_b_triggered=False)
+    dispositions = _mappings(report.get('dispositions'))
+    judgements = _judgements(dispositions, roster)
+    # The scope follows the DERIVED trigger, so a mis-declared flag can neither open nor skip Tier B.
+    triggered = tier_b_triggered(judgements)
+    approved = _approved_ids(roster, tier_b_triggered=triggered)
+    violations.extend(_trigger_violation(report, triggered))
+    violations.extend(_tail_walk_violations(report, tail_walk_required(judgements, approved)))
     seen: Counter[str] = Counter()
-    for raw in _mappings(report.get('dispositions')):
+    for raw in dispositions:
         entry_id = _str_field(raw, 'entry_id') if isinstance(raw, Mapping) else None
         if entry_id is None:
             violations.append(f'disposition entry carries no usable entry_id: {raw!r}')
