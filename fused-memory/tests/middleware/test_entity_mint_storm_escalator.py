@@ -167,6 +167,55 @@ class TestTheFiledEscalation:
             f'so the alarm has to say so: {detail!r}'
         )
 
+    def test_the_detail_names_every_minting_operation(self, tmp_path):
+        """A split_entity mint counts toward the alarm (task 3010), so an
+        operator reconciling the count against journal rows must be told to
+        sum split_entity rows too, and that a split-minted node is reversed
+        with reassign_edge, not delete_entity."""
+        _emit(tmp_path)
+        detail = _filed(tmp_path)[0]['detail']
+
+        for op in emse_mod.ENTITY_MINT_OPERATIONS:
+            assert f"operation='{op}'" in detail, (op, detail)
+        assert 'split_entity' in emse_mod.ENTITY_MINT_OPERATIONS
+        assert 'new_entity_uuid' in detail and 'moved_edges' in detail, detail
+        assert 'reassign_edge' in detail, detail
+
+
+def test_every_mint_recording_method_journals_a_counted_operation():
+    """ENTITY_MINT_OPERATIONS is the one home of the set of operations whose
+    mint counts toward the alarm. Every GraphMutations method that calls
+    _record_entity_mint must journal an operation from that set, or the alarm
+    sends an operator to sum journal rows that do not hold its count."""
+    import ast
+    import inspect
+
+    from fused_memory.services import graph_mutations
+
+    tree = ast.parse(inspect.getsource(graph_mutations))
+    recorders: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef):
+            continue
+        if node.name == '_record_entity_mint':
+            continue
+        attrs = [
+            n for n in ast.walk(node)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        ]
+        if not any(c.func.attr == '_record_entity_mint' for c in attrs):
+            continue
+        recorders[node.name] = {
+            c.args[0].value for c in attrs
+            if c.func.attr == '_journaled_op' and c.args
+            and isinstance(c.args[0], ast.Constant)
+        }
+
+    assert set(recorders) == {'ensure_entity_node', 'split_entity'}, recorders
+    for name, ops in recorders.items():
+        assert ops and ops <= set(emse_mod.ENTITY_MINT_OPERATIONS), (name, ops)
+    assert set(emse_mod.ENTITY_MINT_OPERATIONS) == set().union(*recorders.values())
+
 
 class TestDedupeFold:
     """A sustained storm pages ONCE; two storming agents page twice."""

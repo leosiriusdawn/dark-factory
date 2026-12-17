@@ -88,7 +88,8 @@ class GraphMutations:
         self._known_projects = known_projects
         self._events = events
         self._recon_ledger = recon_ledger
-        # INV-4 storm escape for the ensure_entity_node MCP tool (task 4932),
+        # INV-4 storm escape for the minting MCP tools, ensure_entity_node
+        # (task 4932) and split_entity (task 3010): entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS,
         # keyed per `(agent_id, project_id)` for the same attribution reason as
         # the update_memory registry
         # (services/memory_mutations.py::MemoryMutations._mem0_update_storm_counters):
@@ -111,7 +112,10 @@ class GraphMutations:
 
     @property
     def entity_mint_storm_tracked_agents(self) -> frozenset[str]:
-        """The ``agent_id`` labels holding an ``ensure_entity_node`` storm window in any project.
+        """The ``agent_id`` labels holding an entity-mint storm window in any project.
+
+        The window counts mints by every operation in
+        ``middleware/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``.
 
         The same bound as
         ``services/memory_mutations.py::MemoryMutations.mem0_update_storm_tracked_agents``,
@@ -657,8 +661,10 @@ class GraphMutations:
         One counter per ``(agent_id, project_id)``. Two independently-busy
         agents cannot sum into a false alarm, and one agent's mints in another
         project cannot inflate the count filed into this project's queue, so
-        the number is reproducible from this project's own
-        ``ensure_entity_node`` journal rows. Recon stage ids
+        the number is reproducible from this project's own journal rows for
+        the operations in
+        ``middleware/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``
+        (each caller journals one of them). Recon stage ids
         (``recon-stage-<stage>``) are project-independent, which is why the
         project is part of the key. The threshold and window are read LIVE off
         the shared config and passed INTO ``record()`` per call — captured

@@ -3817,7 +3817,11 @@ class Mem0UpdateConfig(BaseModel):
 
 
 class EntityMintConfig(BaseModel):
-    """Authorization + storm knobs for the ensure_entity_node MCP tool (task 4932).
+    """Authorization + storm knobs for the minting MCP tools (task 4932).
+
+    ensure_entity_node (task 4932) and split_entity (task 3010) share this
+    gate, and both count toward the storm alarm; the set is
+    ``middleware/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``.
 
     Minting a Graphiti Entity node from MCP is a write-time-IDENTITY primitive:
     a mint that lands under a non-canonical name splits a referent instead of
@@ -3843,7 +3847,8 @@ class EntityMintConfig(BaseModel):
     enabled: bool = Field(
         default=True,
         description=(
-            'Kill switch for the ensure_entity_node MCP tool. When false EVERY '
+            'Kill switch for the minting MCP tools, ensure_entity_node and '
+            'split_entity. When false EVERY '
             'caller is denied regardless of agent_id, with error_type '
             'EntityMintToolDisabled — the single knob an operator flips to stop '
             'a runaway minter without a restart. Defaults ON, mirroring '
@@ -3916,7 +3921,7 @@ class IdentityLockConfig(BaseModel):
             'The INTERACTIVE caller class\'s bound (MCP tools, reconciliation) on '
             'both halves of backends/graphiti_client.py::GraphitiBackend.'
             'bounded_identity_locks: merge_entities, rename_entity, delete_entity, '
-            'reassign_edge, ensure_entity_node and the server\'s startup dup-uuid '
+            'reassign_edge, ensure_entity_node, split_entity and the server\'s startup dup-uuid '
             'edge repair. The cross_graph_move moves use '
             'maintenance_acquire_timeout_seconds instead. The durable-queue worker '
             'is the one unbounded holder, across a full LLM extraction, so an '
