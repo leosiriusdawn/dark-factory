@@ -1,0 +1,234 @@
+"""split_entity: mint a node and move chosen edges' ends onto it, under one identity-lock hold (task 3010).
+
+GraphMutations.split_entity is driven directly over tests/_graph_mutations_fixtures.py::graph_double,
+which carries the REAL identity lock: any nested acquisition inside the split raises
+IdentityLockReentry and fails these tests.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from _edge_detail_builder import edge_detail
+from _graph_mutations_fixtures import build_graph_mutations, graph_double
+from graphiti_core.errors import EdgeNotFoundError
+
+from fused_memory.backends.edge_detail import EdgeDetail, EdgeEndpoint, EdgeUuidNotUniqueError
+from fused_memory.services.write_journal import WriteJournal
+
+X = 'uuid-x'
+B = 'uuid-b'
+C = 'uuid-c'
+PROJECT = 'proj'
+NEW_NAME = 'Task 3222'
+
+
+def _edge(uuid: str, source: str, target: str) -> EdgeDetail:
+    return edge_detail(
+        uuid=uuid,
+        source=EdgeEndpoint(uuid=source, name=f'node {source}'),
+        target=EdgeEndpoint(uuid=target, name=f'node {target}'),
+    )
+
+
+def _answer_edges(graphiti: MagicMock, edges: Mapping[str, EdgeDetail | BaseException]) -> None:
+    """get_edge_detail answers from *edges*; a missing key is EdgeNotFoundError, an exception value is raised."""
+    async def read(edge_uuid: str, *, group_id: str) -> EdgeDetail:
+        found = edges.get(edge_uuid)
+        if found is None:
+            raise EdgeNotFoundError(edge_uuid)
+        if isinstance(found, BaseException):
+            raise found
+        return found
+
+    graphiti.get_edge_detail.side_effect = read
+
+
+@pytest.fixture
+def graphiti() -> MagicMock:
+    double = graph_double()
+    _answer_edges(double, {'e1': _edge('e1', X, B), 'e2': _edge('e2', C, X)})
+    return double
+
+
+@pytest.fixture
+def journal() -> AsyncMock:
+    return AsyncMock(spec=WriteJournal)
+
+
+@pytest.fixture
+def mutations(mock_config, graphiti, journal):
+    return build_graph_mutations(mock_config, graphiti, write_journal=journal)
+
+
+async def _split(mutations, edge_uuids, *, new_name: str = NEW_NAME, **kwargs):
+    return await mutations.split_entity(X, new_name, edge_uuids, project_id=PROJECT, **kwargs)
+
+
+def _journal_row(journal: AsyncMock) -> dict:
+    journal.log_write_op.assert_awaited_once()
+    return journal.log_write_op.await_args.kwargs
+
+
+def _assert_nothing_written(graphiti: MagicMock) -> None:
+    graphiti._mint_entity_node.assert_not_awaited()
+    graphiti.reassign_edge.assert_not_awaited()
+
+
+class TestSplitEntityHappyPath:
+    @pytest.mark.asyncio
+    async def test_validates_then_mints_then_moves_under_one_hold(self, mutations, graphiti, journal):
+        order: list[str] = []
+        held: list[tuple[str, bool]] = []
+        read = graphiti.get_edge_detail.side_effect
+
+        async def recording_read(edge_uuid, *, group_id):
+            order.append(f'read:{edge_uuid}')
+            return await read(edge_uuid, group_id=group_id)
+
+        async def exact_name(name, *, group_id):
+            order.append('exact_name')
+            return []
+
+        async def mint(name, *, group_id, summary):
+            order.append('mint')
+            held.append(('mint', graphiti.identity_lock_held(PROJECT)))
+            return 'uuid-new'
+
+        async def move(edge_uuid, new_endpoint_uuid, *, which_end, group_id, expected_old_endpoint_uuid):
+            order.append(f'move:{edge_uuid}')
+            held.append((edge_uuid, graphiti.identity_lock_held(PROJECT)))
+            return {'uuid': edge_uuid, 'moved': True}
+
+        graphiti.get_edge_detail.side_effect = recording_read
+        graphiti.get_nodes_by_exact_name.side_effect = exact_name
+        graphiti._mint_entity_node.side_effect = mint
+        graphiti.reassign_edge.side_effect = move
+
+        result = await _split(mutations, ['e1', 'e2'])
+
+        assert order == ['read:e1', 'read:e2', 'exact_name', 'mint', 'move:e1', 'move:e2']
+        graphiti._mint_entity_node.assert_awaited_once_with(NEW_NAME, group_id=PROJECT, summary='')
+        assert [c.args for c in graphiti.reassign_edge.await_args_list] == [
+            ('e1', 'uuid-new'), ('e2', 'uuid-new'),
+        ]
+        assert [c.kwargs for c in graphiti.reassign_edge.await_args_list] == [
+            {'which_end': 'source', 'group_id': PROJECT, 'expected_old_endpoint_uuid': X},
+            {'which_end': 'target', 'group_id': PROJECT, 'expected_old_endpoint_uuid': X},
+        ]
+        assert result == {
+            'status': 'split',
+            'entity_uuid': X,
+            'new_entity_uuid': 'uuid-new',
+            'new_entity_name': NEW_NAME,
+            'moved_edges': [
+                {'edge_uuid': 'e1', 'which_end': 'source'},
+                {'edge_uuid': 'e2', 'which_end': 'target'},
+            ],
+            'failed_edges': [],
+        }
+        assert held == [('mint', True), ('e1', True), ('e2', True)]
+        assert graphiti.identity_lock_held(PROJECT) is False
+        row = _journal_row(journal)
+        assert row['operation'] == 'split_entity'
+        assert row['success'] is True
+        assert row['params'] == {'entity_uuid': X, 'new_name': NEW_NAME, 'edge_uuids': ['e1', 'e2']}
+
+    @pytest.mark.asyncio
+    async def test_a_repeated_edge_is_read_and_moved_once_in_first_seen_order(self, mutations, graphiti):
+        result = await _split(mutations, ['e2', 'e1', 'e2'])
+
+        assert [c.args[0] for c in graphiti.get_edge_detail.await_args_list] == ['e2', 'e1']
+        assert [c.args[0] for c in graphiti.reassign_edge.await_args_list] == ['e2', 'e1']
+        assert [m['edge_uuid'] for m in result['moved_edges']] == ['e2', 'e1']
+
+
+class TestSplitEntityRefusals:
+    @pytest.mark.asyncio
+    async def test_every_invalid_edge_is_refused_together_before_any_write(
+        self, mutations, graphiti, journal,
+    ):
+        _answer_edges(graphiti, {
+            'e1': _edge('e1', X, B),
+            'dup': EdgeUuidNotUniqueError('RELATES_TO edge uuid dup matched 2 rows'),
+            'far': _edge('far', B, C),
+            'loop': _edge('loop', X, X),
+        })
+
+        result = await _split(mutations, ['missing', 'dup', 'e1', 'far', 'loop'])
+
+        assert result['status'] == 'refused'
+        assert result['error_type'] == 'SplitEntityInvalidEdges'
+        assert result['invalid_edges'] == [
+            {'edge_uuid': 'missing', 'reason': 'not_found'},
+            {'edge_uuid': 'dup', 'reason': 'duplicate_uuid'},
+            {'edge_uuid': 'far', 'reason': 'not_incident'},
+            {'edge_uuid': 'loop', 'reason': 'self_loop'},
+        ]
+        graphiti.get_nodes_by_exact_name.assert_not_awaited()
+        _assert_nothing_written(graphiti)
+        row = _journal_row(journal)
+        assert row['success'] is False
+        assert row['error'] == 'SplitEntityInvalidEdges'
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_already_resolves_is_refused(self, mutations, graphiti):
+        graphiti.get_nodes_by_exact_name.return_value = [{'uuid': 'uuid-existing', 'name': NEW_NAME}]
+
+        result = await _split(mutations, ['e1'])
+
+        assert result['status'] == 'refused'
+        assert result['error_type'] == 'SplitEntityNameExists'
+        assert result['existing_uuid'] == 'uuid-existing'
+        assert 'reassign_edge' in result['error']
+        _assert_nothing_written(graphiti)
+
+    @pytest.mark.asyncio
+    async def test_an_ambiguous_name_passes_the_mint_refusal_through(self, mutations, graphiti):
+        graphiti.get_nodes_by_exact_name.return_value = [
+            {'uuid': 'uuid-a', 'name': NEW_NAME}, {'uuid': 'uuid-b', 'name': NEW_NAME},
+        ]
+
+        result = await _split(mutations, ['e1'])
+
+        assert result['status'] == 'refused'
+        assert result['error_type'] == 'EntityMintAmbiguousName'
+        assert result['uuids'] == ['uuid-a', 'uuid-b']
+        _assert_nothing_written(graphiti)
+
+    @pytest.mark.asyncio
+    async def test_no_edges_is_a_value_error_before_any_lock_read_or_journal_row(
+        self, mutations, graphiti, journal,
+    ):
+        with pytest.raises(ValueError):
+            await _split(mutations, [])
+
+        graphiti.get_edge_detail.assert_not_awaited()
+        journal.log_write_op.assert_not_awaited()
+        assert graphiti.identity_lock_held(PROJECT) is False
+
+
+class TestSplitEntityPartial:
+    @pytest.mark.asyncio
+    async def test_a_failed_move_is_contained_and_reported(self, mutations, graphiti, journal):
+        async def move(edge_uuid, new_endpoint_uuid, **kwargs):
+            if edge_uuid == 'e1':
+                raise RuntimeError('FalkorDB went away')
+            return {'uuid': edge_uuid, 'moved': True}
+
+        graphiti.reassign_edge.side_effect = move
+
+        result = await _split(mutations, ['e1', 'e2'])
+
+        assert result['status'] == 'partial'
+        assert result['new_entity_uuid'] == 'uuid-new'
+        assert result['moved_edges'] == [{'edge_uuid': 'e2', 'which_end': 'target'}]
+        assert result['failed_edges'] == [{
+            'edge_uuid': 'e1', 'which_end': 'source',
+            'error_type': 'RuntimeError', 'error': 'FalkorDB went away',
+        }]
+        row = _journal_row(journal)
+        assert row['success'] is False
+        assert row['error'] == 'SplitEntityPartial'
