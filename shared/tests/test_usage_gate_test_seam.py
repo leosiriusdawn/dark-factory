@@ -20,6 +20,7 @@ from _usage_gate_test_helpers import SCOPE, make_gate
 
 from shared.account_state import AccountPhase, AccountSnapshot
 from shared.cli_result import AgentResult
+from shared.usage_gate import InvokeSlot, UsageGate
 
 _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 
@@ -99,3 +100,51 @@ class TestAccountSnapshot:
         copy.near_cap = True
 
         assert gate.account_snapshot()[0].scope_caps[SCOPE].near_cap is False
+
+
+def _cap_by_lease(gate: UsageGate, name: str, resets_at: datetime | None) -> None:
+    """Cap *name* by leasing it alone and observing a real cap banner on its slot."""
+    others = [n for n in gate.account_names if n != name]
+    lease = gate.try_lease(exclude=others)
+    assert lease is not None and lease.name == name
+    InvokeSlot(gate, lease).observe(_cap_result(resets_at))
+
+
+def _phases(gate: UsageGate) -> dict[str, AccountPhase]:
+    return {snap.name: snap.phase for snap in gate.account_snapshot()}
+
+
+class TestReopenExpiredCaps:
+    def test_wall_clock_before_the_reset_reopens_nothing(self) -> None:
+        gate = make_gate(['a', 'b'])
+        _cap_by_lease(gate, 'a', _future_minute())
+
+        assert gate.reopen_expired_caps() is False
+        assert _phases(gate) == {'a': AccountPhase.CAPPED, 'b': AccountPhase.AVAILABLE}
+
+    def test_the_clock_at_the_reset_reopens_the_cap_while_another_account_is_open(self) -> None:
+        gate = make_gate(['a', 'b'])
+        reset = _future_minute()
+        _cap_by_lease(gate, 'a', reset)
+
+        assert gate.reopen_expired_caps(now=reset) is True
+        assert _phases(gate) == {'a': AccountPhase.PROBING, 'b': AccountPhase.AVAILABLE}
+
+    def test_a_cap_with_no_known_reset_stays_capped_whatever_the_clock(self) -> None:
+        gate = make_gate(['a', 'b'])
+        _cap_by_lease(gate, 'a', None)
+
+        far = datetime.now(UTC) + timedelta(days=3650)
+        assert gate.reopen_expired_caps(now=far) is False
+        assert _phases(gate)['a'] is AccountPhase.CAPPED
+
+    def test_the_swept_account_is_one_selection_claims(self) -> None:
+        gate = make_gate(['a', 'b'])
+        reset = _future_minute()
+        _cap_by_lease(gate, 'a', reset)
+        gate.reopen_expired_caps(now=reset)
+
+        lease = gate.try_lease(exclude=['b'])
+
+        assert lease is not None and lease.name == 'a'
+        assert _phases(gate)['a'] is AccountPhase.PROBE_IN_FLIGHT
