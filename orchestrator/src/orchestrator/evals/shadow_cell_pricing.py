@@ -194,7 +194,7 @@ def price_cell(
         return _price_list(inputs)
     if isinstance(sheet, MissingPriceSheet):
         return Unpriced(sheet.reason)
-    return _price_plan(cell, inputs, sheet, rules)
+    return _price_plan(cell, inputs, sheet, rules, _ARM)
 
 
 def price_spend(
@@ -204,7 +204,7 @@ def price_spend(
     inputs = _inputs(cell, metrics, sheet, _SPEND)
     if isinstance(inputs, Unmeasured):
         return inputs
-    return _price_plan(cell, inputs, sheet, rules)
+    return _price_plan(cell, inputs, sheet, rules, _SPEND)
 
 
 def _inputs(
@@ -258,8 +258,13 @@ def _price_list(inputs: _Inputs) -> CellPrice:
 
 
 def _price_plan(
-    cell: ShadowCell, inputs: _Inputs, sheet: PriceSheet, rules: PurchaseRules,
+    cell: ShadowCell, inputs: _Inputs, sheet: PriceSheet, rules: PurchaseRules, scope: _Scope,
 ) -> CellPrice:
+    # A sheet is always present here, so the verify hours are priced exactly when the scope adds them.
+    assert (inputs.verify_usd is not None) == scope.adds_verify, (
+        f'cell {cell.cell_id}: verify_usd={inputs.verify_usd!r} on a scope with '
+        f'adds_verify={scope.adds_verify}'
+    )
     total = 0.0
     credit_plans: set[CreditPlan] = set()
     for role, used in inputs.roles.items():
