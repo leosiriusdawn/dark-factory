@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 
     from escalation.models import Escalation
     from escalation.queue import EscalationQueue
+    from shared.api_health import ApiHealthReporter
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
@@ -168,6 +169,7 @@ class TaskSteward:
         event_store: EventStore | None = None,
         cost_store: CostStore | None = None,
         shadow: StewardShadowSink | None = None,
+        api_health: ApiHealthReporter | None = None,
     ):
         self.task_id = task_id
         self.task = task
@@ -181,6 +183,9 @@ class TaskSteward:
         self.event_store = event_store
         self.cost_store = cost_store
         self._shadow = shadow
+        # The provider-health reporter (task 3327, PRD C4): every steward
+        # invocation's outcome reports to it.  None reports nothing.
+        self._api_health = api_health
         # One lineage per instance: the steward shadow carries its session across exactly these L0s.
         self._lineage_id = uuid.uuid4().hex
 
@@ -1029,6 +1034,7 @@ class TaskSteward:
             task_id=self.task_id,
             project_id=self.config.fused_memory.project_id,
             role='steward',
+            api_health=self._api_health,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
                 role='steward', task_id=self.task_id,

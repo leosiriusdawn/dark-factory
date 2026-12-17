@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _api_outage_sim import (
+    CliScript,
     OutageTaskStore,
     SimClock,
     build_outage_harness,
@@ -53,6 +54,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
+from orchestrator.steward import TaskSteward
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow import build_workflow as real_build_workflow
 
@@ -100,7 +102,7 @@ class _WorkflowFactory:
         self._agent = agent
         self._monkeypatch = monkeypatch
         self._sequence = itertools.count(1)
-        self.steward_factories: dict[str, Callable[..., object]] = {}
+        self.steward_factories: dict[str, Callable[..., TaskSteward]] = {}
         self.lanes: dict[str, Path] = {}
 
     def __call__(self, **kwargs) -> TaskWorkflow:
@@ -115,7 +117,8 @@ class _WorkflowFactory:
 
         async def setup_worktree_and_artifacts(branch_name: str) -> None:
             lane.mkdir(parents=True)
-            artifacts = open_lane(wf, lane, _NoCliScript())
+            # The substrate's CliScript is never called here: this boundary is below it.
+            artifacts = open_lane(wf, lane, CliScript({}))
             self._agent.register(lane, task_id, artifacts)
             self.lanes[task_id] = lane
 
@@ -125,13 +128,6 @@ class _WorkflowFactory:
         stub_review_passing(wf, self._monkeypatch)
         stub_merge_landing(wf, self._monkeypatch)
         return wf
-
-
-class _NoCliScript:
-    """``open_lane`` registers the lane with a CLI script; this scenario's boundary is below it."""
-
-    def register_worktree(self, worktree: Path, task_id: str, artifacts: TaskArtifacts) -> None:
-        pass
 
 
 def _api_l1(queue: EscalationQueue) -> str:
@@ -246,8 +242,10 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
         # builds reports to the same gate; its OK is the first probe success.
         storm_task = _STORM_IDS[0]
         steward = factory.steward_factories[storm_task](factory.lanes[storm_task])
+        escalation = queue.get(api_l1)
+        assert escalation is not None
         await steward._invoke_with_session(
-            'handle the escalation', factory.lanes[storm_task], {}, 1.0, queue.get(api_l1),
+            'handle the escalation', factory.lanes[storm_task], {}, 1.0, escalation,
         )
         assert isinstance(gate.state(), Probing), (
             f'a steward OK is a probe success on the harness gate; state={gate.state()!r}'

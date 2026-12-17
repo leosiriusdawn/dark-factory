@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.api_health import Closed, Open
+from shared.cli_invoke import AgentResult
 from shared.invocation_outcome import OK, ServerError
 
 from orchestrator.config import OrchestratorConfig
@@ -230,3 +231,24 @@ class TestWatcherRotationDeferredByApiOutage:
             config.window_secs, config.min_failures, config.min_distinct_tasks,
             config.failure_rate_threshold,
         )
+
+
+class TestWatcherRotationReportsToTheGate:
+    @pytest.mark.asyncio
+    async def test_the_rotation_reports_through_the_harness_policy(self, tmp_path: Path) -> None:
+        """Its task_id '' becomes None in the report, so a watcher failure never fakes breadth."""
+        h, _queue = _make_harness(tmp_path)
+        h.mcp = MagicMock()
+        h.mcp.mcp_config_json.return_value = {'mcp': 'sentinel'}
+        h._run_id = 'run-watcher-api-health'
+        captured: dict[str, object] = {}
+
+        async def fake_invoke(*_args: object, **kwargs: object) -> AgentResult:
+            captured.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke):
+            await h._run_watcher_rotation()
+
+        assert captured['api_health'] is h._api_health
+        assert captured['task_id'] == ''

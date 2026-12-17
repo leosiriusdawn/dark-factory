@@ -1784,6 +1784,10 @@ class Harness:
         #     through the bound method so self._auto_eval_pair_gate (built
         #     below) is resolved at call time; see
         #     orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.
+        #   - api_dispatch_throttle (task 3327): True while the provider is
+        #     degraded, so dispatch is held to one in-flight probe; through the
+        #     bound method so self._api_health (built below) is resolved at
+        #     call time.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -1801,6 +1805,7 @@ class Harness:
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
                 allowance_reserve_refusal=self._allowance_reserve_refusal,
                 auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
+                api_dispatch_throttle=self._api_dispatch_throttled,
             ),
             override_store=OverrideStore.from_config(config),
             park_eviction_store=ParkEvictionRequestStore.from_config(config),
@@ -3272,6 +3277,13 @@ class Harness:
             self.usage_gate._project_id = self.config.fused_memory.project_id
             self.usage_gate._run_id = run_id
             self.usage_gate.attach_cost_store(self.cost_store)
+
+        # Provider-health forensics (task 3327): a ServerError report writes an
+        # api_error row once the store is open.
+        if self.cost_store:
+            self._api_health.attach_cost_store(
+                self.cost_store, project_id=self.config.fused_memory.project_id, run_id=run_id,
+            )
 
         # Wire cost store into review checkpoint for review invocation costs
         if self.review_checkpoint and self.cost_store:
@@ -11132,6 +11144,7 @@ class Harness:
                         event_store=self.event_store,
                         cost_store=self.cost_store,
                         shadow=self._shadow_coordinator,
+                        api_health=self._api_health,
                     )
                 steward_factory = _make_steward
 
@@ -11241,6 +11254,9 @@ class Harness:
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
                 ),
+                # Task 3327: every invocation reports to the provider-health
+                # gate, and a 5xx block defers its steward while it is degraded.
+                api_health=self._api_health,
             )
             self._slot_workflow_registry()[assignment.task_id] = workflow
 
@@ -14661,6 +14677,10 @@ class Harness:
         gate = self.usage_gate
         return None if gate is None else gate.reserve_refusal(work_class)
 
+    def _api_dispatch_throttled(self) -> bool:
+        """Whether the provider-health policy holds dispatch to one probe now (task 3327)."""
+        return self._api_health.throttles_dispatch()
+
     async def _read_pending_escalations_by_task(self) -> PendingEscalationsByTask | None:
         if self._escalation_queue is None:
             return None
@@ -16435,6 +16455,10 @@ class Harness:
             project_id=cfg.fused_memory.project_id,
             role='escalation-watcher-auto',
             task_id='',
+            # Task 3327: the rotation reports to the provider-health gate too;
+            # its task_id '' reports as None, so a watcher failure never
+            # counts toward the distinct-task breadth that trips the gate.
+            api_health=self._api_health,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=cfg.fused_memory.project_id,
                 role='escalation-watcher-auto',
