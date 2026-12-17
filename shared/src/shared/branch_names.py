@@ -32,18 +32,12 @@ __all__ = [
 def canonical_queued_branch_name(branch: str, branch_prefix: str) -> str:
     """Return *branch* with *branch_prefix* prepended, unless already present.
 
-    Shared pure-string shape-normalizer: "prepend ``branch_prefix`` unless
-    ``branch`` already starts with it".  This is the deterministic-NAME
-    sibling of :meth:`GitOps.resolve_queued_branch_ref` — that method does
-    git I/O and returns ``None`` when no ref resolves, which is unusable at
-    call sites that need a full-ref name even when the ref is absent (e.g. a
-    drop-log message, or a marker search over a deleted branch).  Use this
-    helper there instead.
-
-    Single source of truth consumed by ``recover_pending_merges``
-    (merge_queue_store.py) and merge_status's git-authority tier
-    (escalation/server.py) so the "is this branch name already prefixed?"
-    rule is not duplicated with divergent fidelity across sites.
+    The pure-string half of the prefix rule: "prepend ``branch_prefix``
+    unless ``branch`` already starts with it".  It does no I/O, so it names a
+    full ref even when that ref is absent (a drop-log message, a marker
+    search over a deleted branch).  A submitted name that may lie outside the
+    prefix namespace needs the live refs to say which ref it is: resolve it
+    with :func:`resolve_queued_ref`, whose answer on a miss is this name.
     """
     return branch if branch.startswith(branch_prefix) else f'{branch_prefix}{branch}'
 

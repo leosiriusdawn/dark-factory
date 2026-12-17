@@ -1,11 +1,8 @@
 """Tests for shared.branch_names — the queued-branch prefix rule and its ref probe order.
 
 Locks the "prepend branch_prefix unless branch already starts with it"
-shape-normalization rule shared by orchestrator's ``recover_pending_merges``
-(merge_queue_store.py), ``QueuedBranch.parse`` (merge_types.py), and
-escalation's merge_status/merge_request handlers (server.py) — the single
-source of truth so the "is this branch name already prefixed?" rule is not
-duplicated with divergent fidelity across packages.
+shape-normalization rule, its inverse (the bare id a queued branch is keyed
+by), and the order in which a submitted name's candidate refs are probed.
 """
 
 from __future__ import annotations
