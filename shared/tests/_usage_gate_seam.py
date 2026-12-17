@@ -1,0 +1,373 @@
+"""Public-seam tools for the UsageGate suites that used to reach into the gate.
+
+``test_usage_gate_exhaustive.py``, ``test_probe_loop.py`` and
+``test_auth_failed.py`` drive a real :class:`shared.usage_gate.UsageGate`
+through its public calls only (S20 κ1, task 9860), and these are the tools they
+share for it. Consumers import this module by bare name: ``conftest.py`` puts
+``shared/tests`` on ``sys.path``, and the leading underscore keeps pytest from
+collecting it. Nothing here names a private attribute of the gate.
+
+- :func:`account` reads one account's :class:`AccountSnapshot` by name.
+- :class:`SleepRecorder` stands in for ``asyncio.sleep`` in the gate's probe
+  loops, which take no clock: it records each wait, returns at once a given
+  number of times, then parks until ``gate.shutdown()`` cancels the loop.
+- :class:`RecordingCostStore` is a cost store whose rows a test reads, and
+  awaits, instead of patching the gate's event writer.
+- :func:`install_probe_cli`, :func:`pin_inert_probe_cli`,
+  :func:`break_probe_cli` and :func:`install_env_recording_probe_cli` pin the
+  ``CLAUDE_BINARY`` override the probe spawns, so a probe the gate starts runs
+  a fake CLI (or fails to spawn) and never the real one.
+- ``SERVED``, ``BUDGET_ABORT``, ``NOT_SERVED``, :func:`cap_result` and
+  :func:`auth_rejected` are canned probe stdouts, one per probe verdict.
+- :func:`capture_sighup` captures the SIGHUP callback the gate registers with
+  the running loop, so a test triggers it without sending a real signal.
+
+Completion is always an event (a cost row, the recorder parking, the gate's
+own ``flush_events``), never a wall-clock wait.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from shared.account_state import AccountSnapshot
+from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
+from shared.usage_gate import UsageGate
+
+__all__ = [
+    'BUDGET_ABORT',
+    'NOT_SERVED',
+    'SERVED',
+    'CapturedSighup',
+    'CostRow',
+    'EnvRecordingProbeCli',
+    'ProbeRun',
+    'RecordingCostStore',
+    'SleepRecorder',
+    'account',
+    'auth_rejected',
+    'break_probe_cli',
+    'cap_result',
+    'capture_sighup',
+    'install_env_recording_probe_cli',
+    'install_probe_cli',
+    'pin_inert_probe_cli',
+]
+
+#: The real ``asyncio.sleep``, captured before any test installs a recorder.
+_REAL_SLEEP = asyncio.sleep
+
+
+# ── account snapshots ────────────────────────────────────────────────────────
+
+
+def account(gate: UsageGate, name: str) -> AccountSnapshot:
+    """The snapshot of account *name* from ``gate.account_snapshot()``."""
+    for snap in gate.account_snapshot():
+        if snap.name == name:
+            return snap
+    raise LookupError(f'the gate has no account {name!r}; it has {list(gate.account_names)}')
+
+
+# ── the probe loops' sleep ───────────────────────────────────────────────────
+
+
+class SleepRecorder:
+    """A stand-in for ``asyncio.sleep`` in the gate's resume and auth re-probe loops.
+
+    Install it with ``monkeypatch.setattr(asyncio, 'sleep', recorder)`` before
+    the gate starts a loop. A non-positive delay is passed to the real sleep,
+    so a test's own ``await asyncio.sleep(0)`` yields still yield. Each
+    positive delay is appended to :attr:`slept`. The first *returns* of them
+    call ``on_sleep(index)`` (when given; ``index`` counts from 0) and return
+    after one real zero yield, as if the time had passed. The next one parks:
+    :attr:`parked` is set and the caller waits on an event nobody sets, until
+    ``gate.shutdown()`` cancels it (both gate loops return on a cancelled sleep).
+    """
+
+    def __init__(
+        self, returns: int = 0, on_sleep: Callable[[int], object] | None = None,
+    ) -> None:
+        self.returns = returns
+        self.on_sleep = on_sleep
+        self.slept: list[float] = []
+        self.parks = 0
+        self.parked = asyncio.Event()
+        self._parked_more = asyncio.Condition()
+        self._never = asyncio.Event()
+
+    async def __call__(self, delay: float, result: Any = None) -> Any:
+        if delay <= 0:
+            return await _REAL_SLEEP(delay, result)
+        index = len(self.slept)
+        self.slept.append(delay)
+        if index < self.returns:
+            if self.on_sleep is not None:
+                self.on_sleep(index)
+            await _REAL_SLEEP(0)
+            return result
+        self.parks += 1
+        self.parked.set()
+        async with self._parked_more:
+            self._parked_more.notify_all()
+        await self._never.wait()
+        return result
+
+    async def wait_parked(self, count: int = 1) -> None:
+        """Return once *count* sleeps have parked."""
+        async with self._parked_more:
+            await self._parked_more.wait_for(lambda: self.parks >= count)
+
+
+# ── cost rows ────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class CostRow:
+    """One ``account_events`` row the gate wrote, its details parsed from JSON."""
+
+    account_name: str
+    event_type: str
+    details: Mapping[str, Any] | None
+    project_id: str | None = None
+    run_id: str | None = None
+
+
+class RecordingCostStore:
+    """A cost store that keeps every account event the gate writes, in order.
+
+    The gate writes its rows from fire-and-forget tasks, so a test reads
+    :attr:`rows` after ``await gate.flush_events()``, or awaits
+    :meth:`wait_for` for a row a background loop writes. With *fail_with*
+    every write raises it instead (the gate logs and swallows it); the
+    attempt is still counted in :attr:`attempts`.
+    """
+
+    def __init__(self, fail_with: BaseException | None = None) -> None:
+        self.fail_with = fail_with
+        self.rows: list[CostRow] = []
+        self.attempts = 0
+        self._saved = asyncio.Condition()
+
+    async def save_account_event(
+        self,
+        *,
+        account_name: str,
+        event_type: str,
+        project_id: str | None,
+        run_id: str | None,
+        details: str | None,
+        created_at: str,
+    ) -> None:
+        self.attempts += 1
+        if self.fail_with is not None:
+            raise self.fail_with
+        parsed = json.loads(details) if details else None
+        self.rows.append(CostRow(account_name, event_type, parsed, project_id, run_id))
+        async with self._saved:
+            self._saved.notify_all()
+
+    def of_type(self, event_type: str) -> list[CostRow]:
+        """The rows of *event_type* saved so far, oldest first."""
+        return [row for row in self.rows if row.event_type == event_type]
+
+    async def wait_for(self, event_type: str, count: int = 1) -> list[CostRow]:
+        """Return the rows of *event_type* once at least *count* were saved."""
+        async with self._saved:
+            await self._saved.wait_for(lambda: len(self.of_type(event_type)) >= count)
+        return self.of_type(event_type)
+
+
+# ── the probe's CLI ──────────────────────────────────────────────────────────
+
+
+def _result_line(**fields: object) -> str:
+    return json.dumps({'type': 'result', 'num_turns': 1, 'total_cost_usd': 0.002, **fields})
+
+
+#: A probe the API served: verdict SERVED.
+SERVED = _result_line(subtype='success', is_error=False, result='ok')
+#: The probe's local budget abort, which proves service: verdict SERVED.
+BUDGET_ABORT = _result_line(subtype='error_max_budget_usd', is_error=True, result='')
+#: A probe that ran and proved nothing: verdict NOT_SERVED.
+NOT_SERVED = _result_line(subtype='error_during_execution', is_error=True, result='')
+
+
+def cap_result(text: str) -> str:
+    """A probe answered with the cap or near-cap banner *text*: verdict CAPPED."""
+    return _result_line(subtype='success', is_error=True, result=text)
+
+
+def auth_rejected(status: int = 401) -> str:
+    """A probe the API rejected with HTTP *status* (401/403): verdict AUTH_REJECTED."""
+    return _result_line(
+        subtype='success', is_error=True, api_error_status=status,
+        result='Invalid authentication credentials',
+    )
+
+
+def _probe_cli_root(tmp_path: Path) -> Path:
+    """A fresh directory per fake, so a second install never reuses a first's run counter."""
+    return Path(tempfile.mkdtemp(prefix='probe-cli-', dir=tmp_path))
+
+
+def _pin(monkeypatch: pytest.MonkeyPatch, executable: Path | str) -> None:
+    monkeypatch.setenv('CLAUDE_BINARY', str(executable))
+    monkeypatch.delenv('DF_AGENT_CPU_GOVERN', raising=False)
+
+
+def install_probe_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, responses: Sequence[str],
+) -> FakeClaudeCli:
+    """Pin ``CLAUDE_BINARY`` at a fake CLI answering *responses* in order.
+
+    Once they are spent each run exits 3 with empty stdout: NOT_SERVED.
+    """
+    fake = install_fake_claude_cli(_probe_cli_root(tmp_path), responses)
+    _pin(monkeypatch, fake.executable)
+    return fake
+
+
+def pin_inert_probe_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeClaudeCli:
+    """Pin ``CLAUDE_BINARY`` at a fake with no answers: a stray probe is NOT_SERVED, never real."""
+    return install_probe_cli(tmp_path, monkeypatch, [])
+
+
+def break_probe_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Pin ``CLAUDE_BINARY`` at a path that does not exist, so a probe cannot spawn.
+
+    Returns that path, the binary a spawn fault names.
+    """
+    missing = _probe_cli_root(tmp_path) / 'missing' / 'claude'
+    _pin(monkeypatch, missing)
+    return str(missing)
+
+
+@dataclass(frozen=True)
+class ProbeRun:
+    """What one run of the env-recording fake saw at spawn."""
+
+    argv: list[str]
+    token: str | None
+    config_dir: str | None
+    config_dir_existed: bool
+    api_key_present: bool
+
+
+_ENV_RECORDER_TEMPLATE = '''#!{interpreter} -I
+import json
+import os
+import sys
+
+config_dir = os.environ.get('CLAUDE_CONFIG_DIR')
+with open({runs_log!r}, 'a') as log:
+    log.write(json.dumps({{
+        'argv': sys.argv[1:],
+        'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'),
+        'config_dir': config_dir,
+        'config_dir_existed': bool(config_dir) and os.path.isdir(config_dir),
+        'api_key_present': 'ANTHROPIC_API_KEY' in os.environ,
+    }}) + '\\n')
+os.execv({answerer!r}, [{answerer!r}, *sys.argv[1:]])
+'''
+
+
+@dataclass(frozen=True)
+class EnvRecordingProbeCli:
+    """The installed env-recording fake: the executable pinned, and its runs."""
+
+    executable: Path
+    answerer: FakeClaudeCli
+    runs_log: Path
+
+    def runs(self) -> list[ProbeRun]:
+        """Each run's argv and environment, oldest first."""
+        if not self.runs_log.exists():
+            return []
+        return [
+            ProbeRun(**json.loads(line))
+            for line in self.runs_log.read_text().splitlines() if line
+        ]
+
+
+def install_env_recording_probe_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, responses: Sequence[str] = (),
+) -> EnvRecordingProbeCli:
+    """Pin ``CLAUDE_BINARY`` at a fake that records each run's env, then answers *responses*.
+
+    Each run appends its argv, ``CLAUDE_CODE_OAUTH_TOKEN``,
+    ``CLAUDE_CONFIG_DIR``, whether that directory existed and whether
+    ``ANTHROPIC_API_KEY`` was set, then hands over to an
+    :func:`install_fake_claude_cli` fake answering *responses* in order.
+    """
+    root = _probe_cli_root(tmp_path)
+    answerer = install_fake_claude_cli(root / 'answerer', responses)
+    runs_log = root / 'runs.jsonl'
+    executable = root / 'claude'
+    executable.write_text(_ENV_RECORDER_TEMPLATE.format(
+        interpreter=sys.executable,
+        runs_log=str(runs_log),
+        answerer=str(answerer.executable),
+    ))
+    executable.chmod(0o755)
+    _pin(monkeypatch, executable)
+    return EnvRecordingProbeCli(executable=executable, answerer=answerer, runs_log=runs_log)
+
+
+# ── SIGHUP ───────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class CapturedSighup:
+    """Every ``add_signal_handler`` call the running loop saw, and a way to fire SIGHUP.
+
+    ``await sighup(gate)`` invokes the one SIGHUP callback registered, as the
+    loop would on a SIGHUP, then awaits ``gate.flush_events()``, which drains
+    the reset task the handler schedules.
+    """
+
+    registrations: list[tuple[int, Callable[..., object], tuple[object, ...]]] = field(
+        default_factory=list,
+    )
+
+    def sighup_registrations(self) -> list[tuple[Callable[..., object], tuple[object, ...]]]:
+        """The SIGHUP registrations, oldest first."""
+        return [(cb, args) for sig, cb, args in self.registrations if sig == signal.SIGHUP]
+
+    async def __call__(self, gate: UsageGate) -> None:
+        registered = self.sighup_registrations()
+        assert len(registered) == 1, (
+            f'the loop saw {len(registered)} SIGHUP registration(s), not 1: was the gate '
+            'built (or register_signal_handlers called) inside the running loop, after '
+            'capture_sighup?'
+        )
+        (callback, args), = registered
+        callback(*args)
+        await gate.flush_events()
+
+
+def capture_sighup(monkeypatch: pytest.MonkeyPatch) -> CapturedSighup:
+    """Record the running loop's signal-handler registrations; return the SIGHUP trigger.
+
+    Call it inside the running loop BEFORE building the gate: a gate built
+    inside a running loop registers its SIGHUP handler from its constructor.
+    No real signal is ever sent, and no real handler is installed.
+    """
+    loop = asyncio.get_running_loop()
+    captured = CapturedSighup()
+
+    def add_signal_handler(sig: int, callback: Callable[..., object], *args: object) -> None:
+        captured.registrations.append((sig, callback, args))
+
+    monkeypatch.setattr(loop, 'add_signal_handler', add_signal_handler)
+    return captured
