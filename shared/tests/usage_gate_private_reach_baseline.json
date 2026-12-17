@@ -31,7 +31,7 @@
     "shared/tests/test_probe_loop.py": 6,
     "shared/tests/test_server_error.py": 8,
     "shared/tests/test_slot_observe.py": 10,
-    "shared/tests/test_usage_gate.py": 236,
+    "shared/tests/test_usage_gate.py": 146,
     "shared/tests/test_usage_gate_cap_events.py": 7,
     "shared/tests/test_usage_gate_park_visibility.py": 2,
     "shared/tests/test_usage_gate_reserve.py": 1,
