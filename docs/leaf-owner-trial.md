@@ -7,8 +7,9 @@ kill rule below were fixed before the data existed, so the readout can test
 them. A change after enablement is a dated addendum at the end of this file,
 and it says why. The registered sections are never edited.
 `scripts/leaf_owner_trial_report.py` implements these definitions; its
-`TRIAL_SAMPLE_SIZE`, `YIELD_KILL_MARGIN_PP` and `REVIEW_ISSUES_KILL_MARGIN_PP`
-are this document's numbers and move only after it does.
+`TRIAL_SAMPLE_SIZE`, `TRIAL_WINDOW`, `YIELD_KILL_MARGIN_PP` and
+`REVIEW_ISSUES_KILL_MARGIN_PP` are this document's numbers and move only after
+it does.
 
 ## Provenance
 
@@ -68,9 +69,13 @@ pipeline. The rule is defined once, in
 
 ## Sample and duration
 
-The sample is the first 40 trial tasks, by assignment time, that have an
-outcome: a `merge_finalized` event, or a terminal `task_results` outcome
-(`done`, `blocked`, `escalated` or `cancelled`).
+The sample is the first 40 trial tasks by assignment time, whether or not
+they have an outcome yet. A task has an outcome once it has a
+`merge_finalized` event or a terminal `task_results` outcome (`done`,
+`blocked`, `escalated` or `cancelled`). Membership depends on assignment
+alone, so it is the same at every readout. A slow task still in flight, such
+as a long session or a verify and debug loop, is never replaced by a later
+task that finished faster.
 
 The trial runs for three weeks from enablement. The enablement instant is the
 timestamp of the first `execution_path_selected` event with a non-null
@@ -82,9 +87,13 @@ WHERE event_type = 'execution_path_selected'
   AND json_extract(data, '$.trial_arm') IS NOT NULL;
 ```
 
-The readout is due once the sample is full, or three weeks after enablement,
-whichever comes first. A readout at three weeks with fewer than 40 tasks is
-`insufficient`, and the decision then is whether to extend the window.
+The readout is due once every sampled task has an outcome, or three weeks
+after enablement, whichever comes first. Before then the verdict is
+`insufficient`. At three weeks, a sampled task without an outcome is a
+straggler. It counts as a task whose first enqueue did not land, with the
+`review_issues` escalations it has had so far. A readout at three weeks with
+fewer than 40 assigned tasks is `insufficient`, and the decision then is
+whether to extend the window.
 
 ## Metrics
 
@@ -125,8 +134,9 @@ Over the sample of 40, the trial is killed when either holds:
   above the pipeline arm's.
 
 Both comparisons are exact: a gap of exactly 10.0 pp kills, and 9.9 pp does
-not. Fewer than 40 sampled tasks, or an arm with no sampled task, is
-`insufficient`.
+not. The verdict is `insufficient` in three cases: fewer than 40 sampled
+tasks, a sampled task without an outcome while the window is still open, or
+an arm with no sampled task.
 
 ## Adoption
 
@@ -148,9 +158,10 @@ From the main checkout:
 uv run --project shared python scripts/leaf_owner_trial_report.py --since <enablement instant> --verdict
 ```
 
-It is strictly read-only. `--format json` gives per-arm aggregates and
-per-task rows. `--verdict` exits 0 for `no_kill`, 1 for `kill` and 2 for
-`insufficient`.
+It is strictly read-only. `--as-of` sets the readout instant (default: now),
+which decides whether the three-week window has closed. `--format json` gives
+per-arm aggregates and per-task rows. `--verdict` exits 0 for `no_kill`, 1
+for `kill` and 2 for `insufficient`.
 
 ## Known asymmetries
 
@@ -164,9 +175,11 @@ per-task rows. `--verdict` exits 0 for `no_kill`, 1 for `kill` and 2 for
 - A task whose first dispatch meets a runtime veto (`force_full_path`,
   `auto_eval_redo`, an open declared defect while defect tests are in enforce
   mode, or an eval initial plan) gets no arm and is outside the population.
-- A leaf owner that hits its turn or budget cap falls back to the pipeline on
-  later dispatches, but keeps its arm. Its pipeline retry therefore counts in
-  the leaf-owner arm.
+- A leaf owner that hits its turn or budget cap falls through to the
+  architect in the same dispatch, and the saturation flag keeps every later
+  dispatch on the pipeline. It keeps its arm, so both the same-dispatch
+  architect run and the later pipeline dispatches count in the leaf-owner
+  arm.
 - An odd-id task that declares both `execution_path` and `complexity='simple'`
   runs the full pipeline, not the SIMPLE_TASK session, so the control arm is
   the pipeline throughout.

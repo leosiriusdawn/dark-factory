@@ -24,7 +24,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from fractions import Fraction
 from pathlib import Path
@@ -52,6 +52,7 @@ from shared.run_events import EventType
 # Pre-registered in docs/leaf-owner-trial.md. Change them only by amending that
 # document first, dated: a threshold moved after the data is in is not a test.
 TRIAL_SAMPLE_SIZE: Final = 40
+TRIAL_WINDOW: Final = timedelta(weeks=3)
 YIELD_KILL_MARGIN_PP: Final = 10
 REVIEW_ISSUES_KILL_MARGIN_PP: Final = 10
 
@@ -294,12 +295,19 @@ def _arm_of(payload: Mapping[str, Any]) -> ExecutionPath | None:
 
 
 def trial_sample(records: Sequence[TaskTrialRecord]) -> tuple[TaskTrialRecord, ...]:
-    """The first TRIAL_SAMPLE_SIZE records with an outcome, by assignment time; fewer while short."""
-    with_outcome = sorted(
-        (r for r in records if r.has_outcome),
-        key=lambda r: (_parse_instant(r.assigned_at), r.task_id),
-    )
-    return tuple(with_outcome[:TRIAL_SAMPLE_SIZE])
+    """The first TRIAL_SAMPLE_SIZE records by assignment time, with an outcome or not; fewer while short.
+
+    Membership depends on assignment alone, so it never changes between
+    readouts, and a slow task still in flight is never displaced by a later
+    one that finished faster.
+    """
+    ordered = sorted(records, key=lambda r: (_parse_instant(r.assigned_at), r.task_id))
+    return tuple(ordered[:TRIAL_SAMPLE_SIZE])
+
+
+def trial_window_closed(since: datetime, as_of: datetime) -> bool:
+    """True once *as_of* is TRIAL_WINDOW or more after the enablement instant *since*."""
+    return as_of >= since + TRIAL_WINDOW
 
 
 def summarize(records: Iterable[TaskTrialRecord]) -> dict[ExecutionPath, ArmSummary]:
@@ -345,10 +353,18 @@ def _rate(value: Fraction | None) -> Fraction:
     return value
 
 
-def evaluate_kill_rule(records: Sequence[TaskTrialRecord]) -> TrialVerdict:
-    """INSUFFICIENT until the sample is full, then :func:`compare_arms` over it."""
+def evaluate_kill_rule(records: Sequence[TaskTrialRecord], *, window_closed: bool) -> TrialVerdict:
+    """:func:`compare_arms` over the sample once it is full and settled, else INSUFFICIENT.
+
+    The sample is settled when every sampled task has an outcome, or when the
+    window has closed. A straggler, a sampled task without an outcome at the
+    close, then counts as a first enqueue that did not land, with the
+    ``review_issues`` escalations it has so far.
+    """
     sample = trial_sample(records)
     if len(sample) < TRIAL_SAMPLE_SIZE:
+        return TrialVerdict.INSUFFICIENT
+    if not window_closed and not all(r.has_outcome for r in sample):
         return TrialVerdict.INSUFFICIENT
     return compare_arms(summarize(sample))
 
@@ -359,20 +375,30 @@ def evaluate_kill_rule(records: Sequence[TaskTrialRecord]) -> TrialVerdict:
 @dataclass(frozen=True)
 class TrialReport:
     since: datetime
+    as_of: datetime
+    window_closed: bool
     records: tuple[TaskTrialRecord, ...]
     sample: tuple[TaskTrialRecord, ...]
     summaries: dict[ExecutionPath, ArmSummary]
     verdict: TrialVerdict
 
+    @property
+    def sampled_with_outcome(self) -> int:
+        return sum(1 for r in self.sample if r.has_outcome)
 
-def build_report(records: Sequence[TaskTrialRecord], since: datetime) -> TrialReport:
+
+def build_report(records: Sequence[TaskTrialRecord], since: datetime, as_of: datetime) -> TrialReport:
+    """The readout of *records* for a trial enabled at *since*, as it stands at *as_of*."""
     sample = trial_sample(records)
+    window_closed = trial_window_closed(since, as_of)
     return TrialReport(
         since=since,
+        as_of=as_of,
+        window_closed=window_closed,
         records=tuple(records),
         sample=sample,
         summaries=summarize(sample),
-        verdict=evaluate_kill_rule(records),
+        verdict=evaluate_kill_rule(records, window_closed=window_closed),
     )
 
 
@@ -404,8 +430,12 @@ def render_json(result: TrialReport) -> str:
     sampled = {r.task_id for r in result.sample}
     return json.dumps({
         'since': result.since.isoformat(),
+        'as_of': result.as_of.isoformat(),
+        'window_closes_at': (result.since + TRIAL_WINDOW).isoformat(),
+        'window_closed': result.window_closed,
         'sample_size': TRIAL_SAMPLE_SIZE,
         'sampled': len(result.sample),
+        'sampled_with_outcome': result.sampled_with_outcome,
         'yield_kill_margin_pp': YIELD_KILL_MARGIN_PP,
         'review_issues_kill_margin_pp': REVIEW_ISSUES_KILL_MARGIN_PP,
         'verdict': result.verdict.value,
@@ -427,9 +457,13 @@ def render_markdown(result: TrialReport) -> str:
     lines = [
         f'# Leaf-owner trial since {result.since.isoformat()}',
         '',
-        f'Verdict: **{result.verdict.value}** over {len(result.sample)} of '
-        f'{TRIAL_SAMPLE_SIZE} sampled tasks (kill margins: first-enqueue yield '
+        f'Verdict: **{result.verdict.value}** as of {result.as_of.isoformat()}, over '
+        f'{len(result.sample)} of {TRIAL_SAMPLE_SIZE} sampled tasks, '
+        f'{result.sampled_with_outcome} with an outcome (kill margins: first-enqueue yield '
         f'{YIELD_KILL_MARGIN_PP} pp, review_issues rate {REVIEW_ISSUES_KILL_MARGIN_PP} pp).',
+        '',
+        f'The three-week window {"closed" if result.window_closed else "closes"} at '
+        f'{(result.since + TRIAL_WINDOW).isoformat()}.',
         '',
         '## Arms (over the sample)',
         '',
@@ -477,6 +511,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help='git checkout the merges landed in (default: the project root)')
     parser.add_argument('--since', required=True, type=parse_moment,
                         help='ISO-8601 instant the trial was enabled')
+    parser.add_argument('--as-of', default=None, type=parse_moment,
+                        help='ISO-8601 instant of the readout, which decides whether the '
+                             'three-week window has closed (default: now)')
     parser.add_argument('--format', default='markdown', choices=('markdown', 'json'))
     parser.add_argument('--verdict', action='store_true',
                         help='exit 0 for no_kill, 1 for kill, 2 for insufficient')
@@ -490,7 +527,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         conn.close()
 
-    result = build_report(records, args.since)
+    result = build_report(
+        records, args.since, args.as_of if args.as_of is not None else datetime.now(UTC),
+    )
     print(render_json(result) if args.format == 'json' else render_markdown(result))
     return VERDICT_EXIT_CODES[result.verdict] if args.verdict else 0
 

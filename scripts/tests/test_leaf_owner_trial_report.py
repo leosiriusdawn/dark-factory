@@ -365,26 +365,34 @@ def _balanced(count: int, *, start: int = 0) -> list[report.TaskTrialRecord]:
 
 def test_the_pre_registered_constants():
     assert report.TRIAL_SAMPLE_SIZE == 40
+    assert (report.TRIAL_WINDOW.days, report.TRIAL_WINDOW.seconds) == (21, 0)
     assert report.YIELD_KILL_MARGIN_PP == 10
     assert report.REVIEW_ISSUES_KILL_MARGIN_PP == 10
 
 
-def test_fewer_than_the_sample_size_with_an_outcome_is_insufficient():
-    pending = [
-        _record(100 + i, LEAF, minute=100 + i, landed=None, outcome=None) for i in range(5)
-    ]
-    assert report.evaluate_kill_rule(_balanced(39) + pending) is report.TrialVerdict.INSUFFICIENT
+def _pending(task_id: int, arm: ExecutionPath, *, minute: int) -> report.TaskTrialRecord:
+    """A trial task still in flight: no merge outcome and no terminal result."""
+    return _record(task_id, arm, minute=minute, landed=None, outcome=None)
+
+
+@pytest.mark.parametrize('window_closed', [False, True], ids=['window-open', 'window-closed'])
+def test_fewer_than_the_sample_size_assigned_is_insufficient(window_closed):
+    assert report.evaluate_kill_rule(
+        _balanced(39), window_closed=window_closed,
+    ) is report.TrialVerdict.INSUFFICIENT
 
 
 def test_a_terminal_outcome_without_a_merge_counts_toward_the_sample():
     blocked = _record(39, PIPE, minute=39, landed=None, outcome=WorkflowOutcome.BLOCKED.value)
 
     # The blocked task never enqueued, so it counts as a first enqueue that did not land.
-    assert report.evaluate_kill_rule(_balanced(39) + [blocked]) is report.TrialVerdict.NO_KILL
+    assert report.evaluate_kill_rule(
+        _balanced(39) + [blocked], window_closed=False,
+    ) is report.TrialVerdict.NO_KILL
 
 
 def test_equal_arms_over_the_sample_do_not_kill():
-    assert report.evaluate_kill_rule(_balanced(40)) is report.TrialVerdict.NO_KILL
+    assert report.evaluate_kill_rule(_balanced(40), window_closed=False) is report.TrialVerdict.NO_KILL
 
 
 def test_the_sample_is_the_first_forty_by_first_assignment():
@@ -392,7 +400,41 @@ def test_the_sample_is_the_first_forty_by_first_assignment():
         _record(200 + i, LEAF, minute=200 + i, landed=False, review_issues=True)
         for i in range(10)
     ]
-    assert report.evaluate_kill_rule(late_failures + _balanced(40)) is report.TrialVerdict.NO_KILL
+    assert report.evaluate_kill_rule(
+        late_failures + _balanced(40), window_closed=False,
+    ) is report.TrialVerdict.NO_KILL
+
+
+def test_an_early_task_still_in_flight_is_not_displaced_by_a_later_finisher():
+    in_flight = _pending(0, LEAF, minute=0)
+    later = _balanced(40, start=1)
+
+    sample = report.trial_sample(later + [in_flight])
+
+    assert len(sample) == report.TRIAL_SAMPLE_SIZE
+    assert sample[0] == in_flight
+    assert report.evaluate_kill_rule(later + [in_flight], window_closed=False) is report.TrialVerdict.INSUFFICIENT
+
+
+@pytest.mark.parametrize(('window_closed', 'verdict'), [
+    (False, report.TrialVerdict.INSUFFICIENT),
+    (True, report.TrialVerdict.KILL),
+], ids=['window-open', 'window-closed'])
+def test_stragglers_hold_the_verdict_until_the_window_closes_then_count_as_not_landed(
+    window_closed, verdict,
+):
+    # 18 of 22 leaf-owner tasks land against the pipeline's 18 of 18 once the four stragglers count.
+    records = _balanced(36) + [_pending(36 + i, LEAF, minute=36 + i) for i in range(4)]
+
+    assert report.evaluate_kill_rule(records, window_closed=window_closed) is verdict
+
+
+@pytest.mark.parametrize(('as_of', 'closed'), [
+    (SINCE + timedelta(weeks=3) - timedelta(seconds=1), False),
+    (SINCE + timedelta(weeks=3), True),
+], ids=['a-second-before', 'at-three-weeks'])
+def test_the_window_closes_three_weeks_after_enablement(as_of, closed):
+    assert report.trial_window_closed(SINCE, as_of) is closed
 
 
 def test_a_ten_point_yield_gap_over_the_sample_kills():
@@ -402,7 +444,7 @@ def test_a_ten_point_yield_gap_over_the_sample_kills():
         replace(r, first_enqueue_landed=False) if r.task_id in {'0', '2'} else r
         for r in records
     ]
-    assert report.evaluate_kill_rule(records) is report.TrialVerdict.KILL
+    assert report.evaluate_kill_rule(records, window_closed=False) is report.TrialVerdict.KILL
 
 
 def _arms(*, pipe: tuple[int, int, int], leaf: tuple[int, int, int]):
@@ -477,10 +519,14 @@ def _seed_landed_trial(scene: TrialScene, count: int, *, leaf_misses: int = 0) -
         scene.merge(str(1000 + i), _at(hours=1, minutes=i), state)
 
 
-def _main(scene: TrialScene, repo: TrialRepo, *extra: str) -> int:
+# A readout instant inside the three-week window, so no test depends on the wall clock.
+_WINDOW_OPEN = SINCE + timedelta(days=2)
+
+
+def _main(scene: TrialScene, repo: TrialRepo, *extra: str, as_of: datetime = _WINDOW_OPEN) -> int:
     return report.main([
         '--runs-db', str(scene.path), '--repo', str(repo.root),
-        '--since', SINCE.isoformat(), *extra,
+        '--since', SINCE.isoformat(), '--as-of', as_of.isoformat(), *extra,
     ])
 
 
@@ -495,6 +541,8 @@ def test_json_renders_per_arm_aggregates_and_per_task_rows(scene, repo, capsys):
     rendered = json.loads(capsys.readouterr().out)
     assert rendered['verdict'] == report.TrialVerdict.INSUFFICIENT.value
     assert rendered['sample_size'] == report.TRIAL_SAMPLE_SIZE
+    assert (rendered['sampled'], rendered['sampled_with_outcome']) == (2, 1)
+    assert rendered['window_closed'] is False
     assert rendered['arms']['leaf_owner']['tasks'] == 1
     assert rendered['arms']['leaf_owner']['first_enqueue_yield'] == pytest.approx(1.0)
     assert {row['task_id']: row['arm'] for row in rendered['tasks']} == {
@@ -525,6 +573,18 @@ def test_verdict_exit_codes(scene, repo, count, leaf_misses, code):
     _seed_landed_trial(scene, count, leaf_misses=leaf_misses)
 
     assert _main(scene, repo, '--verdict') == code
+
+
+@pytest.mark.parametrize(('as_of', 'code'), [
+    (_WINDOW_OPEN, 2),
+    (SINCE + timedelta(weeks=3), 1),
+], ids=['window-open', 'window-closed'])
+def test_the_as_of_instant_decides_whether_stragglers_count(scene, repo, as_of, code):
+    _seed_landed_trial(scene, 36)
+    for i in range(36, 40):
+        scene.select(str(1000 + i), _at(minutes=i), arm=LEAF)
+
+    assert _main(scene, repo, '--verdict', as_of=as_of) == code
 
 
 def test_a_missing_runs_db_fails_loudly_and_creates_nothing(tmp_path, repo):
