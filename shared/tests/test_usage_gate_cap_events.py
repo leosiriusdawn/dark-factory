@@ -8,15 +8,14 @@ an already CAPPED account moves its reset without writing a second
 never moves the account.
 
 Rows are read from a real ``CostStore``.  The gate writes its events
-fire-and-forget, so each read polls with a bounded deadline BEFORE
-``gate.shutdown()``, which cancels pending writes.
+fire-and-forget, so each read first awaits the gate's pending write tasks
+BEFORE ``gate.shutdown()``, which cancels pending writes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -38,21 +37,19 @@ def _window() -> tuple[str, str]:
     return (now - timedelta(minutes=1)).isoformat(), (now + timedelta(hours=1)).isoformat()
 
 
-async def _rows_until(
-    store: CostStore,
-    window: tuple[str, str],
-    done: Callable[[list[dict]], bool],
-    *,
-    deadline_s: float = 5.0,
+async def _rows_after_writes(
+    gate: UsageGate, store: CostStore, window: tuple[str, str],
 ) -> list[dict]:
-    """Poll the store's account events until *done* holds or the deadline passes."""
-    loop = asyncio.get_running_loop()
-    give_up_at = loop.time() + deadline_s
-    while True:
-        rows = await store.account_events_in_window(*window)
-        if done(rows) or loop.time() >= give_up_at:
-            return rows
-        await asyncio.sleep(0.01)
+    """Await every cost-event write the gate has scheduled, then read the rows.
+
+    ``_fire_cost_event`` keeps each write task in ``gate._background_tasks``
+    until it finishes, so an empty set is the signal that every row the gate
+    scheduled has landed.  The set is re-read after each gather because a
+    write scheduled meanwhile joins it.
+    """
+    while pending := list(gate._background_tasks):
+        await asyncio.gather(*pending)
+    return await store.account_events_in_window(*window)
 
 
 def _of(rows: list[dict], event_type: str, account: str | None = None) -> list[dict]:
@@ -117,9 +114,7 @@ class TestOneCapEventWriterAndItsResumedDual:
                 assert _account(gate, 'a').phase is AccountPhase.AVAILABLE
                 assert _account(gate, 'd').phase is AccountPhase.AVAILABLE
 
-                rows = await _rows_until(
-                    store, window, lambda rs: len(_of(rs, 'resumed')) >= 3,
-                )
+                rows = await _rows_after_writes(gate, store, window)
             finally:
                 await gate.shutdown()
 
@@ -161,9 +156,7 @@ class TestOneCapEventWriterAndItsResumedDual:
                 await gate._account_resume_probe_loop(acct)
 
                 assert acct.phase is AccountPhase.PROBING
-                rows = await _rows_until(store, window, lambda rs: bool(_of(rs, 'resumed')))
-                await asyncio.sleep(0.05)
-                rows = await store.account_events_in_window(*window)
+                rows = await _rows_after_writes(gate, store, window)
             finally:
                 await gate.shutdown()
 

@@ -1445,16 +1445,11 @@ class TestGateWrittenCapsClose:
                 with patch('shared.usage_gate.load_dotenv'):
                     await gate._on_sighup_async()
 
-                start = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-                end = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
-                loop = asyncio.get_running_loop()
-                give_up_at = loop.time() + 5.0
-                while True:
-                    rows = await store.account_events_in_window(start, end)
-                    resumed = [r for r in rows if r['event_type'] == 'resumed']
-                    if len(resumed) >= 2 or loop.time() >= give_up_at:
-                        break
-                    await asyncio.sleep(0.01)
+                # The gate writes its rows fire-and-forget, keeping each
+                # write task in _background_tasks until it lands; await them
+                # all before shutdown() cancels any still pending.
+                while pending := list(gate._background_tasks):
+                    await asyncio.gather(*pending)
             finally:
                 await gate.shutdown()
 
