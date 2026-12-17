@@ -34,6 +34,7 @@ from falkordb.asyncio import FalkorDB
 from graphiti_core.errors import EdgeNotFoundError
 
 from fused_memory.backends.graphiti_client import (
+    EdgeEndpointChangedError,
     GraphitiBackend,
     NodeNotFoundError,
     _MultiTenantFalkorDriver,
@@ -246,6 +247,62 @@ def _topology_graph(make_graph_mock, *, source_uuid, target_uuid, node_exists=Tr
     graph = make_graph_mock([])
     graph.ro_query = AsyncMock(side_effect=ro_router)
     return graph
+
+
+class TestReassignEdgeBackendCompareAndSwap:
+    """expected_old_endpoint_uuid (task 3010): move an end only if it is still
+    the node the caller read. Checked after the topology read and before any
+    write; a retry of a landed move stays a no-op rather than a refusal."""
+
+    @pytest.mark.asyncio
+    async def test_a_changed_end_is_refused_before_any_write(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+
+        with pytest.raises(EdgeEndpointChangedError) as exc_info:
+            await backend.reassign_edge(
+                'edge-uuid', 'new-src-uuid', which_end='source', group_id='test',
+                expected_old_endpoint_uuid='someone-else',
+            )
+
+        message = str(exc_info.value)
+        for fragment in ('edge-uuid', 'source', 'someone-else', 'src-uuid'):
+            assert fragment in message
+        graph.query.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_expected_end_moves_as_without_the_guard(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        backend.refresh_entity_summary = AsyncMock(return_value={})
+
+        result = await backend.reassign_edge(
+            'edge-uuid', 'new-src-uuid', which_end='source', group_id='test',
+            expected_old_endpoint_uuid='src-uuid',
+        )
+
+        create_calls = [c for c in graph.query.call_args_list if 'CREATE' in extract_cypher(c)]
+        assert len(create_calls) == 1
+        assert result['moved'] is True
+
+    @pytest.mark.asyncio
+    async def test_a_retry_of_a_landed_move_is_a_noop_not_a_refusal(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+
+        result = await backend.reassign_edge(
+            'edge-uuid', 'src-uuid', which_end='source', group_id='test',
+            expected_old_endpoint_uuid='old-src',
+        )
+
+        assert result['moved'] is False
+        graph.query.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
