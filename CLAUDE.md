@@ -358,8 +358,9 @@ trigger targeted reconciliation automatically.
 `submit_task` followed by `add_dependency` races the scheduler. Verify a
 filed batch with `get_task`, not `search_tasks`. The search corpus holds
 every task `submit_task` filed outside planning mode, whatever its status
-since (`deferred` included), but it gains a planning-mode batch only at
-`commit_planning`
+since (`deferred` included), but it gains a planning-mode batch only at a
+`commit_planning` that targets `pending`, never at a `deferred` or
+`cancelled` one
 (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks`),
 and its hits are ranked by similarity rather than looked up by id.
 
