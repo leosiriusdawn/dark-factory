@@ -51,6 +51,12 @@ from escalation.queue import (
 
 pytestmark = pytest.mark.medium
 
+#: The logger ``escalation/src/escalation/scan.py::read_escalation_for_scan``
+#: emits its vanished / unreadable / unparsable records on; queue.py's own
+#: records (relocation recovery, cross-tier duplicates) stay on 'escalation.queue'.
+_SCAN_LOGGER = 'escalation.scan'
+_QUEUE_AND_SCAN_LOGGERS = ('escalation.queue', _SCAN_LOGGER)
+
 #: "argument not supplied", distinct from an explicitly-passed ``None``.
 #: Needed wherever a helper's default must not collide with a MEANINGFUL
 #: ``None`` value — e.g. seeding a record whose ``citation_sha`` is genuinely
@@ -1969,19 +1975,19 @@ class TestGetPendingParseFailure:
         # Write a syntactically broken JSON file directly into queue_dir
         (queue.queue_dir / 'esc-1-1.json').write_text('not valid json')
 
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+        with caplog.at_level(logging.WARNING, logger=_SCAN_LOGGER):
             results = queue.get_pending()
 
         # (a) Parse failure drops the entry — return value is empty
         assert results == [], f'Expected [] for corrupt file, got {results}'
 
-        # (b) A WARNING must be emitted at logger 'escalation.queue'
+        # (b) A WARNING must be emitted at the scan helper's logger
         warning_records = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+            if r.name == _SCAN_LOGGER and r.levelno >= logging.WARNING
         ]
         assert warning_records, (
-            f"Expected a WARNING at logger 'escalation.queue'; got records: {caplog.records}"
+            f"Expected a WARNING at logger {_SCAN_LOGGER!r}; got records: {caplog.records}"
         )
         assert any('Failed to parse' in r.message for r in warning_records), (
             f"Expected a WARNING containing 'Failed to parse'; "
@@ -2021,6 +2027,7 @@ class TestScanSurvivesRecordArchivedMidScan:
 
         with (
             caplog.at_level(logging.DEBUG, logger='escalation.queue'),
+            caplog.at_level(logging.DEBUG, logger=_SCAN_LOGGER),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status='pending')
@@ -2034,7 +2041,7 @@ class TestScanSurvivesRecordArchivedMidScan:
         # (b) Loud enough to audit: the vanished path is named at DEBUG.
         debug_records = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno == logging.DEBUG
+            if r.name == _SCAN_LOGGER and r.levelno == logging.DEBUG
         ]
         assert any(str(doomed) in r.getMessage() for r in debug_records), (
             f'Expected a DEBUG naming {doomed}; got: '
@@ -2047,7 +2054,7 @@ class TestScanSurvivesRecordArchivedMidScan:
         # definition no longer pending.
         loud = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+            if r.name in _QUEUE_AND_SCAN_LOGGERS and r.levelno >= logging.WARNING
         ]
         assert not loud, (
             f'Expected no WARNING-or-above for a benign mid-scan archival; '
@@ -2075,6 +2082,7 @@ class TestScanSurvivesRecordArchivedMidScan:
 
         with (
             caplog.at_level(logging.DEBUG, logger='escalation.queue'),
+            caplog.at_level(logging.DEBUG, logger=_SCAN_LOGGER),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status='pending')
@@ -2087,7 +2095,7 @@ class TestScanSurvivesRecordArchivedMidScan:
 
         loud = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+            if r.name in _QUEUE_AND_SCAN_LOGGERS and r.levelno >= logging.WARNING
         ]
         # (b) A permissions/EIO fault is operator-actionable: stay loud.
         assert any(str(doomed) in r.getMessage() for r in loud), (
@@ -2416,7 +2424,7 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
             return original_read_text(self, *args, **kwargs)
 
         with (
-            caplog.at_level(logging.WARNING, logger='escalation.queue'),
+            caplog.at_level(logging.WARNING, logger=_SCAN_LOGGER),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status=None)
@@ -2427,7 +2435,7 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
         )
         warnings = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno == logging.WARNING
+            if r.name == _SCAN_LOGGER and r.levelno == logging.WARNING
         ]
         assert any('re-glob after vanish' in r.getMessage() for r in warnings), (
             f'Expected a WARNING naming the re-glob-after-vanish context; got: '

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +17,7 @@ from unittest.mock import patch
 import pytest
 from _scan_race_helpers import unreadable_read_text
 from df_pytest_child_env import workspace_child_env
+from shared.testing_own_time import run_on_own_time
 
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
@@ -25,6 +25,10 @@ from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 pytestmark = pytest.mark.medium
 
 _SCAN_LOGGER = 'escalation.scan'
+
+#: CPU-time budget for the fresh-interpreter import probe, bounded by the
+#: child's own time so a loaded host cannot expire it.
+_IMPORT_PROBE_BUDGET_S = 120.0
 
 
 def _make_escalation(esc_id: str, task_id: str = '1') -> Escalation:
@@ -62,11 +66,9 @@ class TestScanModuleIsALeaf:
             "after = {m for m in sys.modules if m.startswith('escalation')}\n"
             'print(json.dumps(sorted(after - before)))\n'
         )
-        proc = subprocess.run(
+        proc = run_on_own_time(
             [sys.executable, '-c', probe],
-            capture_output=True,
-            text=True,
-            timeout=60,
+            budget=_IMPORT_PROBE_BUDGET_S,
             env=workspace_child_env(),
         )
         # A probe that dies during import reports nothing and would otherwise
