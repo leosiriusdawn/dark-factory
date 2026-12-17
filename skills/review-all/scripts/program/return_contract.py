@@ -17,6 +17,8 @@ from typing import Any
 
 import state
 
+from shared import merge_carrier_hold
+
 APPLY_RETURN = Path(__file__).resolve().with_name('apply_return.py')
 PLACEHOLDER_TASK_ID = 0
 """Task ids in an example: the form check needs an integer, and no store task carries id 0."""
@@ -139,7 +141,8 @@ def _vocabulary_lines(carried: frozenset[str]) -> list[str]:
         lines.append(f'`lead_actions[].op`: {ops}')
     if 'carrier' in carried:
         lines.append("`carrier`: the id of your stream's carrier task, parked `merge-deferred` under "
-                     '`merge_carrier_hold`, which every root task of your batch depends on')
+                     f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}`, which every root task of your batch '
+                     'depends on')
     if 'filed' in carried:
         lines.append(f'`filed[].priority`: {_spans(state.Priority)}')
     if 'notes' in carried:

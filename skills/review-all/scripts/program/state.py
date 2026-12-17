@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, Protocol, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'shared' / 'src'))
 
-from shared import mcp_post, mcp_unknown_arguments, task_statuses
+from shared import mcp_post, mcp_unknown_arguments, merge_carrier_hold, task_statuses
 
 CHECKOUT_ROOT = Path(__file__).resolve().parents[4]
 
@@ -1966,14 +1966,16 @@ def _carrier_listed_rejections(ret: PrdReturn) -> list[Rejection]:
 
 
 def _carrier_parked_rejections(row: TaskRow) -> list[Rejection]:
-    """A carrier holds its batch merge-deferred under merge_carrier_hold until its PRD family lands."""
+    """A carrier holds its batch merge-deferred under its carrier hold until its PRD family lands."""
     statuses = task_statuses.TaskStatus
-    hold = row.metadata.get('merge_carrier_hold')
-    if row.status == statuses.DONE or (row.status == statuses.MERGE_DEFERRED and hold is True):
+    if row.status == statuses.DONE or (
+            row.status == statuses.MERGE_DEFERRED and merge_carrier_hold.carrier_held(row.metadata)):
         return []
+    key = merge_carrier_hold.MERGE_CARRIER_HOLD_KEY
+    hold = row.metadata.get(key)
     return [_contradiction(
-        'carrier', f'task {row.task_id} is {row.status} with merge_carrier_hold {hold!r}; a carrier '
-        f'must be parked {statuses.MERGE_DEFERRED} under merge_carrier_hold until its PRD family lands')]
+        'carrier', f'task {row.task_id} is {row.status} with {key} {hold!r}; a carrier '
+        f'must be parked {statuses.MERGE_DEFERRED} under {key} until its PRD family lands')]
 
 
 def _unwired_root(row: TaskRow, batch: set[int], carrier: int) -> bool:

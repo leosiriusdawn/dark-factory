@@ -375,7 +375,7 @@ def _validate_on(store_path: Path, text: str) -> Any:
         return _validate(text, state.StoreReader(running.url, PROJECT_ROOT), AUTHORED)
 
 
-def _carrier_status(status: str, *, hold: bool | None = True) -> Callable[[dict[int, dict[str, Any]]], None]:
+def _carrier_status(status: str, *, hold: object = True) -> Callable[[dict[int, dict[str, Any]]], None]:
     def edit(tasks: dict[int, dict[str, Any]]) -> None:
         tasks[114]['status'] = status
         if hold is None:
@@ -399,9 +399,10 @@ def test_a_carrier_absent_from_the_store_is_a_contradiction(reader: Any) -> None
 
 @pytest.mark.parametrize(('status', 'hold'), [
     ('pending', True), ('merge-deferred', None), ('merge-deferred', False),
+    ('merge-deferred', 'true'), ('merge-deferred', 1),
 ])
 def test_an_unparked_carrier_is_a_contradiction(
-    tmp_path: Path, status: str, hold: bool | None,
+    tmp_path: Path, status: str, hold: object,
 ) -> None:
     check = _validate_on(_edited_store(tmp_path, _carrier_status(status, hold=hold)),
                          _text('S1.decompose.json'))
