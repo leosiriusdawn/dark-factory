@@ -195,10 +195,11 @@ def emit_entity_mint_storm_escalation(
         'is looping over the same referent, and whether the nodes it created '
         'are edgeless (a still-edgeless node minted by ensure_entity_node can '
         'be removed with delete_entity at force=False; once an edge has been '
-        'reassigned onto one, reversal is no longer clean). A node minted by '
-        'split_entity is NEVER edgeless: it was born carrying the moved edges, '
-        'so reversing it means reassign_edge each moved edge back onto the '
-        'original entity, not delete_entity.',
+        'reassigned onto one, reversal is no longer clean). For a node minted '
+        'by split_entity, read its journal row\'s result_summary.moved_edges: '
+        'reverse each listed edge with reassign_edge back onto the row\'s '
+        'entity_uuid. If moved_edges is empty (every move failed), the node '
+        'is edgeless and delete_entity at force=False removes it.',
         '',
         f'EVIDENCE TRAIL: the write journal carries one {journal_ops} row per '
         'call. An ensure_entity_node row\'s params hold the name and summary, '
