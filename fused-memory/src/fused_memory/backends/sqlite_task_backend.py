@@ -3677,10 +3677,10 @@ class SqliteTaskBackend:
             raise StatusWriteAuthorityError(task_id, status)
         parsed_metadata: dict | None = None
         if metadata is not None:
-            parsed_metadata = _metadata_object_or_raise(metadata, task_id)
-            if metadata_mode != 'replace':
-                _refuse_passthrough_only_keys(parsed_metadata, task_id)
-            # Same floor family, different remedy (task 3816 review
+            # _metadata_past_pre_connect_floors runs, in order, the
+            # passthrough-only refusal (skipped under 'replace', see above)
+            # and the machine-authored strip. On the strip: same floor
+            # family, different remedy (task 3816 review
             # remediation): the wait-anchor keys are MACHINE-authored, so a
             # caller-supplied value is STRIPPED rather than rejected — see
             # strip_machine_authored_metadata on why ignoring beats raising
@@ -3705,8 +3705,9 @@ class SqliteTaskBackend:
             #
             # From here on the parsed dict IS the payload: below, the raw
             # ``metadata`` text is consulted only for whether it was supplied.
-            parsed_metadata = strip_machine_authored_metadata(
-                parsed_metadata, project_root=project_root, task_ref=task_id,
+            parsed_metadata = _metadata_past_pre_connect_floors(
+                _metadata_object_or_raise(metadata, task_id), task_id,
+                project_root=project_root, replace=metadata_mode == 'replace',
             )
         # Third pre-connection floor: reject an append=True
         # write aimed at a REPLACE-ONLY column. Placed here deliberately —
@@ -3850,52 +3851,9 @@ class SqliteTaskBackend:
 
             new_metadata: str | None = None
             if parsed_metadata is not None:
-                # Strip reserved update_task call-flag key names (append,
-                # metadata_mode) from the INCOMING payload before merging —
-                # a caller that conflates the call-flag with a metadata field
-                # (task 2682) must not have the literal key persisted.
-                incoming_metadata = _strip_reserved_control_keys(
-                    parsed_metadata, project_root=project_root, tag=tag, task_id=tid,
-                )
-                # Behavior note: on merge/additive, _merge_metadata RAISES
-                # TaskmasterError if the stored blob is corrupt — preventing a
-                # silent clobber.  The write unit rolls back, leaving the
-                # original bytes intact.  To repair a corrupt row, pass
-                # metadata_mode='replace' (bypasses the guard intentionally);
-                # the repair payload may not carry a done_provenance, since
-                # passthrough identity cannot be established against a blob
-                # that does not parse (_assert_passthrough_only_keys).
-                stored_blob = coerce_task_metadata(row['metadata'])
-                if resolved_mode == 'replace' and stored_blob is not None:
-                    new_metadata = json.dumps(
-                        carry_machine_authored_metadata(stored_blob, incoming_metadata),
-                    )
-                else:
-                    new_metadata = _merge_metadata(
-                        row['metadata'], json.dumps(incoming_metadata),
-                        mode=resolved_mode,
-                        project_root=project_root, tag=tag, task_id=tid,
-                    )
-                # Validate the POST-MERGE blob so the deterministic
-                # cross-field invariant (I3) is caught on update, not only
-                # on submit. Warn-mode logs the census line and proceeds;
-                # enforce-mode's raise propagates out of this `async with
-                # self._write_unit(...)`, rolling back the UPDATE below.
-                #
-                # incoming_keys (tasks 2401 and 5281): only the payload keys
-                # whose value this write CHANGES, so enforce mode blocks on
-                # findings this write is responsible for. An untouched or
-                # echoed-verbatim legacy field (e.g. a JSON-bool milestone,
-                # esc-4528-2) is tolerated rather than locking the row.
-                written_blob = coerce_task_metadata(new_metadata)
-                _assert_status_owned_keys_unchanged(
-                    stored_blob, parsed_metadata, written_blob, task_id,
-                )
-                await self._validate_metadata_on_write(
-                    new_metadata, project_root=project_root, tag=tag, task_id=tid,
-                    incoming_keys=_keys_changed_by_write(
-                        stored_blob, incoming_metadata, written_blob,
-                    ),
+                new_metadata = await self._metadata_past_write_floors(
+                    row['metadata'], parsed_metadata, resolved_mode,
+                    project_root=project_root, tag=tag, task_id=tid, task_ref=task_id,
                 )
                 set_columns.append('metadata = ?')
                 set_values.append(new_metadata)
@@ -4026,6 +3984,68 @@ class SqliteTaskBackend:
             message=f'Task {task_id} updated',
         )
 
+    async def _metadata_past_write_floors(
+        self,
+        stored_raw: str | None,
+        parsed: dict,
+        mode: str,
+        *,
+        project_root: str,
+        tag: str,
+        task_id: int,
+        task_ref: str,
+    ) -> str:
+        """The metadata blob a caller write of *parsed* stores over *stored_raw*, past every in-transaction floor.
+
+        The ONE home of update_task's in-transaction metadata floors and their
+        order, shared by :meth:`update_task` and
+        :meth:`drop_edges_with_metadata`, so a floor added here binds both
+        writers. *parsed* has passed :func:`_metadata_past_pre_connect_floors`;
+        *mode* is the resolved metadata mode. Runs on the caller's open write
+        unit, so a refusal rolls the whole write back.
+        """
+        # Strip reserved update_task call-flag key names (append,
+        # metadata_mode) from the INCOMING payload before merging —
+        # a caller that conflates the call-flag with a metadata field
+        # (task 2682) must not have the literal key persisted.
+        incoming = _strip_reserved_control_keys(
+            parsed, project_root=project_root, tag=tag, task_id=task_id,
+        )
+        # Behavior note: on merge/additive, _merge_metadata RAISES
+        # TaskmasterError if the stored blob is corrupt — preventing a
+        # silent clobber.  The write unit rolls back, leaving the
+        # original bytes intact.  To repair a corrupt row, pass
+        # metadata_mode='replace' (bypasses the guard intentionally);
+        # the repair payload may not carry a done_provenance, since
+        # passthrough identity cannot be established against a blob
+        # that does not parse (_assert_passthrough_only_keys).
+        stored_blob = coerce_task_metadata(stored_raw)
+        if mode == 'replace' and stored_blob is not None:
+            new_metadata = json.dumps(carry_machine_authored_metadata(stored_blob, incoming))
+        else:
+            new_metadata = _merge_metadata(
+                stored_raw, json.dumps(incoming), mode=mode,
+                project_root=project_root, tag=tag, task_id=task_id,
+            )
+        # Validate the POST-MERGE blob so the deterministic
+        # cross-field invariant (I3) is caught on update, not only
+        # on submit. Warn-mode logs the census line and proceeds;
+        # enforce-mode's raise propagates out of the caller's write
+        # unit, rolling back its UPDATE.
+        #
+        # incoming_keys (tasks 2401 and 5281): only the payload keys
+        # whose value this write CHANGES, so enforce mode blocks on
+        # findings this write is responsible for. An untouched or
+        # echoed-verbatim legacy field (e.g. a JSON-bool milestone,
+        # esc-4528-2) is tolerated rather than locking the row.
+        written_blob = coerce_task_metadata(new_metadata)
+        _assert_status_owned_keys_unchanged(stored_blob, parsed, written_blob, task_ref)
+        await self._validate_metadata_on_write(
+            new_metadata, project_root=project_root, tag=tag, task_id=task_id,
+            incoming_keys=_keys_changed_by_write(stored_blob, incoming, written_blob),
+        )
+        return new_metadata
+
     async def drop_edges_with_metadata(
         self,
         project_root: str,
@@ -4036,8 +4056,9 @@ class SqliteTaskBackend:
         """See :meth:`TaskBackendProtocol.drop_edges_with_metadata`.
 
         Every payload passes update_task's pre-connect floors before the unit
-        opens, and each row its in-transaction floors inside it, so a refusal
-        anywhere in the batch rolls the whole unit back. ``files`` and
+        opens (:func:`_metadata_past_pre_connect_floors`), and each row its
+        in-transaction floors inside it (:meth:`_metadata_past_write_floors`),
+        so a refusal anywhere in the batch rolls the whole unit back. ``files`` and
         ``files_to_modify`` are refused rather than re-keyed: this writer does
         not recompute ``candidate_key`` (:func:`_files_for_key`).
         """
@@ -4058,9 +4079,8 @@ class SqliteTaskBackend:
                     f'drop_edges_with_metadata: the payload for task {drop.task_id} carries '
                     f'{moved}, which candidate_key derives from',
                 )
-            _refuse_passthrough_only_keys(payload, str(drop.task_id))
-            payloads.append(strip_machine_authored_metadata(
-                payload, project_root=project_root, tag=tag, task_id=drop.task_id,
+            payloads.append(_metadata_past_pre_connect_floors(
+                payload, str(drop.task_id), project_root=project_root, replace=False,
             ))
 
         await self.ensure_connected()
@@ -4072,21 +4092,10 @@ class SqliteTaskBackend:
                 row = await cursor.fetchone()
                 if row is None:
                     raise TaskNotFoundError(str(drop.task_id), tag=tag)
-                incoming = _strip_reserved_control_keys(
-                    payload, project_root=project_root, tag=tag, task_id=drop.task_id,
-                )
-                new_metadata = _merge_metadata(
-                    row['metadata'], json.dumps(incoming), mode='merge',
+                new_metadata = await self._metadata_past_write_floors(
+                    row['metadata'], payload, 'merge',
                     project_root=project_root, tag=tag, task_id=drop.task_id,
-                )
-                stored_blob = coerce_task_metadata(row['metadata'])
-                written_blob = coerce_task_metadata(new_metadata)
-                _assert_status_owned_keys_unchanged(
-                    stored_blob, payload, written_blob, str(drop.task_id),
-                )
-                await self._validate_metadata_on_write(
-                    new_metadata, project_root=project_root, tag=tag, task_id=drop.task_id,
-                    incoming_keys=_keys_changed_by_write(stored_blob, incoming, written_blob),
+                    task_ref=str(drop.task_id),
                 )
                 await conn.execute(
                     'UPDATE tasks SET metadata = ?, updated_at = ? WHERE tag = ? AND id = ?',
@@ -5012,6 +5021,24 @@ def _refuse_passthrough_only_keys(incoming: dict, task_id: str) -> None:
     for key, refusal in _PASSTHROUGH_ONLY_REFUSALS.items():
         if key in incoming:
             raise refusal(task_id)
+
+
+def _metadata_past_pre_connect_floors(
+    parsed: dict, task_id: str, *, project_root: str, replace: bool,
+) -> dict:
+    """A caller metadata payload past update_task's pre-connect floors, in order.
+
+    The ONE home of those floors, shared by ``SqliteTaskBackend.update_task``
+    and ``SqliteTaskBackend.drop_edges_with_metadata``: outside *replace* a
+    passthrough-only key is refused (under replace it is judged against the
+    stored row in-transaction, :func:`_assert_passthrough_only_keys`), then
+    every machine-authored key is stripped
+    (:func:`strip_machine_authored_metadata`). The in-transaction half is
+    ``SqliteTaskBackend._metadata_past_write_floors``.
+    """
+    if not replace:
+        _refuse_passthrough_only_keys(parsed, task_id)
+    return strip_machine_authored_metadata(parsed, project_root=project_root, task_ref=task_id)
 
 
 _ABSENT = object()
