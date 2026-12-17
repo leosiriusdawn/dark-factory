@@ -14,7 +14,7 @@ import json
 from typing import Any
 
 import pytest
-from _claude_runner_fixtures import CLAUDE_VALID_JSON_STDOUT, make_subprocess_result
+from _claude_runner_fixtures import CLAUDE_VALID_JSON_STDOUT
 
 from shared.cli_result import (
     CLI_INPUT_REQUIRED_MARKERS,
@@ -675,7 +675,7 @@ class TestSchemaToolDenied:
             'cost_usd': 0.0,
             'num_turns': 4,
         }
-        return make_subprocess_result(stdout=json.dumps(data), returncode=1)
+        return _subprocess(stdout=json.dumps(data))
 
     def test_structuredoutput_denial_sets_flag_not_salvaged(self):
         result = self._denied_result([
