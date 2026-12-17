@@ -407,6 +407,7 @@ class TestPromptStandsInForAnAbsentTitle:
         ('title', 'description', 'prompt'),
         [
             pytest.param(None, None, reset_gate_prompt(), id='prompt-only'),
+            pytest.param('', None, reset_gate_prompt(), id='empty-title-is-absent'),
             pytest.param(
                 None,
                 _RESET_DESCRIPTION,
