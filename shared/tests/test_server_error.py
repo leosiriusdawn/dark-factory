@@ -31,6 +31,7 @@ from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
     AllAccountsCappedException,
+    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
     is_server_error_status,
@@ -48,6 +49,7 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
+from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import AccountPhase, UsageGate
 
 # The 529 "Overloaded" body the provider returns during a server-side outage.
@@ -589,22 +591,23 @@ class TestInvokeWithCapRetryServerError:
         cli = _CountingCli(result)
         store = _SpyCostStore()
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            try:
-                returned = await invoke_with_cap_retry(
-                    gate, 'server-error[row9]',
-                    invoke_fn=cli,
-                    max_cap_retries=2,
-                    backend='claude',
-                    cost_store=store,  # type: ignore[arg-type]
-                    prompt='hi',
-                )
-            except AllAccountsCappedException as exc:
-                pytest.fail(
-                    f'invoke_with_cap_retry raised AllAccountsCappedException after '
-                    f'{cli.calls} call(s) for a server-side 529 — expected the result '
-                    f'returned directly with no cross-account failover: {exc}'
-                )
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        try:
+            returned = await invoke_with_cap_retry(
+                gate, 'server-error[row9]',
+                invoke_fn=cli,
+                max_cap_retries=2,
+                backend='claude',
+                cost_store=store,  # type: ignore[arg-type]
+                prompt='hi', clock=clock,
+            )
+        except AllAccountsCappedException as exc:
+            pytest.fail(
+                f'invoke_with_cap_retry raised AllAccountsCappedException after '
+                f'{cli.calls} call(s) for a server-side 529 — expected the result '
+                f'returned directly with no cross-account failover: {exc}'
+            )
 
         assert cli.calls == 1, (
             f'expected exactly one invocation (no cross-account failover on a '
@@ -633,22 +636,24 @@ class TestInvokeWithCapRetryServerError:
         cli = _CountingCli(result)
         store = _SpyCostStore()
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            try:
-                returned = await invoke_with_cap_retry(
-                    gate, 'server-error[row1]',
-                    invoke_fn=cli,
-                    max_cap_retries=2,
-                    backend='claude',
-                    cost_store=store,  # type: ignore[arg-type]
-                    prompt='hi',
-                    resume_session_id='sess-wedged-529',
-                )
-            except AllAccountsCappedException as exc:
-                pytest.fail(
-                    f'invoke_with_cap_retry raised AllAccountsCappedException after '
-                    f'{cli.calls} call(s) for a timed-out 529: {exc}'
-                )
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        try:
+            returned = await invoke_with_cap_retry(
+                gate, 'server-error[row1]',
+                invoke_fn=cli,
+                max_cap_retries=2,
+                backend='claude',
+                cost_store=store,  # type: ignore[arg-type]
+                prompt='hi',
+                resume_session_id='sess-wedged-529',
+                clock=clock,
+            )
+        except AllAccountsCappedException as exc:
+            pytest.fail(
+                f'invoke_with_cap_retry raised AllAccountsCappedException after '
+                f'{cli.calls} call(s) for a timed-out 529: {exc}'
+            )
 
         assert cli.calls == 1, (
             f'expected exactly one invocation (no fresh-retry churn), the retry '
@@ -683,13 +688,15 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(cap_result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate, 'server-error[row10-cap]',
-                invoke_fn=cli,
-                backend='claude',
-                prompt='hi',
-            )
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        returned = await invoke_with_cap_retry(
+            gate, 'server-error[row10-cap]',
+            invoke_fn=cli,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
+        )
 
         assert returned.success is True
         assert cli.calls == 2, f'expected cap-then-failover (2 calls), got {cli.calls}'
@@ -707,13 +714,15 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(auth_result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate, 'server-error[row10-auth]',
-                invoke_fn=cli,
-                backend='claude',
-                prompt='hi',
-            )
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        returned = await invoke_with_cap_retry(
+            gate, 'server-error[row10-auth]',
+            invoke_fn=cli,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
+        )
 
         assert returned.success is True
         assert cli.calls == 2, f'expected auth-then-failover (2 calls), got {cli.calls}'
@@ -739,15 +748,17 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            returned = await invoke_with_cap_retry(
-                gate, 'server-error[non-5xx-no-net]',
-                invoke_fn=cli,
-                backend='claude',
-                prompt='hi',
-            )
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        returned = await invoke_with_cap_retry(
+            gate, 'server-error[non-5xx-no-net]',
+            invoke_fn=cli,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
+        )
 
         assert returned.success is False
         assert cli.calls == 1
-        mock_sleep.assert_not_awaited()
+        assert fake.sleeps == ()
         assert first.phase == AccountPhase.AVAILABLE

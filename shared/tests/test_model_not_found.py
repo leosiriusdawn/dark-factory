@@ -22,6 +22,7 @@ from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
     AllAccountsCappedException,
+    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
 )
@@ -33,6 +34,7 @@ from shared.invocation_outcome import (
     ServerError,
     classify_invocation,
 )
+from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import AccountPhase, UsageGate
 
 NOT_FOUND_ERROR_BODY = (
@@ -234,22 +236,24 @@ class TestInvokeWithCapRetryModelNotFoundTerminalNoChurn:
         )
         cli = _CountingModelNotFoundCli(result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            try:
-                returned = await invoke_with_cap_retry(
-                    gate, 'model-not-found[terminal]',
-                    invoke_fn=cli,
-                    max_cap_retries=2,
-                    backend='claude',
-                    prompt='hi',
-                )
-            except AllAccountsCappedException as exc:
-                pytest.fail(
-                    f'invoke_with_cap_retry raised AllAccountsCappedException '
-                    f'after {cli.calls} call(s) for a terminal model-not-found '
-                    f'result -- expected it to be returned directly with no '
-                    f'cross-account failover: {exc}'
-                )
+        fake = FakeClock()
+        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        try:
+            returned = await invoke_with_cap_retry(
+                gate, 'model-not-found[terminal]',
+                invoke_fn=cli,
+                max_cap_retries=2,
+                backend='claude',
+                prompt='hi',
+                clock=clock,
+            )
+        except AllAccountsCappedException as exc:
+            pytest.fail(
+                f'invoke_with_cap_retry raised AllAccountsCappedException '
+                f'after {cli.calls} call(s) for a terminal model-not-found '
+                f'result -- expected it to be returned directly with no '
+                f'cross-account failover: {exc}'
+            )
 
         assert cli.calls == 1, (
             f'expected exactly one invocation (terminal, no cross-account '
