@@ -11,7 +11,6 @@ import pytest
 from test_plan_revalidation_skip import (
     _confirm,
     _confirm_plan_architect,
-    _finalize_fixture_plan,
     _Fixture,
     _make,
     _scripted_architect,
@@ -163,7 +162,6 @@ async def test_unconfirmed_revalidation_keeps_the_prior_stamp(
         worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
         changed_files=['mod_a/file.py'], plan_base_commit='planbase789',
     )
-    _finalize_fixture_plan(f)
     _untouching_architect(f, monkeypatch, success=success)
 
     outcome = await f.wf._plan()

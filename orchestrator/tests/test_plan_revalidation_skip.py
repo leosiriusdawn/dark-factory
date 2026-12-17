@@ -104,6 +104,7 @@ def _make(
     plan_steps: list[dict] | None = None,
     git_head: bool = False,
     plan_base_commit: str | None = None,
+    plan_confirmed: bool = True,
 ) -> _Fixture:
     if plan_files is None:
         plan_files = ['mod_a/file.py']
@@ -130,6 +131,7 @@ def _make(
     artifacts = TaskArtifacts(worktree)
     artifacts.init(task_id, 'T', 'd', base_commit=old_main_sha)
 
+    stamped_at = (datetime.now(UTC) - timedelta(hours=plan_age_hours)).isoformat()
     plan = {
         'task_id': task_id,
         'title': 'T',
@@ -138,11 +140,12 @@ def _make(
         'prerequisites': [],
         'steps': plan_steps,
         '_session_id': plan_session_id,
-        '_created_at': (
-            datetime.now(UTC) - timedelta(hours=plan_age_hours)
-        ).isoformat(),
+        '_created_at': stamped_at,
         '_schema_version': schema_version,
     }
+    if plan_confirmed:
+        # A stamped plan was confirmed before it was stamped, so it reads STAMPED.
+        plan['_finalized_at'] = stamped_at
     if plan_text_fp is not None:
         plan['_task_text_fp'] = plan_text_fp
     if plan_base_commit is not None:
@@ -293,6 +296,20 @@ async def test_overlap_zero_short_circuits(tmp_path: Path):
     # Task 4031: a current fingerprint is silent and the skip re-stamps nothing.
     assert _drift_events(f) == []
     assert _mirror_writes(f) == []
+
+
+@pytest.mark.asyncio
+async def test_an_owned_but_unconfirmed_plan_is_never_skipped_it_takes_the_completion_pass(tmp_path: Path):
+    """A session id is not a confirmation: the plan reads PARTIAL, so ``_plan`` finishes it rather than revalidating it."""
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', plan_confirmed=False)
+    f.wf.briefing.build_plan_completion_prompt = AsyncMock(return_value='completion-prompt')
+
+    await _plan_falls_through_to_architect(f)
+
+    f.wf.briefing.build_plan_completion_prompt.assert_awaited_once()
+    f.build_revalidation_prompt.assert_not_awaited()
+    assert _events(f, EventType.phase_skipped) == []
+    assert '_revalidated_at' not in f.artifacts.read_plan()
 
 
 @pytest.mark.asyncio
@@ -848,13 +865,6 @@ async def test_mirror_failure_never_fails_the_plan(
     )
 
 
-def _finalize_fixture_plan(f: _Fixture) -> None:
-    plan_path = f.artifacts.artifact_path('plan.json')
-    plan = json.loads(plan_path.read_text())
-    plan['_finalized_at'] = '2026-10-01T00:00:00+00:00'
-    plan_path.write_text(json.dumps(plan))
-
-
 def _untouching_architect(
     f: _Fixture, monkeypatch: pytest.MonkeyPatch, *, success: bool,
 ) -> None:
@@ -883,7 +893,6 @@ async def test_unconfirmed_revalidation_never_mints_a_fingerprint(
         task_description='d, amended',
         plan_text_fp=stale_fp,
     )
-    _finalize_fixture_plan(f)
     _untouching_architect(f, monkeypatch, success=success)
 
     outcome = await f.wf._plan()
