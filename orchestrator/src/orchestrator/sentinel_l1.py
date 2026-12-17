@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from escalation.models import Escalation, EvidenceEntry, TaskMetaGcFailureFacts
+from escalation.models import Escalation, EvidenceEntry, TaskMetaGcFailureFacts, is_sentinel_subject
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -43,6 +43,16 @@ class SentinelL1:
     agent_role: str = SENTINEL_L1_ROLE
     workflow_state: str | None = None
     evidence: tuple[EvidenceEntry, ...] = ()
+    # The store task a restart or abandon ruled on the filed record acts on
+    # (escalation/src/escalation/ruling_target.py::ruling_target).
+    target_task_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.target_task_id is not None and is_sentinel_subject(self.target_task_id):
+            raise ValueError(
+                f'SentinelL1 {self.sentinel!r}: target_task_id {self.target_task_id!r} is itself '
+                'a sentinel, not a store task'
+            )
 
 
 def file_sentinel_l1(queue: EscalationQueue | None, l1: SentinelL1) -> None:
@@ -66,6 +76,7 @@ def file_sentinel_l1(queue: EscalationQueue | None, l1: SentinelL1) -> None:
             task_meta_gc_failure=l1.task_meta_gc_failure,
             workflow_state=l1.workflow_state,
             evidence=list(l1.evidence),
+            target_task_id=l1.target_task_id,
         )
         queue.submit(esc)
         logger.warning('Filed L1 %s escalation %s', l1.sentinel, esc.id)

@@ -492,11 +492,19 @@ def _record(
     status: str = 'pending',
     resolved_by: str | None = None,
     worktree: str | None = None,
+    target_task_id: str | None = None,
 ) -> Escalation:
     return Escalation(
         id=f'esc-{task_id}-{seq}', task_id=str(task_id), agent_role='harness-test',
         severity='blocking', category='design_concern', summary='held', status=status,
-        resolved_by=resolved_by, worktree=worktree,
+        resolved_by=resolved_by, worktree=worktree, target_task_id=target_task_id,
+    )
+
+
+def _stall(task: int, seq: int = 1, *, target: bool = True) -> Escalation:
+    """A progress-stall record under the sentinel for *task*, targeting it unless *target* is False."""
+    return _record(
+        f'__progress_stall__{task}', seq, target_task_id=str(task) if target else None,
     )
 
 
@@ -543,6 +551,20 @@ class TestCascadeTaskIds:
 
     def test_a_member_on_the_heads_own_task_collapses(self) -> None:
         assert cascade_task_ids(_record(P), [_record(P, 2), _record(C1)]) == [str(P), str(C1)]
+
+    def test_a_sentinel_l2_cancels_its_members_targets_and_never_the_sentinel(self) -> None:
+        # A real L2 head carries its own seq, never a member's id.
+        head = _stall(P, 2, target=False)
+
+        assert cascade_task_ids(head, [_stall(P), _stall(Q)]) == [str(P), str(Q)]
+
+    def test_a_lone_targeted_sentinel_head_cancels_its_target(self) -> None:
+        assert cascade_task_ids(_stall(P), []) == [str(P)]
+
+    def test_an_untargeted_sentinel_member_is_dropped(self) -> None:
+        members = [_stall(Q, target=False), _record(C1)]
+
+        assert cascade_task_ids(_record(P), members) == [str(P), str(C1)]
 
 
 def _layers(*views: CancelChildrenView | ViewUnavailable) -> tuple[tuple[int, ...], ...]:
