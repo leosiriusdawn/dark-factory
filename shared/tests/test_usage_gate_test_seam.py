@@ -274,6 +274,20 @@ class TestDriveTo:
 
         assert gate.account_snapshot() == before
 
+    @pytest.mark.defect('review:9857:8869b1d08c8a')
+    def test_an_uncapped_account_probes_past_a_later_cap_on_another_account(self) -> None:
+        gate = make_gate(['a', 'b'])
+        b_reset = _future_minute(hours=2)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=_future_minute(hours=3))
+        drive_to(gate, 'a', AccountPhase.AVAILABLE)
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=b_reset)
+
+        reached = drive_to(gate, 'a', AccountPhase.PROBING)
+
+        assert reached.phase is AccountPhase.PROBING
+        b = gate.account_snapshot()[1]
+        assert (b.name, b.phase, b.resets_at) == ('b', AccountPhase.CAPPED, b_reset)
+
     @pytest.mark.parametrize(
         ('resets_at', 'target'),
         [
