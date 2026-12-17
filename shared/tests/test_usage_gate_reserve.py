@@ -254,6 +254,48 @@ class TestRefusalQuery:
         assert gate.capped_account_names == ACCOUNTS
 
 
+RECONCILIATION = WorkClass(kind=WorkKind.BACKGROUND, role='reconciliation')
+ADMITTING_BLOCK: dict[str, object] = {**DEFAULT_BLOCK, 'admit_background_roles': ['reconciliation']}
+
+
+class TestAdmittedBackgroundRole:
+    """A background role the block lists leases the reserve; every other caller is as before.
+
+    Each test also asserts that the reserve is active and still refuses a low task: a block the
+    gate cannot read is inert, and would admit the listed role vacuously.
+    """
+
+    def test_the_listed_role_leases_the_reserve_and_is_not_refused(self, tmp_path: Path) -> None:
+        gate = make_reserve_gate(tmp_path, block=ADMITTING_BLOCK, clock=FakeClock())
+        cap_all_but(gate, RESERVE)
+
+        assert gate.reserve_state is ReserveState.ACTIVE
+        assert gate.reserve_refusal(RECONCILIATION) is None
+        assert leased_name(gate, work_class=RECONCILIATION) == RESERVE
+        assert gate.reserve_refusal(LOW) == ReserveRefusal(RESERVE, RELEASE_AT)
+        assert leased_name(gate, work_class=LOW) is None
+
+    @pytest.mark.parametrize(
+        'work_class',
+        [
+            pytest.param(
+                WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval'), id='unlisted-role'
+            ),
+            pytest.param(None, id='unclassified'),
+        ],
+    )
+    def test_other_background_work_is_still_refused(
+        self, tmp_path: Path, work_class: WorkClass | None
+    ) -> None:
+        gate = make_reserve_gate(tmp_path, block=ADMITTING_BLOCK, clock=FakeClock())
+        cap_all_but(gate, RESERVE)
+
+        assert gate.reserve_state is ReserveState.ACTIVE
+        assert gate.reserve_refusal(work_class) == ReserveRefusal(RESERVE, RELEASE_AT)
+        assert leased_name(gate, work_class=work_class) is None
+        assert gate.reserve_refusal(LOW) == ReserveRefusal(RESERVE, RELEASE_AT)
+
+
 class TestProbingReserve:
     """B17 (selection): a refused caller never takes a probing reserve's one probe slot."""
 

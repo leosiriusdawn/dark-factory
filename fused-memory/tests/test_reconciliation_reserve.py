@@ -26,7 +26,9 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
+from shared.account_reserve import ReserveRefusal, ReserveState, WorkClass, WorkKind
 from shared.testing_reserve import (
+    DEFAULT_RESERVE_BLOCK,
     PROTECTED,
     RELEASE_AT,
     RESERVE_ACCOUNT,
@@ -50,6 +52,7 @@ from fused_memory.models.reconciliation import (
 from fused_memory.reconciliation.harness import BacklogIterator, ReconciliationHarness
 from fused_memory.reconciliation.reserve_step_aside import (
     DEFERRAL_LOG_INTERVAL_SECS,
+    RECONCILIATION_WORK_CLASS,
     ReserveStepAside,
     StepAsideSite,
 )
@@ -351,6 +354,76 @@ class TestDrainSitesStepAside:
 
             assert reasons == ['backlog_chunk:1:1']
             assert await harness.buffer.count_buffered('test-project') == 2
+
+
+_ADMITTING_BLOCK = {**DEFAULT_RESERVE_BLOCK, 'admit_background_roles': ['reconciliation']}
+_LOW_TASK = WorkClass(
+    kind=WorkKind.TASK, project_id='dark_factory', tier='low', task_id='7', role='implementer',
+)
+
+
+def admitting_b2_gate(tmp_path: Path) -> UsageGate:
+    """The B2 state under a reserve block that lists reconciliation's role."""
+    gate = reserve_gate(tmp_path, clock=ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
+    cap_all_but_reserve(gate)
+    return gate
+
+
+def assert_the_reserve_still_protects(gate: UsageGate) -> None:
+    """The block was read and still refuses a low task: without this, an inert block (one the
+    gate could not read) would admit reconciliation vacuously."""
+    assert gate.reserve_state is ReserveState.ACTIVE
+    assert gate.reserve_refusal(_LOW_TASK) == ReserveRefusal(RESERVE_ACCOUNT, RELEASE_AT)
+
+
+class TestAdmittedReconciliation:
+    """Leo's ruling of 2026-12-17: a block listing reconciliation's role admits it in the window."""
+
+    def test_the_step_aside_check_is_not_refused_and_logs_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=_STEP_ASIDE_LOGGER)
+        gate = admitting_b2_gate(tmp_path)
+
+        checks = [
+            ReserveStepAside(gate, clock=MonotonicClock()).check('p', site=site)
+            for site in StepAsideSite
+        ]
+
+        assert [(c.refused, c.refusal, c.refusal_ended) for c in checks] == [(False, None, False)] * 3
+        assert deferral_records(caplog) == []
+        assert_the_reserve_still_protects(gate)
+
+    @pytest.mark.asyncio
+    async def test_a_recon_call_is_served_by_the_reserve(self, tmp_path: Path) -> None:
+        gate = admitting_b2_gate(tmp_path)
+        try:
+            async with gate.invoke_slot(park=False, work_class=RECONCILIATION_WORK_CLASS) as slot:
+                leased = slot.account_name
+            assert_the_reserve_still_protects(gate)
+        finally:
+            await gate.shutdown()
+
+        assert leased == RESERVE_ACCOUNT
+
+    @pytest.mark.asyncio
+    async def test_the_project_loop_runs_a_cycle_in_the_protected_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=_STEP_ASIDE_LOGGER)
+        entered = record_stage_runs(monkeypatch)
+        gate = admitting_b2_gate(tmp_path)
+        async with open_reserve_harness(tmp_path, gate) as harness:
+            await buffer_events(harness, 3)
+            assert (await harness.buffer.should_trigger('test-project'))[0]
+
+            await run_project_loop_for_ticks(harness, 3)
+
+            runs = await harness.journal.get_recent_runs('test-project')
+            assert_the_reserve_still_protects(gate)
+        assert len(runs) == 1
+        assert entered and set(entered) == {runs[0].id}
+        assert deferral_records(caplog) == []
 
 
 async def wait_until(holds: Callable[[], Awaitable[bool]]) -> None:
