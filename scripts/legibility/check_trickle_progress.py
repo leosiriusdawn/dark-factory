@@ -172,6 +172,7 @@ def _judge(
         f'consecutive_failed_runs={state.consecutive_failed_runs} '
         f'(threshold {limits.max_failed_runs}), '
         f'consecutive_deferred_runs={state.consecutive_deferred_runs}, '
+        f'{_deferral_fact(state)}, '
         f'{_retry_backlog_fact(state)}, '
         f'last_productive_at={trickle_state.isoformat_or_none(state.last_productive_at)}, '
         f'{_escalation_fact(state)}.'
@@ -243,6 +244,7 @@ def _past_recovery_verdict(
         f'credentials rejected need operator action; only an all-capped pool '
         f'is weather. '
         f'consecutive_barren_runs={state.consecutive_barren_runs}, '
+        f'{_deferral_fact(state)}, '
         f'{_retry_backlog_fact(state)}, '
         f'last_productive_at={trickle_state.isoformat_or_none(state.last_productive_at)}. '
         f'{_escalation_fact(state)}. State file: {path}'
@@ -318,6 +320,13 @@ def _retry_backlog_fact(state: trickle_state.TrickleState) -> str:
         f'{min(state.retry_backlog).isoformat()}, window '
         f'{trickle_state.RETRY_MAX_AGE_DAYS} days)'
     )
+
+
+def _deferral_fact(state: trickle_state.TrickleState) -> str:
+    """The release the pool promised the standing deferral streak, which the
+    nightly does not escalate before it passes (task 14287); ``None`` when
+    no promise stands."""
+    return f'deferral_release_at={trickle_state.isoformat_or_none(state.deferral_release_at)}'
 
 
 def _escalation_fact(state: trickle_state.TrickleState) -> str:
