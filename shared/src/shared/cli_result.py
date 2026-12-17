@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, TypeGuard
 
+from shared.cgroup_placement import AttemptResources
 from shared.cost_store import CapReason
 from shared.mcp_connect_status import FailedMcpServer
 from shared.process_cost import ProcessCostBasis, derive_process_cost
@@ -342,6 +343,8 @@ class AgentResult:
     never dispatched is absent.  ``shared`` has no event store, so this is the
     carrier the orchestrator reads to emit ``cap_hit_resume``.  Stamped only
     by ``invoke_with_cap_retry``, at its single exit."""
+    cgroup_resources: AttemptResources | None = None
+    """This attempt's C5 cgroup reading; None when no placement was attempted."""
 
 
 @dataclass(frozen=True)
@@ -373,6 +376,8 @@ class SubprocessResult:
     """The required MCP servers this process's transcript reported failed to
     connect. Only an ``MCP_CONNECT_FAILED`` watchdog kill sets it
     (``shared/src/shared/watchdog_bounds.py::KillRegime``)."""
+    cgroup_resources: AttemptResources | None = None
+    """This attempt's C5 cgroup reading; None when no placement was attempted."""
 
 
 def is_zero_output_timeout(result: AgentResult) -> bool:
@@ -755,8 +760,8 @@ def parse_claude_output(
 ) -> AgentResult:
     """Parse Claude Code JSON output into AgentResult.
 
-    timed_out, transcript_turns, model_id and agentic_turns are propagated
-    directly from result on every return path.  So is failed_mcp_servers, and
+    timed_out, transcript_turns, model_id, agentic_turns and cgroup_resources
+    are propagated directly from result on every return path.  So is failed_mcp_servers, and
     a run carrying it is never a success, whatever its output says.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
@@ -804,6 +809,7 @@ def parse_claude_output(
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
             resumed=resumed,
+            cgroup_resources=result.cgroup_resources,
         )
 
     try:
@@ -824,6 +830,7 @@ def parse_claude_output(
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
             resumed=resumed,
+            cgroup_resources=result.cgroup_resources,
         )
 
     process_cost = derive_process_cost(
@@ -929,6 +936,7 @@ def parse_claude_output(
         model_id=result.model_id,
         agentic_turns=result.agentic_turns,
         resumed=resumed,
+        cgroup_resources=result.cgroup_resources,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,

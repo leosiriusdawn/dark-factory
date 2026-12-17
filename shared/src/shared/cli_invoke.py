@@ -40,6 +40,7 @@ from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
     from shared.account_reserve import WorkClassSource
+    from shared.cgroup_placement import CgroupPlacement
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
 
@@ -669,6 +670,7 @@ async def _write_attempt_row(
             invocation_id=invocation_id,
             attempt=attempt,
             returned=returned,
+            resources=result.cgroup_resources,
         )
     except Exception:
         logger.warning('Failed to save invocation cost', exc_info=True)
@@ -704,6 +706,7 @@ async def invoke_with_cap_retry(
     work_class: WorkClassSource | None = None,
     on_session_start: Callable[[str], None] | None = None,
     clock: RetryClock | None = None,
+    placement: CgroupPlacement | None = None,
     **invoke_kwargs,
 ) -> AgentResult:
     """Invoke an agent, retrying on usage-cap hits with account failover.
@@ -805,6 +808,13 @@ async def invoke_with_cap_retry(
     reserve happens inside the gate's park, so it counts nothing toward
     *max_cap_retries*, and a spent park allowance names the reserve and its
     release time rather than a cap.
+
+    *placement*, when given, is forwarded to every dispatched attempt, and
+    the runner makes one child cgroup per spawn
+    (``shared/src/shared/cgroup_placement.py``, PRD C5). Each attempt's
+    reading (``AgentResult.cgroup_resources``) lands on that attempt's own
+    invocations row. A custom *invoke_fn* receives it only when given.
+    ``None`` leaves the nine resource columns NULL.
 
     The slot classifies with ``strict_confirm=True`` (S20 C1), under which a
     successful result is never a cap, so a reply that merely QUOTES a banner
@@ -1053,6 +1063,7 @@ async def invoke_with_cap_retry(
     # still apply.
     leases_account = _spends_leased_account(backend, invoke_kwargs)
     slot_kwargs = {} if work_class is None else {'work_class': work_class}
+    placement_kwargs: dict[str, Any] = {} if placement is None else {'placement': placement}
     while True:
         # An exit stack rather than `async with invoke_slot(...) as slot`,
         # so the handler below covers slot ENTRY only.
@@ -1108,6 +1119,7 @@ async def invoke_with_cap_retry(
             result = await invoke(
                 **invoke_kwargs,
                 **token_kwargs,
+                **placement_kwargs,
                 config_dir=config_dir.path if config_dir else None,
             )
             completed = datetime.now(UTC)

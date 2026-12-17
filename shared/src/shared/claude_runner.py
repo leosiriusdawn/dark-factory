@@ -9,13 +9,14 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol
 
 from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
+from shared.cgroup_placement import AttemptResources, CgroupPlacement, SpawnPlacement
 from shared.claude_argv import (
     apply_spawn_env,
     build_claude_argv,
@@ -233,6 +234,7 @@ class CliRunner(Protocol):
         stdin_data: bytes | None = None,
         wrap_argv: ArgvWrapper | None = None,
         transcript: TranscriptWatch | None = None,
+        placement: CgroupPlacement | None = None,
     ) -> SubprocessResult: ...
 
 
@@ -279,6 +281,7 @@ async def _invoke_claude(
     endpoint: ClaudeEndpoint | None = None,
     server_error_startup_grace_secs: float | None = None,
     required_mcp_servers: frozenset[str] = frozenset(),
+    placement: CgroupPlacement | None = None,
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI."""
@@ -379,6 +382,7 @@ async def _invoke_claude(
                 server_error_startup_grace_secs=server_error_startup_grace_secs,
                 required_mcp_servers=required_mcp_servers,
             ),
+            placement=placement,
         )
         agent_result = parse_claude_output(
             result,
@@ -638,6 +642,75 @@ async def _read_startup_complete(config_dir: Path, session_id: str, model: str) 
     return verdict
 
 
+# The cgroup join's one home (PRD plans/per-consumer-resource-recording-prd.md
+# D9).  The /bin/sh writes its own pid into the child's cgroup.procs, then
+# execs the rest of the argv.  It is OUTERMOST so the pid joins before govern,
+# nice and the sandbox wrap apply (inside a Landlock sandbox a cgroupfs write
+# is refused).  exec keeps the pid, so the process-group leader and the pgid
+# kill logic are unchanged, and keeps fd 0, the task-3147 pre-materialized
+# stdin.  A failed write is silent and still execs, because a placement never
+# stops a spawn: the reading reports a child nobody joined (no CPU usage).
+_CGROUP_PROCS = 'cgroup.procs'
+_JOIN_SCRIPT = '{ printf "%s\\n" "$$" >"$0"; } 2>/dev/null; exec "$@"'
+
+
+def _cgroup_join_prefix(cgroup_dir: Path) -> list[str]:
+    """The argv prefix that joins the spawned process to *cgroup_dir*, then execs."""
+    return ['/bin/sh', '-c', _JOIN_SCRIPT, str(cgroup_dir / _CGROUP_PROCS)]
+
+
+@dataclass(frozen=True)
+class _Unplaced:
+    """``before_spawn`` gave no usable placement; *reason* says why."""
+
+    reason: str
+
+
+async def _begin_placement(placement: CgroupPlacement) -> SpawnPlacement | _Unplaced:
+    """Run ``before_spawn`` off-loop; a raise or a non-placement becomes ``_Unplaced``.
+
+    A cancel landing while ``before_spawn`` runs waits for the thread, and a
+    child it made is still read once before the cancel propagates.
+    """
+    begun = asyncio.ensure_future(asyncio.to_thread(placement.before_spawn))
+    try:
+        placed = await asyncio.shield(begun)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            made = await begun
+            if isinstance(made, SpawnPlacement):
+                await _end_placement(placement, made)
+        raise
+    except Exception as exc:
+        reason = f'before_spawn raised {type(exc).__name__}: {exc}'
+        logger.warning(f'cgroup placement unavailable, spawning unjoined: {reason}')
+        return _Unplaced(reason)
+    if not isinstance(placed, SpawnPlacement):
+        reason = f'before_spawn returned {placed!r}, not a SpawnPlacement'
+        logger.warning(f'cgroup placement unavailable, spawning unjoined: {reason}')
+        return _Unplaced(reason)
+    return placed
+
+
+async def _end_placement(
+    placement: CgroupPlacement, placed: SpawnPlacement | _Unplaced
+) -> AttemptResources:
+    """Run ``after_attempt`` off-loop once for a placed attempt; never raises."""
+    if isinstance(placed, _Unplaced):
+        return AttemptResources.unavailable(placed.reason)
+    try:
+        reading = await asyncio.to_thread(placement.after_attempt, placed)
+    except Exception as exc:
+        reason = f'after_attempt raised {type(exc).__name__}: {exc}'
+        logger.warning(f'cgroup reading unavailable for {placed.cgroup_dir}: {reason}')
+        return AttemptResources.unavailable(reason)
+    if not isinstance(reading, AttemptResources):
+        reason = f'after_attempt returned {reading!r}, not an AttemptResources'
+        logger.warning(f'cgroup reading unavailable for {placed.cgroup_dir}: {reason}')
+        return AttemptResources.unavailable(reason)
+    return reading
+
+
 async def run_cli_subprocess(
     cmd: list[str],
     cwd: Path,
@@ -649,14 +722,16 @@ async def run_cli_subprocess(
     stdin_data: bytes | None = None,
     wrap_argv: ArgvWrapper | None = None,
     transcript: TranscriptWatch | None = None,
+    placement: CgroupPlacement | None = None,
 ) -> SubprocessResult:
     """Run one agent CLI in its own process group and return what it produced.
 
     A negative *timeout_seconds* raises ValueError before anything is
     spawned, as a negative ``TranscriptWatch`` bound does at construction.
 
-    *wrap_argv*, when set, is applied to *cmd* once, before anything else
-    happens, so a raising wrap spawns nothing.  *env* is copied, never
+    *wrap_argv*, when set, is applied to *cmd* once before the spawn, so a
+    raising wrap spawns nothing (a *placement*'s ``before_spawn`` has already
+    run by then, and its child is still read once).  *env* is copied, never
     mutated.
 
     *stdin_data*, when set, is delivered on the process's stdin.  This avoids
@@ -679,8 +754,63 @@ async def run_cli_subprocess(
     reports one of them failed to connect (``mcp_connect_report``), whatever
     the turn count, until this process's delta or first turn settles it, or
     ``_MCP_CONNECT_WATCH_SECS`` pass without either.
+
+    *placement*, when set, puts this one spawn in a child cgroup of its own.
+    ``before_spawn`` names the child (off-loop); the spawned argv is prefixed
+    with the join (outermost, ahead of govern, nice and *wrap_argv*), and the
+    placement's env is merged into the child's.  ``after_attempt`` reads the
+    child once (off-loop) on every exit path, cancellation included, and the
+    reading is returned on ``SubprocessResult.cgroup_resources``.  A placement
+    never stops a spawn: a raise from either method, or a join that cannot
+    write, becomes an ``unavailable`` reading.  ``None`` leaves the spawn
+    exactly as without one and ``cgroup_resources`` None.
     """
     require_non_negative_bound('timeout_seconds', timeout_seconds)
+    spawn_kwargs: dict[str, Any] = {
+        'backend': backend,
+        'model': model,
+        'timeout_seconds': timeout_seconds,
+        'stdin_data': stdin_data,
+        'wrap_argv': wrap_argv,
+        'transcript': transcript,
+    }
+    if placement is None:
+        return await _run_spawn(cmd, cwd, env, **spawn_kwargs)
+    placed = await _begin_placement(placement)
+    try:
+        if isinstance(placed, SpawnPlacement):
+            result = await _run_spawn(
+                cmd, cwd, env, **spawn_kwargs,
+                outer_prefix=_cgroup_join_prefix(placed.cgroup_dir),
+                extra_env=placed.env,
+            )
+        else:
+            result = await _run_spawn(cmd, cwd, env, **spawn_kwargs)
+    finally:
+        resources = await _end_placement(placement, placed)
+    return replace(result, cgroup_resources=resources)
+
+
+async def _run_spawn(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    backend: str,
+    model: str,
+    timeout_seconds: float | None = None,
+    stdin_data: bytes | None = None,
+    wrap_argv: ArgvWrapper | None = None,
+    transcript: TranscriptWatch | None = None,
+    outer_prefix: Sequence[str] = (),
+    extra_env: Mapping[str, str] | None = None,
+) -> SubprocessResult:
+    """``run_cli_subprocess``'s spawn and supervision, below any placement.
+
+    *outer_prefix* goes ahead of every other prefix of the spawned argv, and
+    *extra_env* is merged into the child's env; both come from the placement
+    layer in ``run_cli_subprocess``, whose docstring states the contract.
+    """
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
     watch = transcript if transcript is not None else TranscriptWatch()
     session_id = watch.session_id
@@ -704,8 +834,15 @@ async def run_cli_subprocess(
     #     Pops DF_AGENT_CPU_NICE.  nice also execvp's in place.
     # Govern is outermost so the cgroup scope wraps nice wraps the Claude CLI
     # (PRD C-G1).
-    spawn_env = dict(env)
-    spawn_cmd = _cpu_govern_prefix(spawn_env) + _cpu_priority_prefix(spawn_env) + argv
+    # The cgroup join (outer_prefix) goes ahead of all of them: see
+    # _cgroup_join_prefix.
+    spawn_env = {**env, **(extra_env or {})}
+    spawn_cmd = [
+        *outer_prefix,
+        *_cpu_govern_prefix(spawn_env),
+        *_cpu_priority_prefix(spawn_env),
+        *argv,
+    ]
 
     # Pre-materialize the prompt BEFORE the child exists (task 3147).  The
     # bytes must be in the kernel before execve, or a stalled event loop can
@@ -1367,6 +1504,7 @@ async def invoke_claude_agent(
     endpoint: ClaudeEndpoint | None = None,
     server_error_startup_grace_secs: float | None = None,
     required_mcp_servers: frozenset[str] = frozenset(),
+    placement: CgroupPlacement | None = None,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke Claude Code CLI and return structured result.
@@ -1460,6 +1598,10 @@ async def invoke_claude_agent(
     one of them, reported in this process's transcript, ends the run early
     with ``AgentResult.failed_mcp_servers`` set.
 
+    *placement*, when set, is handed to *runner*, which puts the spawned CLI in
+    the placement's child cgroup and returns its reading on
+    ``AgentResult.cgroup_resources`` (see ``run_cli_subprocess``).
+
     *runner* spawns the CLI; tests inject one in place of
     ``run_cli_subprocess``.
     """
@@ -1494,5 +1636,6 @@ async def invoke_claude_agent(
         endpoint=endpoint,
         server_error_startup_grace_secs=server_error_startup_grace_secs,
         required_mcp_servers=required_mcp_servers,
+        placement=placement,
         runner=runner,
     )
