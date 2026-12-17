@@ -40,6 +40,7 @@ from _preserved_specimen_fixtures import (
     corroboration_reads,
     reset_gate_description,
     reset_gate_metadata,
+    reset_gate_prompt,
     reset_gate_title,
     specimen_memory,
 )
@@ -301,6 +302,23 @@ class TestSubmitTaskPreservedSpecimenWiring:
         server, mock_ti = self._server(specimen_memory())
 
         result = await server._tool_manager.call_tool('submit_task', _reset_gate_submission())
+
+        parsed = _parse_tool_result(result)
+        assert parsed.get('error_type') == 'PreservedSpecimenResetViolation', f'got {parsed!r}'
+        assert parsed.get('gate_subject') == '3105', f'got {parsed!r}'
+        assert parsed.get('preservation_citation') == SPECIMEN_MEMORY_ID, f'got {parsed!r}'
+        mock_ti.submit_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_prompt_only_reset_gate_for_preserved_specimen_is_rejected_before_persistence(
+        self,
+    ):
+        server, mock_ti = self._server(specimen_memory())
+
+        result = await server._tool_manager.call_tool(
+            'submit_task',
+            _reset_gate_submission(title=None, description=None, prompt=reset_gate_prompt()),
+        )
 
         parsed = _parse_tool_result(result)
         assert parsed.get('error_type') == 'PreservedSpecimenResetViolation', f'got {parsed!r}'
