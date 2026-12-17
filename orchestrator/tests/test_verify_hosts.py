@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from _gate_fixtures import TEST_CODE_CHECKOUT, TEST_DEPLOYED_SHA, gated_remote_runner
+from _loop_settle import settle
 
 from orchestrator import verify_hosts
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig, apply_reload
@@ -310,11 +311,11 @@ class TestRedispatchAll:
                 await release.wait()
 
         legs = [asyncio.create_task(wait_turn('laptop', 'H'))]
-        await _until(lambda: len(laptop.snapshot().holders) == 1)
+        await settle(lambda: len(laptop.snapshot().holders) == 1, label='H holds the laptop slot')
         legs.append(asyncio.create_task(wait_turn('laptop', 'W')))
-        await _until(lambda: laptop.snapshot().depth == 1)
+        await settle(lambda: laptop.snapshot().depth == 1, label='W queues on the laptop')
         benched = asyncio.create_task(wait_turn('desk', 'D'))
-        await _until(lambda: desk.snapshot().depth == 1)
+        await settle(lambda: desk.snapshot().depth == 1, label='D queues on the benched desk')
 
         apply_reload(config, _config(tmp_path, verify_admission_task_slots=2))
         pool.redispatch_all(config)

@@ -19,6 +19,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
+from _gate_fixtures import TEST_DEPLOYED_SHA
+from _loop_settle import settle
 from pydantic import ValidationError
 
 from orchestrator.config import (
@@ -28,11 +30,17 @@ from orchestrator.config import (
     diff_config,
     load_config,
 )
+from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 from orchestrator.verify import admission_policy
-from orchestrator.verify_admission_gate import AdmissionPlan, gate_for
+from orchestrator.verify_admission_gate import (
+    AdmissionGate,
+    AdmissionPlan,
+    AdmissionPolicy,
+    gate_for,
+)
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -256,47 +264,82 @@ class TestVerifyAdmissionOrderingKnobs:
         assert admission_policy(live).priority_age_secs == 900.0
 
 
-def _write_admission_yaml(path: Path, slots_dir: Path, *, task_slots: int) -> None:
-    path.write_text(yaml.safe_dump({
+_LAPTOP = 'laptop'
+_LAPTOP_RUNNER = {
+    'name': _LAPTOP, 'ssh_host': 'laptop.invalid', 'git_remote': 'laptop-remote',
+    'df_checkout_path': '/home/laptop/dark-factory',
+}
+
+
+def _write_admission_yaml(
+    path: Path, slots_dir: Path, *, task_slots: int, runners: tuple[dict[str, str], ...] = (),
+) -> None:
+    fields: dict[str, Any] = {
         'verify_admission_slots_dir': str(slots_dir),
         'verify_admission_task_slots': task_slots,
         'verify_admission_order': 'arrival',
-    }))
+    }
+    if runners:
+        fields['verify_runners'] = list(runners)
+    path.write_text(yaml.safe_dump(fields))
 
 
-def _make_reload_harness(tmp_path: Path, monkeypatch) -> tuple[Harness, Path]:
+def _make_reload_harness(
+    tmp_path: Path, monkeypatch, *,
+    runners: tuple[dict[str, str], ...] = (), deployed_sha: DeployedSha | None = None,
+) -> tuple[Harness, Path]:
     """A Harness whose config the REAL load_config() reads off an on-disk YAML,
     so a later YAML edit plus ``harness.reload_config()`` is the operator's path.
+
+    With *runners* and a *deployed_sha*, Harness.__init__ builds its HostPool
+    over those remote hosts, as production does.
 
     Mirrors test_config_reload_integration_gate.py::_make_reload_harness (copied,
     not imported: a test file never imports another test file).
     """
     config_path = tmp_path / 'orchestrator.yaml'
-    _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=1)
+    _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=1, runners=runners)
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+    if runners:
+        # conftest.py's autouse env sets ORCH_VERIFY_RUNNERS='[]', which ranks above the YAML.
+        monkeypatch.delenv('ORCH_VERIFY_RUNNERS')
 
-    harness = Harness(load_config())
+    harness = Harness(load_config(), deployed_sha=deployed_sha)
     harness._run_store = MagicMock(spec=RunStore)
     harness._run_id = 'run-test-0001'
     harness.event_store = EventStore(tmp_path / 'events.db', 'run-test-0001')
     return harness, config_path
 
 
-_SETTLE_YIELDS = 1000
+class _Legs:
+    """Task-verify legs on one gate, each holding its turn until ``release``."""
 
+    def __init__(self, gate: AdmissionGate, policy: Callable[[], AdmissionPolicy]) -> None:
+        self._gate = gate
+        self._policy = policy
+        self._release = asyncio.Event()
+        self._tasks: list[asyncio.Task[None]] = []
+        self.entered: dict[str, asyncio.Event] = {}
 
-async def _settle(predicate: Callable[[], bool], *, label: str) -> None:
-    """Yield the event loop until *predicate* holds.
+    def start(self, *task_ids: str) -> None:
+        for task_id in task_ids:
+            self.entered[task_id] = asyncio.Event()
+            self._tasks.append(asyncio.create_task(self._leg(task_id)))
 
-    Every leg this file waits on runs on the test's own loop, so a count of
-    zero-length yields bounds the wait and no clock does: a predicate that
-    never holds fails here by *label*, whatever the host load.
-    """
-    for _ in range(_SETTLE_YIELDS):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError(f'{label}: still false after {_SETTLE_YIELDS} loop yields')
+    def holding(self, *task_ids: str) -> bool:
+        return all(self.entered[task_id].is_set() for task_id in task_ids)
+
+    async def release(self) -> None:
+        self._release.set()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def _leg(self, task_id: str) -> None:
+        request = AdmissionPlan.begin(role='task', task_id=task_id).request(
+            module='orchestrator', scope_kind=None,
+        )
+        async with self._gate.admit(request, self._policy):
+            self.entered[task_id].set()
+            await self._release.wait()
 
 
 class TestReloadReoffersQueuedTurns:
@@ -308,34 +351,51 @@ class TestReloadReoffersQueuedTurns:
     async def test_a_raised_slot_count_grants_both_queued_waiters(self, tmp_path, monkeypatch):
         harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
         gate = gate_for(Path(harness.config.verify_admission_slots_dir))
-        release = asyncio.Event()
-        entered = {task_id: asyncio.Event() for task_id in ('H', 'W1', 'W2')}
+        legs = _Legs(gate, lambda: admission_policy(harness.config))
 
-        async def leg(task_id: str) -> None:
-            request = AdmissionPlan.begin(role='task', task_id=task_id).request(
-                module='orchestrator', scope_kind=None,
-            )
-            async with gate.admit(request, lambda: admission_policy(harness.config)):
-                entered[task_id].set()
-                await release.wait()
-
-        legs = [asyncio.create_task(leg('H'))]
-        await _settle(lambda: entered['H'].is_set(), label='H holds the only slot')
-        legs += [asyncio.create_task(leg(task_id)) for task_id in ('W1', 'W2')]
+        legs.start('H')
         try:
-            await _settle(lambda: gate.snapshot().depth == 2, label='W1 and W2 queue')
+            await settle(lambda: legs.holding('H'), label='H holds the only slot')
+            legs.start('W1', 'W2')
+            await settle(lambda: gate.snapshot().depth == 2, label='W1 and W2 queue')
 
             _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=3)
             report = await harness.reload_config()
 
             assert report['applied']['verify_admission_task_slots'] == {'old': 1, 'new': 3}
-            await _settle(
-                lambda: entered['W1'].is_set() and entered['W2'].is_set(),
-                label='the reload grants W1 and W2 a turn',
-            )
-            assert not release.is_set()
+            await settle(lambda: legs.holding('W1', 'W2'), label='the reload grants W1 and W2 a turn')
             assert [h.request.task_id for h in gate.snapshot().holders] == ['H', 'W1', 'W2']
             assert gate.snapshot().depth == 0
         finally:
-            release.set()
-            await asyncio.gather(*legs, return_exceptions=True)
+            await legs.release()
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('explore:20261202T072310:1')
+    async def test_a_raised_slot_count_grants_a_remote_hosts_queued_waiter(
+        self, tmp_path, monkeypatch,
+    ):
+        harness, config_path = _make_reload_harness(
+            tmp_path, monkeypatch, runners=(_LAPTOP_RUNNER,), deployed_sha=TEST_DEPLOYED_SHA,
+        )
+        pool = harness._host_pool
+        assert pool.hosts == (_LAPTOP,)
+        gate = pool.gate(_LAPTOP)
+        legs = _Legs(gate, lambda: pool.policy(_LAPTOP, harness.config))
+
+        legs.start('H')
+        try:
+            await settle(lambda: legs.holding('H'), label='H holds the laptop slot')
+            legs.start('W')
+            await settle(lambda: gate.snapshot().depth == 1, label='W queues on the laptop')
+
+            _write_admission_yaml(
+                config_path, tmp_path / 'slots', task_slots=2, runners=(_LAPTOP_RUNNER,),
+            )
+            report = await harness.reload_config()
+
+            assert report['applied']['verify_admission_task_slots'] == {'old': 1, 'new': 2}
+            await settle(lambda: legs.holding('W'), label='the reload grants W a laptop turn')
+            assert [h.request.task_id for h in gate.snapshot().holders] == ['H', 'W']
+            assert gate.snapshot().depth == 0
+        finally:
+            await legs.release()
