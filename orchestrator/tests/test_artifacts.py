@@ -44,6 +44,7 @@ from orchestrator.artifacts import (
     _normalize_plan,
     format_issue_section,
     iteration_entry_written_by_orchestrator,
+    meta_root_for_worktree,
     plan_task_text_fp,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
@@ -2340,6 +2341,13 @@ class TestMetaRootDerivation:
         assert TaskArtifacts.meta_root_for(Path('/other/base'), 'task-42') == (
             Path('/other/base/.task-meta/task-42')
         )
+
+    def test_meta_root_for_worktree_is_the_sibling_task_meta_root(self):
+        worktree = Path('/repo/.worktrees/9175')
+        root = meta_root_for_worktree(worktree)
+        assert root == TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+        assert root == Path('/repo/.worktrees/.task-meta/9175')
+        assert root != worktree / '.task'
 
 
 class TestTaskRootFor:

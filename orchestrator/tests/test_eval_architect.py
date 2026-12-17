@@ -595,20 +595,20 @@ class TestRunArchitectEval:
         # 'plan-tools' entry launches the direct-interpreter no-uv hot path against
         # the RELOCATED .task-meta/<name>/ root (matching production
         # _inject_plan_tools_mcp), so the plan-tools server writes plan.json where
-        # the TaskArtifacts(worktree, meta_root=_meta_root_for_worktree(worktree))
+        # the TaskArtifacts(worktree, meta_root=meta_root_for_worktree(worktree))
         # readback reads it. That meta root is also its task root (task 3155):
         # the eval stays single-root, since parallel trials of one task id would
         # otherwise share one .task-meta/task-<id>.
         import sys
 
         from orchestrator.agents.roles import ARCHITECT
-        from orchestrator.workflow import _meta_root_for_worktree
+        from orchestrator.artifacts import meta_root_for_worktree
 
         _, mocks = await run_architect_eval_hermetic(
             self._cfg(), produced_plan=well_formed_plan(),
         )
 
-        expected_meta_root = _meta_root_for_worktree(Path('/fake/wt'))
+        expected_meta_root = meta_root_for_worktree(Path('/fake/wt'))
         assert str(expected_meta_root) == '/fake/.task-meta/wt'
 
         mcp_config = mocks['invoke'].call_args.kwargs.get('mcp_config')
