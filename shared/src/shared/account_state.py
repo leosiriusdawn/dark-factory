@@ -14,16 +14,20 @@ re-exports every name here until ο3 (task 9898) repoints the last importer
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from shared.config_models import UsageCapConfig
 
 __all__ = [
     'AccountPhase',
+    'AccountSnapshot',
     'AccountState',
     'IllegalTransitionError',
     'ProbeSpawnError',
@@ -270,6 +274,35 @@ class AccountState:
     def is_open(self) -> bool:
         """Neither capped, probe-in-flight nor failing authentication: selection may take it."""
         return self.phase in (AccountPhase.AVAILABLE, AccountPhase.PROBING)
+
+
+@dataclass(frozen=True)
+class AccountSnapshot:
+    """One account's state as :meth:`UsageGate.account_snapshot` read it.
+
+    A copy: later edges on the account do not change it, and its *scope_caps*
+    is a read-only mapping over copies of the account's :class:`ScopeCap`
+    records, which the gate mutates in place.
+    """
+
+    name: str
+    phase: AccountPhase
+    resets_at: datetime | None
+    near_cap: bool
+    scope_caps: Mapping[str, ScopeCap]
+
+    @classmethod
+    def of(cls, acct: AccountState) -> AccountSnapshot:
+        """The snapshot of *acct* now."""
+        return cls(
+            name=acct.name,
+            phase=acct.phase,
+            resets_at=acct.resets_at,
+            near_cap=acct.near_cap,
+            scope_caps=MappingProxyType(
+                {scope: replace(cap) for scope, cap in acct.scope_caps.items()}
+            ),
+        )
 
 
 @dataclass(frozen=True)

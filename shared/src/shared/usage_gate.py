@@ -59,7 +59,7 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.account_state import ACCOUNT_POOL_BACKENDS, is_legal_edge
+from shared.account_state import ACCOUNT_POOL_BACKENDS, AccountSnapshot, is_legal_edge
 from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
@@ -3105,6 +3105,10 @@ class UsageGate:
         """Names of every resolved account, whatever its phase, in roster
         (failover) order."""
         return tuple(acct.name for acct in self._accounts)
+
+    def account_snapshot(self) -> tuple[AccountSnapshot, ...]:
+        """Every account's state now, as frozen copies in roster (failover) order."""
+        return tuple(AccountSnapshot.of(acct) for acct in self._accounts)
 
     @property
     def active_account_name(self) -> str | None:
