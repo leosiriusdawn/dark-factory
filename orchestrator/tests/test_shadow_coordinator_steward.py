@@ -647,7 +647,7 @@ class TestLifetime:
         assert cell.state is _S.SETTLED
         assert cell.reference_kind is ReferenceKind.L0_ESCALATED
         assert len(rig.agent.invocations) == 2
-        assert rig.agent.invocations[1]['resume_session_id'] == 's1'
+        assert rig.agent.invocations[1].get('resume_session_id') == 's1'
         assert len(rig.workspace.removed) == 1
 
     async def test_aclose_removes_lingering_lineage_worktrees(self, rig):
