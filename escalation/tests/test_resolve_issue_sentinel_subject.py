@@ -240,6 +240,26 @@ class TestAnL2OverStallRecords:
         assert 'code' not in result, result
         assert bumped == ['42', '43']
 
+    async def test_an_escalate_model_restart_on_a_real_task_l2_bumps_every_member_task(
+        self, queue, fired,
+    ):
+        bumped: list[str] = []
+        server = create_server(
+            queue, harness=types.SimpleNamespace(pre_increment_routing_tier=bumped.append),
+        )
+        m5787 = seed_escalation(queue, level=1, task_id='5787')
+        m42 = _stall(queue, '42', target=True)
+        head = seed_escalation(queue, level=2, task_id='5787', members=[m5787.id, m42.id])
+
+        result = await call_resolve_issue(
+            server, escalation_id=head.id, resolution='restart it', action='restart',
+            resolution_class='actionable', escalate_model=True,
+        )
+
+        assert 'code' not in result, result
+        assert bumped == ['5787', '42']
+        assert {esc.id for esc in fired} == {head.id, m5787.id, m42.id}
+
     async def test_an_untargeted_member_refuses_the_restart_and_is_the_one_named(
         self, queue, server, fired,
     ):

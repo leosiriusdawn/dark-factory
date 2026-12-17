@@ -7090,6 +7090,27 @@ class TestResolveIssueEscalateModel:
 
         harness.pre_increment_routing_tier.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_restart_with_flag_on_an_l2_bumps_each_member_task(self, tmp_path: Path):
+        from unittest.mock import call
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness = self._harness()
+        server = create_server(queue, harness=harness)
+        first = seed_escalation(queue, level=1, task_id='t-em-1')
+        second = seed_escalation(queue, level=1, task_id='t-em-2')
+        head = seed_escalation(queue, level=2, task_id='t-em-1', members=[first.id, second.id])
+
+        result = await call_resolve_issue(
+            server, escalation_id=head.id, resolution='fixed',
+            action='restart', escalate_model=True, resolution_class='actionable',
+        )
+
+        assert 'error' not in result, f'Unexpected error: {result}'
+        assert harness.pre_increment_routing_tier.call_args_list == [
+            call('t-em-1'), call('t-em-2'),
+        ]
+
 
 # ---------------------------------------------------------------------------
 # TestEscalateBlockerLevelParam: explicit `level` argument (task 3236)
