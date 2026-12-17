@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -363,43 +363,65 @@ class EventBuffer:
         coalesce key).  ``peek_recorded`` reads it back, and
         ``cleanup_drained`` sweeps it with the drained rows.
         """
+        async with self._require_access().write() as db:
+            result = await self._push_in_unit(db, event)
+        await self._after_push(event, result)
+
+    async def push_many(self, events: Sequence[ReconciliationEvent]) -> None:
+        """Insert *events* in ONE write unit, each with the outcome ``push`` would give it.
+
+        Redelivery, folding and the recorded status apply per event, in order,
+        exactly as N ``push`` calls would.  It exists so a bulk producer (the
+        follow-up holder release, ``TaskInterceptor.hold_emit_batch``) commits
+        N events with one fsync instead of N (task 11406).
+        """
+        if not events:
+            return
+        async with self._require_access().write() as db:
+            results = [await self._push_in_unit(db, event) for event in events]
+        for event, result in zip(events, results, strict=True):
+            await self._after_push(event, result)
+
+    async def _push_in_unit(
+        self, db: aiosqlite.Connection, event: ReconciliationEvent,
+    ) -> _PushResult:
+        """Insert one event on the open write unit's connection, folding a keyed buffered event."""
         key = coalesce_key(event)
         status = _row_status(event)
-        async with self._require_access().write() as db:
-            cursor = await db.execute(
-                """INSERT INTO event_buffer
-                   (id, project_id, event_type, event_source, agent_id, timestamp, payload,
-                    status, coalesce_key)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(id) DO NOTHING""",
-                (
-                    event.id,
-                    event.project_id,
-                    event.type.value,
-                    event.source.value,
-                    event.agent_id,
-                    event.timestamp.isoformat(),
-                    json.dumps(event.payload),
-                    status.value,
-                    key,
-                ),
-            )
-            if cursor.rowcount == 0:
-                result = _PushResult(_PushOutcome.redelivered)
-            elif self.coalesce_task_events and key is not None:
-                result = await self._fold_into_oldest(db, event, key)
-            else:
-                result = _PushResult(status)
+        cursor = await db.execute(
+            """INSERT INTO event_buffer
+               (id, project_id, event_type, event_source, agent_id, timestamp, payload,
+                status, coalesce_key)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO NOTHING""",
+            (
+                event.id,
+                event.project_id,
+                event.type.value,
+                event.source.value,
+                event.agent_id,
+                event.timestamp.isoformat(),
+                json.dumps(event.payload),
+                status.value,
+                key,
+            ),
+        )
+        if cursor.rowcount == 0:
+            return _PushResult(_PushOutcome.redelivered)
+        if self.coalesce_task_events and key is not None:
+            return await self._fold_into_oldest(db, event, key)
+        return _PushResult(status)
 
+    async def _after_push(self, event: ReconciliationEvent, result: _PushResult) -> None:
+        """The committed push's burst-state update and log line."""
         if event.agent_id is not None:
             await self._update_burst_state(event.agent_id, event.timestamp)
-
-        _log_push(event, key, result)
+        _log_push(event, coalesce_key(event), result)
 
     async def _fold_into_oldest(
         self, db: aiosqlite.Connection, event: ReconciliationEvent, key: str,
     ) -> _PushResult:
-        """Fold the row ``push`` just inserted into the oldest buffered row sharing ``key``.
+        """Fold the row ``_push_in_unit`` just inserted into the oldest buffered row sharing ``key``.
 
         Runs on the open write unit's connection.  The just-inserted row is
         uncommitted, so deleting it leaves no trace any reader could see.
