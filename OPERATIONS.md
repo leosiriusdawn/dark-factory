@@ -7881,11 +7881,24 @@ check.
 - **Run it by hand.** `link_heal.py sweep [--dry-run] [--project P ...]`. The
   one-off backlog run, covering everything since triage went live, is
   `link_heal.py sweep --since 2026-10-11T00:00:00+00:00`. `--since` needs a UTC
-  offset. The write cap, `link_heal.max_actions_per_run`, drains a large
-  backlog over several nights. To drain it at once, review the latest sweep plan document that `status` lists, then run
-  `link_heal.py apply --sweep --approved-plan-sha <its sha>`. `apply --sweep`
-  is refused (exit 2) while `link_heal.writes` is off, and applies the same
-  write-time calibration gate.
+  offset. A `--dry-run` writes nothing to the store. It still ledgers its
+  examinations and stages its heals, marked dry-run only, and no unattended
+  run writes those: they are released only by an approved `apply --sweep`, or
+  by a later sweep without `--dry-run` that re-examines their link. A
+  writes-off run (`link_heal.writes: false`, no `--dry-run`) is different: its
+  heals wait for the first writing run. The write cap,
+  `link_heal.max_actions_per_run`, drains a large backlog over several nights.
+  To drain it at once, run
+  `link_heal.py status --pending-plan --sweep [--project P ...] [PATH]`. It
+  prints the plan pending now and its sha, read-only, and writes the plan
+  document to PATH when given, plus the exact
+  `link_heal.py apply --sweep --project … --approved-plan-sha <sha>` to run
+  with the same flags. `apply` drains only its `--project` scope (default
+  `link_heal.projects`, else the home project), and the nightly run drains
+  `link_heal.projects`. A run's counts name the heals it left, by project:
+  `left_out_of_scope` (pending in other projects) and `left_dry_run_only`
+  (staged only by a dry run). `apply --sweep` is refused (exit 2) while
+  `link_heal.writes` is off, and applies the same write-time calibration gate.
 - **Undo.** A report whose run applied anything names that apply run as
   `undo_run_id`, with the literal command
   `fused-memory/scripts/link_heal.py undo --run <apply run id>`. The run-report
@@ -7896,7 +7909,9 @@ check.
     `<reconciliation.data_dir>/link-heal-reports/link-heal-sweep-<date>-<run8>.{json,md}`.
     They give counts by project × decision × verdict × action, the escapes
     filed and would-escape, the window, the calibration status and the undo
-    run.
+    run. Their "Actions this run took" section counts the apply run's own
+    ledger rows by project × action × state, and names the heals the run left
+    pending outside its projects or behind a dry run.
   - One info escalation per run naming the report, or naming why the report
     could not be written (the run then exits 1): category
     `link_heal_run_report`, anchor `link-heal-run-report`, never folded.
