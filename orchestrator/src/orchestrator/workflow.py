@@ -58,7 +58,7 @@ from shared.declared_checks import declared_checks
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
-from shared.execution_path import ExecutionPath
+from shared.execution_path import EXECUTION_PATH_KEY, ExecutionPath
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
@@ -3570,35 +3570,27 @@ class TaskWorkflow:
             if _settled is not None:
                 return _settled
 
-            # ── Lever C: SIMPLE_TASK optimistic path ──────────────────
-            # Dispatch a single Sonnet agent that explores, plans (via
-            # plan-tools MCP), and implements end-to-end when the task's
-            # author declared metadata.complexity='simple' and no
-            # hard-blocker token in the description contradicts that
-            # declaration.  The priority guard and file/lock-footprint
-            # caps are intentionally absent — a simple task may be
-            # high-priority or span several files as long as the change is
-            # mechanically simple.  Falls through to the architect path when
-            # SIMPLE_TASK gives up (no plan written, no steps marked done,
-            # agent failure), except that a provider 5xx requeues instead of
-            # running the architect into the same outage (PRD decision 9).
-            # metadata.force_full_path is the hard escape that always forces
-            # the full path.
-            if self._select_execution_path().path is ExecutionPath.SIMPLE_TASK:
+            # ── Single-session paths: SIMPLE_TASK (Lever C) and LEAF_OWNER ──
+            # One agent plans and implements end to end; a give-up falls
+            # through to the architect. Precedence lives in
+            # orchestrator/src/orchestrator/execution_path.py::select_execution_path.
+            selection = self._select_execution_path()
+            self._emit_execution_path_selected(selection)
+            if selection.path is not ExecutionPath.PIPELINE:
                 self._enter_phase(WorkflowState.PLAN)
-                simple_outcome = await self._run_single_session(ExecutionPath.SIMPLE_TASK)
-                if simple_outcome is None:
-                    # SIMPLE_TASK gave up — drop the plan so the architect
+                single_session_outcome = await self._run_single_session(selection.path)
+                if single_session_outcome is None:
+                    # The session gave up — drop the plan so the architect
                     # path runs cleanly.
                     if self.artifacts is not None:
                         self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
                         self.artifacts.artifact_path('plan.lock').unlink(
                             missing_ok=True,
                         )
-                elif simple_outcome != WorkflowOutcome.PLANNED:
+                elif single_session_outcome != WorkflowOutcome.PLANNED:
                     # Any other verdict, REQUEUED included, already settled
                     # this dispatch and ends it.
-                    return simple_outcome
+                    return single_session_outcome
 
             # PLAN (skip if initial_plan was provided — eval mode, or if
             # the SIMPLE_TASK path above already populated self.plan)
@@ -7474,6 +7466,32 @@ class TaskWorkflow:
             simple_task_enabled=self.config.simple_task_enabled,
             leaf_owner_path=self.config.leaf_owner_path,
             defect_tests_mode=self.config.defect_tests.mode,
+        )
+
+    def _emit_execution_path_selected(self, selection: PathSelection) -> None:
+        """Record this dispatch's path selection (``EventType.execution_path_selected``).
+
+        ``declared_files`` is the dispatch-time ``metadata.files``, which the
+        plan-boundary heal later overwrites, so the event is the durable record
+        of the author's declared footprint for the leaf-owner trial
+        (docs/leaf-owner-trial.md).
+        """
+        if not self.event_store:
+            return
+        metadata = self.task.get('metadata')
+        if not isinstance(metadata, dict):
+            metadata = {}
+        declared = metadata.get(EXECUTION_PATH_KEY)
+        self.event_store.emit(
+            EventType.execution_path_selected,
+            task_id=self.task_id,
+            data={
+                'path': selection.path.value,
+                'reason': selection.reason.value,
+                'trial_arm': selection.trial_arm.value if selection.trial_arm is not None else None,
+                'declared_execution_path': declared.strip().lower() if isinstance(declared, str) else None,
+                'declared_files': list(metadata.get('files') or []),
+            },
         )
 
     async def _run_single_session(self, path: ExecutionPath) -> WorkflowOutcome | None:

@@ -692,13 +692,15 @@ def _wire_leaf_owner_run(
     trial_arms: TrialArms = TrialArms.OFF,
     task_id: str | None = None,
     declare: bool = True,
+    lock_grants: bool = False,
 ) -> tuple[TaskWorkflow, FakeScheduler, AgentStub, list[str], AsyncMock]:
     """Wire a real run() for a task declaring ``execution_path: leaf_owner``.
 
     The LEAF_OWNER session is recognised by its system prompt. With
     *leaf_plan_files* it completes a plan over those files with every step
     done; with None it writes nothing and gives up. Any architect that runs
-    widens into a lock conflict, as in :func:`_wire_simple_task_run`.
+    widens, and unless *lock_grants* the scheduler reports every lock request
+    as a conflict, as in :func:`_wire_simple_task_run`.
     Returns the workflow, scheduler, stub, the ordered ``order`` log of
     emitted event types and agent calls, and the verify mock.
     """
@@ -713,7 +715,7 @@ def _wire_leaf_owner_run(
     )
     config = config.model_copy(update={'leaf_owner_path': LeafOwnerPathConfig(trial_arms=trial_arms)})
     workflow, scheduler = _build_workflow(config, git_ops, assignment, stub)
-    scheduler.blast_radius_result = BlastRadiusResult(applied=False)
+    scheduler.blast_radius_result = BlastRadiusResult(applied=lock_grants)
     order: list[str] = []
     event_store = MagicMock()
     event_store.emit.side_effect = lambda event_type, *a, **kw: order.append(str(event_type))
@@ -738,7 +740,10 @@ def _wire_leaf_owner_run(
     return workflow, scheduler, stub, order, verify
 
 
-def _path_selections(event_store: MagicMock) -> list[dict]:
+def _path_selections(workflow: TaskWorkflow) -> list[dict]:
+    """The ``execution_path_selected`` payloads *workflow*'s recording event store saw."""
+    event_store = workflow.event_store
+    assert isinstance(event_store, MagicMock)
     return [
         c.kwargs['data'] for c in event_store.emit.call_args_list
         if c.args and c.args[0] == EventType.execution_path_selected
@@ -2390,7 +2395,7 @@ class TestLeafOwnerDispatch:
         self, config, git_ops, task_assignment, monkeypatch,
     ):
         workflow, _scheduler, stub, _order, verify = _wire_leaf_owner_run(
-            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=['lib.py'],
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=['lib'], lock_grants=True,
         )
 
         await workflow.run()
@@ -2411,7 +2416,7 @@ class TestLeafOwnerDispatch:
 
         assert stub.calls[0] == 'architect'
         assert 'leaf_owner' not in stub.calls
-        assert [(d['path'], d['reason'], d['trial_arm']) for d in _path_selections(workflow.event_store)] == [
+        assert [(d['path'], d['reason'], d['trial_arm']) for d in _path_selections(workflow)] == [
             ('pipeline', 'trial_control', 'pipeline'),
         ]
 
@@ -2424,7 +2429,7 @@ class TestLeafOwnerDispatch:
 
         await workflow.run()
 
-        assert _path_selections(workflow.event_store) == [{
+        assert _path_selections(workflow) == [{
             'path': 'leaf_owner', 'reason': 'declared', 'trial_arm': None,
             'declared_execution_path': 'leaf_owner',
             'declared_files': task_assignment.task['metadata']['files'],
@@ -2441,7 +2446,7 @@ class TestLeafOwnerDispatch:
         await workflow.run()
 
         assert stub.calls[0] == 'architect'
-        assert _path_selections(workflow.event_store) == [{
+        assert _path_selections(workflow) == [{
             'path': 'pipeline', 'reason': 'undeclared', 'trial_arm': None,
             'declared_execution_path': None,
             'declared_files': task_assignment.task['metadata']['files'],
