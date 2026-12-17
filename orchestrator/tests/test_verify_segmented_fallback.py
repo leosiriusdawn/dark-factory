@@ -1920,9 +1920,10 @@ class TestEachSegmentRecordsItsOwnXdist:
         )
 
         entry = self._test_entry(summary)
+        # No pyproject in this tmp tree, so the resolved mode is unknown.
         assert [seg['xdist'] for seg in entry['segments']] == [
-            {'n_flag': '8', 'auto_num_workers': None},
-            {'n_flag': '8', 'auto_num_workers': None},
+            {'n_flag': '8', 'auto_num_workers': None, 'mode': None, 'n_applied': None},
+            {'n_flag': '8', 'auto_num_workers': None, 'mode': None, 'n_applied': None},
         ]
         assert entry['load']['xdist']['n_flag'] is None, (
             'the whole chain is not one invocation, so it names no single flag'

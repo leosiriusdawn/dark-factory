@@ -232,6 +232,7 @@ from orchestrator.verify_scope_systemd import (
 )
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 from orchestrator.verify_worker_pin import pin_ini_literal_worker_count
+from orchestrator.xdist_mode import resolve_xdist_mode
 
 logger = logging.getLogger(__name__)
 
@@ -5588,7 +5589,7 @@ class CheckRun:
     # THE SHAPE, stated once and only here:
     #     {'start': {cpu_some10, cpu_some60, runqueue_ratio, loadavg1},
     #      'end':   {cpu_some10, cpu_some60, runqueue_ratio, loadavg1},
-    #      'xdist': {n_flag, auto_num_workers}}
+    #      'xdist': {n_flag, auto_num_workers, mode, n_applied}}
     # ``start``/``end`` are ``_load_sample()`` records taken around the
     # command's own execution, and ``xdist`` is ``_xdist_workers()``. A null
     # INSIDE those records means "not knowable", never "zero" — see
@@ -9127,7 +9128,7 @@ async def run_verification(
         # see as pytest, so the flag would read as absent on every merge run.
         # Resolved ONCE here rather than at the CheckRun below, where `cmd` is
         # already governed.
-        xdist = _xdist_workers(cmd, verify_env)
+        xdist = _xdist_workers(cmd, leg_env, invocation_dir=worktree)
         # Wrap the command in cpu-governed-exec.sh when role=='merge' and
         # cpu_governance is enabled + exec resolves.  Fail-open: returns cmd
         # unchanged when governance is disabled or the path is non-executable,
@@ -9294,7 +9295,9 @@ async def run_verification(
                             assert capped is not None  # None only for a None input
                         # Read at the unsegmented stamp's point, post-cap and
                         # pre-governance, for the same opaque-after-governance reason.
-                        segment_xdist[segment_label] = _xdist_workers(capped, verify_env)
+                        segment_xdist[segment_label] = _xdist_workers(
+                            capped, leg_env, invocation_dir=segment_cwd,
+                        )
                         governed = _govern_cpu_str(
                             capped, _resolve_governed_exec_path(config, worktree, role),
                         )
@@ -14377,73 +14380,69 @@ def _loadavg1_or_none(loadavg: Callable[[], tuple[float, float, float]]) -> 'flo
         return None
 
 
-def _xdist_workers(cmd: str, verify_env: 'Mapping[str, str] | None') -> dict:
-    """The xdist worker facts for *cmd*, as two independently-nullable fields.
+def _xdist_workers(
+    cmd: str,
+    env: 'Mapping[str, str] | None',
+    *,
+    invocation_dir: Path | None = None,
+) -> dict:
+    """The xdist facts for *cmd*, spawned under *env* from *invocation_dir*, each independently nullable.
 
     Ruling D17 (task 3353) asks for "the worker count actually in effect".
-    Measured, the dominant live case admits no single answer: the orchestrator
-    ``test_command`` carries no ``-n``, so the count is decided by pyproject
-    ``addopts``, which this path never reads. Reporting one resolved integer
-    would therefore mean guessing (hand back the env value with nothing asking
-    for it) or fabricating (hand back a default) — and a guessed worker count
-    inside a measurement corpus is indistinguishable from a measured one a
-    month later, which is the class of fabricated datum this stamp exists to
-    remove.
+    None of these fields is guessed: a guessed worker count inside a
+    measurement corpus is indistinguishable from a measured one a month later,
+    which is the class of fabricated datum this stamp exists to remove.
 
-    So two orthogonal facts, separately sourced:
+    - ``n_flag`` — the worker count the command's ARGV applies, AS PARSED, or
+      ``None`` when it names none (``verify_cmd.py::applied_worker_count``).
+      Read off the STRUCTURED ``base_flags``, never by regex over the string,
+      which would find the ``-n`` inside a cpu-governed ``<exec> -- /bin/bash
+      -c '...'`` payload.
+    - ``auto_num_workers`` — ``PYTEST_XDIST_AUTO_NUM_WORKERS`` as this
+      command's own subprocess will see it, or ``None`` when nothing sets it.
+    - ``mode`` (``'distributed'`` | ``'serial'``) and ``n_applied`` — what
+      pytest resolves after merging the governing ``addopts``,
+      ``PYTEST_ADDOPTS`` and argv (``xdist_mode.py::resolve_xdist_mode``,
+      reading config under *invocation_dir*). Both ``None`` wherever a source
+      cannot be read with certainty, never a fabricated ``'serial'``; so a
+      null ``n_flag`` beside a non-null ``mode`` says the config decided.
 
-    - ``n_flag`` — the worker count the command's argv APPLIES, AS PARSED, or
-      ``None`` when it names none; which count that is, in every spelling, is
-      ``verify_cmd.py::applied_worker_count``'s to decide. Read off the
-      STRUCTURED ``base_flags``, never by regex over the string: a regex would
-      find the ``-n`` inside a cpu-governed ``<exec> -- /bin/bash -c '...'``
-      payload and report it as this command's flag. A stamp that bound
-      ``-n`` alone would report ``n_flag: null`` for a module config using the
-      long spelling, which the census reads as "no flag on argv, so addopts
-      decided the count" — a wrong fact, silently, in the corpus this
-      deliverable exists to make trustworthy.
-    - ``auto_num_workers`` — ``PYTEST_XDIST_AUTO_NUM_WORKERS`` as this command's
-      own subprocess will see it, or ``None`` when nothing sets it. Resolved by
-      asking ``_target_subprocess_env`` — the SAME builder ``_run_cmd`` spawns
-      with — and NOT by reading *verify_env*, which is only the config OVERLAY
-      (``config.verify_env`` + the module's + ``DF_VERIFY_ROLE``). The child env
-      is ``os.environ`` minus the venv/``ORCH_`` scrub with that overlay applied
-      LAST, so an AMBIENT value is in effect for the command; reading the
-      overlay alone recorded ``null`` for it — "not set" about a variable that
-      was set, in the record whose whole purpose is saying what the run
-      experienced. This repo pins the key in top-level ``verify_env``, so the
-      live path agreed by luck; ``dark-factory-orchestrator.yaml`` sets it
-      ambiently at unit level too, and a targeted project that does not pin it
-      recorded a false null. Asking the builder also keeps the precedence and
-      the scrub unrestated here, so the stamp cannot drift from what the spawn
-      does.
+    Both env-derived facts read the child env from ``_target_subprocess_env``,
+    the builder ``_run_cmd`` spawns with: *env* is only the overlay, applied
+    over ``os.environ``, so an AMBIENT value is in effect for the command.
 
-      Reported independently of ``n_flag``: a reader that wants the effective
-      count joins them itself, and can see when it cannot.
+    ``n_flag`` and ``mode`` are ``None`` for every non-pytest tool and for a
+    raw-retained chain: a chain has no ONE invocation's flag to report.
 
-    ``None`` for every non-pytest tool and for a raw-retained chain — the same
-    no-op guards ``apply_pytest_numprocesses`` documents, for the same reason:
-    a chain has no ONE invocation's flag to report.
-
-    Never raises (INV-1), like ``_load_sample`` above. The env is read BEFORE
-    the parse so an unparseable command still reports the fact that WAS
-    knowable, rather than nulling both.
+    Never raises (INV-1), like ``_load_sample`` above. Each field is read in
+    turn, so a failure nulls only the fields not yet read.
     """
     n_flag: str | None = None
     auto_num_workers: str | None = None
+    mode: str | None = None
+    n_applied: str | None = None
     try:
-        auto_num_workers = _effective_auto_num_workers(verify_env)
+        child_env = _target_subprocess_env(dict(env) if env else None)
+        auto_num_workers = child_env.get(_XDIST_AUTO_WORKERS_ENV)
         parsed = parse_config_command(cmd)
         if parsed.tool is ToolKind.PYTEST and parsed.raw is None:
             n_flag = applied_worker_count(parsed.base_flags)
+        resolution = resolve_xdist_mode(parsed, _worktree_reader(invocation_dir), child_env)
+        if resolution is not None:
+            mode, n_applied = resolution.mode.value, resolution.n_applied
     except Exception:
         logger.warning(
             '_xdist_workers: could not read the worker facts off %r; '
-            'recording nulls for this command',
+            'recording nulls for the facts not yet read',
             cmd,
             exc_info=True,
         )
-    return {'n_flag': n_flag, 'auto_num_workers': auto_num_workers}
+    return {
+        'n_flag': n_flag,
+        'auto_num_workers': auto_num_workers,
+        'mode': mode,
+        'n_applied': n_applied,
+    }
 
 
 def _psi_cpu_some10_or_none() -> float | None:
