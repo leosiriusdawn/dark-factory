@@ -67,7 +67,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, TypeGuard
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.branch_names import (
+    bare_queued_branch_id,
+    canonical_queued_branch_name,
+    resolve_queued_ref,
+)
 from shared.git_async import run_git
 from shared.merge_subject import (
     MergeSubject,
@@ -10733,40 +10737,23 @@ class GitOps:
         )
 
     async def resolve_queued_branch_ref(self, branch: str) -> str | None:
-        """Resolve a caller-submitted *branch* to its canonical full ref, or None.
+        """Resolve a caller-submitted *branch* to its real full ref, or None.
 
-        Accepts three input shapes and resolves them deterministically:
-
-        1. **Bare task id** (e.g. ``'4778'``) — the common case.  The prefixed
-           form ``{branch_prefix}{branch}`` (``'task/4778'``) is tried first;
-           if it resolves, it is returned.  This preserves the bare-id contract
-           and wins the tie-break when both forms happen to exist.
-
-        2. **Already-prefixed** (e.g. ``'task/4778'``) — submitted by automated
-           callers (auto-unblock, steward) that supply the full branch name.
-           Rule 1 tries ``'task/task/4778'`` (absent), then rule 2 tries
-           ``'task/4778'`` directly and returns it.
-
-        3. **Full non-task name** (e.g. ``'cost-min-prd'``, ``'feature/x'``) —
-           rule 1 tries ``'task/cost-min-prd'`` (absent), rule 2 tries
-           ``'cost-min-prd'`` and returns it.
-
-        4. **Neither form resolves** → returns ``None`` (genuine misroute;
-           caller emits ``unknown_branch``).
-
-        **Tie-break**: when both ``{branch_prefix}{branch}`` and ``branch`` exist
-        as live refs, rule 1 wins and the prefixed form is returned.  The
-        orchestrator-owned ``task/*`` namespace is authoritative.
+        Probes the candidates of
+        ``shared/src/shared/branch_names.py::queued_branch_ref_candidates`` in
+        order — the canonical prefixed name (``'4778'`` and ``'task/4778'``
+        both probe ``'task/4778'``), then the name as-is when it differs (a
+        full non-task name such as ``'cost-min-prd'`` or ``'docs/x'``) — and
+        returns the first that resolves.  The prefixed form wins a tie: the
+        orchestrator-owned ``task/*`` namespace is authoritative.  ``None``
+        means no candidate resolved (a genuine misroute; the caller emits
+        ``unknown_branch``).
 
         Built on :meth:`resolve_branch_sha` which constrains resolution to
         ``refs/heads/*``, preventing ambiguity against tags or remote refs.
         """
-        prefixed = f'{self.config.branch_prefix}{branch}'
-        if await self.resolve_branch_sha(prefixed) is not None:
-            return prefixed
-        if await self.resolve_branch_sha(branch) is not None:
-            return branch
-        return None
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return found.ref if found.sha is not None else None
 
     async def find_merge_marker(
         self, branch: str, *, gate_on_existing_ref: bool = True,

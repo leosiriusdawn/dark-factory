@@ -1021,9 +1021,8 @@ class TestResolveQueuedBranchRef:
         """Already-prefixed input 'task/X' resolves to 'task/X'.
 
         create_worktree('rqbr-pre') creates refs/heads/task/rqbr-pre.
-        When branch='task/rqbr-pre':
-          rule 1: try prefix+'task/rqbr-pre' = 'task/task/rqbr-pre' → absent.
-          rule 2: try 'task/rqbr-pre' as-is → present → return 'task/rqbr-pre'.
+        'task/rqbr-pre' is already canonical, so it is the one candidate
+        probed (no 'task/task/rqbr-pre' probe) → present → 'task/rqbr-pre'.
         """
         await git_ops.create_worktree('rqbr-pre')
         result = await git_ops.resolve_queued_branch_ref('task/rqbr-pre')
