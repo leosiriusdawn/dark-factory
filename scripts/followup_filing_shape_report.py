@@ -79,6 +79,17 @@ SERIES, each gated by the producer named in brackets:
     landing and per bundle landing, beside the baseline.
   S5 counted landings that landed files, read from git; this counts
   merge_finalized done, which is S4's landing rule.
+- HELD POPULATION [ε]: a HOLDER is a task carrying metadata.followup_holder.
+  HELD NOW is the tasks whose status is in shared.task_statuses.ACTIVE and that
+  carry a dependency edge onto a holder; the edge is the authority (PRD §10
+  one-fact-one-home), so a hold record with no edge is history, never held now.
+  Its pending subset is the dashboard burndown's held series. Figures: held now
+  and its pending subset, today, beside the §2 backfill baseline; NEWLY HELD,
+  the metadata.followup_hold records (shared.followup_hold_records.FollowupHold)
+  whose held_at is in the window; undecodable hold records, all time.
+- PROMOTIONS BY CAUSE [ζ]: the decodable hold records' promoted.by, in
+  shared.followup_hold_records.PromotionCause order with every cause listed,
+  all time and with promoted.at in the window.
 
 BASELINES (BASELINES below, one row per baselined project; any other project
 prints "no baseline"):
@@ -112,8 +123,14 @@ from pathlib import Path
 from types import MappingProxyType
 
 import _checkout as _checkout
+from pydantic import ValidationError
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
-from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HOLDER_METADATA_KEY
+from shared.followup_hold_records import (
+    FOLLOWUP_HOLD_METADATA_KEY,
+    FOLLOWUP_HOLDER_METADATA_KEY,
+    FollowupHold,
+    PromotionCause,
+)
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupBundleInvalid, read_items
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
@@ -127,6 +144,7 @@ from shared.run_events import EventType
 from shared.runs_read.events import EventRow, events_of_types
 from shared.runs_read.query import Absent, Read, Unreadable, read_runs_db
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import ACTIVE, TaskStatus
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
 _PROG = 'followup_filing_shape_report'
@@ -648,6 +666,78 @@ def measure_landings(project: Project, window: Window) -> LandingFigures:
 
 
 @dataclass(frozen=True)
+class HeldFigures:
+    held_now: int
+    held_now_pending: int
+    baseline_backfill_held: int | None
+    newly_held: int
+    undecodable: int
+
+    def markdown(self) -> list[str]:
+        baseline = self.baseline_backfill_held if self.baseline_backfill_held is not None else 'no baseline'
+        return markdown_table(
+            ('held now', 'of which pending', '§2 backfill baseline', 'newly held in window',
+             'undecodable hold records (all time)'),
+            [(self.held_now, self.held_now_pending, baseline, self.newly_held, self.undecodable)],
+        )
+
+
+@dataclass(frozen=True)
+class PromotionFigures:
+    all_time: dict[str, int]
+    in_window: dict[str, int]
+
+    def markdown(self) -> list[str]:
+        return markdown_table(
+            ('cause', 'all time', 'in window'),
+            [(cause, count, self.in_window[cause]) for cause, count in self.all_time.items()],
+        )
+
+
+def read_holds(project: Project) -> tuple[list[FollowupHold], int]:
+    """The decodable metadata.followup_hold records, and how many do not decode."""
+    holds: list[FollowupHold] = []
+    undecodable = 0
+    for _task, value in project.metadata_of(FOLLOWUP_HOLD_METADATA_KEY):
+        try:
+            holds.append(FollowupHold.model_validate(value))
+        except ValidationError:
+            undecodable += 1
+    return holds, undecodable
+
+
+def measure_held(project: Project, window: Window) -> HeldFigures:
+    """HELD POPULATION in the module docstring."""
+    holders = {task.task_id for task, _value in project.metadata_of(FOLLOWUP_HOLDER_METADATA_KEY)}
+    held = {
+        task_id for task_id, depends_on in project.edges
+        if depends_on in holders and task_id in project.tasks and project.tasks[task_id].status in ACTIVE
+    }
+    holds, undecodable = read_holds(project)
+    baseline = BASELINES.get(project.project_id)
+    return HeldFigures(
+        held_now=len(held),
+        held_now_pending=sum(1 for task_id in held if project.tasks[task_id].status == TaskStatus.PENDING),
+        baseline_backfill_held=baseline.backfill_held if baseline is not None else None,
+        newly_held=sum(1 for hold in holds if window.holds(_parse_time(hold.held_at))),
+        undecodable=undecodable,
+    )
+
+
+def measure_promotions(project: Project, window: Window) -> PromotionFigures:
+    """PROMOTIONS BY CAUSE in the module docstring."""
+    holds, _undecodable = read_holds(project)
+    promoted = [hold.promoted for hold in holds if hold.promoted is not None]
+    return PromotionFigures(
+        all_time={cause.value: sum(1 for record in promoted if record.by is cause) for cause in PromotionCause},
+        in_window={
+            cause.value: sum(1 for record in promoted if record.by is cause and window.holds(_parse_time(record.at)))
+            for cause in PromotionCause
+        },
+    )
+
+
+@dataclass(frozen=True)
 class Placeholder:
     """A series whose figures are not wired yet."""
 
@@ -655,7 +745,7 @@ class Placeholder:
         return ['(figures not yet measured)']
 
 
-Figures = BundleFigures | LandingFigures | Placeholder
+Figures = BundleFigures | LandingFigures | HeldFigures | PromotionFigures | Placeholder
 
 
 @dataclass(frozen=True)
@@ -685,8 +775,8 @@ def _placeholder(_project: Project, _window: Window) -> Figures:
 SERIES: Mapping[str, SeriesSpec] = {
     'bundles': SeriesSpec('Bundles filed', Producer.FOLLOWUP_ITEMS, measure_bundles),
     'landings': SeriesSpec('Landings and verifies', Producer.MERGE_FINALIZED_EVENTS, measure_landings),
-    'held': SeriesSpec('Held population', Producer.FOLLOWUP_HOLD_RECORDS, _placeholder),
-    'promotions': SeriesSpec('Promotions by cause', Producer.FOLLOWUP_HOLD_PROMOTIONS, _placeholder),
+    'held': SeriesSpec('Held population', Producer.FOLLOWUP_HOLD_RECORDS, measure_held),
+    'promotions': SeriesSpec('Promotions by cause', Producer.FOLLOWUP_HOLD_PROMOTIONS, measure_promotions),
     'confusion': SeriesSpec(
         'Declared-scope confusion table', Producer.DECLARED_SCOPE_OUTCOME_EVENTS, _placeholder,
     ),
