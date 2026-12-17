@@ -54,7 +54,9 @@ section, and with the docs half untested nothing would catch the drift.
 
 from __future__ import annotations
 
+import pytest
 from _roles_helpers import tool_is_granted
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from orchestrator.agents.roles import (
     _MEMORY_INSTRUCTIONS,
@@ -76,6 +78,17 @@ _IN_PLACE_UPDATE_TOOL = 'mcp__fused-memory__update_memory'
 # `test_plan_authoring_roles_carry_the_rule` below is the derived counterpart
 # that a future PLAN-AUTHORING role cannot escape.
 _MEMORY_INSTRUCTION_ROLES = (ARCHITECT, IMPLEMENTER, DEBUGGER, DEEP_REVIEWER, SIMPLE_TASK)
+
+# Wire tokens of the curator-sitting filing shape (task 7942): the two metadata
+# pairs the submit boundary converts into a human-curation gate -- the same
+# spellings tests/test_task_creation_migration.py::_ROUTING_RUBRIC_TOKENS checks
+# in the routing rubric -- plus submit_task's `dependencies` parameter, which
+# names a trigger other than the follow-up's `spawned_from` task.
+_CURATION_GATE_FILING_TOKENS = (
+    '"execution_class": "decision"',
+    f'"{HUMAN_CURATOR_GATE_KEY}": true',
+    '`dependencies`',
+)
 
 
 def test_memory_instructions_splice_the_amend_routing_rule() -> None:
@@ -140,6 +153,19 @@ def test_plan_authoring_roles_carry_the_rule() -> None:
         f'system_prompt: {offenders}. A role that can write a plan step must '
         'carry the rule saying which steps it may not write -- splice '
         '_MEMORY_INSTRUCTIONS (or MEMORY_AMEND_ROUTING_RULE directly) into it.'
+    )
+
+
+@pytest.mark.parametrize('token', _CURATION_GATE_FILING_TOKENS)
+def test_rule_names_the_curation_gate_filing_shape(token: str) -> None:
+    """The rule names the shape a curator-sitting follow-up is filed in."""
+    assert token in MEMORY_AMEND_ROUTING_RULE, (
+        f'MEMORY_AMEND_ROUTING_RULE does not name {token!r}. The rule tells '
+        'agents to file a follow-up task for a curator sitting, so it must '
+        'name the shape the submit boundary turns into a gate the L2 watcher '
+        'curates. Without it the follow-up lands task_kind=\'normal\' and '
+        'reaches an architect, which cannot perform the amendment (reify '
+        'task 11258).'
     )
 
 
