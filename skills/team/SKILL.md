@@ -1,6 +1,6 @@
 ---
 name: team
-description: "Run /team [--fable] [task] or an explicit request to fan work out to agents. Choose a model and reasoning effort for each assignment across available providers, dispatch via native agents or T3 Code, then integrate and verify. Use for parallel subagents, mixed-model teams and independent review panels. Leave specialised surveys to /hotspot-survey, fresh-context task execution to /do and factory operation to /orchestrate."
+description: "Lead a team of agents, choosing models and reasoning effort across providers and dispatching through native tools or T3 Code. Use for /team [--fable] [task], 'use an agent team', 'fan this out to agents', 'parallelise this with subagents', 'run this as a team and use cheap models where you can', or requests for a mixed-model review panel. Leave specialised surveys to /hotspot-survey, fresh-context task execution to /do and factory operation to /orchestrate."
 ---
 
 # /team
@@ -52,10 +52,12 @@ different names or options.
 
 ## 2. Build the roster
 
-Post the roster before launch, with a brief reason for each choice and a
-cost or time estimate where supportable. Wait for confirmation for a large
-run (roughly ten seats or a million tokens) or an unresolved proposal.
-Otherwise proceed.
+Post the roster before launch with a brief reason for each choice. Estimate
+usage from comparable runs where possible. As a rough historical guide,
+a Sonnet seat at medium to high effort used 50–150k tokens in 5–20 minutes.
+Mark unknown estimates and avoid extrapolating across providers. Wait for
+confirmation for a large run (roughly ten seats or a million tokens) or an
+unresolved proposal. Otherwise proceed.
 
 | Seat and assignment | Deliverable | Provider and model | Effort | Tool | Isolation | After |
 |---|---|---|---|---|---|---|
@@ -69,33 +71,35 @@ result **After lead** and dispatch it separately once that result exists.
 
 Consider the whole available pool, including Google Gemini, OpenAI GPT,
 Anthropic Claude and other eligible models. Choose explicitly per seat.
-Use task-specific evidence, required tools, input formats, context size,
-latency, budget and the cost of a plausible mistake. When several models
-fit, use the least costly reliable one for repeatable work. For independent
-judgments, different model families can expose different blind spots.
-There is no quota by provider.
+Filter by required tools, input formats and context size. Use the user's
+budget and quota guidance, project evaluations, comparable seat outcomes
+and native model descriptions to judge fit. Use known prices and remaining
+capacity to break ties for repeatable work. If these are unknown, say so.
+Try an unfamiliar model on a small, checkable slice before relying on it
+for unchecked work. Give consequential judgments to proven models. Different
+families can expose different blind spots in independent reviews.
+
+These are starting points when available. Local evidence takes precedence.
 
 | Work | What earns the seat |
 |---|---|
-| Inventory, extraction, scripted checks | A fast, economical model with the required tools. Give it a settled rule and check the output cheaply. |
-| A bounded fix, tests, first-pass review | A model proven at the relevant language and tool use. Supply acceptance criteria and a real verification command. |
-| Root cause, design, reconciling conflicting evidence | Strong reasoning over all the relevant inputs. Separate bulk collection so this seat spends its time on judgment. |
-| Adversarial review | A fresh context with the original requirements and the actual result. Ask for a counterexample and evidence of impact. Keep independent reviewers blind to one another's verdicts. |
+| Inventory, extraction, scripted checks | Use a fast model such as Haiku or GPT Luna. Give it a settled rule and check the output cheaply. |
+| A bounded fix, tests, first-pass review | Consider Sonnet or GPT Sol for routine engineering. Supply acceptance criteria and a real verification command. |
+| Root cause, design, reconciling conflicting evidence | Consider Opus or GPT Astra. Separate bulk collection so this seat spends its time on judgment. |
+| Adversarial review | Give a fresh reviewer such as Gemini Neon the original requirements and the actual result. Ask for a counterexample and evidence of impact. Keep independent reviewers blind to one another's verdicts. |
 
-For example, a code migration could use a fast GPT Sol seat to inventory
-callers, a Sonnet seat to implement a bounded change and Gemini Neon to
-challenge the integrated result, if those models and tools fit. For an
-investigation, pipeline a skeptic after each finding, then give conflicting
+For an investigation, pipeline a skeptic after each finding, then give conflicting
 claims to a strong synthesis seat. Check the search for counterexamples if
 nothing was refuted. For an open question, spend reasoning on framing and
 the final decision, with cheaper evidence gathering between them.
 
 ### Fable — who may route to it
 
-Consider Fable where it is likely to be the best fit, including high-stakes
-framing, difficult design, conflicting syntheses and problems that defeated
-another strong model. Avoid paying for it on routine checks or by accident
-through inheritance.
+Consider Fable where it is likely to be the best fit. Two named cases are
+synthesis of conflicting complex reports and adversarial review of that
+synthesis. Also consider it for high-stakes framing, difficult design and
+problems that defeated another strong model. Avoid paying for it on routine
+checks or by accident through inheritance.
 
 A Fable lead may choose it directly. **Every other lead**, including a
 non-Claude lead, needs `--fable`, explicit direction in the conversation
@@ -132,10 +136,11 @@ Assume a fresh context. Give each seat the following in its own brief.
    counting, exclusion, population and normalisation rules.
 4. Bound allowed edits, tools and side effects. Keep review seats read-only.
    Require the seat to return questions and blockers to you and stop there.
-   No further delegation, scheduling or contacting the user. Carry over the
-   restrictions from the [seat definitions](agents/team-medium.md) when
-   the host doesn't load them. State them in the brief if the host lacks
-   tool controls. A prompt alone cannot enforce a tool boundary.
+   Reserve agent management, skills and workflows, scheduling, and
+   user-facing reports for the lead. For hosts without Claude's
+   [seat definitions](agents/team-medium.md), apply equivalent restrictions
+   including the excluded servers through available tool controls. State
+   remaining limits in the brief and flag any that cannot be enforced.
 5. Name the verification to perform and the evidence to return.
 
 Launch ready seats concurrently within host limits. Share a checkout for
@@ -160,8 +165,9 @@ Follow the host's native versus delegated routing rules for **each** seat.
 For `delegate_task`, put the complete brief in `task`, without secrets.
 Choose a suitable `role`. Set `target.providerInstanceId` and `target.model`
 to the selected IDs and put model settings in `target.options`. Omitted
-fields can inherit the lead's settings. Use `options: {}` to clear inherited
-options for a deliberate provider default. Stay within the lead's permissions.
+fields can inherit the lead's settings. Check for unintended premium
+options. Use `options: {}` to clear inherited options for a deliberate
+provider default. Stay within the lead's permissions.
 
 Illustrative `target` objects, **only if confirmed by the live catalogue**.
 The option spelling belongs to the selected model.
@@ -196,12 +202,18 @@ Outside T3, use the available native facilities within their advertised
 limits. If a model or control is unavailable, report the gap. Never
 substitute a CLI or a new session for a failed delegation.
 
+In standalone Claude Code, the user's `/team` invocation opts into team
+orchestration. Where the host permits, prefer Workflow for large or
+pipelined Claude teams that benefit from schemas and a resumable journal.
+Use Agent for small or adaptive teams and when Workflow is unavailable.
+In T3, the dispatch rules above take precedence.
+
 - On Claude Code's Agent tool, pass `model` and select the installed
   `subagent_type` for effort (`team-low`, `team-medium`, `team-high`,
   `team-xhigh`, `team-max`). The definitions in `agents/team-<effort>.md`
   carry effort and tool denies. Built-in types and forks lack those
   definitions. Use foreground agents in T3.
-- For an explicitly requested Claude Workflow, load `workflow-authoring`
+- For Claude Workflow, load `workflow-authoring`
   for the script API. Give each `agent()` a phase title and output schema.
   Derive its route from a single effort value as in
   `` const seat = (effort, model) => ({ effort, model, agentType: `team-${effort}` }) ``.
