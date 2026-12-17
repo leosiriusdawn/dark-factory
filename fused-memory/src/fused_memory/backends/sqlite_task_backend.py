@@ -44,6 +44,7 @@ from shared.defects import (
 )
 from shared.dependency_cycle import cycle_closed_by_edge
 from shared.elision import elide_at_word
+from shared.legacy_cancel_reason import LegacyRestampRefusal, plan_legacy_stamp
 from shared.project_id import normalize_project_id
 from shared.project_layout import tasks_db
 from shared.sqlite_column_migration import add_column_if_missing
@@ -89,6 +90,7 @@ from fused_memory.backends.task_backend_errors import (
     DependencyCycle,
     DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
+    LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
@@ -4137,6 +4139,73 @@ class SqliteTaskBackend:
             'message': f'Stamped audit metadata for task {task_id}',
         }
 
+    async def stamp_legacy_cancel_reason(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        stamped_by: str | None,
+        stamped_at: datetime,
+        tag: str | None = None,
+    ) -> dict:
+        """Privileged, non-protocol restamp of a pre-gate cancelled row's legacy cancel_reason.
+
+        update_task's floor (:func:`_assert_status_owned_keys_unchanged`) refuses any
+        add, alteration or removal of ``metadata.cancel_reason``, so the migration
+        (scripts/migrate_cancel_reasons.py) stamps through this seam instead. It
+        computes the record server-side (shared.legacy_cancel_reason.plan_legacy_stamp),
+        so no caller chooses its contents, and judges the row in the same write unit
+        as the write: a row that is not cancelled, or whose metadata does not read,
+        raises :class:`LegacyCancelReasonRefusedError`; a row already holding a record
+        is answered ``stamped: False`` and nothing is written. Otherwise it merges the
+        legacy record and any free text moved aside.
+
+        Deliberately NOT declared on :class:`TaskBackendProtocol`, like
+        :meth:`stamp_audit_metadata`: reachable only from :class:`TaskInterceptor`.
+        """
+        await self.ensure_connected()
+        tag = tag or DEFAULT_TAG
+        tid = _parse_task_id(task_id)
+        async with self._write_unit(project_root) as conn:
+            cursor = await conn.execute(
+                'SELECT status, metadata FROM tasks WHERE tag = ? AND id = ?',
+                (tag, tid),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise TaskmasterError(
+                    'TASKMASTER_TOOL_ERROR',
+                    f'No tasks found for ID(s): {task_id}',
+                )
+            if row['status'] != TaskStatus.CANCELLED:
+                raise LegacyCancelReasonRefusedError(
+                    task_id, LegacyRestampRefusal.NOT_CANCELLED, row['status'],
+                )
+            stored = coerce_task_metadata(row['metadata'])
+            if stored is None:
+                raise LegacyCancelReasonRefusedError(
+                    task_id, LegacyRestampRefusal.METADATA_UNREADABLE, row['status'],
+                )
+            stamp = plan_legacy_stamp(stored)
+            if stamp is None:
+                return {'id': task_id, 'stamped': False, 'cancel_reason': stored[CANCEL_REASON_KEY]}
+            fields = stamp.fields(stamped_at=stamped_at, stamped_by=stamped_by)
+            new_metadata = _merge_metadata(
+                row['metadata'], json.dumps(fields),
+                mode='merge',
+                project_root=project_root, tag=tag, task_id=tid,
+            )
+            await conn.execute(
+                'UPDATE tasks SET metadata = ?, updated_at = ? WHERE tag = ? AND id = ?',
+                (new_metadata, task_timestamp_now(), tag, tid),
+            )
+        return {
+            'id': task_id,
+            'stamped': True,
+            'cancel_reason': fields[CANCEL_REASON_KEY],
+            'moved': dict(stamp.moved),
+        }
+
     async def rewrite_audit_trail(
         self,
         task_id: str,
@@ -4968,7 +5037,10 @@ def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:
     return json.dumps({k: v for k, v in blob.items() if k not in keys})
 
 
-_STATUS_OWNED_REFUSALS: Mapping[str, Callable[[str | None], TaskmasterError]] = MappingProxyType(
+StatusOwnedRefusal = DeferralWriteAuthorityError | CancelReasonWriteAuthorityError
+"""A status-owned key's refusal; each carries ``to_error_dict`` for the wire."""
+
+_STATUS_OWNED_REFUSALS: Mapping[str, Callable[[str | None], StatusOwnedRefusal]] = MappingProxyType(
     {
         'deferral': DeferralWriteAuthorityError,
         CANCEL_REASON_KEY: CancelReasonWriteAuthorityError,
@@ -5014,7 +5086,7 @@ def _assert_status_owned_keys_unchanged(
             raise refusal(task_id)
 
 
-def status_owned_creation_refusal(incoming: Mapping[str, Any] | None) -> TaskmasterError | None:
+def status_owned_creation_refusal(incoming: Mapping[str, Any] | None) -> StatusOwnedRefusal | None:
     """The refusal of a new task whose metadata carries a status-owned key, or None.
 
     A task is born without any :data:`_STATUS_OWNED_REFUSALS` key: only a later

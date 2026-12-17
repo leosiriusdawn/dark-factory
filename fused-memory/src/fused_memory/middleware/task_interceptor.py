@@ -68,6 +68,7 @@ from fused_memory.backends.task_backend_errors import (
     DuplicateCandidateKeyError,
     FollowupItemsRefusedError,
     LeakedEnvelopeMarkupError,
+    LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     StatusWriteAuthorityError,
 )
@@ -2980,6 +2981,39 @@ class TaskInterceptor:
         return await tm.set_task_claimant(
             task_id=task_id, project_root=project_root, tag=tag, **claimant_kwargs,
         )
+
+    async def stamp_legacy_cancel_reason(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        agent_id: str | None,
+        tag: str | None = None,
+    ) -> dict:
+        """Stamp a legacy cancel_reason on a pre-gate cancelled row: the migration's seam.
+
+        Thin delegate to the backend's privileged ``stamp_legacy_cancel_reason``
+        (task 14074), journalled, under the project write lock so it orders with
+        set_task_status's read-plan-write: a reopen read before the stamp cannot
+        leave a live row holding a legacy record. No backlog gate and no event:
+        the row's status does not change. A refusal returns its error dict.
+        """
+        tm = await self._ensure_taskmaster()
+        async with self._write_lock(resolve_project_id(project_root)):
+            try:
+                result = await self._journal_around(
+                    'stamp_legacy_cancel_reason',
+                    project_root,
+                    {'task_id': task_id},
+                    tm.stamp_legacy_cancel_reason(  # type: ignore[attr-defined]
+                        task_id, project_root,
+                        stamped_by=agent_id, stamped_at=datetime.now(UTC), tag=tag,
+                    ),
+                    agent_id=agent_id,
+                )
+            except LegacyCancelReasonRefusedError as e:
+                return e.to_error_dict()
+        return {'success': True, **result}
 
     # ── Curator helpers ────────────────────────────────────────────────
 

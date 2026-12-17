@@ -23,6 +23,7 @@ from shared.followup_items import (
     MAX_FOLLOWUP_ITEMS,
     FollowupBundleInvalid,
 )
+from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.task_deferral import DeferralRefusalCode
 
 TASKMASTER_TOOL_ERROR: str = 'TASKMASTER_TOOL_ERROR'
@@ -358,6 +359,39 @@ class CancelReasonWriteAuthorityError(TaskmasterError):
         }
 
 
+_LEGACY_CANCEL_REASON_REFUSED_HINT = (
+    'Nothing was written: stamp_legacy_cancel_reason stamps a legacy record only on a '
+    'cancelled row with readable metadata and no reason record. See docs/task-authoring.md §9.'
+)
+
+
+class LegacyCancelReasonRefusedError(TaskmasterError):
+    """Raised when the legacy cancel_reason restamp seam refuses a row.
+
+    ``reason`` names why; ``status`` is the row's status when it is not cancelled. Call
+    :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
+    """
+
+    ERROR: ClassVar[str] = 'legacy_cancel_reason_refused'
+
+    def __init__(self, task_id: str, reason: LegacyRestampRefusal, status: str | None = None) -> None:
+        self.task_id = task_id
+        self.reason = reason
+        self.status = status
+        super().__init__('TASKMASTER_TOOL_ERROR', f'{self.ERROR} {reason.value}: task {task_id}')
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            'success': False,
+            'error': self.ERROR,
+            'error_type': type(self).__name__,
+            'task_id': self.task_id,
+            'reason_code': self.reason.value,
+            'status': self.status,
+            'hint': _LEGACY_CANCEL_REASON_REFUSED_HINT,
+        }
+
+
 _DECLARED_SCOPE_WRITE_AUTHORITY_HINT = (
     'metadata.declared_scope is machine-stamped once, at filing, by submit_task; '
     'submit_task and update_task may not add, alter or remove it. An unchanged echo of '
@@ -675,6 +709,7 @@ __all__ = [
     'DefectRecordsWriteAuthorityError',
     'DeferralWriteAuthorityError',
     'CancelReasonWriteAuthorityError',
+    'LegacyCancelReasonRefusedError',
     'DeclaredScopeWriteAuthorityError',
     'FollowupItemsRefusedError',
     'DependencyCycle',

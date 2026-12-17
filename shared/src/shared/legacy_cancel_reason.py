@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Final
 
 from shared.cancel_dispositions import (
@@ -24,7 +25,7 @@ from shared.cancel_dispositions import (
     reason_record_to_json,
 )
 
-__all__ = ['LEGACY_REASON_KEYS', 'LegacyStamp', 'plan_legacy_stamp']
+__all__ = ['LEGACY_REASON_KEYS', 'LegacyRestampRefusal', 'LegacyStamp', 'plan_legacy_stamp']
 
 LEGACY_REASON_KEYS: Final = frozenset({
     PRESERVED_TEXT_KEY,
@@ -53,6 +54,13 @@ LEGACY_REASON_KEYS: Final = frozenset({
     'x_cancel_ruling',
     'duplicate_note',
 })
+
+
+class LegacyRestampRefusal(StrEnum):
+    """Why the restamp seam refuses a row: it stamps only a cancelled row whose metadata reads."""
+
+    NOT_CANCELLED = 'not_cancelled'
+    METADATA_UNREADABLE = 'metadata_unreadable'
 
 
 @dataclass(frozen=True)
