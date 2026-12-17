@@ -60,6 +60,7 @@ _GATE_AND_ABOVE = ('shared.usage_gate', 'shared.cli_invoke')
 LEAF_FORBIDDEN: dict[str, tuple[str, ...]] = {
     'shared.account_state': (*_GATE_AND_ABOVE, 'shared.account_probe', 'shared.scope_caps'),
     'shared.account_probe': (*_GATE_AND_ABOVE, 'shared.scope_caps'),
+    'shared.scope_caps': (*_GATE_AND_ABOVE, 'shared.account_probe'),
 }
 
 
