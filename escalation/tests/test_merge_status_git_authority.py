@@ -1596,6 +1596,41 @@ class TestMergeStatusGitAuthorityIntegration:
         assert result.get('state') == 'no_record', f'got: {result}'
         assert result.get('reason') == MergeReason.landing_unattributable, f'got: {result}'
 
+    @pytest.mark.usefixtures('fresh_landing_tally')
+    @pytest.mark.parametrize('delete_ref', [False, True], ids=['retained', 'deleted'])
+    async def test_a_landed_prd_branch_answers_done_by_branch(
+        self, tmp_path: Path, delete_ref: bool,
+    ) -> None:
+        """A branch outside ``task/`` is probed by its own name (task 7657).
+
+        ``prd/foo`` merged ``--no-ff`` leaves ``Merge prd/foo into main``;
+        before the key was resolved against the live refs, the tier probed
+        ``task/prd/foo`` and answered ``never_submitted``.
+        """
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        landing_git(repo, 'checkout', '-b', 'prd/foo')
+        (repo / 'prd.md').write_text('the prd\n')
+        landing_git(repo, 'add', 'prd.md')
+        landing_git(repo, 'commit', '-m', 'docs: add the prd')
+        landing_git(repo, 'checkout', 'main')
+        landing_git(repo, 'merge', '--no-ff', '-m', 'Merge prd/foo into main', 'prd/foo')
+        merge_sha = landing_git(repo, 'rev-parse', 'main')
+        if delete_ref:
+            landing_git(repo, 'branch', '-D', 'prd/foo')
+        config = _make_config(repo)
+        server = create_server(
+            EscalationQueue(tmp_path / 'esc'),
+            harness=_stub_harness(GitOps(config.git, repo)), orch_config=config,
+        )
+
+        result = await call_merge_status(server, branch='prd/foo')
+
+        assert result.get('state') == 'done', f'got: {result}'
+        assert result.get('kind') == 'found_on_main', f'got: {result}'
+        assert result.get('source') == 'git', f'got: {result}'
+        assert result.get('merge_sha') == merge_sha, f'got: {result}'
+
 
 # ---------------------------------------------------------------------------
 # merge_request's use of the extracted tier (task 4887 / PRD label ζ)
