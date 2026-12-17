@@ -957,6 +957,30 @@ class TestValidateReportTierBGate:
         report = _report(_disposition(A_MERGE), _in_effect_harm(A_MEMORY), _disposition(B_RESOLVE))
         assert _violations_naming(arc.validate_report(report, _small_population()), 'tier_b_triggered')
 
+    def test_a_trigger_declared_false_does_not_close_a_derived_tier_b(self) -> None:
+        """The scope follows the derived trigger: declaring False cannot skip the reduced Tier B."""
+        report = _report(_disposition(A_MERGE), _in_effect_harm(A_MEMORY), tier_b_triggered=False)
+        violations = arc.validate_report(report, _small_population())
+        assert _violations_naming(violations, 'tier_b_triggered')
+        assert _violations_naming(_violations_naming(violations, B_RESOLVE), 'never dispositioned')
+
+    def test_a_trigger_declared_true_does_not_open_an_underived_tier_b(self) -> None:
+        """The scope follows the derived trigger: declaring True cannot admit a Tier B disposition."""
+        report = _report(
+            _disposition(A_MERGE), _disposition(A_MEMORY), _disposition(B_RESOLVE), tier_b_triggered=True
+        )
+        violations = arc.validate_report(report, _small_population())
+        assert _violations_naming(_violations_naming(violations, B_RESOLVE), 'outside the approved scope')
+
+    def test_a_tier_b_harm_cannot_fire_its_own_tier(self) -> None:
+        """Only a Tier A harm in effect derives the trigger; a harmful in-effect Tier B entry does not."""
+        report = _report(
+            _disposition(A_MERGE), _disposition(A_MEMORY), _in_effect_harm(B_RESOLVE), tier_b_triggered=True
+        )
+        violations = arc.validate_report(report, _small_population())
+        assert _violations_naming(violations, 'tier_b_triggered')
+        assert _violations_naming(_violations_naming(violations, B_RESOLVE), 'outside the approved scope')
+
     @pytest.mark.parametrize('declared', ['missing', None, 'false', 0])
     def test_a_missing_or_non_bool_trigger_is_a_violation(self, declared: object) -> None:
         report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
