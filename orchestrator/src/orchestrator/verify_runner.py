@@ -87,6 +87,7 @@ from orchestrator.drift_conclusion import (
     conclude,
     divergence_escalation,
 )
+from orchestrator.env_probe_seam import ProbeRun, home_relative
 from orchestrator.event_store import EventType
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
@@ -3815,8 +3816,9 @@ async def _probe_run_safe(
 
 
 async def capture_env_fingerprint(
-    run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+    run: ProbeRun | None = None,
     *,
+    home: str | None = None,
     verify_env: Mapping[str, str] | None = None,
     extra_probe_specs: Sequence[tuple[str, list[str]]] = (),
     include_toolchain: bool = True,
@@ -3829,6 +3831,13 @@ async def capture_env_fingerprint(
         Injected async callable ``(argv, *, cwd=None) -> (rc, stdout, stderr)``.
         Defaults to ``_default_subprocess_run`` for local capture; pass an
         ssh-wrapping adapter for remote capture.
+    home:
+        The probed host's ``$HOME``.  Every recorded probe value has that
+        prefix rewritten to ``~`` (see :func:`env_probe_seam.home_relative`),
+        so the same interpreter installed under two different home
+        directories compares equal.  Only the stored value is home-relative;
+        the probe's own printed output stays absolute.  ``None`` stores
+        values verbatim.
     verify_env:
         The verify_env mapping to embed verbatim (not probed — it is operator-
         supplied configuration, not a discovered fact).
@@ -3868,7 +3877,9 @@ async def capture_env_fingerprint(
         # Toolchain: rustc --version + cargo --version
         _, rustc_out, _ = await _probe_run_safe(_run, ['rustc', '--version'])
         _, cargo_out, _ = await _probe_run_safe(_run, ['cargo', '--version'])
-        toolchain = (rustc_out.strip() + '\n' + cargo_out.strip()).strip()
+        toolchain = home_relative(
+            (rustc_out.strip() + '\n' + cargo_out.strip()).strip(), home,
+        )
 
         # sccache reachability
         sccache_rc, _, _ = await _probe_run_safe(_run, ['sccache', '--show-stats'])
@@ -3879,7 +3890,7 @@ async def capture_env_fingerprint(
     for key, argv in extra_probe_specs:
         probe_rc, probe_out, _ = await _probe_run_safe(_run, list(argv))
         if probe_rc == 0:
-            extra_probes[key] = probe_out.strip()
+            extra_probes[key] = home_relative(probe_out.strip(), home)
         else:
             extra_probes[key] = f'<unavailable rc={probe_rc}>'
 
