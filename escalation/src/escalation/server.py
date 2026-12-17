@@ -3733,25 +3733,10 @@ def create_server(
         APPENDED in declaration order.  *reason* is the free-text why,
         overwritten only when non-empty.
 
-        WHO CAN CALL THIS, stated because it is a real limitation and not an
-        oversight: declaring is **operator/steward/interactive-session only**
-        in this task's scope.  The escalation-watcher-auto rotation — the agent
-        most likely to *notice* that a record is load-bearing — CANNOT declare
-        one: ``orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS``
-        grants it ``stamp_triage`` (the ungated-annotation precedent this tool
-        mirrors) but not ``declare_pin``, and dispatched task agents hold only
-        ``escalate_info`` / ``escalate_blocker``
-        (``orchestrator/src/orchestrator/agents/roles.py``).  Wiring the
-        rotation as a writer is deliberately OUT OF SCOPE here — this task holds
-        no lock on the orchestrator package — so until that follow-up lands, a
-        watcher that spots a candidate pin REPORTS it (its skill says so) and a
-        human or steward runs this tool.  Consequence worth naming: apart from
-        human-curator-gate records, which the deterministic runner files
-        already pinned
-        (``orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin``,
-        task 3346), the refusal gate can only fire for records a human has
-        actually marked, so the surviving sibling pin esc-3105-3 stays protected
-        by prose until someone declares it.
+        Who can call this: operators, interactive sessions and the steward (its
+        role prompt limits it to a pin on something it can name).  No other
+        orchestrator agent role and no escalation-watcher rotation is granted
+        it.
 
         Two deliberate departures from ``stamp_triage``, its structural twin:
 
@@ -3759,15 +3744,10 @@ def create_server(
           declaration is restrictive-only — it can never widen what a
           connection may do, only narrow it — so gating it would let a
           level-capped connection OBSERVE a pin it is forbidden to declare.
-        - **The ``X-Escalation-Identity`` header is NOT read** to override
-          *declared_by*.  ``resolved_by`` / ``triaged_by`` are WHO-acted
-          attributions and the non-spoofable server override is right for
-          those; ``pin_declared_by`` answers a different question — WHAT
-          outside the store relies on this record — and overwriting it with a
-          connection identity would destroy the single fact the field exists to
-          carry, silently converting every declaration into "the watcher
-          connection declared this", which names nothing a closer could go
-          consult.  The asymmetry is deliberate; please do not "fix" it.
+        - **The ``X-Escalation-Identity`` header does not override
+          *declared_by***: *declared_by* names WHAT relies on the record, not
+          who called, and a closer needs it to know what to consult before
+          closing.
 
         Returns the updated record as a full dict on success.  The THREE
         non-success outcomes are distinguished so a caller is not left guessing
