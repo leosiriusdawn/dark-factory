@@ -957,8 +957,9 @@ class TestCgroupResourcesPropagate:
     """``cgroup_resources``, the attempt's C5 reading, reaches AgentResult on every branch."""
 
     def test_both_results_default_to_none(self):
-        assert SubprocessResult().cgroup_resources is None
-        assert AgentResult().cgroup_resources is None
+        sub = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=10)
+        assert sub.cgroup_resources is None
+        assert AgentResult(success=True, output='ok').cgroup_resources is None
 
     @pytest.mark.parametrize(
         'stdout,returncode',
