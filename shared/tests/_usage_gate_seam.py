@@ -21,6 +21,8 @@ collecting it. Nothing here names a private attribute of the gate.
   :func:`auth_rejected` are canned probe stdouts, one per probe verdict.
 - :func:`capture_sighup` captures the SIGHUP callback the gate registers with
   the running loop, so a test triggers it without sending a real signal.
+- :func:`isolate_dotenv` stops a re-probe or SIGHUP from loading the
+  checkout's ``.env`` into the test process.
 
 Completion is always an event (a cost row, the recorder parking, the gate's
 own ``flush_events``), never a wall-clock wait.
@@ -40,6 +42,7 @@ from typing import Any
 
 import pytest
 
+from shared import usage_gate
 from shared.account_state import AccountSnapshot
 from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
 from shared.usage_gate import UsageGate
@@ -61,6 +64,7 @@ __all__ = [
     'capture_sighup',
     'install_env_recording_probe_cli',
     'install_probe_cli',
+    'isolate_dotenv',
     'pin_inert_probe_cli',
 ]
 
@@ -371,3 +375,18 @@ def capture_sighup(monkeypatch: pytest.MonkeyPatch) -> CapturedSighup:
 
     monkeypatch.setattr(loop, 'add_signal_handler', add_signal_handler)
     return captured
+
+
+# ── .env ─────────────────────────────────────────────────────────────────────
+
+
+def isolate_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the gate's ``.env`` reload a no-op for this test.
+
+    An auth re-probe and a SIGHUP both call ``load_dotenv(override=True)``,
+    which searches upward from ``shared/src/shared`` and so finds a developer
+    checkout's ``.env``, putting its real tokens into this process's
+    environment. A test that drives either path sets the env it wants with
+    ``monkeypatch.setenv`` instead.
+    """
+    monkeypatch.setattr(usage_gate, 'load_dotenv', lambda *args, **kwargs: False)

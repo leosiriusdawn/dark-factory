@@ -1,8 +1,14 @@
-"""Exhaustive unit tests for UsageGate.
+"""Exhaustive unit tests for UsageGate, through its public seam.
 
-Covers: cap detection patterns, handle_cap_detected, refresh_capped_accounts,
-before_invoke, confirm_account_ok, on_agent_complete, shutdown, and all
-properties.
+Covers: cap and near-cap detection (patterns, the confirm-keyword guard,
+which account a detection lands on, the pause it starts, the resume loop it
+starts, its cost rows), the clock's reopen of expired caps, before_invoke
+(selection, the probe claim, the session budget, blocking, failover rows),
+confirm_account_ok and release_probe_slot, shutdown, construction fallbacks,
+the auth re-probe's demote on a cap banner, leases and their staleness, and
+the public properties. State is set with shared.testing.drive_to /
+claim_probe and read with account_snapshot; a probe the gate starts runs a
+fake CLI pinned through CLAUDE_BINARY.
 
 Reset-time parsing and cap-message extraction are deliberately NOT here: task
 4357 retired usage_gate.py's `_parse_resets_at` / `_extract_cap_message` forks,
@@ -20,6 +26,7 @@ import json
 import logging
 import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -28,7 +35,10 @@ from _usage_gate_seam import (
     RecordingCostStore,
     SleepRecorder,
     account,
+    cap_result,
+    install_env_recording_probe_cli,
     install_probe_cli,
+    isolate_dotenv,
     pin_inert_probe_cli,
 )
 
@@ -65,6 +75,7 @@ def make_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    auth_reprobe_secs: int = 3600,
 ) -> UsageGate:
     acct_cfgs = []
     env_vars: dict[str, str] = {}
@@ -78,6 +89,7 @@ def make_gate(
         session_budget_usd=session_budget_usd,
         probe_interval_secs=probe_interval_secs,
         max_probe_interval_secs=max_probe_interval_secs,
+        auth_reprobe_secs=auth_reprobe_secs,
     )
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
@@ -1457,143 +1469,171 @@ class TestProperties:
 # =========================================================================
 
 
+class _BlockingCostStore:
+    """A cost store whose every write waits until the test releases it."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def save_account_event(self, **row: object) -> None:
+        self.started.set()
+        await self.release.wait()
+
+
+def _tasks_since(before: set[asyncio.Task]) -> set[asyncio.Task]:
+    """The live tasks started after *before* was taken, other than the test's own."""
+    return {
+        task for task in asyncio.all_tasks()
+        if task not in before and task is not asyncio.current_task() and not task.done()
+    }
+
+
 @pytest.mark.asyncio
 class TestShutdownExhaustive:
-    """shutdown: task cancellation, draining, cleanup, idempotency."""
+    """shutdown: ending the probe loops and pending cost writes, cleanup, idempotency."""
 
-    async def test_cancels_resume_tasks(self):
+    async def test_cancels_resume_loops(self, monkeypatch):
+        recorder = SleepRecorder()
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        before = set(asyncio.all_tasks())
         gate = make_gate(['a', 'b'], wait_for_reset=True)
-        # Manually create resume tasks
-        for acct in gate._accounts:
-            drive_to(gate, acct.name, AccountPhase.CAPPED)
-            acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
-            gate._start_account_resume_probe(acct)
-            assert acct.resume_task is not None
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+        await recorder.wait_parked(2)
+        assert _tasks_since(before)
 
         await gate.shutdown()
-        for acct in gate._accounts:
-            assert acct.resume_task is None
 
-    async def test_drains_background_tasks(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a'], cost_store=cost_store)
+        assert _tasks_since(before) == set()
 
-        block_event = asyncio.Event()
-
-        async def blocking_save(*args, **kwargs):
-            await block_event.wait()
-
-        cost_store.save_account_event.side_effect = blocking_save
-        gate._fire_cost_event('a', 'cap_hit', '{}')
-        await asyncio.sleep(0)
-        assert len(gate._background_tasks) >= 1
+    async def test_drains_pending_cost_writes(self):
+        store = _BlockingCostStore()
+        before = set(asyncio.all_tasks())
+        gate = make_gate(['a'], cost_store=store)
+        gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
+        await store.started.wait()
+        assert _tasks_since(before)
 
         await gate.shutdown()
-        assert len(gate._background_tasks) == 0
+
+        assert _tasks_since(before) == set()
 
     async def test_empty_state_no_crash(self):
-        gate = make_gate(['a'])
-        gate._accounts.clear()
-        gate._background_tasks.clear()
+        gate = make_gate([])
         await gate.shutdown()
 
-    async def test_probe_config_dir_cleaned_up(self):
-        gate = make_gate(['a'])
-        with patch.object(gate._probe_config_dirs['a'], 'cleanup') as mock_cleanup:
-            await gate.shutdown()
-        mock_cleanup.assert_called_once()
+    async def test_probe_config_dir_cleaned_up(self, tmp_path, monkeypatch):
+        """The config dir a real probe ran in is gone once the gate shuts down."""
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        gate.detect_cap_hit(
+            '', "You've hit your usage limit · resets in 0m", oauth_token=token_for('a'),
+        )
+        await store.wait_for('resumed')
+        (run,) = fake.runs()
+        assert run.config_dir is not None
+        assert Path(run.config_dir).is_dir()
+
+        await gate.shutdown()
+
+        assert not Path(run.config_dir).exists()
 
     async def test_double_shutdown_no_crash(self):
         gate = make_gate(['a'])
         await gate.shutdown()
         await gate.shutdown()
 
-    async def test_resume_task_already_done_no_crash(self):
-        gate = make_gate(['a'], wait_for_reset=True)
-        acct = gate._accounts[0]
-        # Create a task that finishes immediately
-        acct.resume_task = asyncio.create_task(asyncio.sleep(0))
-        await asyncio.sleep(0.01)
-        assert acct.resume_task.done()
+    async def test_resume_loop_already_finished_no_crash(self, tmp_path, monkeypatch):
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        gate.detect_cap_hit(
+            '', "You've hit your usage limit · resets in 0m", oauth_token=token_for('a'),
+        )
+        await store.wait_for('resumed')  # the loop's served probe ended it
         await gate.shutdown()
 
     # --- B10: shutdown-refuses-new-probe gate invariant (task W4-ι) ---
     #
     # The gate itself (not harness caller-ordering) must refuse to START a
-    # new resume/auth-reprobe background task once shutdown() has begun.
-    # wait_for_reset=True is mandatory here: with wait_for_reset=False,
-    # _start_account_resume_probe early-returns regardless of
-    # _shutting_down, which would make the resume-path assertion vacuous
-    # and guard-insensitive.
+    # new resume/auth-reprobe background loop once shutdown() has begun.
+    # wait_for_reset=True is mandatory here: with wait_for_reset=False the
+    # resume loop is never started regardless of shutdown, which would make
+    # the resume-path assertion vacuous and guard-insensitive.
 
-    async def test_shutdown_then_caphit_spawns_no_resume_probe(self):
+    async def test_shutdown_then_caphit_spawns_no_resume_probe(self, monkeypatch):
+        recorder = SleepRecorder()
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
         gate = make_gate(['a'], wait_for_reset=True)
         await gate.shutdown()
-        assert gate._shutting_down is True
-        acct = gate._accounts[0]
 
-        hit = gate._handle_cap_detected(
-            'cap', datetime.now(UTC) + timedelta(hours=1), acct.token
+        hit = gate.detect_cap_hit(
+            '', "You've hit your usage limit · resets in 1h", oauth_token=token_for('a'),
         )
+        await asyncio.sleep(0)  # one real yield: a started loop would record its first wait
 
         assert hit is True
-        assert acct.phase == AccountPhase.CAPPED
-        # Gate refused to spawn a new resume probe after shutdown.
-        assert acct.resume_task is None
+        assert account(gate, 'a').phase is AccountPhase.CAPPED
+        # Gate refused to start a new resume loop after shutdown.
+        assert recorder.slept == []
 
-    async def test_shutdown_then_authfail_spawns_no_auth_reprobe(self):
+    async def test_shutdown_then_authfail_spawns_no_auth_reprobe(self, monkeypatch):
+        recorder = SleepRecorder()
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
         gate = make_gate(['a'], wait_for_reset=True)
         await gate.shutdown()
-        acct = gate._accounts[0]
 
-        ok = gate._handle_auth_failure('403 forbidden', acct.token)
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+        await asyncio.sleep(0)  # one real yield: a started loop would record its first wait
 
-        assert ok is True
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        # Gate refused to spawn a new auth reprobe after shutdown.
-        assert acct.auth_reprobe_task is None
+        assert gate.auth_failed_account_names == ('a',)
+        # Gate refused to start a new auth re-probe loop after shutdown.
+        assert recorder.slept == []
 
 
 # ---------------------------------------------------------------------------
-# Coverage gap: _init_accounts fallback paths
+# Account resolution at construction: missing env vars, default credential
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestInitAccountsFallbacks:
-    """Cover lines 130-143: missing env vars, default credential fallback."""
+    """Missing env vars are skipped; the default credential is an opt-in fallback."""
 
     async def test_missing_env_var_skips_account(self):
-        """Account with missing env var is skipped (lines 130-134)."""
         config = UsageCapConfig(
             accounts=[AccountConfig(name='missing', oauth_token_env='NONEXISTENT_TOKEN_VAR')],
             wait_for_reset=False,
         )
         gate = UsageGate(config)
-        assert len(gate._accounts) == 0 or gate._accounts[0].name == 'default'
+        assert gate.account_names == ()
+        assert gate.account_count == 0
 
     async def test_no_accounts_no_default_credential(self):
-        """Opted in, but no configured accounts and no default cred → empty (lines 138-143)."""
+        """Opted in, but no configured accounts and no default cred → empty."""
         config = UsageCapConfig(
             accounts=[], wait_for_reset=False, fallback_to_default_credential=True,
         )
         with patch('shared.usage_gate._read_oauth_token', return_value=None):
             gate = UsageGate(config)
-        assert gate._accounts == []
+        assert gate.account_names == ()
 
     async def test_no_accounts_falls_back_to_default_credential(self):
-        """Opted in, no configured accounts → falls back to default credential (lines 138-141)."""
+        """Opted in, no configured accounts → falls back to default credential."""
         config = UsageCapConfig(
             accounts=[], wait_for_reset=False, fallback_to_default_credential=True,
         )
         with patch('shared.usage_gate._read_oauth_token', return_value='default-tok'):
             gate = UsageGate(config)
-        assert len(gate._accounts) == 1
-        assert gate._accounts[0].name == 'default'
-        assert gate._accounts[0].token == 'default-tok'
+        assert gate.account_names == ('default',)
+        lease = gate.try_lease()
+        assert lease is not None
+        assert lease.token == 'default-tok'
 
     async def test_partial_env_vars_skips_missing(self):
-        """Mix of valid and missing env vars (lines 130-134)."""
+        """Mix of valid and missing env vars."""
         config = UsageCapConfig(
             accounts=[
                 AccountConfig(name='valid', oauth_token_env='TEST_VALID_TOKEN'),
@@ -1603,8 +1643,7 @@ class TestInitAccountsFallbacks:
         )
         with patch.dict(os.environ, {'TEST_VALID_TOKEN': 'tok-valid'}):
             gate = UsageGate(config)
-        assert len(gate._accounts) == 1
-        assert gate._accounts[0].name == 'valid'
+        assert gate.account_names == ('valid',)
 
 
 # ---------------------------------------------------------------------------
@@ -1689,83 +1728,66 @@ class TestPropertySetters:
 
 
 # ---------------------------------------------------------------------------
-# Coverage gap: _start_account_resume_probe RuntimeError (lines 321-322)
+# A cap seen with no running event loop
 # ---------------------------------------------------------------------------
 
 
-class TestStartAccountResumeProbeNoLoop:
-    """Cover lines 321-322: no running event loop."""
+class TestCapWithoutRunningLoop:
+    """A cap detected outside an event loop starts no loop, writes no row, and does not crash."""
 
-    def test_no_event_loop_does_not_crash(self):
-        """_start_account_resume_probe must not crash when no event loop is running."""
-        gate = make_gate(['a'], wait_for_reset=True)
-        acct = gate._accounts[0]
-        # Patch get_running_loop to raise RuntimeError (no loop)
-        with patch('shared.usage_gate.asyncio.get_running_loop', side_effect=RuntimeError):
-            gate._start_account_resume_probe(acct)
-        assert acct.resume_task is None
+    def test_no_event_loop_does_not_crash(self, caplog):
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
+            hit = gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
+        assert hit is True
+        assert gate.capped_account_names == ('a',)
+        assert store.rows == []
+        assert any('No running event loop' in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
-# Coverage gap: _write_cost_event error path (line 332, 343)
+# A cost store that fails to write
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestWriteCostEventErrors:
-    """Cover _write_cost_event error handling."""
-
-    async def test_write_cost_event_swallows_exception(self, caplog):
-        """Exception in save_account_event is caught and logged (line 343)."""
-        store = make_mock_cost_store()
-        store.save_account_event.side_effect = RuntimeError('db error')
+class TestCostStoreWriteErrors:
+    async def test_write_error_is_swallowed_and_logged(self, caplog):
+        """A store that raises is logged and does not break the gate."""
+        store = RecordingCostStore(fail_with=RuntimeError('db error'))
         gate = make_gate(['a'], cost_store=store)
-        # Should not raise
-        import logging
-
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            await gate._write_cost_event('a', 'test', '{}')
+            gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
+            await gate.flush_events()
+        assert store.attempts == 1
+        assert gate.capped_account_names == ('a',)
         assert any('CostStore write failed' in r.message for r in caplog.records)
 
-    async def test_write_cost_event_noop_without_cost_store(self):
-        """_write_cost_event returns immediately when cost_store is None (line 332)."""
-        gate = make_gate(['a'], cost_store=None)
-        # Should not raise
-        await gate._write_cost_event('a', 'test', '{}')
-
 
 # ---------------------------------------------------------------------------
-# Coverage gap: _fire_cost_event no-event-loop path (lines 353-360)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestFireCostEventNoLoop:
-    async def test_fire_cost_event_noop_without_cost_store(self):
-        """_fire_cost_event returns immediately when cost_store is None (line 353)."""
-        gate = make_gate(['a'], cost_store=None)
-        gate._fire_cost_event('a', 'test', '{}')
-        assert len(gate._background_tasks) == 0
-
-
-# ---------------------------------------------------------------------------
-# Coverage gap: before_invoke "All accounts capped" log (line 219)
+# before_invoke with every account capped
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestBeforeInvokeAllCappedLog:
-    async def test_all_capped_log_reached(self):
-        """When all accounts are capped with future resets_at, the 'All accounts capped'
-        log line (219) is reached before blocking on _open.wait()."""
+    async def test_all_capped_log_reached(self, caplog):
+        """With every account capped until a future reset, before_invoke logs
+        'All accounts capped' and parks rather than returning."""
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
-
-        # before_invoke will call _refresh_capped_accounts (nothing to uncap),
-        # then reach line 219 and block on _open.wait()
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(gate.before_invoke(), timeout=0.1)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+        with caplog.at_level(logging.INFO, logger='shared.usage_gate'):
+            waiter = asyncio.create_task(gate.before_invoke())
+            try:
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert not waiter.done()
+            finally:
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
+        assert any('All accounts capped' in r.message for r in caplog.records)
 
 
 # =========================================================================
@@ -1774,145 +1796,117 @@ class TestBeforeInvokeAllCappedLog:
 
 
 class TestReleaseProbeSlot:
-    """UsageGate.release_probe_slot(): clears probe state on exception paths."""
+    """UsageGate.release_probe_slot(): hands a probe claim back on paths that settle nothing."""
 
-    def test_clears_probe_in_flight_and_resets_probe_count(self):
-        """When probe_in_flight is True, release_probe_slot clears it and resets probe_count."""
+    _NEAR = "You're close to your usage limit. resets in 2h"
+
+    def test_clears_probe_in_flight(self):
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBE_IN_FLIGHT)
-        acct.probe_count = 3
+        lease = claim_probe(gate, 'a')
 
-        gate.release_probe_slot('fake-token-a')
+        gate.release_probe_slot(lease.token)
 
-        assert acct.probe_in_flight is False
-        assert acct.probe_count == 0
+        assert account(gate, 'a').phase is AccountPhase.AVAILABLE
+        assert gate.probe_in_flight_account_names == ()
 
-    def test_reopens_open_event(self):
-        """release_probe_slot re-opens the _open event when probe was in flight."""
+    def test_reopens_gate(self):
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBE_IN_FLIGHT)
-        gate._open.clear()  # simulate gate closed by probe slot claim
+        lease = claim_probe(gate, 'a')
+        assert gate.try_lease() is None  # closed by the claim
 
-        gate.release_probe_slot('fake-token-a')
+        gate.release_probe_slot(lease.token)
 
-        assert gate._open.is_set() is True
+        reopened = gate.try_lease()
+        assert reopened is not None
+        assert reopened.name == 'a'
 
-    def test_noop_when_probe_in_flight_false(self):
-        """release_probe_slot is a no-op when probe_in_flight is already False."""
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.probe_count = 5
-        gate._open.clear()  # gate state should not be changed
+    def test_noop_when_no_probe_claim(self):
+        gate = make_gate(['a', 'b'])
+        drive_to(gate, 'b', AccountPhase.CAPPED)
+        before = gate.account_snapshot()
 
-        gate.release_probe_slot('fake-token-a')
+        gate.release_probe_slot(token_for('a'))
+        gate.release_probe_slot(token_for('b'))
 
-        assert acct.probe_in_flight is False
-        assert acct.probe_count == 5
-        assert gate._open.is_set() is False  # unchanged
+        assert gate.account_snapshot() == before
 
     def test_noop_with_unknown_token(self):
-        """release_probe_slot is a no-op with an unrecognised token."""
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBE_IN_FLIGHT)
-        acct.probe_count = 2
-        gate._open.clear()
+        claim_probe(gate, 'a')
 
         gate.release_probe_slot('totally-unknown-token')
 
         # State unchanged — unknown token should not touch the account
-        assert acct.probe_in_flight is True
-        assert acct.probe_count == 2
-        assert gate._open.is_set() is False
+        assert gate.probe_in_flight_account_names == ('a',)
+        assert gate.try_lease() is None
 
     def test_noop_with_none_token(self):
-        """release_probe_slot is a no-op when token is None."""
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBE_IN_FLIGHT)
-        acct.probe_count = 1
-        gate._open.clear()
+        claim_probe(gate, 'a')
 
         gate.release_probe_slot(None)
 
         # State unchanged — None token should not touch the account
-        assert acct.probe_in_flight is True
-        assert acct.probe_count == 1
-        assert gate._open.is_set() is False
+        assert gate.probe_in_flight_account_names == ('a',)
+        assert gate.try_lease() is None
 
     def test_does_not_touch_near_cap_flag(self):
-        """release_probe_slot does NOT modify the near_cap flag."""
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBE_IN_FLIGHT)
-        acct.near_cap = True
+        lease = claim_probe(gate, 'a')
+        gate.detect_cap_hit('', self._NEAR, oauth_token=lease.token)
 
-        gate.release_probe_slot('fake-token-a')
+        gate.release_probe_slot(lease.token)
 
-        assert acct.probe_in_flight is False  # cleared
-        assert acct.near_cap is True  # untouched
+        snap = account(gate, 'a')
+        assert snap.phase is AccountPhase.AVAILABLE  # claim released
+        assert snap.near_cap is True  # untouched
 
     def test_noop_after_handle_cap_detected_already_cleared(self):
-        """release_probe_slot is a no-op after _handle_cap_detected() already cleared probe_in_flight.
+        """release_probe_slot is a no-op after a cap already ended the claim.
 
-        This tests the key idempotency guarantee: _handle_cap_detected() sets
-        probe_in_flight=False and (in a single-account gate) clears _open.
-        A subsequent release_probe_slot() call must not re-open _open, since the
-        account is capped and the gate should stay closed.
+        Named for the private handler it once called directly: the name is
+        cited by shared/src/shared/usage_gate.py::InvokeSlot, so it stays.
+
+        The key idempotency guarantee: an unscoped cap moves the claimed
+        account to CAPPED and (in a single-account gate) pauses the gate. A
+        subsequent release_probe_slot() must not reopen it.
         """
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.PROBE_IN_FLIGHT)
+        lease = claim_probe(gate, 'a')
+        gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=lease.token)
+        assert gate.capped_account_names == ('a',)
+        assert gate.is_paused is True
 
-        # Simulate cap detection path: _handle_cap_detected clears probe_in_flight
-        # and (all accounts capped) also clears the global _open event.
-        gate._handle_cap_detected('rate-limit', None, 'fake-token-a')
+        gate.release_probe_slot(lease.token)
 
-        # Preconditions after cap detection:
-        assert acct.probe_in_flight is False
-        assert acct.capped is True
-        assert gate._open.is_set() is False  # gate closed because all accounts capped
-
-        # release_probe_slot must be a no-op — probe was already cleared by cap detection
-        gate.release_probe_slot('fake-token-a')
-
-        assert gate._open.is_set() is False  # still closed — NOT re-opened
-        assert acct.capped is True  # capped flag untouched
+        assert gate.capped_account_names == ('a',)  # capped state untouched
+        assert gate.is_paused is True  # still closed — NOT re-opened
+        assert gate.try_lease() is None
 
     async def test_near_cap_via_detect_cap_hit_releases_probe(self):
         """Near-cap detected while PROBE_IN_FLIGHT must still release the probe
-        claim: ``_handle_near_cap_warning`` is annotation-only and never
-        transitions phase, so only ``detect_cap_hit``'s explicit release
-        reopens the gate. Scoped counterpart:
+        claim: a near-cap is annotation-only and never moves the phase, so
+        only the slot's explicit release reopens the gate. Scoped counterpart:
         ``test_usage_gate_scope_attribution.py::TestScopedCapHitReleasesProbeSlot``.
         """
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        # make_gate leaves wait_for_reset off, so the drive spawns no
-        # resume-probe task; before_invoke() then takes the real
-        # `if acct.probing:` branch and performs the genuine
-        # PROBING -> PROBE_IN_FLIGHT claim.
-        drive_to(gate, acct.name, AccountPhase.PROBING)
+        # make_gate leaves wait_for_reset off, so the drive starts no resume
+        # loop; before_invoke() then performs the genuine PROBING ->
+        # PROBE_IN_FLIGHT claim.
+        drive_to(gate, 'a', AccountPhase.PROBING)
         lease = await gate.before_invoke(scope=None)
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-        assert gate._open.is_set() is False  # single-account gate closed by the claim
+        assert account(gate, 'a').phase is AccountPhase.PROBE_IN_FLIGHT
+        assert gate.try_lease() is None  # single-account gate closed by the claim
         slot = InvokeSlot(gate, lease, scope=None)
 
-        near_cap_stderr = "You're close to your usage limit. resets in 2h"
-        assert slot.detect_cap_hit(near_cap_stderr, '') is True
+        assert slot.detect_cap_hit(self._NEAR, '') is True
 
-        assert acct.near_cap is True  # annotation kept (clear_near_cap=False)
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert gate._open.is_set() is True
-
-        # Bounded: in the RED state before_invoke() blocks forever, so a bare
-        # await would fail as a 60s suite timeout instead of a sub-second,
-        # legible TimeoutError.
-        lease = await asyncio.wait_for(gate.before_invoke(), timeout=1.0)
-        assert lease is not None
-        assert lease.name == 'a'
+        snap = account(gate, 'a')
+        assert snap.near_cap is True  # annotation kept
+        assert snap.phase is AccountPhase.AVAILABLE
+        reopened = gate.try_lease()
+        assert reopened is not None
+        assert reopened.name == 'a'
 
 
 # =========================================================================
@@ -1926,115 +1920,79 @@ class TestReleaseProbeSlot:
 
 @pytest.mark.asyncio
 class TestAuthReprobeDemoteOnCapMessage:
-    """An ``auth_failed`` account whose ``_run_probe`` body contains a
-    cap-prefix must be demoted to ``capped`` so the resume-probe loop is the
-    one watching for reset, not the longer-cadence auth-reprobe loop.
+    """An ``auth_failed`` account whose re-probe answers with a cap banner
+    must be demoted to ``capped`` so the resume-probe loop is the one
+    watching for reset, not the longer-cadence auth-reprobe loop.
 
-    This closes the recovery gap for any 429 that slipped through to
-    ``_handle_auth_failure`` before the cap-retry routing fix landed (and for
-    any future provider whose error body conflates auth + cap).
+    This closes the recovery gap for any 429 that was read as an auth
+    failure before the cap-retry routing fix landed (and for any future
+    provider whose error body conflates auth + cap).
     """
 
-    async def test_auth_reprobe_seeing_cap_message_demotes_to_capped(self):
-        from unittest.mock import MagicMock
+    async def test_auth_reprobe_seeing_cap_message_demotes_to_capped(
+        self, tmp_path, monkeypatch,
+    ):
+        isolate_dotenv(monkeypatch)
+        install_probe_cli(tmp_path, monkeypatch, [cap_result("You're out of extra usage · resets in 2h")])
+        # The auth re-probe loop's first wait returns at once; the next wait,
+        # the demoted account's resume loop, parks.
+        recorder = SleepRecorder(returns=1)
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        # wait_for_reset=True so the demoted account's resume loop starts.
+        gate = make_gate(['a'], wait_for_reset=True, auth_reprobe_secs=1)
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+            lease = gate.try_lease()  # nothing open: the only account is AUTH_FAILED
+            assert lease is None
 
-        env_var = 'TEST_AUTH_REPROBE_DEMOTE_A'
-        with patch.dict(os.environ, {env_var: 'fake-token-a'}):
-            config = UsageCapConfig(
-                accounts=[AccountConfig(name='a', oauth_token_env=env_var)],
-                # wait_for_reset=True is required for the
-                # account-resume-probe loop to be started by
-                # _handle_cap_detected — without it _start_account_resume_probe
-                # is a no-op (the production path with wait_for_reset=False
-                # depends on the operator-driven SIGHUP recovery).
-                wait_for_reset=True,
-                auth_reprobe_secs=0,
+            await recorder.wait_parked()
+
+            snap = account(gate, 'a')
+            assert snap.phase is AccountPhase.CAPPED
+            assert gate.auth_failed_account_names == ()
+            assert snap.resets_at is not None, 'expected resets_at parsed from "resets in 2h"'
+            delta = snap.resets_at - datetime.now(UTC)
+            assert timedelta(minutes=90) < delta < timedelta(hours=3), (
+                f'resets_at {delta} not ~2h ahead'
             )
-            gate = UsageGate(config)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        # The AUTH_FAILED edge started the real auth re-probe loop, asleep for
-        # its first interval; the demote path must cancel it.
-        assert acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done()
-
-        # Subprocess returns a 429-style cap-message body.
-        cap_stderr = (
-            b"You're out of extra usage \xc2\xb7 resets in 2h"
-        )
-        proc = MagicMock()
-        proc.returncode = 1
-        proc.pid = 12345
-        proc.communicate = AsyncMock(return_value=(b'', cap_stderr))
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            ok = await gate._run_probe(acct)
-
-        # Probe still returns False — cap-prefix detection forces False.
-        assert ok is False
-
-        # auth_failed must be cleared and capped set.
-        assert acct.auth_failed is False, (
-            f'expected auth_failed cleared post-demote, got {acct!r}'
-        )
-        assert acct.capped is True, (
-            f'expected capped True post-demote, got {acct!r}'
-        )
-        # resets_at must have been parsed (~2h ahead).
-        assert acct.resets_at is not None, 'expected resets_at parsed from "resets in 2h"'
-        delta = acct.resets_at - datetime.now(UTC)
-        assert timedelta(minutes=90) < delta < timedelta(hours=3), (
-            f'resets_at {delta} not ~2h ahead'
-        )
-        # Old auth-reprobe task must be cancelled so two probe loops don't race.
-        assert acct.auth_reprobe_task is None or acct.auth_reprobe_task.cancelled() or acct.auth_reprobe_task.done(), (
-            'auth_reprobe_task must be cancelled / cleared after demote'
-        )
-        # Resume-probe loop should be running for the now-capped account.
-        assert acct.resume_task is not None, (
-            'expected account_resume_probe task started for capped acct'
-        )
-
-        # Cleanup: cancel any tasks we left running.
-        for t in (acct.resume_task, acct.auth_reprobe_task):
-            if t is not None and not t.done():
-                t.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await t
+            # One auth re-probe wait, then the resume loop's first wait (the
+            # 300 s backoff, under the 2 h reset); the auth loop ran no more.
+            assert recorder.slept == [1, 300]
+        finally:
+            await gate.shutdown()
 
 
 # =========================================================================
 # TestAccountGeneration — monotonic per-account counter (PRD §7.4, task W4-δ)
 #
-# `generation` is bumped exactly once inside `_transition` (γ's sole
-# phase-writer) on every successful edge, so an `AccountLease` captured
-# before a mid-flight re-transition can be detected as stale by comparing
-# its `generation` snapshot against the account's current value.
+# Every phase edge bumps the account's generation, so an `AccountLease`
+# captured before a mid-flight re-transition can be detected as stale.
 # =========================================================================
 
 
 class TestAccountGeneration:
-    """AccountState.generation: monotonic counter bumped by every legal
-    ``_transition`` edge."""
+    """A lease's generation: zero on a fresh account, and raised by every phase edge."""
 
     def test_fresh_account_generation_is_zero(self):
         gate = make_gate(['a'])
-        assert gate._accounts[0].generation == 0
+        lease = gate.try_lease()
+        assert lease is not None
+        assert lease.generation == 0
 
     def test_transition_bumps_generation_monotonically(self):
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        g0 = acct.generation
+        first = gate.try_lease()
+        assert first is not None
 
-        gate._transition(
-            acct, AccountPhase.CAPPED,
-            resets_at=datetime.now(UTC) + timedelta(hours=1),
-        )
-        assert acct.generation == g0 + 1
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)  # edge 1
+        assert gate.lease_is_current(first) is False
+        gate.reopen_expired_caps(now=reset)  # edge 2: CAPPED -> PROBING
+        claim = gate.try_lease()  # edge 3: the PROBING -> PROBE_IN_FLIGHT claim
 
-        gate._transition(acct, AccountPhase.PROBING)
-        assert acct.generation == g0 + 2
+        assert claim is not None
+        assert claim.generation == first.generation + 3
+        assert gate.lease_is_current(claim) is True
 
 
 # =========================================================================
@@ -2079,7 +2037,7 @@ class TestBeforeInvokeReturnsLease:
         assert isinstance(lease, AccountLease)
         assert lease.name == 'a'
         assert lease.token == 'fake-token-a'
-        assert lease.generation == gate._accounts[0].generation
+        assert gate.lease_is_current(lease)
 
     async def test_skip_capped_returns_lease_for_next_account(self):
         gate = make_gate(['a', 'b'])
@@ -2088,7 +2046,7 @@ class TestBeforeInvokeReturnsLease:
         assert isinstance(lease, AccountLease)
         assert lease.name == 'b'
         assert lease.token == 'fake-token-b'
-        assert lease.generation == gate._accounts[1].generation
+        assert gate.lease_is_current(lease)
 
     async def test_skip_probe_in_flight_returns_lease_for_next_account(self):
         gate = make_gate(['a', 'b'])
@@ -2097,7 +2055,7 @@ class TestBeforeInvokeReturnsLease:
         assert isinstance(lease, AccountLease)
         assert lease.name == 'b'
         assert lease.token == 'fake-token-b'
-        assert lease.generation == gate._accounts[1].generation
+        assert gate.lease_is_current(lease)
 
     async def test_probe_claim_returns_lease(self):
         gate = make_gate(['a'])
@@ -2106,10 +2064,10 @@ class TestBeforeInvokeReturnsLease:
         assert isinstance(lease, AccountLease)
         assert lease.name == 'a'
         assert lease.token == 'fake-token-a'
-        assert gate._accounts[0].probe_in_flight is True
+        assert account(gate, 'a').phase is AccountPhase.PROBE_IN_FLIGHT
         # The lease is built AFTER the PROBING -> PROBE_IN_FLIGHT claim, so
         # its generation snapshot must reflect that transition's bump.
-        assert lease.generation == gate._accounts[0].generation
+        assert gate.lease_is_current(lease)
 
 
 # =========================================================================
@@ -2176,9 +2134,8 @@ class TestB5AttributionSkew:
 # =========================================================================
 # TestLeaseIsCurrent — gate.lease_is_current(lease) detects a lease gone
 # stale from either of two signals: a mid-flight account re-transition, or
-# the leased account no longer being present in gate._accounts (PRD §7.4,
-# task W4-δ). This is the detectability primitive consumer ε's
-# InvokeSlot.report() Q4 log-and-proceed fail-safe hooks into.
+# the lease naming no account of this gate (PRD §7.4, task W4-δ). This is the
+# detectability primitive InvokeSlot's log-and-proceed fail-safe hooks into.
 # =========================================================================
 
 
@@ -2190,31 +2147,19 @@ class TestLeaseIsCurrent:
             lease = slot.lease
 
         assert isinstance(lease, AccountLease)
-        acct = gate._accounts[0]
         assert gate.lease_is_current(lease) is True
-        assert lease.generation == acct.generation
 
-        gate._transition(
-            acct, AccountPhase.CAPPED,
-            resets_at=datetime.now(UTC) + timedelta(hours=1),
-        )
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
 
         assert gate.lease_is_current(lease) is False
-        assert lease.generation != acct.generation
 
-    async def test_stale_when_account_removed_from_account_list(self):
-        """Pins the `acct is not None` branch: a lease naming an account
-        no longer in `gate._accounts` is stale."""
+    async def test_stale_when_lease_names_no_account_of_this_gate(self):
+        """Pins the missing-account branch: a lease naming an account this gate
+        does not have is stale, while the gate's own accounts' leases are not."""
         gate = make_gate(['a', 'b'])
         async with gate.invoke_slot() as slot:
             lease = slot.lease
 
-        assert isinstance(lease, AccountLease)
         assert gate.lease_is_current(lease) is True
-
-        # Drop only the leased account, resolved by name; the sibling stays.
-        gate._accounts[:] = [a for a in gate._accounts if a.name != lease.name]
-        assert all(a.name != lease.name for a in gate._accounts)
-        assert gate._accounts, 'sibling account must survive — this is not the empty-gate case'
-
-        assert gate.lease_is_current(lease) is False
+        ghost = AccountLease(name='ghost', token='fake-token-ghost', generation=lease.generation)
+        assert gate.lease_is_current(ghost) is False
