@@ -53,6 +53,16 @@ DEFINITIONS
 - UNDECODABLE: a task whose metadata is not a JSON object is counted, never
   read; a combine-audit line that is not a JSON object with an ISO ``ts`` is
   counted (file-wide, since no project can be read from it), never fatal.
+- QUANTILES are nearest-rank: the value at rank ceil(q * n) of the sorted values.
+
+SERIES, each gated by the producer named in brackets:
+
+- BUNDLES FILED [β]: a bundle is a task whose metadata.followup_items, read by
+  shared.followup_items.read_items, holds at least one item. It is filed in the
+  window when tasks.created_at is. Figures: bundles filed, items filed, items
+  per bundle p50 / p90 over the bundles filed; and, over all time, bundles with
+  no created_at (filing time unknown) and tasks whose followup_items does not
+  decode (undecodable, kept out of every other figure).
 
 EXIT CODES: 0 when the report printed; 2 on a usage error, no resolvable
 project root, an absent or unreadable tasks.db, or an unreadable runs.db or
@@ -63,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -74,7 +85,7 @@ from pathlib import Path
 import _checkout as _checkout
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HOLDER_METADATA_KEY
-from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupBundleInvalid, read_items
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
     CheckoutRootError,
@@ -354,6 +365,74 @@ class SeriesState(StrEnum):
     PRODUCER_NOT_WRITTEN = 'producer_not_written'
 
 
+def quantile(values: Sequence[int], q: float) -> int | None:
+    """Nearest rank: the value at rank ceil(q * n) of the sorted *values*; None when there are none."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(math.ceil(q * len(ordered)), 1) - 1]
+
+
+def _cell(value: object) -> str:
+    return '-' if value is None else str(value)
+
+
+def markdown_table(header: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
+    return [
+        f'| {" | ".join(header)} |',
+        f'|{"---|" * len(header)}',
+        *(f'| {" | ".join(_cell(value) for value in row)} |' for row in rows),
+    ]
+
+
+@dataclass(frozen=True)
+class BundleFigures:
+    filed: int
+    items_filed: int
+    items_per_bundle_p50: int | None
+    items_per_bundle_p90: int | None
+    filing_time_unknown: int
+    undecodable: int
+
+    def markdown(self) -> list[str]:
+        return markdown_table(
+            ('bundles filed', 'items filed', 'items/bundle p50', 'items/bundle p90',
+             'filing time unknown (all time)', 'undecodable (all time)'),
+            [(self.filed, self.items_filed, self.items_per_bundle_p50, self.items_per_bundle_p90,
+              self.filing_time_unknown, self.undecodable)],
+        )
+
+
+def bundle_items(value: object) -> int | None:
+    """How many items a stored followup_items *value* holds; None when it does not decode."""
+    try:
+        return len(read_items({FOLLOWUP_ITEMS_METADATA_KEY: value}))
+    except FollowupBundleInvalid:
+        return None
+
+
+def measure_bundles(project: Project, window: Window) -> BundleFigures:
+    """BUNDLES FILED in the module docstring."""
+    filed: list[int] = []
+    unknown = undecodable = 0
+    for task, value in project.metadata_of(FOLLOWUP_ITEMS_METADATA_KEY):
+        items = bundle_items(value)
+        if items is None:
+            undecodable += 1
+        elif items and task.created_at is None:
+            unknown += 1
+        elif items and window.holds(task.created_at):
+            filed.append(items)
+    return BundleFigures(
+        filed=len(filed),
+        items_filed=sum(filed),
+        items_per_bundle_p50=quantile(filed, 0.5),
+        items_per_bundle_p90=quantile(filed, 0.9),
+        filing_time_unknown=unknown,
+        undecodable=undecodable,
+    )
+
+
 @dataclass(frozen=True)
 class Placeholder:
     """A series whose figures are not wired yet."""
@@ -362,7 +441,7 @@ class Placeholder:
         return ['(figures not yet measured)']
 
 
-Figures = Placeholder
+Figures = BundleFigures | Placeholder
 
 
 @dataclass(frozen=True)
@@ -390,7 +469,7 @@ def _placeholder(_project: Project, _window: Window) -> Figures:
 
 
 SERIES: Mapping[str, SeriesSpec] = {
-    'bundles': SeriesSpec('Bundles filed', Producer.FOLLOWUP_ITEMS, _placeholder),
+    'bundles': SeriesSpec('Bundles filed', Producer.FOLLOWUP_ITEMS, measure_bundles),
     'landings': SeriesSpec('Landings and verifies', Producer.MERGE_FINALIZED_EVENTS, _placeholder),
     'held': SeriesSpec('Held population', Producer.FOLLOWUP_HOLD_RECORDS, _placeholder),
     'promotions': SeriesSpec('Promotions by cause', Producer.FOLLOWUP_HOLD_PROMOTIONS, _placeholder),
