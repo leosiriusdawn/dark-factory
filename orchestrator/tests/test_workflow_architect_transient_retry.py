@@ -364,7 +364,10 @@ class TestZeroTurnTimeoutIsRetriedOnce:
     ):
         """With no transcript count, nothing proves this run wrote nothing:
         ``is_zero_output_timeout`` falls back to JSON counters a timed-out run
-        never fills, so a plan on disk may be this run's partial work."""
+        never fills, so a plan on disk may be this run's partial work.
+
+        Not retried, the cut-off run was the partial plan's completion pass,
+        so the plan, still PARTIAL, blocks planning_stalled."""
         f = await self._drive(
             tmp_path,
             partial_plan_on_disk=partial_plan_on_disk,
@@ -372,7 +375,12 @@ class TestZeroTurnTimeoutIsRetriedOnce:
         )
 
         assert f.invoke.await_count == dispatches
-        assert f.mark_blocked.await_count == 2 - dispatches
+        f.mark_blocked.assert_not_called()
+        stalled = [
+            c for c in f.handle_no_plan.await_args_list
+            if c.kwargs.get('category') == 'planning_stalled'
+        ]
+        assert len(stalled) == 2 - dispatches
 
     async def test_second_zero_turn_timeout_blocks(self, tmp_path: Path):
         f = _make(

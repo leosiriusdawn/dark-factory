@@ -74,6 +74,7 @@ class Scene:
     wf: TaskWorkflow
     artifacts: TaskArtifacts
     briefing: MagicMock
+    git_ops: MagicMock
     mark_blocked: AsyncMock
     passes: list[tuple[list[Action], AgentResult]] = field(default_factory=list)
     plan_on_disk_at_invoke: list[bool] = field(default_factory=list)
@@ -165,7 +166,7 @@ def make_scene(tmp_path: Path) -> Scene:
     wf._old_plan_base = 'priorlane000'
 
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-    scene = Scene(wf=wf, artifacts=artifacts, briefing=briefing, mark_blocked=mark_blocked)
+    scene = Scene(wf=wf, artifacts=artifacts, briefing=briefing, git_ops=git_ops, mark_blocked=mark_blocked)
 
     async def dispatch(_role, build_prompt, *_args, **_kwargs) -> AgentResult:
         scene.plan_on_disk_at_invoke.append(artifacts.artifact_path('plan.json').exists())
@@ -215,7 +216,7 @@ class TestPlanDispatchesOnState:
         scene.briefing.build_revalidation_prompt.assert_awaited_once()
         scene.briefing.build_plan_completion_prompt.assert_not_awaited()
         scene.briefing.build_architect_prompt.assert_not_awaited()
-        scene.wf.git_ops.get_changed_files.assert_awaited_once_with(_PLAN_BASE, 'currentmain')
+        scene.git_ops.get_changed_files.assert_awaited_once_with(_PLAN_BASE, 'currentmain')
 
     async def test_a_confirmed_unowned_plan_is_planned_afresh_with_prior_proposals(self, scene: Scene):
         seed_plan(scene.artifacts, confirmed=True, session=None)

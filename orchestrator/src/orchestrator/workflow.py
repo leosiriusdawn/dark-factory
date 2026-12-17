@@ -671,6 +671,13 @@ _ESCALATION_CAPABLE_ROLES: frozenset[str] = frozenset(
 # caught at the constant definition rather than silently diverging across assertions.
 _ORPHAN_HALT_NO_QUEUE_TOKENS: tuple[str, ...] = ('orphan halt', 'unhalt_merge_queue')
 
+# The failure kinds that cut an architect run off mid-plan, so a PARTIAL plan it
+# left gets the completion pass a run that ended without confirm_plan gets.
+_CUT_OFF_FAILURE_KINDS = frozenset({
+    AgentFailureKind.MAX_TURNS, AgentFailureKind.BUDGET, AgentFailureKind.TIMED_OUT,
+})
+
+
 def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -> bool:
     """Return True when an architect run shows the anomalous-premature-exit shape.
 
@@ -6501,10 +6508,12 @@ class TaskWorkflow:
         before_plan: dict | None = None
         text_drift: TaskTextDrift | None = None
         build_prompt: PromptBuilder
+        completion_spent = False
         existing = self.artifacts.read_plan_model()
         pre = existing
         match existing:
             case Plan(state=PlanState.PARTIAL):
+                completion_spent = True
                 logger.info(
                     'Task %s: resuming a partial plan (%d steps, not confirmed) '
                     'via the completion pass',
@@ -6611,7 +6620,7 @@ class TaskWorkflow:
 
         if before_plan is None:
             check = partial(self._validate_prerequisites_or_block, 'initial plan')
-            if outcome := await self._run_architect_for_plan(build_prompt):
+            if outcome := await self._run_architect_for_plan(build_prompt, completion_spent=completion_spent):
                 return outcome
             if outcome := await check():
                 return outcome
@@ -6626,9 +6635,7 @@ class TaskWorkflow:
 
         # Stamp provenance and acquire lock
         applied = await self._write_back_premise_corrections()
-        await self._stamp_architect_plan(
-            pre.lifecycle.confirmed_at if pre is not None else None, applied=applied,
-        )
+        await self._stamp_architect_plan(pre, applied=applied)
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
@@ -6746,9 +6753,14 @@ class TaskWorkflow:
         return outcome
 
     async def _run_architect_for_plan(
-        self, build_prompt: PromptBuilder,
+        self, build_prompt: PromptBuilder, *, completion_spent: bool = False,
     ) -> WorkflowOutcome | None:
-        """Invoke the architect; ``None`` once a finalized plan with steps is in ``self.plan``."""
+        """Invoke the architect; ``None`` once a confirmed plan with steps is in ``self.plan``.
+
+        A pass that leaves the plan PARTIAL goes to :meth:`_route_partial_plan`:
+        one completion pass unless *completion_spent*, else a planning_stalled
+        block (PRD S9 OQ-2).
+        """
         assert self.worktree is not None and self.artifacts is not None
 
         # Snapshot pre-architect open L0 ids so the post-loop check can
@@ -6793,8 +6805,8 @@ class TaskWorkflow:
                     # still apply.  A re-dispatch declined by
                     # _architect_prompt_unless_confirmed lands here too, since
                     # newly_confirmed implies is_confirmed.  Without the marker
-                    # the plan is an unfinished partial; block and let the next
-                    # session's completion pass finish it.
+                    # the plan is an unfinished partial: a cut-off run gets its
+                    # completion pass below, any other failure blocks.
                     salvaged_plan = self.artifacts.read_plan_model()
                     salvaged = salvaged_plan.to_json() if salvaged_plan is not None else {}
                     if is_confirmed(salvaged_plan) and (
@@ -6875,6 +6887,14 @@ class TaskWorkflow:
                         'Task %s: architect failed (%s): %s',
                         self.task_id, cls.kind.value, cls.summary,
                     )
+                    if (
+                        cls.kind in _CUT_OFF_FAILURE_KINDS
+                        and salvaged_plan is not None
+                        and salvaged_plan.state is PlanState.PARTIAL
+                    ):
+                        return await self._route_partial_plan(
+                            salvaged_plan, completion_spent=completion_spent,
+                        )
                     return await self._mark_blocked(
                         f'Planning failed: {cls.summary}',
                         detail=cls.diagnostic_detail,
@@ -6986,29 +7006,39 @@ class TaskWorkflow:
                 detail=f'Plan content:\n{clip_document(plan_dump)}',
             )
 
-        # Hard-require the completeness marker.  The architect must call
-        # confirm_plan() as its final action; a plan with steps but no
-        # _finalized_at is an unfinished partial — either the run was cut off
-        # mid-build, or the architect skipped the final call.  Route it through
-        # the no-plan failure handler (which has cycle detection).  The partial
-        # is left on disk, so the next session's completion pass can resume it,
+        # Hard-require confirmation.  The architect must call confirm_plan()
+        # as its final action; a plan with steps that reads PARTIAL is
+        # unfinished — either the run was cut off mid-build, or the architect
+        # skipped the final call.  It gets one completion pass, then blocks
+        # planning_stalled through the no-plan handler (which has cycle
+        # detection).  A blocked partial is left on disk for the next session,
         # except on the revalidation path, where the caller restores the
         # pre-revision plan (task 4032).
-        #
-        # This runs BEFORE stamp_plan_provenance so a missing confirm_plan is
-        # caught here rather than masked by the marker that stamping backfills.
-        if not self.plan.get('_finalized_at'):
-            return await self._handle_no_plan_failure(
-                'Planning failed: plan not finalized '
-                '(architect did not call confirm_plan)',
-                detail=(
-                    'The plan on disk has steps but no _finalized_at marker. '
-                    'The architect must call confirm_plan() as its final action '
-                    'to mark the plan complete. Treating as an incomplete plan; '
-                    'a later session will resume and finish it.'
-                ),
-            )
+        plan = self.artifacts.read_plan_model()
+        if plan is not None and plan.state is PlanState.PARTIAL:
+            return await self._route_partial_plan(plan, completion_spent=completion_spent)
         return None
+
+    async def _route_partial_plan(self, plan: Plan, *, completion_spent: bool) -> WorkflowOutcome | None:
+        """One in-process completion pass for a PARTIAL *plan*, or a planning_stalled block once it is spent."""
+        if not completion_spent:
+            logger.info(
+                'Task %s: the architect left a partial plan (%d steps, not confirmed); '
+                'running its completion pass',
+                self.task_id, len(plan.steps),
+            )
+            return await self._run_architect_for_plan(
+                self._completion_prompt_builder(), completion_spent=True,
+            )
+        return await self._handle_no_plan_failure(
+            'Planning stalled: the plan is still partial after its completion pass '
+            '(architect did not call confirm_plan)',
+            detail=(
+                f'PlanState {plan.state.value}; lifecycle markers present: '
+                f'{list(plan.lifecycle.markers_present())}; steps: {len(plan.steps)}'
+            ),
+            category='planning_stalled',
+        )
 
     async def _revise_plan_keeping_done_steps(
         self, before: dict, build_prompt: PromptBuilder,
@@ -7129,21 +7159,22 @@ class TaskWorkflow:
         return drift
 
     async def _stamp_architect_plan(
-        self, finalized_before_invoke: object, *,
+        self, pre: Plan | None, *,
         applied: premise_correction.TaskTextAmendment | None,
     ) -> None:
         """Re-mint only the provenance this pass makes truthful.
 
-        A pass that confirmed (confirm_plan() rewrites ``_finalized_at``) is
-        authored against this dispatch's text and base, *applied* being that
-        plan's own correction. A pass that did not confirm, but whose *applied*
+        A pass that confirmed (the plan carries a confirmation *pre*, the plan
+        before this phase's first architect pass, did not) is authored against
+        this dispatch's text and base, *applied* being that plan's own
+        correction. A pass that did not confirm, but whose *applied*
         correction was composed on the very text the plan is stamped against,
         re-mints the text fingerprint alone and keeps the base. Any other pass
         keeps the plan's fingerprint and base, so the next dispatch still sees
         the drift no architect confirmed against.
         """
         assert self.artifacts is not None
-        if self.plan.get('_finalized_at') != finalized_before_invoke:
+        if newly_confirmed(self.artifacts.read_plan_model(), pre):
             await self._stamp_authored_plan()
         elif applied is not None and self._stamped_task_text_fp() == applied.expected_text_fp:
             await self._stamp_task_text(base_commit=None)
@@ -7373,7 +7404,7 @@ class TaskWorkflow:
         # to expand the lock. Denial means a sibling task holds an
         # overlapping module — fall through to the architect path which
         # already handles the requeue case.
-        plan_files = list(plan.body.get('files', ()))
+        plan_files: list[str] = list(plan.body.get('files', ()))
         if not (scope := await self._reconcile_plan_scope(plan_files)).applied:
             logger.info(
                 'Task %s: revalidation skip declined — blast-radius '
@@ -7811,8 +7842,8 @@ class TaskWorkflow:
         """One-shot architect pass that restructures a plan missing ``steps``.
 
         The architect reads the plan from ``.task/plan.json``. Completeness is
-        attested only by its own ``confirm_plan``, enforced by the
-        ``_finalized_at`` gate in :meth:`_plan` — this method never stamps it.
+        attested only by its own ``confirm_plan``, enforced by the PlanState
+        gate in :meth:`_run_architect_for_plan` — this method never confirms it.
         """
         assert self.artifacts is not None  # caller guarantees
         assert self.worktree is not None
@@ -7830,17 +7861,17 @@ class TaskWorkflow:
             )
             return False
 
-        repaired_plan = self.artifacts.read_plan()
-        if repaired_plan.get('steps'):
+        repaired_plan = self.artifacts.read_plan_model()
+        if repaired_plan is not None and repaired_plan.steps:
             logger.info(
                 'Task %s: repair prompt succeeded — plan now has %d steps',
-                self.task_id, len(repaired_plan['steps']),
+                self.task_id, len(repaired_plan.steps),
             )
-            if not repaired_plan.get('_finalized_at'):
+            if repaired_plan.state is PlanState.PARTIAL:
                 logger.warning(
                     'Task %s: repaired plan has steps but the architect did '
-                    'not call confirm_plan — it is not finalized',
-                    self.task_id,
+                    'not call confirm_plan — it reads %s',
+                    self.task_id, repaired_plan.state.value,
                 )
             return True
 
@@ -8135,7 +8166,7 @@ class TaskWorkflow:
         return {**in_memory_metadata, **(backend or {})}
 
     async def _handle_no_plan_failure(
-        self, reason: str, *, detail: str,
+        self, reason: str, *, detail: str, category: str = 'task_failure',
     ) -> WorkflowOutcome:
         """Block on a no-plan / malformed-plan failure with cycle detection.
 
@@ -8207,10 +8238,10 @@ class TaskWorkflow:
                 f'via {verdict.trigger}: {reason}'
             )
             return await self._mark_blocked(
-                full_reason, detail=detail, escalate_to_human=True,
+                full_reason, detail=detail, escalate_to_human=True, category=category,
             )
 
-        return await self._mark_blocked(reason, detail=detail)
+        return await self._mark_blocked(reason, detail=detail, category=category)
 
     async def _block_on_architect_escalations(
         self, filed: list[Escalation],

@@ -2755,8 +2755,9 @@ class TestPlanFinalizeMarker:
     async def test_block_unfinalized_plan_on_cap(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
-        """A non-finalized plan is NOT salvaged on a failed run — the task blocks
-        and the partial is preserved on disk for the completion pass."""
+        """A non-finalized plan is NOT salvaged on a capped run: it gets one
+        in-process completion pass, then the task blocks planning_stalled and
+        the partial is preserved on disk for the next session."""
 
         class CappedBeforeFinalizeStub(AgentStub):
             async def _architect(self, cwd: Path) -> AgentResult:
@@ -2789,8 +2790,11 @@ class TestPlanFinalizeMarker:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.BLOCKED
+        # The capped run, then its completion pass (capped again).
+        assert stub.calls.count('architect') == 2
         l0 = queue.get_by_task('42', level=0)
-        assert l0 and 'Planning failed' in l0[0].summary
+        assert l0 and 'Planning stalled' in l0[0].summary
+        assert l0[0].category == 'planning_stalled'
         # The partial is left on disk so the next session can finish it.
         assert workflow.worktree is not None
         assert TaskArtifacts(workflow.worktree).read_plan().get('steps')
@@ -2799,7 +2803,8 @@ class TestPlanFinalizeMarker:
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
         """An architect that exits success but never called confirm_plan leaves a
-        plan with no _finalized_at — the workflow treats it as incomplete."""
+        plan with no _finalized_at — the workflow treats it as incomplete: one
+        completion pass, then a planning_stalled block."""
 
         class SuccessNoFinalizeStub(AgentStub):
             async def _architect(self, cwd: Path) -> AgentResult:
@@ -2829,9 +2834,11 @@ class TestPlanFinalizeMarker:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.BLOCKED
+        assert stub.calls.count('architect') == 2
         l0 = queue.get_by_task('42', level=0)
         assert l0
-        assert 'not finalized' in (l0[0].summary + (l0[0].detail or '')).lower()
+        assert 'still partial' in l0[0].summary
+        assert l0[0].category == 'planning_stalled'
 
     async def test_partial_plan_routes_to_completion(
         self, config, git_ops, task_assignment, monkeypatch
