@@ -4165,28 +4165,25 @@ def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any
         if finding.outcome is DriftOutcome.DIVERGED:
             data['escalated'] = escalated
         return data
-    local, remote = finding.local, finding.remote
-    assert local is not None and remote is not None
+    assert finding.local is not None and finding.remote is not None
     # verdict_parity_ok's drift-detective payload.  Every per-arm key is
     # emitted UNCONDITIONALLY ('' / [] for a clean arm; failing names None for
     # a red arm that named no test) so a consumer never has to tell an absent
-    # key apart from a clean result.
+    # key apart from a clean result.  The per-arm values are each run's own
+    # wire form (DriftLegRun.to_wire), the encoding drift_check_* carries too.
+    local, remote = finding.local.to_wire(), finding.remote.to_wire()
     return {
         'merge_sha': finding.merge_sha,
-        'local_runner': local.host,
-        'remote_runner': remote.host,
-        'passed': local.passed,
-        'local_category': local.category,
-        'remote_category': remote.category,
-        'local_failing_names': _names_wire(local.failing_names),
-        'remote_failing_names': _names_wire(remote.failing_names),
-        'local_archive_paths': list(local.archive_paths),
-        'remote_archive_paths': list(remote.archive_paths),
+        'local_runner': local['host'],
+        'remote_runner': remote['host'],
+        'passed': local['passed'],
+        'local_category': local['category'],
+        'remote_category': remote['category'],
+        'local_failing_names': local['failing_names'],
+        'remote_failing_names': remote['failing_names'],
+        'local_archive_paths': local['archive_paths'],
+        'remote_archive_paths': remote['archive_paths'],
     }
-
-
-def _names_wire(names: tuple[str, ...] | None) -> list[str] | None:
-    return None if names is None else list(names)
 
 
 def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
