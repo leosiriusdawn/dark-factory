@@ -5607,18 +5607,36 @@ def create_server(
 
     @mcp.tool()
     def get_merge_queue() -> dict[str, Any]:
-        """Return a live read-only snapshot of the merge worker's queue/pipeline state.
+        """Return a live, read-only snapshot of the merge worker's queue and verify pipeline.
 
-        Shows all in-flight and queued merge requests: entries that are queued
-        (waiting for the merger), merging (merger is building a merge commit),
-        awaiting_verify (waiting in the verifier queue), verifying (active
-        verification), gate_reverify (re-verifying after a rebase), or
-        finalizing (CAS-advancing main).
+        ``entries`` lists every merge request that is queued or in flight,
+        head of line first.  Each entry carries ``task_id``, ``branch``,
+        ``request_id``, ``lane``, ``state``, ``position`` and ``age_secs``
+        (seconds since it was enqueued), plus ``host`` and verify timing once a
+        verify has started.  ``state`` is one of: ``queued`` (waiting for the
+        merger), ``dispatching`` (being dispatched to a verify host),
+        ``merging`` (the merger is building the merge commit, including a
+        re-merge after the merge chain changed), ``awaiting_verify`` (waiting
+        in the verifier queue), ``awaiting_host`` (parked until a verify host
+        is free), ``verifying``, ``gate_reverify`` (re-verifying after a
+        rebase) and ``finalizing`` (advancing main).
 
-        This snapshot captures the blind spot missed by runs.db-events: a
-        genuinely-queued entry with no _merge-* worktree and no merge events.
+        The top level also carries ``depth`` (the number of entries),
+        ``head_of_line`` (the first entry's task id, or None),
+        ``verify_in_progress`` (``{task_id, phase, age_secs, verify_age_secs}``
+        for the verify running now, the head's or one the merger runs inline,
+        else None), ``is_wip_halted`` and ``halt_owner_esc_id`` (the lane halt
+        and the escalation that owns it), ``occupancy`` and ``hosts``
+        (verify-host usage and health) and ``restart_drain``
+        (``admission_halted`` is true while a restart drain refuses new work),
+        plus further diagnostic sections.
+
         A request still waiting for the merger whose outcome is already decided
-        (resolved or cancelled) is never listed.
+        (resolved or cancelled) is not listed; ``merge_status`` answers for any
+        one request, including one that has left the queue.
+
+        Returns ``{'error': ...}`` when no orchestrator or merge worker is
+        attached.
         """
         if merge_queue is None:
             return {'error': 'Merge queue not available — orchestrator not running'}

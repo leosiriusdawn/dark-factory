@@ -40,7 +40,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'evict_workflow': 1250,
         'get_escalation': 250,
         'get_merge_halt_status': 500,
-        'get_merge_queue': 750,
+        'get_merge_queue': 1750,
         'get_pending_escalations': 4000,
         'get_task_escalation_history': 3250,
         'get_task_escalations': 2750,
