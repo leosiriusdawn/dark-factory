@@ -3610,7 +3610,19 @@ def create_server(
         escalation_id: str,
         project_root: str | None = None,
     ) -> dict[str, Any]:
-        """Get a single escalation by ID."""
+        """Return one escalation record by id, as a full dict (every field,
+        including ``detail``, ``evidence``, ``amendments`` and the resolution
+        fields).
+
+        Looks in the pending queue and then in the resolved/dismissed archive,
+        so a closed record is returned too.  An unknown id returns
+        ``{'error': 'Escalation <id> not found'}``.
+
+        *project_root* — optional.  When given, it must name the project root
+        this store serves; otherwise the call returns ``{'error': ...}`` naming
+        both roots (or naming the reconciliation store, which is never a
+        project queue) and reads nothing.  Omitted, the call is unchanged.
+        """
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
         esc = queue.get(escalation_id)
@@ -5564,14 +5576,23 @@ def create_server(
 
     @mcp.tool()
     def get_merge_halt_status() -> dict[str, Any]:
-        """Inspect the orchestrator merge queue's halt state.
+        """Report whether this orchestrator's merge queue is halted.
 
-        Wired, the answer carries: ``halted`` — true while any halt holds new
-        merges, the lane halt or the restart drain's admission halt;
-        ``lane_halted`` — the lane halt alone, the one unhalt_merge_queue
-        lifts; ``owner_esc_id`` — the escalation owning the lane halt, or
-        null; ``admission_halt`` — the restart drain's admission halt as
-        {holder, since_ts, reason} (since_ts in epoch seconds), or null.
+        Wired, the answer is ``{wired: True, halted, lane_halted, owner_esc_id,
+        admission_halt}``: ``halted`` — true while any halt holds new merges,
+        the lane halt or the restart drain's admission halt; ``lane_halted`` —
+        the lane halt alone; ``owner_esc_id`` — the escalation owning the lane
+        halt, or null for an operator halt (``halt_merge_queue``) or an
+        orphaned one; ``admission_halt`` — the restart drain's admission halt
+        as {holder, since_ts, reason} (since_ts in epoch seconds), or null.
+
+        A lane halt owned by an open escalation is lifted by resolving that
+        escalation (``resolve_issue``); one with no owner, or whose owner is
+        resolved, dismissed or gone, is lifted with ``unhalt_merge_queue``.
+        The admission halt lifts only when its holder withdraws it.  Returns
+        ``{wired: False}`` when no merge worker is attached, and
+        ``{wired: False, error: ...}`` when the server runs without an
+        orchestrator.
         """
         if harness is None:
             return {'wired': False, 'error': 'escalation server running standalone'}
