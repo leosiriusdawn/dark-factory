@@ -46,6 +46,8 @@ _HINTS_HEADING = '## Task Hints'
 _TASK_CONTEXT_HEADING = f'## {TASK_SEMANTIC.section_title}'
 _RAW = 'RAW HINT TEXT {"results": [{"id": "r1", "metadata": {"project_id": "reify"}'
 """A hint reply that is not JSON: prose, then a cut-off result tagged to another project."""
+_DROP_NOTE_TAIL = 'were tagged to another project and filtered out'
+"""The drop note's wording: asserted present for a foreign hint, so its absence elsewhere is meaningful."""
 
 
 def _task(hints: tuple[str, ...] | None = _HINTS) -> dict[str, Any]:
@@ -239,7 +241,8 @@ class TestTaskScopedDispatchFiresHints:
     async def test_a_hint_answered_with_non_json_text_renders_it_verbatim_under_its_label(
         self, briefing: BriefingAssembler, caplog,
     ):
-        """The reply fails open, as memory_recall.py::UnparsedReply decides: shown as sent, unfiltered."""
+        """The reply fails open, as orchestrator/src/orchestrator/agents/memory_recall.py::UnparsedReply
+        decides: shown as sent, unfiltered."""
         task = _task()
         transport = answering_by_query({
             _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
@@ -254,7 +257,7 @@ class TestTaskScopedDispatchFiresHints:
             assert MEMORY_HINT_FAILURE_NOTICE.format(
                 section=TASK_HINT.section_title, query=_HINTS[0], reason=failure.value,
             ) not in context
-        assert 'filtered out' not in context
+        assert _DROP_NOTE_TAIL not in context
         assert any(
             r.levelno == logging.WARNING and _HINTS[0] in r.getMessage() for r in caplog.records
         )
@@ -358,10 +361,7 @@ class TestHintsCountTowardTheWholeBlock:
 
         assert 'FOREIGN HINT FACT' not in context
         queries = len(_table_queries(task)) + 3
-        assert (
-            f'1 memory result slot(s) across {queries} queries '
-            'were tagged to another project and filtered out'
-        ) in context
+        assert f'1 memory result slot(s) across {queries} queries {_DROP_NOTE_TAIL}' in context
 
 
 _PLAN = {
