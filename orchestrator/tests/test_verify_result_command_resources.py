@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -41,14 +42,15 @@ exit 4
 """
 
 
-def _config(tmp_path: Path, *, verify_env: dict[str, str] | None = None) -> OrchestratorConfig:
-    return OrchestratorConfig(
-        project_root=tmp_path,
-        verify_admission_enabled=False,
-        verify_use_cgroup_scope=False,
-        verify_cold_preprovision_command='',
-        verify_env=verify_env or {},
-    )
+def _config(tmp_path: Path, **overrides: Any) -> OrchestratorConfig:
+    fields: dict[str, Any] = {
+        'project_root': tmp_path,
+        'verify_admission_enabled': False,
+        'verify_use_cgroup_scope': False,
+        'verify_cold_preprovision_command': '',
+        'verify_env': {},
+    }
+    return OrchestratorConfig(**{**fields, **overrides})
 
 
 def _module(**commands: str) -> ModuleConfig:
@@ -104,6 +106,29 @@ class TestRunVerificationCarriesTheRecords:
         assert records is not None
         assert sorted(r.leg or '' for r in records) == ['lint', 'test', 'test', 'type']
 
+    @pytest.mark.asyncio
+    async def test_a_timeout_retry_keeps_every_passes_records(self, tmp_path):
+        """A pure-timeout pass is retried with all three legs, so both passes' commands are kept.
+
+        The first pass's test leg outsleeps the 1 s timeout by far; the second
+        returns at once. Whether the second pass beats the timeout on a loaded
+        host does not matter: max_retries=1 stops after it either way.
+        """
+        marker = tmp_path / 'first-pass'
+        test = f'if [ -e {marker} ]; then exit 0; fi; : > {marker}; exec sleep 30'
+
+        result = await run_verification(
+            tmp_path,
+            _config(tmp_path, verify_command_timeout_secs=1, verify_cold_command_timeout_secs=1),
+            _module(test=test),
+            attempt_id=1, task_id=_TASK_ID, max_retries=1, role='task',
+        )
+
+        assert marker.exists(), 'precondition: the test leg ran'
+        records = result.command_resources
+        assert records is not None
+        assert sorted(r.leg or '' for r in records) == ['lint', 'lint', 'test', 'test', 'type', 'type']
+
 
 def _result(command_resources: tuple[CommandResources, ...] | None) -> VerifyResult:
     return VerifyResult(
@@ -122,13 +147,33 @@ def _record(leg: str, module: str) -> CommandResources:
     )
 
 
-class TestAggregateResults:
-    def test_records_concatenate_in_result_order(self):
-        a, b, c = _record('test', 'a'), _record('lint', 'b'), _record('test', 'c')
+def _module_dir(tmp_path: Path, name: str) -> None:
+    """A discoverable module *name* whose three legs are `true`."""
+    module_dir = tmp_path / name
+    module_dir.mkdir()
+    (module_dir / 'orchestrator.yaml').write_text(
+        "test_command: 'true'\nlint_command: 'true'\ntype_check_command: 'true'\n",
+        encoding='utf-8',
+    )
 
-        aggregate = _aggregate_results([_result((a,)), _result((b, c)), _result(())])
 
-        assert aggregate.command_resources == (a, b, c)
+class TestAFullVerifyJoinsItsModulesRecords:
+    @pytest.mark.asyncio
+    async def test_each_modules_records_in_module_order(self, tmp_path):
+        _module_dir(tmp_path, 'beta')
+        _module_dir(tmp_path, 'alpha')
+
+        result = await run_full_verification(tmp_path, _config(tmp_path))
+
+        assert [(r.module, r.leg) for r in result.command_resources or ()] == [
+            ('alpha', 'test'), ('alpha', 'lint'), ('alpha', 'type'),
+            ('beta', 'test'), ('beta', 'lint'), ('beta', 'type'),
+        ]
+
+
+class TestAggregateResultsWithUnrecordedChildren:
+    """A child carrying no records (a cache hit, a sentinel) is not one a public
+    verify on a tmp tree can produce, so these two edges drive the join directly."""
 
     def test_all_unrecorded_children_give_none(self):
         aggregate = _aggregate_results([_result(None), _result(None), _result(None)])
@@ -197,12 +242,7 @@ class TestLocalRunsAreRecorded:
 
     @pytest.mark.asyncio
     async def test_a_full_verify_records_each_command_with_no_task(self, tmp_path):
-        module_dir = tmp_path / 'pkg'
-        module_dir.mkdir()
-        (module_dir / 'orchestrator.yaml').write_text(
-            "test_command: 'true'\nlint_command: 'true'\ntype_check_command: 'true'\n",
-            encoding='utf-8',
-        )
+        _module_dir(tmp_path, 'pkg')
         store = _store(tmp_path)
 
         result = await run_full_verification(tmp_path, _config(tmp_path), event_store=store)
@@ -211,9 +251,10 @@ class TestLocalRunsAreRecorded:
         assert {r.module for r in result.command_resources or ()} == {'pkg'}
 
     @pytest.mark.asyncio
-    async def test_a_verify_without_a_store_records_nothing_and_keeps_its_verdict(
+    async def test_a_verify_without_a_store_keeps_its_verdict_and_its_records(
         self, tmp_path,
     ):
+        """The store is optional: leaving it out changes neither the verdict nor the result's records."""
         store = _store(tmp_path)
 
         unrecorded = await run_scoped_verification(
