@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from _claude_runner_fixtures import CLAUDE_VALID_JSON_STDOUT
 
+from shared.cgroup_placement import AttemptResources, CgroupCapture
 from shared.cli_result import (
     CLI_INPUT_REQUIRED_MARKERS,
     RESUME_REJECTED_MARKERS,
@@ -950,6 +951,31 @@ class TestParseClaudeOutputPropagatesModelId:
         agent = parse_claude_output(sub)
         assert agent.model_id == 'claude-opus-5'
         assert agent.model_id != 'opus'
+
+
+class TestCgroupResourcesPropagate:
+    """``cgroup_resources``, the attempt's C5 reading, reaches AgentResult on every branch."""
+
+    def test_both_results_default_to_none(self):
+        assert SubprocessResult().cgroup_resources is None
+        assert AgentResult().cgroup_resources is None
+
+    @pytest.mark.parametrize(
+        'stdout,returncode',
+        [('', 1), ('not valid json', 1), (CLAUDE_VALID_JSON_STDOUT, 0)],
+        ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
+    )
+    def test_the_reading_is_carried_by_identity(self, stdout, returncode):
+        reading = AttemptResources(
+            cgroup_capture=CgroupCapture.EXIT,
+            cgroup_capture_reason='read agent-1 at exit',
+            cpu_usec=1000,
+        )
+        sub = SubprocessResult(
+            stdout=stdout, stderr='', returncode=returncode, duration_ms=100,
+            cgroup_resources=reading,
+        )
+        assert parse_claude_output(sub).cgroup_resources is reading
 
 
 # ── classify_cap_kill: was this run ended by a configured ceiling? (task 4826) ─
