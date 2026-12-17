@@ -1540,6 +1540,159 @@ class TestRecoverPendingMergesPrefixedBranch:
 
 
 # ---------------------------------------------------------------------------
+# task-4841 — recover_pending_merges recovers a branch outside the task namespace
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestRecoverPendingMergesNonTaskBranch:
+    """#3047: a journaled 'prd/foo' record must re-queue, not drop as 'branch gone'.
+
+    The journal persists the bare id, which for a non-task branch is the full
+    ref itself.  Re-pairing it as 'task/prd/foo' named a ref that does not
+    exist, so every restart silently dropped the request.
+    """
+
+    @staticmethod
+    def _git_ops(*, landed: bool = False) -> MagicMock:
+        """A fake git_ops whose only live ref is 'prd/foo'."""
+
+        async def fake_resolve(branch: str) -> str | None:
+            return 'sha-prd-foo' if branch == 'prd/foo' else None
+
+        async def fake_is_ancestor(ancestor: str, descendant: str) -> bool:
+            return landed and ancestor == 'prd/foo'
+
+        git_ops = MagicMock()
+        git_ops.resolve_branch_sha = fake_resolve
+        git_ops.is_ancestor = fake_is_ancestor
+        return git_ops
+
+    @staticmethod
+    def _journal(tmp_path: Path) -> MergeQueueStore:
+        """A journal holding one 'prd/foo' record, written verbatim."""
+        import json
+        from dataclasses import asdict
+
+        wt = tmp_path / 'wt-prd-foo'
+        wt.mkdir()
+        record = PersistedMergeRequest(
+            request_id='mr-a5876041',
+            task_id='prd-foo',
+            branch='prd/foo',
+            worktree=str(wt),
+            pre_rebased=False,
+            task_files=None,
+            snapshot_tip=None,
+            generation=1,
+            lane='normal',
+            enqueued_at=1000.0,
+        )
+        store_path = tmp_path / 'merge_queue.json'
+        store_path.write_text(
+            json.dumps({record.request_id: asdict(record)}), encoding='utf-8',
+        )
+        store = MergeQueueStore(store_path)
+        assert store.journal_corrupt is False
+        return store
+
+    @staticmethod
+    async def _recover(
+        store: MergeQueueStore,
+        queue: asyncio.Queue[MergeRequest],
+        git_ops: MagicMock,
+        config: OrchestratorConfig,
+        registry: InFlightMergeRegistry | None = None,
+    ) -> dict:
+        return await recover_pending_merges(
+            store, queue, git_ops, config, event_store=None,
+            main_branch='main', branch_prefix='task/', registry=registry,
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+        )
+
+    async def test_journaled_prd_branch_is_requeued(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        store = self._journal(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+
+        report = await self._recover(store, queue, self._git_ops(), config)
+
+        assert report['recovered'] == 1, report
+        assert report['dropped'] == 0, report
+        recovered_req = queue.get_nowait()
+        assert recovered_req.request_id == 'mr-a5876041'
+        assert recovered_req.branch.full_name == 'prd/foo'
+        assert recovered_req.branch.bare_id == 'prd/foo'
+        assert {r.request_id for r in store.load()} == {'mr-a5876041'}
+
+    async def test_registry_path_holds_the_slot_under_the_real_branch(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _real_config(tmp_path)
+        store = self._journal(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        registry = InFlightMergeRegistry()
+
+        report = await self._recover(store, queue, self._git_ops(), config, registry)
+
+        assert report['recovered'] == 1, report
+        assert queue.qsize() == 1
+        entry = registry.entry('prd/foo')
+        assert entry is not None
+        assert entry.request_id == 'mr-a5876041'
+
+    async def test_recorded_non_task_request_round_trips(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        wt = tmp_path / 'wt-live'
+        wt.mkdir()
+        live = MergeRequest(
+            task_id='prd-foo',
+            branch=QueuedBranch.of_ref('prd/foo', 'task/'),
+            worktree=wt,
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=config,
+            result=make_placeholder_future(),
+        )
+        store = MergeQueueStore(tmp_path / 'merge_queue.json')
+        store.record(live)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+
+        report = await self._recover(store, queue, self._git_ops(), config)
+
+        assert report['recovered'] == 1, report
+        assert queue.get_nowait().branch.full_name == 'prd/foo'
+
+    async def test_landed_prd_branch_drops_as_landed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The drop decision reads the real ref: landed, not gone."""
+        config = _real_config(tmp_path)
+        store = self._journal(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            report = await self._recover(store, queue, self._git_ops(landed=True), config)
+
+        assert report['dropped'] == 1, report
+        assert queue.qsize() == 0
+        messages = [r.getMessage() for r in caplog.records]
+        assert any('branch prd/foo already on main' in m for m in messages), messages
+        assert not any(' gone)' in m for m in messages), messages
+
+    async def test_reconstruct_carries_the_resolved_branch(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        [record] = self._journal(tmp_path).load()
+        branch = QueuedBranch.of_ref('prd/foo', 'task/')
+
+        req = reconstruct_merge_request(record, config, branch=branch)
+
+        assert req.branch == branch
+
+
+# ---------------------------------------------------------------------------
 # task-2798 (ν) — MergeRequest.branch is a typed QueuedBranch at the recovery /
 # reconstruct construction boundary.
 #
