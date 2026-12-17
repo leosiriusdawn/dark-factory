@@ -32,6 +32,7 @@ from _memory_mutations_fixtures import (
 from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED, REDACTION_ADDS_TEXT
+from fused_memory.curator_retain import CuratorRetainedError
 from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY, ParentHasChildrenError
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import Scope
@@ -58,6 +59,10 @@ _DM_CHILD_B = _dm_uuid('d00b')
 _DM_GRANDCHILD = _dm_uuid('d0aa')
 _DM_ABSENT = _dm_uuid('dead')
 _AMENDED = _dm_uuid('a001')
+_CR_RETAINED = _dm_uuid('c001')
+_CR_OTHER_RETAINED = _dm_uuid('c003')
+_CR_PLAIN = _dm_uuid('c002')
+_RETAINED_PAYLOAD = {**DEFAULT_POINT_PAYLOAD, 'curator_retain': True}
 
 
 @pytest.fixture
@@ -249,6 +254,26 @@ class TestServiceDelegateParity:
         for journal in (service_journal, direct_journal):
             for operation in ('delete_memory', 'update_memory'):
                 assert await comparable_journal_rows(journal, operation) == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_curator_retained_record_is_refused_alike_and_journals_nothing(
+        self, mock_config, build_memory_service, open_journal, escalators,
+    ):
+        (service, service_journal), (direct, direct_journal) = await _both_paths(
+            mock_config, build_memory_service, open_journal, {_CR_RETAINED: dict(_RETAINED_PAYLOAD)},
+        )
+
+        refusals = []
+        for path in (service, direct):
+            with pytest.raises(CuratorRetainedError) as refused_delete:
+                await path.delete_memory(_CR_RETAINED, 'mem0', project_id='proj')
+            with pytest.raises(CuratorRetainedError) as refused_preflight:
+                await path.refuse_if_curator_retained([_CR_RETAINED], project_id='proj')
+            refusals.append((refused_delete.value.retained, refused_preflight.value.retained))
+
+        assert refusals[0] == refusals[1] == ({_CR_RETAINED: True}, {_CR_RETAINED: True})
+        for journal in (service_journal, direct_journal):
+            assert await comparable_journal_rows(journal, 'delete_memory') == ([], [])
 
 
 class TestConstruction:
@@ -1133,3 +1158,111 @@ class TestRedactionEscape:
         assert result['status'] == 'updated'
         assert family.points.points[_DM_CHILD_A]['data'] == 'child'
         assert _warnings_naming(caplog, _DM_CHILD_A) == []
+
+
+def _retained_grandchild() -> dict[str, dict]:
+    """Parent -> child -> grandchild, where only the grandchild carries curator_retain."""
+    family = _three_generations()
+    family[_DM_GRANDCHILD] = {**family[_DM_GRANDCHILD], 'curator_retain': True}
+    return family
+
+
+@dataclass
+class _Gated:
+    """A direct MemoryMutations over a stateful point store and a real journal."""
+
+    points: FakeMem0Points
+    journal: WriteJournal
+    mutations: MemoryMutations
+
+    async def delete_rows(self) -> tuple[list[dict], list[dict]]:
+        return await comparable_journal_rows(self.journal, 'delete_memory')
+
+
+@pytest_asyncio.fixture
+async def gated_store(mock_config, open_journal):
+    """Factory: a _Gated over *payloads*."""
+
+    async def _build(payloads: dict[str, dict]) -> _Gated:
+        points = FakeMem0Points(payloads)
+        journal = await open_journal('gated')
+        mutations = build_memory_mutations(mock_config, points, write_journal=journal)
+        return _Gated(points=points, journal=journal, mutations=mutations)
+
+    return _build
+
+
+class TestCuratorRetainGate:
+    @pytest.mark.asyncio
+    async def test_a_retained_record_is_refused_before_any_backend_call_or_journal_row(
+        self, gated_store,
+    ):
+        store = await gated_store({_CR_RETAINED: dict(_RETAINED_PAYLOAD)})
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await store.mutations.delete_memory(_CR_RETAINED, 'mem0', project_id='proj')
+
+        assert refused.value.retained == {_CR_RETAINED: True}
+        assert _CR_RETAINED in store.points.points
+        assert await store.delete_rows() == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_plain_record_still_deletes(self, gated_store):
+        store = await gated_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
+
+        result = await store.mutations.delete_memory(_CR_PLAIN, 'mem0', project_id='proj')
+
+        assert result['status'] == 'deleted'
+        assert _CR_PLAIN not in store.points.points
+
+    @pytest.mark.asyncio
+    async def test_a_cascade_reaching_a_retained_descendant_destroys_nothing(self, gated_store):
+        store = await gated_store(_retained_grandchild())
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await store.mutations.delete_memory(
+                _DM_PARENT, 'mem0', project_id='proj', cascade=True,
+            )
+
+        assert refused.value.retained == {_DM_GRANDCHILD: True}
+        assert set(store.points.points) == {_DM_PARENT, _DM_CHILD_A, _DM_GRANDCHILD}
+        assert await store.delete_rows() == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_missing_target_is_not_found_even_over_a_retained_orphan(self, gated_store):
+        store = await gated_store({
+            _CR_RETAINED: {**_RETAINED_PAYLOAD, 'parent_id': _DM_ABSENT},
+        })
+
+        result = await store.mutations.delete_memory(
+            _DM_ABSENT, 'mem0', project_id='proj', cascade=True,
+        )
+
+        assert result['error_type'] == 'MemoryNotFound'
+        assert _CR_RETAINED in store.points.points
+        assert await store.delete_rows() == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_the_preflight_names_every_retained_id_in_one_refusal(self, gated_store):
+        store = await gated_store({
+            _CR_RETAINED: dict(_RETAINED_PAYLOAD),
+            _CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD),
+            _CR_OTHER_RETAINED: {**DEFAULT_POINT_PAYLOAD, 'curator_retain': 'true'},
+        })
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await store.mutations.refuse_if_curator_retained(
+                [_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED], project_id='proj',
+            )
+
+        assert refused.value.retained == {_CR_RETAINED: True, _CR_OTHER_RETAINED: 'true'}
+        assert set(store.points.points) == {_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED}
+
+    @pytest.mark.asyncio
+    async def test_the_preflight_passes_when_nothing_is_retained(self, gated_store):
+        store = await gated_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
+
+        assert await store.mutations.refuse_if_curator_retained(
+            [_CR_PLAIN, _DM_ABSENT], project_id='proj',
+        ) is None
+        assert await store.mutations.refuse_if_curator_retained([], project_id='proj') is None
