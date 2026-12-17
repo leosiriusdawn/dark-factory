@@ -3,7 +3,8 @@
 ``UsageGate.account_snapshot()`` reads every account's state as frozen copies,
 and ``UsageGate.reopen_expired_caps(now=...)`` is the clock's public edge out of
 CAPPED. ``shared.testing.drive_to`` puts an account in a chosen phase through
-those and the gate's other public calls, never by writing ``phase``.
+those and the gate's other public calls, never by writing ``phase``. And
+``AccountState``'s four phase flags are read-only views of ``phase``.
 
 Every gate here is real (``_usage_gate_test_helpers.make_gate``: reset-wait off,
 ``_run_probe`` stubbed), and its state moves only through public calls.
@@ -18,7 +19,7 @@ from typing import Any, cast
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
 
-from shared.account_state import AccountPhase, AccountSnapshot, PoolFrozen
+from shared.account_state import AccountPhase, AccountSnapshot, AccountState, PoolFrozen
 from shared.cli_result import AgentResult
 from shared.testing import drive_to
 from shared.testing_reserve import PROTECTED, RESERVE_ACCOUNT, ReserveClock, reserve_gate
@@ -300,3 +301,36 @@ class TestDriveTo:
         reached = drive_to(gate, RESERVE_ACCOUNT, AccountPhase.CAPPED)
 
         assert reached.phase is AccountPhase.CAPPED
+
+
+_FLAG_PHASES = {
+    'capped': AccountPhase.CAPPED,
+    'probing': AccountPhase.PROBING,
+    'probe_in_flight': AccountPhase.PROBE_IN_FLIGHT,
+    'auth_failed': AccountPhase.AUTH_FAILED,
+}
+
+
+class TestAccountStatePhaseViews:
+    """B14: the four phase flags are read-only views of ``phase``.
+
+    Only ``UsageGate._transition`` writes ``phase``; a test puts an account in
+    a phase with ``drive_to``, never by assigning a flag.
+    """
+
+    @pytest.mark.parametrize('flag', list(_FLAG_PHASES))
+    def test_a_flag_cannot_be_assigned(self, flag: str) -> None:
+        acct = AccountState(name='a', token='t')
+
+        with pytest.raises(AttributeError):
+            setattr(acct, flag, True)
+
+        assert acct.phase is AccountPhase.AVAILABLE
+
+    @pytest.mark.parametrize('flag', list(_FLAG_PHASES))
+    def test_a_flag_reads_its_phase_and_only_its_phase(self, flag: str) -> None:
+        acct = AccountState(name='a', token='t', phase=_FLAG_PHASES[flag])
+
+        assert {name: getattr(acct, name) for name in _FLAG_PHASES} == {
+            name: name == flag for name in _FLAG_PHASES
+        }
