@@ -14,7 +14,14 @@ from pathlib import Path
 import pytest
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
-from orchestrator.verify import VerifyResult, _aggregate_results, run_verification
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.verify import (
+    VerifyResult,
+    _aggregate_results,
+    run_full_verification,
+    run_scoped_verification,
+    run_verification,
+)
 from orchestrator.verify_command_resources import Capture, CommandResources
 
 pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('code_default_config')]
@@ -134,3 +141,90 @@ class TestAggregateResults:
         aggregate = _aggregate_results([_result(None), _result((a,)), _result(None)])
 
         assert aggregate.command_resources == (a,)
+
+
+def _store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'data' / 'runs.db', run_id='r')
+
+
+def _rows(store: EventStore) -> list[dict]:
+    return store.fetch_events_by_type(EventType.verify_command_resources)
+
+
+def _assert_rows_are_the_local_records(
+    rows: list[dict], result: VerifyResult, *, task_id: str | None,
+) -> None:
+    records = result.command_resources
+    assert records
+    assert len(rows) == len(records)
+    for row, record in zip(rows, records, strict=True):
+        assert row['task_id'] == task_id
+        assert row['role'] == record.role
+        assert row['data'] == {
+            'runner': 'local',
+            'task_id': task_id,
+            'merge_sha': None,
+            'request_id': None,
+            'record': record.to_dict(),
+        }
+
+
+class TestLocalRunsAreRecorded:
+    @pytest.mark.asyncio
+    async def test_a_scoped_task_verify_records_each_command(self, tmp_path):
+        store = _store(tmp_path)
+
+        result = await run_scoped_verification(
+            tmp_path, _config(tmp_path), [_module()], task_files=None,
+            attempt_id=1, task_id=_TASK_ID, role='task', event_store=store,
+        )
+
+        _assert_rows_are_the_local_records(_rows(store), result, task_id=_TASK_ID)
+        assert {r.leg for r in result.command_resources or ()} == {'test', 'lint', 'type'}
+
+    @pytest.mark.asyncio
+    async def test_an_ungated_merge_verify_still_records_each_command(self, tmp_path):
+        store = _store(tmp_path)
+
+        result = await run_scoped_verification(
+            tmp_path, _config(tmp_path), [_module()], task_files=None,
+            attempt_id=1, task_id=_TASK_ID, role='merge', is_merge_verify=True,
+            event_store=store,
+        )
+
+        _assert_rows_are_the_local_records(_rows(store), result, task_id=_TASK_ID)
+        assert {r.role for r in result.command_resources or ()} == {'merge'}
+
+    @pytest.mark.asyncio
+    async def test_a_full_verify_records_each_command_with_no_task(self, tmp_path):
+        module_dir = tmp_path / 'pkg'
+        module_dir.mkdir()
+        (module_dir / 'orchestrator.yaml').write_text(
+            "test_command: 'true'\nlint_command: 'true'\ntype_check_command: 'true'\n",
+            encoding='utf-8',
+        )
+        store = _store(tmp_path)
+
+        result = await run_full_verification(tmp_path, _config(tmp_path), event_store=store)
+
+        _assert_rows_are_the_local_records(_rows(store), result, task_id=None)
+        assert {r.module for r in result.command_resources or ()} == {'pkg'}
+
+    @pytest.mark.asyncio
+    async def test_a_verify_without_a_store_records_nothing_and_keeps_its_verdict(
+        self, tmp_path,
+    ):
+        store = _store(tmp_path)
+
+        unrecorded = await run_scoped_verification(
+            tmp_path, _config(tmp_path), [_module()], task_files=None,
+            attempt_id=1, task_id=_TASK_ID, role='task',
+        )
+        recorded = await run_scoped_verification(
+            tmp_path, _config(tmp_path), [_module()], task_files=None,
+            attempt_id=2, task_id=_TASK_ID, role='task', event_store=store,
+        )
+
+        assert (unrecorded.passed, unrecorded.summary) == (recorded.passed, recorded.summary)
+        assert len(unrecorded.command_resources or ()) == 3
+        assert len(_rows(store)) == 3
