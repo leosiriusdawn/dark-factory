@@ -4510,9 +4510,11 @@ class TestMemoryMetadataConfig:
         assert 'memory_metadata' not in TaskmasterConfig.model_fields
         assert 'memory_metadata' not in ReconciliationConfig.model_fields
 
+    @pytest.mark.usefixtures('code_default_config')
     def test_defaults_are_warn_mode(self):
-        """The ``enforce`` flag defaults OFF: a fatal shape violation censuses
-        and the write proceeds until the corpus is normalized (PRD §9 ε)."""
+        """The CODE default of ``enforce`` is OFF: a fatal shape violation censuses
+        and the write proceeds until the corpus is normalized (PRD §9 ε). The
+        shipped config.yaml turns it on (task 14414), so read the schema alone."""
         cfg = FusedMemoryConfig().memory_metadata
         assert cfg.enforce is False
         assert cfg.unknown_key_storm_threshold == 50

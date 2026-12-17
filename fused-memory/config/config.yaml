@@ -1102,6 +1102,14 @@ write_triage:
   #   below; a run whose --project-id matches reads them before this map.
   #   The reify statements above are unchanged.
 
+# MEMORY METADATA ENFORCEMENT (2026-12-17, task 14414, gate 6326). Leo's
+# 2026-12-17 ruling on gate 6326 turns enforcement on: a malformed reserved-
+# metadata memory write is rejected. Evidence: a ~1.5-day census sample showed
+# 555 warnings, all unknown_key (never fatal), and 0 fatal violations.
+# Restart-tier for fused-memory: takes effect at the next restart.
+memory_metadata:
+  enforce: true
+
 write_triage_project_calibrations:
   # CALIBRATION OUTPUT — machine-owned; do not hand-edit.
   # Per-project per-category cutoffs, each measured on that project's own

@@ -1014,6 +1014,9 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     process-shared, xdist-contended, sandbox-read-only
     ``$MEM0_DIR/history.db`` rather than a private in-memory DB; a test of the
     persisted default opts in on its own config.
+    ``memory_metadata.enforce`` is pinned off as well: the tracked YAML ships it
+    on (task 14414, gate 6326), while the write-seam tests assert the
+    warn-and-proceed default and turn enforcement on explicitly where they need it.
     """
     config = FusedMemoryConfig(
         llm=LLMConfig(
@@ -1047,6 +1050,7 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     config.write_triage.enabled = False
     config.overreach_guard.shadow_enabled = False
     config.mem0.persist_history = False
+    config.memory_metadata.enforce = False
     return config
 
 
