@@ -354,3 +354,78 @@ def test_several_contradictions_are_reported_together(reader: Any) -> None:
     )
     found = _contradictions(_validate(text, reader, AUTHORED))
     assert {'held[0].waits_on', 'filed[1].gate_dep'} <= set(found)
+
+
+def test_the_s2_decompose_return_names_its_parked_carrier(reader: Any) -> None:
+    check = _validate(_text('S2.decompose.json'), reader, AUTHORED)
+    assert check.ok, check.rejections
+    assert check.value.carrier == 115
+
+
+def _edited_store(tmp_path: Path, edit: Callable[[dict[int, dict[str, Any]]], None]) -> Path:
+    data = json.loads((FIXTURE_DIR / 'store.json').read_text())
+    edit({task['id']: task for task in data['tasks']})
+    path = tmp_path / 'store.json'
+    path.write_text(json.dumps(data))
+    return path
+
+
+def _validate_on(store_path: Path, text: str) -> Any:
+    with running_fake_store(store=store_path) as running:
+        return _validate(text, state.StoreReader(running.url, PROJECT_ROOT), AUTHORED)
+
+
+def _carrier_status(status: str, *, hold: bool | None = True) -> Callable[[dict[int, dict[str, Any]]], None]:
+    def edit(tasks: dict[int, dict[str, Any]]) -> None:
+        tasks[114]['status'] = status
+        if hold is None:
+            del tasks[114]['metadata']['merge_carrier_hold']
+        else:
+            tasks[114]['metadata']['merge_carrier_hold'] = hold
+    return edit
+
+
+def test_a_landed_carrier_is_no_contradiction(tmp_path: Path) -> None:
+    check = _validate_on(_edited_store(tmp_path, _carrier_status('done', hold=False)),
+                         _text('S1.decompose.json'))
+    assert check.ok, check.rejections
+
+
+def test_a_carrier_absent_from_the_store_is_a_contradiction(reader: Any) -> None:
+    text = _mutated('S1.decompose.json', _set('carrier', 999))
+    reasons = _contradictions(_validate(text, reader, AUTHORED))['carrier']
+    assert any('999' in reason and 'absent' in reason for reason in reasons)
+
+
+@pytest.mark.parametrize(('status', 'hold'), [
+    ('pending', True), ('merge-deferred', None), ('merge-deferred', False),
+])
+def test_an_unparked_carrier_is_a_contradiction(
+    tmp_path: Path, status: str, hold: bool | None,
+) -> None:
+    check = _validate_on(_edited_store(tmp_path, _carrier_status(status, hold=hold)),
+                         _text('S1.decompose.json'))
+    reasons = _contradictions(check)['carrier']
+    assert any('114' in reason and status in reason and 'merge_carrier_hold' in reason
+               for reason in reasons), reasons
+
+
+def test_a_root_not_wired_onto_the_carrier_is_a_contradiction(tmp_path: Path) -> None:
+    def unwire(tasks: dict[int, dict[str, Any]]) -> None:
+        tasks[101]['dependencies'] = []
+    store_path = _edited_store(tmp_path, unwire)
+    reasons = _contradictions(_validate_on(store_path, _text('S1.decompose.json')))['carrier']
+    assert len(reasons) == 1, reasons
+    assert '101' in reasons[0] and '114' in reasons[0]
+    adopted = _mutated('S1.decompose.json', _set_filed(0, adopted=True))
+    check = _validate_on(store_path, adopted)
+    assert not any(r.reason.startswith('task 101 ') for r in check.rejections), check.rejections
+
+
+@pytest.mark.parametrize(('carrier', 'index'), [(101, 'filed[0]'), (103, 'held[0]')])
+def test_a_carrier_listed_as_a_program_task_is_a_contradiction(
+    reader: Any, carrier: int, index: str,
+) -> None:
+    text = _mutated('S1.decompose.json', _set('carrier', carrier))
+    reasons = _contradictions(_validate(text, reader, AUTHORED))['carrier']
+    assert any(str(carrier) in reason and index in reason for reason in reasons), reasons
