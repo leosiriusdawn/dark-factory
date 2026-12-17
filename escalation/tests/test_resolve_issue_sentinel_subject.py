@@ -90,6 +90,20 @@ class TestAnUntargetedStallRecord:
         _assert_untouched(queue, rec, level=1)
         assert fired == []
 
+    async def test_a_park_hint_offers_only_rulings_the_server_accepts(self, queue, server, fired):
+        rec = _stall(queue, '42', target=False)
+
+        result = await _rule(server, rec, 'park')
+
+        assert result.get('code') == 'park_on_sentinel_subject', result
+        assert 'task None' not in result['error']
+        assert 'deferred' not in result['hint']
+        assert "'restart'" not in result['hint']
+        assert "'abandon'" not in result['hint']
+        assert 'close_only' in result['hint']
+        _assert_untouched(queue, rec, level=1)
+        assert fired == []
+
     @pytest.mark.parametrize('action', ['close_only', 'resume'])
     async def test_a_non_teardown_ruling_is_not_refused(self, queue, server, fired, action):
         rec = _stall(queue, '42', target=False)
@@ -142,6 +156,53 @@ class TestATargetedStallRecord:
         assert 'code' not in result, result
         assert probed == [('42',)]
 
+    async def test_an_abandon_with_children_reads_them_as_the_real_tasks(self, queue, fired):
+        probed: list[AbandonDispositions] = []
+
+        def probe(task_ids: Sequence[str], dispositions: AbandonDispositions) -> Clear:
+            probed.append(dispositions)
+            return Clear()
+
+        server = create_server(queue, harness=types.SimpleNamespace(cancel_children_blocker=probe))
+        rec = _stall(queue, '42', target=True)
+
+        result = await call_resolve_issue(
+            server, escalation_id=rec.id, resolution='abandon it', action='abandon',
+            resolution_class='actionable', children={'12': {'action': 'keep'}},
+        )
+
+        assert 'code' not in result, result
+        assert [d.carries_dispositions for d in probed] == [True]
+
+    async def test_children_keyed_under_the_real_task_are_refused_as_its_own_key(self, queue, fired):
+        # The parse reads the head as task 42, so a child keyed '42' is the head itself.
+        server = create_server(queue)
+        rec = _stall(queue, '42', target=True)
+
+        result = await call_resolve_issue(
+            server, escalation_id=rec.id, resolution='abandon it', action='abandon',
+            resolution_class='actionable', children={'42': {'action': 'keep'}},
+        )
+
+        assert result.get('error') == 'cancel_children_invalid', result
+        assert result['task_id'] == '42'
+        _assert_untouched(queue, rec, level=1)
+
+    async def test_an_escalate_model_restart_bumps_the_real_task(self, queue, fired):
+        bumped: list[str] = []
+        server = create_server(
+            queue, harness=types.SimpleNamespace(pre_increment_routing_tier=bumped.append),
+        )
+        rec = _stall(queue, '42', target=True)
+
+        result = await call_resolve_issue(
+            server, escalation_id=rec.id, resolution='restart it', action='restart',
+            resolution_class='actionable', escalate_model=True,
+        )
+
+        assert 'code' not in result, result
+        assert bumped == ['42']
+
 
 class TestAnL2OverStallRecords:
     async def test_a_restart_over_targeted_members_is_applied_to_head_and_members(
@@ -158,6 +219,26 @@ class TestAnL2OverStallRecords:
 
         assert 'code' not in result, result
         assert {esc.id for esc in fired} == {head.id, m42.id, m43.id}
+
+    async def test_an_escalate_model_restart_bumps_each_member_task(self, queue, fired):
+        bumped: list[str] = []
+        server = create_server(
+            queue, harness=types.SimpleNamespace(pre_increment_routing_tier=bumped.append),
+        )
+        m42 = _stall(queue, '42', target=True)
+        m43 = _stall(queue, '43', target=True)
+        head = seed_escalation(
+            queue, level=2, task_id=STALL_42, agent_role='orchestrator-progress-age',
+            category='workflow_progress_stalled', members=[m42.id, m43.id],
+        )
+
+        result = await call_resolve_issue(
+            server, escalation_id=head.id, resolution='restart it', action='restart',
+            resolution_class='actionable', escalate_model=True,
+        )
+
+        assert 'code' not in result, result
+        assert bumped == ['42', '43']
 
     async def test_an_untargeted_member_refuses_the_restart_and_is_the_one_named(
         self, queue, server, fired,

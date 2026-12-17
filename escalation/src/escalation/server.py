@@ -145,7 +145,13 @@ from escalation.queue import (
 )
 from escalation.queue import observed_submit_response as _observed_submit_response
 from escalation.related_pending import related_pending
-from escalation.ruling_target import ruling_target, sentinel_ruling_refusal
+from escalation.ruling_target import (
+    DEFER_HINT_DOC,
+    defer_hint,
+    ruled_task_ids,
+    ruling_target,
+    sentinel_ruling_refusal,
+)
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
 from escalation.sha_citations import resolve_cited_shas
 from escalation.store_identity import StoreIdentity
@@ -365,10 +371,7 @@ def _park_on_info_refusal(rec: Escalation) -> dict[str, Any] | None:
         'code': 'park_on_info',
         'hint': (
             f'to hold task {rec.task_id}, defer it on fused-memory: '
-            f"set_task_status(id='{rec.task_id}', status='deferred', "
-            f"deferral={{'kind': 'until_condition', 'condition': 'Leo rules "
-            f"{rec.id}', 'reason': '<one line>'}}) -- see "
-            'docs/task-authoring.md §9 "Deferring a task". Otherwise leave '
+            f'{defer_hint(rec.task_id, rec.id)} -- see {DEFER_HINT_DOC}. Otherwise leave '
             f"{rec.id} pending, or close it with action='close_only'."
         ),
         'escalation_id': rec.id,
@@ -3216,17 +3219,26 @@ def create_server(
         # never fail the resolve. Park returns early above (no bump); the
         # dismiss actions (abandon/close_only) fall through this guard (no
         # next dispatch to consume the bump).
+        #
+        # A restart bumps the tasks it acted on (task 14098): on a sentinel-subject
+        # record those are its targets, never the sentinel id. Resume keeps the
+        # record's own id; its sentinel fall-through is task 5501's.
         if escalate_model and action in ('resume', 'restart') and harness is not None:
             bump = getattr(harness, 'pre_increment_routing_tier', None)
             if callable(bump):
-                try:
-                    bump(rec.task_id)
-                except Exception as _e:  # best-effort telemetry
-                    logger.warning(
-                        'escalate_model tier bump failed for task %s '
-                        '(non-fatal): %s',
-                        rec.task_id, _e,
-                    )
+                bumped = (
+                    ruled_task_ids(effect.workflow_disposition, rec, candidates)
+                    if action == 'restart' else [rec.task_id]
+                )
+                for bump_task_id in bumped:
+                    try:
+                        bump(bump_task_id)
+                    except Exception as _e:  # best-effort telemetry
+                        logger.warning(
+                            'escalate_model tier bump failed for task %s '
+                            '(non-fatal): %s',
+                            bump_task_id, _e,
+                        )
         # Tell the caller whether its text APPLIED or was merely CAPTURED — the
         # returned record looks identically healthy either way (task 4495).  The
         # flag is always present on this resolve/dismiss path (park returned
