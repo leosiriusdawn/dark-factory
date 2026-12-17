@@ -6805,6 +6805,11 @@ class SpeculativeMergeWorker:
     async def recompute_suffix_conflict_graph(self) -> None:
         await self._intake.recompute_suffix_conflict_graph()
 
+    @property
+    def last_known_main_sha(self) -> str | None:
+        """The real main SHA the lane last saw land, finalize or recompute; None before any."""
+        return self._intake.last_known_main_sha
+
     def relane(
         self,
         lane: MergeLaneName,
@@ -9537,7 +9542,7 @@ class SpeculativeMergeWorker:
             # in-flight verify (λ=1895 fix).
             # No collision with existing keys.
             'two_layer_invariants': self.two_layer_invariants(
-                self._intake.last_known_main_sha or 'unknown'
+                self.last_known_main_sha or 'unknown'
             ),
             # task 5302 additive key: the §5.3 verify-base DETECTOR's records,
             # stamped at dispatch and never re-derived against the cached main.
