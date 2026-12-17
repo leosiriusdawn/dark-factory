@@ -10,12 +10,12 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from shared.briefing_queries import BriefingQuerySpec, BriefingScope, queries_for
+from shared.briefing_queries import TASK_HINT, BriefingQuerySpec, BriefingScope, queries_for
 from shared.mcp_session import is_timeout_failure
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 from shared.project_id import normalize_project_id
@@ -600,7 +600,8 @@ class MemoryQueryOutcome:
 
     ``rendered`` is markdown ready for the prompt. Neither it nor ``failure``
     being set is the honest empty answer: the query worked and the corpus had
-    nothing.
+    nothing. ``shown_ids`` are the ids of the search results ``rendered``
+    holds, so a later query can skip what the block already shows.
     """
 
     rendered: str = ''
@@ -609,6 +610,31 @@ class MemoryQueryOutcome:
     nested_dropped: int = 0
     failed_stores: tuple[str, ...] = ()
     task_facts: LiveTaskFacts | FactsUnavailable | None = None
+    shown_ids: tuple[str, ...] = ()
+
+
+HINT_LABEL = '**Hint:** {query}'
+HINT_SECTION_NOTE = (
+    '_Queries reconciliation attached to this task as `metadata.memory_hints.queries`; '
+    'results already shown above are not repeated._'
+)
+
+
+def render_hint_section(pairs: Sequence[tuple[str, MemoryQueryOutcome]]) -> str:
+    """The ``## Task Hints`` section for a task's ``(hint query, outcome)`` pairs; '' when none rendered anything.
+
+    Each hint that recalled something new is labelled with its query, so a
+    reader can tell which recon question a fact answers. A hint with nothing
+    to show, or a failed one, gets no label: its failure is a section notice.
+    """
+    blocks = [
+        f'{HINT_LABEL.format(query=query)}\n\n{outcome.rendered}'
+        for query, outcome in pairs
+        if outcome.rendered
+    ]
+    if not blocks:
+        return ''
+    return '\n\n'.join([f'## {TASK_HINT.section_title}', HINT_SECTION_NOTE, *blocks])
 
 
 def _section_notices(section: str, outcome: MemoryQueryOutcome) -> list[str]:
@@ -772,10 +798,13 @@ def _warn_if_malformed(facts: LiveTaskFacts | FactsUnavailable | None, subject: 
         logger.warning(f'{subject} answered with a malformed {TASK_FACTS_KEY} field: {facts.reason}')
 
 
-def _search_outcome(text: str, subject: str, project_id: str) -> MemoryQueryOutcome:
+def _search_outcome(
+    text: str, subject: str, project_id: str, *, already_shown: frozenset[str] = frozenset(),
+) -> MemoryQueryOutcome:
     """Parse, filter and render one search reply's text.
 
     No text is an honest empty answer: the tool replied and recalled nothing.
+    A result whose id is in *already_shown* is not rendered again.
     """
     if not text:
         return MemoryQueryOutcome()
@@ -788,13 +817,19 @@ def _search_outcome(text: str, subject: str, project_id: str) -> MemoryQueryOutc
         return MemoryQueryOutcome(rendered=reply.text)
     filtered = filter_foreign_project_results(reply.results, project_id)
     _warn_if_malformed(reply.task_facts, subject)
+    fresh = [entry for entry in filtered.kept if _result_id(entry) not in already_shown]
     return MemoryQueryOutcome(
-        rendered=render_memory_results(filtered.kept),
+        rendered=render_memory_results(fresh),
         dropped=filtered.dropped,
         nested_dropped=filtered.nested_dropped,
         failed_stores=reply.failed_stores,
         task_facts=reply.task_facts,
+        shown_ids=tuple(entry_id for entry in fresh if (entry_id := _result_id(entry)) is not None),
     )
+
+
+def _result_id(entry: Any) -> str | None:
+    return _entry_id(entry) if isinstance(entry, dict) else None
 
 
 def _entity_outcome(text: str, expected_name: str) -> MemoryQueryOutcome:
@@ -856,7 +891,7 @@ class MemoryRecall:
         return render_context_block(tally, self._project_id, scope.task_id)
 
     async def _recall(self, scope: BriefingScope, caller_agent_id: str) -> RecallTally:
-        """Fire the query table for *scope* and tally what each query produced."""
+        """Fire the query table for *scope*, then its hint queries, and tally what each produced."""
         sections: list[str] = []
         notices: list[str] = []
         searches: list[MemoryQueryOutcome] = []
@@ -878,6 +913,15 @@ class MemoryRecall:
                 body = '\n\n'.join(block for block in blocks if block)
                 if body:
                     sections.append(f'## {spec.section_title}\n\n{body}')
+            hints = await self._search_hints(
+                scope, caller_agent_id, (i for search in searches for i in search.shown_ids),
+            )
+            for _query, outcome in hints:
+                searches.append(outcome)
+                replies.append(outcome)
+                notices.extend(_section_notices(TASK_HINT.section_title, outcome))
+            if hint_section := render_hint_section(hints):
+                sections.append(hint_section)
         except Exception as e:
             # The loop itself broke rather than one query, so no section can
             # name it; it still counts toward the outage verdict.
@@ -890,18 +934,39 @@ class MemoryRecall:
             tuple(sections), tuple(notices), tuple(searches), task_facts=_carried_task_facts(replies),
         )
 
+    async def _search_hints(
+        self, scope: BriefingScope, caller_agent_id: str, shown: Iterable[str],
+    ) -> list[tuple[str, MemoryQueryOutcome]]:
+        """Fire the task's own hint queries in order, each skipping every result already *shown*.
+
+        *shown* starts as what the templated table rendered and grows with
+        each hint's own results, so no fact is shown twice in one block.
+        """
+        seen = set(shown)
+        pairs: list[tuple[str, MemoryQueryOutcome]] = []
+        for query in scope.hint_queries:
+            outcome = await self._search(
+                TASK_HINT, query, caller_agent_id, scope.task_id, already_shown=frozenset(seen),
+            )
+            seen.update(outcome.shown_ids)
+            pairs.append((query, outcome))
+        return pairs
+
     async def _search(
         self,
         spec: BriefingQuerySpec,
         query: str,
         caller_agent_id: str,
         caller_task_id: str | None,
+        *,
+        already_shown: frozenset[str] = frozenset(),
     ) -> MemoryQueryOutcome:
         """Ask one query, scoped by its spec and declaring who asks (D8).
 
         An empty ``stores``/``categories`` tuple is omitted rather than sent
         empty, so the server applies its own routing instead of a filter that
-        matches nothing.
+        matches nothing. A result whose id is in *already_shown* is not
+        rendered.
         """
         arguments: dict[str, Any] = {
             'query': query,
@@ -919,7 +984,7 @@ class MemoryRecall:
         text = await self.call_tool('search', arguments, subject)
         if isinstance(text, MemoryFailure):
             return MemoryQueryOutcome(failure=text)
-        return _search_outcome(text, subject, self._project_id)
+        return _search_outcome(text, subject, self._project_id, already_shown=already_shown)
 
     async def _task_entity(self, task_id: str) -> MemoryQueryOutcome:
         """What the knowledge graph records ABOUT this task: D3's second channel."""
