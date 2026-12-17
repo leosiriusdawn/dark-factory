@@ -1,0 +1,348 @@
+"""Where a test session's temp files go: a private root on tmpfs when the host can afford it, else disk.
+
+A session armed from its test root's ``pytest_configure`` puts its temp root on
+the tmpfs at ``TMPFS_MOUNT`` only when that mount is a tmpfs and every reading
+clears its floor: tmpfs free space, ``MemAvailable``, and the cgroup v2 memory
+headroom of this process's cgroup and its ancestors, because tmpfs pages are
+RAM charged to the writer's cgroup. Otherwise it stays on disk and says why.
+``DF_TEST_SCRATCH_TMPFS=0`` keeps a session on disk. Each root is held by a
+flock, removed when its session ends, and reaped by the next allocation once
+no live process holds its lock. STDLIB + PYTEST ONLY, like
+``df_pytest_isolation.py``: test-root conftests import this module.
+"""
+from __future__ import annotations
+
+import contextlib
+import enum
+import fcntl
+import os
+import secrets
+import shutil
+import stat
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+__all__ = [
+    'CGROUP_HEADROOM_FLOOR_BYTES',
+    'MEM_AVAILABLE_FLOOR_BYTES',
+    'ROOT_ENV',
+    'SWITCH_ENV',
+    'TMPFS_FREE_FLOOR_BYTES',
+    'TMPFS_MOUNT',
+    'Fallback',
+    'HeldRoot',
+    'Host',
+    'HostReadings',
+    'REAL_HOST',
+    'ScratchTempChoice',
+    'allocate_root',
+    'choose',
+    'new_root_path',
+    'read_host',
+    'release',
+]
+
+TMPFS_MOUNT = Path('/dev/shm')
+SWITCH_ENV = 'DF_TEST_SCRATCH_TMPFS'
+ROOT_ENV = 'DF_TEST_SCRATCH_ROOT'
+
+_GIB = 1024 ** 3
+TMPFS_FREE_FLOOR_BYTES = 4 * _GIB
+MEM_AVAILABLE_FLOOR_BYTES = 16 * _GIB
+CGROUP_HEADROOM_FLOOR_BYTES = 8 * _GIB
+
+_SWITCH_VALUES = ('0', '1')
+_ROOT_NAME_BYTES = 2
+_ROOT_NAME_ATTEMPTS = 16
+_LOCK_SUFFIX = '.lock'
+_UNLIMITED = 'max'
+
+
+@dataclass(frozen=True)
+class HostReadings:
+    """What the choice reads off the host. None means unknown or unlimited, which never blocks."""
+
+    mount_is_tmpfs: bool
+    tmpfs_free_bytes: int
+    mem_available_bytes: int | None
+    cgroup_headroom_bytes: int | None
+
+
+@dataclass(frozen=True)
+class Host:
+    """Where the readings come from: the real host by default, stand-in files in tests."""
+
+    mount: Path = TMPFS_MOUNT
+    mounts_file: Path = Path('/proc/self/mounts')
+    meminfo_file: Path = Path('/proc/meminfo')
+    cgroup_file: Path = Path('/proc/self/cgroup')
+    cgroup_root: Path = Path('/sys/fs/cgroup')
+
+
+REAL_HOST = Host()
+
+
+class Fallback(enum.Enum):
+    """Why a session's temp root stays on disk."""
+
+    SWITCH_OFF = 'switch off'
+    MOUNT_NOT_TMPFS = 'mount not tmpfs'
+    TMPFS_FREE_BELOW_FLOOR = 'tmpfs free below floor'
+    MEM_AVAILABLE_BELOW_FLOOR = 'MemAvailable below floor'
+    CGROUP_HEADROOM_BELOW_FLOOR = 'cgroup headroom below floor'
+
+
+@dataclass(frozen=True)
+class ScratchTempChoice:
+    """A session's temp root: on tmpfs when *fallback* is None, with *root* once one is allocated."""
+
+    root: Path | None
+    fallback: Fallback | None
+    detail: str
+
+
+def _gib(n: int) -> str:
+    return f'{n / _GIB:.1f} GiB'
+
+
+def _below(fallback: Fallback, what: str, value: int, floor: int) -> ScratchTempChoice:
+    return ScratchTempChoice(
+        None, fallback, f'{what} is {value} bytes ({_gib(value)}), below the floor of {floor} bytes ({_gib(floor)})',
+    )
+
+
+def _switch_on(environ: Mapping[str, str]) -> bool:
+    value = environ.get(SWITCH_ENV, '1')
+    if value not in _SWITCH_VALUES:
+        raise pytest.UsageError(f'{SWITCH_ENV} must be 0 or 1, got {value!r}')
+    return value == '1'
+
+
+def choose(readings: HostReadings, environ: Mapping[str, str]) -> ScratchTempChoice:
+    """Tmpfs when the switch is on and every known reading is at or above its floor; else the first reason not."""
+    if not _switch_on(environ):
+        return ScratchTempChoice(None, Fallback.SWITCH_OFF, f'{SWITCH_ENV}=0')
+    if not readings.mount_is_tmpfs:
+        return ScratchTempChoice(None, Fallback.MOUNT_NOT_TMPFS, f'{TMPFS_MOUNT} is not a tmpfs mount')
+    if readings.tmpfs_free_bytes < TMPFS_FREE_FLOOR_BYTES:
+        return _below(Fallback.TMPFS_FREE_BELOW_FLOOR, 'tmpfs free space', readings.tmpfs_free_bytes,
+                      TMPFS_FREE_FLOOR_BYTES)
+    if readings.mem_available_bytes is not None and readings.mem_available_bytes < MEM_AVAILABLE_FLOOR_BYTES:
+        return _below(Fallback.MEM_AVAILABLE_BELOW_FLOOR, 'MemAvailable', readings.mem_available_bytes,
+                      MEM_AVAILABLE_FLOOR_BYTES)
+    if readings.cgroup_headroom_bytes is not None and readings.cgroup_headroom_bytes < CGROUP_HEADROOM_FLOOR_BYTES:
+        return _below(Fallback.CGROUP_HEADROOM_BELOW_FLOOR, 'cgroup memory headroom', readings.cgroup_headroom_bytes,
+                      CGROUP_HEADROOM_FLOOR_BYTES)
+    return ScratchTempChoice(None, None, 'every reading clears its floor')
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding='utf-8')
+    except OSError:
+        return None
+
+
+def _int_or_none(text: str, scale: int) -> int | None:
+    """*text* as an integer times *scale*; None for anything unreadable, which counts as unknown."""
+    try:
+        return int(text) * scale
+    except ValueError:
+        return None
+
+
+def _mount_is_tmpfs(host: Host) -> bool:
+    """The last mounts line for the mount point wins, as a later mount shadows an earlier one."""
+    fstype = None
+    for line in (_read_text(host.mounts_file) or '').splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == str(host.mount):
+            fstype = fields[2]
+    return fstype == 'tmpfs'
+
+
+def _tmpfs_free_bytes(mount: Path) -> int:
+    try:
+        status = os.statvfs(mount)
+    except OSError:
+        return 0
+    return status.f_bavail * status.f_frsize
+
+
+def _mem_available_bytes(meminfo_file: Path) -> int | None:
+    for line in (_read_text(meminfo_file) or '').splitlines():
+        name, _, rest = line.partition(':')
+        if name == 'MemAvailable':
+            amount, _, unit = rest.strip().partition(' ')
+            return _int_or_none(amount, 1024 if unit == 'kB' else 1)
+    return None
+
+
+def _cgroup_value(directory: Path, name: str) -> int | None:
+    """A cgroup memory file's value; None for 'max' or a file this cgroup lacks."""
+    text = _read_text(directory / name)
+    if text is None or text.strip() == _UNLIMITED:
+        return None
+    return _int_or_none(text.strip(), 1)
+
+
+def _cgroup_headroom_bytes(host: Host) -> int | None:
+    relative = None
+    for line in (_read_text(host.cgroup_file) or '').splitlines():
+        if line.startswith('0::'):
+            relative = line[len('0::'):].strip().lstrip('/')
+    if relative is None:
+        return None
+    directory = host.cgroup_root / relative if relative else host.cgroup_root
+    headrooms = []
+    while True:
+        limits = [v for v in (_cgroup_value(directory, 'memory.max'), _cgroup_value(directory, 'memory.high'))
+                  if v is not None]
+        if limits:
+            headrooms.append(min(limits) - (_cgroup_value(directory, 'memory.current') or 0))
+        if directory == host.cgroup_root or not directory.is_relative_to(host.cgroup_root):
+            break
+        directory = directory.parent
+    return min(headrooms) if headrooms else None
+
+
+def read_host(host: Host = REAL_HOST) -> HostReadings:
+    return HostReadings(
+        mount_is_tmpfs=_mount_is_tmpfs(host),
+        tmpfs_free_bytes=_tmpfs_free_bytes(host.mount),
+        mem_available_bytes=_mem_available_bytes(host.meminfo_file),
+        cgroup_headroom_bytes=_cgroup_headroom_bytes(host),
+    )
+
+
+@dataclass(frozen=True)
+class HeldRoot:
+    """A root this process allocated, and the flock'ed lock beside it that marks its session alive."""
+
+    root: Path
+    lock: Path
+    lock_fd: int
+
+
+def _private_parent(mount: Path, uid: int) -> Path:
+    return mount / f'df{uid}'
+
+
+def new_root_path(mount: Path, *, uid: int) -> Path:
+    """A fresh candidate root under *mount* for *uid*, kept short for AF_UNIX socket paths; nothing is created."""
+    return _private_parent(mount, uid) / secrets.token_hex(_ROOT_NAME_BYTES)
+
+
+def _lock_for(root: Path) -> Path:
+    return root.with_name(root.name + _LOCK_SUFFIX)
+
+
+def _require_private_dir(directory: Path) -> None:
+    """Refuse *directory* unless it is a real directory that only this uid can enter."""
+    status = directory.lstat()
+    if not stat.S_ISDIR(status.st_mode):
+        raise NotADirectoryError(f'{directory} is not a real directory')
+    if status.st_uid != os.getuid():
+        raise PermissionError(f'{directory} is owned by uid {status.st_uid}, not {os.getuid()}')
+    if status.st_mode & 0o077:
+        raise PermissionError(f'{directory} is open to other users (mode {stat.S_IMODE(status.st_mode):o})')
+
+
+def _same_file(fd: int, path: Path) -> bool:
+    try:
+        status = path.lstat()
+    except OSError:
+        return False
+    held = os.fstat(fd)
+    return (status.st_dev, status.st_ino) == (held.st_dev, held.st_ino)
+
+
+def _reap_dead_roots(parent: Path) -> None:
+    """Remove every root in *parent* whose lock no live process holds, and that lock."""
+    for lock in parent.glob(f'*{_LOCK_SUFFIX}'):
+        try:
+            fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        if _same_file(fd, lock):
+            release(HeldRoot(lock.with_name(lock.name[:-len(_LOCK_SUFFIX)]), lock, fd))
+        else:
+            os.close(fd)
+
+
+def _take_lock(lock: Path) -> int | None:
+    """A new lock file at *lock*, flock'ed; None when the name is taken or a reaper got to it first.
+
+    A reaper that flocks the file before this does unlinks it, so the name is checked again once held.
+    """
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    if not _same_file(fd, lock):
+        os.close(fd)
+        return None
+    return fd
+
+
+def allocate_root(mount: Path) -> HeldRoot:
+    """A fresh private root under *mount*, after reaping dead sessions' roots; its lock is taken before it exists."""
+    uid = os.getuid()
+    parent = _private_parent(mount, uid)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(parent, 0o700)
+    _require_private_dir(parent)
+    _reap_dead_roots(parent)
+    for _ in range(_ROOT_NAME_ATTEMPTS):
+        root = new_root_path(mount, uid=uid)
+        lock = _lock_for(root)
+        fd = _take_lock(lock)
+        if fd is None:
+            continue
+        try:
+            os.mkdir(root, 0o700)
+            _require_private_dir(root)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                lock.unlink()
+            os.close(fd)
+            raise
+        return HeldRoot(root, lock, fd)
+    raise FileExistsError(f'all {_ROOT_NAME_ATTEMPTS} root names tried in {parent} were taken')
+
+
+def _make_dirs_user_writable(root: Path) -> None:
+    """Make every real directory under *root* user-rwx; symlinks are never followed."""
+    with contextlib.suppress(OSError):
+        os.chmod(root, 0o700)
+    for parent, dirnames, _ in os.walk(root):
+        for name in dirnames:
+            directory = os.path.join(parent, name)
+            if not os.path.islink(directory):
+                with contextlib.suppress(OSError):
+                    os.chmod(directory, 0o700)
+
+
+def release(held: HeldRoot) -> None:
+    """Remove *held*'s root, retrying once with its directories made writable, then its lock; never raises."""
+    shutil.rmtree(held.root, ignore_errors=True)
+    if os.path.lexists(held.root):
+        _make_dirs_user_writable(held.root)
+        shutil.rmtree(held.root, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        held.lock.unlink()
+    with contextlib.suppress(OSError):
+        os.close(held.lock_fd)
