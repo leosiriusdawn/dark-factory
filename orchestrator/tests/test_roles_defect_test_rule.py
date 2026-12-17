@@ -41,7 +41,7 @@ _SENTINEL = '\n## DEFECT-TEST-RULE-SENTINEL-7047\n'
 
 #: The roles that fix code (PRD decision 17). Editorial, not derived: ARCHITECT
 #: also runs the replan and IMPLEMENTER the amender.
-_FIXING_ROLES = frozenset({'architect', 'implementer', 'simple_task', 'debugger', 'steward'})
+_FIXING_ROLES = frozenset({'architect', 'implementer', 'simple_task', 'leaf_owner', 'debugger', 'steward'})
 
 _RULE_CONTRACT = SpliceContract(
     constant_name='DEFECT_TEST_RULE',

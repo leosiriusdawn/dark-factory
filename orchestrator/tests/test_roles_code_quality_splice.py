@@ -28,7 +28,11 @@ from orchestrator.agents.roles import (
 )
 
 #: The roles that judge or design code, and so are given the block.
-_CODE_QUALITY_ROLES = frozenset({'architect', 'deep_reviewer', 'reviewer_comprehensive'})
+_CODE_QUALITY_ROLES = frozenset({'architect', 'deep_reviewer', 'leaf_owner', 'reviewer_comprehensive'})
+
+# The roles that design code and record a split's heuristic-14 measurement: the
+# architect, and the leaf owner, which plans its own leaf (task 5372).
+_ARCHITECT_ADDENDUM_ROLES = frozenset({'architect', 'leaf_owner'})
 
 #: Any allowed executor model: nothing is pinned for any of them, so the value
 #: only has to be a real resolve() key, not a particular one.
@@ -197,7 +201,7 @@ class TestCodeQualitySplice:
             ),
         )
 
-    @pytest.mark.parametrize('role_name', ['architect', 'deep_reviewer'])
+    @pytest.mark.parametrize('role_name', ['architect', 'deep_reviewer', 'leaf_owner'])
     def test_the_spec_less_carriers_did_not_gain_a_prompt_spec(self, role_name):
         # Both carry the block as a plain concatenated constant, exactly like
         # their four sibling shared blocks. The set-wide equality over every
@@ -220,6 +224,7 @@ class TestCodeQualitySplice:
         # carry it would duplicate the rendered doc, so it is appended at the
         # ARCHITECT call site instead. This pins that the split has not
         # silently collapsed in either direction.
-        assert ARCHITECT_CODE_QUALITY_ADDENDUM in resolved_prompts['architect']
-        for role_name in sorted(_CODE_QUALITY_ROLES - {'architect'}):
+        for role_name in sorted(_ARCHITECT_ADDENDUM_ROLES):
+            assert ARCHITECT_CODE_QUALITY_ADDENDUM in resolved_prompts[role_name]
+        for role_name in sorted(_CODE_QUALITY_ROLES - _ARCHITECT_ADDENDUM_ROLES):
             assert ARCHITECT_CODE_QUALITY_ADDENDUM not in resolved_prompts[role_name]
