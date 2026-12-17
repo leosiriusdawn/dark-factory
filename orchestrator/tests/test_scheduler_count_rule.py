@@ -34,7 +34,6 @@ from _scheduler_owner import schedulers as schedulers
 from shared.scheduler_state import BuiltOnRecord, HolderRoles
 
 from orchestrator.attempt_register import AttemptOrigin
-from orchestrator.config import EarlyStartConfig
 from orchestrator.lock_table import EdgeKind
 from orchestrator.pin_reservation import Blocker, BlockerKind, PinOrder
 
@@ -250,7 +249,7 @@ class TestRelease:
 
 async def test_pin_blocked_names_a_sealed_holder(schedulers: Schedulers, tmp_path):
     """W writes b.py, so the pin stays blocked though it could be built on H."""
-    world = park_world(schedulers, tmp_path, pinned=('P1',), early_start=EarlyStartConfig(enabled=True))
+    world = park_world(schedulers, tmp_path, pinned=('P1',))
     attempts = world.scheduler.attempts
     attempts.create('H', AttemptOrigin.CLAIM)
     assert world.scheduler.lock_table.try_acquire('H', ['a.py'])

@@ -1454,11 +1454,13 @@ class EarlyStartConfig(BaseModel):
     """
 
     enabled: bool = Field(
-        default=False,
+        default=True,
         description=(
             'Gates new starts on queued work only; a task that already has edges '
             'finishes under section 5.6 of plans/start-on-queued-work-prd.md '
-            'whatever it says. Off in the code until T10 of that plan.'
+            'whatever it says. Turned off, no edge is created, and every start, '
+            'widening, restore and reservation decision about a task without an '
+            'edge returns to the ordinary rules (invariant 12 of that plan).'
         ),
     )
     merge_entry_alert_secs: float = Field(
