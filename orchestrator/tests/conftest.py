@@ -54,6 +54,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_scratch_temp import arm_scratch_temp_root
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -655,9 +656,13 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Refuse an unsafe ``--basetemp``, arm the suite-wide defences, register plugins and markers.
+    """Choose the scratch temp root, refuse an unsafe ``--basetemp``, arm the suite-wide defences, register plugins and markers.
 
-    The ``reject_unsafe_basetemp`` call comes FIRST and is unrelated to the
+    ``arm_scratch_temp_root`` comes first, so ``reject_unsafe_basetemp`` and
+    ``arm_cost_class_enforcement`` both see the basetemp and temp root it chose
+    (df_pytest_scratch_temp.py, task 13893).
+
+    The ``reject_unsafe_basetemp`` call comes next and is unrelated to the
     marker below: it aborts collection when ``--basetemp`` points inside a live
     task worktree, where every git command this suite runs would resolve against
     the enclosing worktree's repo (task 3355, incident esc-3072-3).
@@ -679,6 +684,7 @@ def pytest_configure(config: pytest.Config) -> None:
     ``addopts`` doesn't set that flag, so this is precautionary rather than
     load-bearing yet.
     """
+    arm_scratch_temp_root(config)
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)

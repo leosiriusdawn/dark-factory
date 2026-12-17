@@ -742,6 +742,46 @@ and the verdict stands unrecorded.
   leg's pytest session loses its `tmp_path` dirs. Only hosts that suspend,
   such as laptops, are exposed.
 
+### The orchestrator suite's tmpfs scratch temp root (task 13893)
+
+- **What it does.** The orchestrator test suite chooses its temp root before
+  anything else in `orchestrator/tests/conftest.py::pytest_configure`
+  (`df_pytest_scratch_temp.py::arm_scratch_temp_root`). A session given no
+  `--basetemp` puts its tree on tmpfs, at `/dev/shm/df<uid>/<4 hex chars>`
+  with a `.lock` file beside it, when every floor below clears. Its basetemp
+  is then `<root>/b`, and `TMPDIR`, `PYTEST_DEBUG_TEMPROOT` and
+  `DF_TEST_SCRATCH_ROOT` point at the root, so xdist workers and nested
+  sessions inherit it. In a verify leg that means the orchestrator session's
+  tree is on tmpfs, not under the leg's `<tmp>/dfpt-<uid>` root. No other
+  suite arms it.
+- **Floors.** Every reading must be at or above its floor, or the session
+  stays on disk:
+  - tmpfs free space 4 GiB;
+  - `MemAvailable` 16 GiB;
+  - cgroup v2 memory headroom 8 GiB. That is the least, over the process's
+    cgroup and its ancestors, of the lower of `memory.max` and `memory.high`,
+    minus `memory.current`. tmpfs pages are RAM charged to the leg's cgroup,
+    so a small verify scope falls back rather than risk an OOM-killed leg.
+  The constants are `TMPFS_FREE_FLOOR_BYTES`, `MEM_AVAILABLE_FLOOR_BYTES` and
+  `CGROUP_HEADROOM_FLOOR_BYTES` in `df_pytest_scratch_temp.py`.
+- **Keeping a host on disk.** `DF_TEST_SCRATCH_TMPFS=0` in the environment the
+  leg's pytest inherits keeps the session on disk; `verify_env:` in a
+  project's config sets it for every leg of that project. Any value other
+  than `0` or `1` is a usage error.
+- **Reading a leg's log.** The controller writes one terminal-summary line
+  beginning `df-scratch-temp:`, after the failure and warning sections and
+  before pytest's short test summary and final counts line. On
+  tmpfs it names the root and the MiB the tree held at session end, which is
+  the session's peak, because nothing is deleted mid-session. On disk it
+  names the reason, for example
+  `df-scratch-temp: disk (MemAvailable below floor: ...)`.
+- **When it goes.** The root is removed when the session ends, pass or fail.
+  A killed session's root stays until the next orchestrator session on that
+  host allocates. That session removes every root whose lock no live process
+  holds. To keep a failed run's tmp dirs, run it with
+  `DF_TEST_SCRATCH_TMPFS=0`. Measure leftovers with
+  `du -sh /dev/shm/df$(id -u)`.
+
 ### Reading a task-verify admission wait
 
 Before a gated verify leg (role `task`, a task's own verify, or role
