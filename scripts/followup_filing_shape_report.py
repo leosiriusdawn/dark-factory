@@ -63,6 +63,34 @@ SERIES, each gated by the producer named in brackets:
   per bundle p50 / p90 over the bundles filed; and, over all time, bundles with
   no created_at (filing time unknown) and tasks whose followup_items does not
   decode (undecodable, kept out of every other figure).
+- LANDINGS AND VERIFIES [merge_finalized_events], S4's and S5's rules so the
+  baselines compare like for like:
+  - a task's LANDING is its first merge_finalized with data.state 'done'; it
+    counts when that falls in the window;
+  - a LOW-FU landing is a landed task with priority low or polish and
+    metadata.source 'agent-followup' (S5's strict rule); a BUNDLE landing is a
+    landed task whose followup_items holds at least one item;
+  - one TASK VERIFY is a verify_admission_plan for that task_id with data.role
+    'task', data.outcome 'returned' and at least one data.legs[] slot_held, at
+    or before the landing (S4: the admission plan is emitted for pass and fail
+    alike); one MERGE VERIFY is a merge_verify for that task_id at or before it;
+  - figures: low-FU landings, also scaled to S5's 31.5-day window; bundle
+    landings and their items; mean task, merge and total verifies per low-FU
+    landing and per bundle landing, beside the baseline.
+  S5 counted landings that landed files, read from git; this counts
+  merge_finalized done, which is S4's landing rule.
+
+BASELINES (BASELINES below, one row per baselined project; any other project
+prints "no baseline"):
+
+- low-FU landings per 31.5-day window, S5 (2026-10-02 to 11-02): df 230,
+  reify 151, sc 553, scp 402. plans/portfolio-review-2026-11-01/followups/task-shape.md
+  §7 and task-shape-seats/S5.md; df's also in plans/follow-up-filing-shape-prd.md §6 row θ.
+- task and merge verifies per landing, S4: df 2.58 + 1.36, reify 2.38 + 1.14,
+  sc 2.59 + 1.01, scp 2.36 + 1.04. task-shape.md §3 and task-shape-seats/S4.md.
+- held at the hold's first backfill: df 1,332, reify 6, sc 26, scp 91.
+  plans/follow-up-filing-shape-prd.md §2.
+  (task-shape.md and its seats live untracked in the main checkout.)
 
 EXIT CODES: 0 when the report printed; 2 on a usage error, no resolvable
 project root, an absent or unreadable tasks.db, or an unreadable runs.db or
@@ -81,6 +109,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 import _checkout as _checkout
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
@@ -434,6 +463,191 @@ def measure_bundles(project: Project, window: Window) -> BundleFigures:
 
 
 @dataclass(frozen=True)
+class Baseline:
+    """One project's pre-shape baselines; the module docstring's BASELINES cites each."""
+
+    low_fu_landings_per_s5_window: int
+    task_verifies_per_landing: float
+    merge_verifies_per_landing: float
+    backfill_held: int
+
+
+S5_WINDOW_DAYS = 31.5
+BASELINES: Mapping[str, Baseline] = MappingProxyType({
+    'dark_factory': Baseline(230, 2.58, 1.36, 1332),
+    'reify': Baseline(151, 2.38, 1.14, 6),
+    'solar_challenge': Baseline(553, 2.59, 1.01, 26),
+    'solar_challenge_platform': Baseline(402, 2.36, 1.04, 91),
+})
+LOW_FU_PRIORITIES = frozenset({'low', 'polish'})
+FOLLOWUP_SOURCE = 'agent-followup'
+
+
+@dataclass(frozen=True)
+class LandingBaseline:
+    low_fu_landings_per_s5_window: int
+    task_verifies_per_landing: float
+    merge_verifies_per_landing: float
+    total_verifies_per_landing: float
+
+
+@dataclass(frozen=True)
+class VerifyMeans:
+    landings: int
+    task_verifies: float | None
+    merge_verifies: float | None
+    total_verifies: float | None
+
+
+@dataclass(frozen=True)
+class LandingFigures:
+    low_fu_landings: int
+    low_fu_landings_per_s5_window: float
+    bundle_landings: int
+    items_landed: int
+    low_fu_verifies: VerifyMeans
+    bundle_verifies: VerifyMeans
+    baseline: LandingBaseline | None
+
+    def markdown(self) -> list[str]:
+        def means(name: str, row: VerifyMeans) -> tuple[object, ...]:
+            return (name, row.landings, row.task_verifies, row.merge_verifies, row.total_verifies)
+
+        baseline = self.baseline
+        baseline_row = (
+            ('S4 baseline', '-', baseline.task_verifies_per_landing, baseline.merge_verifies_per_landing,
+             baseline.total_verifies_per_landing)
+            if baseline is not None else ('S4 baseline', 'no baseline', '-', '-', '-')
+        )
+        s5 = baseline.low_fu_landings_per_s5_window if baseline is not None else 'no baseline'
+        return [
+            f'Low-FU landings in window: {self.low_fu_landings}; scaled to S5\'s {S5_WINDOW_DAYS}-day '
+            f'window: {self.low_fu_landings_per_s5_window}; S5 baseline: {s5}.',
+            f'Bundle landings in window: {self.bundle_landings}, carrying {self.items_landed} items.',
+            '',
+            *markdown_table(
+                ('landings', 'n', 'task verifies / landing', 'merge verifies / landing', 'total / landing'),
+                [means('low-FU', self.low_fu_verifies), means('bundle', self.bundle_verifies), baseline_row],
+            ),
+            '',
+            'S5 counted landings that landed files, read from git; a landing here is the first '
+            'merge_finalized done, which is S4\'s rule.',
+        ]
+
+
+def _aware(at: datetime) -> datetime:
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+
+
+def first_landings(project: Project) -> dict[str, datetime]:
+    """Each task's first merge_finalized with data.state 'done'."""
+    landed: dict[str, datetime] = {}
+    for row in project.events[EventType.merge_finalized]:
+        if row.task_id is None or row.data.get('state') != 'done':
+            continue
+        at = _aware(row.timestamp)
+        if row.task_id not in landed or at < landed[row.task_id]:
+            landed[row.task_id] = at
+    return landed
+
+
+def is_task_verify(row: EventRow) -> bool:
+    """S4's one task verify: an admission plan for a task, returned, with a granted leg."""
+    legs = row.data.get('legs')
+    return (
+        row.data.get('role') == 'task'
+        and row.data.get('outcome') == 'returned'
+        and isinstance(legs, list)
+        and any(isinstance(leg, Mapping) and leg.get('slot_held') is True for leg in legs)
+    )
+
+
+def _times_by_task(rows: Sequence[EventRow]) -> dict[str, list[datetime]]:
+    times: dict[str, list[datetime]] = {}
+    for row in rows:
+        if row.task_id is not None:
+            times.setdefault(row.task_id, []).append(_aware(row.timestamp))
+    return times
+
+
+def _mean(values: Sequence[int]) -> float | None:
+    return round(sum(values) / len(values), 2) if values else None
+
+
+def _verify_means(
+    landings: Mapping[str, datetime],
+    task_verifies: Mapping[str, Sequence[datetime]],
+    merge_verifies: Mapping[str, Sequence[datetime]],
+) -> VerifyMeans:
+    def before(times: Mapping[str, Sequence[datetime]], task_id: str, landed: datetime) -> int:
+        return sum(1 for at in times.get(task_id, ()) if at <= landed)
+
+    tasks = [before(task_verifies, task_id, landed) for task_id, landed in landings.items()]
+    merges = [before(merge_verifies, task_id, landed) for task_id, landed in landings.items()]
+    return VerifyMeans(
+        landings=len(landings),
+        task_verifies=_mean(tasks),
+        merge_verifies=_mean(merges),
+        total_verifies=_mean([task + merge for task, merge in zip(tasks, merges, strict=True)]),
+    )
+
+
+def is_low_fu(task: TaskRecord) -> bool:
+    return (
+        task.priority in LOW_FU_PRIORITIES
+        and task.metadata is not None
+        and task.metadata.get('source') == FOLLOWUP_SOURCE
+    )
+
+
+def landed_items(task: TaskRecord) -> int:
+    """How many follow-up items *task* carries; 0 for none or an undecodable bundle."""
+    if task.metadata is None or FOLLOWUP_ITEMS_METADATA_KEY not in task.metadata:
+        return 0
+    return bundle_items(task.metadata[FOLLOWUP_ITEMS_METADATA_KEY]) or 0
+
+
+def landing_baseline(project_id: str) -> LandingBaseline | None:
+    baseline = BASELINES.get(project_id)
+    if baseline is None:
+        return None
+    return LandingBaseline(
+        low_fu_landings_per_s5_window=baseline.low_fu_landings_per_s5_window,
+        task_verifies_per_landing=baseline.task_verifies_per_landing,
+        merge_verifies_per_landing=baseline.merge_verifies_per_landing,
+        total_verifies_per_landing=round(
+            baseline.task_verifies_per_landing + baseline.merge_verifies_per_landing, 2,
+        ),
+    )
+
+
+def measure_landings(project: Project, window: Window) -> LandingFigures:
+    """LANDINGS AND VERIFIES in the module docstring."""
+    landings = {
+        task_id: landed
+        for task_id, landed in first_landings(project).items()
+        if window.holds(landed) and task_id in project.tasks
+    }
+    low_fu = {task_id: at for task_id, at in landings.items() if is_low_fu(project.tasks[task_id])}
+    items = {task_id: landed_items(project.tasks[task_id]) for task_id in landings}
+    bundles = {task_id: at for task_id, at in landings.items() if items[task_id] > 0}
+    task_verifies = _times_by_task(
+        [row for row in project.events[EventType.verify_admission_plan] if is_task_verify(row)]
+    )
+    merge_verifies = _times_by_task(project.events[EventType.merge_verify])
+    window_days = (window.until - window.since).total_seconds() / 86400
+    return LandingFigures(
+        low_fu_landings=len(low_fu),
+        low_fu_landings_per_s5_window=round(len(low_fu) * S5_WINDOW_DAYS / window_days, 1),
+        bundle_landings=len(bundles),
+        items_landed=sum(items[task_id] for task_id in bundles),
+        low_fu_verifies=_verify_means(low_fu, task_verifies, merge_verifies),
+        bundle_verifies=_verify_means(bundles, task_verifies, merge_verifies),
+        baseline=landing_baseline(project.project_id),
+    )
+
+
+@dataclass(frozen=True)
 class Placeholder:
     """A series whose figures are not wired yet."""
 
@@ -441,7 +655,7 @@ class Placeholder:
         return ['(figures not yet measured)']
 
 
-Figures = BundleFigures | Placeholder
+Figures = BundleFigures | LandingFigures | Placeholder
 
 
 @dataclass(frozen=True)
@@ -470,7 +684,7 @@ def _placeholder(_project: Project, _window: Window) -> Figures:
 
 SERIES: Mapping[str, SeriesSpec] = {
     'bundles': SeriesSpec('Bundles filed', Producer.FOLLOWUP_ITEMS, measure_bundles),
-    'landings': SeriesSpec('Landings and verifies', Producer.MERGE_FINALIZED_EVENTS, _placeholder),
+    'landings': SeriesSpec('Landings and verifies', Producer.MERGE_FINALIZED_EVENTS, measure_landings),
     'held': SeriesSpec('Held population', Producer.FOLLOWUP_HOLD_RECORDS, _placeholder),
     'promotions': SeriesSpec('Promotions by cause', Producer.FOLLOWUP_HOLD_PROMOTIONS, _placeholder),
     'confusion': SeriesSpec(
