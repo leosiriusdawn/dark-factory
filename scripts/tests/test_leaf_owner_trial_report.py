@@ -27,7 +27,7 @@ from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow_types import WorkflowOutcome
 from shared.cli_result import CliSubtype
-from shared.cost_store import CostStore
+from shared.cost_store import CapReason, CostStore
 from shared.execution_path import ExecutionPath
 from shared.merge_state import MergeState
 from shared.run_events import EventType
@@ -151,6 +151,7 @@ class TrialScene:
                     account_name='max-a', model='opus', role=role, cost_usd=cost_usd,
                     input_tokens=None, output_tokens=None, cache_read_tokens=None,
                     cache_create_tokens=None, duration_ms=1000, capped=capped,
+                    capped_reason=CapReason.TURNS if capped else None,
                     started_at=started_at, completed_at=started_at,
                     invocation_id=invocation_id, attempt=attempt, returned=returned,
                 )
@@ -239,18 +240,24 @@ def test_invocations_cost_and_verify_attempts_are_summed_per_task(scene, repo):
     scene.invocation('30', role='merger', cost_usd=0.75, started_at=_at(minutes=41),
                      invocation_id='inv-m', attempt=2, returned=True)
     scene.invocation('31', role='architect', cost_usd=9.0, started_at=_at(minutes=2))
+    scene.select('32', _at(minutes=3), arm=PIPE)
+    scene.task_result('32', WorkflowOutcome.REQUEUED, _at(minutes=50))
     scene.task_result('30', WorkflowOutcome.REQUEUED, _at(minutes=20), run_id='run-1',
                       verify_attempts=2)
     scene.task_result('30', WorkflowOutcome.DONE, _at(hours=2), run_id='run-2',
                       verify_attempts=1)
 
-    record = _load(scene, repo)['30']
+    records = _load(scene, repo)
+    record = records['30']
 
     assert record.invocations == 3
     assert record.cost_usd == pytest.approx(8.5)
     assert record.verify_attempts == 3
     assert record.dispatch_to_done_secs == pytest.approx(7200.0)
     assert record.terminal_outcome == WorkflowOutcome.DONE.value
+    # A requeue is not terminal, so it is no outcome for the sample.
+    assert records['32'].terminal_outcome is None
+    assert records['32'].has_outcome is False
 
 
 def test_review_issues_is_any_review_issues_escalation(scene, repo):
@@ -371,9 +378,7 @@ def test_fewer_than_the_sample_size_with_an_outcome_is_insufficient():
 
 def test_a_terminal_outcome_without_a_merge_counts_toward_the_sample():
     blocked = _record(39, PIPE, minute=39, landed=None, outcome=WorkflowOutcome.BLOCKED.value)
-    requeued = _record(41, PIPE, minute=41, landed=None, outcome=WorkflowOutcome.REQUEUED.value)
 
-    assert report.evaluate_kill_rule(_balanced(39) + [requeued]) is report.TrialVerdict.INSUFFICIENT
     # The blocked task never enqueued, so it counts as a first enqueue that did not land.
     assert report.evaluate_kill_rule(_balanced(39) + [blocked]) is report.TrialVerdict.NO_KILL
 
