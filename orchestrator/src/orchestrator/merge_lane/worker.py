@@ -6381,8 +6381,10 @@ class SpeculativeMergeWorker:
 
         The harness calls it before the first merge (task 6670) so a task-path
         bench lands on a managed host, with the unreachability thresholds read
-        from *config*, and ``task_held_by`` shows in the snapshot.  Idempotent;
-        it forwards to :meth:`_ensure_host_allocator`.
+        from *config*, and ``task_held_by`` shows in the snapshot.  That call
+        is ``Harness._start_merge_worker``'s, at worker start, and it is made
+        only when a deployed sha is set: without one no remote verify runs.
+        Idempotent; it forwards to :meth:`_ensure_host_allocator`.
         """
         return self._ensure_host_allocator(config)
 
@@ -6398,11 +6400,10 @@ class SpeculativeMergeWorker:
     def _ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator:
         """Lazily build and cache the worker-lifetime HostAllocator.
 
-        Built on first use.  Normally that is the harness at worker start:
-        ``Harness._start_merge_worker`` calls :meth:`ensure_host_allocator`
-        with its config when a deployed sha is set (task 6670).  Failing that,
-        it is built lazily from the first MergeRequest's config; config is not
-        an ``__init__`` argument.  The allocator is built once and reused for
+        Built on first use.  Normally that is the harness, through
+        :meth:`ensure_host_allocator`, whose docstring says when it calls it
+        (task 6670).  Failing that, it is built lazily from the first
+        MergeRequest's config; config is not an ``__init__`` argument.  The allocator is built once and reused for
         the worker's lifetime so RemoteRunner instances are CACHED — enabling
         the ``_last_pushed_main_sha`` dedup across consecutive calls.
 
