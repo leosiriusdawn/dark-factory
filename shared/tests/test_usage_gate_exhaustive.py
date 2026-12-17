@@ -23,6 +23,14 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _usage_gate_seam import (
+    SERVED,
+    RecordingCostStore,
+    SleepRecorder,
+    account,
+    install_probe_cli,
+    pin_inert_probe_cli,
+)
 
 from shared.cli_invoke import AgentResult, invoke_with_cap_retry
 from shared.config_models import AccountConfig, UsageCapConfig
@@ -73,9 +81,18 @@ def make_gate(
     )
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
-    # Mock _run_probe to prevent real subprocess spawning
-    gate._run_probe = AsyncMock(return_value=True)
     return gate
+
+
+def token_for(name: str) -> str:
+    """The OAuth token make_gate gives account *name*."""
+    return f'fake-token-{name}'
+
+
+@pytest.fixture(autouse=True)
+def _inert_probe_cli(tmp_path, monkeypatch):
+    """Pin the probe's CLI at a fake with no answers, so no probe reaches the real claude."""
+    pin_inert_probe_cli(tmp_path, monkeypatch)
 
 
 def make_mock_cost_store() -> AsyncMock:
@@ -200,10 +217,10 @@ class TestCapDetectionPatterns:
 
     def test_marks_correct_account_by_token(self):
         gate = make_gate(['a', 'b'])
-        token_b = gate._accounts[1].token
-        gate.detect_cap_hit('', "You've hit your usage limit resets in 3h", oauth_token=token_b)
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is True
+        gate.detect_cap_hit(
+            '', "You've hit your usage limit resets in 3h", oauth_token=token_for('b'),
+        )
+        assert gate.capped_account_names == ('b',)
 
     # --- Unknown token does not cap any account ---
 
@@ -214,15 +231,14 @@ class TestCapDetectionPatterns:
             '', "You've hit your usage limit resets in 3h", oauth_token='unknown-token'
         )
         assert result is False
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is False
+        assert gate.capped_account_names == ()
 
     # --- No oauth_token and all uncapped ---
 
     def test_no_oauth_token_caps_first_uncapped(self):
         gate = make_gate(['a', 'b'])
         gate.detect_cap_hit('', "You've hit your usage limit resets in 3h", oauth_token=None)
-        assert gate._accounts[0].capped is True
+        assert gate.capped_account_names == ('a',)
 
     # --- Gemini RESOURCE_EXHAUSTED exact case ---
 
@@ -307,45 +323,39 @@ class TestCapDetectionPatterns:
 
 
 class TestNearCapStateDistinction:
-    """Behavioral tests that distinguish NEAR_CAP from CAP_HIT state transitions.
+    """Behavioral tests that distinguish NEAR_CAP from CAP_HIT state transitions."""
 
-    Step 4 (spec-first): test_near_cap_does_not_set_capped_true FAILS until
-    step-5 implementation adds _handle_near_cap_warning and near_cap field.
-    """
+    _NEAR = "You're close to reaching your usage limit. Your plan resets in 4h."
 
     def test_near_cap_does_not_set_capped_true(self):
-        """NEAR_CAP message must NOT set acct.capped=True; must set acct.near_cap=True."""
+        """NEAR_CAP message must NOT cap the account; it must set its near-cap flag."""
         gate = make_gate(['a'])
-        msg = "You're close to reaching your usage limit. Your plan resets in 4h."
-        result = gate.detect_cap_hit('', msg)
-        acct = gate._accounts[0]
+        result = gate.detect_cap_hit('', self._NEAR)
+        snap = account(gate, 'a')
         assert result is True  # detection must still return True
-        assert acct.capped is False  # account is NOT blocked
-        assert acct.near_cap is True  # but the near-cap warning flag is set
+        assert snap.phase is AccountPhase.AVAILABLE  # account is NOT blocked
+        assert snap.near_cap is True  # but the near-cap warning flag is set
 
     def test_cap_hit_still_sets_capped_true(self):
-        """CAP_HIT message must still set acct.capped=True (existing behavior preserved)."""
+        """CAP_HIT message must still cap the account (existing behavior preserved)."""
         gate = make_gate(['a'])
-        msg = "You've hit your usage limit. Your plan resets in 3h."
-        result = gate.detect_cap_hit('', msg)
-        acct = gate._accounts[0]
+        result = gate.detect_cap_hit('', "You've hit your usage limit. Your plan resets in 3h.")
         assert result is True
-        assert acct.capped is True
+        assert gate.capped_account_names == ('a',)
 
     def test_near_cap_then_cap_hit_sets_capped(self):
-        """Near-cap followed by cap-hit on the same account sets capped=True, near_cap=False."""
+        """Near-cap followed by cap-hit on the same account caps it and clears near_cap."""
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
 
-        gate.detect_cap_hit(
-            '', "You're close to reaching your usage limit. Your plan resets in 4h."
-        )
-        assert acct.near_cap is True
-        assert acct.capped is False
+        gate.detect_cap_hit('', self._NEAR)
+        snap = account(gate, 'a')
+        assert snap.near_cap is True
+        assert snap.phase is AccountPhase.AVAILABLE
 
         gate.detect_cap_hit('', "You've hit your usage limit. Your plan resets in 3h.")
-        assert acct.capped is True
-        assert acct.near_cap is False
+        snap = account(gate, 'a')
+        assert snap.phase is AccountPhase.CAPPED
+        assert snap.near_cap is False
 
     def test_near_cap_does_not_close_gate(self):
         """A single-account gate must remain open after a NEAR_CAP message."""
@@ -353,216 +363,143 @@ class TestNearCapStateDistinction:
         gate.detect_cap_hit(
             '', "You're close to reaching your usage limit. Your plan resets in 1h."
         )
-        assert gate._open.is_set() is True
+        assert gate.is_paused is False
 
     def test_near_cap_marks_correct_account_by_token(self):
         """NEAR_CAP message with oauth_token=token_b must set near_cap only on account b."""
         gate = make_gate(['a', 'b'])
-        token_b = gate._accounts[1].token
-        result = gate.detect_cap_hit(
-            '',
-            "You're close to reaching your usage limit. Your plan resets in 4h.",
-            oauth_token=token_b,
-        )
+        result = gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('b'))
         assert result is True
-        assert gate._accounts[0].near_cap is False
-        assert gate._accounts[1].near_cap is True
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is False
-        assert gate._open.is_set() is True
-        assert all(a.resume_task is None for a in gate._accounts)  # wait_for_reset=False (default) → no probe
+        assert account(gate, 'a').near_cap is False
+        assert account(gate, 'b').near_cap is True
+        assert gate.capped_account_names == ()
+        assert gate.is_paused is False
 
     def test_near_cap_unknown_token_does_not_mark_any_account(self):
         """NEAR_CAP with an explicit unknown oauth_token: detect_cap_hit returns False (no account resolved/mutated)."""
         gate = make_gate(['a', 'b'])
-        result = gate.detect_cap_hit(
-            '',
-            "You're close to reaching your usage limit. Your plan resets in 4h.",
-            oauth_token='unknown-token',
-        )
+        result = gate.detect_cap_hit('', self._NEAR, oauth_token='unknown-token')
         assert result is False
-        assert gate._accounts[0].near_cap is False
-        assert gate._accounts[1].near_cap is False
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is False
-        assert gate._open.is_set() is True
-        assert all(a.resume_task is None for a in gate._accounts)  # wait_for_reset=False (default) → no probe
+        assert [snap.near_cap for snap in gate.account_snapshot()] == [False, False]
+        assert gate.capped_account_names == ()
+        assert gate.is_paused is False
 
     def test_near_cap_no_oauth_token_falls_back_to_first_uncapped(self):
         """NEAR_CAP with oauth_token=None falls back to the first uncapped account."""
         gate = make_gate(['a', 'b'])
-        result = gate.detect_cap_hit(
-            '',
-            "You're close to reaching your usage limit. Your plan resets in 4h.",
-            oauth_token=None,
-        )
+        result = gate.detect_cap_hit('', self._NEAR, oauth_token=None)
         assert result is True
-        assert gate._accounts[0].near_cap is True
-        assert gate._accounts[1].near_cap is False
-        assert gate._open.is_set() is True
-        assert all(a.resume_task is None for a in gate._accounts)  # wait_for_reset=False (default) → no probe
-
-    def test_near_cap_does_not_start_resume_probe(self):
-        """NEAR_CAP must NOT launch a resume probe task."""
-        gate = make_gate(['a'], wait_for_reset=True)
-        gate.detect_cap_hit(
-            '', "You're close to reaching your usage limit. Your plan resets in 4h."
-        )
-        acct = gate._accounts[0]
-        assert acct.resume_task is None
-
-    def test_near_cap_fires_cost_event_with_cost_store(self):
-        """_handle_near_cap_warning must fire a cost event when cost_store is set."""
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a'], cost_store=cost_store)
-        msg = "You're close to reaching your usage limit. Your plan resets in 4h."
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate.detect_cap_hit('', msg)
-        mock_fire.assert_called_once()
-
-    def test_near_cap_no_cost_event_without_cost_store(self):
-        """_handle_near_cap_warning must NOT fire a cost event when cost_store is None."""
-        gate = make_gate(['a'], cost_store=None)
-        msg = "You're close to reaching your usage limit. Your plan resets in 4h."
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate.detect_cap_hit('', msg)
-        mock_fire.assert_not_called()
+        assert account(gate, 'a').near_cap is True
+        assert account(gate, 'b').near_cap is False
+        assert gate.is_paused is False
 
     @pytest.mark.asyncio
-    async def test_near_cap_round_trip_via_probe_loop(self):
-        """Round-trip: capped via real path → near-cap warning arrives → probe succeeds → near_cap cleared → re-detected.
+    async def test_near_cap_does_not_start_resume_probe(self, monkeypatch):
+        """NEAR_CAP must NOT launch a resume probe loop, even with wait_for_reset=True."""
+        recorder = SleepRecorder()
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        gate = make_gate(['a'], wait_for_reset=True)
+        try:
+            gate.detect_cap_hit('', self._NEAR)
+            await asyncio.sleep(0)  # one real yield: a started loop would record its first wait
+            assert recorder.slept == []
 
-        This FAILS before the fix (probe loop doesn't clear near_cap) and PASSES after
-        ``acct.near_cap = False`` is added to ``_account_resume_probe_loop``'s success branch.
+            # Positive control: a cap on the same gate does start the loop.
+            gate.detect_cap_hit('', "You've hit your usage limit. Your plan resets in 4h.")
+            await recorder.wait_parked()
+            assert recorder.slept == [300]
+        finally:
+            await gate.shutdown()
 
-        The account is capped first via the real ``_handle_cap_detected`` path (not manual
-        field assignment), then a near-cap warning arrives via ``detect_cap_hit`` with an
-        explicit token so ``_resolve_account`` returns the already-capped account.  This
-        mirrors the defensive case the probe-loop fix guards against.
+    @pytest.mark.asyncio
+    async def test_near_cap_writes_near_cap_row_with_cost_store(self):
+        """A near-cap warning writes one near_cap row naming the account and the reason."""
+        store = RecordingCostStore()
+        gate = make_gate(['a'], cost_store=store)
+        gate.detect_cap_hit('', self._NEAR)
+        await gate.flush_events()
+        assert [(row.account_name, row.event_type) for row in store.rows] == [('a', 'near_cap')]
+        assert store.rows[0].details == {'reason': self._NEAR}
 
-        ``asyncio.sleep`` is patched and ``assert_not_awaited`` enforces the invariant that
-        ``resets_at`` in the past yields ``sleep_for=0``, so sleep must not be called.
+    @pytest.mark.asyncio
+    async def test_near_cap_round_trip_via_probe_loop(self, tmp_path, monkeypatch):
+        """Capped → near-cap warning → probe succeeds → near_cap cleared → re-detected.
+
+        The account is capped until now with wait_for_reset=True, so the gate
+        starts its own resume loop; a near-cap warning then arrives with the
+        capped account's token. The loop needs no wait (the reset has passed),
+        probes the fake CLI, which answers served, and the account resumes
+        with its near-cap flag cleared.
         """
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        recorder = SleepRecorder()
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            gate.detect_cap_hit(
+                '', "You've hit your usage limit · resets in 0m", oauth_token=token_for('a'),
+            )
+            gate.detect_cap_hit(
+                '',
+                "You're close to reaching your usage limit. Your plan resets in 1h.",
+                oauth_token=token_for('a'),
+            )
+            snap = account(gate, 'a')
+            assert snap.phase is AccountPhase.CAPPED
+            assert snap.near_cap is True
 
-        # (1) Cap the account via the real detection path (sets capped=True, near_cap=False,
-        #     pause_started_at, resets_at, and closes the global gate).
-        gate._handle_cap_detected('test', datetime.now(UTC) - timedelta(minutes=1), acct.token)
-        assert acct.capped is True
-        assert acct.pause_started_at is not None  # _handle_cap_detected stamps pause_started_at
+            await store.wait_for('resumed')
 
-        # (2) Simulate a near-cap warning arriving after the account was capped — uses
-        #     oauth_token=acct.token so _resolve_account returns the capped account via
-        #     token match (the fallback scan filters on `not a.capped` but token match does not).
-        gate.detect_cap_hit(
-            '',
-            "You're close to reaching your usage limit. Your plan resets in 1h.",
-            oauth_token=acct.token,
-        )
-        assert acct.near_cap is True
-        assert acct.capped is True
+            snap = account(gate, 'a')
+            assert snap.phase is AccountPhase.PROBING
+            assert snap.near_cap is False
+            assert recorder.slept == []  # a reset already reached needs no wait
 
-        # (3) Run probe loop; assert_not_awaited enforces resets_at-in-the-past → sleep_for=0 invariant.
-        with patch('shared.usage_gate.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
-            mock_sleep.assert_not_awaited()
-
-        # (4) Account must be uncapped AND near_cap must be cleared — FAIL-BEFORE-FIX assertion
-        assert acct.capped is False
-        assert acct.near_cap is False  # This fails until the fix is applied
-
-        # (5) Re-detect near_cap — proves the flag can be set again after the clear
-        gate.detect_cap_hit(
-            '', "You're close to reaching your usage limit. Your plan resets in 2h."
-        )
-        assert acct.near_cap is True
+            gate.detect_cap_hit(
+                '', "You're close to reaching your usage limit. Your plan resets in 2h."
+            )
+            assert account(gate, 'a').near_cap is True
+        finally:
+            await gate.shutdown()
 
     def test_near_cap_multi_account_isolation_keeps_gate_open(self):
-        """Multi-account: NEAR_CAP on one account leaves the other untouched and gate open.
-
-        Verifies two acceptance criteria together:
-        - Exactly one account gets near_cap=True (the resolved account); the other stays False.
-        - The gate remains open (_open.is_set() is True) because near-cap never closes the gate.
-        """
+        """Multi-account: NEAR_CAP on one account leaves the other untouched and gate open."""
         gate = make_gate(['a', 'b'])
         gate.detect_cap_hit(
             '',
-            "You're close to reaching your usage limit. Your plan resets in 4h.",
+            self._NEAR,
             oauth_token=None,  # routes to first uncapped account ('a')
         )
-        near_cap_count = sum(a.near_cap for a in gate._accounts)
-        assert near_cap_count == 1
-        assert gate._accounts[0].near_cap is True
-        assert gate._accounts[1].near_cap is False
-        assert all(not a.capped for a in gate._accounts)
-        assert gate._open.is_set() is True
+        assert [snap.near_cap for snap in gate.account_snapshot()] == [True, False]
+        assert gate.capped_account_names == ()
+        assert gate.is_paused is False
 
     def test_near_cap_with_precapped_account_falls_back_to_next_uncapped(self):
-        """NEAR_CAP with oauth_token=None skips the pre-capped account and sets near_cap on 'b'.
-
-        Exercises the ``if not a.capped`` skip branch in ``_resolve_account``'s
-        first-uncapped fallback.  Account 'a' is capped via the real
-        ``_handle_cap_detected`` path (not manual field assignment) before the
-        NEAR_CAP message arrives, so ``_resolve_account(None)`` skips it and
-        returns account 'b'.
-        """
+        """NEAR_CAP with oauth_token=None skips the pre-capped account and sets near_cap on 'b'."""
         gate = make_gate(['a', 'b'])
-        acct_a = gate._accounts[0]
+        drive_to(gate, 'a', AccountPhase.CAPPED)
 
-        # Pre-cap account 'a' using the real detection path.
-        gate._handle_cap_detected(
-            'pre-capped', datetime.now(UTC) - timedelta(minutes=1), acct_a.token
-        )
-        assert acct_a.capped is True
-
-        # NEAR_CAP with no token — should fall back to first uncapped account ('b').
-        result = gate.detect_cap_hit(
-            '',
-            "You're close to reaching your usage limit. Your plan resets in 4h.",
-            oauth_token=None,
-        )
+        result = gate.detect_cap_hit('', self._NEAR, oauth_token=None)
 
         assert result is True
-        assert gate._accounts[0].capped is True      # 'a' stays capped
-        assert gate._accounts[0].near_cap is False   # cap clears near_cap; NEAR_CAP did not touch 'a'
-        assert gate._accounts[1].near_cap is True    # 'b' got the near-cap flag
-        assert gate._accounts[1].capped is False     # 'b' is not capped
-        assert gate._open.is_set() is True           # NEAR_CAP must never close the gate
-        assert all(a.resume_task is None for a in gate._accounts)  # wait_for_reset=False → no probe
+        assert account(gate, 'a').phase is AccountPhase.CAPPED  # 'a' stays capped
+        assert account(gate, 'a').near_cap is False  # NEAR_CAP did not touch 'a'
+        assert account(gate, 'b').near_cap is True  # 'b' got the near-cap flag
+        assert gate.capped_account_names == ('a',)  # 'b' is not capped
+        assert gate.is_paused is False  # NEAR_CAP must never close the gate
 
     def test_near_cap_all_accounts_capped_returns_false(self):
-        """NEAR_CAP with oauth_token=None returns False when all accounts are capped.
-
-        Exercises the edge case where ``_resolve_account(None)`` iterates all accounts,
-        finds every one capped (``if not a.capped`` never passes), and returns ``None``.
-        ``_handle_near_cap_warning`` propagates this as ``False`` — no state is mutated.
-        """
+        """NEAR_CAP with oauth_token=None returns False when all accounts are capped."""
         gate = make_gate(['a', 'b'])
-        acct_a, acct_b = gate._accounts[0], gate._accounts[1]
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+        drive_to(gate, 'b', AccountPhase.CAPPED)
+        before = gate.account_snapshot()
 
-        # Pre-cap both accounts via the real detection path.
-        gate._handle_cap_detected(
-            'pre-capped-a', datetime.now(UTC) - timedelta(minutes=2), acct_a.token
-        )
-        gate._handle_cap_detected(
-            'pre-capped-b', datetime.now(UTC) - timedelta(minutes=1), acct_b.token
-        )
-        assert acct_a.capped is True
-        assert acct_b.capped is True
+        result = gate.detect_cap_hit('', self._NEAR, oauth_token=None)
 
-        # NEAR_CAP with no token — _resolve_account returns None, no account mutated.
-        result = gate.detect_cap_hit(
-            '',
-            "You're close to reaching your usage limit. Your plan resets in 4h.",
-            oauth_token=None,
-        )
-
-        assert result is False                           # no account was resolved
-        assert acct_a.near_cap is False                 # unchanged
-        assert acct_b.near_cap is False                 # unchanged
-        assert acct_a.capped is True                    # still capped
-        assert acct_b.capped is True                    # still capped
+        assert result is False  # no account was resolved
+        assert gate.account_snapshot() == before  # nothing changed
 
 
 # =========================================================================
@@ -571,7 +508,7 @@ class TestNearCapStateDistinction:
 
 
 class TestCapHitNowUsingExtraSemantics:
-    """Asserts that 'You're now using extra' prefix routes to CAP_HIT (acct.capped=True), not NEAR_CAP.
+    """Asserts that the 'You're now using extra' prefix is a cap hit, not a near-cap.
 
     Semantically 'now using extra compute credits' means the account has crossed
     its base plan's hard cap and is billing overage, so it must close the gate
@@ -579,50 +516,49 @@ class TestCapHitNowUsingExtraSemantics:
     """
 
     # All messages include 'resets' as a secondary keyword so they remain valid
-    # through the step-6 CAP_CONFIRM_KEYWORDS enforcement.
+    # through the CAP_CONFIRM_KEYWORDS enforcement.
 
     _MSG = "You're now using extra compute credits. Your plan resets in 4h."
 
     def test_now_using_extra_sets_capped_true(self):
-        """'You're now using extra' must set acct.capped=True (CAP_HIT routing)."""
+        """'You're now using extra' must cap the account."""
         gate = make_gate(['a'])
         gate.detect_cap_hit('', self._MSG)
-        acct = gate._accounts[0]
-        assert acct.capped is True
+        assert gate.capped_account_names == ('a',)
 
     def test_now_using_extra_does_not_set_near_cap(self):
-        """'You're now using extra' must leave acct.near_cap=False (not NEAR_CAP routing)."""
+        """'You're now using extra' must leave the near-cap flag unset."""
         gate = make_gate(['a'])
         gate.detect_cap_hit('', self._MSG)
-        acct = gate._accounts[0]
-        assert acct.near_cap is False
+        assert account(gate, 'a').near_cap is False
 
-    def test_now_using_extra_routes_to_handle_cap_detected(self):
-        """Only _handle_cap_detected must be called, not _handle_near_cap_warning."""
-        gate = make_gate(['a'])
-        with (
-            patch.object(gate, '_handle_cap_detected') as mock_cap,
-            patch.object(gate, '_handle_near_cap_warning') as mock_near,
-        ):
-            gate.detect_cap_hit('', self._MSG)
-        mock_cap.assert_called_once()
-        mock_near.assert_not_called()
+    @pytest.mark.asyncio
+    async def test_now_using_extra_records_a_cap_not_a_near_cap(self):
+        """The cap path runs, not the near-cap path: one cap_hit row and no near_cap row."""
+        store = RecordingCostStore()
+        gate = make_gate(['a'], cost_store=store)
+        gate.detect_cap_hit('', self._MSG)
+        await gate.flush_events()
+        snap = account(gate, 'a')
+        assert snap.phase is AccountPhase.CAPPED
+        assert snap.near_cap is False
+        assert [row.event_type for row in store.rows] == ['cap_hit']
 
     def test_now_using_extra_closes_gate_when_single_account(self):
-        """A single-account gate must close (_open cleared) after a cap hit."""
+        """A single-account gate must pause after a cap hit."""
         gate = make_gate(['a'])
         gate.detect_cap_hit('', self._MSG)
-        assert gate._open.is_set() is False
+        assert gate.is_paused is True
 
     def test_now_using_extra_parses_resets_at_from_message(self):
-        """_handle_cap_detected must parse 'resets in 4h' and set acct.resets_at ~4h ahead."""
+        """The cap parses 'resets in 4h' and carries a reset ~4h ahead."""
         gate = make_gate(['a'])
         before = datetime.now(UTC)
         gate.detect_cap_hit('', self._MSG)
-        acct = gate._accounts[0]
-        assert acct.resets_at is not None
+        resets_at = account(gate, 'a').resets_at
+        assert resets_at is not None
         expected = before + timedelta(hours=4)
-        assert abs((acct.resets_at - expected).total_seconds()) < 5
+        assert abs((resets_at - expected).total_seconds()) < 5
 
 
 # =========================================================================
@@ -635,7 +571,7 @@ class TestCapConfirmKeywordEnforcement:
 
     The secondary keyword guard ('resets', 'usage limit', 'upgrade your plan',
     'upgrade your subscription') must be present in the combined text before
-    routing to _handle_cap_detected or _handle_near_cap_warning. This is the
+    the gate records a cap or a near-cap. This is the
     defense-in-depth guard against false positives on ambiguous generic prefixes
     like 'You've used' or 'You're close to'.
 
@@ -651,41 +587,36 @@ class TestCapConfirmKeywordEnforcement:
         # generic verb-use of 'used' (e.g. 'used this tool correctly' / 'used the --verbose
         # flag incorrectly') must not be misclassified as a cap hit.
         result = gate.detect_cap_hit('', "You've used the --verbose flag incorrectly")
-        acct = gate._accounts[0]
         assert result is False
-        assert acct.capped is False
+        assert gate.capped_account_names == ()
 
     def test_near_cap_prefix_without_confirm_keyword_returns_false(self):
         """NEAR_CAP prefix alone must not trigger detection when no secondary keyword present."""
         gate = make_gate(['a'])
         result = gate.detect_cap_hit('', "You're close to the finish line")
-        acct = gate._accounts[0]
         assert result is False
-        assert acct.near_cap is False
+        assert account(gate, 'a').near_cap is False
 
     def test_cap_hit_prefix_with_resets_keyword_returns_true(self):
         """Prefix + 'resets' secondary keyword must trigger CAP_HIT detection."""
         gate = make_gate(['a'])
         result = gate.detect_cap_hit('', "You've hit your quota. resets in 3h.")
-        acct = gate._accounts[0]
         assert result is True
-        assert acct.capped is True
+        assert gate.capped_account_names == ('a',)
 
     def test_cap_hit_prefix_with_usage_limit_keyword_returns_true(self):
         """Prefix + 'usage limit' secondary keyword must trigger CAP_HIT detection."""
         gate = make_gate(['a'])
         result = gate.detect_cap_hit('', "You've hit your usage limit")
-        acct = gate._accounts[0]
         assert result is True
-        assert acct.capped is True
+        assert gate.capped_account_names == ('a',)
 
     def test_cap_hit_prefix_with_upgrade_your_plan_keyword_returns_true(self):
         """Prefix + 'upgrade your plan' secondary keyword must trigger CAP_HIT detection."""
         gate = make_gate(['a'])
         result = gate.detect_cap_hit('', "You've used all credits. Upgrade your plan for more.")
-        acct = gate._accounts[0]
         assert result is True
-        assert acct.capped is True
+        assert gate.capped_account_names == ('a',)
 
     def test_cap_hit_prefix_with_upgrade_your_subscription_keyword_returns_true(self):
         """Prefix + 'upgrade your subscription' secondary keyword must trigger CAP_HIT detection."""
@@ -693,9 +624,8 @@ class TestCapConfirmKeywordEnforcement:
         result = gate.detect_cap_hit(
             '', "You've used all credits. Upgrade your subscription for more."
         )
-        acct = gate._accounts[0]
         assert result is True
-        assert acct.capped is True
+        assert gate.capped_account_names == ('a',)
 
     def test_non_cap_upgrade_message_returns_false(self):
         """Non-cap 'upgrade' message must NOT be misclassified as a cap hit.
@@ -709,17 +639,15 @@ class TestCapConfirmKeywordEnforcement:
         """
         gate = make_gate(['a'])
         result = gate.detect_cap_hit('', "You've used the CLI. Upgrade to v2 for more features.")
-        acct = gate._accounts[0]
         assert result is False
-        assert acct.capped is False
+        assert gate.capped_account_names == ()
 
     def test_near_cap_prefix_with_confirm_keyword_returns_true(self):
         """NEAR_CAP prefix + secondary keyword must trigger near-cap detection."""
         gate = make_gate(['a'])
         result = gate.detect_cap_hit('', "You're close to your usage limit")
-        acct = gate._accounts[0]
         assert result is True
-        assert acct.near_cap is True
+        assert account(gate, 'a').near_cap is True
 
     def test_confirm_keyword_without_prefix_returns_false(self):
         """Confirm keyword alone (no matching prefix) must not trigger detection."""

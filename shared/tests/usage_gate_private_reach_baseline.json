@@ -35,7 +35,7 @@
     "shared/tests/test_slot_observe.py": 10,
     "shared/tests/test_usage_gate.py": 365,
     "shared/tests/test_usage_gate_cap_events.py": 7,
-    "shared/tests/test_usage_gate_exhaustive.py": 342,
+    "shared/tests/test_usage_gate_exhaustive.py": 277,
     "shared/tests/test_usage_gate_park_visibility.py": 2,
     "shared/tests/test_usage_gate_reserve.py": 1,
     "shared/tests/test_usage_gate_scope_attribution.py": 43,
