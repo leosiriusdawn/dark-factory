@@ -1010,6 +1010,12 @@ class _BriefingLike(Protocol):
         context: str | None = ...,
         *, rulings: Sequence[Ruling] = ...,
     ) -> str: ...
+    async def build_leaf_owner_prompt(
+        self, task: dict, worktree: Path | None = ...,
+        context: str | None = ...,
+        *, committed_work: list[dict] | None = ...,
+        rulings: Sequence[Ruling] = ...,
+    ) -> str: ...
     async def build_completion_judge_prompt(
         self, plan: dict, iteration_log: list[dict], diff: str,
         task_id: str | None = ..., context: str | None = ...,
