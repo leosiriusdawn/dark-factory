@@ -291,6 +291,11 @@ _CENSUS_STATE = '/p/docs/legibility/census-state.json'
 
 _T0 = datetime(2026, 7, 1, 3, 0, 0, tzinfo=UTC)
 
+_RELEASE = datetime(2026, 7, 15, 9, 0, 0, tzinfo=UTC)
+"""The instant the pool promised a reserve refusal lifts."""
+
+_LATER_RELEASE = datetime(2026, 7, 22, 9, 0, 0, tzinfo=UTC)
+
 
 def _state(**overrides) -> TrickleState:
     """A fully populated TrickleState: every optional field set."""
@@ -321,6 +326,7 @@ def _state(**overrides) -> TrickleState:
         barren_escalated=True,
         completion_error_streak=1,
         completion_escalated=True,
+        deferral_release_at=_RELEASE,
     )
     fields.update(overrides)
     return TrickleState(**fields)
@@ -384,7 +390,7 @@ class TestTrickleStateCodec:
             'last_productive_at', 'last_scheduled_target_date', 'census_fired',
             'census_fire_streak', 'counters', 'retry_backlog',
             'barren_escalated', 'completion_error_streak',
-            'completion_escalated',
+            'completion_escalated', 'deferral_release_at',
         }
 
     def test_to_json_uses_iso_text_and_plain_values(self):
@@ -407,6 +413,13 @@ class TestTrickleStateCodec:
         assert doc['barren_escalated'] is True
         assert doc['completion_error_streak'] == 1
         assert doc['completion_escalated'] is True
+        assert doc['deferral_release_at'] == '2026-07-15T09:00:00+00:00'
+
+    def test_an_unset_release_is_written_as_null_and_read_back(self):
+        state = _state(deferral_release_at=None)
+        doc = json.loads(json.dumps(state.to_json()))
+        assert doc['deferral_release_at'] is None
+        assert TrickleState.from_json(doc) == state
 
     def test_the_backlog_is_read_only(self):
         assert not isinstance(_state().retry_backlog, MutableMapping)
@@ -524,6 +537,7 @@ class TestPreGammaDocuments:
         assert state.last_productive_at is None
         assert state.completion_error_streak == 0
         assert state.completion_escalated is False
+        assert state.deferral_release_at is None
         assert not _warnings(caplog)
 
     def test_an_absent_barren_escalated_is_unrecorded_not_false(self, tmp_path):
@@ -544,6 +558,7 @@ class TestPreGammaDocuments:
         'consecutive_failed_runs', 'consecutive_deferred_runs', 'capped',
         'retry_backlog', 'last_scheduled_target_date', 'census_fired',
         'census_fire_streak', 'completion_error_streak', 'completion_escalated',
+        'deferral_release_at',
     ])
     def test_each_later_additive_field_may_be_absent_alone(
         self, tmp_path, field
@@ -819,6 +834,7 @@ class TestTrickleStatePath:
 def _night(*, day=1, hour=3, exit_code=0, applied=0, commit_made=False,
            budget_suppressed=False, capped=False, scheduled=False,
            census: trickle_state.CensusObservation | None = None,
+           deferral_clears_at: datetime | None = None,
            **counters) -> trickle_state.NightRun:
     """One night's facts with a derived-total counter set and an injected
     clock (the module is deliberately clock-injectable — no time faking)."""
@@ -833,6 +849,7 @@ def _night(*, day=1, hour=3, exit_code=0, applied=0, commit_made=False,
         budget_suppressed=budget_suppressed,
         capped=capped,
         scheduled=scheduled,
+        deferral_clears_at=deferral_clears_at,
     )
 
 
@@ -1388,6 +1405,165 @@ class TestRecordRunDeferred:
         assert _record(day=4, capped=True).consecutive_deferred_runs == 3
 
 
+def _fold_nights(*runs: trickle_state.NightRun) -> TrickleState | None:
+    """The state *runs* leave, each folded over the one before it."""
+    prior = None
+    for run in runs:
+        prior = trickle_state.fold_night(prior, 'dark_factory', run).state
+    return prior
+
+
+def _deferred(day: int, clears_at: datetime | None = _RELEASE) -> trickle_state.NightRun:
+    return _night(day=day, capped=True, deferral_clears_at=clears_at)
+
+
+_FINISHERS = [
+    pytest.param(dict(selected_count=2), id='productive'),
+    pytest.param(dict(zero_signal_dropped=3), id='quiet'),
+    pytest.param(dict(budget_skipped=4), id='barren'),
+]
+
+
+class TestDeferralReleaseFold:
+    """``deferral_release_at`` follows the deferred streak: the EARLIEST
+    release the pool promised the standing streak, so a later re-refusal
+    with a fresh release cannot reset the clock on a stuck deferral."""
+
+    def test_a_deferred_night_records_the_release_the_pool_promised(self):
+        state = _fold_nights(_deferred(13))
+
+        assert state is not None
+        assert state.deferral_release_at == _RELEASE
+        assert state.consecutive_deferred_runs == 1
+
+    def test_a_later_promise_keeps_the_earliest_one(self):
+        state = _fold_nights(_deferred(13), _deferred(14, _LATER_RELEASE))
+
+        assert state is not None
+        assert state.deferral_release_at == _RELEASE
+
+    def test_an_earlier_promise_replaces_a_later_one(self):
+        state = _fold_nights(_deferred(13, _LATER_RELEASE), _deferred(14))
+
+        assert state is not None
+        assert state.deferral_release_at == _RELEASE
+
+    def test_a_deferral_naming_no_release_keeps_the_standing_one(self):
+        state = _fold_nights(_deferred(13), _deferred(14, None))
+
+        assert state is not None
+        assert state.deferral_release_at == _RELEASE
+
+    def test_a_first_deferral_naming_no_release_records_none(self):
+        state = _fold_nights(_deferred(13, None))
+
+        assert state is not None
+        assert state.deferral_release_at is None
+
+    def test_a_failed_night_carries_the_release(self):
+        state = _fold_nights(_deferred(13), _night(day=14, exit_code=1))
+
+        assert state is not None
+        assert state.outcome == RunOutcome.FAILED
+        assert state.deferral_release_at == _RELEASE
+
+    @pytest.mark.parametrize('finisher', _FINISHERS)
+    def test_a_finished_night_clears_the_release(self, finisher):
+        state = _fold_nights(_deferred(13), _night(day=14, **finisher))
+
+        assert state is not None
+        assert state.consecutive_deferred_runs == 0
+        assert state.deferral_release_at is None
+
+
+class TestDeferralReleaseInvariants:
+    """A release belongs to a deferral: a night that did not defer, or a
+    record with no standing deferred streak, cannot carry one."""
+
+    @pytest.mark.parametrize('night', [
+        pytest.param(dict(selected_count=2), id='productive'),
+        pytest.param(dict(budget_skipped=4), id='barren'),
+        pytest.param(dict(exit_code=1), id='failed'),
+        pytest.param(dict(exit_code=1, capped=True), id='capped-but-failed'),
+    ])
+    def test_a_release_on_a_night_that_did_not_defer_is_refused(self, night):
+        with pytest.raises(ValueError) as excinfo:
+            _night(deferral_clears_at=_RELEASE, **night)
+
+        message = str(excinfo.value)
+        assert 'deferral-clears-at-implies-deferred' in message, message
+        assert 'outcome=' in message, message
+        assert _RELEASE.isoformat() in message, message
+
+    def test_a_release_with_no_standing_deferred_streak_is_refused(self):
+        with pytest.raises(ValueError) as excinfo:
+            _state(consecutive_deferred_runs=0, deferral_release_at=_RELEASE)
+
+        message = str(excinfo.value)
+        assert 'TrickleState invariant' in message, message
+        assert 'consecutive_deferred_runs=0' in message, message
+        assert _RELEASE.isoformat() in message, message
+
+    def test_no_release_with_no_deferred_streak_is_fine(self):
+        state = _state(consecutive_deferred_runs=0, deferral_release_at=None)
+        assert state.deferral_release_at is None
+
+
+class TestDeferralEscalationDue:
+    """A deferral the pool promised to lift is weather; one it promised
+    nothing about, or one that outlived its streak's promise, is stuck."""
+
+    _AT = datetime(2026, 7, 15, 3, 0, 0, tzinfo=UTC)
+
+    @staticmethod
+    def _prior(standing: str | datetime | None) -> TrickleState | None:
+        """No record at all for ``'no-prior'``, else a record whose
+        standing release is *standing*."""
+        return None if standing == 'no-prior' else _state(deferral_release_at=standing)
+
+    @pytest.mark.parametrize('standing', [
+        pytest.param('no-prior', id='no-prior'),
+        pytest.param(None, id='no-standing-release'),
+        pytest.param(_LATER_RELEASE, id='release-ahead'),
+        pytest.param(_T0, id='release-passed'),
+    ])
+    def test_a_deferral_naming_no_release_is_due_whatever_the_prior(self, standing):
+        assert trickle_state.deferral_escalation_due(
+            self._prior(standing), clears_at=None, at=self._AT
+        ) is True
+
+    @pytest.mark.parametrize('standing', [
+        pytest.param('no-prior', id='no-prior'),
+        pytest.param(None, id='no-standing-release'),
+    ])
+    def test_a_promised_deferral_with_no_standing_promise_is_weather(self, standing):
+        assert trickle_state.deferral_escalation_due(
+            self._prior(standing), clears_at=_RELEASE, at=self._AT
+        ) is False
+
+    @pytest.mark.parametrize('standing', [
+        pytest.param(_T0, id='long-past'),
+        pytest.param(_AT, id='exactly-now'),
+    ])
+    def test_a_deferral_that_outlived_its_streaks_promise_is_due(self, standing):
+        assert trickle_state.deferral_escalation_due(
+            self._prior(standing), clears_at=_LATER_RELEASE, at=self._AT
+        ) is True
+
+    def test_a_deferral_inside_its_streaks_promise_is_weather(self):
+        assert _RELEASE > self._AT, 'the premise: the promise still stands'
+        assert trickle_state.deferral_escalation_due(
+            self._prior(_RELEASE), clears_at=_RELEASE, at=self._AT
+        ) is False
+
+    def test_the_standing_release_is_the_priors_recorded_one(self):
+        assert trickle_state.standing_deferral_release(None) is None
+        assert trickle_state.standing_deferral_release(
+            _state(deferral_release_at=None)
+        ) is None
+        assert trickle_state.standing_deferral_release(_state()) == _RELEASE
+
+
 _PASS_KINDS: dict[str, dict[str, Any]] = {
     'P': dict(exit_code=0, capped=False, commit_made=True),
     'D': dict(exit_code=0, capped=True, commit_made=False),
@@ -1436,6 +1612,7 @@ class TestUnrecoverableOwedDate:
             retry_backlog={oldest: 1, _T0.date(): 1},
             consecutive_deferred_runs=0,
             consecutive_failed_runs=0,
+            deferral_release_at=None,
         )
 
         lost = trickle_state.unrecoverable_owed_date(state)
