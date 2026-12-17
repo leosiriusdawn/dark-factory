@@ -24,7 +24,7 @@ from _usage_gate_test_helpers import SCOPE, make_gate, make_mock_cost_store
 
 from shared.account_state import AccountPhase, AccountSnapshot, AccountState, PoolFrozen
 from shared.cli_result import AgentResult
-from shared.testing import drive_to
+from shared.testing import claim_probe, drive_to
 from shared.testing_reserve import PROTECTED, RESERVE_ACCOUNT, ReserveClock, reserve_gate
 from shared.usage_gate import InvokeSlot, UsageGate
 
@@ -357,6 +357,41 @@ class TestDriveTo:
         assert [(name, details['kind']) for name, details in served] == [
             (RESERVE_ACCOUNT, 'essential')
         ]
+
+
+class TestClaimProbe:
+    def test_the_claim_is_handed_to_the_test_which_settles_it(self) -> None:
+        gate = make_gate(['a', 'b'])
+
+        lease = claim_probe(gate, 'a')
+
+        assert lease.name == 'a'
+        assert gate.lease_is_current(lease)
+        assert _phases(gate) == {'a': AccountPhase.PROBE_IN_FLIGHT, 'b': AccountPhase.AVAILABLE}
+        InvokeSlot(gate, lease).observe(AgentResult(success=True, output=''))
+        assert _phases(gate)['a'] is AccountPhase.AVAILABLE
+
+    def test_the_holder_can_release_the_claim_opening_the_account(self) -> None:
+        gate = make_gate(['a'])
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=_future_minute())
+
+        lease = claim_probe(gate, 'a')
+        assert _phases(gate) == {'a': AccountPhase.PROBE_IN_FLIGHT}
+        gate.release_probe_slot(lease.token)
+
+        assert _phases(gate) == {'a': AccountPhase.AVAILABLE}
+
+    def test_a_claim_held_elsewhere_is_refused_naming_claim_probe(self) -> None:
+        gate = make_gate(['a', 'b'])
+        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
+        before = gate.account_snapshot()
+
+        with pytest.raises(ValueError, match=AccountPhase.PROBE_IN_FLIGHT.value) as refused:
+            claim_probe(gate, 'a')
+
+        assert "'a'" in str(refused.value)
+        assert 'claim_probe' in str(refused.value)
+        assert gate.account_snapshot() == before
 
 
 _FLAG_PHASES = {

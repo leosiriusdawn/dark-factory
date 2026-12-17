@@ -4,7 +4,8 @@
 tests. Use it anywhere a real gate would be overkill. ``drive_to()`` puts one
 account of a REAL gate in a chosen phase through the gate's public calls only;
 use it wherever a test needs an account capped, probing, claimed or failing
-authentication.
+authentication. ``claim_probe()`` takes an account's probe claim and hands the
+test its lease, for a test that must settle the claim itself.
 
 **Why a helper and not bare ``MagicMock(spec=UsageGate)``.**  Since
 commit 065e95a4c9, ``shared.cli_invoke.invoke_with_cap_retry`` routes every
@@ -67,7 +68,7 @@ from shared.usage_gate import (
     UsageGate,
 )
 
-__all__ = ['drive_to', 'make_gate_mock']
+__all__ = ['claim_probe', 'drive_to', 'make_gate_mock']
 
 
 def make_gate_mock(**overrides) -> MagicMock:
@@ -378,6 +379,28 @@ def drive_to(
     return reached
 
 
+def claim_probe(gate: UsageGate, name: str) -> AccountLease:
+    """Take account *name*'s probe claim for the test; return the claim's lease.
+
+    Drives *name* to PROBING with :func:`drive_to`, refusing as it does, then
+    takes the PROBING -> PROBE_IN_FLIGHT claim with ``try_lease`` selecting
+    *name* alone, as ``before_invoke`` does in production. The test is then
+    the claim's holder: it settles the claim by observing a result on
+    ``InvokeSlot(gate, lease)``, or releases it with
+    ``gate.release_probe_slot(lease.token)``. A claim already taken is
+    refused, since only its own holder can settle it.
+    """
+    drive_to(gate, name, AccountPhase.PROBING)
+    lease = _lease(gate, name)
+    claimed = _snapshot(gate, name)
+    if claimed.phase is not AccountPhase.PROBE_IN_FLIGHT:
+        raise ValueError(
+            f'claim_probe: account {name!r} was leased from probing but is '
+            f'{claimed.phase.value}, not {AccountPhase.PROBE_IN_FLIGHT.value}'
+        )
+    return lease
+
+
 def _check_reset_request(name: str, phase: AccountPhase, resets_at: datetime | None) -> None:
     if resets_at is None:
         return
@@ -522,7 +545,8 @@ _NO_ROUTE_REASONS: dict[AccountPhase, str] = {
     ),
     AccountPhase.PROBE_IN_FLIGHT: (
         'only the probe claim\'s holder settles it (observe on its slot, or '
-        'gate.release_probe_slot(token))'
+        'gate.release_probe_slot(token)); shared.testing.claim_probe takes a claim '
+        'whose lease the test holds'
     ),
     AccountPhase.CAPPED: 'CAPPED leaves only for PROBING, when the clock passes its reset',
 }
