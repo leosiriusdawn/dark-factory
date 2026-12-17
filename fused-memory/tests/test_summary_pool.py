@@ -458,17 +458,20 @@ class TestWriteCycleSummaryLedgerWrite:
 
 class TestWriteCycleSummaryRemediationFlag:
     """``write_cycle_summary``'s optional ``remediation`` flag (task 2652)
-    stamps the authoritative ledger row's ``payload_json`` and the
-    best-effort Mem0 mirror ``metadata``, so
-    ``MemoryService.get_cycle_summary_presence`` can later disambiguate a
-    Stage-2-only remediation run's expected missing Stage 1 cycle_summary
-    from a genuine Stage 1 write failure (see ``prompts/stage3.py``'s
-    Stage-2-only remediation run exception).
+    stamps ONLY the authoritative ledger row's ``payload_json``, which
+    ``MemoryService.get_cycle_summary_presence`` reads to disambiguate a
+    remediation run's expected missing Stage 1 cycle_summary from a genuine
+    Stage 1 write failure (see ``prompts/stage3.py``'s Remediation Run
+    Exception).
+
+    The best-effort Mem0 mirror omits it: no reader consumes a mirror copy,
+    and an unregistered key there is a ``code=unknown_key`` census line on
+    every cycle (task 14416).
 
     Default ``remediation=False`` stamps an explicit ``False`` (not an
-    absent key) into both the payload and the mirror metadata — the
-    anti-inversion case below — so only rows written before this change lack
-    the key entirely (parsed as ``None`` by ``get_cycle_summary_presence``).
+    absent key) into the ledger payload — the anti-inversion case below — so
+    only rows written before task 2652 lack the key entirely (parsed as
+    ``None`` by ``get_cycle_summary_presence``).
     """
 
     @pytest_asyncio.fixture
@@ -492,7 +495,7 @@ class TestWriteCycleSummaryRemediationFlag:
         return StageReport(**defaults)
 
     @pytest.mark.asyncio
-    async def test_remediation_true_stamps_ledger_payload_and_mirror_metadata(self, ledger_store):
+    async def test_remediation_true_stamps_ledger_payload_not_mirror_metadata(self, ledger_store):
         memory_service = AsyncMock()
         memory_service.recon_ledger = ledger_store
         memory_service.add_system_record = AsyncMock(
@@ -524,8 +527,8 @@ class TestWriteCycleSummaryRemediationFlag:
         assert payload['remediation'] is True
 
         memory_service.add_system_record.assert_awaited_once()
-        metadata = memory_service.add_system_record.call_args.kwargs.get('metadata') or {}
-        assert metadata.get('remediation') is True
+        metadata = memory_service.add_system_record.call_args.kwargs['metadata']
+        assert 'remediation' not in metadata
         # C5: a cycle summary has no subject task, and names no task status.
         assert_writes_c5(
             memory_service.add_system_record.call_args.kwargs,
@@ -533,13 +536,12 @@ class TestWriteCycleSummaryRemediationFlag:
         )
 
     @pytest.mark.asyncio
-    async def test_remediation_default_false_stamps_ledger_payload_and_mirror_metadata(
+    async def test_remediation_default_false_stamps_ledger_payload_not_mirror_metadata(
         self, ledger_store,
     ):
         """Anti-inversion: the default call (no ``remediation`` kwarg) yields
-        payload ``remediation=False`` and mirror metadata
-        ``['remediation'] is False`` — an explicit marker, not an absent
-        key."""
+        ledger payload ``remediation=False`` — an explicit marker, not an
+        absent key. The mirror metadata carries no ``remediation`` key."""
         memory_service = AsyncMock()
         memory_service.recon_ledger = ledger_store
         memory_service.add_system_record = AsyncMock(
@@ -570,8 +572,8 @@ class TestWriteCycleSummaryRemediationFlag:
         assert payload['remediation'] is False
 
         memory_service.add_system_record.assert_awaited_once()
-        metadata = memory_service.add_system_record.call_args.kwargs.get('metadata') or {}
-        assert metadata.get('remediation') is False
+        metadata = memory_service.add_system_record.call_args.kwargs['metadata']
+        assert 'remediation' not in metadata
 
 
 class _CensusMem0:
