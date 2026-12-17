@@ -18,8 +18,10 @@ from typing import Any, cast
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
 
-from shared.account_state import AccountPhase, AccountSnapshot
+from shared.account_state import AccountPhase, AccountSnapshot, PoolFrozen
 from shared.cli_result import AgentResult
+from shared.testing import drive_to
+from shared.testing_reserve import PROTECTED, RESERVE_ACCOUNT, ReserveClock, reserve_gate
 from shared.usage_gate import InvokeSlot, UsageGate
 
 _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
@@ -148,3 +150,153 @@ class TestReopenExpiredCaps:
 
         assert lease is not None and lease.name == 'a'
         assert _phases(gate)['a'] is AccountPhase.PROBE_IN_FLIGHT
+
+
+class TestDriveTo:
+    """``shared.testing.drive_to`` reaches a phase only through the gate's public calls (B14)."""
+
+    async def test_a_driven_cap_reads_as_a_real_cap_hit(self) -> None:
+        driven, observed = make_gate(['a', 'b']), make_gate(['a', 'b'])
+
+        drive_to(driven, 'a', AccountPhase.CAPPED)
+        async with observed.invoke_slot() as slot:
+            slot.observe(AgentResult(
+                success=False, output='', stderr="You've hit your usage limit · upgrade your plan",
+            ))
+
+        assert driven.account_snapshot() == observed.account_snapshot()
+
+    async def test_a_driven_cap_with_a_reset_reads_as_a_real_banner_naming_it(self) -> None:
+        driven, observed = make_gate(['a', 'b']), make_gate(['a', 'b'])
+        reset = _future_minute()
+
+        drive_to(driven, 'a', AccountPhase.CAPPED, resets_at=reset)
+        async with observed.invoke_slot() as slot:
+            slot.observe(_cap_result(reset))
+
+        assert driven.account_snapshot() == observed.account_snapshot()
+        assert driven.account_snapshot()[0].resets_at == reset
+
+    @pytest.mark.parametrize('phase', list(AccountPhase))
+    def test_every_phase_is_reachable_from_a_fresh_account(self, phase: AccountPhase) -> None:
+        gate = make_gate(['a', 'b'])
+
+        reached = drive_to(gate, 'a', phase)
+
+        assert reached.phase is phase
+        assert reached == gate.account_snapshot()[0]
+        assert gate.account_snapshot()[1].phase is AccountPhase.AVAILABLE
+
+    async def test_a_driven_cap_freezes_a_one_account_pool(self) -> None:
+        gate = make_gate(['a'])
+
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+
+        assert gate.is_paused
+        with pytest.raises(PoolFrozen):
+            await gate.before_invoke(park=False)
+
+    async def test_a_cap_with_a_known_reset_drives_back_open(self) -> None:
+        gate = make_gate(['a'])
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=_future_minute())
+
+        assert drive_to(gate, 'a', AccountPhase.PROBING).phase is AccountPhase.PROBING
+        assert drive_to(gate, 'a', AccountPhase.AVAILABLE).phase is AccountPhase.AVAILABLE
+        lease = await gate.before_invoke(park=False)
+
+        assert lease is not None and lease.name == 'a'
+
+    def test_a_same_phase_drive_takes_no_edge(self) -> None:
+        gate = make_gate(['a', 'b'])
+        reset = _future_minute()
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        lease = gate.try_lease(exclude=['a'])
+        assert lease is not None
+        before = gate.account_snapshot()
+
+        assert drive_to(gate, 'a', AccountPhase.CAPPED) == before[0]
+        assert drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset) == before[0]
+        assert drive_to(gate, 'b', AccountPhase.AVAILABLE) == before[1]
+        assert gate.account_snapshot() == before
+        assert gate.lease_is_current(lease)
+
+    def test_a_capped_account_is_not_redriven_to_another_reset(self) -> None:
+        gate = make_gate(['a', 'b'])
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=_future_minute())
+
+        with pytest.raises(ValueError, match="'a'"):
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=_future_minute(hours=3))
+
+    @pytest.mark.parametrize(
+        ('setup', 'target'),
+        [
+            pytest.param(AccountPhase.AUTH_FAILED, AccountPhase.AVAILABLE, id='auth_failed-to-available'),
+            pytest.param(AccountPhase.PROBE_IN_FLIGHT, AccountPhase.AVAILABLE, id='claim-to-available'),
+            pytest.param(AccountPhase.CAPPED, AccountPhase.PROBING, id='unknown-reset-to-probing'),
+            pytest.param(AccountPhase.CAPPED, AccountPhase.AUTH_FAILED, id='capped-to-auth_failed'),
+        ],
+    )
+    def test_a_route_with_no_public_edge_is_refused(
+        self, setup: AccountPhase, target: AccountPhase,
+    ) -> None:
+        gate = make_gate(['a', 'b'])
+        drive_to(gate, 'a', setup)
+        before = gate.account_snapshot()
+
+        with pytest.raises(ValueError) as refused:
+            drive_to(gate, 'a', target)
+
+        message = str(refused.value)
+        assert "'a'" in message
+        assert setup.value in message
+        assert target.value in message
+        assert gate.account_snapshot() == before
+
+    def test_an_unknown_account_is_refused(self) -> None:
+        gate = make_gate(['a', 'b'])
+
+        with pytest.raises(ValueError) as refused:
+            drive_to(gate, 'zz', AccountPhase.CAPPED)
+
+        assert "'zz'" in str(refused.value)
+        assert AccountPhase.CAPPED.value in str(refused.value)
+
+    def test_a_reset_the_clock_would_share_with_another_cap_is_refused(self) -> None:
+        gate = make_gate(['a', 'b'])
+        reset = _future_minute()
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=reset)
+        before = gate.account_snapshot()
+
+        with pytest.raises(ValueError, match="'b'"):
+            drive_to(gate, 'a', AccountPhase.PROBING)
+
+        assert gate.account_snapshot() == before
+
+    @pytest.mark.parametrize(
+        ('resets_at', 'target'),
+        [
+            pytest.param(_future_minute().replace(tzinfo=None), AccountPhase.CAPPED, id='naive'),
+            pytest.param(_future_minute().replace(second=30), AccountPhase.CAPPED, id='sub-minute'),
+            pytest.param(_future_minute(hours=-2), AccountPhase.CAPPED, id='past'),
+            pytest.param(_future_minute(), AccountPhase.AUTH_FAILED, id='not-a-cap'),
+        ],
+    )
+    def test_a_reset_the_banner_cannot_carry_is_refused(
+        self, resets_at: datetime, target: AccountPhase,
+    ) -> None:
+        gate = make_gate(['a', 'b'])
+
+        with pytest.raises(ValueError) as refused:
+            drive_to(gate, 'a', target, resets_at=resets_at)
+
+        assert resets_at.isoformat() in str(refused.value)
+        assert gate.account_snapshot()[0].phase is AccountPhase.AVAILABLE
+
+    def test_the_reserve_is_driven_inside_its_protected_window(self, tmp_path) -> None:
+        gate = reserve_gate(tmp_path, clock=ReserveClock(PROTECTED))
+        assert gate.try_lease(exclude=[n for n in gate.account_names if n != RESERVE_ACCOUNT]) is None
+
+        reached = drive_to(gate, RESERVE_ACCOUNT, AccountPhase.CAPPED)
+
+        assert reached.phase is AccountPhase.CAPPED
