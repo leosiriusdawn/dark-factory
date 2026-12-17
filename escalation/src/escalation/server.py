@@ -2269,9 +2269,14 @@ def create_server(
         unregistered one is rejected with an ``{'error': ...}`` response naming
         the closest registered values.
 
-        *severity* defaults to ``'info'``.  Pass ``'critical'`` or ``'urgent'`` to
-        create a born-at-L2 escalation (``models.BORN_AT_L2_SEVERITIES``) that
-        bypasses the auto-watcher and routes directly to a human.
+        *severity* defaults to ``'info'``.  ``'critical'`` and ``'urgent'`` are
+        reserved for harness sentinel roles (``agent_role`` starting ``harness-``
+        or ``orchestrator-``): only their filings are born at L2
+        (``models.BORN_AT_L2_SEVERITIES``), bypass the auto-watcher and route
+        directly to a human.  From any other ``agent_role`` the server files a
+        ``'critical'`` or ``'urgent'`` request as ``'blocking'`` and appends
+        ``[downgraded:<severity>]`` to the summary; the record then follows the
+        normal path for its level.
         Eval-lane filings (an eval fixture task id or an eval-worktree path, see
         ``shared/src/shared/eval_lane.py``) are filed already-resolved whatever
         the severity, and never reach L1/L2.
@@ -2387,9 +2392,14 @@ def create_server(
         unregistered one is rejected with an ``{'error': ...}`` response naming
         the closest registered values.
 
-        *severity* defaults to ``'blocking'``.  Pass ``'critical'`` or ``'urgent'`` to
-        create a born-at-L2 escalation (``models.BORN_AT_L2_SEVERITIES``) that
-        bypasses the auto-watcher and routes directly to a human.
+        *severity* defaults to ``'blocking'``, the level for every agent filing.
+        ``'critical'`` and ``'urgent'`` are reserved for harness sentinel roles
+        (``agent_role`` starting ``harness-`` or ``orchestrator-``): only their
+        filings are born at L2 (``models.BORN_AT_L2_SEVERITIES``), bypass the
+        auto-watcher and route directly to a human.  From any other
+        ``agent_role`` the server files a ``'critical'`` or ``'urgent'`` request
+        as ``'blocking'`` and appends ``[downgraded:<severity>]`` to the summary;
+        the record then follows the normal path for its level.
         Eval-lane filings (an eval fixture task id or an eval-worktree path, see
         ``shared/src/shared/eval_lane.py``) are filed already-resolved whatever
         the severity or *level*, and never reach L1/L2.
