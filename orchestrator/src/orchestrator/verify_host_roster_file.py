@@ -22,6 +22,9 @@ Trust = Literal['probation', 'trusted']
 
 _SHELL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
+# The host_config key (an OrchestratorConfig field) naming the project's checkout on the host.
+_HOST_PROJECT_ROOT_KEY = 'project_root'
+
 
 class RosterFileError(ValueError):
     """The roster file cannot be read, or names no such host; the message names the file."""
@@ -96,6 +99,7 @@ class RosterRunner:
     task_slots: int | None
     trust: Trust
     watchdog_heartbeat_timeout_secs: float | None = None
+    project_checkout_path: str | None = None
 
 
 class Roster(_Frozen):
@@ -139,6 +143,7 @@ def _runner(name: str, host: RosterHost, project: RosterProject) -> RosterRunner
         task_slots=project.task_slots,
         trust=project.trust,
         watchdog_heartbeat_timeout_secs=host.watchdog_heartbeat_timeout_secs,
+        project_checkout_path=project.host_config.get(_HOST_PROJECT_ROOT_KEY),
     )
 
 

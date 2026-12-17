@@ -3921,6 +3921,27 @@ class VerifyRunnerConfig(BaseModel):
             'Read at orchestrator start like the rest of the runner.'
         ),
     )
+    project_checkout_path: str | None = Field(
+        default=None,
+        description=(
+            'Absolute remote-host path of THIS project\'s checkout on the '
+            'runner, from the roster\'s host_config.project_root.  Distinct '
+            'from df_checkout_path (the Dark-Factory repo the gate is built '
+            'from).  Env probes (verify_env_probes) re-root an argv element '
+            'that is the local project root, or a path under it, onto this '
+            'path.  None sends probe argv unmapped.'
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
+        value = self.project_checkout_path
+        if value is not None and not posixpath.isabs(value):
+            raise ValueError(
+                f'verify_runners[{self.name!r}]: project_checkout_path must be an '
+                f'absolute remote path, got {value!r}'
+            )
+        return self
 
     @model_validator(mode='after')
     def _require_gate_paths_when_enabled(self) -> 'VerifyRunnerConfig':

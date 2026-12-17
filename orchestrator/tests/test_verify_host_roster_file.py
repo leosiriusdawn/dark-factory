@@ -285,6 +285,7 @@ class TestTheConfigSeam:
             'config_path': '/srv/a/p-host.yaml',
             'df_checkout_path': '/srv/a/dark-factory',
             'gate_checkouts_path': '/srv/a/gates',
+            'project_checkout_path': '/srv/a/p',
         },
         {
             'name': 'box-b',
@@ -293,6 +294,7 @@ class TestTheConfigSeam:
             'config_path': '/srv/b/p-host.yaml',
             'df_checkout_path': '/srv/b/dark-factory',
             'enabled': False,
+            'project_checkout_path': '/srv/b/p',
         },
     )
 

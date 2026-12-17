@@ -42,6 +42,7 @@ hosts:
         disk_footprint_gib: 40
         # Rendered verbatim to config_path on the host.
         host_config:
+          # Also where the dispatcher re-roots env-probe argv for this host.
           project_root: /home/<user>/src/dark-factory
           verify_cgroup_memory:
             max_gib: 16
