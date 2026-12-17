@@ -271,6 +271,11 @@ class AgentResult:
     schema_tool_denied: bool = False
     ended_awaiting_background: bool = False
     api_error_status: int | None = None
+    api_error: str | None = None
+    """The CLI result JSON's ``api_error`` verbatim when it is a str, else None.
+    ``'usage_limit_reached'`` marks an account usage cap, which
+    ``shared/src/shared/invocation_outcome.py::classify_invocation`` reads; it
+    carries no reset time."""
     proc_tree: str = ''
     resume_fallbacks: int = 0
     resume_fallback_session_ids: tuple[str, ...] = ()
@@ -836,6 +841,8 @@ def parse_claude_output(
     api_error_status = (
         raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
     )
+    raw_api_error = data.get('api_error')
+    api_error = raw_api_error if isinstance(raw_api_error, str) else None
     raw_stop_reason = data.get('stop_reason')
     stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
 
@@ -915,6 +922,7 @@ def parse_claude_output(
         permission_denied_tools=denied,
         ended_awaiting_background=result.ended_awaiting_background,
         api_error_status=api_error_status,
+        api_error=api_error,
         stop_reason=stop_reason,
         proc_tree=result.proc_tree,
         transcript_turns=result.transcript_turns,
