@@ -296,7 +296,7 @@ async def _figures(inputs: ReportInputs, read: NoProducer | ReadPasses) -> Figur
     could not be read is INPUT_UNREADABLE. Every other read is a typed state inside the figures, so an OSError or
     a graph part store error reaching here is not about reading input: writing what the figures keep, say."""
     figure_inputs = FigureInputs(
-        inputs.tree, inputs.main_checkout, inputs.runs_db, inputs.keying, inputs.now, inputs.main_ref,
+        inputs.tree, inputs.main_checkout, inputs.runs_db, inputs.keying, inputs.now, inputs.main_ref, inputs.budget,
     )
     try:
         return await asyncio.to_thread(measure_figures, figure_inputs, read)

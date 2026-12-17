@@ -1,6 +1,7 @@
 """The stage-1 figures' bounded incremental keying run (plans/verify-result-cache-prd-a7-per-test.md, leaf R2).
 
-One run keys at most a budget of units, the newest usable observed pass's head first: a unit is a (pass, commit)
+One run keys at most a budget of units, the newest usable observed pass's head first, each started only while the
+run's time budget lasts: a unit is a (pass, commit)
 pair, comparing a pass with the next when that pair was keyed before the next pass existed, or comparing a
 pass's second run with its first. Each pass's sampled tests are read once per run, one
 module resident at a time, and the pass's record is written after every unit, so a killed run keeps what it
@@ -60,6 +61,7 @@ from orchestrator.verify_cache.observation_store import (
     observed_usability,
 )
 from orchestrator.verify_cache.report_key import KeyObservation
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.stage1.key_inputs import (
     NotKeyable,
     SampledTest,
@@ -96,7 +98,8 @@ class KeyingProgress:
     """One run: the units keyed and still due, the landings computed and still due, what the merge verifies read
     gave, the first-parent line the landings were read from (or why it could not be walked), the usable observed
     passes' windows and their records as the run left them (by pass directory name, so the figures decode no
-    record again), each record found malformed and rebuilt, and each observation file that could not be read."""
+    record again), each record found malformed and rebuilt, each observation file that could not be read, and,
+    when the run's time budget left units or landings due, the reason it stopped."""
 
     units_keyed: int
     units_remaining: int
@@ -108,6 +111,7 @@ class KeyingProgress:
     records: Mapping[str, KeyedPass]
     rebuilt: tuple[str, ...] = ()
     unreadable_observations: tuple[str, ...] = ()
+    stopped: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'records', MappingProxyType(dict(self.records)))
@@ -135,6 +139,10 @@ class _NextPass:
 _Unit = Pair | _SecondRun | _NextPass
 
 
+class _OutOfTime(Exception):
+    """The run's budget ran out before a module read of a unit: the unit stores nothing and keying ends."""
+
+
 def advance(
     store_passes: Sequence[StoredPass],
     runs_db: Path,
@@ -145,9 +153,11 @@ def advance(
     *,
     now: datetime,
     main_ref: str,
+    budget: RunBudget,
 ) -> KeyingRun:
     """Key at most ``limits.units_per_run`` due units of *store_passes*' usable observed passes, observed in *tree*,
-    and compute at most ``limits.landings_per_run`` landings up to *main_ref*; records live under *main_checkout*."""
+    and compute at most ``limits.landings_per_run`` landings up to *main_ref*, starting each unit, module read and
+    landing only while *budget* lasts; records live under *main_checkout*."""
     _delete_records_of_passes_gone(main_checkout, store_passes)
     usable = sorted(
         (stored for stored in store_passes if isinstance(observed_usability(stored.record), Usable)),
@@ -170,14 +180,16 @@ def advance(
         records=records,
         graphs=GraphSource(git, parts, now),
         reader=SyncTreeReader(main_checkout),
+        budget=budget,
     )
     due = _due(found, records, run.passes)
-    for unit in due[:limits.units_per_run]:
-        run.key(unit)
+    keyed = _key_units(run, due[:limits.units_per_run])
     landings = advance_landings(
         git, parts, main_checkout, usable[0].record.head, main_ref, limit=limits.landings_per_run, now=now,
+        budget=budget,
     )
-    keyed = min(limits.units_per_run, len(due))
+    landings_cut = landings.remaining > 0 and landings.computed < limits.landings_per_run
+    cut = keyed < min(limits.units_per_run, len(due)) or landings_cut
     return KeyingProgress(
         units_keyed=keyed,
         units_remaining=len(due) - keyed,
@@ -189,7 +201,20 @@ def advance(
         records=run.records,
         rebuilt=rebuilt,
         unreadable_observations=tuple(run.unreadable),
+        stopped=budget.ran_out('every due unit and landing was done') if cut else None,
     )
+
+
+def _key_units(run: _Run, units: Sequence[_Unit]) -> int:
+    """Key *units* in order while the run's budget lasts; how many were keyed and stored."""
+    for keyed, unit in enumerate(units):
+        if run.budget.spent():
+            return keyed
+        try:
+            run.key(unit)
+        except _OutOfTime:
+            return keyed
+    return len(units)
 
 
 def _delete_records_of_passes_gone(main_checkout: Path, store_passes: Sequence[StoredPass]) -> None:
@@ -283,6 +308,7 @@ class _Run:
     records: dict[str, KeyedPass]
     graphs: GraphSource
     reader: SyncTreeReader
+    budget: RunBudget
     unreadable: list[str] = field(default_factory=list)
     _samples: dict[str, _PassSample] = field(default_factory=dict)
 
@@ -326,6 +352,7 @@ class _Run:
         self._store(window, dataclasses.replace(record, second_run_differs=_differs(taken.observations, second)))
 
     def _second_module(self, stored: StoredPass, module: str, known: Collection[str]) -> dict[TestRef, KeyObservation]:
+        self._check_time()
         files = read_run(stored, PassRun.SECOND, module)
         if isinstance(files, str):
             self.unreadable.append(files)
@@ -368,6 +395,7 @@ class _Run:
         population: dict[str, Population] = {}
         blocked: dict[TestRef, frozenset[LoadOwner]] = {}
         for module in sorted(_left_observations(stored)):
+            self._check_time()
             read = self._first_module(stored, module, known, head_graph, loads)
             if read is None:
                 continue
@@ -407,6 +435,11 @@ class _Run:
             loads.add(observations)
         population = Population(len(observations.seconds), sum(observations.seconds.values()))
         return _ModuleRead(sampled, population, blocked)
+
+    def _check_time(self) -> None:
+        """Raise :class:`_OutOfTime` once the budget is spent, before a module is read."""
+        if self.budget.spent():
+            raise _OutOfTime
 
     def _known_files(self, commit: str) -> frozenset[str]:
         entries = self.git.tree_entries(commit)
