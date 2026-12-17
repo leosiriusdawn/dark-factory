@@ -6,8 +6,8 @@ clears its floor: tmpfs free space, ``MemAvailable``, and the cgroup v2 memory
 headroom of this process's cgroup and its ancestors, because tmpfs pages are
 RAM charged to the writer's cgroup. Otherwise it stays on disk and says why.
 ``DF_TEST_SCRATCH_TMPFS=0`` keeps a session on disk. Each root is held by a
-flock, removed when its session ends, and reaped by the next allocation once
-no live process holds its lock. STDLIB + PYTEST ONLY, like
+flock, removed when its session ends, and reaped by the next controlling
+session once no live process holds its lock. STDLIB + PYTEST ONLY, like
 ``df_pytest_isolation.py``: test-root conftests import this module.
 """
 from __future__ import annotations
@@ -44,6 +44,7 @@ __all__ = [
     'choose',
     'new_root_path',
     'read_host',
+    'reap_dead_roots',
     'release',
     'scratch_temp_choice',
 ]
@@ -284,6 +285,14 @@ def _reap_dead_roots(parent: Path) -> None:
             os.close(fd)
 
 
+def reap_dead_roots(mount: Path) -> None:
+    """Remove every root of this uid under *mount* whose lock no live process holds, and its lock; never raises."""
+    parent = _private_parent(mount, os.getuid())
+    with contextlib.suppress(OSError):
+        _require_private_dir(parent)
+        _reap_dead_roots(parent)
+
+
 def _take_lock(lock: Path) -> int | None:
     """A new lock file at *lock*, flock'ed; None when the name is taken or a reaper got to it first.
 
@@ -305,13 +314,12 @@ def _take_lock(lock: Path) -> int | None:
 
 
 def allocate_root(mount: Path) -> HeldRoot:
-    """A fresh private root under *mount*, after reaping dead sessions' roots; its lock is taken before it exists."""
+    """A fresh private root under *mount*; its lock is taken before it exists."""
     uid = os.getuid()
     parent = _private_parent(mount, uid)
     with contextlib.suppress(FileExistsError):
         os.mkdir(parent, 0o700)
     _require_private_dir(parent)
-    _reap_dead_roots(parent)
     for _ in range(_ROOT_NAME_ATTEMPTS):
         root = new_root_path(mount, uid=uid)
         lock = _lock_for(root)
@@ -404,6 +412,8 @@ def _decide(config: pytest.Config, host: Host) -> tuple[ScratchTempChoice, bool]
         return inherited, False
     if config.option.basetemp:
         return ScratchTempChoice(None, Fallback.BASETEMP_GIVEN, f'--basetemp={config.option.basetemp}'), False
+    # Before the readings: a dead root's tmpfs pages lower MemAvailable and the cgroup headroom.
+    reap_dead_roots(host.mount)
     choice = choose(read_host(host), os.environ)
     if choice.fallback is not None:
         return choice, False

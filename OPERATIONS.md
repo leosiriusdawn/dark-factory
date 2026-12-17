@@ -777,8 +777,10 @@ and the verdict stands unrecorded.
   `df-scratch-temp: disk (MemAvailable below floor: ...)`.
 - **When it goes.** The root is removed when the session ends, pass or fail.
   A killed session's root stays until the next orchestrator session on that
-  host allocates. That session removes every root whose lock no live process
-  holds. To keep a failed run's tmp dirs, run it with
+  host starts without a `--basetemp` (every verify leg does), whatever that
+  session then chooses, tmpfs or disk. That session removes every root whose
+  lock no live process holds before it reads the floors, so the RAM a killed
+  root held counts again. To keep a failed run's tmp dirs, run it with
   `DF_TEST_SCRATCH_TMPFS=0`. Measure leftovers with
   `du -sh /dev/shm/df$(id -u)`.
 
