@@ -23,6 +23,7 @@ from _usage_gate_seam import (
     RecordingCostStore,
     SleepRecorder,
     TaskWatch,
+    cap_result,
     capture_sighup,
     install_env_recording_probe_cli,
     install_probe_cli,
@@ -1426,549 +1427,85 @@ class TestAuthFailedEdgeSideEffects:
 
 
 # ---------------------------------------------------------------------------
-# step-7/8: _handle_auth_failure migrated onto _transition (sole writer).
+# step-7..14: the edges into and out of AUTH_FAILED, out of CAPPED, and around
+# the probe claim. Their public twins live with the κ1 suites: the 401/403
+# marking and its auth_failed row in test_auth_failed.py, the clock's and the
+# resume loop's CAPPED -> PROBING in
+# test_usage_gate_exhaustive.py::TestReopenExpiredCaps and test_probe_loop.py,
+# the auth re-probe's recovery and demotion in test_auth_failed.py, and the
+# claim's confirm and release in
+# test_usage_gate_exhaustive.py::TestConfirmAccountOk / ::TestReleaseProbeSlot.
+# The classes below pin what none of those does.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestHandleAuthFailureViaTransition:
-    """step-7: _handle_auth_failure routes through _transition."""
+class TestRepeatAuthRejection:
+    """step-7: a second 401 on an account already AUTH_FAILED takes no second edge."""
 
-    async def test_marks_phase_auth_failed_and_stamps_auth_failed_at(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
+    async def test_a_rejection_on_a_stale_lease_writes_no_second_auth_failed_row(self):
+        """Two callers lease acct-A and both see a 401. The second, its lease
+        stale by then, reads AUTH_FAILED (the caller fails over) but writes
+        only its lease_stale row, and acct-B keeps the gate open."""
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A', 'acct-B'], cost_store=store)
+        first = gate.try_lease()
+        second = gate.try_lease()
+        assert first is not None and second is not None
+        assert first.name == second.name == 'acct-A'
+        rejected = AgentResult(success=False, output='', api_error_status=401)
+        try:
+            verdicts = [
+                InvokeSlot(gate, lease).observe(rejected).verdict for lease in (first, second)
+            ]
+            await gate.flush_events()
 
-        result = gate._handle_auth_failure('403 forbidden', acct.token)
-
-        assert result is True
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        assert acct.auth_failed_at is not None
-
-    async def test_starts_auth_reprobe_task(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-
-        gate._handle_auth_failure('403 forbidden', acct.token)
-
-        assert acct.auth_reprobe_task is not None
-        await _drain_task(acct.auth_reprobe_task)
-
-    async def test_fires_exactly_one_auth_failed_event(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=cost_store)
-        acct = gate._accounts[0]
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate._handle_auth_failure('403 forbidden', acct.token)
-
-        mock_fire.assert_called_once()
-        _, event_type, _ = mock_fire.call_args[0]
-        assert event_type == 'auth_failed'
-
-    async def test_event_details_include_resets_at_only_when_reason_mentions_resets(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=cost_store)
-        acct = gate._accounts[0]
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate._handle_auth_failure(
-                "HTTP 429: You're out of extra usage · resets in 3h", acct.token,
-            )
-
-        _, _, details_json = mock_fire.call_args[0]
-        details = json.loads(details_json)
-        assert 'resets_at' in details
-
-    async def test_event_details_omit_resets_at_for_pure_auth_error(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=cost_store)
-        acct = gate._accounts[0]
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate._handle_auth_failure('HTTP 403: token has been revoked', acct.token)
-
-        _, _, details_json = mock_fire.call_args[0]
-        details = json.loads(details_json)
-        assert 'resets_at' not in details
-
-    async def test_open_recomputed_centrally_single_account_clears(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-
-        gate._handle_auth_failure('403 forbidden', acct.token)
-
-        assert gate._open.is_set() is False
-
-    async def test_open_recomputed_centrally_sibling_available_stays_set(self):
-        gate = make_gate(['acct-A', 'acct-B'], wait_for_reset=False, cost_store=None)
-        a, b = gate._accounts
-
-        gate._handle_auth_failure('403 forbidden', a.token)
-
-        assert b.phase == AccountPhase.AVAILABLE
-        assert gate._open.is_set() is True
-
-    async def test_repeat_call_on_same_account_does_not_raise(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-
-        gate._handle_auth_failure('first', acct.token)
-        result = gate._handle_auth_failure('second', acct.token)  # must not raise
-
-        assert result is True
-        assert acct.phase == AccountPhase.AUTH_FAILED
-
-    async def test_repeat_call_on_auth_failed_account_fires_event_only_once(self):
-        """Mirrors the cap_hit idempotency fix: the old handler re-fired
-        auth_failed on every repeat detection with no guard at all."""
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=cost_store)
-        acct = gate._accounts[0]
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            gate._handle_auth_failure('first', acct.token)
-            gate._handle_auth_failure('second', acct.token)
-
-        assert mock_fire.call_count == 1
-
-
-# ---------------------------------------------------------------------------
-# step-9/10: the CAPPED->PROBING uncap paths (_refresh_capped_accounts and
-# _account_resume_probe_loop success) migrated onto _transition.
-# ---------------------------------------------------------------------------
+            assert verdicts == [AccountVerdict.AUTH_FAILED, AccountVerdict.AUTH_FAILED]
+            assert gate.auth_failed_account_names == ('acct-A',)
+            assert gate.is_paused is False
+            assert [row.event_type for row in store.rows] == ['auth_failed', 'lease_stale']
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
-class TestUncapViaTransition:
-    """step-9: _refresh_capped_accounts and _account_resume_probe_loop route
-    the CAPPED->PROBING uncap edge through _transition (probe_count reset +
-    pause-time consumption + centralized _open recompute owned by _transition,
-    replacing the two sites' own inline field writes)."""
+class TestCapExit:
+    """step-9: leaving CAPPED counts the pause once, and only the clock or a served probe leaves it."""
 
-    async def test_refresh_capped_accounts_past_reset_transitions_to_probing(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        acct.probe_count = 3
-        acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        # Backdate BOTH clocks (step-29/30: _total_pause_secs is
-        # gate-level-only, so the gate clock is what feeds it).
-        acct.pause_started_at = datetime.now(UTC) - timedelta(seconds=120)
-        gate._pause_started_at = datetime.now(UTC) - timedelta(seconds=120)
-        gate._total_pause_secs = 0.0
+    async def test_a_pause_is_counted_once(self):
+        """Regression (reviewer_comprehensive/correctness): the cap that pauses
+        the gate starts the account's clock and the gate's at one instant, and
+        the reopen used to consume both, reporting the pause twice over.
 
-        result = await gate._refresh_capped_accounts()
+        The pause lies between the instant before the cap and the instant after
+        the reopen, so a pause counted once never exceeds that span. The wait
+        between the two calls is made several times longer than the cap call
+        itself, so a pause counted twice does exceed it.
+        """
+        gate = make_gate(['acct-A'])
+        resets_at = reset_ahead(timedelta(hours=1))
 
-        assert result is True
-        assert acct.phase == AccountPhase.PROBING
-        assert acct.probe_count == 0
-        assert acct.pause_started_at is None
-        assert 119 <= gate._total_pause_secs <= 121
-        assert gate._open.is_set() is True
+        before = datetime.now(UTC)
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=resets_at)
+        capped = datetime.now(UTC)
+        while datetime.now(UTC) - capped <= 4 * (capped - before):
+            pass
+        gate.reopen_expired_caps(now=resets_at)
+        after = datetime.now(UTC)
 
-    async def test_refresh_capped_accounts_future_reset_stays_capped(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
+        assert 0 < gate.total_pause_secs <= (after - before).total_seconds()
 
-        result = await gate._refresh_capped_accounts()
-
-        assert result is False
-        assert acct.phase == AccountPhase.CAPPED
-
-    async def test_probe_loop_success_transitions_to_probing_via_transition(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        acct.probe_count = 0
-        acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        # Backdate BOTH clocks (step-29/30: _total_pause_secs is
-        # gate-level-only, so the gate clock is what feeds it).
-        acct.pause_started_at = datetime.now(UTC) - timedelta(seconds=60)
-        gate._pause_started_at = datetime.now(UTC) - timedelta(seconds=60)
-        gate._total_pause_secs = 0.0
-        gate._run_probe = AsyncMock(return_value=True)
-
-        await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
-
-        assert acct.phase == AccountPhase.PROBING
-        assert acct.probe_count == 0
-        assert acct.pause_started_at is None
-        assert gate._total_pause_secs >= 59
-        assert gate._open.is_set() is True
-
-    async def test_probe_loop_success_still_fires_labeled_resumed_event(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=make_mock_cost_store())
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        acct.probe_count = 0
-        acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
-            # _transition writes 'resumed' fire-and-forget (D11): let it land.
-            await asyncio.sleep(0)
-
-        mock_write.assert_awaited_once()
-        account_name, event_type, details_json = mock_write.call_args[0]
-        assert account_name == acct.name
-        assert event_type == 'resumed'
-        details = json.loads(details_json)
-        assert details['label'] == 'probe #1 confirmed'
-
-    async def test_probe_loop_success_no_ops_when_phase_raced_away(self):
-        """Regression (esc-2128-2): _refresh_capped_accounts runs outside
-        self._lock and targets the same resets_at event, so it can win the
-        CAPPED->PROBING race while _account_resume_probe_loop awaits _run_probe.
-        When the probe then returns ok=True from a non-CAPPED phase, the success
-        block must be a pure no-op — NOT call _transition(acct, PROBING), which
-        would raise IllegalTransitionError inside the fire-and-forget task
-        (PROBING/AVAILABLE/PROBE_IN_FLIGHT all lack PROBING as a legal
-        successor). Mirrors the auth-reprobe guard in _reprobe_account."""
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        acct.probe_count = 0
-        acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
-
-        async def racing_probe(acct):
-            # Simulate _refresh_capped_accounts uncapping this account mid-await.
-            acct.phase = AccountPhase.PROBING
-            return True
-
-        gate._run_probe = racing_probe
-
-        # Must not raise IllegalTransitionError (PROBING->PROBING is illegal).
-        await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
-
-        assert acct.phase == AccountPhase.PROBING
-
-    async def test_total_pause_secs_not_double_counted_via_real_cap_path(self):
-        """Regression (reviewer_comprehensive/correctness): the REAL production
-        path (_handle_cap_detected -> _transition) stamps BOTH the per-account
-        pause_started_at AND the gate-level _pause_started_at at the same
-        instant, because this is the sole account and its cap closes the gate.
-        The two isolated tests above (test_transition_from_capped_to_probing_
-        resets_probe_count_and_consumes_pause and test_refresh_capped_accounts_
-        past_reset_transitions_to_probing) each backdate only ONE of the two
-        clocks, so they never exercise this production state and miss that the
-        CAPPED->PROBING uncap used to consume the same elapsed interval TWICE
-        — once via the per-account recovery block and once via the gate-reopen
-        branch — reporting a 120s pause as ~240s."""
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        # wait_for_reset=False already makes _start_account_resume_probe a
-        # no-op, but neutralize it explicitly so this test's intent (isolating
-        # the pause-accounting bug) doesn't depend on that unrelated guard.
-        gate._start_account_resume_probe = lambda acct: None
-
-        gate._handle_cap_detected('cap', datetime.now(UTC), acct.token)
-
-        # The real path must stamp BOTH clocks together — the state the two
-        # isolated tests above never build.
-        assert acct.pause_started_at is not None
-        assert gate._pause_started_at is not None
-
-        backdated = datetime.now(UTC) - timedelta(seconds=120)
-        acct.pause_started_at = backdated
-        gate._pause_started_at = backdated
-        acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
-
-        await gate._refresh_capped_accounts()
-
-        assert 119 <= gate._total_pause_secs <= 121, (
-            f'expected a single ~120s count, got {gate._total_pause_secs} — '
-            'looks double-counted across the per-account and gate-level clocks'
+    async def test_a_cap_answer_to_the_resume_probe_keeps_the_account_capped(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """A probe's cap verdict moves only an AUTH_FAILED account (to CAPPED).
+        A CAPPED account's own resume probe answered with a cap stays CAPPED,
+        and its loop waits again."""
+        warnings = await _warnings_of_one_resume_probe(
+            tmp_path, monkeypatch, caplog, cap_result("You've hit your usage limit · resets in 2h"),
         )
-        assert 119 <= gate.total_pause_secs <= 121
 
-
-# ---------------------------------------------------------------------------
-# step-11/12: the auth-recovery (_reprobe_account) and demotion (_run_probe)
-# paths migrated onto _transition.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestAuthRecoveryViaTransition:
-    """step-11: _reprobe_account and _run_probe's demotion branch route the
-    AUTH_FAILED->AVAILABLE and AUTH_FAILED->CAPPED edges through _transition."""
-
-    async def test_reprobe_account_success_transitions_auth_failed_to_available(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.AUTH_FAILED
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(return_value=True)
-
-        await gate._reprobe_account(acct)
-
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.auth_failed_at is None
-        assert gate._open.is_set() is True
-
-    async def test_reprobe_account_success_still_fires_auth_resumed_event(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=cost_store)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.AUTH_FAILED
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            await gate._reprobe_account(acct)
-
-        mock_fire.assert_called_once()
-        account_name, event_type, _ = mock_fire.call_args[0]
-        assert account_name == acct.name
-        assert event_type == 'auth_resumed'
-
-    async def test_reprobe_account_repeat_call_fires_auth_resumed_only_once(self):
-        """The old handler unconditionally rewrote auth_failed/auth_failed_at
-        and re-fired 'auth_resumed' on every successful reprobe call, even
-        once the account was already AVAILABLE from a prior success — the
-        same class of repeat-call bug fixed for _handle_cap_detected (step-6)
-        and _handle_auth_failure (step-8)."""
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=cost_store)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.AUTH_FAILED
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            await gate._reprobe_account(acct)
-            await gate._reprobe_account(acct)
-
-        assert mock_fire.call_count == 1
-
-    async def test_reprobe_account_on_already_available_account_is_noop(self):
-        """SIGHUP's fan-out calls _reprobe_account on EVERY account after
-        force-resetting them all to AVAILABLE — including ones that were
-        never auth_failed. Must not raise IllegalTransitionError."""
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        assert acct.phase == AccountPhase.AVAILABLE
-        gate._run_probe = AsyncMock(return_value=True)
-
-        await gate._reprobe_account(acct)  # must not raise
-
-        assert acct.phase == AccountPhase.AVAILABLE
-
-    async def test_run_probe_demotion_transitions_auth_failed_to_capped(self):
-        """Mirrors the out-of-scope
-        test_usage_gate_exhaustive.TestAuthReprobeDemoteOnCapMessage contract:
-        an AUTH_FAILED account whose reprobe output contains a cap prefix is
-        demoted to CAPPED (the single legal AUTH_FAILED->CAPPED edge)."""
-        gate = make_gate(['a'], wait_for_reset=True, cost_store=make_mock_cost_store())
-        gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
-
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.AUTH_FAILED
-        acct.auth_failed_at = datetime.now(UTC)
-
-        async def _idle_loop() -> None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.sleep(60)
-        stale_reprobe_task = asyncio.get_event_loop().create_task(_idle_loop())
-        acct.auth_reprobe_task = stale_reprobe_task
-
-        cap_stderr = b"You're out of extra usage \xc2\xb7 resets in 2h"
-        proc = MagicMock()
-        proc.returncode = 1
-        proc.pid = 12345
-        proc.communicate = AsyncMock(return_value=(b'', cap_stderr))
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec', return_value=proc):
-            ok = await gate._run_probe(acct)
-
-        assert ok is False
-        assert acct.phase == AccountPhase.CAPPED
-        assert acct.auth_failed_at is None
-        assert acct.resets_at is not None
-        delta = acct.resets_at - datetime.now(UTC)
-        assert timedelta(minutes=90) < delta < timedelta(hours=3)
-        # Re-read acct.auth_reprobe_task (not the captured stale_reprobe_task
-        # local) — this mirrors exactly what the sibling test asserts: the
-        # *field* must end up None or settled, not merely that the original
-        # task object was asked to cancel (cancellation only takes effect at
-        # the task's next suspension point, which may not have happened yet).
-        assert (
-            acct.auth_reprobe_task is None
-            or acct.auth_reprobe_task.cancelled()
-            or acct.auth_reprobe_task.done()
-        )
-        assert stale_reprobe_task is not None  # sanity: it really was set
-        assert acct.resume_task is not None
-        await _drain_task(acct.resume_task)
-
-    async def test_run_probe_demotion_fires_cap_hit_event(self):
-        gate = make_gate(['a'], wait_for_reset=True, cost_store=make_mock_cost_store())
-        gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
-
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.AUTH_FAILED
-
-        cap_stderr = b"You're out of extra usage \xc2\xb7 resets in 2h"
-        proc = MagicMock()
-        proc.returncode = 1
-        proc.pid = 12345
-        proc.communicate = AsyncMock(return_value=(b'', cap_stderr))
-
-        with (
-            patch('shared.usage_gate.asyncio.create_subprocess_exec', return_value=proc),
-            patch.object(gate, '_fire_cost_event') as mock_fire,
-        ):
-            await gate._run_probe(acct)
-
-        mock_fire.assert_called_once()
-        _, event_type, _ = mock_fire.call_args[0]
-        assert event_type == 'cap_hit'
-        await _drain_task(acct.resume_task)
-
-    async def test_run_probe_still_returns_false_on_cap_when_not_auth_failed(self):
-        """Preserve the existing _run_probe return-False-on-cap contract for
-        a plain (non-auth_failed) account — TestUsageGateProbeExitCodeClassification
-        coverage, pinned here too since it shares this method."""
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
-
-        acct = gate._accounts[0]
-        assert acct.phase == AccountPhase.AVAILABLE
-
-        cap_stderr = b"You're out of extra usage \xc2\xb7 resets in 2h"
-        proc = MagicMock()
-        proc.returncode = 1
-        proc.pid = 12345
-        proc.communicate = AsyncMock(return_value=(b'{"subtype":"error_max_budget_usd"}', cap_stderr))
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec', return_value=proc):
-            ok = await gate._run_probe(acct)
-
-        assert ok is False
-        assert acct.phase == AccountPhase.AVAILABLE
-
-
-# ---------------------------------------------------------------------------
-# step-13/14: the PROBE_IN_FLIGHT edges (confirm_account_ok, release_probe_slot,
-# and before_invoke's probe-claim) migrated onto _transition.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestProbeSlotViaTransition:
-    """step-13: confirm_account_ok / release_probe_slot / before_invoke's
-    probe-claim route the PROBE_IN_FLIGHT<->AVAILABLE/PROBING edges through
-    _transition (probe_count reset + centralized _open recompute owned by
-    _transition, replacing each site's own inline field writes and
-    _open.set()/clear())."""
-
-    async def test_confirm_account_ok_on_probe_in_flight_transitions_via_transition(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBE_IN_FLIGHT
-        acct.probe_count = 2
-        acct.near_cap = True
-        gate._open.clear()
-
-        with patch.object(gate, '_transition', wraps=gate._transition) as mock_transition:
-            gate.confirm_account_ok(acct.token)
-
-        mock_transition.assert_called_once_with(acct, AccountPhase.AVAILABLE)
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.probe_count == 0
-        assert acct.near_cap is False
-        assert gate._open.is_set() is True
-
-    async def test_confirm_account_ok_on_non_probe_in_flight_does_not_transition(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.near_cap = True
-        assert acct.phase == AccountPhase.AVAILABLE
-
-        with patch.object(gate, '_transition', wraps=gate._transition) as mock_transition:
-            gate.confirm_account_ok(acct.token)  # must not raise
-
-        mock_transition.assert_not_called()
-        assert acct.near_cap is False
-        assert acct.phase == AccountPhase.AVAILABLE
-
-    async def test_release_probe_slot_on_probe_in_flight_transitions_via_transition(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBE_IN_FLIGHT
-        acct.probe_count = 4
-        gate._open.clear()
-
-        with patch.object(gate, '_transition', wraps=gate._transition) as mock_transition:
-            gate.release_probe_slot(acct.token)
-
-        mock_transition.assert_called_once_with(
-            acct, AccountPhase.AVAILABLE, clear_near_cap=False,
-        )
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.probe_count == 0
-        assert gate._open.is_set() is True
-
-    async def test_release_probe_slot_does_not_clear_near_cap(self):
-        """release_probe_slot fires on an exception path unrelated to cap
-        status — unlike confirm_account_ok, it must leave a stale near_cap
-        warning untouched (mirrors the out-of-scope
-        test_usage_gate_exhaustive.TestReleaseProbeSlot.
-        test_does_not_touch_near_cap_flag contract, which _transition's
-        default blanket near_cap clear would otherwise break)."""
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBE_IN_FLIGHT
-        acct.near_cap = True
-
-        gate.release_probe_slot(acct.token)
-
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.near_cap is True
-
-    async def test_release_probe_slot_noop_when_token_none(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBE_IN_FLIGHT
-
-        gate.release_probe_slot(None)  # must not raise
-
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-
-    async def test_release_probe_slot_noop_when_token_unknown(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBE_IN_FLIGHT
-
-        gate.release_probe_slot('unknown-token')  # must not raise
-
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-
-    async def test_release_probe_slot_noop_when_not_probe_in_flight(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        assert acct.phase == AccountPhase.AVAILABLE
-
-        with patch.object(gate, '_transition', wraps=gate._transition) as mock_transition:
-            gate.release_probe_slot(acct.token)  # must not raise
-
-        mock_transition.assert_not_called()
-        assert acct.phase == AccountPhase.AVAILABLE
-
-    async def test_before_invoke_claims_probing_account_via_transition(self):
-        gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBING
-
-        with patch.object(gate, '_transition', wraps=gate._transition) as mock_transition:
-            token = await gate.before_invoke()
-
-        mock_transition.assert_called_once_with(acct, AccountPhase.PROBE_IN_FLIGHT)
-        assert token is not None
-        assert token.token == acct.token
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-        assert gate._open.is_set() is False
+        assert not [msg for msg in warnings if 'demoting' in msg]
 
 
 # ---------------------------------------------------------------------------
@@ -2296,8 +1833,8 @@ class TestParksAreLimitWaits:
         ledger = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
         async with gate.invoke_slot(model=SCOPE) as slot:
-            slot.report(CapHit(
-                resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
+            slot.observe(AgentResult(
+                success=False, output='', stderr="You've hit your usage limit · resets in 5h",
             ))
         assert not gate.is_paused, 'a scope cap must leave the fleet open, or this is the all-capped park'
 
