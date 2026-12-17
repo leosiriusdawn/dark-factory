@@ -14,6 +14,7 @@ from _curator_helpers import (
     curator_double,
     curator_judging,
     curator_returning,
+    hold_first_prepare,
     serve_existing_task,
     submit_as_one_batch,
 )
@@ -23,7 +24,7 @@ from shared.async_sqlite_base import CheckpointResult
 from test_ticket_janitor import _make_orchestrator_layout, _project_id_for
 
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import CurationRetryPolicy, DeferReason
 from fused_memory.middleware.curator_types import (
     CuratorDecision,
     PreparedCandidate,
@@ -2716,6 +2717,60 @@ class TestCuratorWorkerBatchDrain:
         assert set(call_args_log[0]) == {t1, t2, t3}, (
             f'All 3 tickets should be in the single batch, got: {call_args_log[0]}'
         )
+
+
+# ---------------------------------------------------------------------------
+# One ticket id queued twice — task 3264
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_queued_twice_is_judged_once(make_interceptor, ticket_store, taskmaster):
+    """A ticket id that sits in the worker's queue twice while its row is pending is curated once.
+
+    A dead worker's queue still holds the ids its recovery re-parks and the
+    janitor requeues, so one id can be queued twice. Here the worker holds the
+    first copy in ``prepare_candidate`` while the row is parked and requeued,
+    which enqueues the second copy behind it.
+    """
+    curator = curator_always(CuratorDecision(action='create', justification='novel'))
+    release = hold_first_prepare(curator)
+    held_prepare = curator.prepare_candidate
+    entered = asyncio.Event()
+
+    async def entering_prepare(*args, **kwargs):
+        entered.set()
+        return await held_prepare(*args, **kwargs)
+
+    curator.prepare_candidate = entering_prepare
+    interceptor = make_interceptor(curator)
+    submitted = await interceptor.submit_task(
+        project_root='/project', title='Queued Twice', description='one ticket, two queue entries',
+    )
+    ticket_id = submitted['ticket']
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10.0)
+        attempts = await ticket_store.mark_awaiting_curation(
+            ticket_id,
+            reason=DeferReason.LLM_FAILED,
+            policy=CurationRetryPolicy(backoff_base_seconds=60.0, backoff_max_seconds=600.0),
+        )
+        assert attempts == 1
+        assert await interceptor.requeue_awaiting_curation_ticket('project', ticket_id)
+    finally:
+        release.set()
+
+    answer = await interceptor.resolve_ticket(ticket_id, '/project', timeout_seconds=10.0)
+
+    assert curator.curate.await_count == 1, (
+        f'the ticket was judged {curator.curate.await_count} times'
+    )
+    title_calls = [
+        call for call in taskmaster.add_task.await_args_list
+        if call.kwargs.get('title') == 'Queued Twice'
+    ]
+    assert len(title_calls) == 1, f'add_task calls for the ticket: {title_calls}'
+    assert (answer['status'], answer.get('task_id')) == ('created', '42'), answer
 
 
 # ---------------------------------------------------------------------------
