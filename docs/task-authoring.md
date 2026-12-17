@@ -3776,8 +3776,10 @@ it into a deterministic pure gate, so no architect ever runs it (§4, and §8
 "The human-curator-gate contract"). A low one is not held behind the
 follow-up holder either (§3.4), which holds only normal tasks. An agent
 follow-up is born depending on its unfinished `spawned_from` task (§3.5), so
-the gate fires only after that task closes; pass `dependencies` when the
-amendment waits on a different task. Its description says it is
+the gate fires only after that task closes. A filing that carries no
+`spawned_from` gets no such edge: name the task the amendment waits on in
+`dependencies` then, and whenever it waits on a different task. Its
+description says it is
 curator-sitting work, says it edits no repository file, and names every
 memory to amend. Those are the three things the curator-sitting exception in
 `skills/escalation-watcher/SKILL.md` checks before the L2 watcher curates it
