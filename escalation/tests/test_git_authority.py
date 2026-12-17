@@ -1359,6 +1359,82 @@ class TestProbeLandingMarkerArmDecidesByThePatchIdCommitCheck:
         assert verdict.merge_sha is None
 
 
+def _merged_foreign_branch(root: Path, branch: str) -> tuple[str, str]:
+    """*branch*, outside the ``task/`` namespace, merged ``--no-ff`` into main.
+
+    The marker subject is the one ``GitOps._run_no_ff_merge`` writes over the
+    RESOLVED ref.  Returns ``(merge_sha, branch_tip)``.
+    """
+    new_repo(root)
+    landing_git(root, 'checkout', '-b', branch)
+    tip = _write_and_commit(root, 'feat: add the prd', {'prd.md': _lines('prd', 20)})
+    landing_git(root, 'checkout', 'main')
+    landing_git(root, 'merge', '--no-ff', '-m', f'Merge {branch} into main', branch)
+    return landing_git(root, 'rev-parse', 'main'), tip
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('fresh_landing_tally')
+class TestProbeLandingForeignRef:
+    """A key naming a branch outside the ``task/`` namespace (task 7657).
+
+    The key is resolved through
+    ``shared/src/shared/branch_names.py::resolve_queued_ref``, so ``prd/foo``
+    is probed as itself once ``task/prd/foo`` does not exist.  No task names
+    such a ref, so its probe reads no task metadata: the harness here answers
+    a task with a recorded base, which a stray read would apply.
+    """
+
+    @staticmethod
+    async def _probe(repo: Path, key: str) -> tuple[GitAuthorityVerdict, Any]:
+        from orchestrator.git_ops import GitOps
+        config = _config(repo)
+        harness = _harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}}))
+        verdict = await probe_landing(
+            GitOps(config.git, repo), key, orch_config=config, harness=harness,
+        )
+        return verdict, harness
+
+    async def test_a_deleted_foreign_ref_is_found_on_main_at_its_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / 'repo'
+        merge_sha, _tip = _merged_foreign_branch(repo, 'prd/foo')
+        landing_git(repo, 'branch', '-D', 'prd/foo')
+
+        verdict, harness = await self._probe(repo, 'prd/foo')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha == verdict.evidence_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+        harness.scheduler.read_task.assert_not_awaited()
+
+    async def test_a_rebased_foreign_landing_is_found_on_main_by_the_patch_id_arm(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        landing_git(repo, 'checkout', '-b', 'prd/bar')
+        landing_commit(repo, 'docs: first', 'first.md')
+        landing_commit(repo, 'docs: second', 'second.md')
+        landing_git(repo, 'checkout', 'main')
+        landing_commit(repo, 'docs: direct-to-main', 'direct.md')
+        landing_git(repo, 'checkout', '-b', 'scratch', 'prd/bar')
+        landing_git(repo, 'rebase', 'main')
+        landing_git(repo, 'checkout', 'main')
+        landing_git(repo, 'merge', '--ff-only', 'scratch')
+        landing_git(repo, 'branch', '-D', 'scratch')
+        main_tip = landing_git(repo, 'rev-parse', 'main')
+
+        verdict, harness = await self._probe(repo, 'prd/bar')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.merge_sha == main_tip
+        harness.scheduler.read_task.assert_not_awaited()
+
+
 class TestGitAuthorityVerdict:
     def test_is_frozen(self) -> None:
         verdict = GitAuthorityVerdict(outcome=GitAuthorityOutcome.no_signal)
