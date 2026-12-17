@@ -8,7 +8,7 @@ elements. Each host's probe output embeds that host's ``$HOME``, so
 
 from __future__ import annotations
 
-import os
+import posixpath
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -22,9 +22,35 @@ class EnvProbeSeam:
     home: str | None
 
 
-def _strip_trailing_slash(path: str) -> str:
+def _usable_path(path: str) -> str | None:
+    """*path* without trailing slashes when it is absolute and not ``/``, else None.
+
+    The one rule for a path this module can anchor on: a host's ``$HOME`` and a
+    project root are both refused when relative or the filesystem root, because
+    re-rooting or ``~``-rewriting either would rewrite every absolute path.
+    Remote paths are POSIX whatever the dispatcher runs on, hence ``posixpath``.
+    """
     stripped = path.rstrip('/')
-    return stripped or path
+    return stripped if posixpath.isabs(stripped) else None
+
+
+def usable_home(reply: str) -> str | None:
+    """A ``$HOME`` read back from a host, or None when it cannot anchor ``~``.
+
+    Surrounding whitespace (a shell's trailing newline) is dropped; an empty,
+    relative or root reply is None.
+    """
+    return _usable_path(reply.strip())
+
+
+def require_project_root(label: str, value: str) -> str:
+    """*value* without trailing slashes; ValueError naming *label* when unusable."""
+    usable = _usable_path(value)
+    if usable is None:
+        raise ValueError(
+            f'{label} must be an absolute path other than /, got {value!r}'
+        )
+    return usable
 
 
 @dataclass(frozen=True)
@@ -34,14 +60,10 @@ class ProjectRoots:
 
     def __post_init__(self) -> None:
         for field in ('local', 'remote'):
-            value = getattr(self, field)
-            normalised = _strip_trailing_slash(value)
-            if not os.path.isabs(normalised) or normalised == '/':
-                raise ValueError(
-                    f'ProjectRoots.{field} must be an absolute path other '
-                    f'than /, got {value!r}'
-                )
-            object.__setattr__(self, field, normalised)
+            object.__setattr__(
+                self, field,
+                require_project_root(f'ProjectRoots.{field}', getattr(self, field)),
+            )
 
     def rebase(self, argv: Sequence[str]) -> list[str]:
         prefix = self.local + '/'
@@ -57,10 +79,8 @@ class ProjectRoots:
 
 
 def home_relative(value: str, home: str | None) -> str:
-    if not home:
-        return value
-    home = _strip_trailing_slash(home)
-    if not os.path.isabs(home) or home == '/':
+    home = usable_home(home) if home else None
+    if home is None:
         return value
     pattern = re.compile(
         r'''(?:^|(?<=[\s=:'"]))''' + re.escape(home) + r'''(?=$|[/\s:'"])'''

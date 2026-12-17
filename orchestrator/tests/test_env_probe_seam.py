@@ -6,7 +6,13 @@ import dataclasses
 
 import pytest
 
-from orchestrator.env_probe_seam import EnvProbeSeam, ProjectRoots, home_relative
+from orchestrator.env_probe_seam import (
+    EnvProbeSeam,
+    ProjectRoots,
+    home_relative,
+    require_project_root,
+    usable_home,
+)
 
 LOCAL = '/home/leo/src/scp'
 REMOTE = '/home/verify/src/scp'
@@ -50,7 +56,7 @@ class TestProjectRootsRebase:
 
 class TestProjectRootsValidation:
     @pytest.mark.parametrize('field', ['local', 'remote'])
-    @pytest.mark.parametrize('bad', ['src/p', '/'])
+    @pytest.mark.parametrize('bad', ['src/p', '/', '//', ''])
     def test_a_relative_or_root_path_is_rejected_naming_field_and_value(
         self, field, bad,
     ):
@@ -102,13 +108,45 @@ class TestHomeRelative:
             '<unavailable rc=127>'
         )
 
-    @pytest.mark.parametrize('home', [None, '', '/', 'home/verify'])
+    @pytest.mark.parametrize('home', [None, '', '/', '//', 'home/verify'])
     def test_a_degenerate_home_leaves_the_value_unchanged(self, home):
         value = '/home/verify/bin /bin'
         assert home_relative(value, home) == value
 
     def test_a_trailing_slash_on_home_is_tolerated(self):
         assert home_relative('/home/verify/bin', '/home/verify/') == '~/bin'
+
+
+class TestUsableHome:
+    @pytest.mark.parametrize(
+        ('reply', 'home'),
+        [
+            ('/home/verify', '/home/verify'),
+            ('/home/verify\n', '/home/verify'),
+            ('  /home/verify/  ', '/home/verify'),
+            ('/home/verify//', '/home/verify'),
+        ],
+    )
+    def test_an_absolute_reply_is_normalised(self, reply, home):
+        assert usable_home(reply) == home
+
+    @pytest.mark.parametrize('reply', ['', '  \n', '/', '//', 'home/verify', '~'])
+    def test_an_empty_relative_or_root_reply_is_no_home(self, reply):
+        assert usable_home(reply) is None
+
+
+class TestRequireProjectRoot:
+    def test_an_absolute_path_is_returned_without_its_trailing_slash(self):
+        assert require_project_root('label', '/srv/p/') == '/srv/p'
+        assert require_project_root('label', '/srv/p') == '/srv/p'
+
+    @pytest.mark.parametrize('bad', ['rel/p', '/', '//', ''])
+    def test_a_relative_or_root_path_is_refused_naming_label_and_value(self, bad):
+        with pytest.raises(ValueError) as excinfo:
+            require_project_root('verify_runners[\'box\'].project_checkout_path', bad)
+        message = str(excinfo.value)
+        assert "verify_runners['box'].project_checkout_path" in message
+        assert repr(bad) in message
 
 
 class TestEnvProbeSeam:

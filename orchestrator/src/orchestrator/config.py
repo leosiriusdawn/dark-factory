@@ -69,6 +69,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
     parse_census_ignore_entries,
 )
 from orchestrator.defect_tests_config import DefectTestsConfig
+from orchestrator.env_probe_seam import require_project_root
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
 from orchestrator.mcp_connect_limit import (
@@ -3935,11 +3936,13 @@ class VerifyRunnerConfig(BaseModel):
 
     @model_validator(mode='after')
     def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
-        value = self.project_checkout_path
-        if value is not None and not posixpath.isabs(value):
-            raise ValueError(
-                f'verify_runners[{self.name!r}]: project_checkout_path must be an '
-                f'absolute remote path, got {value!r}'
+        # The rule's one home is env_probe_seam.py::require_project_root, which
+        # remote_runner_for's ProjectRoots applies again: a value refused there
+        # must already be refused here, at load, naming the runner.
+        if self.project_checkout_path is not None:
+            require_project_root(
+                f'verify_runners[{self.name!r}].project_checkout_path',
+                self.project_checkout_path,
             )
         return self
 
@@ -4019,7 +4022,11 @@ class EnvProbeConfig(BaseModel):
             'checkout (project_checkout_path); pass the root as its own element '
             '(e.g. a positional $1), since text inside a script is never '
             'rewritten.  Each host\'s $HOME prefix in the output is compared '
-            'as "~".'
+            'as "~".  Output is normalised for $HOME only, not re-rooted: a '
+            'path under the project root that the probe PRINTS (e.g. a project '
+            '.venv interpreter) still diverges unless the remote checkout sits '
+            'at the same ~-relative path as the local one, so keep it there or '
+            'have the probe print a value that omits the project path.'
         ),
     )
 

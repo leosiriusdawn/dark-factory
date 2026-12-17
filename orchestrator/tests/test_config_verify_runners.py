@@ -157,16 +157,20 @@ class TestWatchdogHeartbeatTimeout:
 
 
 class TestProjectCheckoutPath:
-    def test_a_relative_project_checkout_path_is_refused_naming_the_runner(self):
+    @pytest.mark.parametrize('bad', ['rel/p', '/', '//'])
+    def test_a_relative_or_root_project_checkout_path_is_refused_naming_the_runner(
+        self, bad,
+    ):
         with pytest.raises(ValidationError) as caught:
             VerifyRunnerConfig(
                 name='box-p', ssh_host='s', git_remote='r', df_checkout_path='/df',
-                project_checkout_path='rel/p',
+                project_checkout_path=bad,
             )
 
         message = str(caught.value)
         assert 'box-p' in message
-        assert "'rel/p'" in message
+        assert 'project_checkout_path' in message
+        assert repr(bad) in message
 
 
 @pytest.fixture(autouse=True)
