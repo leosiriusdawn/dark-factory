@@ -278,3 +278,44 @@ class TestMcpConnectFailurePropagates:
 
         assert result.failed_mcp_servers == ()
         assert result.success is success
+
+
+class TestApiErrorField:
+    """B20 parser half: the CLI result JSON's ``api_error`` reaches ``AgentResult``."""
+
+    def test_usage_limit_value_is_kept(self):
+        result = parse_claude_output(canned_claude_result(
+            is_error=True,
+            api_error='usage_limit_reached',
+            api_error_status=429,
+            result='API Error: Claude usage limit reached.',
+        ))
+        assert result.api_error == 'usage_limit_reached'
+
+    def test_unknown_str_value_survives_verbatim(self):
+        """Like an unknown subtype, a value nobody has measured yet still reaches diagnostics."""
+        result = parse_claude_output(
+            canned_claude_result(is_error=True, api_error='invalid_request_error')
+        )
+        assert result.api_error == 'invalid_request_error'
+
+    def test_absent_key_is_none(self):
+        assert parse_claude_output(canned_claude_result()).api_error is None
+
+    @pytest.mark.parametrize(
+        'raw',
+        [429, None, True, {'type': 'usage_limit_reached'}, ['usage_limit_reached']],
+    )
+    def test_non_str_value_is_none(self, raw):
+        result = parse_claude_output(canned_claude_result(is_error=True, api_error=raw))
+        assert result.api_error is None
+
+    @pytest.mark.parametrize(
+        'subprocess_result',
+        [
+            pytest.param(_subprocess(), id='empty-stdout'),
+            pytest.param(_subprocess(stdout='plain prose', returncode=0), id='non-json'),
+        ],
+    )
+    def test_non_dict_return_paths_leave_it_none(self, subprocess_result):
+        assert parse_claude_output(subprocess_result).api_error is None
