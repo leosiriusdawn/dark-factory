@@ -12,6 +12,7 @@ import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,7 @@ from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_v
 from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
 from _harness_mock_rig import query_events as _query_events
 from _orch_helpers import HermeticMcpSession
+from _scheduler_state_legacy_ddl import PRE_4691_SCHEDULER_STATE_DDL
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.project_id import project_id_for_root
@@ -27,7 +29,7 @@ from shared.testing_elision import ends_in_elided
 
 import orchestrator.digest as digest
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
@@ -50,16 +52,6 @@ def _iso(delta: timedelta) -> str:
 def _refusing_every_halt(pause_class: PauseClass) -> PausePolicy:
     """A pause-policy lookup under which no class may halt (PRD §6 invariant 1)."""
     return dataclasses.replace(policy_for(pause_class), may_halt=False)
-
-
-# scheduler_state as deployed before task 4691 keyed it on (project_id, pause_class).
-_PRE_4691_SCHEDULER_STATE_DDL = (
-    'CREATE TABLE scheduler_state ('
-    '    project_id TEXT PRIMARY KEY, pause_reason TEXT NOT NULL,'
-    '    pause_at TEXT NOT NULL, set_by_run_id TEXT NOT NULL, ewa_value REAL,'
-    '    pause_class TEXT, hold_owner TEXT, expires_at TEXT'
-    ')'
-)
 
 
 class TestHarnessPauseScheduler:
@@ -280,7 +272,7 @@ class TestHarnessRestartPersistence:
         conn = sqlite3.connect(str(db_path))
         try:
             if stored_class is None:
-                conn.execute(_PRE_4691_SCHEDULER_STATE_DDL)
+                conn.execute(PRE_4691_SCHEDULER_STATE_DDL)
             conn.execute(
                 'INSERT INTO scheduler_state '
                 '(project_id, pause_reason, pause_at, set_by_run_id, ewa_value, pause_class) '
@@ -658,6 +650,48 @@ class TestHarnessRestartPersistence:
         assert 'watcher_crashloop: prior' in harness._restored_pause_reason
         assert 'park-stop' not in harness._restored_pause_reason
 
+    @pytest.mark.parametrize(
+        ('seeded', 'repend_survives'),
+        [
+            pytest.param((PauseClass.WATCHER_GUARD,), True, id='every-row-reasserted'),
+            pytest.param(
+                (PauseClass.PARK_STOP, PauseClass.WATCHER_GUARD), False,
+                id='a-declined-row-beside-a-surviving-hold',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_declined_row_is_a_digest_pause_boundary_even_beside_a_surviving_hold(
+        self, tmp_path: Path, seeded: tuple[PauseClass, ...], repend_survives: bool,
+    ) -> None:
+        """Pins the intended digest reading of a restart that declines a row.
+
+        Every ``scheduler_pause_restored(reasserted=false)`` is a pause boundary
+        for digest.py::repended_during_current_pause, so a re-pend from before
+        such a restart drops out of the digest even though another hold kept
+        dispatch paused throughout.  Accepted: a declined row needs a class that
+        may no longer halt (park_stop, ewa_rate) persisted beside another hold,
+        and no such pair has been writable since those classes stopped halting.
+        Telling the readers apart is outside this module (digest.py, client-feed).
+        """
+        seeder, _ = self._seeder(tmp_path)
+        for hour, pause_class in enumerate(seeded, start=20):
+            self._seed_hold(
+                tmp_path, seeder, pause_class, f'{pause_class.value}: prior',
+                f'2026-05-13T{hour}:00:00+00:00',
+            )
+        EventStore(tmp_path / 'events.db', 'prior-run-id').emit(
+            EventType.repend_while_paused, task_id='42',
+            data={'escalation_id': 'esc-42-1', 'pause_reason': 'prior'},
+        )
+        harness = self._harness_over(tmp_path, seeder, 24.6)
+
+        await harness._load_persisted_scheduler_pause()
+
+        assert harness.scheduler.active_holds.classes() == (PauseClass.WATCHER_GUARD,)
+        repended = digest.repended_during_current_pause(tmp_path / 'events.db')
+        assert [r.task_id for r in repended] == (['42'] if repend_survives else [])
+
     @pytest.mark.asyncio
     async def test_an_unparseable_pause_at_still_restores_every_hold(
         self, tmp_path: Path,
@@ -721,6 +755,22 @@ class TestSchedulerPauseEscalation:
         await harness.pause_scheduler(reason, PauseClass.COST_CEILING)
         [esc] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
         return esc
+
+    @pytest.mark.asyncio
+    async def test_pause_l1_names_the_released_classes_from_the_policy_table(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import orchestrator.pause_policy as pause_policy
+
+        edited = dict(pause_policy.PAUSE_POLICY)
+        edited[PauseClass.NO_LANDINGS] = dataclasses.replace(
+            edited[PauseClass.NO_LANDINGS], released_by_pause_escalation=False,
+        )
+        monkeypatch.setattr(pause_policy, 'PAUSE_POLICY', MappingProxyType(edited))
+
+        esc = await self._filed_pause_l1(tmp_path, 'cost ceiling reached')
+
+        assert '(cost_ceiling, watcher_guard)' in esc.detail
 
     @pytest.mark.asyncio
     async def test_pause_l1_summary_keeps_a_long_reason_whole(self, tmp_path: Path) -> None:

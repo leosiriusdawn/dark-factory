@@ -7,9 +7,15 @@ import re
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from _import_probe import orchestrator_modules_loaded_by
+from _scheduler_state_legacy_ddl import (
+    PRE_4559_SCHEDULER_STATE_DDL,
+    PRE_4686_SCHEDULER_STATE_DDL,
+    PRE_4691_SCHEDULER_STATE_DDL,
+)
 from shared.quality_series.rows import CharterClass
 
 from orchestrator.pause_policy import PauseClass
@@ -329,43 +335,6 @@ class TestIncrementalPersistence:
         conn.close()
 
 
-# The scheduler_state DDL as deployed before task 4559 added ewa_value.
-_PRE_4559_SCHEDULER_STATE_DDL = (
-    'CREATE TABLE IF NOT EXISTS scheduler_state ('
-    '    project_id     TEXT PRIMARY KEY,'
-    '    pause_reason   TEXT NOT NULL,'
-    '    pause_at       TEXT NOT NULL,'
-    '    set_by_run_id  TEXT NOT NULL'
-    ')'
-)
-
-# The scheduler_state DDL as deployed after task 4559, before task 4686 added
-# pause_class, hold_owner and expires_at.
-_PRE_4686_SCHEDULER_STATE_DDL = (
-    'CREATE TABLE IF NOT EXISTS scheduler_state ('
-    '    project_id     TEXT PRIMARY KEY,'
-    '    pause_reason   TEXT NOT NULL,'
-    '    pause_at       TEXT NOT NULL,'
-    '    set_by_run_id  TEXT NOT NULL,'
-    '    ewa_value      REAL'
-    ')'
-)
-
-# The scheduler_state DDL as deployed after task 4686, before task 4691 keyed it
-# on (project_id, pause_class).
-_PRE_4691_SCHEDULER_STATE_DDL = (
-    'CREATE TABLE IF NOT EXISTS scheduler_state ('
-    '    project_id     TEXT PRIMARY KEY,'
-    '    pause_reason   TEXT NOT NULL,'
-    '    pause_at       TEXT NOT NULL,'
-    '    set_by_run_id  TEXT NOT NULL,'
-    '    ewa_value      REAL,'
-    '    pause_class    TEXT,'
-    '    hold_owner     TEXT,'
-    '    expires_at     TEXT'
-    ')'
-)
-
 _SCHEDULER_STATE_HOLD_COLUMNS = ('pause_class', 'hold_owner', 'expires_at')
 
 
@@ -496,7 +465,7 @@ class TestSchedulerStatePersistence:
         must round-trip a real value.
         """
         db_path = tmp_path / 'runs.db'
-        _build_legacy_scheduler_state_db(db_path, _PRE_4559_SCHEDULER_STATE_DDL)
+        _build_legacy_scheduler_state_db(db_path, PRE_4559_SCHEDULER_STATE_DDL)
 
         store = RunStore(db_path)
         [result] = store.load_scheduler_pauses('proj-a')
@@ -571,7 +540,7 @@ class TestSchedulerStatePauseClass:
     def test_pre_4686_db_gains_the_hold_columns(self, tmp_path):
         """A legacy NULL-class row reads as operator (PRD open question 3)."""
         db_path = tmp_path / 'runs.db'
-        _build_legacy_scheduler_state_db(db_path, _PRE_4686_SCHEDULER_STATE_DDL)
+        _build_legacy_scheduler_state_db(db_path, PRE_4686_SCHEDULER_STATE_DDL)
 
         store = RunStore(db_path)
 
@@ -585,7 +554,7 @@ class TestSchedulerStatePauseClass:
 
     def test_pre_4559_db_migrates_through_both_migrations(self, tmp_path):
         db_path = tmp_path / 'runs.db'
-        _build_legacy_scheduler_state_db(db_path, _PRE_4559_SCHEDULER_STATE_DDL)
+        _build_legacy_scheduler_state_db(db_path, PRE_4559_SCHEDULER_STATE_DDL)
 
         store = RunStore(db_path)
 
@@ -597,7 +566,7 @@ class TestSchedulerStatePauseClass:
 
     def test_reconstruction_leaves_the_column_set_unchanged(self, tmp_path):
         db_path = tmp_path / 'runs.db'
-        _build_legacy_scheduler_state_db(db_path, _PRE_4686_SCHEDULER_STATE_DDL)
+        _build_legacy_scheduler_state_db(db_path, PRE_4686_SCHEDULER_STATE_DDL)
         RunStore(db_path)
         migrated = _scheduler_state_columns(db_path)
 
@@ -610,7 +579,7 @@ class TestSchedulerStatePauseClass:
         fresh_path = tmp_path / 'fresh.db'
         migrated_path = tmp_path / 'migrated.db'
         RunStore(fresh_path)
-        _build_legacy_scheduler_state_db(migrated_path, _PRE_4559_SCHEDULER_STATE_DDL)
+        _build_legacy_scheduler_state_db(migrated_path, PRE_4559_SCHEDULER_STATE_DDL)
         RunStore(migrated_path)
 
         assert _scheduler_state_columns(fresh_path) == _scheduler_state_columns(
@@ -725,7 +694,7 @@ class TestSchedulerStateClassKeyed:
 
     @pytest.mark.parametrize(
         'ddl',
-        [_PRE_4691_SCHEDULER_STATE_DDL, _PRE_4559_SCHEDULER_STATE_DDL],
+        [PRE_4691_SCHEDULER_STATE_DDL, PRE_4559_SCHEDULER_STATE_DDL],
         ids=['pre-4691', 'pre-4559'],
     )
     def test_legacy_db_is_rekeyed_keeping_its_row(self, tmp_path, ddl):
@@ -758,11 +727,52 @@ class TestSchedulerStateClassKeyed:
         assert RunStore(db_path).load_scheduler_pauses('proj-a') == rows
         assert _scheduler_state_primary_key(db_path) == ['project_id', 'pause_class']
 
+    def test_rekey_is_a_no_op_when_the_in_transaction_recheck_finds_it_done(self, tmp_path):
+        """A concurrent constructor that rebuilt between the two checks wins.
+
+        The first check reads the legacy key, the in-transaction one reads the
+        table as already class-keyed, so this constructor rebuilds nothing.
+        """
+        db_path = tmp_path / 'runs.db'
+        _build_legacy_scheduler_state_db(db_path, PRE_4691_SCHEDULER_STATE_DDL)
+
+        with patch.object(
+            RunStore, '_scheduler_state_is_class_keyed', side_effect=[False, True],
+        ):
+            RunStore(db_path)
+
+        assert _scheduler_state_primary_key(db_path) == ['project_id']
+        assert 'pause_class' in _scheduler_state_columns(db_path)
+
+    def test_a_failed_rekey_rolls_back_leaving_the_legacy_table_and_row(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        _build_legacy_scheduler_state_db(db_path, PRE_4691_SCHEDULER_STATE_DDL)
+
+        with (
+            patch('orchestrator.run_store.stored_pause_class', side_effect=RuntimeError('boom')),
+            pytest.raises(RuntimeError, match='boom'),
+        ):
+            RunStore(db_path)
+
+        assert _scheduler_state_primary_key(db_path) == ['project_id']
+        conn = sqlite3.connect(str(db_path))
+        try:
+            tables = {
+                row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            rows = conn.execute('SELECT project_id, pause_reason FROM scheduler_state').fetchall()
+        finally:
+            conn.close()
+        assert 'scheduler_state_rekeyed' not in tables
+        assert rows == [('proj-a', 'ewa_trip_73.5900')]
+        [restored] = RunStore(db_path).load_scheduler_pauses('proj-a')
+        assert restored['pause_class'] is PauseClass.OPERATOR
+
     def test_unknown_legacy_class_normalises_to_operator(self, tmp_path):
         db_path = tmp_path / 'runs.db'
         conn = sqlite3.connect(str(db_path))
         try:
-            conn.execute(_PRE_4691_SCHEDULER_STATE_DDL)
+            conn.execute(PRE_4691_SCHEDULER_STATE_DDL)
             conn.execute(
                 'INSERT INTO scheduler_state '
                 '(project_id, pause_reason, pause_at, set_by_run_id, pause_class) '
