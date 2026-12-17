@@ -295,20 +295,43 @@ async def task_metadata(harness: Any, tid: str, *, site: str) -> TaskMetadataRes
     return TaskMetadataResult(metadata={}, unavailable=True)
 
 
-async def _ref_task_metadata(
-    harness: Any, ref: str, branch_prefix: str, *, site: str,
-) -> TaskMetadataResult:
-    """Task metadata for the task *ref* names, or none for a ref outside the task namespace.
+@dataclass(frozen=True)
+class _RefIdentity:
+    """What a resolved ref says about its task: the one place both facts are derived.
 
-    A ref outside *branch_prefix* (``prd/foo``, ``docs/x``) is named by no
-    task, so it reads nothing: "no metadata" is then a fact, not a fault, as
-    for :class:`TaskAbsent`.  Reading the store with a branch name would be
-    meaningless, and a bare foreign ref colliding with a task id would borrow
-    that task's ``branch_base_sha``.
+    ``tid`` is the ref's ``bare_queued_branch_id`` and ``in_task_namespace``
+    whether the ref lies under the branch prefix.  A ref outside it
+    (``prd/foo``, ``docs/x``) is named by no task.
     """
-    if not ref.startswith(branch_prefix):
-        return TaskMetadataResult(metadata={})
-    return await task_metadata(harness, ref.removeprefix(branch_prefix), site=site)
+
+    tid: str
+    in_task_namespace: bool
+
+    @classmethod
+    def of(cls, ref: str, branch_prefix: str) -> _RefIdentity:
+        return cls(
+            tid=bare_queued_branch_id(ref, branch_prefix),
+            in_task_namespace=ref.startswith(branch_prefix),
+        )
+
+
+def _no_naming_task() -> TaskMetadataResult:
+    """The metadata of a ref no task names: empty, and a fact rather than a fault (as for :class:`TaskAbsent`)."""
+    return TaskMetadataResult(metadata={})
+
+
+async def _ref_task_metadata(
+    harness: Any, ref: _RefIdentity, *, site: str,
+) -> TaskMetadataResult:
+    """Task metadata for the task *ref* names, or :func:`_no_naming_task` for a ref outside the task namespace.
+
+    Reading the store with a branch name would be meaningless, and a bare
+    foreign ref colliding with a task id would borrow that task's
+    ``branch_base_sha``.
+    """
+    if not ref.in_task_namespace:
+        return _no_naming_task()
+    return await task_metadata(harness, ref.tid, site=site)
 
 
 async def _marker_over_candidates(
@@ -487,7 +510,7 @@ async def _foreign_marker_arm(
     if marker is None or not await branch_tip_landed(git_ops, ref, tip, landing_sha=marker):
         return None
     return await _marker_verdict(
-        git_ops, tid, ref, TaskMetadataResult(metadata={}), marker=marker, site=site,
+        git_ops, tid, ref, _no_naming_task(), marker=marker, site=site,
     )
 
 
@@ -627,9 +650,10 @@ async def probe_landing(
     through ``shared/src/shared/branch_names.py::resolve_queued_ref`` (the
     prefixed name first, then the name as-is), the probe order the merge lane
     uses.  When no candidate ref exists, the merge marker is searched under
-    each candidate in that order.  The task id is the resolved ref's
-    ``bare_queued_branch_id``; a ref outside the branch-prefix namespace reads
-    no task metadata (:func:`_ref_task_metadata`).  Returns a VERDICT, not an MCP
+    each candidate in that order.  The task id and whether the resolved ref
+    lies in the branch-prefix namespace are both derived by
+    :class:`_RefIdentity`; a ref outside that namespace reads no task
+    metadata (:func:`_ref_task_metadata`).  Returns a VERDICT, not an MCP
     response — which is what lets a periodic writer (PRD leaf η, task 4651)
     reuse the fully-guarded decision ``merge_status`` computes and throws
     away.  It is also why ``request_id`` is not a parameter: it was only
@@ -688,25 +712,26 @@ async def probe_landing(
             if hit is None:
                 return _verdict(GitAuthorityOutcome.no_signal)
             full_branch, marker = hit
-            tid = bare_queued_branch_id(full_branch, prefix)
-            fetch = await _ref_task_metadata(harness, full_branch, prefix, site=site)
+            ident = _RefIdentity.of(full_branch, prefix)
+            fetch = await _ref_task_metadata(harness, ident, site=site)
             metadata_unavailable = fetch.unavailable
             return await _marker_arm(
-                git_ops, tid, full_branch, fetch, marker=marker, site=site,
+                git_ops, ident.tid, full_branch, fetch, marker=marker, site=site,
             )
         if tip == main_tip:
             # A commit is its own ancestor, so a branch at exactly main's HEAD
             # passes is_ancestor while nothing has been merged.
             return _verdict(GitAuthorityOutcome.no_signal)
-        tid = bare_queued_branch_id(full_branch, prefix)
-        if not full_branch.startswith(prefix):
+        ident = _RefIdentity.of(full_branch, prefix)
+        tid = ident.tid
+        if not ident.in_task_namespace:
             by_marker = await _foreign_marker_arm(
                 git_ops, tid, full_branch, tip=tip, site=site,
             )
             if by_marker is not None:
                 return by_marker
         tip_is_ancestor = await git_ops.is_ancestor(tip, git_config.main_branch)
-        fetch = await _ref_task_metadata(harness, full_branch, prefix, site=site)
+        fetch = await _ref_task_metadata(harness, ident, site=site)
         metadata_unavailable = fetch.unavailable
         if tip_is_ancestor:
             return await _ancestor_arm(
