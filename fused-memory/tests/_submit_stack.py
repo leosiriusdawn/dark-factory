@@ -114,9 +114,18 @@ class Stack:
     async def events(self, event_type: EventType) -> list[dict[str, Any]]:
         """The payloads of this project's journaled events of *event_type*, oldest first.
 
+        Reads buffered and recorded rows alike, so a follow-up hold event (a recorded ledger row,
+        ``models.reconciliation.LEDGER_EVENT_TYPES``) is seen as every other journaled event is.
         The interceptor's ``_project_root`` envelope key is dropped, so a payload reads as emitted.
         """
-        journaled = await self.event_buffer.peek_buffered(resolve_project_id(self.root), limit=10_000)
+        project_id = resolve_project_id(self.root)
+        journaled = sorted(
+            [
+                *await self.event_buffer.peek_buffered(project_id, limit=10_000),
+                *await self.event_buffer.peek_recorded(project_id, limit=10_000),
+            ],
+            key=lambda event: event.timestamp,
+        )
         return [
             {key: value for key, value in event.payload.items() if key != '_project_root'}
             for event in journaled if event.type == event_type
