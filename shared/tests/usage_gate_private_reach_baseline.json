@@ -18,7 +18,7 @@
     "orchestrator/tests/test_scope_capacity_gate_integration.py": 2,
     "orchestrator/tests/test_usage_gate.py": 185,
     "shared/tests/_usage_gate_test_helpers.py": 1,
-    "shared/tests/test_auth_failed.py": 120,
+    "shared/tests/test_auth_failed.py": 100,
     "shared/tests/test_cap_retry.py": 28,
     "shared/tests/test_cap_retry_attempt_verdict.py": 1,
     "shared/tests/test_cap_retry_cost_rows.py": 1,
