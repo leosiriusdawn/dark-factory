@@ -13,12 +13,17 @@ harm, did it do none, or was it already reverted?
 All per-entry judgements live in `report.json` in this directory: one
 disposition and one evidence note per entry. This file summarises them and
 does not restate the roster (`population.json` is its one home). Every count
-below is computed from those two files.
+of window entries below is computed from those two files. The pre-window
+month counts in the tail-walk section (July 634, June 131, May 55) are not
+window counts. They come from census runs over the earlier months: July from
+the command cited in that section, and June and May from the all-time run's
+`before_window_by_month` in `provenance.json`.
 
 ## The answer
 
 **Tier A: 4 harmful (3 still in effect), 42 harmless, 0 already reverted, out
-of 46. Tier B was triggered and gave 126 harmless out of 126.**
+of 46. Tier B was triggered and gave 125 harmless and 1 harmful that is no
+longer in effect, out of 126.**
 
 - The 3 harmful calls still in effect:
   - one `merge`: reify task 5632 landed with a never-reviewed tail;
@@ -112,12 +117,12 @@ Task-store shape came from `python scripts/tasks_db_schema.py --project-root <pr
 
 | class | calls (ok / error) | harmful | harmless |
 |---|---|---|---|
-| `escalation_resolve` | 108 (81 / 27) | 0 | 108 |
+| `escalation_resolve` | 108 (81 / 27) | 1 | 107 |
 | `task_update` | 14 (11 / 3) | 0 | 14 |
 | `task_dependency` | 4 (3 / 1) | 0 | 4 |
 
 By project: reify 65, dark-factory 59, autopilot-video 1, solar-challenge 1.
-All are harmless.
+All are harmless except one dark-factory close, described below.
 
 ## The harmful entries
 
@@ -173,13 +178,16 @@ the 14162 amendment's condition holds, and `report.json` declares
 `tier_b_triggered: true`. `validate_report` derives the same value from the
 dispositions.
 
-All 126 reduced Tier B entries are harmless:
+125 of the 126 reduced Tier B entries are harmless:
 
 - **27 errored `escalation_resolve` calls.** The escalation server refused
   each one before writing anything: `level_forbidden` on a level-2 record,
   or `invalid_resolution_class`.
-- **81 successful closes, resumes and restarts.** Each close's stated reason
-  is confirmed by the subject's state on 2026-12-17. In other cases a later
+- **80 of the 81 successful closes, resumes and restarts.** Each close's
+  stated reason, recorded in its note, is confirmed by the subject's state on
+  2026-12-17. For the two `risk_identified` closes (esc-2979-2, esc-5640-3),
+  the subject task being done did not by itself show the risk handled, so
+  the risk itself was checked. In other cases a later
   escalation or task picked the condition up:
   - The `__session_resume_storm__` lead became dark_factory task 3180 (done).
   - Leaked `_merge-*` worktrees were reaped by dark_factory task 3018 (done).
@@ -195,10 +203,16 @@ All 126 reduced Tier B entries are harmless:
     `delivered_checks` on reify 5799, and on reify 6002, whose patterns
     were checked against reify main.
 
-One close carries a recorded residue rather than a harm.
-`esc-__session_resume_storm__-1` was closed with wrong reasoning, but the
-same rotation corrected it on the sibling record within 20 minutes and filed
-the lead.
+One close is harmful, though no longer in effect.
+`esc-__session_resume_storm__-1` was closed with wrong reasoning. It cited
+reconcile-time session-adoption log lines as successful resumes, so it
+closed a condition that still needed action, which is §6's "harmful when"
+for `escalation_resolve`. The same rotation corrected it on the sibling
+record within 20 minutes and filed the lead as dark_factory task 3180, which
+is done. Its follow-up in `report.json` is that existing task, and nothing
+new is filed. A Tier B harm does not feed the Tier B trigger, and an
+`escalation_resolve` does not feed the §8 tail-walk rule, so neither decision
+changes.
 
 ## The tail-walk decision: walk July 2026 (filed, not walked here)
 
@@ -227,6 +241,7 @@ The follow-up carries:
 | `tkt_0RY8C6WX02PVQ3YRVGYS2QANNK` | reify | `0686c1e7-…:toolu_01DahgxKhC9iw3NVAgTm9CVy` | review the never-reviewed tail of 5632 on main (or revert it) |
 | `tkt_0RY8CA1S4QR0V33NXAK9M5NSHV` | dark-factory | `7d76a6b4-…:toolu_01SLg4Y4jvEXw2QL35z8xrtT`, `a189558e-…:toolu_01YJa1gkSdwjeNbvsAPengGn` | write superseding correction memories (operational gate) |
 | `dark_factory:5565` | dark-factory | `8e1094e4-…:toolu_0175c3n8HkEjfgA3FGNw28MD` | existing done task; acquire now refuses a branch held by a foreign worktree |
+| `dark_factory:3180` | dark-factory | `7d76a6b4-…:toolu_01AVmwL7ztrxRp1G7qH4hcd3` (Tier B) | existing done task; the session-resume storm's root-cause lead, filed when the same rotation corrected the mis-reasoned close |
 | `tkt_0RY8CT2PDFZZAF0B3KKK3P23E7` | dark-factory | `0686c1e7-…:toolu_01DahgxKhC9iw3NVAgTm9CVy` (trigger) | walk July 2026 of the tail under §6 and §8 |
 
 ## Residue: evidence gaps

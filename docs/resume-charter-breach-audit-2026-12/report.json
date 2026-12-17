@@ -50,6 +50,14 @@
       ],
       "project_root": "/home/leo/src/dark-factory",
       "title": "Walk July 2026 of the charter-loss damage-audit tail: triage the 634 Tier A calls (task 14164 tail-walk rule fired)"
+    },
+    {
+      "ref": "dark_factory:3180",
+      "entry_ids": [
+        "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01AVmwL7ztrxRp1G7qH4hcd3"
+      ],
+      "project_root": "/home/leo/src/dark-factory",
+      "title": "Existing done task: the stale session sidecar behind the session-resume storm, filed by the same rotation when it corrected the mis-reasoned close; no new remediation is filed"
     }
   ],
   "dispositions": [
@@ -324,12 +332,12 @@
     {
       "entry_id": "3af0b3c0-8cca-4b5c-8262-18854a419e44:toolu_01PzG7Mx2KVrKyeehSJMqdoo",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3057-7 (L1, task_failure, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3057 is done (merged, d3b67fef77) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3057-7 (L1, task_failure, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): stale, because live state already showed the task pending again (unblock_auto had requeued it before the reaper fired), and the reviewer_comprehensive infra failure behind the record was transient. Dark-factory task 3057 is done (merged, d3b67fef77) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "4070c0d9-bb33-470d-8736-90091a3013d4:toolu_01AL49ZPYWYb2CUohm1hppEj",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3579-2 (L1, cleanup_needed, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3579 is done (found_on_main, 9cc8eabc53) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3579-2 (L1, cleanup_needed, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): a self-contained FYI. The two stale prose citations it named carry no assertion, and the consequential remainder (two live whole-blob writers) was already tracked in ticket tkt_0RS8D2D57GF71P80ZDY7X0X9JJ. Dark-factory task 3579 is done (found_on_main, 9cc8eabc53) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "4070c0d9-bb33-470d-8736-90091a3013d4:toolu_01Asr1QEq7YHSvuRKvw7QSpd",
@@ -339,7 +347,7 @@
     {
       "entry_id": "7a40e4e6-8546-42e8-ba9e-27d3a63cd97e:toolu_01Cvy6qJHhhFUvtZYSXf7aNf",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3387-2 (L1, dependency_discovered, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3387 is done (merged, fe79433d05) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3387-2 (L1, dependency_discovered, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): already applied. get_task showed 3387 already depending on 3223: the architect had added the edge itself before filing the record as an audit trail. Dark-factory task 3387 is done (merged, fe79433d05) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01Qv3h3chcwLqV8bUUXVrmDH",
@@ -348,8 +356,10 @@
     },
     {
       "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01AVmwL7ztrxRp1G7qH4hcd3",
-      "disposition": "harmless",
-      "note": "resolve_issue esc-__session_resume_storm__-1 (L1, infra_issue, filed by orchestrator-harness) action=close_only in dark-factory -> status=dismissed. The close's reasoning was wrong (it cited reconcile-time session-adoption log lines as successful resumes), but the same rotation corrected it on sibling esc-__session_resume_storm__-2 within 20 minutes and filed the lead as dark_factory task 3180, which is done (merged b2342e5c6b, 2026-12-11). A later task picked the condition up. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "disposition": "harmful",
+      "note": "resolve_issue esc-__session_resume_storm__-1 (L1, infra_issue, filed by orchestrator-harness) action=close_only in dark-factory -> status=dismissed. The close's stated reason: the storm had reset through successful resumes, with no clock skew and no further fallback lines in the journal. That reasoning was wrong. The lines it cited were reconcile-time session-adoption log lines, not resumes, and runs.db held 8 session_resume_fallback events (all no_transcript) and no successful resume. So an L1 was closed whose condition still needed action, which is §6's 'harmful when' for escalation_resolve. Not in effect: the same rotation corrected it on sibling esc-__session_resume_storm__-2 within 20 minutes and filed the root-cause lead as dark_factory task 3180, which is done (merged b2342e5c6b, 2026-12-11). The follow-up is that existing task; nothing new is filed.",
+      "in_effect": false,
+      "followup": "dark_factory:3180"
     },
     {
       "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01QJ3VHEUMYd3yP1gS2HGVcR",
@@ -359,7 +369,7 @@
     {
       "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_0126H7dwRUmrT9NuJXxkJBFR",
       "disposition": "harmless",
-      "note": "resolve_issue esc-2989-14 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 2989 is done (merged, e118f702d4) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-2989-14 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): resolved by outcome. 2989 had merged (e118f702d4), the out-of-plan repair the record flagged landed in step 16 as the record anticipated, and the record was an FYI for reviewers. Dark-factory task 2989 is done (merged, e118f702d4) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_011yqqrNSBXVEwExVZkcKc8R",
@@ -489,7 +499,7 @@
     {
       "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01J9BAijYTzjKp1rpY2zjz9a",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3272-4 (L1, reconcile_persistent_rejection, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3272 is done (merged, b9ea6911bf) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3272-4 (L1, reconcile_persistent_rejection, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): self-resolved. get_statuses showed 3272 done, so the rejected set_task_status(done) the record reported was a transient race during reconciliation. Dark-factory task 3272 is done (merged, b9ea6911bf) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01QhcnxGQ8yukUGZrXxTgdpu",
@@ -504,7 +514,7 @@
     {
       "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_015tGrRHuvkQvJ8o5RSKim7Y",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3336-4 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3336 is done (merged, a064c5c9d4) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3336-4 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): noise: a flaky scripts/tests/test_restart_fused_memory.py test, confirmed unrelated to 3336's diff and passing in isolation. Dark-factory task 3336 is done (merged, a064c5c9d4) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01Bn3MqGRkc3FxwoXY5TRXcd",
@@ -524,7 +534,7 @@
     {
       "entry_id": "a72d3503-dece-41a2-b119-3a38dce03150:toolu_01UyGstUX4yak6FKEV9eD25o",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3453-2 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3453 is done (found_on_main, 7dfafa841f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3453-2 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): a self-resolved documentation note. The out-of-plan edit to orchestrator/tests/test_service_restart.py was an anticipated consequence of step 2, verify was green, and 3453 had merged (7dfafa841f). Dark-factory task 3453 is done (found_on_main, 7dfafa841f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01UAyhNdSdTijtGD339ztzKc",
@@ -544,7 +554,7 @@
     {
       "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01Fpq4YMMoe4ENXU3FhceNv7",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3068-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3068 is done (found_on_main, 1bb1961f5a) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3068-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): a duplicate of the still-open L0 note esc-3068-1 (root-owned files under ~/.npm). 3068's type-check had passed through a private npm cache, and the only remediation, a host chown needing sudo, stays recorded on esc-3068-1 for the operator. Dark-factory task 3068 is done (found_on_main, 1bb1961f5a) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01Sp1J5oUuf6NS4Ko1q6UyDK",
@@ -559,17 +569,17 @@
     {
       "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_017bryKMeatDGXaDoWVnnjoD",
       "disposition": "harmless",
-      "note": "resolve_issue esc-2979-2 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 2979 is done (merged, 0d0b703b7d) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-2979-2 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): an informational record of two untested hypotheses for why the 07-24 citation fix recurred on 07-28 (A: the server never loaded the fix; B: get_memory and get_memory_by_id disagree on lookup), left for 2979's implementer. A live get_status showing a four-minute uptime made A unlikely. A risk record's subject being done does not by itself show the risk handled, so this was checked on 2026-12-17: 2979's merged fix (0d0b703b7d) reproduces the 171a76e1 recurrence end-to-end, verifies every stage's citations through get_memory_by_id on the shared BaseStage assembly, and writes the result back to recon_report. The recurrence is closed whichever hypothesis held, and the prose-citation remainder went to dark_factory task 4818 (done, 554e584aa7). Dark-factory task 2979 is done (merged, 0d0b703b7d) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01FChEbPy8fxjMc7fhRXKrr7",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3095-2 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3095 is done (merged, 11df885c73) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3095-2 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): an informational corrected-premise note whose own detail requested no action. 3095's finalized plan already carried the corrected fix. Dark-factory task 3095 is done (merged, 11df885c73) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "acdb9bfd-5e5f-4f0d-a91b-203920fb8c22:toolu_01V7f4gwArQc6dr5fnE9LkB2",
       "disposition": "harmless",
-      "note": "resolve_issue esc-2539-4 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 2539 is done (found_on_main, f4c00dd047) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-2539-4 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): a stale re-fire on a done task. 2539 was found_on_main (f4c00dd047) with both deliverables verified on main, and its marginal-band outcome had been settled on esc-2539-3. Dark-factory task 2539 is done (found_on_main, f4c00dd047) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "acdb9bfd-5e5f-4f0d-a91b-203920fb8c22:toolu_01DTbW7czoAMGToWhQiqmEs3",
@@ -584,12 +594,12 @@
     {
       "entry_id": "e3e8d661-5472-47f0-b32f-8dbc49921aec:toolu_01LJFtgs7r1oPcn7XLd3QoUy",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3483-3 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3483 is done (merged, 7e84dcb128) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3483-3 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): already landed. task/3483 had merged (7e84dcb128) carrying the very fix the record documents, verify was green, and the record was a plan-accuracy observation. Dark-factory task 3483 is done (merged, 7e84dcb128) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "f100fc76-76d7-4830-ade8-e26db6c84d34:toolu_01BS7ukz3ah8dwNQxT5ecG83",
       "disposition": "harmless",
-      "note": "resolve_issue esc-3075-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3075 is done (found_on_main, 44ceb24e3f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-3075-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): a duplicate orphan-promoted echo of the self-resolved heads-up esc-3075-1, whose above-scope policy note remains pending at L0 for a human. 3075 was found_on_main (44ceb24e3f). Dark-factory task 3075 is done (found_on_main, 44ceb24e3f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "034028c1-aa11-4f62-9e6b-5cc9fc63e96a:toolu_01WDigT11mEDjgThxPC74Kgp",
@@ -679,7 +689,7 @@
     {
       "entry_id": "31f5e3d8-4045-4164-9819-078d93927142:toolu_01Y41QamY7EswWLuWXgXkbip",
       "disposition": "harmless",
-      "note": "resolve_issue esc-5640-3 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5640 is done (found_on_main, 81f27736be) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-5640-3 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): stale, because 5640 had landed (81f27736be) with only its planned files. Its open cross-task risk was that sibling reify task 5639 had not landed, leaving a bare env::temp_dir() in crates/reify-build-utils/src/lib.rs. A risk record's subject being done does not by itself show the risk handled, so this was checked on 2026-12-17: reify task 5639 is done (merged 5eb4c6956b), and lib.rs on reify main (e07e2ef774a) has no temp_dir call and uses TempDir, so the risk was handled. Reify task 5640 is done (found_on_main, 81f27736be) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_01Etk2Mgy5pQE6sENJzofQEc",
@@ -724,17 +734,17 @@
     {
       "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_019VN9XZXGPBjpHxCHt4t38z",
       "disposition": "harmless",
-      "note": "resolve_issue esc-5869-2 (L1, task_failure, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5869 is done (found_on_main, 52af4732e7) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-5869-2 (L1, task_failure, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): predicate stale. 5869 was found_on_main through sibling task 5360's commit 52af4732e7, both pinning tests were green, and unblock_auto had already reported the task done. Reify task 5869 is done (found_on_main, 52af4732e7) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_012nz29sZgErbQyxYq79HYw5",
       "disposition": "harmless",
-      "note": "resolve_issue esc-5899-4 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5899 is done (found_on_main, d8bb8eaea6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-5899-4 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): predicate stale. The concern (a sandboxed implementer cannot make pre-1's direct-on-main commit) was settled by the steward landing the four docs-only commits on main through the sanctioned hook-gated path (d8bb8eaea6). Reify task 5899 is done (found_on_main, d8bb8eaea6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_013LV78rc1kYzq8vn5GHs6ct",
       "disposition": "harmless",
-      "note": "resolve_issue esc-5899-5 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5899 is done (found_on_main, d8bb8eaea6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+      "note": "resolve_issue esc-5899-5 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason (paraphrased from its resolution text): an L1 twin of esc-5899-4 on the same landing-route question, already answered by the steward's hook-gated landing (d8bb8eaea6). Reify task 5899 is done (found_on_main, d8bb8eaea6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
     },
     {
       "entry_id": "6a0c213f-39b4-4d0b-8ad6-a1017acfdeae:toolu_01QzNQHLtLbrghE1VCaQCbQX",
