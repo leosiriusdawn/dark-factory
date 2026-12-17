@@ -254,7 +254,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_event_loop_lag.py': 11,
     'fused-memory/tests/test_ticket_worker.py': 11,
     'fused-memory/tests/test_sqlite_watchdog.py': 10,
-    'fused-memory/tests/test_billing_exhaustion_e2e.py': 10,
+    'fused-memory/tests/test_billing_exhaustion_e2e.py': 7,
     'fused-memory/tests/test_memory_service.py': 8,
     'fused-memory/tests/test_cleanup_test_collections.py': 7,
     'fused-memory/tests/test_dead_letter_writer.py': 7,
