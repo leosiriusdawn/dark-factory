@@ -70,7 +70,7 @@ class _CapturingExec:
         self.args: list[str] = []
         self.kwargs: dict = {}
 
-    async def __call__(self, *args, **kwargs):
+    async def exec(self, *args, **kwargs):
         self.args = list(args)
         self.kwargs = dict(kwargs)
         return await self._inner(*args, **kwargs)
@@ -78,7 +78,7 @@ class _CapturingExec:
 
 async def _run(tmp_path: Path, cmd: list[str], placement, **kw):
     capture = _CapturingExec(kw.pop('inner_exec', None))
-    with patch('shared.claude_runner.asyncio.create_subprocess_exec', side_effect=capture):
+    with patch('shared.claude_runner.asyncio.create_subprocess_exec', side_effect=capture.exec):
         result = await run_cli_subprocess(
             cmd, tmp_path, env=kw.pop('env', _base_env()),
             backend='claude', model='stub', placement=placement, **kw,
@@ -207,9 +207,10 @@ class TestAPlacementNeverStopsASpawn:
     )
     async def test_a_bad_after_attempt_reads_unavailable(self, tmp_path, options, named):
         placement = FakeCgroupPlacement(tmp_path / 'svc', **options)
+        procs = tmp_path / 'svc' / 'agent-1' / CGROUP_PROCS
 
         result, _ = await _run(
-            tmp_path, [sys.executable, str(_stub(tmp_path))], placement,
+            tmp_path, [sys.executable, str(_stub(tmp_path)), str(procs)], placement,
             stdin_data=b'x', timeout_seconds=20.0,
         )
 
