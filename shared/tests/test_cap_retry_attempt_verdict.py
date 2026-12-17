@@ -11,6 +11,7 @@ from _usage_gate_test_helpers import make_gate, make_mock_cost_store
 from shared.cli_invoke import AgentResult, invoke_with_cap_retry
 from shared.invocation_outcome import CapHit
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 _CAP_STDERR = "You've hit your usage limit resets in 3h"
 
@@ -101,6 +102,36 @@ async def test_gate_double_matches_production_on_confirm_after_settling(drive):
         'make_gate_mock': await _double_verdict_calls(drive),
     }
     assert parties == dict.fromkeys(parties, (0, 0))
+
+
+async def _production_observe_verdict(result: AgentResult):
+    gate = make_gate(['a'])
+    try:
+        async with gate.invoke_slot() as slot:
+            return slot.observe(result).verdict
+    finally:
+        await gate.shutdown()
+
+
+async def _double_observe_verdict(result: AgentResult):
+    gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=True))
+    async with gate.invoke_slot() as slot:
+        return slot.observe(result).verdict
+
+
+async def test_gate_double_matches_production_on_an_observed_cap():
+    """On a cap the double's observe bridge and the real gate agree on the verdict.
+
+    They may differ on cost: the bridge mirrors the pre-eta cap arm, which
+    added none, while the real gate's every-verdict cost is pinned in
+    test_slot_observe.py.
+    """
+    result = AgentResult(success=False, output=_CAP_STDERR, cost_usd=0.5, turns=1)
+    parties = {
+        'production': await _production_observe_verdict(result),
+        'make_gate_mock': await _double_observe_verdict(result),
+    }
+    assert parties == dict.fromkeys(parties, AccountVerdict.CAPPED)
 
 
 def _stale_lease_then_success(gate):
