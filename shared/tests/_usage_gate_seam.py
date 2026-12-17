@@ -21,6 +21,8 @@ collecting it. Nothing here names a private attribute of the gate.
   :func:`auth_rejected` are canned probe stdouts, one per probe verdict.
 - :func:`capture_sighup` captures the SIGHUP callback the gate registers with
   the running loop, so a test triggers it without sending a real signal.
+- :class:`TaskWatch` awaits the tasks a gate started (its loops, its row
+  writes) until they end on their own, re-raising a failure inside one.
 - :func:`isolate_dotenv` stops a re-probe or SIGHUP from loading the
   checkout's ``.env`` into the test process.
 
@@ -57,6 +59,7 @@ __all__ = [
     'ProbeRun',
     'RecordingCostStore',
     'SleepRecorder',
+    'TaskWatch',
     'account',
     'auth_rejected',
     'break_probe_cli',
@@ -375,6 +378,44 @@ def capture_sighup(monkeypatch: pytest.MonkeyPatch) -> CapturedSighup:
 
     monkeypatch.setattr(loop, 'add_signal_handler', add_signal_handler)
     return captured
+
+
+# ── the tasks a gate starts ──────────────────────────────────────────────────
+
+
+class TaskWatch:
+    """The tasks started on the running loop since this watch was made.
+
+    Make it inside the running loop before building the gate: every task the
+    gate then starts (its resume and auth re-probe loops, its cost-row
+    writes) is one :meth:`live` reports and :meth:`settle` awaits. Use
+    :meth:`settle` only where the loop ends on its own (a served probe, a
+    cap that left during the wait); a loop parked on a :class:`SleepRecorder`
+    ends only at ``gate.shutdown()``.
+    """
+
+    def __init__(self) -> None:
+        self._before = set(asyncio.all_tasks())
+
+    def live(self) -> set[asyncio.Task[Any]]:
+        """The unfinished tasks started since the watch was made, other than the caller's."""
+        return {
+            task for task in asyncio.all_tasks()
+            if task not in self._before and task is not asyncio.current_task()
+            and not task.done()
+        }
+
+    async def settle(self) -> None:
+        """Return once every task started since the watch has finished; raise the first failure.
+
+        A task started while waiting is waited for too. A task that raised
+        (an ``IllegalTransitionError`` inside a probe loop, say) re-raises
+        here rather than vanishing into the loop's exception handler.
+        """
+        while pending := self.live():
+            for outcome in await asyncio.gather(*pending, return_exceptions=True):
+                if isinstance(outcome, Exception):
+                    raise outcome
 
 
 # ── .env ─────────────────────────────────────────────────────────────────────
