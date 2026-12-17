@@ -35,8 +35,9 @@
 # orchestrator/tests/_leaked_task_drain.py, so conftest.py dropped from 3 to 2.
 # Task 9850 moved test_cli_invoke.py's runner tests, and with them its two sites,
 # into test_claude_runner_watchdog.py, which covers them; that entry left.
-# Task 9863 moved orchestrator/tests/test_usage_gate.py onto the gate's public
-# seam, removing its wall-clock waits; that entry left.
+# Task 9863 moved orchestrator/tests/test_usage_gate.py and
+# shared/tests/test_usage_gate_scope_attribution.py onto the gate's public seam,
+# removing their wall-clock waits; those entries left.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -365,7 +366,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_cli_invoke_transcript_offloop.py': 5,
     'shared/tests/test_loop_stall.py': 5,
     'shared/tests/test_usage_gate_scope_selection.py': 5,
-    'shared/tests/test_usage_gate_scope_attribution.py': 4,
     'shared/tests/test_cli_runner.py': 4,
     'shared/tests/test_auth_reprobe_opt_out.py': 2,
     'shared/tests/test_invocation_outcome_boundary.py': 2,
