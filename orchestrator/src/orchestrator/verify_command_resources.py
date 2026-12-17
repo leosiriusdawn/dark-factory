@@ -123,7 +123,7 @@ class CommandResources:
 
     capture: Capture
     capture_reason: str
-    relocated_scopes: frozenset[str] = frozenset()
+    relocated_scopes: tuple[str, ...] = ()
     cpu_usec: int | None = None
     user_usec: int | None = None
     system_usec: int | None = None
@@ -157,7 +157,7 @@ class CommandResources:
             field.name: getattr(self, field.name) for field in dataclasses.fields(self)
         }
         as_dict['capture'] = self.capture.value
-        as_dict['relocated_scopes'] = sorted(self.relocated_scopes)
+        as_dict['relocated_scopes'] = list(self.relocated_scopes)
         return as_dict
 
     @classmethod
@@ -171,10 +171,15 @@ class CommandResources:
         except (ValueError, TypeError):
             raise ValueError(f'capture: not a capture state: {record["capture"]!r}') from None
         scopes = record['relocated_scopes']
-        if not isinstance(scopes, list):
+        if not isinstance(scopes, list | tuple):
             raise ValueError(f'relocated_scopes: not a list: {scopes!r}')
         values = {name: record[name] for name in names}
-        return cls(**{**values, 'capture': capture, 'relocated_scopes': frozenset(scopes)})
+        return cls(**{**values, 'capture': capture, 'relocated_scopes': tuple(scopes)})
+
+
+def _scope_names(scopes: Iterable[str]) -> tuple[str, ...]:
+    """*scopes* as the record holds them: sorted and distinct, so equal sets compare equal."""
+    return tuple(sorted(set(scopes)))
 
 
 def _is_count(value: object) -> bool:
@@ -192,8 +197,14 @@ def _check_types(record: CommandResources) -> None:
     if not isinstance(record.capture_reason, str) or not record.capture_reason:
         raise ValueError(f'capture_reason: must be a non-empty string: {record.capture_reason!r}')
     scopes = record.relocated_scopes
-    if not isinstance(scopes, frozenset) or not all(isinstance(s, str) for s in scopes):
-        raise ValueError(f'relocated_scopes: must be a frozenset of unit names: {scopes!r}')
+    if (
+        not isinstance(scopes, tuple)
+        or not all(isinstance(s, str) for s in scopes)
+        or scopes != _scope_names(scopes)
+    ):
+        raise ValueError(
+            f'relocated_scopes: must be a sorted tuple of distinct unit names: {scopes!r}'
+        )
     for name in (*_MEASUREMENTS, 'attempt'):
         value = getattr(record, name)
         if value is not None and not _is_count(value):
@@ -219,7 +230,7 @@ def _check_capture_agrees(record: CommandResources) -> None:
     if capture is not Capture.RELOCATED and scopes:
         raise ValueError(
             f'relocated_scopes: a {capture} capture covers its launch scope only: '
-            f'{sorted(scopes)!r}'
+            f'{list(scopes)!r}'
         )
 
 
@@ -243,7 +254,7 @@ def resources_from_reading(
     return CommandResources(
         capture=capture,
         capture_reason=reason,
-        relocated_scopes=frozenset(relocated),
+        relocated_scopes=_scope_names(relocated),
         cpu_usec=cpu.get('usage_usec'),
         user_usec=cpu.get('user_usec'),
         system_usec=cpu.get('system_usec'),
@@ -272,14 +283,14 @@ _READ_AT = {
 }
 
 
-def _unavailable(reason: str, relocated: frozenset[str]) -> CommandResources:
+def _unavailable(reason: str, relocated: Iterable[str]) -> CommandResources:
     return CommandResources(
-        capture=Capture.UNAVAILABLE, capture_reason=reason, relocated_scopes=relocated
+        capture=Capture.UNAVAILABLE, capture_reason=reason, relocated_scopes=_scope_names(relocated)
     )
 
 
 def _measured(
-    reading: CgroupReading, read_at: Capture, relocated: frozenset[str]
+    reading: CgroupReading, read_at: Capture, relocated: tuple[str, ...]
 ) -> CommandResources:
     if reading.cpu_stat is None or 'usage_usec' not in reading.cpu_stat:
         return _unavailable(f'{CPU_STAT} usage_usec was not captured ({_READ_AT[read_at]})', relocated)
@@ -288,7 +299,7 @@ def _measured(
             reading, capture=read_at, reason=_READ_AT[read_at], relocated=relocated
         )
     reason = (
-        f'{_READ_AT[read_at]}; work also ran in {", ".join(sorted(relocated))}, '
+        f'{_READ_AT[read_at]}; work also ran in {", ".join(relocated)}, '
         'which these counters do not cover'
     )
     return resources_from_reading(
@@ -400,7 +411,7 @@ class CommandCapture:
             measured = self._measure()
         except Exception as exc:
             measured = _unavailable(
-                f'capture failed: {type(exc).__name__}: {exc}', frozenset(self._relocated)
+                f'capture failed: {type(exc).__name__}: {exc}', self._relocated
             )
         try:
             return dataclasses.replace(
@@ -419,10 +430,10 @@ class CommandCapture:
                 ended_at=ended_at,
             )
         except ValueError as exc:
-            return _unavailable(f'record identity refused: {exc}', frozenset())
+            return _unavailable(f'record identity refused: {exc}', ())
 
     def _measure(self) -> CommandResources:
-        relocated = frozenset(self._relocated)
+        relocated = _scope_names(self._relocated)
         if self.directory is None:
             return _unavailable(
                 f'no capture directory could be allocated: {self._allocation_error}', relocated
