@@ -204,17 +204,15 @@ class TestFallbacks:
         cell = build_cell(state=ShadowCellState.CAP_EXCLUDED, cost_usd=0.3)
         assert 'result_path' in (self._only(cell).fallback or '')
 
-    def test_a_raise_while_pricing_one_cell_counts_it_at_list(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from orchestrator.evals import shadow_budget_pricing
-
-        def boom(*_args: Any, **_kwargs: Any) -> object:
-            raise RuntimeError('bad row')
-
-        monkeypatch.setattr(shadow_budget_pricing, 'price_spend', boom)
-        counted = self._only(seat_cell(tmp_path))
-        assert 'RuntimeError' in (counted.fallback or '') and 'bad row' in (counted.fallback or '')
+    def test_a_result_that_raises_while_pricing_counts_it_at_list(self, tmp_path: Path) -> None:
+        """A dispatch record without its model, as a buggy runner could write: the result loads, pricing raises."""
+        cell = build_cell(candidate=CONTROL, configured_model='opus', cost_usd=3.0)
+        path = write_result(
+            tmp_path, cell,
+            role_usage={'implementer': usage(3.0)}, dispatched_models={'implementer': [{}]},
+        )
+        fallback = self._only(replace(cell, result_path=path)).fallback or ''
+        assert 'KeyError' in fallback and "'model'" in fallback
 
 
     def test_cells_that_fell_back_for_one_cause_share_one_reason(self, tmp_path: Path) -> None:
