@@ -1,10 +1,11 @@
-"""The layering guard of the CLI result, transcript and argv leaves (S20 β, γ and δ; PRD B3 and B17).
+"""The layering guard of the CLI result, transcript, argv and account leaves (S20 β-ε; PRD B3 and B17).
 
 The result leaf (``shared.cli_result``), the invocation classifier
 (``shared.invocation_outcome``), the failure projection
-(``shared.agent_failure``), the transcript leaf (``shared.transcript``) and the
-argv leaf (``shared.claude_argv``) sit BELOW ``shared.cli_invoke``: importing
-any of them must not load it.  Nor may a module of that set hide an import of a
+(``shared.agent_failure``), the transcript leaf (``shared.transcript``), the
+argv leaf (``shared.claude_argv``), the usage gate and its account vocabulary
+leaf (``shared.account_state``, S20 ε) sit BELOW ``shared.cli_invoke``:
+importing any of them must not load it.  Nor may a module of that set hide an import of a
 first-party module inside a function body, which is how the old
 cli_invoke <-> invocation_outcome cycle stayed out of sight.  The argv leaf
 also sits beside, not above, the result and transcript leaves (D7): it loads
@@ -26,7 +27,6 @@ from pathlib import Path
 
 import pytest
 from _layering_scan import (
-    EPSILON,
     OMICRON1,
     OMICRON2,
     OMICRON3,
@@ -72,6 +72,8 @@ LOWER_MODULES = (
     'shared.claude_argv',
     # usage_gate imports the binary spec from the argv leaf since S20 δ.
     'shared.usage_gate',
+    # S20 ε: the account vocabulary leaf, which cli_invoke imports.
+    'shared.account_state',
 )
 
 #: The modules whose function bodies may not import a first-party module.
@@ -83,15 +85,15 @@ NO_FUNCTION_LOCAL_IMPORT_MODULES = (
     'shared.transcript',
     'shared.transcript_archive',
     'shared.claude_argv',
+    'shared.usage_gate',
+    'shared.account_state',
 )
 
 #: (file name, imported module) pairs still imported inside a function, each
-#: with the task that hoists it.  usage_gate no longer imports cli_invoke
-#: (S20 δ), so cli_invoke's import of usage_gate can go module-level; ε
-#: hoists it.  The table only shrinks: an entry that no longer occurs fails.
-FUNCTION_LOCAL_EXCEPTIONS: dict[tuple[str, str], Owner] = {
-    ('cli_invoke.py', 'shared.usage_gate'): EPSILON,
-}
+#: with the task that hoists it.  S20 ε hoisted the last one, cli_invoke's
+#: import of usage_gate.  The table only shrinks: an entry that no longer
+#: occurs fails.
+FUNCTION_LOCAL_EXCEPTIONS: dict[tuple[str, str], Owner] = {}
 
 
 # ── B3: the cycle is gone ────────────────────────────────────────────────────
