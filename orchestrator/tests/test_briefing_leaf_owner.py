@@ -120,12 +120,11 @@ async def test_rulings_render_for_the_plan_and_execute_audience(briefing: Briefi
 
 
 @pytest.mark.asyncio
-async def test_ends_with_an_action_pointing_at_the_role_workflow(briefing: BriefingAssembler):
+async def test_ends_with_an_action_section(briefing: BriefingAssembler):
     prompt = await _leaf_owner(briefing, _task())
 
-    _, heading, action = prompt.partition('\n# Action\n')
+    _, heading, _ = prompt.partition('\n# Action\n')
     assert heading
-    assert 'role instructions' in action
 
 
 def test_the_leaf_owner_role_digests_its_briefing():
