@@ -87,6 +87,13 @@ from orchestrator.drift_conclusion import (
     conclude,
     divergence_escalation,
 )
+from orchestrator.env_probe_seam import (
+    EnvProbeSeam,
+    ProbeRun,
+    ProjectRoots,
+    home_relative,
+    usable_home,
+)
 from orchestrator.event_store import EventType
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
@@ -1251,6 +1258,10 @@ _SSH_TRANSPORT_ERROR_RC = 255
 # REMOTE side, so this is never passed through shlex.quote.
 REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
 
+# The env-probe master open, which also learns the remote $HOME.  Like the
+# prelude above, it is never shlex-quoted: $HOME must expand remotely.
+_ENV_PROBE_OPEN_CMD = 'printf %s "$HOME"'
+
 # How much of a failed ensure's stderr (git and uv output included) its
 # RunnerUnavailable keeps: the cause is at the end, and the message reaches an L1.
 _ENSURE_STDERR_TAIL_CHARS = 1500
@@ -1315,6 +1326,11 @@ async def _default_subprocess_run(
     return (result.returncode, result.stdout, result.stderr)
 
 
+def _env_probe_local_home() -> str:
+    """The local host's ``$HOME``, the one an env_probe_local_run child inherits."""
+    return os.path.expanduser('~')
+
+
 def _env_probe_local_cwd() -> str | None:
     """Working directory for a LOCAL env probe: ``$HOME``, or None to inherit.
 
@@ -1335,7 +1351,7 @@ def _env_probe_local_cwd() -> str | None:
     side only, i.e. manufacture exactly the divergence this seam exists to
     prevent).
     """
-    home = os.path.expanduser('~')
+    home = _env_probe_local_home()
     return home if os.path.isdir(home) else None
 
 
@@ -1749,6 +1765,7 @@ class RemoteRunner:
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
         outcomes_db: Path | None = None,
+        project_roots: ProjectRoots | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
@@ -1766,6 +1783,8 @@ class RemoteRunner:
         self._cwd = cwd
         self._config_path = config_path
         self._main_branch = main_branch
+        # Env probes only: re-roots the local project root onto this host's checkout.
+        self._project_roots = project_roots
         # The remote Dark-Factory repository gate checkouts are cloned from;
         # _git_remote/_cwd are the PROJECT checkout the verified sha travels to.
         self._df_remote_checkout = df_remote_checkout
@@ -2948,10 +2967,17 @@ class RemoteRunner:
         except Exception:
             return False  # fail-safe: stay PARKED on any transport error
 
-    async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]:
-        """Open (or reuse) the probe ssh master, then return a run adapter for it.
+    async def env_probe_run(self) -> EnvProbeSeam:
+        """Open (or reuse) the probe ssh master, then return a probe seam for it.
 
-        The adapter has :func:`capture_env_fingerprint`'s ``(argv, *, cwd=None)
+        The open also learns the remote ``$HOME`` (``seam.home``; None when the
+        open exits non-zero or its reply is not a usable home, see
+        :func:`env_probe_seam.usable_home`), so capture can compare probe values
+        home-relative.  ``seam.run`` re-roots any argv element that is the local
+        project root, or a path under it, onto this runner's remote checkout
+        (``project_roots``); without one the argv is sent verbatim.
+
+        The seam's run has :func:`capture_env_fingerprint`'s ``(argv, *, cwd=None)
         -> (rc, stdout, stderr)`` shape and dispatches each probe as::
 
             ssh <_SSH_PROBE_OPTS> <host> <REMOTE_TOOL_PATH_PRELUDE> <shlex-joined argv>
@@ -2962,7 +2988,7 @@ class RemoteRunner:
         prelude (task 7097) puts ``~/.local/bin`` on the non-login shell's PATH,
         as for RemoteRunner's own remote ``uv sync``.
 
-        THE OPEN IS ITS OWN AWAITED STEP.  ``ssh ... true`` establishes the
+        THE OPEN IS ITS OWN AWAITED STEP.  ``ssh ... printf`` establishes the
         master under its own ``_SSH_PROBE_TIMEOUT_SECS`` bound before any probe
         runs.  Folded into the first adapter call, open plus probe could exceed
         that bound and race the longer ``_PROBE_TIMEOUT_SECS`` that
@@ -2984,8 +3010,9 @@ class RemoteRunner:
         both hosts compares equal while a tool missing on one side is the real
         finding this detector exists to produce.
         """
-        await self._probe_ssh('true')
-        return self._run_env_probe
+        rc, stdout, _ = await self._probe_ssh(_ENV_PROBE_OPEN_CMD)
+        home = usable_home(stdout) if rc == 0 else None
+        return EnvProbeSeam(run=self._run_env_probe, home=home)
 
     async def _run_env_probe(
         self,
@@ -2993,6 +3020,8 @@ class RemoteRunner:
         *,
         cwd: str | Path | None = None,
     ) -> tuple[int, str, str]:
+        if self._project_roots is not None:
+            argv = self._project_roots.rebase(argv)
         remote_cmd = ' '.join(shlex.quote(a) for a in argv)
         return await self._probe_ssh(f'{REMOTE_TOOL_PATH_PRELUDE} {remote_cmd}')
 
@@ -3753,7 +3782,7 @@ _PROBE_TIMEOUT_RC = 124
 # task merge_lane/drift.py::DriftCheck spawns at the tick that owes a drift
 # check, holding no host slot, and applies no timeout of its own — so nothing
 # above this would ever end a hung probe.  The local seam
-# (env_probe_local_run, and capture's own _default_subprocess_run fallback) is
+# (env_probe_local_run) is
 # a bare create_subprocess_exec + communicate()
 # with no bound at all, and the committed probe set includes
 # `npx pyright --version`, which on a cold npm cache reaches the npm registry.
@@ -3773,7 +3802,7 @@ _SSH_PROBE_TIMEOUT_SECS = 20.0
 
 
 async def _probe_run_safe(
-    run: Callable[..., Awaitable[tuple[int, str, str]]],
+    run: ProbeRun,
     argv: list[str],
     *,
     timeout: float | None = None,
@@ -3815,7 +3844,7 @@ async def _probe_run_safe(
 
 
 async def capture_env_fingerprint(
-    run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+    seam: EnvProbeSeam,
     *,
     verify_env: Mapping[str, str] | None = None,
     extra_probe_specs: Sequence[tuple[str, list[str]]] = (),
@@ -3825,16 +3854,24 @@ async def capture_env_fingerprint(
 
     Parameters
     ----------
-    run:
-        Injected async callable ``(argv, *, cwd=None) -> (rc, stdout, stderr)``.
-        Defaults to ``_default_subprocess_run`` for local capture; pass an
-        ssh-wrapping adapter for remote capture.
+    seam:
+        The probed host: ``seam.run`` is the async callable
+        ``(argv, *, cwd=None) -> (rc, stdout, stderr)`` every probe is issued
+        through (:func:`env_probe_local_run` locally, the adapter
+        ``RemoteRunner.env_probe_run`` returns remotely), and ``seam.home`` is
+        that host's ``$HOME``.  Every recorded probe value has that prefix
+        rewritten to ``~`` (see :func:`env_probe_seam.home_relative`), so the
+        same interpreter installed under two different home directories
+        compares equal.  The home travels on the seam, with no default, so a
+        caller cannot capture one side home-relative and forget the other.
+        Only the stored value is home-relative; the probe's own printed output
+        stays absolute.  ``home=None`` stores values verbatim.
     verify_env:
         The verify_env mapping to embed verbatim (not probed — it is operator-
         supplied configuration, not a discovered fact).
     extra_probe_specs:
         Sequence of ``(key, argv)`` pairs for operator-supplied OS-level probes.
-        Each argv is issued through ``run``; trimmed stdout is stored under
+        Each argv is issued through ``seam.run``; trimmed stdout is stored under
         ``key``.  When a probe exits non-zero the value is
         ``'<unavailable rc=N>'``.
     include_toolchain:
@@ -3860,7 +3897,8 @@ async def capture_env_fingerprint(
     the local and the remote side, so it compares equal instead of
     manufacturing drift.
     """
-    _run = run if run is not None else _default_subprocess_run
+    _run = seam.run
+    home = seam.home
 
     toolchain = ''
     sccache_reachable = False
@@ -3868,7 +3906,9 @@ async def capture_env_fingerprint(
         # Toolchain: rustc --version + cargo --version
         _, rustc_out, _ = await _probe_run_safe(_run, ['rustc', '--version'])
         _, cargo_out, _ = await _probe_run_safe(_run, ['cargo', '--version'])
-        toolchain = (rustc_out.strip() + '\n' + cargo_out.strip()).strip()
+        toolchain = home_relative(
+            (rustc_out.strip() + '\n' + cargo_out.strip()).strip(), home,
+        )
 
         # sccache reachability
         sccache_rc, _, _ = await _probe_run_safe(_run, ['sccache', '--show-stats'])
@@ -3879,7 +3919,7 @@ async def capture_env_fingerprint(
     for key, argv in extra_probe_specs:
         probe_rc, probe_out, _ = await _probe_run_safe(_run, list(argv))
         if probe_rc == 0:
-            extra_probes[key] = probe_out.strip()
+            extra_probes[key] = home_relative(probe_out.strip(), home)
         else:
             extra_probes[key] = f'<unavailable rc={probe_rc}>'
 
@@ -4399,7 +4439,7 @@ class DriftDetector:
         self,
         probe_specs: Sequence[tuple[str, list[str]]],
         *,
-        local_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+        local_run: ProbeRun | None = None,
         dimensions: Sequence[str] = ('extra_probes',),
     ) -> EnvDriftCheckResult:
         """Compare the local and remote hosts' ENVIRONMENTS, not their verdicts.
@@ -4414,7 +4454,8 @@ class DriftDetector:
         :func:`capture_env_fingerprint` (local via *local_run* /
         :func:`env_probe_local_run`, remote via ``await remote.env_probe_run()``),
         then compares them under :func:`compare_env_fingerprints` scoped to
-        *dimensions*.
+        *dimensions*.  Both fingerprints are home-relative, so the same tool
+        installed under two different ``$HOME`` directories compares equal.
 
         THE PROBE SEAM IS THE VERIFY SEAM, on both sides: the remote probes go
         through the same non-login ssh shell a remote verify runs in, and the
@@ -4509,14 +4550,14 @@ class DriftDetector:
         # RemoteRunner affordance, and widening the VerifyRunner Protocol for
         # it would force every stand-in and test double to grow an ssh probe
         # seam it has no use for.
-        probe_run = getattr(remote, 'env_probe_run', None)
-        if probe_run is None:
+        open_remote_seam = getattr(remote, 'env_probe_run', None)
+        if open_remote_seam is None:
             return inconclusive
 
         # REMOTE FIRST, deliberately.  The remote capture is the one that can
         # fail — it is an ssh round trip to a host that may be asleep — while
         # the local capture spawns a real subprocess per probe (plus the three
-        # hardcoded Rust ones) through capture's default seam.  Probing the
+        # hardcoded Rust ones) through env_probe_local_run.  Probing the
         # local host first spends all of that building a fingerprint that is
         # then discarded the moment the remote turns out to be unreachable,
         # which on the production path is EVERY drift check taken while the
@@ -4533,17 +4574,22 @@ class DriftDetector:
             {'toolchain', 'sccache_reachable'} & selected_dimensions
         )
         try:
+            remote_seam: EnvProbeSeam = await open_remote_seam()
             remote_fp = await capture_env_fingerprint(
-                await probe_run(),
+                remote_seam,
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )
+            local_seam = EnvProbeSeam(
+                # NOT _default_subprocess_run: that is a bare
+                # create_subprocess_exec with no env=, so it would probe under
+                # the orchestrator daemon's venv activation rather than under
+                # the verify environment.  See env_probe_local_run.
+                run=local_run if local_run is not None else env_probe_local_run,
+                home=_env_probe_local_home(),
+            )
             local_fp = await capture_env_fingerprint(
-                # NOT capture's own default (_default_subprocess_run): that is
-                # a bare create_subprocess_exec with no env=, so it would probe
-                # under the orchestrator daemon's venv activation rather than
-                # under the verify environment.  See env_probe_local_run.
-                local_run if local_run is not None else env_probe_local_run,
+                local_seam,
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )

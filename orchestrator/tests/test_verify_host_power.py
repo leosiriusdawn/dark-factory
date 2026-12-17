@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.verify_host_power import (
     BatteryPolicy,
     BatteryReading,
@@ -164,11 +165,8 @@ def test_a_reading_outside_zero_to_a_hundred_is_refused() -> None:
         BatteryReading('BAT0', BatteryStatus.FULL, 101)
 
 
-_RunAdapter = Callable[..., Awaitable[tuple[int, str, str]]]
-
-
 class _ProbeRunner:
-    """RemoteRunner's public probe seam only: env_probe_run() and the adapter it returns."""
+    """RemoteRunner's public probe seam only: env_probe_run() and the seam it returns."""
 
     def __init__(self, stdout: str = '', *, rc: int = 0) -> None:
         self.stdout = stdout
@@ -176,7 +174,7 @@ class _ProbeRunner:
         self.reachable = True
         self.adapter_error: Exception | None = None
 
-    async def env_probe_run(self) -> _RunAdapter:
+    async def env_probe_run(self) -> EnvProbeSeam:
         if not self.reachable:
             raise RunnerUnavailable('ssh true failed')
 
@@ -185,7 +183,7 @@ class _ProbeRunner:
                 raise self.adapter_error
             return self.rc, self.stdout, 'boom' if self.rc else ''
 
-        return run
+        return EnvProbeSeam(run, home=None)
 
 
 _HOST = 'leo-laptop'

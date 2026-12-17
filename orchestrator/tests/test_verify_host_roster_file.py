@@ -112,6 +112,7 @@ class TestRunnersForProject:
                 enabled=True,
                 task_slots=2,
                 trust='trusted',
+                project_checkout_path='/srv/a/p',
             ),
             RosterRunner(
                 name='box-b',
@@ -123,6 +124,7 @@ class TestRunnersForProject:
                 enabled=False,
                 task_slots=None,
                 trust='probation',
+                project_checkout_path='/srv/b/p',
             ),
         )
 
@@ -149,6 +151,7 @@ class TestRunnersForProject:
         assert runner.config_path is None
         assert runner.gate_checkouts_path is None
         assert runner.enabled is True
+        assert runner.project_checkout_path is None
 
 
 HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW = """\
@@ -282,6 +285,7 @@ class TestTheConfigSeam:
             'config_path': '/srv/a/p-host.yaml',
             'df_checkout_path': '/srv/a/dark-factory',
             'gate_checkouts_path': '/srv/a/gates',
+            'project_checkout_path': '/srv/a/p',
         },
         {
             'name': 'box-b',
@@ -290,6 +294,7 @@ class TestTheConfigSeam:
             'config_path': '/srv/b/p-host.yaml',
             'df_checkout_path': '/srv/b/dark-factory',
             'enabled': False,
+            'project_checkout_path': '/srv/b/p',
         },
     )
 

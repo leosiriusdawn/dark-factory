@@ -19,6 +19,7 @@ from _loop_settle import settle
 
 from orchestrator import verify_hosts
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig, apply_reload
+from orchestrator.env_probe_seam import ProjectRoots
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import (
@@ -533,10 +534,36 @@ class TestRemoteRunnerFactory:
             'deployed_sha': TEST_DEPLOYED_SHA,
         }
 
-    def test_build_remote_runners_constructs_the_same_runner(self, tmp_path, monkeypatch):
+    def test_a_runners_project_checkout_is_built_into_its_project_roots(self, tmp_path, monkeypatch):
+        spy = _ConstructionSpy()
+        monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
+        laptop = _runner_config('laptop', project_checkout_path='/home/verify/src/p')
+        config = _runners_config(tmp_path, laptop)
+
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+        verify_hosts.remote_runner_for(
+            config, laptop, '/repo', deployed_sha=TEST_DEPLOYED_SHA, code_checkout=TEST_CODE_CHECKOUT,
+        )
+
+        expected = ProjectRoots(local=str(config.project_root), remote='/home/verify/src/p')
+        assert [kwargs['project_roots'] for kwargs in spy.calls] == [expected, expected]
+
+    def test_a_runner_without_a_project_checkout_has_no_project_roots(self, tmp_path, monkeypatch):
         spy = _ConstructionSpy()
         monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
         config = _runners_config(tmp_path, _runner_config('laptop'))
+
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+
+        [kwargs] = spy.calls
+        assert kwargs['project_roots'] is None
+
+    def test_build_remote_runners_constructs_the_same_runner(self, tmp_path, monkeypatch):
+        spy = _ConstructionSpy()
+        monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
+        config = _runners_config(
+            tmp_path, _runner_config('laptop', project_checkout_path='/home/verify/src/p'),
+        )
 
         verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
         verify_hosts.build_remote_runners(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)
