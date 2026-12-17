@@ -178,6 +178,7 @@ class TestModuleLevelAll:
 
         assert set(account_state.__all__) == {
             'AccountPhase',
+            'AccountSnapshot',
             'AccountState',
             'IllegalTransitionError',
             'ProbeSpawnError',
