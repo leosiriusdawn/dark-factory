@@ -17924,23 +17924,23 @@ class Harness:
         # branch here; its off-loop branch serves a registrant that passed no
         # loop.  Release only on 'resolved' — 'dismissed' means the operator
         # abandoned the pause.
-        released = tuple(
-            cls for cls in self.scheduler.active_holds.classes()
-            if policy_for(cls).released_by_pause_escalation
-        )
         if (
             escalation.task_id == self._SCHEDULER_PAUSE_SENTINEL
             and escalation.status == 'resolved'
-            and released
         ):
-            logger.info(
-                'scheduler-pause escalation %s resolved — releasing holds %s',
-                escalation.id, [cls.value for cls in released],
+            released = tuple(
+                cls for cls in self.scheduler.active_holds.classes()
+                if policy_for(cls).released_by_pause_escalation
             )
-            self._schedule_coro_threadsafe(
-                self._release_holds(released),
-                label=f'auto-resume-scheduler (via {escalation.id})',
-            )
+            if released:
+                logger.info(
+                    'scheduler-pause escalation %s resolved — releasing holds %s',
+                    escalation.id, [cls.value for cls in released],
+                )
+                self._schedule_coro_threadsafe(
+                    self._release_holds(released),
+                    label=f'auto-resume-scheduler (via {escalation.id})',
+                )
 
         # Unified action dispatch — β (task 1620).
         # _resolve_escalation_action maps the escalation to a canonical action
