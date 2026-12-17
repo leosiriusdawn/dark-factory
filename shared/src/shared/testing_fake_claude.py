@@ -39,12 +39,14 @@ __all__ = ['FakeClaudeCli', 'install_fake_claude_cli']
 _ARGV_LOG = 'argv.jsonl'
 _RESPONSES = 'responses.json'
 _COUNTER = 'counter'
+_COUNTER_PENDING = 'counter.pending'
 _LOCK = 'lock'
 _EXHAUSTED_EXIT_CODE = 3
 
 _SCRIPT_TEMPLATE = '''#!{interpreter} -I
 import fcntl
 import json
+import os
 import pathlib
 import sys
 
@@ -56,7 +58,9 @@ with (state / {lock!r}).open('a') as held:
         log.write(json.dumps(sys.argv[1:]) + '\\n')
     counter = state / {counter!r}
     index = int(counter.read_text()) if counter.exists() else 0
-    counter.write_text(str(index + 1))
+    pending = state / {counter_pending!r}
+    pending.write_text(str(index + 1))
+    os.replace(pending, counter)
 if index >= len(responses):
     sys.stderr.write(
         'fake claude: all %d canned responses were already used; run %d has none\\n'
@@ -96,6 +100,7 @@ def install_fake_claude_cli(root: Path, responses: Sequence[str]) -> FakeClaudeC
         argv_log=_ARGV_LOG,
         responses=_RESPONSES,
         counter=_COUNTER,
+        counter_pending=_COUNTER_PENDING,
         lock=_LOCK,
         exhausted=_EXHAUSTED_EXIT_CODE,
     ))

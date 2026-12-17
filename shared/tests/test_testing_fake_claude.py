@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -14,12 +15,19 @@ from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
 
 pytestmark = pytest.mark.medium
 
-# One burst of 32 reproduced the counter race in 10 of 10 rounds on the unfixed fake (task 14480).
+# Big enough that the unfixed counter race showed in most bursts (task 14480).
 _BURST = 32
 
 
-def _run_burst(fake: FakeClaudeCli, size: int) -> list[tuple[list[str], int, str, str]]:
-    """Start *size* runs at once, then collect (argv, returncode, stdout, stderr) per run."""
+class BurstRun(NamedTuple):
+    argv: list[str]
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def _run_burst(fake: FakeClaudeCli, size: int) -> list[BurstRun]:
+    """Start *size* runs at once, then collect each run's outcome."""
     argvs = [[f'run-{k}'] for k in range(size)]
     procs = [
         subprocess.Popen(
@@ -28,39 +36,32 @@ def _run_burst(fake: FakeClaudeCli, size: int) -> list[tuple[list[str], int, str
         )
         for argv in argvs
     ]
-    results = []
+    runs = []
     for argv, proc in zip(argvs, procs, strict=True):
         stdout, stderr = proc.communicate()
-        results.append((argv, proc.returncode, stdout, stderr))
-    return results
+        runs.append(BurstRun(argv, proc.returncode, stdout, stderr))
+    return runs
 
 
-def _failed_runs_message(results: list[tuple[list[str], int, str, str]]) -> str:
+def _failed_runs_message(runs: list[BurstRun]) -> str:
     return '\n'.join(
-        f'{argv} exited {rc}:\n{stderr}' for argv, rc, _, stderr in results if rc != 0
+        f'{run.argv} exited {run.returncode}:\n{run.stderr}' for run in runs if run.returncode != 0
     )
 
 
-def test_a_burst_of_concurrent_runs_answers_each_response_exactly_once(tmp_path: Path):
+def test_a_concurrent_burst_answers_each_response_once_and_records_argv_in_answer_order(
+    tmp_path: Path,
+):
     responses = [f'answer-{i}' for i in range(_BURST)]
     fake = install_fake_claude_cli(tmp_path, responses)
 
-    results = _run_burst(fake, _BURST)
+    runs = _run_burst(fake, _BURST)
 
-    assert all(rc == 0 for _, rc, _, _ in results), _failed_runs_message(results)
-    assert sorted(stdout for _, _, stdout, _ in results) == sorted(responses)
-
-
-def test_concurrent_runs_are_recorded_in_the_order_they_took_their_answers(tmp_path: Path):
-    responses = [f'answer-{i}' for i in range(_BURST)]
-    fake = install_fake_claude_cli(tmp_path, responses)
-
-    results = _run_burst(fake, _BURST)
-
-    assert all(rc == 0 for _, rc, _, _ in results), _failed_runs_message(results)
+    assert all(run.returncode == 0 for run in runs), _failed_runs_message(runs)
+    assert sorted(run.stdout for run in runs) == sorted(responses)
     recorded = fake.recorded_argv()
-    for argv, _, stdout, _ in results:
-        assert recorded[responses.index(stdout)] == argv
+    for run in runs:
+        assert recorded[responses.index(run.stdout)] == run.argv
 
 
 def test_sequential_runs_answer_in_order_then_exhaust(tmp_path: Path):
