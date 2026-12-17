@@ -511,6 +511,45 @@ _EXCLUDED = frozenset({
 })
 
 
+#: Names the runner's functions read that cli_invoke ALSO binds on its own
+#: (an import of its own, not a re-export in MOVED).  A patch of
+#: ``shared.cli_invoke.<name>`` for one of these is right when it aims at the
+#: loop's read (test_cli_input_rejected.py patches the loop's ``datetime``) and
+#: a silent no-op when it aims at the runner's, and no static scan can tell
+#: which.  So _runner_only leaves them out, B17 does not cover them, and a
+#: runner test patches them through ``shared.claude_runner``.  The set is
+#: pinned so the gap stays visible: a runner change that reads one more name
+#: cli_invoke also binds fails
+#: test_the_names_the_runner_shares_with_the_loop_are_pinned until it is
+#: added here.
+SHARED_WITH_THE_LOOP = frozenset({
+    'AGENT_ENDPOINT_VARS', 'UTC', 'asyncio', 'contextlib', 'datetime', 'logger',
+    'sysprompt_sha', 'time',
+})
+
+
+def _names_read_by_functions(module) -> set[str]:
+    """Every global or attribute name read inside *module*'s functions and classes.
+
+    Module-level code is skipped: its ``co_names`` are the module's own
+    import and binding statements, not reads by the runner's code.
+    """
+    import types
+
+    code = compile(Path(module.__file__).read_text(encoding='utf-8'), module.__file__, 'exec')
+    names: set[str] = set()
+
+    def walk(co: types.CodeType, top: bool) -> None:
+        if not top:
+            names.update(co.co_names)
+        for const in co.co_consts:
+            if isinstance(const, types.CodeType):
+                walk(const, False)
+
+    walk(code, True)
+    return names
+
+
 @functools.cache
 def _runner_only() -> dict[str, str]:
     """Every name the runner leaf binds that cli_invoke does not, mapped to its home.
@@ -519,6 +558,9 @@ def _runner_only() -> dict[str, str]:
     runner gains or loses a global (B17): a patch of
     ``shared.cli_invoke.<name>`` for one of these would raise AttributeError
     after θ, and re-exporting it would turn that into a silent no-op.
+
+    Names bound in BOTH modules are out of scope by design: see
+    SHARED_WITH_THE_LOOP, which pins the ones the runner reads.
     """
     import shared.claude_runner as claude_runner
     import shared.cli_invoke as cli_invoke
@@ -583,6 +625,24 @@ def test_import_and_patch_owners_agree() -> None:
         if IMPORT_ALLOWLIST[path] != PATCH_ALLOWLIST[path]
     )
     assert not split, f'paths owned by one leaf for imports and another for patches: {split}'
+
+
+def test_the_names_the_runner_shares_with_the_loop_are_pinned() -> None:
+    """The names _runner_only cannot cover are exactly SHARED_WITH_THE_LOOP."""
+    import shared.claude_runner as claude_runner
+    import shared.cli_invoke as cli_invoke
+
+    shared_reads = {
+        name for name in _names_read_by_functions(claude_runner)
+        if not (name.startswith('__') and name.endswith('__'))
+        and name in vars(claude_runner) and name in vars(cli_invoke) and name not in MOVED
+    }
+    assert shared_reads == SHARED_WITH_THE_LOOP, (
+        'the runner reads a name cli_invoke also binds, and B17 cannot see a patch of it '
+        'through shared.cli_invoke; update SHARED_WITH_THE_LOOP. '
+        f'added={sorted(shared_reads - SHARED_WITH_THE_LOOP)} '
+        f'removed={sorted(SHARED_WITH_THE_LOOP - shared_reads)}'
+    )
 
 
 def test_a_runner_patch_through_cli_invoke_is_named_with_its_home() -> None:
