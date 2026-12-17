@@ -210,65 +210,22 @@ class AccountState:
     # general (unscoped) paths stay byte-identical.
     scope_caps: dict[str, ScopeCap] = field(default_factory=dict)
 
-    # --- Legacy-compat boolean shim -----------------------------------
-    #
-    # capped/probing/probe_in_flight/auth_failed used to be four independent
-    # dataclass fields, mutated directly across ~10 sites in ``shared.usage_gate`` and
-    # read/written by sibling test files outside this task's edit scope
-    # (test_concurrency.py, test_usage_gate_exhaustive.py, test_auth_failed.py,
-    # test_probe_loop.py, test_failover_integration.py, and
-    # orchestrator/tests/test_usage_gate.py via its re-export shim).
-    #
-    # Production code (UsageGate._transition) now writes `phase` exclusively.
-    # These properties keep the old boolean attribute-access surface working
-    # for those out-of-scope callers: getter compares to the matching phase;
-    # setter(True) enters that phase, setter(False) reverts to AVAILABLE only
-    # if the flag being cleared is the account's *current* phase (clearing a
-    # non-current flag is a no-op, matching legacy behavior where the other
-    # flags were already False).
+    # Read-only views of ``phase``, which only ``UsageGate._transition`` writes.
     @property
     def capped(self) -> bool:
         return self.phase == AccountPhase.CAPPED
-
-    @capped.setter
-    def capped(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.CAPPED
-        elif self.phase == AccountPhase.CAPPED:
-            self.phase = AccountPhase.AVAILABLE
 
     @property
     def probing(self) -> bool:
         return self.phase == AccountPhase.PROBING
 
-    @probing.setter
-    def probing(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.PROBING
-        elif self.phase == AccountPhase.PROBING:
-            self.phase = AccountPhase.AVAILABLE
-
     @property
     def probe_in_flight(self) -> bool:
         return self.phase == AccountPhase.PROBE_IN_FLIGHT
 
-    @probe_in_flight.setter
-    def probe_in_flight(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.PROBE_IN_FLIGHT
-        elif self.phase == AccountPhase.PROBE_IN_FLIGHT:
-            self.phase = AccountPhase.AVAILABLE
-
     @property
     def auth_failed(self) -> bool:
         return self.phase == AccountPhase.AUTH_FAILED
-
-    @auth_failed.setter
-    def auth_failed(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.AUTH_FAILED
-        elif self.phase == AccountPhase.AUTH_FAILED:
-            self.phase = AccountPhase.AVAILABLE
 
     @property
     def is_open(self) -> bool:

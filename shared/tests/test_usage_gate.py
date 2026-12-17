@@ -1133,8 +1133,9 @@ class TestProbeConfigDirLeakSweep:
 
         prefix = sweep.call_args.args[0]
         assert prefix == PROBE_DIR_PREFIX
-        # Both shapes the gate actually creates start with it: the
-        # per-account dir and the no-accounts alias.
+        # Both shapes a gate has created start with it: the per-account dir,
+        # and the no-accounts alias dir gates built before task 9857, which a
+        # SIGKILLed one may have left behind.
         pid = os.getpid()
         assert f'{CONFIG_DIR_PREFIX}usage-gate-probe-work-{pid}'.startswith(prefix)
         assert f'{CONFIG_DIR_PREFIX}usage-gate-probe-{pid}'.startswith(prefix)
@@ -1189,7 +1190,7 @@ class TestProbeConfigDirLeakSweep:
 
         sweep.assert_called_once()
 
-    # -- clean-exit half: both construction sites opt into atexit teardown --
+    # -- clean-exit half: the construction site opts into atexit teardown --
 
     def test_every_per_account_probe_dir_opts_into_atexit_cleanup(self):
         """The per-account dict comprehension must pass cleanup_at_exit."""
@@ -1201,12 +1202,12 @@ class TestProbeConfigDirLeakSweep:
         for call in ctor.call_args_list:
             assert call.kwargs.get('cleanup_at_exit') is True
 
-    def test_no_accounts_alias_probe_dir_opts_into_atexit_cleanup(self):
-        """The `or TaskConfigDir(...)` fallback leaks too — cover it.
+    def test_an_empty_pool_builds_no_probe_dir(self):
+        """No account, no probe dir: nothing to leak.
 
         With no configured accounts and no default credential, _init_accounts
-        returns [], so the dict comprehension creates nothing and the
-        no-accounts alias branch is the only construction site.
+        returns [], so the per-account dict comprehension creates nothing. The
+        no-accounts alias dir that used to be built here is gone (task 9857).
         """
         config = UsageCapConfig(accounts=[])
 
@@ -1216,9 +1217,7 @@ class TestProbeConfigDirLeakSweep:
             gate = UsageGate(config)
 
         assert not gate._accounts
-        assert ctor.call_count == 1
-        assert ctor.call_args.args[0] == f'usage-gate-probe-{os.getpid()}'
-        assert ctor.call_args.kwargs.get('cleanup_at_exit') is True
+        assert ctor.call_count == 0
 
     def test_atexit_optin_does_not_perturb_the_per_account_dir_naming(self):
         """The isolation fix (task 2139) must survive the new kwarg.

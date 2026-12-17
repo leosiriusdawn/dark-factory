@@ -795,26 +795,12 @@ class UsageGate:
             )
             for acct in self._accounts
         }
-        # Back-compat alias: several sibling test suites (test_probe_loop.py,
-        # test_usage_gate_exhaustive.py, orchestrator/tests/_orch_helpers.py)
-        # monkeypatch/assert against a single gate._probe_config_dir. In the
-        # common single-account case this is the same object as the sole
-        # dict entry, so those assertions keep holding.
-        self._probe_config_dir = next(
-            iter(self._probe_config_dirs.values()), None
-        ) or TaskConfigDir(f'{_PROBE_TASK_ID_PREFIX}{os.getpid()}', cleanup_at_exit=True)
         self._sighup_handler_installed: bool = False
         self.register_signal_handlers()
 
     def _config_dir_for(self, acct: AccountState) -> TaskConfigDir:
-        """Return the per-account probe config dir for ``acct``.
-
-        Falls back to the back-compat ``_probe_config_dir`` alias (mirroring
-        the file's ``getattr(self, '_shutting_down', False)`` defensive-read
-        idiom) so ``__new__``-built test fixtures that set only the alias
-        still work.
-        """
-        return getattr(self, '_probe_config_dirs', {}).get(acct.name) or self._probe_config_dir
+        """Return the per-account probe config dir for ``acct``."""
+        return self._probe_config_dirs[acct.name]
 
     def _init_accounts(self) -> list[AccountState]:
         """Resolve account tokens from env vars.
@@ -1389,19 +1375,14 @@ class UsageGate:
                 # legacy _open freeze path below — nothing is serviceable.
 
             # Still all capped after fresh check — wait on global gate.
-            # NOTE: this clear() is NOT redundant with _transition's centralized
-            # recompute, despite _transition being the sole writer of every
-            # PRODUCTION phase change. Out-of-scope sibling test suites (and any
-            # other caller of the retained legacy capped/probing/probe_in_flight/
-            # auth_failed shims — see AccountState) mutate `phase` directly
-            # through those property setters, bypassing _transition and its
-            # _open recompute entirely. This clear() is derived independently:
-            # the for-loop above just confirmed every account is non-AVAILABLE
-            # and non-PROBING, so clearing here is always correct regardless of
-            # how _open drifted. The walk withholds an open account from a caller
-            # in one case only, the reserve refusing it, and the reserve wait
-            # above has already diverted that case: the walk and the refusal
-            # test read one view.
+            # NOTE: this clear() re-derives _open from the walk's own finding
+            # rather than trusting _transition's centralized recompute: the
+            # for-loop above just confirmed every account is non-AVAILABLE and
+            # non-PROBING, so clearing here is correct whatever wrote `phase`
+            # and however _open drifted. The walk withholds an open account
+            # from a caller in one case only, the reserve refusing it, and the
+            # reserve wait above has already diverted that case: the walk and
+            # the refusal test read one view.
             park_left = _park_time_left(park_deadline)
             if park_left is not None and park_left <= 0:
                 raise self._pool_frozen(None)
@@ -1591,12 +1572,12 @@ class UsageGate:
 
         THE THROTTLE IS SEPARATE FROM THE WAIT PERIOD, and both are needed.
         The wait period alone would bound the log rate only while wakeups
-        come from the timeout; ``_open`` can also be set while the fleet is
-        still frozen (the caller's own comment above records that the
-        retained legacy phase setters mutate state without going through
-        ``_transition``'s ``_open`` recompute), and each such set wakes this
-        wait early. Gating on ``_park_last_logged_at`` keeps the rate bounded
-        by the interval however often that happens.
+        come from the timeout; ``_open`` can also be set while this caller
+        still finds nothing to take (one reopening wakes every parked caller
+        and only the first claims it; a test may set the event directly),
+        and each such set wakes this wait early. Gating on
+        ``_park_last_logged_at`` keeps the rate bounded by the interval
+        however often that happens.
 
         THE CLOCK IS INSTANCE STATE, NOT A LOCAL, and that is what makes the
         paragraph above true rather than merely intended. An early draft kept
@@ -2520,8 +2501,8 @@ class UsageGate:
 
     def _expire_probe_hold(self, acct: AccountState, claim_generation: int) -> None:
         acct.probe_hold_timer = None
-        # The legacy AccountState boolean setters write `phase` without
-        # `_transition`, so the claim this timer was armed for may be gone.
+        # Release only the claim this timer was armed for: a claim that ended
+        # and was re-taken carries a newer generation (task 9327).
         if acct.phase != AccountPhase.PROBE_IN_FLIGHT or acct.generation != claim_generation:
             return
         logger.info(
@@ -3037,15 +3018,9 @@ class UsageGate:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-        # Clean up every per-account probe dir, deduped by object identity so
-        # the common single-account case (where the alias IS the sole dict
-        # entry) still calls cleanup() exactly once. getattr defaults keep
-        # this working on __new__-built fixtures that set only the alias.
-        dirs = set(getattr(self, '_probe_config_dirs', {}).values())
-        alias = getattr(self, '_probe_config_dir', None)
-        if alias is not None:
-            dirs.add(alias)
-        for d in dirs:
+        # Clean up every per-account probe dir. The getattr default keeps this
+        # working on __new__-built fixtures, which set none.
+        for d in getattr(self, '_probe_config_dirs', {}).values():
             d.cleanup()
 
     @property
