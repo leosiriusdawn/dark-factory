@@ -622,3 +622,101 @@ def test_a_runs_db_with_no_merge_finalized_row_reads_landings_not_written(tmp_pa
 
     assert series['state'] == NOT_WRITTEN
     assert series['figures'] is None
+
+
+# --- the hold series (ε) and promotions (ζ) -----------------------------------------------
+
+CAUSES = ['dependent', 'citation', 'combine', 'pack', 'rider', 'human']
+"""shared.followup_hold_records.PromotionCause, in its declared order."""
+
+HOLDER = 100
+HOLD_TASKS = [
+    _task(HOLDER, metadata=_holder('dark_factory')),
+    # Active dependents on the holder: held now.
+    _task(101, status='pending', metadata=_hold(HOLDER, INSIDE)),
+    _task(102, status='pending', metadata=_hold(HOLDER, BEFORE)),
+    _task(103, status='in-progress', metadata=_hold(HOLDER, INSIDE)),
+    _task(104, status='blocked'),
+    # Settled dependents: history only.
+    _task(105, status='done', metadata=_hold(HOLDER, INSIDE, by='dependent', at=INSIDE)),
+    _task(106, status='cancelled', metadata=_hold(HOLDER, BEFORE, by='citation', at=BEFORE)),
+    # Hold records with no edge on the holder: history, never held now.
+    _task(107, status='pending', metadata=_hold(HOLDER, INSIDE, by='human', at=INSIDE)),
+    _task(108, status='pending', metadata=_hold(HOLDER, BEFORE, by='combine', at=INSIDE)),
+    _task(109, status='pending', metadata=_hold(HOLDER, INSIDE)),
+    # A malformed hold record.
+    _task(110, status='pending', metadata={'followup_hold': {'holder': HOLDER}}),
+    # An edge on a task that is not a holder.
+    _task(111, status='pending'),
+]
+HOLD_EDGES = [(101, HOLDER), (102, HOLDER), (103, HOLDER), (104, HOLDER), (105, HOLDER), (106, HOLDER),
+              (111, 101)]
+
+
+def test_the_held_series_counts_active_dependents_by_edge_and_holds_by_record(tmp_path, capsys):
+    root = _make_root(tmp_path, 'dark-factory', tasks=HOLD_TASKS, dependencies=HOLD_EDGES)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']
+
+    assert series['held']['state'] == MEASURED
+    assert series['held']['figures'] == {
+        'held_now': 4,
+        'held_now_pending': 2,
+        'baseline_backfill_held': 1332,
+        'newly_held': 5,
+        'undecodable': 1,
+    }
+
+
+def test_promotions_are_counted_by_cause_all_time_and_in_the_window(tmp_path, capsys):
+    root = _make_root(tmp_path, 'dark-factory', tasks=HOLD_TASKS, dependencies=HOLD_EDGES)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['promotions']
+
+    assert series['state'] == MEASURED
+    figures = series['figures']
+    assert list(figures['all_time']) == CAUSES
+    assert list(figures['in_window']) == CAUSES
+    assert figures['all_time'] == {
+        'dependent': 1, 'citation': 1, 'combine': 1, 'pack': 0, 'rider': 0, 'human': 1,
+    }
+    assert figures['in_window'] == {
+        'dependent': 1, 'citation': 0, 'combine': 1, 'pack': 0, 'rider': 0, 'human': 1,
+    }
+
+
+def test_a_root_with_no_holder_reads_held_not_written(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1), _task(2, status='blocked')], dependencies=[(2, 1)])
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']
+
+    assert series['held']['state'] == NOT_WRITTEN
+    assert series['promotions']['state'] == NOT_WRITTEN
+
+
+def test_holds_with_no_promotion_read_promotions_not_written(tmp_path, capsys):
+    root = _make_root(
+        tmp_path,
+        tasks=[_task(HOLDER, metadata=_holder()), _task(101, metadata=_hold(HOLDER, INSIDE))],
+        dependencies=[(101, HOLDER)],
+    )
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']
+
+    assert series['held']['state'] == MEASURED
+    assert series['held']['figures'] == {
+        'held_now': 1, 'held_now_pending': 1, 'baseline_backfill_held': None, 'newly_held': 1, 'undecodable': 0,
+    }
+    assert series['promotions']['state'] == NOT_WRITTEN
+
+
+def test_holds_and_promotions_only_before_the_window_are_a_measured_zero(tmp_path, capsys):
+    root = _every_producer_wrote_before_the_window(tmp_path)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']
+
+    assert series['held']['figures'] == {
+        'held_now': 0, 'held_now_pending': 0, 'baseline_backfill_held': None, 'newly_held': 0, 'undecodable': 0,
+    }
+    assert series['promotions']['figures']['in_window'] == dict.fromkeys(CAUSES, 0)
+    assert series['promotions']['figures']['all_time'] == {**dict.fromkeys(CAUSES, 0), 'dependent': 1}
