@@ -21,7 +21,7 @@ import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.api_health import Closed, Open
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.invocation_outcome import OK, ServerError
 
 from orchestrator.config import OrchestratorConfig
