@@ -14,7 +14,9 @@ info escalation naming it, whether or not it wrote.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1503,3 +1505,60 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
             'mode': 'dry_run', 'withheld': WritesWithheld.DRY_RUN.value,
         }
         assert '- Writes: dry-run (dry_run)' in report.report_path.read_text()
+
+
+class TestTheActionsThisRunTook:
+    @pytest.mark.asyncio
+    async def test_the_section_counts_exactly_the_apply_runs_rows(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            limits=dataclasses.replace(LIMITS, max_actions_per_run=2),
+        )
+
+        taken = _report_json(report)['actions_taken']
+        assert report.apply_run_id is not None
+        assert taken['apply_run_id'] == report.apply_run_id
+        by_state: Counter[str] = Counter()
+        by_heal: Counter[tuple[str, str]] = Counter()
+        for row in taken['rows']:
+            by_state[row['state']] += row['count']
+            by_heal[(row['project'], row['action'])] += row['count']
+        assert report.view.apply is not None
+        counts = report.view.apply.counts
+        assert (counts.applied, counts.skipped_cap) == (2, 1)
+        assert dict(by_state) == {
+            ActionState.APPLIED.value: counts.applied,
+            ActionState.SKIPPED_CAP.value: counts.skipped_cap,
+        }
+        assert counts.skipped_stale == counts.failed == counts.withheld_uncalibrated == 0
+        assert by_heal == Counter(
+            (row.planned.project_id, row.planned.action.value)
+            for row in ledger.executed_actions(report.apply_run_id)
+        )
+
+    @pytest.mark.asyncio
+    async def test_heals_left_in_an_unlisted_project_are_named_not_counted(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        _seed_reify(harness)
+        await _sweep(
+            harness, ledger, tmp_path,
+            settings=_settings(writes=True, dry_run=True, projects=(REIFY,)),
+            filer=RecordingFiler(),
+        )
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
+        )
+
+        taken = _report_json(report)['actions_taken']
+        assert {row['project'] for row in taken['rows']} == {DF}
+        assert taken['left_out_of_scope'] == {REIFY: len(REIFY_MISFILED)}
