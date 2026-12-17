@@ -6807,7 +6807,7 @@ class SpeculativeMergeWorker:
 
     @property
     def last_known_main_sha(self) -> str | None:
-        """The real main SHA the lane last saw land, finalize or recompute; None before any."""
+        """The real main SHA the lane last observed; None before any."""
         return self._intake.last_known_main_sha
 
     def relane(
