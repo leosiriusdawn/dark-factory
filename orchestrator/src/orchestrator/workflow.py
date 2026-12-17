@@ -10680,35 +10680,8 @@ class TaskWorkflow:
                 f'Task {self.task_id}: review cycle {review_cycle}, '
                 f'{len(reviews.blocking_issues)} blocking issues'
             )
-            stamped_fp = self._stamped_task_text_fp()
-            assert self.artifacts is not None
-            stamped_plan = self.artifacts.read_plan_model()
-            stamped_base = stamped_plan.lifecycle.base_commit if stamped_plan is not None else None
-            await self._replan(reviews)
-            # Re-stamp provenance — architect may have overwritten plan.json.
-            # A review replan is not a validation against main: restore the
-            # prior _base_commit rather than stamping the dispatch base.
-            self.plan = self.artifacts.read_plan()
-            if not self.plan or not self.plan.get('steps'):
-                plan_dump = json.dumps(self.plan, indent=2) if self.plan else 'None'
-                logger.error(
-                    f'Task {self.task_id}: replan produced plan.json with '
-                    f'missing/empty "steps" — full plan content: {plan_dump}'
-                )
-                return await self._mark_blocked(
-                    'Architect replan produced no valid steps',
-                    detail=f'Replan content:\n{clip_document(plan_dump)}',
-                )
-            check = partial(self._validate_prerequisites_or_block, 'replan')
-            if outcome := await check():
+            if outcome := await self._apply_review_replan(reviews):
                 return outcome
-            if outcome := await self._gate_plan_on_declared_defects(
-                PlanCheckSite.REPLAN, 'replan', revalidate=check,
-            ):
-                return outcome
-            self.artifacts.stamp_plan_provenance(
-                self.session_id, task_text_fp=stamped_fp, base_commit=stamped_base,
-            )
             # Task 2874: the architect may have WIDENED plan.files while
             # addressing review feedback ("you may add new steps"), so route
             # the possibly-widened files through the same scope-
@@ -10739,6 +10712,51 @@ class TaskWorkflow:
                     'Replan expansion',
                 )
             self.metrics.review_cycles += 1
+
+    async def _apply_review_replan(self, reviews) -> WorkflowOutcome | None:
+        """Re-plan from *reviews*; an outcome when the replan blocks, None once its plan is stamped.
+
+        The replan is a step-set pass like any other: a plan it leaves PARTIAL
+        gets one completion pass, then blocks planning_stalled. The stamp keeps
+        the fingerprint and base the plan carried before the replan: a review
+        replan is neither authored against the current task text nor
+        validated against main (tasks 3157 and 4031). Stamping a plan that is
+        not confirmed raises PlanNotConfirmed, uncaught (PRD S9 D3).
+        """
+        assert self.artifacts is not None
+        pre = self.artifacts.read_plan_model()
+        await self._replan(reviews)
+        plan = self.artifacts.read_plan_model()
+        if (
+            plan is not None and plan.state is PlanState.PARTIAL
+            and (outcome := await self._route_partial_plan(plan, completion_spent=False))
+        ):
+            return outcome
+        self.plan = self.artifacts.read_plan()
+        if not self.plan or not self.plan.get('steps'):
+            plan_dump = json.dumps(self.plan, indent=2) if self.plan else 'None'
+            logger.error(
+                f'Task {self.task_id}: replan produced plan.json with '
+                f'missing/empty "steps" — full plan content: {plan_dump}'
+            )
+            return await self._mark_blocked(
+                'Architect replan produced no valid steps',
+                detail=f'Replan content:\n{clip_document(plan_dump)}',
+            )
+        check = partial(self._validate_prerequisites_or_block, 'replan')
+        if outcome := await check():
+            return outcome
+        if outcome := await self._gate_plan_on_declared_defects(
+            PlanCheckSite.REPLAN, 'replan', revalidate=check,
+        ):
+            return outcome
+        self.artifacts.stamp_plan_provenance(
+            self.session_id,
+            task_text_fp=pre.lifecycle.task_text_fp if pre is not None else None,
+            base_commit=pre.lifecycle.base_commit if pre is not None else None,
+        )
+        self.plan = self.artifacts.read_plan()
+        return None
 
     def _execute_iteration_cap(self) -> int:
         """The EXECUTE loop's bound under ``config.implementer_brief_variant``."""
