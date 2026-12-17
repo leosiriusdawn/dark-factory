@@ -858,6 +858,16 @@ def _isolate_mcp_lifecycle_session(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_build_cache_observer(monkeypatch):
+    """Every test starts with no process build-cache observer, and one bound during it is undone at teardown.
+
+    ``orchestrator/src/orchestrator/harness.py::Harness._start_escalation_server`` binds
+    one and only ``_stop_escalation_server`` unbinds it (task 10786, esc-10786-1).
+    """
+    monkeypatch.setattr('orchestrator.build_cache_observer._PROCESS.observer', None)
+
+
+@pytest.fixture(autouse=True)
 def _no_dry_run_unblock(monkeypatch, request):
     """Replace ``orchestrator.workflow.run_dry_run_unblock`` with an async no-op.
 

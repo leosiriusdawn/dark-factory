@@ -3943,12 +3943,23 @@ merge, run reify's `scripts/seed-warm-base-initial.sh` between steps 2 and 3.
 ### Reading observations
 
 - `<project>/data/verify-logs/build-cache-observations.jsonl` holds one row per
-  verify result that carried a `build_cache` fact. Its keys are `time`, `host`,
-  `role`, the task id or merge commit, and `build_cache` (C9: `mode`,
-  `backend`, `policy`, `reason`, the counters, `wall_secs` and `cpu_secs`).
+  verify result that carried a `build_cache` fact and came back through one of
+  two call sites: `TaskVerifyDispatcher` (every task verify, local or remote,
+  and the local run of a cross-check) or `VerifyRunnerPool.dispatch` (merge
+  verifies). The drift check's own legs and the remote-green cross-check's
+  trust-anchor verify use neither, so they write no row and never step the
+  alarm below. Its keys are `time`, `host`,
+  `role` (`task` or `merge`), `task_id`, `merge_commit` (merge verifies only)
+  and `build_cache`. `build_cache` holds C9's `mode`, `backend`, `policy`,
+  `reason`, the counters, `wall_secs` and `cpu_secs`, plus `expect_canon`: the
+  executing host's own `build_canon.expect_canon` at that run.
   The in-service check reads only `time`, `host` and `build_cache`; the names'
   home is its `ROW_*` constants
   (`scripts/deploy/check_build_cache_in_service.py::ROW_TIME` and siblings).
+  The writer is `orchestrator/src/orchestrator/build_cache_observer.py::BuildCacheObserver`.
+- `host` is the roster runner name for a remote verify, and the dispatching
+  host's `socket.gethostname()` for a local one. Pass that value as the
+  in-service check's `--host`.
 - `<build dir>/.reify-canon-journal.jsonl` holds the same record plus the cargo
   subcommand for every outermost invocation. That includes agent and
   interactive builds, which emit no event (C6).
@@ -3971,8 +3982,13 @@ observations file. Stdout is one JSON line carrying `verdict`, the counts,
 ### The alarm
 
 Each executing host has the sentinel `__build_cache_degraded__<host>`, category
-`infra_issue`. Its ladder is PRD decision 18's, and "degraded" is defined by
-C10. When it fires: run `--check` on the workstation and
+`infra_issue`, filed by role `orchestrator-build-cache-monitor`. Its ladder is
+PRD decision 18's, whose home is
+`orchestrator/src/orchestrator/streak_alarm.py::StreakAlarm`. "Degraded" is
+C10's, whose home is
+`orchestrator/src/orchestrator/build_cache_facts.py::BuildCacheFacts.health`.
+A healthy result on that host resolves the alarm, together with any watcher
+wrapper around it. When it fires: run `--check` on the workstation and
 `--check --host-config` on the host, then read that host's latest rows.
 
 When the store is unreachable on the workstation, check `tailscale ip -4`
