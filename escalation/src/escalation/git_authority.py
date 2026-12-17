@@ -52,7 +52,11 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.branch_names import (
+    bare_queued_branch_id,
+    queued_branch_ref_candidates,
+    resolve_queued_ref,
+)
 from shared.merge_state import MergeState
 from shared.task_read import TaskAbsent, TaskFound
 
@@ -284,6 +288,40 @@ async def task_metadata(harness: Any, tid: str, *, site: str) -> TaskMetadataRes
         site, tid,
     )
     return TaskMetadataResult(metadata={}, unavailable=True)
+
+
+async def _ref_task_metadata(
+    harness: Any, ref: str, branch_prefix: str, *, site: str,
+) -> TaskMetadataResult:
+    """Task metadata for the task *ref* names, or none for a ref outside the task namespace.
+
+    A ref outside *branch_prefix* (``prd/foo``, ``docs/x``) is named by no
+    task, so it reads nothing: "no metadata" is then a fact, not a fault, as
+    for :class:`TaskAbsent`.  Reading the store with a branch name would be
+    meaningless, and a bare foreign ref colliding with a task id would borrow
+    that task's ``branch_base_sha``.
+    """
+    if not ref.startswith(branch_prefix):
+        return TaskMetadataResult(metadata={})
+    return await task_metadata(harness, ref.removeprefix(branch_prefix), site=site)
+
+
+async def _marker_over_candidates(
+    git_ops: Any, key: str, branch_prefix: str,
+) -> tuple[str, str] | None:
+    """Return ``(ref, marker)`` for the first candidate ref of *key* with a merge marker on main.
+
+    Tries ``shared/src/shared/branch_names.py::queued_branch_ref_candidates``
+    in order, the same order
+    ``orchestrator/src/orchestrator/merge_lane/worker.py::_classify_branch_presence``
+    uses, because a deleted ``prd/foo`` left ``Merge prd/foo into main``, not
+    the canonical name's marker.
+    """
+    for candidate in queued_branch_ref_candidates(key, branch_prefix):
+        marker = await git_ops.find_merge_marker(candidate)
+        if marker is not None:
+            return candidate, marker
+    return None
 
 
 @dataclass(frozen=True)
@@ -551,9 +589,13 @@ async def probe_landing(
 ) -> GitAuthorityVerdict:
     """Ask git whether *key*'s branch landed on main, and how confidently.
 
-    *key* is a branch name or a bare task id; the ref is derived through
-    ``canonical_queued_branch_name`` and the task id through
-    ``bare_queued_branch_id``.  Returns a VERDICT, not an MCP
+    *key* is a branch name or a bare task id, resolved against the live refs
+    through ``shared/src/shared/branch_names.py::resolve_queued_ref`` (the
+    prefixed name first, then the name as-is), the probe order the merge lane
+    uses.  When no candidate ref exists, the merge marker is searched under
+    each candidate in that order.  The task id is the resolved ref's
+    ``bare_queued_branch_id``; a ref outside the branch-prefix namespace reads
+    no task metadata (:func:`_ref_task_metadata`).  Returns a VERDICT, not an MCP
     response — which is what lets a periodic writer (PRD leaf η, task 4651)
     reuse the fully-guarded decision ``merge_status`` computes and throws
     away.  It is also why ``request_id`` is not a parameter: it was only
@@ -599,17 +641,19 @@ async def probe_landing(
 
     try:
         git_config = orch_config.git
-        full_branch = canonical_queued_branch_name(key, git_config.branch_prefix)
-        tip = await git_ops.resolve_branch_sha(full_branch)
+        prefix = git_config.branch_prefix
+        found = await resolve_queued_ref(key, prefix, git_ops.resolve_branch_sha)
+        full_branch, tip = found.ref, found.sha
         main_tip = await git_ops.resolve_branch_sha(git_config.main_branch)
-        tid = bare_queued_branch_id(key, git_config.branch_prefix)
         if tip is None:
             # Branch ref gone — the canonical 4352 deleted-branch shape.
             # find_merge_marker gates on branch existence internally.
-            marker = await git_ops.find_merge_marker(full_branch)
-            if marker is None:
+            hit = await _marker_over_candidates(git_ops, key, prefix)
+            if hit is None:
                 return _verdict(GitAuthorityOutcome.no_signal)
-            fetch = await task_metadata(harness, tid, site=site)
+            full_branch, marker = hit
+            tid = bare_queued_branch_id(full_branch, prefix)
+            fetch = await _ref_task_metadata(harness, full_branch, prefix, site=site)
             metadata_unavailable = fetch.unavailable
             return await _marker_arm(
                 git_ops, tid, full_branch, fetch, marker=marker, site=site,
@@ -618,8 +662,9 @@ async def probe_landing(
             # A commit is its own ancestor, so a branch at exactly main's HEAD
             # passes is_ancestor while nothing has been merged.
             return _verdict(GitAuthorityOutcome.no_signal)
+        tid = bare_queued_branch_id(full_branch, prefix)
         tip_is_ancestor = await git_ops.is_ancestor(tip, git_config.main_branch)
-        fetch = await task_metadata(harness, tid, site=site)
+        fetch = await _ref_task_metadata(harness, full_branch, prefix, site=site)
         metadata_unavailable = fetch.unavailable
         if tip_is_ancestor:
             return await _ancestor_arm(
