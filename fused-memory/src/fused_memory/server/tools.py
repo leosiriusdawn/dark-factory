@@ -10379,7 +10379,7 @@ def create_mcp_server(
         """
         if err := _reject_if_ticket_id('id', id):
             return err
-        _normalized = _normalize_project_root(project_root)
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):
             return _normalized
         return await task_interceptor.stamp_legacy_cancel_reason(

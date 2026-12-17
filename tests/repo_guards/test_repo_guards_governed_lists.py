@@ -94,7 +94,6 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.get_external_statuses::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.set_task_status::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.set_task_claimant::81d0d2709341': Debt(TaskRef(9822)),
-        'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.stamp_legacy_cancel_reason::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.submit_task::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.resolve_ticket::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.list_tickets::81d0d2709341': Debt(TaskRef(9822)),

@@ -335,14 +335,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
-        'create_mcp_server.stamp_legacy_cancel_reason',
-        '81d0d2709341',
-        'filed',
-        TaskRef(9822),
-        _MAIN_CHECKOUT_COLD_MISS_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.submit_task',
         '81d0d2709341',
         'filed',
