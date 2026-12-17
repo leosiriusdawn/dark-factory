@@ -240,13 +240,17 @@ class AccountSnapshot:
     A copy: later edges on the account do not change it, and its *scope_caps*
     is a read-only mapping over copies of the account's :class:`ScopeCap`
     records, which the gate mutates in place.
+
+    Snapshots compare on every field and hash on every field but *scope_caps*
+    (its ScopeCap copies are mutable, so unhashable): equal snapshots share a
+    hash, and two that differ only in scope caps share one but compare unequal.
     """
 
     name: str
     phase: AccountPhase
     resets_at: datetime | None
     near_cap: bool
-    scope_caps: Mapping[str, ScopeCap]
+    scope_caps: Mapping[str, ScopeCap] = field(hash=False)
 
     @classmethod
     def of(cls, acct: AccountState) -> AccountSnapshot:

@@ -103,6 +103,17 @@ class TestAccountSnapshot:
 
         pytest.raises(dataclasses.FrozenInstanceError, setattr, snap, 'phase', AccountPhase.CAPPED)
 
+    async def test_snapshots_hash_and_equal_ones_collapse_in_a_set(self) -> None:
+        gate = make_gate(['a', 'b'], scoped_cap_models=[SCOPE])
+        async with gate.invoke_slot(model=SCOPE) as slot:
+            slot.observe(_cap_result())
+        first, second = gate.account_snapshot(), gate.account_snapshot()
+
+        assert {*first, *second} == set(first)
+        assert len(set(first)) == 2
+        assert {first[0]: 'a'}[second[0]] == 'a'
+        assert dataclasses.replace(first[0], scope_caps={}) != first[0]
+
     async def test_scope_caps_are_read_only_copies(self) -> None:
         gate = make_gate(['a', 'b'], scoped_cap_models=[SCOPE])
 
