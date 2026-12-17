@@ -16,6 +16,7 @@ from typing import Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.landed_files_index import (
     LandedFilesQuery,
     LandedFilesResult,
@@ -406,6 +407,28 @@ class TaskBackendProtocol(Protocol):
         runs in one write transaction. It takes none of the interceptor's
         locks and journals nothing; its caller supplies both, as
         ``TaskInterceptor.apply_defect_events`` does for the MCP tools.
+        """
+        ...
+
+    async def drop_edges_with_metadata(
+        self,
+        project_root: str,
+        drops: Sequence[EdgeDrop],
+        *,
+        tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        """Drop each task's local edge to ``depends_on`` and merge its metadata, in one write unit.
+
+        All or nothing: a refusal or a missing task anywhere in the batch
+        writes nothing. Each payload passes ``update_task``'s metadata floors
+        and merges in merge mode; a payload may not carry ``files`` or
+        ``files_to_modify``, the inputs of ``candidate_key``. An edge already
+        absent is no error, as for ``remove_dependency``. Returns each dropped
+        task's remaining local dependencies, ascending, an empty list when it
+        has none. It takes none of the interceptor's locks and journals
+        nothing; its caller supplies both, as
+        ``fused_memory/middleware/followup_hold.py`` does under the project
+        write lock.
         """
         ...
 
