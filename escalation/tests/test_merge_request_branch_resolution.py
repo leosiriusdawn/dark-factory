@@ -36,11 +36,6 @@ pytestmark = [
 _DOCS_BRANCH = 'docs/fallback-soundness-evidence'
 _TIP = 'd' * 40
 
-#: Hang guard around one intake call, not a deadline under test: the stub
-#: worker answers at once, so only a wedged intake gets near it.  Generous so a
-#: loaded host never expires it while the code under test is still correct.
-_SUBMIT_HANG_GUARD_SECS = 60.0
-
 
 def _git_ops(tmp_path: Path, refs: dict[str, str], *, on_main: bool) -> types.SimpleNamespace:
     """A git_ops stub whose ``resolve_branch_sha`` answers only for *refs*.
@@ -83,15 +78,12 @@ async def _submit(
 
     worker_task = asyncio.create_task(_worker())
     try:
-        result = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id=task_id,
-                branch=branch,
-                worktree=str(tmp_path / 'wt'),
-                wait_secs=5,
-            ),
-            timeout=_SUBMIT_HANG_GUARD_SECS,
+        result = await call_merge_request(
+            server,
+            task_id=task_id,
+            branch=branch,
+            worktree=str(tmp_path / 'wt'),
+            wait_secs=5,
         )
     finally:
         if not captured:

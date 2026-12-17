@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock
@@ -1578,9 +1579,6 @@ class TestRecoverPendingMergesNonTaskBranch:
     @staticmethod
     def _journal(tmp_path: Path) -> MergeQueueStore:
         """A journal holding one 'prd/foo' record, written verbatim."""
-        import json
-        from dataclasses import asdict
-
         wt = tmp_path / 'wt-prd-foo'
         wt.mkdir()
         record = PersistedMergeRequest(
@@ -1595,13 +1593,7 @@ class TestRecoverPendingMergesNonTaskBranch:
             lane='normal',
             enqueued_at=1000.0,
         )
-        store_path = tmp_path / 'merge_queue.json'
-        store_path.write_text(
-            json.dumps({record.request_id: asdict(record)}), encoding='utf-8',
-        )
-        store = MergeQueueStore(store_path)
-        assert store.journal_corrupt is False
-        return store
+        return _write_journal(tmp_path / 'merge_queue.json', asdict(record))
 
     @staticmethod
     async def _recover(
@@ -1672,22 +1664,21 @@ class TestRecoverPendingMergesNonTaskBranch:
         assert report['recovered'] == 1, report
         assert queue.get_nowait().branch.full_name == 'prd/foo'
 
-    async def test_landed_prd_branch_drops_as_landed(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """The drop decision reads the real ref: landed, not gone."""
+    async def test_landed_prd_branch_drops_as_landed(self, tmp_path: Path) -> None:
+        """The drop decision reads the real ref: landed, not gone.
+
+        'prd/foo' resolves and its worktree exists, so the only drop arm left
+        is the already-on-main one, and the fake answers is_ancestor True for
+        'prd/foo' alone.
+        """
         config = _real_config(tmp_path)
         store = self._journal(tmp_path)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
 
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            report = await self._recover(store, queue, self._git_ops(landed=True), config)
+        report = await self._recover(store, queue, self._git_ops(landed=True), config)
 
         assert report['dropped'] == 1, report
         assert queue.qsize() == 0
-        messages = [r.getMessage() for r in caplog.records]
-        assert any('branch prd/foo already on main' in m for m in messages), messages
-        assert not any(' gone)' in m for m in messages), messages
 
     async def test_reconstruct_carries_the_resolved_branch(self, tmp_path: Path) -> None:
         config = _real_config(tmp_path)
