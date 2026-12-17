@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
 
-from shared import invocation_outcome
+from shared import invocation_outcome, scope_caps
 from shared.account_probe import ProbeFinding, ProbeVerdict, run_probe
 from shared.account_reserve import (
     ActiveReserve,
@@ -79,6 +79,7 @@ from shared.invocation_outcome import (
 # fails any production call to the bare name outside the owning module — the
 # guard that keeps a fabricating fork from being re-introduced here.
 from shared.invocation_outcome import _parse_resets_at as _parse_resets_at_strict
+from shared.scope_caps import ScopeCaps
 from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
@@ -573,6 +574,10 @@ class UsageGate:
     # The reserve this process uses in place of the accounts file's, set only by
     # invalidate_reserve_if; read through _reserve().
     _reserve_override: Reserve | None = None
+    # The per-scope cap overlay's waiters and last-selected accounts
+    # (shared.scope_caps), created on first use through _scopes(). Declared on
+    # the class for the same `__new__` reason as the park clock above.
+    _scope_caps: ScopeCaps | None = None
 
     def __init__(
         self,
@@ -594,15 +599,6 @@ class UsageGate:
         self._project_id: str | None = None
         self._run_id: str | None = None
         self._last_account_name: str | None = None
-        # Per-scope wake Events for the S3 scope-wait (task 2857 / γ). Lazily
-        # populated by _scope_waiter on scope-is-not-None paths only, so every
-        # existing scope=None caller never allocates one (S1 / B6 byte-equiv).
-        self._scope_waiters: dict[str, asyncio.Event] = {}
-        # Per-scope last-selected-account tracker (task 2857 / γ) — independent
-        # of _last_account_name so scoped failover events carry scope without
-        # perturbing the general failover path (S1). Only touched on scope-is-
-        # not-None paths.
-        self._last_scope_account: dict[str, str] = {}
         self._background_tasks: set[asyncio.Task] = set()  # prevent GC of fire-and-forget tasks
         self._shutting_down: bool = False
         # Latched description of an infrastructure fault stopping probes from
@@ -1071,18 +1067,13 @@ class UsageGate:
                 else:
                     self._last_account_name = acct.name
             else:
-                scope_last = self._scope_last_account_map()
-                prev = scope_last.get(scope)
-                if prev is not None and prev != acct.name:
-                    scope_last[scope] = acct.name
-                    if self._cost_store:
-                        self._fire_cost_event(
-                            acct.name,
-                            'failover',
-                            json.dumps({'from': prev, 'to': acct.name, 'scope': scope}),
-                        )
-                else:
-                    scope_last[scope] = acct.name
+                prev = self._scopes().note_selected(scope, acct.name)
+                if prev is not None and self._cost_store:
+                    self._fire_cost_event(
+                        acct.name,
+                        'failover',
+                        json.dumps({'from': prev, 'to': acct.name, 'scope': scope}),
+                    )
             # The park (if any) is over the moment someone is served.
             self._park_started_at = None
             self._park_last_logged_at = None
@@ -1776,182 +1767,57 @@ class UsageGate:
 
         return False
 
-    def _scope_cap_for(self, acct: AccountState, scope: str) -> ScopeCap:
-        """Lazily get-or-create the per-(account, model) cap overlay for *scope*.
+    def _scopes(self) -> ScopeCaps:
+        """The per-scope cap overlay's state, created on first use (``__new__``-safe)."""
+        if self._scope_caps is None:
+            self._scope_caps = ScopeCaps()
+        return self._scope_caps
 
-        The scope substrate (task 2855 / PRD scope): ``acct.scope_caps`` starts
-        empty and is populated on first scoped observation, so today's general
-        (unscoped) paths stay byte-identical.
-        """
-        sc = acct.scope_caps.get(scope)
-        if sc is None:
-            sc = ScopeCap()
-            acct.scope_caps[scope] = sc
-        return sc
+    def _scope_backoff(self) -> timedelta:
+        """A scope cap's fallback lifetime when its reset is unknown."""
+        return timedelta(seconds=self._config.max_probe_interval_secs)
 
     def _scope_waiter(self, scope: str) -> asyncio.Event:
-        """Get-or-create the per-scope wake ``asyncio.Event`` (S3 scope-wait).
-
-        Lazily populates ``self._scope_waiters`` through a getattr-default read
-        (mirroring the ``_probe_config_dirs`` / ``_shutting_down`` idiom) so a
-        ``__new__``-built test fixture that never ran ``__init__`` still works.
-        Only touched on scope-is-not-None paths, so every existing scope=None
-        caller never allocates a waiter (S1 / B6 byte-equivalence).
-        """
-        waiters = getattr(self, '_scope_waiters', None)
-        if waiters is None:
-            waiters = self._scope_waiters = {}
-        evt = waiters.get(scope)
-        if evt is None:
-            evt = waiters[scope] = asyncio.Event()
-        return evt
-
-    def _scope_last_account_map(self) -> dict[str, str]:
-        """Get-or-create the per-scope last-selected-account map (task 2857 / γ).
-
-        getattr-default read (mirroring ``_scope_waiter``) so a ``__new__``-built
-        test fixture that never ran ``__init__`` still works. Only touched on
-        scope-is-not-None paths, so the general failover path is byte-identical.
-        """
-        m = getattr(self, '_last_scope_account', None)
-        if m is None:
-            m = self._last_scope_account = {}
-        return m
-
-    def _scope_uncap_deadline(self, sc: ScopeCap) -> datetime | None:
-        """The instant a scope cap becomes optimistically uncappable (S6).
-
-        ``resets_at`` when the classifier parsed one, else the conservative
-        fixed backoff ``capped_at + max_probe_interval_secs`` — the single
-        deadline both the S6 sweep and the S3 wait consult (PRD open-Q2).
-        ``capped_at`` is always stamped by β's scoped ``_handle_cap_detected``,
-        so the deadline is computable whenever a scope cap is set; returns None
-        only for a malformed cap carrying neither field.
-        """
-        if sc.resets_at is not None:
-            return sc.resets_at
-        if sc.capped_at is not None:
-            return sc.capped_at + timedelta(seconds=self._config.max_probe_interval_secs)
-        return None
+        """The per-scope wake event of the S3 scope-wait (``ScopeCaps.waiter``)."""
+        return self._scopes().waiter(scope)
 
     def _scope_capped_at(self, acct: AccountState, scope: str, now: datetime) -> bool:
-        """True iff *acct* is scope-capped for *scope* with an uncap deadline
-        still in the future at *now* — the authoritative admission predicate
-        shared by ``before_invoke(scope=)`` selection and
-        ``scope_capacity_snapshot`` (invariant S8).
-
-        A scope cap that is absent, already uncapped, or past its deadline is
-        NOT capping (the optimistic-uncap contract): such an account is admitted
-        for the scope. A capped cap with no computable deadline (malformed —
-        never produced by β) fails safe as still-capped.
-        """
-        sc = acct.scope_caps.get(scope)
-        if sc is None or not sc.capped:
-            return False
-        deadline = self._scope_uncap_deadline(sc)
-        if deadline is None:
-            return True
-        return now < deadline
+        """The S8 admission predicate (``shared.scope_caps.capped_at``)."""
+        return scope_caps.capped_at(acct, scope, now, self._scope_backoff())
 
     def _refresh_scope_capped(self, scope: str) -> bool:
-        """Optimistically clear expired *scope* caps at selection time (S6).
-
-        SYNCHRONOUS by design (contains no ``await``): a no-await sweep is
-        atomic under asyncio's cooperative scheduler, so it cannot interleave
-        with a concurrent scoped ``_handle_cap_detected`` and is safe to call
-        outside ``self._lock`` — matching the module's short-critical-section
-        discipline (``scope_caps`` mutations are already not lock-protected).
-        Mirrors ``_refresh_capped_accounts`` one dimension down (per scope, not
-        per account). Wakes the per-scope waiter (S3) whenever it uncaps
-        anything so a concurrent scope-wait re-checks its select condition.
-
-        Returns True iff at least one account's scope cap was cleared.
-        """
-        now = datetime.now(UTC)
-        any_uncapped = False
-        for acct in self._accounts:
-            sc = acct.scope_caps.get(scope)
-            if sc is None or not sc.capped:
-                continue
-            deadline = self._scope_uncap_deadline(sc)
-            if deadline is not None and now >= deadline:
-                sc.capped = False
-                logger.info(
-                    f'Account {acct.name}: scope {scope!r} uncap deadline passed '
-                    f'— optimistically uncapping (S6)',
-                )
-                any_uncapped = True
-        if any_uncapped:
-            self._scope_waiter(scope).set()
-        return any_uncapped
+        """The S6 optimistic uncap sweep (``ScopeCaps.refresh``)."""
+        return self._scopes().refresh(
+            self._accounts, scope, datetime.now(UTC), self._scope_backoff(),
+        )
 
     def _soonest_scope_reset(self, scope: str) -> datetime | None:
-        """Earliest scope uncap-deadline across accounts capped for *scope*.
-
-        Mirrors ``soonest_resets_at`` for the scope dimension: the min
-        ``_scope_uncap_deadline`` across accounts whose ``scope_caps[scope]`` is
-        capped, or None when none is capped (or every capped one has no
-        computable deadline). Consulted by the S3 scope-wait to bound its sleep.
-        """
-        deadlines: list[datetime] = []
-        for acct in self._accounts:
-            sc = acct.scope_caps.get(scope)
-            if sc is None or not sc.capped:
-                continue
-            deadline = self._scope_uncap_deadline(sc)
-            if deadline is not None:
-                deadlines.append(deadline)
-        return min(deadlines) if deadlines else None
+        """The earliest scope uncap deadline (``shared.scope_caps.soonest_reset``)."""
+        return scope_caps.soonest_reset(self._accounts, scope, self._scope_backoff())
 
     def scope_capacity_snapshot(self) -> dict[str, bool]:
-        """Advisory per-scoped-model headroom snapshot (task γ, invariant S8).
+        """Advisory per-scoped-model headroom (``shared.scope_caps.capacity_snapshot``).
 
-        For each model in ``config.scoped_cap_models``, True iff AT LEAST ONE
-        account has headroom for that scope, where headroom ==
-        ``(not acct.capped and not acct.auth_failed) and not
-        _scope_capped_at(acct, m, now)`` — the SAME admission
-        ``before_invoke(scope=m)`` applies, so the resolver's advisory snapshot
-        (threaded by δ) agrees with the gate's authoritative invoke-time
-        predicate; a stale snapshot degrades to a scope-wait/failover rather
-        than a wrong decision. Empty when ``scoped_cap_models`` is empty (the
-        kill switch); each model False when no account is configured. Pure read
-        — no sweep, no mutation (a read caller is never surprised by an
-        optimistic-uncap side effect).
+        For each model in ``config.scoped_cap_models``, True iff at least one
+        account has headroom for that scope under the same admission
+        ``before_invoke(scope=m)`` applies (invariant S8).  Empty when
+        ``scoped_cap_models`` is empty (the kill switch).  Pure read.
         """
-        now = datetime.now(UTC)
-        return {
-            m: any(
-                (not acct.capped and not acct.auth_failed)
-                and not self._scope_capped_at(acct, m, now)
-                for acct in self._accounts
-            )
-            for m in self._config.scoped_cap_models
-        }
+        return scope_caps.capacity_snapshot(
+            self._accounts,
+            self._config.scoped_cap_models,
+            datetime.now(UTC),
+            self._scope_backoff(),
+        )
 
     def scope_status(self) -> dict[str, dict[str, dict]]:
-        """Per-(account × scope) serialized cap state (task γ) for a future
-        digest/dashboard panel (rendering out of scope here).
+        """Per-(account × scope) serialized cap state (``shared.scope_caps.status``).
 
-        Emits ``acct.name -> {model: {'capped', 'resets_at', 'near_cap',
-        'capped_at'}}`` for every account with a NON-EMPTY ``scope_caps``;
-        accounts that have observed no scoped cap/near-cap are skipped, so the
-        map reflects only genuinely-observed scope state (the lazy-population
-        contract). Datetimes render as ISO strings (JSON-ready); None passes
-        through as None. Pure read — no sweep, no mutation.
+        ``acct.name -> {model: {'capped', 'resets_at', 'near_cap', 'capped_at'}}``
+        for every account with a non-empty ``scope_caps``; datetimes as ISO
+        strings.  Pure read.
         """
-        return {
-            acct.name: {
-                model: {
-                    'capped': sc.capped,
-                    'resets_at': sc.resets_at.isoformat() if sc.resets_at else None,
-                    'near_cap': sc.near_cap,
-                    'capped_at': sc.capped_at.isoformat() if sc.capped_at else None,
-                }
-                for model, sc in acct.scope_caps.items()
-            }
-            for acct in self._accounts
-            if acct.scope_caps
-        }
+        return scope_caps.status(self._accounts)
 
     def _handle_cap_detected(
         self,
@@ -1993,10 +1859,7 @@ class UsageGate:
             # resets_at is the value the generic classifier already parsed
             # (decision 2); an unknown (None) is stored verbatim — the
             # None-backoff policy is γ's (task 2857).
-            sc = self._scope_cap_for(acct, scope)
-            sc.capped = True
-            sc.resets_at = resets_at
-            sc.capped_at = datetime.now(UTC)
+            self._scopes().record_cap(acct, scope, resets_at, datetime.now(UTC))
             logger.warning(f'Account {acct.name} scope {scope!r} CAPPED: {reason}')
             if self._cost_store:
                 details: dict[str, str] = {'reason': reason, 'scope': scope}
@@ -2068,8 +1931,7 @@ class UsageGate:
         if scope is not None:
             # Scoped near-cap overlay (invariant S5): annotate only this
             # account's model-scope; the account-level near_cap flag is left put.
-            sc = self._scope_cap_for(acct, scope)
-            sc.near_cap = True
+            self._scopes().record_near_cap(acct, scope)
             logger.warning(f'Account {acct.name} scope {scope!r} NEAR CAP: {reason}')
             if self._cost_store:
                 self._fire_cost_event(
