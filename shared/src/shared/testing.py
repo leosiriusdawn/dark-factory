@@ -5,7 +5,8 @@ tests. Use it anywhere a real gate would be overkill. ``drive_to()`` puts one
 account of a REAL gate in a chosen phase through the gate's public calls only;
 use it wherever a test needs an account capped, probing, claimed or failing
 authentication. ``claim_probe()`` takes an account's probe claim and hands the
-test its lease, for a test that must settle the claim itself.
+test its lease, for a test that must settle the claim itself. ``snapshot_of()``
+reads one account's state by name.
 
 **Why a helper and not bare ``MagicMock(spec=UsageGate)``.**  Since
 commit 065e95a4c9, ``shared.cli_invoke.invoke_with_cap_retry`` routes every
@@ -69,7 +70,7 @@ from shared.usage_gate import (
     UsageGate,
 )
 
-__all__ = ['claim_probe', 'drive_to', 'make_gate_mock']
+__all__ = ['claim_probe', 'drive_to', 'make_gate_mock', 'snapshot_of']
 
 
 def _reachable_verdicts(outcome: object) -> frozenset[AccountVerdict]:
@@ -441,7 +442,7 @@ def drive_to(
             f'drive_to: account {name!r} (phase unknown) cannot be driven to {phase.value}: '
             f'the gate has no such account; it has {list(gate.account_names)}'
         )
-    current = _snapshot(gate, name)
+    current = snapshot_of(gate, name)
     if current.phase is phase:
         if resets_at is not None and resets_at != current.resets_at:
             raise _refused(current, phase, f'it is already capped until {current.resets_at}')
@@ -453,7 +454,7 @@ def drive_to(
     drive = _Drive(gate, name, resets_at, sweep_at)
     for step in route:
         step(drive)
-    reached = _snapshot(gate, name)
+    reached = snapshot_of(gate, name)
     if reached.phase is not phase or (resets_at is not None and reached.resets_at != resets_at):
         raise ValueError(
             f'drive_to: account {name!r} asked for {phase.value} (resets_at={resets_at}) '
@@ -475,7 +476,7 @@ def claim_probe(gate: UsageGate, name: str) -> AccountLease:
     """
     drive_to(gate, name, AccountPhase.PROBING)
     lease = _lease(gate, name)
-    claimed = _snapshot(gate, name)
+    claimed = snapshot_of(gate, name)
     if claimed.phase is not AccountPhase.PROBE_IN_FLIGHT:
         raise ValueError(
             f'claim_probe: account {name!r} was leased from probing but is '
@@ -502,8 +503,17 @@ def _check_reset_request(name: str, phase: AccountPhase, resets_at: datetime | N
         )
 
 
-def _snapshot(gate: UsageGate, name: str) -> AccountSnapshot:
-    return next(snap for snap in gate.account_snapshot() if snap.name == name)
+def snapshot_of(gate: UsageGate, name: str) -> AccountSnapshot:
+    """Return the snapshot of account *name* from ``gate.account_snapshot()``.
+
+    A frozen copy taken now: a later edge on the account does not change it.
+    Raises LookupError, naming the account and the gate's roster, for an
+    account the gate does not have.
+    """
+    for snap in gate.account_snapshot():
+        if snap.name == name:
+            return snap
+    raise LookupError(f'the gate has no account {name!r}; it has {list(gate.account_names)}')
 
 
 def _refused(current: AccountSnapshot, phase: AccountPhase, why: str) -> ValueError:
