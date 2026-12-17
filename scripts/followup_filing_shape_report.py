@@ -90,6 +90,18 @@ SERIES, each gated by the producer named in brackets:
 - PROMOTIONS BY CAUSE [ζ]: the decodable hold records' promoted.by, in
   shared.followup_hold_records.PromotionCause order with every cause listed,
   all time and with promoted.at in the window.
+- DECLARED-SCOPE CONFUSION TABLE [η]: the declared_scope_outcome events in the
+  window, one row per declared population:
+  - the bands of shared.declared_scope.DeclaredScopeBand in its order, with
+    'moderate' split by files_at_stamp: at most V1_NARROW_MAX_FILES files means
+    the band came from the 6000-char text term (open question 3), otherwise it
+    came from the file count;
+  - then 'undeclared' (no files declared, open question 4) and 'unstamped'
+    (band null: a task filed before the stamp existed), each its own row.
+  Columns are PRD1-G §2.3's calibration cuts on lines_nontest (<= 20, 21-300,
+  > 300), 'unmeasured' for a null lines_nontest (never read as 0), and the
+  median of the measured values. An event whose band names no DeclaredScopeBand
+  is counted as unrecognised, outside every row.
 
 BASELINES (BASELINES below, one row per baselined project; any other project
 prints "no baseline"):
@@ -121,10 +133,17 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from typing import get_args
 
 import _checkout as _checkout
 from pydantic import ValidationError
-from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
+from shared.declared_scope import (
+    DECLARED_SCOPE_METADATA_KEY,
+    V1_MODERATE_MAX_FILES,
+    V1_NARROW_MAX_FILES,
+    V1_TEXT_CHARS_LIMIT,
+    DeclaredScopeBand,
+)
 from shared.followup_hold_records import (
     FOLLOWUP_HOLD_METADATA_KEY,
     FOLLOWUP_HOLDER_METADATA_KEY,
@@ -737,6 +756,101 @@ def measure_promotions(project: Project, window: Window) -> PromotionFigures:
     )
 
 
+SMALL_MAX_LINES = 20
+MEDIUM_MAX_LINES = 300
+"""PRD1-G §2.3's calibration cuts on non-test lines: <= 20, 21-300, > 300."""
+
+_BANDS: tuple[str, ...] = get_args(DeclaredScopeBand)
+UNDECLARED = 'undeclared'
+MODERATE = 'moderate'
+UNSTAMPED = 'unstamped'
+MODERATE_BY_FILES = f'moderate ({V1_NARROW_MAX_FILES + 1}-{V1_MODERATE_MAX_FILES} files)'
+MODERATE_BY_TEXT = f'moderate (1-{V1_NARROW_MAX_FILES} files, text >= {V1_TEXT_CHARS_LIMIT})'
+
+
+def confusion_rows() -> tuple[str, ...]:
+    """The table's rows in order: DeclaredScopeBand's bands, moderate split, then undeclared and unstamped."""
+    rows: list[str] = []
+    for band in _BANDS:
+        if band == MODERATE:
+            rows += [MODERATE_BY_FILES, MODERATE_BY_TEXT]
+        elif band != UNDECLARED:
+            rows.append(band)
+    return (*rows, UNDECLARED, UNSTAMPED)
+
+
+def confusion_row(data: Mapping[str, object]) -> str | None:
+    """The row a declared_scope_outcome event's data belongs to; None for a band outside the vocabulary."""
+    band = data.get('band')
+    if band is None:
+        return UNSTAMPED
+    if band == MODERATE:
+        files = data.get('files_at_stamp')
+        return MODERATE_BY_TEXT if isinstance(files, int) and files <= V1_NARROW_MAX_FILES else MODERATE_BY_FILES
+    return band if isinstance(band, str) and band in _BANDS else None
+
+
+@dataclass(frozen=True)
+class ConfusionRow:
+    row: str
+    n: int
+    le_20: int
+    from_21_to_300: int
+    over_300: int
+    unmeasured: int
+    median_nontest_lines: int | None
+
+
+@dataclass(frozen=True)
+class ConfusionFigures:
+    rows: tuple[ConfusionRow, ...]
+    unrecognised_band: int
+
+    def markdown(self) -> list[str]:
+        return [
+            *markdown_table(
+                ('declared', 'n', f'<= {SMALL_MAX_LINES}', f'{SMALL_MAX_LINES + 1}-{MEDIUM_MAX_LINES}',
+                 f'> {MEDIUM_MAX_LINES}', 'unmeasured', 'median non-test lines'),
+                [(row.row, row.n, row.le_20, row.from_21_to_300, row.over_300, row.unmeasured,
+                  row.median_nontest_lines) for row in self.rows],
+            ),
+            '',
+            f'Outcome events with an unrecognised band: {self.unrecognised_band}.',
+        ]
+
+
+def _confusion_row(name: str, lines: Sequence[int | None]) -> ConfusionRow:
+    measured = [value for value in lines if value is not None]
+    return ConfusionRow(
+        row=name,
+        n=len(lines),
+        le_20=sum(1 for value in measured if value <= SMALL_MAX_LINES),
+        from_21_to_300=sum(1 for value in measured if SMALL_MAX_LINES < value <= MEDIUM_MAX_LINES),
+        over_300=sum(1 for value in measured if value > MEDIUM_MAX_LINES),
+        unmeasured=len(lines) - len(measured),
+        median_nontest_lines=quantile(measured, 0.5),
+    )
+
+
+def measure_confusion(project: Project, window: Window) -> ConfusionFigures:
+    """DECLARED-SCOPE CONFUSION TABLE in the module docstring."""
+    lines: dict[str, list[int | None]] = {name: [] for name in confusion_rows()}
+    unrecognised = 0
+    for row in project.events[EventType.declared_scope_outcome]:
+        if not window.holds(_aware(row.timestamp)):
+            continue
+        name = confusion_row(row.data)
+        if name is None:
+            unrecognised += 1
+            continue
+        value = row.data.get('lines_nontest')
+        lines[name].append(value if isinstance(value, int) and not isinstance(value, bool) else None)
+    return ConfusionFigures(
+        rows=tuple(_confusion_row(name, values) for name, values in lines.items()),
+        unrecognised_band=unrecognised,
+    )
+
+
 @dataclass(frozen=True)
 class Placeholder:
     """A series whose figures are not wired yet."""
@@ -745,7 +859,7 @@ class Placeholder:
         return ['(figures not yet measured)']
 
 
-Figures = BundleFigures | LandingFigures | HeldFigures | PromotionFigures | Placeholder
+Figures = BundleFigures | LandingFigures | HeldFigures | PromotionFigures | ConfusionFigures | Placeholder
 
 
 @dataclass(frozen=True)
@@ -778,7 +892,7 @@ SERIES: Mapping[str, SeriesSpec] = {
     'held': SeriesSpec('Held population', Producer.FOLLOWUP_HOLD_RECORDS, measure_held),
     'promotions': SeriesSpec('Promotions by cause', Producer.FOLLOWUP_HOLD_PROMOTIONS, measure_promotions),
     'confusion': SeriesSpec(
-        'Declared-scope confusion table', Producer.DECLARED_SCOPE_OUTCOME_EVENTS, _placeholder,
+        'Declared-scope confusion table', Producer.DECLARED_SCOPE_OUTCOME_EVENTS, measure_confusion,
     ),
     'combines': SeriesSpec('Curator combines', Producer.COMBINE_ITEM_FIELDS, _placeholder),
     'batch_folds': SeriesSpec('Within-batch folds', Producer.BATCH_INTERNAL_FOLDS, _placeholder),
