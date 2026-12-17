@@ -1,7 +1,7 @@
 """Tests for UsageGate auth_failed lifecycle.
 
 Covers:
-- AccountState.auth_failed field + pause_started_at semantics
+- AccountState.auth_failed and auth_failed_at fields
 - a 401/403 observed on a slot marks its account and writes an auth_failed row
 - before_invoke skips auth_failed accounts
 - re-probe loop re-reads env via load_dotenv(override=True)
@@ -31,7 +31,11 @@ from _usage_gate_seam import (
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
+    pass_a_clock_tick,
     pin_inert_probe_cli,
+    reset_ahead,
+    spawn_fault_log,
+    token_for,
 )
 
 from shared import usage_gate
@@ -56,7 +60,7 @@ def _make_gate(
     env_vars: dict[str, str] = {}
     for name in account_names:
         env_key = f'TEST_AUTH_TOKEN_{name.upper().replace("-", "_")}'
-        env_vars[env_key] = f'fake-token-{name}'
+        env_vars[env_key] = token_for(name)
         acct_cfgs.append(AccountConfig(name=name, oauth_token_env=env_key))
     config = UsageCapConfig(
         accounts=acct_cfgs,
@@ -66,11 +70,6 @@ def _make_gate(
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
     return gate
-
-
-def reset_ahead(delta: timedelta) -> datetime:
-    """An aware, whole-minute instant at least *delta* from now: a reset a cap banner can carry."""
-    return (datetime.now(UTC) + delta).replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
 @pytest.fixture(autouse=True)
@@ -282,7 +281,7 @@ class TestBeforeInvokeSkipsAuthFailed:
             lease = await gate.before_invoke()
 
             assert lease is not None
-            assert lease.token == 'fake-token-b'
+            assert lease.token == token_for('b')
         finally:
             await gate.shutdown()
 
@@ -385,9 +384,7 @@ def _count_matching(caplog, needle: str) -> int:
 
 def _reprobe_loop(monkeypatch, returns: int) -> SleepRecorder:
     """Stand in for the auth re-probe loop's waits: *returns* re-probes run, then it parks."""
-    recorder = SleepRecorder(returns=returns)
-    monkeypatch.setattr(asyncio, 'sleep', recorder)
-    return recorder
+    return SleepRecorder(returns=returns).install(monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -477,7 +474,7 @@ class TestAuthReprobeSpawnFault:
                 await gate.shutdown()
 
         assert recorder.slept == [1, 1]
-        assert _count_matching(caplog, 'probe could not be spawned (1 consecutive)') == 1
+        assert spawn_fault_log(caplog, 'a') == [1]
         errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, 'a spawn fault on the auth path must reach ERROR'
         assert binary in ' '.join(errors)
@@ -507,9 +504,8 @@ class TestAuthReprobeSpawnFault:
         spawn_errors = [
             r for r in caplog.records
             if r.levelno >= logging.ERROR and 'INFRASTRUCTURE FAULT' in r.getMessage()
-            and '(1 consecutive)' in r.getMessage()
         ]
-        assert len(spawn_errors) == 1, (
+        assert spawn_errors and spawn_fault_log(caplog, 'a') == [1], (
             'the probe-ran claim is suppressed, but nothing took its place: '
             'the operator is now told less, not something truer'
         )
@@ -563,8 +559,7 @@ class TestAuthReprobeSpawnFault:
         finally:
             await gate.shutdown()
 
-        assert _count_matching(caplog, 'probe could not be spawned (1 consecutive)') == 1
-        assert _count_matching(caplog, 'probe could not be spawned (2 consecutive)') == 1, (
+        assert spawn_fault_log(caplog, 'a') == [1, 2], (
             'the inner handler must run on every iteration; a count short of '
             "the call count means the loop-level `except Exception` caught one "
             "and skipped the fault's accounting"
@@ -601,7 +596,7 @@ class TestAuthReprobeSpawnFault:
             assert _count_matching(caplog, 'staying auth_failed') == 1
             assert gate.auth_failed_account_names == ('a',)
             assert gate.probe_infra_fault is None
-            assert _count_matching(caplog, 'consecutive)') == 0
+            assert spawn_fault_log(caplog, 'a') == []
         finally:
             await gate.shutdown()
 
@@ -636,7 +631,7 @@ class TestSighupTriggersReprobe:
             await sighup(gate)
 
             # Both accounts probed; auth_failed cleared on the failing one.
-            assert sorted(run.token or '' for run in fake.runs()) == ['fake-token-a', 'fake-token-b']
+            assert sorted(run.token or '' for run in fake.runs()) == [token_for('a'), token_for('b')]
             assert gate.auth_failed_account_names == ()
             assert [snap.phase for snap in gate.account_snapshot()] == [AccountPhase.AVAILABLE] * 2
         finally:
@@ -802,9 +797,10 @@ class TestSighupKeepsUnverifiedTokensBlocked:
         loop_probe_held = asyncio.Event()
         others_in = asyncio.Event()
         release = asyncio.Event()
+        name_of = {token_for(name): name for name in _ROSTER}
 
         async def spawn(*args, **kwargs):
-            name = kwargs['env']['CLAUDE_CODE_OAUTH_TOKEN'].removeprefix('fake-token-')
+            name = name_of[kwargs['env']['CLAUDE_CODE_OAUTH_TOKEN']]
             calls[name] += 1
             running[name] += 1
             peak[name] = max(peak[name], running[name])
@@ -859,7 +855,8 @@ class TestSighupClearsAllBlockedState:
             assert snap.resets_at is None
             assert not gate.is_paused
             paused = gate.total_pause_secs
-            assert gate.total_pause_secs == paused  # the pause clock stopped
+            pass_a_clock_tick()  # a pause clock still running would now read more
+            assert gate.total_pause_secs == paused
             assert len(probe_cli.recorded_argv()) == 1
         finally:
             await gate.shutdown()
@@ -932,8 +929,7 @@ class TestSighupClearsAllBlockedState:
         """A capped account's resume loop, parked on its wait, ends at SIGHUP's
         hard reset without probing; SIGHUP's own re-probe is the one probe."""
         sighup = capture_sighup(monkeypatch)
-        recorder = SleepRecorder()
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder().install(monkeypatch)
         watch = TaskWatch()
         gate = _make_gate(['a'], wait_for_reset=True)
         try:

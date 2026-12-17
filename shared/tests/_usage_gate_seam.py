@@ -7,11 +7,14 @@ share for it. Consumers import this module by bare name: ``conftest.py`` puts
 ``shared/tests`` on ``sys.path``, and the leading underscore keeps pytest from
 collecting it. Nothing here names a private attribute of the gate.
 
+- :func:`token_for` is the OAuth token each suite's ``make_gate`` gives an
+  account, and :func:`reset_ahead` a future reset a cap banner can carry.
 - :func:`account` reads one account's :class:`AccountSnapshot` by name.
-- :class:`SleepRecorder` stands in for ``asyncio.sleep`` in the gate's probe
-  loops, which take no clock: it records each wait, returns at once a given
-  number of times, then parks until ``gate.shutdown()`` cancels the loop or
-  the test releases it.
+- :class:`SleepRecorder` stands in for ``asyncio.sleep`` while the gate's
+  probe loops run (they take no clock): it records each wait, returns at once
+  a given number of times, then parks until ``gate.shutdown()`` cancels the
+  loop or the test releases it.
+- :func:`pass_a_clock_tick` makes two reads of a running pause clock differ.
 - :class:`RecordingCostStore` is a cost store whose rows a test reads, and
   awaits, instead of patching the gate's event writer.
 - :func:`install_probe_cli`, :func:`pin_inert_probe_cli`,
@@ -24,6 +27,8 @@ collecting it. Nothing here names a private attribute of the gate.
   the running loop, so a test triggers it without sending a real signal.
 - :class:`TaskWatch` awaits the tasks a gate started (its loops, its row
   writes) until they end on their own, re-raising a failure inside one.
+- :func:`spawn_fault_log` reads the per-account consecutive spawn-fault
+  counts the gate narrates in its ERROR lines: the one place that parses them.
 - :func:`isolate_dotenv` stops a re-probe or SIGHUP from loading the
   checkout's ``.env`` into the test process.
 
@@ -35,11 +40,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import signal
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -69,14 +76,28 @@ __all__ = [
     'install_env_recording_probe_cli',
     'install_probe_cli',
     'isolate_dotenv',
+    'pass_a_clock_tick',
     'pin_inert_probe_cli',
+    'reset_ahead',
+    'spawn_fault_log',
+    'token_for',
 ]
 
 #: The real ``asyncio.sleep``, captured before any test installs a recorder.
 _REAL_SLEEP = asyncio.sleep
 
 
-# ── account snapshots ────────────────────────────────────────────────────────
+# ── accounts and resets ──────────────────────────────────────────────────────
+
+
+def token_for(name: str) -> str:
+    """The OAuth token each suite's ``make_gate`` puts in the env for account *name*."""
+    return f'fake-token-{name}'
+
+
+def reset_ahead(delta: timedelta) -> datetime:
+    """An aware, whole-minute instant at least *delta* from now: a reset a cap banner can carry."""
+    return (datetime.now(UTC) + delta).replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
 def account(gate: UsageGate, name: str) -> AccountSnapshot:
@@ -91,10 +112,15 @@ def account(gate: UsageGate, name: str) -> AccountSnapshot:
 
 
 class SleepRecorder:
-    """A stand-in for ``asyncio.sleep`` in the gate's resume and auth re-probe loops.
+    """A stand-in for ``asyncio.sleep`` while the gate's resume and auth re-probe loops run.
 
-    Install it with ``monkeypatch.setattr(asyncio, 'sleep', recorder)`` before
-    the gate starts a loop. A non-positive delay is passed to the real sleep,
+    Install it with :meth:`install` before the gate starts a loop. It replaces
+    ``asyncio.sleep`` process-wide for the rest of the test, not only in the
+    gate's loops: any other positive sleep is recorded and parked the same way,
+    ``shared.proc_group``'s poll after a probe is cancelled, timed out or
+    fails to read among them. A test that cancels a gate mid-probe with a
+    recorder installed sees that poll in :attr:`slept`, or hangs on it once
+    the recorder parks. A non-positive delay is passed to the real sleep,
     so a test's own ``await asyncio.sleep(0)`` yields still yield. Each
     positive delay is appended to :attr:`slept`. The first *returns* of them
     call ``on_sleep(index)`` (when given; ``index`` counts from 0) and return
@@ -114,6 +140,11 @@ class SleepRecorder:
         self.parked = asyncio.Event()
         self._parked_more = asyncio.Condition()
         self._never = asyncio.Event()
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> SleepRecorder:
+        """Put this recorder in place of ``asyncio.sleep`` for the test; return it."""
+        monkeypatch.setattr(asyncio, 'sleep', self)
+        return self
 
     async def __call__(self, delay: float, result: Any = None) -> Any:
         if delay <= 0:
@@ -145,6 +176,25 @@ class SleepRecorder:
         """Return once *count* sleeps have parked."""
         async with self._parked_more:
             await self._parked_more.wait_for(lambda: self.parks >= count)
+
+
+# ── the pause clock ──────────────────────────────────────────────────────────
+
+
+def pass_a_clock_tick() -> None:
+    """Return once ``datetime.now(UTC)`` reads later than it did on entry.
+
+    The gate's pause clock is ``datetime.now(UTC)`` with no injected clock, and
+    two reads of it can fall in one microsecond. A test that checks the pause
+    clock stopped (two equal ``total_pause_secs`` reads), or that a pause took
+    some time, calls this between the two events so that a clock still running
+    always reads differently. It spins for one clock tick, a microsecond: it
+    waits for no event and no deadline, so its outcome does not move with host
+    load.
+    """
+    entered = datetime.now(UTC)
+    while datetime.now(UTC) <= entered:
+        pass
 
 
 # ── cost rows ────────────────────────────────────────────────────────────────
@@ -431,6 +481,30 @@ class TaskWatch:
             for outcome in await asyncio.gather(*pending, return_exceptions=True):
                 if isinstance(outcome, Exception):
                     raise outcome
+
+
+# ── the spawn-fault narration ────────────────────────────────────────────────
+
+
+def spawn_fault_log(caplog: pytest.LogCaptureFixture, name: str) -> list[int | None]:
+    """Account *name*'s spawn-fault ERROR lines, oldest first: each one's consecutive count.
+
+    The gate keeps its per-account count of consecutive spawn faults on no
+    public read, only in the ERROR line it logs for each fault: ``Account
+    <name>: probe could not be spawned (<n> consecutive): ...``. A fault it
+    does not count (an account with no probe loop) logs ``Account <name>:
+    probe could not be spawned: ...``, and reads here as ``None``. So a
+    fault that was not counted is ``[None]``, not ``[]``: a reworded line
+    reads as ``[]`` and fails both checks rather than passing the negative one.
+    This is the only parser of that line in the suites.
+    """
+    pattern = re.compile(
+        rf'^Account {re.escape(name)}: probe could not be spawned(?: \((\d+) consecutive\))?:',
+    )
+    return [
+        int(m.group(1)) if m.group(1) else None
+        for r in caplog.records if (m := pattern.match(r.getMessage()))
+    ]
 
 
 # ── .env ─────────────────────────────────────────────────────────────────────

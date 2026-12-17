@@ -19,7 +19,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -40,7 +39,11 @@ from _usage_gate_seam import (
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
+    pass_a_clock_tick,
     pin_inert_probe_cli,
+    reset_ahead,
+    spawn_fault_log,
+    token_for,
 )
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
@@ -86,7 +89,7 @@ def make_gate(
     env_vars: dict[str, str] = {}
     for name in account_names:
         env_key = f'TEST_TOKEN_{name.upper().replace("-", "_")}'
-        env_vars[env_key] = f'fake-token-{name}'
+        env_vars[env_key] = token_for(name)
         acct_cfgs.append(AccountConfig(name=name, oauth_token_env=env_key))
     config = UsageCapConfig(
         accounts=acct_cfgs,
@@ -99,16 +102,6 @@ def make_gate(
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
     return gate
-
-
-def token_for(name: str) -> str:
-    """The OAuth token make_gate gives account *name*."""
-    return f'fake-token-{name}'
-
-
-def reset_ahead(delta: timedelta) -> datetime:
-    """An aware, whole-minute instant at least *delta* from now: a reset a cap banner can carry."""
-    return (datetime.now(UTC) + delta).replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
 def cap_until_now(gate: UsageGate, name: str = 'a') -> None:
@@ -151,8 +144,7 @@ class TestProbeLoopBackoff:
         ceiling: int,
         resets_at: datetime | None,
     ):
-        recorder = SleepRecorder(returns=probes)
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder(returns=probes).install(monkeypatch)
         gate = make_gate(
             ['a'], wait_for_reset=True,
             probe_interval_secs=base, max_probe_interval_secs=ceiling,
@@ -219,8 +211,7 @@ class TestProbeLoopLifecycle:
     async def test_a_served_probe_resumes_the_account(self, tmp_path, monkeypatch):
         """A reset already reached: no wait, one probe, served -> PROBING and the gate opens."""
         fake = install_probe_cli(tmp_path, monkeypatch, [SERVED])
-        recorder = SleepRecorder()
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder().install(monkeypatch)
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
         try:
@@ -240,8 +231,7 @@ class TestProbeLoopLifecycle:
         """Two probes not served, the third served: the account resumes, and its
         backoff starts over from the base on the next cap."""
         fake = install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, NOT_SERVED, SERVED])
-        recorder = SleepRecorder(returns=3)
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder(returns=3).install(monkeypatch)
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
         try:
@@ -269,8 +259,7 @@ class TestProbeLoopLifecycle:
         gate = make_gate(['a'], wait_for_reset=True, probe_interval_secs=1, max_probe_interval_secs=10)
         recorder = SleepRecorder(
             returns=1, on_sleep=lambda _: gate.reopen_expired_caps(now=resets_at),
-        )
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        ).install(monkeypatch)
         watch = TaskWatch()
         try:
             drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
@@ -286,8 +275,7 @@ class TestProbeLoopLifecycle:
     async def test_shutdown_during_the_wait_ends_the_loop_and_keeps_the_cap(
         self, monkeypatch, probe_cli,
     ):
-        recorder = SleepRecorder()
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder().install(monkeypatch)
         watch = TaskWatch()
         gate = make_gate(['a'], wait_for_reset=True, probe_interval_secs=1, max_probe_interval_secs=10)
         drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
@@ -311,7 +299,8 @@ class TestProbeLoopLifecycle:
 
             paused = gate.total_pause_secs
             assert paused > 0
-            assert gate.total_pause_secs == paused  # the pause clock stopped
+            pass_a_clock_tick()  # a pause clock still running would now read more
+            assert gate.total_pause_secs == paused
         finally:
             await gate.shutdown()
 
@@ -363,7 +352,7 @@ class TestProbeLoopCostEvents:
         self, tmp_path, monkeypatch,
     ):
         install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, NOT_SERVED, SERVED])
-        monkeypatch.setattr(asyncio, 'sleep', SleepRecorder(returns=3))
+        SleepRecorder(returns=3).install(monkeypatch)
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
         try:
@@ -598,8 +587,7 @@ class TestRunProbe:
                 assert first.config_dir is not None
                 shutil.rmtree(first.config_dir)
 
-        recorder = SleepRecorder(returns=2, on_sleep=remove_the_dir_before_the_second_probe)
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder(returns=2, on_sleep=remove_the_dir_before_the_second_probe).install(monkeypatch)
         gate = make_gate(['a'], wait_for_reset=True)
         try:
             drive_to(gate, 'a', AccountPhase.CAPPED)
@@ -660,8 +648,7 @@ class TestRunProbeSpawnFault:
         """A spawn fault is logged at ERROR, not the WARNING an ordinary probe
         failure gets — it is an operator action item."""
         binary = break_probe_cli(tmp_path, monkeypatch)
-        recorder = SleepRecorder(returns=1)
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder(returns=1).install(monkeypatch)
         gate = make_gate(['a'], wait_for_reset=True)
         try:
             with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
@@ -808,18 +795,6 @@ def _count_matching(caplog, needle: str) -> int:
     return sum(1 for r in caplog.records if needle in r.getMessage())
 
 
-def _consecutive_counts(caplog, name: str = 'a') -> list[int]:
-    """The ``(n consecutive)`` counts the gate logged for account *name*'s spawn faults, in order.
-
-    The gate's own narration of its per-account consecutive-failure count; a
-    fault it does not count (an account with no probe loop) logs no number.
-    """
-    pattern = re.compile(
-        rf'Account {re.escape(name)}: probe could not be spawned \((\d+) consecutive\)',
-    )
-    return [int(m.group(1)) for r in caplog.records if (m := pattern.search(r.getMessage()))]
-
-
 def _spawn_fault_gate(tmp_path, monkeypatch, names=('a',), **kwargs) -> tuple[UsageGate, str]:
     """A gate whose probes cannot spawn, on a 1 s base / 8 s ceiling backoff; and that binary."""
     binary = break_probe_cli(tmp_path, monkeypatch)
@@ -853,8 +828,7 @@ class _LoopScript:
         self.actions = actions or {}
         self.latch: dict[int, str | None] = {}
         self.capped: dict[int, tuple[str, ...]] = {}
-        self.recorder = SleepRecorder(returns=returns, on_sleep=self._on_sleep)
-        monkeypatch.setattr(asyncio, 'sleep', self.recorder)
+        self.recorder = SleepRecorder(returns=returns, on_sleep=self._on_sleep).install(monkeypatch)
 
     def _on_sleep(self, index: int) -> None:
         self.latch[index] = self.gate.probe_infra_fault
@@ -907,7 +881,7 @@ class TestProbeInfraFaultLatch:
                 f'latched after {_T - 1} failure(s); the threshold is {_T}'
             )
             assert set(script.latch.values()) == {None}
-            assert _consecutive_counts(caplog) == list(range(1, _T)), (
+            assert spawn_fault_log(caplog, 'a') == list(range(1, _T)), (
                 'every spawn fault must log at ERROR, not only the latching one'
             )
         finally:
@@ -976,7 +950,7 @@ class TestProbeInfraFaultLatch:
                 await script.recorder.wait_parked()
 
             assert gate.probe_infra_fault is None
-            assert _consecutive_counts(caplog) == [*range(1, _T), *range(1, _T)]
+            assert spawn_fault_log(caplog, 'a') == [*range(1, _T), *range(1, _T)]
         finally:
             await gate.shutdown()
 
@@ -999,8 +973,8 @@ class TestProbeInfraFaultLatch:
                 drive_to(gate, 'b', AccountPhase.CAPPED)
                 await script.recorder.wait_parked(2)
 
-            assert _consecutive_counts(caplog, 'a') == list(range(1, _T))
-            assert _consecutive_counts(caplog, 'b') == [1]
+            assert spawn_fault_log(caplog, 'a') == list(range(1, _T))
+            assert spawn_fault_log(caplog, 'b') == [1]
             assert gate.probe_infra_fault is None
         finally:
             await gate.shutdown()
@@ -1105,7 +1079,7 @@ class TestStaleSpawnFailureCounter:
                 )
                 await script.recorder.wait_parked()
 
-            assert _consecutive_counts(caplog) == [*range(1, _T), 1]
+            assert spawn_fault_log(caplog, 'a') == [*range(1, _T), 1]
             assert gate.probe_infra_fault is None, (
                 f'one spawn error after a recovery latched the gate; '
                 f'_SPAWN_FAULT_THRESHOLD is {_T} CONSECUTIVE failures, and the '
@@ -1142,7 +1116,7 @@ class TestStaleSpawnFailureCounter:
                 await script.recorder.wait_parked(2)
 
             assert account(gate, 'a').phase is AccountPhase.CAPPED
-            assert _consecutive_counts(caplog) == list(range(1, _T + 1))
+            assert spawn_fault_log(caplog, 'a') == list(range(1, _T + 1))
             assert gate.probe_infra_fault is not None
         finally:
             await gate.shutdown()
@@ -1278,8 +1252,8 @@ class TestSighupSpawnFailureCounter:
                 'still needs to see that the binary could not be spawned'
             )
             assert errors and all('INFRASTRUCTURE FAULT' in m for m in errors), errors
-            assert _consecutive_counts(caplog, 'a') == []
-            assert _consecutive_counts(caplog, 'b') == []
+            assert spawn_fault_log(caplog, 'a') == [None]
+            assert spawn_fault_log(caplog, 'b') == [None]
         finally:
             await gate.shutdown()
 
@@ -1303,7 +1277,9 @@ class TestSighupSpawnFailureCounter:
                 f'latched after {_T - 1} genuine consecutive failures; the SIGHUP '
                 f're-probe before the cap is not consecutive with them'
             )
-            assert _consecutive_counts(caplog) == list(range(1, _T + 1))
+            # The SIGHUP's fault, on an AVAILABLE account, is logged uncounted;
+            # the genuine run after the cap counts from 1.
+            assert spawn_fault_log(caplog, 'a') == [None, *range(1, _T + 1)]
             assert gate.probe_infra_fault is not None
             assert f'{_T} consecutive' in gate.probe_infra_fault
         finally:
@@ -1341,7 +1317,7 @@ class TestProbeInfraFaultCostEvents:
         with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
             binary, _ = await self._outage(tmp_path, monkeypatch, store, returns=9)
 
-        assert _consecutive_counts(caplog) == list(range(1, 10)), 'drove the wrong depth'
+        assert spawn_fault_log(caplog, 'a') == list(range(1, 10)), 'drove the wrong depth'
         (event,) = store.of_type('probe_infra_fault')
         assert event.account_name == 'a'
         assert event.details is not None
@@ -1425,7 +1401,7 @@ class TestProbeLoopSpawnFault:
                 drive_to(gate, 'a', AccountPhase.CAPPED)
                 await script.recorder.wait_parked()
 
-            assert _consecutive_counts(caplog) == list(range(1, 8)), 'drove the wrong depth'
+            assert spawn_fault_log(caplog, 'a') == list(range(1, 8)), 'drove the wrong depth'
             assert account(gate, 'a').resets_at is None, (
                 'no reset may be invented for an account whose reset is unknown'
             )
@@ -1529,7 +1505,7 @@ class TestProbeLoopSpawnFault:
             ['a'], wait_for_reset=True, cost_store=store,
             probe_interval_secs=1, max_probe_interval_secs=8,
         )
-        monkeypatch.setattr(asyncio, 'sleep', SleepRecorder(returns=2))
+        SleepRecorder(returns=2).install(monkeypatch)
         try:
             with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
                 drive_to(gate, 'a', AccountPhase.CAPPED)
@@ -1551,7 +1527,7 @@ class TestProbeLoopSpawnFault:
             ['a'], wait_for_reset=True, cost_store=store,
             probe_interval_secs=1, max_probe_interval_secs=8,
         )
-        monkeypatch.setattr(asyncio, 'sleep', SleepRecorder(returns=2))
+        SleepRecorder(returns=2).install(monkeypatch)
         try:
             drive_to(gate, 'a', AccountPhase.CAPPED)
             await store.wait_for('resumed')
@@ -1593,8 +1569,7 @@ class TestRunProbeClassifyInvocationConsistency:
         """
         isolate_dotenv(monkeypatch)
         install_probe_cli(tmp_path, monkeypatch, [answer])
-        recorder = SleepRecorder(returns=1)
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder(returns=1).install(monkeypatch)
         gate = make_gate(['a'], wait_for_reset=True, auth_reprobe_secs=1)
         try:
             drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
@@ -1697,8 +1672,7 @@ class TestProbeEdgeCases:
                 '', "You've hit your usage limit · resets in 2m", oauth_token=token_for('a'),
             )
 
-        recorder = SleepRecorder(returns=1, on_sleep=move_the_reset)
-        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        recorder = SleepRecorder(returns=1, on_sleep=move_the_reset).install(monkeypatch)
         try:
             drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
             await recorder.wait_parked()
@@ -1729,7 +1703,7 @@ class TestProbeEdgeCases:
             return await real_spawn(*args, **kwargs)
 
         monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn_after_the_reset)
-        monkeypatch.setattr(asyncio, 'sleep', SleepRecorder(returns=1))
+        SleepRecorder(returns=1).install(monkeypatch)
         watch = TaskWatch()
         try:
             drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
