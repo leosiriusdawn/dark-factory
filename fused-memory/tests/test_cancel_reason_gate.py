@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
-from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
+from _fm_cancel_children_stack import (
+    Stack,
+    StackBuilder,
+    StackFactory,
+    assert_nothing_written,
+    store_snapshot,
+)
 from shared.cancel_dispositions import (
     CALLER_REASON_KINDS,
     CancelReasonKind,
@@ -196,14 +201,34 @@ async def test_a_repeat_bare_cancel_of_a_cancelled_task_is_a_no_op(stack: Stack)
 
 
 @pytest.mark.asyncio
-async def test_a_subtask_cancel_without_a_reason_is_refused(stack: Stack) -> None:
+@pytest.mark.defect('followup:8264:esc-8264-1-gate-tidy')
+async def test_a_reasonless_subtask_cancel_gets_the_dotted_id_refusal(stack: Stack) -> None:
+    """A dotted id is refused by the store for being dotted, so a reason would never help:
+    the caller must get that refusal, not cancel_reason_required."""
     parent = await stack.seed('pending', 'P')
-    await stack.seed('pending', 'C', dependencies=[parent])
 
-    result = await _cancel(stack, f'{parent}.1')
+    result = await stack.call(
+        'set_task_status', id=f'{parent}.1', status='cancelled', agent_id=_CANCELLER,
+    )
 
-    _assert_required(result, f'{parent}.1')
+    assert result['error_type'] == 'TaskmasterError', result
+    assert 'dotted task ids are not supported' in result['error'], result
+    assert result['error'] != 'cancel_reason_required', result
     assert (await stack.read(parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_reasonless_cancel_of_an_ungated_id_the_store_accepts_is_refused(
+    stack: Stack,
+) -> None:
+    """'+T' is not decimal, so the cancel-children gate never sees it, yet the store parses it
+    as T: plan_stamp at the transition is the backstop that still demands a reason."""
+    task_id = await stack.seed('pending', 'T')
+
+    result = await _cancel(stack, f'+{task_id}')
+
+    _assert_required(result, f'+{task_id}')
+    await _assert_untouched(stack, task_id)
 
 
 @pytest.mark.asyncio
@@ -282,46 +307,18 @@ async def test_a_live_reload_of_the_leaf_binds_the_next_cancel(build_stack: Stac
 # --- the children gate: refused before any child write -----------------------------
 
 
-@dataclass(frozen=True)
-class StoreSnapshot:
-    statuses: dict[str, str]
-    edges: dict[int, list[int]]
-    stamped: frozenset[str]
-
-
-async def _snapshot(stack: Stack) -> StoreSnapshot:
-    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
-    return StoreSnapshot(
-        statuses={str(task['id']): task['status'] for task in tasks},
-        edges=await stack.backend.get_dependency_edges(stack.root),
-        stamped=frozenset(
-            str(task['id']) for task in tasks
-            if {'cancel_dispositions', 'cancel_reason'} & set(task.get('metadata') or {})
-        ),
-    )
-
-
-async def _assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
-    assert await _snapshot(stack) == before
-    assert before.stamped == frozenset()
-    assert [
-        event for event in await stack.events('task_status_changed')
-        if event.payload.get('task_id') == parent
-    ] == []
-
-
 @pytest.mark.asyncio
 async def test_a_children_map_without_a_reason_is_refused_before_any_child_write(
     stack: Stack,
 ) -> None:
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C1', dependencies=[parent])
-    before = await _snapshot(stack)
+    before = await store_snapshot(stack)
 
     result = await _cancel(stack, parent, children={child: {'action': 'keep'}})
 
     _assert_required(result, parent)
-    await _assert_nothing_written(stack, before, parent)
+    await assert_nothing_written(stack, before, parent)
 
 
 @pytest.mark.asyncio
@@ -577,9 +574,10 @@ async def test_commit_planning_without_a_reason_is_refused_per_id(stack: Stack) 
     )
 
     assert result['success'] is False, result
-    refusals = json.dumps(result)
-    assert refusals.count('cancel_reason_required') >= len(planned), result
+    per_id = _per_id(result)
+    assert sorted(per_id) == sorted(planned), result
     for task_id in planned:
+        _assert_required(per_id[task_id], task_id)
         assert (await stack.read(task_id))['status'] == 'deferred'
 
 

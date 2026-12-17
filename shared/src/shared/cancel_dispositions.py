@@ -938,11 +938,10 @@ def reason_for_disposition(entry: CancelDispositionEntryVariant) -> CancelReason
 def stamp_reason(
     reason: CancelReason, *, stamped_at: datetime, stamped_by: str | None
 ) -> CancelReasonRecord:
+    """The reason's own fields, stamped. A record passed in is restamped: its old stamp is
+    not among CancelReason's fields, so only the new one is carried."""
     return CancelReasonRecord(
-        kind=reason.kind,
-        target=reason.target,
-        note=reason.note,
-        legacy_keys=reason.legacy_keys,
+        **reason.model_dump(include=set(CancelReason.model_fields)),
         stamped_at=stamped_at,
         stamped_by=stamped_by,
     )

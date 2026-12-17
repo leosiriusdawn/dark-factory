@@ -623,7 +623,7 @@ _AUTO_EVAL_FLIP_FAILED_NOTE = 'auto-eval redo cancelled: its deferred -> pending
 _AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE = 'auto-eval redo superseded by a newer redo'
 
 
-def _auto_eval_supersede_reason(new_task_id: str) -> dict[str, Any]:
+def _auto_eval_supersede_cancel_args(new_task_id: str) -> dict[str, Any]:
     """The cancel arguments naming the new redo as each prior redo's superseder; a
     non-decimal id cannot be a superseded_by entry, so it is recorded as moot instead."""
     if new_task_id.isdecimal():
@@ -11931,7 +11931,7 @@ class Harness:
         cancellable_redo_ids = await self._filter_cancellable_redos(
             prior_redo_ids,
         )
-        supersede_reason = _auto_eval_supersede_reason(str(new_task_id))
+        supersede_args = _auto_eval_supersede_cancel_args(str(new_task_id))
         for stale_id in cancellable_redo_ids:
             try:
                 await self.scheduler.dispatch_tool(
@@ -11940,7 +11940,7 @@ class Harness:
                         'project_root': str(self.config.project_root),
                         'id': stale_id,
                         'status': 'cancelled',
-                        **supersede_reason,
+                        **supersede_args,
                     },
                     timeout=15,
                 )
