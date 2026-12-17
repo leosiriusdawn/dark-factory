@@ -36,6 +36,7 @@ from orchestrator.verify_cache.defect_filing import (
 )
 from orchestrator.verify_cache.definition_graph import GraphBuildError
 from orchestrator.verify_cache.graph_parts import PartStoreError
+from orchestrator.verify_cache.keyed_pairs import report_directory
 from orchestrator.verify_cache.merge_verified_trees import (
     EventsUnreadable,
     MergeVerifies,
@@ -61,6 +62,10 @@ from orchestrator.verify_cache.stage1.capstone_anchor import (
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableBuilder,
     DefectsTableRow,
+)
+from orchestrator.verify_cache.stage1.flagged_seconds import (
+    FLAGGED_SECONDS_DIRNAME,
+    FlaggedSecondsMemo,
 )
 from orchestrator.verify_cache.stage1.flags_table import (
     FlagsTableRow,
@@ -274,7 +279,8 @@ def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
         defects.add(module)
         gaps.add(module)
 
-    read = read_store(inputs.store, each_module, budget=inputs.budget)
+    memo = FlaggedSecondsMemo(report_directory(inputs.main_checkout) / FLAGGED_SECONDS_DIRNAME)
+    read = read_store(inputs.store, each_module, memo=memo, budget=inputs.budget)
     if not isinstance(read, ReadPasses):
         return read, Tables()
     return read, Tables(

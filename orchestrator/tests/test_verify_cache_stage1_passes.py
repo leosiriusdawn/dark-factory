@@ -20,6 +20,7 @@ from _stage1_report_fixtures import (
     budget_spent_after,
     fixture_phase,
     header,
+    memo_beside,
     observed_load,
     observed_pass,
     observed_test,
@@ -71,18 +72,13 @@ def store(tmp_path: Path) -> ObservationStore:
 
 @pytest.fixture
 def memo(store: ObservationStore) -> FlaggedSecondsMemo:
-    return _memo_beside(store)
-
-
-def _memo_beside(store: ObservationStore) -> FlaggedSecondsMemo:
-    """The flagged-seconds memo every read of *store* here keeps, beside it, at tmp_path / 'memo'."""
-    return FlaggedSecondsMemo(store.root.parent / 'memo')
+    return memo_beside(store)
 
 
 def _read(store: ObservationStore) -> tuple[ReadPasses, list[ModuleObservations]]:
     """The store's read, and the tables pass's modules in the order read_store delivered them."""
     delivered: list[ModuleObservations] = []
-    read = read_store(store, delivered.append, memo=_memo_beside(store), budget=RunBudget.unbounded())
+    read = read_store(store, delivered.append, memo=memo_beside(store), budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses), read
     return read, delivered
 
@@ -116,12 +112,12 @@ def _as_format_1(path: Path) -> None:
 
 class TestNoProducer:
     def test_a_store_whose_root_does_not_exist_has_no_producer(self, store: ObservationStore) -> None:
-        assert read_store(store, _drop, memo=_memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()
+        assert read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()
 
     def test_a_store_holding_only_an_audit_pass_has_no_producer(self, store: ObservationStore) -> None:
         audit_pass(store)
         store.new_run_directory(STARTED)
-        assert read_store(store, _drop, memo=_memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()
+        assert read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()
 
 
 class TestReadFailure:
@@ -136,7 +132,7 @@ class TestReadFailure:
     def test_a_malformed_pass_record_names_its_file(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
         (run_dir / 'pass.json').write_text('{"format": 2}')
-        failure = read_store(store, _drop, memo=_memo_beside(store), budget=RunBudget.unbounded())
+        failure = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(failure, ReadFailure)
         assert any(str(run_dir / 'pass.json') in reason for reason in failure.reasons)
 
@@ -144,7 +140,7 @@ class TestReadFailure:
         run_dir = observed_pass(store, _one_test_pass())
         path = _alpha_file(run_dir)
         _as_format_1(path)
-        failure = read_store(store, _drop, memo=_memo_beside(store), budget=RunBudget.unbounded())
+        failure = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason and 'format 1' in reason for reason in failure.reasons)
 
@@ -153,7 +149,7 @@ class TestReadFailure:
         path = _alpha_file(run_dir)
         with path.open('a') as stream:
             stream.write('not json\n')
-        failure = read_store(store, _drop, memo=_memo_beside(store), budget=RunBudget.unbounded())
+        failure = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason for reason in failure.reasons)
 
@@ -250,7 +246,7 @@ class TestStreaming:
             earlier.extend(weakref.ref(observed) for observed in module.files)
 
         monkeypatch.setattr(ModuleObservations, 'of', staticmethod(watched_of))
-        assert isinstance(read_store(store, each_module, memo=_memo_beside(store), budget=RunBudget.unbounded()), ReadPasses)
+        assert isinstance(read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded()), ReadPasses)
         assert released_when_read == [True, True]
 
     def test_an_error_the_consumer_raises_propagates_as_itself_not_as_a_read_failure(
@@ -262,7 +258,7 @@ class TestStreaming:
             raise PermissionError(f'the consumer of {module.module} failed')
 
         with pytest.raises(PermissionError, match='the consumer of alpha failed'):
-            read_store(store, each_module, memo=_memo_beside(store), budget=RunBudget.unbounded())
+            read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded())
 
     def test_a_flagged_test_of_the_tables_pass_takes_its_seconds_without_a_second_read(
         self, store: ObservationStore,
@@ -277,7 +273,7 @@ class TestStreaming:
             if module.module == 'alpha':
                 _alpha_file(run_dir).write_text('not json\n')
 
-        read = read_store(store, each_module, memo=_memo_beside(store), budget=RunBudget.unbounded())
+        read = read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(read, ReadPasses), read
         assert read.flagged_seconds == {ref: 3.0}
         assert read.unknown_seconds == ()
@@ -491,7 +487,7 @@ class TestBudget:
         run_dir = observed_pass(store, _one_test_pass())
         budget = budget_spent_after(0)
         delivered: list[ModuleObservations] = []
-        failure = read_store(store, delivered.append, memo=_memo_beside(store), budget=budget)
+        failure = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
         assert isinstance(failure, ReadFailure), failure
         assert delivered == []
         [reason] = failure.reasons
@@ -505,7 +501,7 @@ class TestBudget:
         run_dir = observed_pass(store, _one_test_pass())
         budget = budget_spent_after(1)
         delivered: list[ModuleObservations] = []
-        failure = read_store(store, delivered.append, memo=_memo_beside(store), budget=budget)
+        failure = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
         assert isinstance(failure, ReadFailure), failure
         assert [module.module for module in delivered] == ['alpha']
         [reason] = failure.reasons
@@ -523,7 +519,7 @@ class TestBudget:
         tables_modules = len(tables.observations)
         budget = budget_spent_after(tables_modules)
         delivered: list[ModuleObservations] = []
-        read = read_store(store, delivered.append, memo=_memo_beside(store), budget=budget)
+        read = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
         assert isinstance(read, ReadPasses), read
         assert len(delivered) == tables_modules
         assert ref not in read.flagged_seconds

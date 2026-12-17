@@ -32,7 +32,7 @@ from _stage1_figures_fixtures import (
     plain_pass_at,
     write_merge_verifies,
 )
-from _stage1_report_fixtures import PassSpec, observed_load, observed_test, path_access
+from _stage1_report_fixtures import PassSpec, memo_beside, observed_load, observed_test, path_access
 from df_access_classes import Row
 from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
 
@@ -533,7 +533,9 @@ def test_one_module_is_resident_at_a_time(tmp_path: Path, monkeypatch: pytest.Mo
 class TestMeasureFigures:
     def test_the_figures_carry_the_keying_runs_progress(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
-        read = read_store(two.scene.store, lambda module: None, budget=RunBudget.unbounded())
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits(units=2)), read)
@@ -1039,7 +1041,9 @@ class TestFigureStates:
         scene = Scene.create(tmp_path)
         h0 = scene.repo.commit_on_main(_SEED, 'seed')
         observed_pass_at(scene.store, _spec(TEST_T, F, incomplete=True), h0, T0)
-        read = read_store(scene.store, lambda module: None, budget=RunBudget.unbounded())
+        read = read_store(
+            scene.store, lambda module: None, memo=memo_beside(scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(scene, _limits()), read)
@@ -1050,7 +1054,9 @@ class TestFigureStates:
     def test_without_a_runs_db_only_the_merge_verify_figure_is_unproduced(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
         two.scene.runs_db.unlink()
-        read = read_store(two.scene.store, lambda module: None, budget=RunBudget.unbounded())
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits()), read)
@@ -1062,7 +1068,9 @@ class TestFigureStates:
     def test_an_unreadable_runs_db_leaves_the_merge_verify_figure_unreadable_naming_it(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
         two.scene.runs_db.write_bytes(b'this is not a database' * 100)
-        read = read_store(two.scene.store, lambda module: None, budget=RunBudget.unbounded())
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits()), read)
@@ -1073,7 +1081,9 @@ class TestFigureStates:
 
     def test_a_keyed_store_measures_every_figure_from_its_records(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
-        read = read_store(two.scene.store, lambda module: None, budget=RunBudget.unbounded())
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits()), read)
@@ -1093,7 +1103,9 @@ _NOT_FIGURES = (KEYING_HEADING, LIMITS_HEADING)
 
 
 def _figures(scene: Scene, limits: KeyingLimits | None = None) -> Figures:
-    read = read_store(scene.store, lambda module: None, budget=RunBudget.unbounded())
+    read = read_store(
+        scene.store, lambda module: None, memo=memo_beside(scene.store), budget=RunBudget.unbounded(),
+    )
     assert isinstance(read, ReadPasses), read
     return measure_figures(_inputs(scene, limits or _limits()), read)
 

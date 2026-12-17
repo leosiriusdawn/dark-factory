@@ -55,6 +55,7 @@ from orchestrator.verify_cache.observation_store import (
     observation_dir,
 )
 from orchestrator.verify_cache.run_budget import RunBudget
+from orchestrator.verify_cache.stage1.flagged_seconds import FlaggedSecondsMemo
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 
 STARTED = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
@@ -239,3 +240,8 @@ def budget_spent_after(checks: int) -> RunBudget:
         return BUDGET_DEADLINE - timedelta(seconds=1) if next(readings) < checks else BUDGET_DEADLINE
 
     return RunBudget(BUDGET_DEADLINE, clock)
+
+
+def memo_beside(store: ObservationStore) -> FlaggedSecondsMemo:
+    """The flagged-seconds memo a test's read of *store* keeps, in the directory ``memo`` beside the store's root."""
+    return FlaggedSecondsMemo(store.root.parent / 'memo')

@@ -40,6 +40,7 @@ from _stage1_report_fixtures import (
     child,
     child_read,
     commit_home_switch_guard,
+    memo_beside,
     observed_load,
     observed_pass,
     observed_test,
@@ -948,7 +949,9 @@ class TestRunRecord:
             PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
         )
         inputs = _inputs(layout, 'http://127.0.0.1:1')
-        read = read_store(layout.store, lambda module: None, budget=RunBudget.unbounded())
+        read = read_store(
+            layout.store, lambda module: None, memo=memo_beside(layout.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
         figures = await asyncio.to_thread(
             measure_figures,
@@ -1015,7 +1018,7 @@ class TestRunRecord:
         incomplete = observed_pass(
             layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE})),
         )
-        summary = ReadSummary.of(read_store(layout.store, lambda module: None, budget=RunBudget.unbounded()))
+        summary = ReadSummary.of(read_store(layout.store, lambda module: None, memo=memo_beside(layout.store), budget=RunBudget.unbounded()))
         assert summary.tables_pass is None
         assert summary.to_json() == {
             'passes': [{'directory': str(incomplete), 'head': HEAD, 'started_at': STARTED.isoformat(), 'usable': False}],

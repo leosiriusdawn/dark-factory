@@ -13,6 +13,7 @@ from _stage1_report_fixtures import (
     child_read,
     connection,
     fixture_phase,
+    memo_beside,
     observed_load,
     observed_pass,
     observed_test,
@@ -87,7 +88,7 @@ def _table_of(
 ) -> tuple[DefectsTableRow, ...]:
     observed_pass(store, PassSpec(observations=observations))
     builder = DefectsTableBuilder(tree=tree, home=home, main_checkout=main_checkout or tree)
-    read = read_store(store, builder.add, budget=RunBudget.unbounded())
+    read = read_store(store, builder.add, memo=memo_beside(store), budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses)
     return builder.rows(read.tables_seconds)
 

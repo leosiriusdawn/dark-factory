@@ -12,6 +12,7 @@ from _stage1_report_fixtures import (
     child_access,
     child_read,
     header,
+    memo_beside,
     observed_pass,
     observed_test,
     path_access,
@@ -65,7 +66,7 @@ def _table_of(store: ObservationStore, observations: Mapping[str, Sequence[Recor
 
 def _rows(store: ObservationStore) -> tuple[GapsTableRow, ...]:
     builder = GapsTableBuilder()
-    read = read_store(store, builder.add, budget=RunBudget.unbounded())
+    read = read_store(store, builder.add, memo=memo_beside(store), budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses)
     return builder.rows(read.tables_seconds)
 
