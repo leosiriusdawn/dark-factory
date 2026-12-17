@@ -1,4 +1,4 @@
-"""Bounded wait barriers that replace fixed sleeps in tests.
+"""Wait barriers that replace fixed sleeps in tests, bounded unless a caller opts out.
 
 Three asyncio barrier primitives -- poll_until (liveness), poll_until_stable
 (settle) and retry_until_observed (observation) -- plus poll_until_sync,
@@ -26,8 +26,10 @@ from typing import Any, Protocol
 # background work is done" sites — fragile under host CPU oversubscription,
 # since the hardcoded window may elapse before the background
 # drainer/worker/watchdog is even scheduled — into a bounded poll on the same
-# post-condition. A genuinely stuck background task still surfaces as a clear
-# AssertionError once the (generous) deadline passes.
+# post-condition. With a numeric timeout, a genuinely stuck background task
+# still surfaces as a clear AssertionError once the (generous) deadline
+# passes. timeout=None (task 14311) sets no deadline: a stuck task then
+# surfaces only as the per-test pytest-timeout.
 # ---------------------------------------------------------------------------
 
 async def poll_until(
@@ -59,15 +61,18 @@ async def poll_until(
             reachable, and the per-test pytest-timeout is then the hang floor.
         interval: Seconds to sleep between polls. Defaults to 0.02s.
         message: Custom AssertionError message on timeout. When None, a
-            default message naming *timeout* is used.
+            default message naming *timeout* is used. When *timeout* is None
+            nothing is ever raised, so it then serves only as a label for
+            the reader.
 
     Returns:
         The predicate's truthy result, returned verbatim (not coerced to
         ``True``) so callers can chain on it (e.g. a stats dict).
 
     Raises:
-        AssertionError: *predicate* never became truthy within *timeout*
-            seconds — signals a genuinely-stuck background task, the same
+        AssertionError: only when *timeout* is a number, and *predicate*
+            never became truthy within that many seconds. It signals a
+            genuinely-stuck background task, the same
             failure class the fixed-sleep asserts this helper replaces used
             to (accidentally) surface.
     """

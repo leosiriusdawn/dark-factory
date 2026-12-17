@@ -146,7 +146,7 @@ class TestExhaustedCreditsOnTheDurablePath:
     async def test_restored_credits_drain_the_parked_writes_and_resolve_the_page(
         self, mock_config, build_memory_service, tmp_path,
     ):
-        """The frozen queue clock holds the parked rows still until the test moves it past their re-probe horizon."""
+        """The frozen queue clock holds the parked rows still until the test moves it to their re-probe horizon."""
         clock = FakeClock(_QUEUE_CLOCK_START)
         async with _running_service(
             mock_config, build_memory_service, tmp_path, queue_clock=clock,
