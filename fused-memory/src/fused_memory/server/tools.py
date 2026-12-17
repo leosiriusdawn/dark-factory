@@ -11869,9 +11869,11 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Update an existing task.
 
-        Prefer structured fields (``title``, ``description``, ``details``,
-        ``priority``, ``status``, ``dependencies``) — agents already have
-        the full context needed to set them directly. Each non-None field
+        Set the structured fields (``title``, ``description``, ``details``,
+        ``priority``, ``dependencies``) and ``metadata``.  Status is not
+        writable here: a non-None ``status`` is refused with
+        ``error == 'status_via_update_task'`` and nothing is written; change
+        status with ``set_task_status``. Each non-None field
         overwrites the corresponding column; only ``details``/``prompt``
         can APPEND, and only when ``append=True``. ``title``,
         ``description`` and ``priority`` are REPLACE-ONLY, so combining any
@@ -11880,9 +11882,9 @@ def create_mcp_server(
         them, ``get_task`` first, concatenate locally, and send back the
         COMPLETE new value with ``append`` omitted.
 
-        ``prompt`` is legacy: it routes through the LLM-driven Taskmaster
-        path which can drift on re-rewrite. It will be removed once the
-        sqlite cutover is complete.
+        ``prompt`` is a deprecated alias of ``details``: when ``details`` is
+        omitted, its text is written to the details column, replacing it or,
+        with ``append=True``, appended to it.
 
         The ``metadata.delivered_checks`` entries a write introduces or changes
         pass the delivered_check polarity gate first, except on a done or
@@ -11995,18 +11997,14 @@ def create_mcp_server(
             priority: REPLACE-ONLY. New priority (e.g. "high"/"medium"/"low").
                 Passing it together with ``append=True`` is REJECTED — see
                 ``append`` above.
-            status: New status (e.g. "pending"/"in-progress"/"done")
+            status: Not accepted.  Any non-None value is refused
+                (``status_via_update_task``); use ``set_task_status``.
             dependencies: Replacement list of dependency task ids (top-level only).
                 Each entry must exist (one already stored is exempt), must
                 not be the task itself, and must not close a local cycle (the
                 same ``DependencyCycle`` refusal as ``add_dependency``).
-            agent_id: Which agent is writing (optional, auto-derived from MCP
-                context). Resolved here for uniform caller-identity attribution
-                across the task write path (task 2175/rho1b); status= writes
-                are rejected by the SqliteTaskBackend write-authority floor
-                (task C1), surfaced through the interceptor as a rejection
-                dict (task C2), so there is no transition to forward it to
-                on the interceptor.
+            agent_id: Which agent is writing (optional, derived from the MCP
+                context); used for write policy and attribution.
             client_op_id: Optional client-supplied idempotency key (task 2712).
                 A retry with the same key applies once and returns the recorded
                 outcome. Omit for today's behavior.
