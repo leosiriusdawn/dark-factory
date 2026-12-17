@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -855,6 +856,14 @@ async def _write_attempt_row(
         logger.warning('Failed to save invocation cost', exc_info=True)
 
 
+async def _mark_attempt_returned(cost_store: CostStore, invocation_id: str, attempt: int) -> None:
+    """Mark a written attempt as its call's returned one; a store failure is logged, never raised."""
+    try:
+        await cost_store.mark_attempt_returned(invocation_id=invocation_id, attempt=attempt)
+    except Exception:
+        logger.warning('Failed to mark the returned invocation attempt', exc_info=True)
+
+
 async def invoke_with_cap_retry(
     usage_gate: UsageGate | None,
     label: str,
@@ -1043,8 +1052,11 @@ async def invoke_with_cap_retry(
     own row via ``save_invocation()`` only, written when its Step is decided
     and before any wait.  The rows of one call share one ``invocation_id``,
     number their ``attempt`` from 1, and only the attempt whose result is
-    returned carries ``returned=True``; a call that ends by raising or by a
-    declined retry has no returned row (shared/src/shared/invocation_attempts.py).  Account events belong to the gate, which
+    returned carries ``returned=True``: when the caller's prompt builder
+    declines a retry, the last attempt, whose result is returned, is marked
+    returned then; a call that ends by raising has no returned row
+    (shared/src/shared/invocation_attempts.py).  An attempt whose gate
+    handler raises still gets its row before the exception leaves.  Account events belong to the gate, which
     writes them to its own cost store, so give the gate the same store
     (``shared/src/shared/usage_gate.py::UsageGate._write_cost_event``).
 
@@ -1291,10 +1303,44 @@ async def invoke_with_cap_retry(
             ):
                 cap_hit_resume_session_ids.append(cap_rearmed_session_id)
                 cap_rearmed_session_id = None
-            decision = (
-                _ungated_decision(result, backend) if slot is None
-                else slot.observe(result)
+            # This attempt's row writer: only capped_reason and returned are
+            # left to the outcome.
+            write_row = functools.partial(
+                _write_attempt_row,
+                result=result,
+                invocation_id=invocation_id,
+                attempt=dispatches,
+                account_name=account_name,
+                started_at=started_at,
+                completed_at=completed_at,
+                resumed=last_resumed,
+                sysprompt_sha=last_sysprompt_sha,
+                run_id=run_id,
+                task_id=task_id,
+                project_id=project_id,
+                model=model,
+                role=role,
             )
+            try:
+                decision = (
+                    _ungated_decision(result, backend) if slot is None
+                    else slot.observe(result)
+                )
+            except BaseException:
+                # A gate handler raised: the attempt was still dispatched and
+                # billed, so its row is written before the exception leaves.
+                if cost_store:
+                    await write_row(
+                        cost_store,
+                        capped_reason=classify_cap_kill(
+                            result,
+                            budget_usd=invoke_kwargs.get('max_budget_usd'),
+                            max_turns=invoke_kwargs.get('max_turns'),
+                            backend=backend,
+                        ),
+                        returned=False,
+                    )
+                raise
 
         now = clock.monotonic()
         facts = AttemptFacts(
@@ -1312,28 +1358,15 @@ async def invoke_with_cap_retry(
         # This attempt's row is written NOW, before any wait, so a
         # capped attempt's spend is in the store during its cooldown.
         if cost_store:
-            await _write_attempt_row(
+            await write_row(
                 cost_store,
-                result=result,
                 capped_reason=_capped_reason(
                     decision, result,
                     budget_usd=invoke_kwargs.get('max_budget_usd'),
                     max_turns=invoke_kwargs.get('max_turns'),
                     backend=backend,
                 ),
-                invocation_id=invocation_id,
-                attempt=dispatches,
                 returned=isinstance(step, Return),
-                account_name=account_name,
-                started_at=started_at,
-                completed_at=completed_at,
-                resumed=last_resumed,
-                sysprompt_sha=last_sysprompt_sha,
-                run_id=run_id,
-                task_id=task_id,
-                project_id=project_id,
-                model=model,
-                role=role,
             )
 
         if isinstance(step, Return):
@@ -1424,6 +1457,10 @@ async def invoke_with_cap_retry(
     if retry_aborted:
         result.retry_aborted = True
         result.success = False
+        # The caller gets the last attempt's result after all: its row,
+        # written returned=False when the retry was decided, is the returned one.
+        if cost_store:
+            await _mark_attempt_returned(cost_store, invocation_id, dispatches)
 
     result.account_name = account_name
     result.resume_fallbacks = resume_fallbacks

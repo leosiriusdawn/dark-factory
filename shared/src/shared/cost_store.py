@@ -419,6 +419,18 @@ class CostStore(AsyncSqliteBase):
             ),
         )
 
+    async def mark_attempt_returned(self, *, invocation_id: str, attempt: int) -> None:
+        """Mark an already-written attempt of *invocation_id* as the returned one.
+
+        For a call whose last attempt was written ``returned=False``, because a
+        retry was decided, and whose retry was then declined: the caller gets
+        that attempt's result after all.  A missing row is left missing.
+        """
+        await self._execute(
+            'UPDATE invocations SET returned = 1 WHERE invocation_id = ? AND attempt = ?',
+            (invocation_id, attempt),
+        )
+
     # -- public read API ------------------------------------------------------
 
     async def cost_totals_in_window(
