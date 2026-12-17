@@ -31,13 +31,14 @@ from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
 from fused_memory.middleware.followup_hold import (
     PromotionDeferral,
     register_promotion_guard,
     unregister_promotion_guard,
 )
-from fused_memory.models.reconciliation import EventType, ReconciliationEvent
+from fused_memory.models.reconciliation import LEDGER_EVENT_TYPES, EventType, ReconciliationEvent
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_queue import EventQueue
@@ -777,15 +778,30 @@ async def _file_released(stack: Stack) -> tuple[list[str], str]:
     return held, await _holder(stack)
 
 
+def _record_enqueued(stack: Stack, monkeypatch: pytest.MonkeyPatch) -> list[ReconciliationEvent]:
+    """Every event journaled through the stack's queue from now on, in order."""
+    queue = _queue(stack)
+    enqueue = queue.enqueue
+    enqueued: list[ReconciliationEvent] = []
+
+    async def recording(event: ReconciliationEvent) -> bool:
+        enqueued.append(event)
+        return await enqueue(event)
+
+    monkeypatch.setattr(queue, 'enqueue', recording)
+    return enqueued
+
+
 @pytest.mark.asyncio
 async def test_a_release_journals_its_promotions_outside_the_queue_and_the_backlog(
-    tmp_path: Path, curator_creates: list[PreparedCandidate],
+    tmp_path: Path, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with built_stack(tmp_path, queued=True) as stack:
         held, holder = await _file_released(stack)
         project_id = resolve_project_id(stack.root)
         policy = BacklogPolicy(stack.event_buffer, _queue(stack), orchestrator_detector=_no_orchestrator)
         backlog_before, depth_before = await policy.current_backlog(project_id), _queue_depth(stack)
+        enqueued = _record_enqueued(stack, monkeypatch)
 
         _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
 
@@ -795,8 +811,10 @@ async def test_a_release_journals_its_promotions_outside_the_queue_and_the_backl
         assert sorted(
             event.payload['task_id'] for event in recorded if event.type == EventType.followup_promoted
         ) == sorted(held)
-        assert _queue_depth(stack) - depth_before < _RELEASED
-        assert await policy.current_backlog(project_id) - backlog_before < _RELEASED
+        assert [event.type for event in enqueued if event.type in LEDGER_EVENT_TYPES] == []
+        assert {str(event.payload.get('task_id')) for event in enqueued} == {holder}, enqueued
+        assert _queue_depth(stack) - depth_before == len(enqueued)
+        assert await policy.current_backlog(project_id) - backlog_before == len(enqueued)
         bounded = BacklogPolicy(
             stack.event_buffer, _queue(stack), orchestrator_detector=_no_orchestrator,
             hard_limit=backlog_before + _RELEASED - 1,
@@ -828,3 +846,47 @@ async def test_a_release_whose_buffer_write_fails_journals_each_event_through_th
             record.levelno == logging.WARNING and 'through the queue' in record.getMessage()
             for record in caplog.records
         ), caplog.text
+
+
+async def _held_behind_a_released_holder(stack: Stack) -> tuple[str, str]:
+    """A task still held behind a cancelled holder (a guard deferred it), and that holder's id."""
+    upstream = await _file_held(stack, 'The cache key ignores the tenant')
+    first_holder = await _holder(stack)
+    guard = _deferring(upstream)
+    register_promotion_guard(guard)
+    try:
+        _ok(await stack.call('set_task_status', id=first_holder, status='cancelled', release_holder=True))
+    finally:
+        unregister_promotion_guard(guard)
+    await _assert_held(stack, upstream)
+    return upstream, first_holder
+
+
+@pytest.mark.asyncio
+async def test_a_release_whose_second_level_fails_still_journals_the_first_levels_promotions(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream, first_holder = await _held_behind_a_released_holder(stack)
+    dependent = await _file_held(stack, 'The tenant leaks into the log')
+    [holder] = [task_id for task_id in await stack.holder_ids() if task_id != first_holder]
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=upstream))
+    await _assert_held(stack, upstream)
+    await _assert_held(stack, dependent)
+
+    drop = stack.backend.drop_edges_with_metadata
+
+    async def refusing_upstream(
+        project_root: str, drops: Sequence[EdgeDrop], *, tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        if int(upstream) in [edge.task_id for edge in drops]:
+            raise RuntimeError('task table locked')
+        return await drop(project_root, drops, tag=tag)
+
+    monkeypatch.setattr(stack.backend, 'drop_edges_with_metadata', refusing_upstream)
+    answer = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
+
+    _ok(answer)
+    assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'task table locked'}]
+    await _assert_promoted(stack, dependent, by='human', ref='release_holder')
+    await _assert_held(stack, upstream)
+    assert await _promoted_events(stack) == [{'task_id': dependent, 'by': 'human', 'ref': 'release_holder'}]
