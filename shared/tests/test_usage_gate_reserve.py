@@ -409,6 +409,7 @@ class TestAttachCostStore:
                     'next_reset': NEXT_RESET.isoformat(),
                     'release_at': RELEASE_AT.isoformat(),
                     'admit_tiers': {'default': ['critical', 'high']},
+                    'admit_background_roles': [],
                 },
             )
         ]

@@ -417,7 +417,8 @@ class TestAdmittedReconciliation:
             await buffer_events(harness, 3)
             assert (await harness.buffer.should_trigger('test-project'))[0]
 
-            await run_project_loop_for_ticks(harness, 3)
+            with patch('fused_memory.reconciliation.harness._sleep', yield_once):
+                await drive_one_project_loop_cycle(harness)
 
             runs = await harness.journal.get_recent_runs('test-project')
             assert_the_reserve_still_protects(gate)
