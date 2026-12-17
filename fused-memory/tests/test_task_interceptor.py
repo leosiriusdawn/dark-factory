@@ -7092,23 +7092,24 @@ async def test_submit_task_persists_ticket_and_returns_id(
 
 
 # ---------------------------------------------------------------------------
-# step-57: start() flushes prior pending tickets
+# step-57: start() re-parks prior pending tickets for replay (task 3264)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_start_flushes_prior_pending_tickets(
+async def test_start_reparks_prior_pending_tickets_for_replay(
     taskmaster,
     reconciler,
     event_buffer,
     tmp_path,
 ):
-    """interceptor.start() flushes tickets left pending by a previous run.
+    """interceptor.start() re-parks tickets left pending by a previous run.
 
     Scenario: a previous server run submitted a ticket but crashed before
     resolving it.  On restart, a fresh TaskInterceptor with the same
-    tickets.db calls start(), which marks the orphaned pending ticket as
-    failed with reason='server_restart'.
+    tickets.db calls start(), which re-parks the orphaned pending ticket
+    ``awaiting_curation``, due now, with reason 'curation-replay: server_restart',
+    for the ticket janitor's drain to replay.
     """
     from fused_memory.middleware.ticket_store import TicketStore
 
@@ -7132,15 +7133,12 @@ async def test_start_flushes_prior_pending_tickets(
     try:
         await ti.start()
 
-        # The orphaned ticket must now be failed with reason='server_restart'.
         row_after = await fresh_store.get(orphan_id)
         assert row_after is not None, 'Ticket row should still exist after start()'
-        assert row_after['status'] == 'failed', (
-            f'Expected status=failed after start(), got {row_after["status"]!r}'
-        )
-        assert row_after.get('reason') == 'server_restart', (
-            f'Expected reason=server_restart, got {row_after.get("reason")!r}'
-        )
+        assert (
+            row_after['status'], row_after['reason'], row_after['next_attempt_at'],
+            row_after['resolved_at'], row_after['orphan_replays'],
+        ) == ('awaiting_curation', 'curation-replay: server_restart', None, None, 1), row_after
     finally:
         await ti.close()
 

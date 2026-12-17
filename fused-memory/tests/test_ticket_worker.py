@@ -3047,12 +3047,13 @@ async def test_janitor_reap_wakes_blocked_resolve_ticket_promptly(
     interceptor_with_store, ticket_store, tmp_path,
 ):
     """End-to-end regression: a blocked resolve_ticket caller is woken
-    promptly (well under the 30s timeout) when the TicketJanitor reaps the
-    ticket for a dead worker, returning failed/worker_dead instead of timing out.
+    promptly (well under the 30s timeout) when the TicketJanitor re-parks the
+    ticket of a dead worker for replay, answering it open as
+    awaiting_curation/'curation-replay: worker_dead' instead of timing out.
 
     Exercises the full signal path:
       janitor.tick() → _signal_ticket_event → resolve_ticket event.wait() wakes
-                                                → re-reads terminal failed/worker_dead row
+                                                → re-reads the re-parked row
     """
     # 1) Set up the orchestrator layout so the janitor can route escalations.
     handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
@@ -3108,11 +3109,10 @@ async def test_janitor_reap_wakes_blocked_resolve_ticket_promptly(
     finally:
         handle.close()
 
-    # Assertions: correct terminal status and prompt wake (not the 30s timeout).
-    assert result['status'] == 'failed', f'Expected failed, got: {result}'
-    assert result.get('reason') == 'worker_dead', (
-        f'Expected reason=worker_dead, got: {result.get("reason")!r}'
-    )
+    # Assertions: the open parked answer and prompt wake (not the 30s timeout).
+    assert result == {
+        'status': 'awaiting_curation', 'ticket': ticket_id, 'reason': 'curation-replay: worker_dead',
+    }, result
     # The outer asyncio.wait_for(resolve_task, timeout=5.0) at step 7 above
     # is already the real hang guard (it would have raised TimeoutError
     # instead of returning here). Widen this redundant inner bound to match
