@@ -794,3 +794,85 @@ def test_a_runs_db_with_no_outcome_event_reads_the_table_not_written(tmp_path, c
 
     assert series['state'] == NOT_WRITTEN
     assert series['figures'] is None
+
+
+# --- the curator-fold series (γ, δ) ------------------------------------------------------------
+
+FOLD_ROWS: list[Mapping[str, object] | str] = [
+    # Legacy rows, written before the item fields existed: excluded everywhere.
+    _audit_row(INSIDE, before=None),
+    _audit_row(INSIDE, before=None, refused_reason='target_not_pending'),
+    # Another project's rows: excluded.
+    _audit_row(INSIDE, project_id='other', before=1, after=5),
+    _audit_row(INSIDE, project_id='other', batch_internal=True, action='drop', before=1, after=1),
+    # This project, in the window.
+    _audit_row(INSIDE, before=1, after=3),
+    _audit_row(INSIDE, before=2, after=3),
+    _audit_row(INSIDE, before=2, after=2, refused_reason='target_not_pending'),
+    _audit_row(INSIDE, batch_internal=True, before=1, after=2),
+    _audit_row(INSIDE, batch_internal=True, before=0, after=1),
+    _audit_row(INSIDE, batch_internal=True, action='drop', before=2, after=2),
+    # This project, before --since: excluded from the window's figures.
+    _audit_row(BEFORE, before=1, after=4),
+    # Undecodable lines: not JSON, not an object, and an object with no ts.
+    'not json{',
+    '[1, 2]',
+    json.dumps({'project_id': 'proj', 'items_before': []}),
+]
+
+
+def test_the_fold_series_count_combines_refusals_and_within_batch_folds_in_the_window(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)])
+    audit = _write_audit(tmp_path / 'combine_audit.jsonl', FOLD_ROWS)
+
+    series = _project(_report(capsys, [root], audit), root)['series']
+
+    assert series['combines']['state'] == MEASURED
+    assert series['combines']['figures'] == {
+        'applied_combines': 4,
+        'refused_combines': 1,
+        'items_folded': 5,
+        'undecodable_lines': 3,
+    }
+    assert series['batch_folds']['state'] == MEASURED
+    assert series['batch_folds']['figures'] == {'within_batch_combines': 2, 'within_batch_drops': 1}
+
+
+def test_folds_only_before_the_window_are_a_measured_zero(tmp_path, capsys):
+    root = _every_producer_wrote_before_the_window(tmp_path)
+    audit = _write_audit(tmp_path / 'combine_audit.jsonl', [
+        _audit_row(BEFORE),
+        _audit_row(BEFORE, batch_internal=True),
+    ])
+
+    series = _project(_report(capsys, [root], audit), root)['series']
+
+    assert series['combines']['figures'] == {
+        'applied_combines': 0, 'refused_combines': 0, 'items_folded': 0, 'undecodable_lines': 0,
+    }
+    assert series['batch_folds']['figures'] == {'within_batch_combines': 0, 'within_batch_drops': 0}
+
+
+def test_an_absent_combine_audit_reads_both_fold_series_not_written(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)])
+
+    series = _project(_report(capsys, [root], tmp_path / 'absent' / 'combine_audit.jsonl'), root)['series']
+
+    assert series['combines']['state'] == NOT_WRITTEN
+    assert series['batch_folds']['state'] == NOT_WRITTEN
+    assert not (tmp_path / 'absent').exists()
+
+
+def test_item_fields_with_no_batch_internal_row_read_within_batch_not_written(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)])
+    audit = _write_audit(tmp_path / 'combine_audit.jsonl', [
+        _audit_row(INSIDE, before=None),
+        _audit_row(INSIDE, before=1, after=2),
+        _audit_row(INSIDE, project_id='other', batch_internal=True),
+    ])
+
+    series = _project(_report(capsys, [root], audit), root)['series']
+
+    assert series['combines']['state'] == MEASURED
+    assert series['combines']['figures']['applied_combines'] == 1
+    assert series['batch_folds']['state'] == NOT_WRITTEN
