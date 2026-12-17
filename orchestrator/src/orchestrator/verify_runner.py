@@ -1152,6 +1152,8 @@ class LocalRunner:
                 junit_reports=scoped.junit_reports,
                 run_key=scoped.run_key,
                 build_cache=scoped.build_cache,
+                # The scoped commands did run, so their C4 records stand (task 10459).
+                command_resources=scoped.command_resources,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):

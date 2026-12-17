@@ -9502,7 +9502,8 @@ async def run_verification(
             worktree, config, verify_env=verify_env, timeout=timeout,
         )
 
-    test_runs: list[CheckRun] = []
+    # Every check this call ran: each retry's three legs and the env-recovery rerun.
+    ran: list[CheckRun] = []
     retries = 0
     while True:
         # attempt_id is the persistence ID handed in by the caller (or None for
@@ -9545,7 +9546,7 @@ async def run_verification(
                 await _run_or_skip_timed(type_cmd, label=LegSlot.TYPE, current_attempt=current_attempt_id),
             ])
 
-        test_runs.append(attempt.test)
+        ran.extend(attempt.checks)
         if attempt.passed or not attempt.pure_timeout_failure or retries >= max_retries:
             break
 
@@ -9601,7 +9602,7 @@ async def run_verification(
         new_test = await _run_or_skip_timed(
             recovered_test_cmd, label=LegSlot.TEST, current_attempt=current_attempt_id,
         )
-        test_runs.append(new_test)
+        ran.append(new_test)
 
         # Only the test leg was re-run, so lint/type are carried over; the same
         # VerifyAttempt properties the loop above read recompute timed_out, so
@@ -9827,6 +9828,7 @@ async def run_verification(
         else None
     )
 
+    test_runs = [check for check in ran if check.label == LegSlot.TEST]
     result = VerifyResult(
         passed=attempt.passed,
         test_output=attempt.test.output,
@@ -9851,6 +9853,7 @@ async def run_verification(
         ),
         incomplete_causes=_incomplete_causes(attempt, leg_categories),
         admission_legs=tuple(run.admission for run in test_runs if run.admission is not None) or None,
+        command_resources=tuple(record for check in ran for record in check.command_resources()),
         units=tuple(
             verify_evidence.module_leg_unit(
                 module_prefix, check.label, check.rc, failure=_unit_failure(check, leg_categories),
@@ -9995,6 +9998,14 @@ def _module_build_cache(runs: Iterable[CheckRun], *, expect_canon: bool) -> Buil
     return None if folded is None else replace(folded, expect_canon=expect_canon)
 
 
+def _aggregate_command_resources(results: list[VerifyResult]) -> tuple[CommandResources, ...] | None:
+    """Every child's C4 records in result order; None when no child recorded any."""
+    recorded = [r.command_resources for r in results if r.command_resources is not None]
+    if not recorded:
+        return None
+    return tuple(record for records in recorded for record in records)
+
+
 def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
     """Merge per-subproject VerifyResults into one."""
     if len(results) == 1:
@@ -10127,6 +10138,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         incomplete_causes=_aggregate_incomplete_causes(results),
         test_leg_failed=any(r.test_leg_failed for r in results),
         admission_legs=tuple(leg for r in results for leg in (r.admission_legs or ())) or None,
+        command_resources=_aggregate_command_resources(results),
         attempt_summaries=tuple(s for r in results for s in (r.attempt_summaries or ())) or None,
         units=_aggregate_units(results),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
