@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from _build_cache_fakes import facts
 
 from orchestrator.build_cache_facts import (
     BuildCacheFacts,
@@ -39,29 +40,6 @@ WIRE_KEYS = {
 
 def sample_record() -> dict[str, object]:
     return json.loads(FIXTURE.read_text())
-
-
-def facts(
-    mode: BuildMode = BuildMode.CANON,
-    reason: CacheReason = CacheReason.NONE,
-    backend: CacheBackend = CacheBackend.SHARED,
-    policy: CachePolicy = CachePolicy.SHARED,
-    *,
-    expect_canon: bool = False,
-    hits: int = 0,
-    misses: int = 0,
-    write_errors: int = 0,
-    uncached_machine_flags: int = 0,
-    detached_server: int = 0,
-    wall_secs: float = 0.0,
-    cpu_secs: float = 0.0,
-) -> BuildCacheFacts:
-    return BuildCacheFacts(
-        mode=mode, backend=backend, policy=policy, reason=reason, hits=hits, misses=misses,
-        write_errors=write_errors, uncached_machine_flags=uncached_machine_flags,
-        detached_server=detached_server, wall_secs=wall_secs, cpu_secs=cpu_secs,
-        expect_canon=expect_canon,
-    )
 
 
 class TestFromEvent:

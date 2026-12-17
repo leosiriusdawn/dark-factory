@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
 from _drift_probes import ReplayProbe, UncalledProbe
 from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
@@ -35,21 +36,9 @@ from _verify_cache_fixtures import (
     put_pytest_on_path,
 )
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
-from shared.project_layout import verify_logs_dir
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.build_cache_facts import (
-    BuildCacheFacts,
-    BuildMode,
-    CacheBackend,
-    CachePolicy,
-    CacheReason,
-)
-from orchestrator.build_cache_observer import (
-    OBSERVATIONS_FILENAME,
-    BuildCacheObserver,
-    bound_process_observer,
-)
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
@@ -69,6 +58,7 @@ from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
     RemoteRunner,
+    RunnerUnavailable,
     SshHealthProbe,
     UnscopedTypecheckSpec,
     VerifyCommand,
@@ -4444,14 +4434,9 @@ class TestRemoteRunnerRefCleanup:
 
 
 # ---------------------------------------------------------------------------
-# δ step-11: VerifyRunnerPool prefers remote runner over local
+# Task 10786 (PRD canonical-build-path C10): VerifyRunnerPool.dispatch reports
+# each merge verify's build_cache facts to the process observer
 # ---------------------------------------------------------------------------
-
-
-_POOL_BUILD_CACHE = BuildCacheFacts(
-    mode=BuildMode.CANON, backend=CacheBackend.SHARED, policy=CachePolicy.SHARED, reason=CacheReason.NONE,
-    hits=5, misses=1, write_errors=0, uncached_machine_flags=0, detached_server=0, wall_secs=2.0, cpu_secs=3.0,
-)
 
 
 @pytest.mark.asyncio
@@ -4467,38 +4452,31 @@ class TestVerifyRunnerPoolObservesBuildCache:
         fake.run_merge_verify = AsyncMock(return_value=result, side_effect=raises)
         return fake
 
-    @staticmethod
-    def _rows(root: Path) -> list[dict[str, Any]]:
-        path = verify_logs_dir(root) / OBSERVATIONS_FILENAME
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-
     async def _dispatch(self, tmp_path: Path, runners: list[Any]) -> list[dict[str, Any]]:
-        from orchestrator.verify_runner import VerifyRunnerPool
         with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
             await VerifyRunnerPool(runners, task_id='T').dispatch('sha-merge', _make_spec())
-        return self._rows(tmp_path / 'obs')
+        return observation_rows(tmp_path / 'obs')
 
     async def test_a_local_merge_verify_is_observed_on_this_host(self, tmp_path: Path) -> None:
         rows = await self._dispatch(
-            tmp_path, [self._runner('local', result=_make_pass_result(build_cache=_POOL_BUILD_CACHE))],
+            tmp_path, [self._runner('local', result=_make_pass_result(build_cache=SHARED_OK))],
         )
 
         [row] = rows
         assert (row['host'], row['role'], row['task_id'], row['merge_commit']) == ('ws', 'merge', 'T', 'sha-merge')
-        assert row['build_cache'] == _POOL_BUILD_CACHE.to_wire()
+        assert row['build_cache'] == SHARED_OK.to_wire()
 
     async def test_a_remote_merge_verify_is_observed_on_its_runner(self, tmp_path: Path) -> None:
         rows = await self._dispatch(tmp_path, [
             self._runner('local', result=_make_pass_result()),
-            self._runner('laptop', result=_make_pass_result(build_cache=_POOL_BUILD_CACHE)),
+            self._runner('laptop', result=_make_pass_result(build_cache=SHARED_OK)),
         ])
 
         assert [row['host'] for row in rows] == ['laptop']
 
     async def test_the_local_fallback_is_observed_on_this_host(self, tmp_path: Path) -> None:
-        from orchestrator.verify_runner import RunnerUnavailable
         rows = await self._dispatch(tmp_path, [
-            self._runner('local', result=_make_pass_result(build_cache=_POOL_BUILD_CACHE)),
+            self._runner('local', result=_make_pass_result(build_cache=SHARED_OK)),
             self._runner('laptop', raises=RunnerUnavailable('host down')),
         ])
 
@@ -4506,6 +4484,11 @@ class TestVerifyRunnerPoolObservesBuildCache:
 
     async def test_a_result_without_facts_writes_no_row(self, tmp_path: Path) -> None:
         assert await self._dispatch(tmp_path, [self._runner('local', result=_make_pass_result())]) == []
+
+
+# ---------------------------------------------------------------------------
+# δ step-11: VerifyRunnerPool prefers remote runner over local
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio

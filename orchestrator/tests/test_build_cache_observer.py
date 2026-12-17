@@ -7,17 +7,16 @@ call sites reach it through.
 from __future__ import annotations
 
 import collections.abc
-import json
 import logging
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _build_cache_fakes import FALLBACK, SHARED_OK, facts, observation_rows, observations_path
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.project_layout import verify_logs_dir
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator.build_cache_facts import (
@@ -29,7 +28,6 @@ from orchestrator.build_cache_facts import (
 )
 from orchestrator.build_cache_observer import (
     DEGRADED_SENTINEL_PREFIX,
-    OBSERVATIONS_FILENAME,
     BuildCacheObserver,
     VerifyOrigin,
     bind_process_observer,
@@ -46,18 +44,6 @@ LAPTOP_SENTINEL = f'{DEGRADED_SENTINEL_PREFIX}laptop'
 ROLE = 'orchestrator-build-cache-monitor'
 
 
-def facts(
-    mode: BuildMode, reason: CacheReason, backend: CacheBackend, policy: CachePolicy = CachePolicy.SHARED,
-    *, expect_canon: bool = False,
-) -> BuildCacheFacts:
-    return BuildCacheFacts(
-        mode=mode, backend=backend, policy=policy, reason=reason, hits=10, misses=2, write_errors=0,
-        uncached_machine_flags=0, detached_server=0, wall_secs=1.5, cpu_secs=4.0, expect_canon=expect_canon,
-    )
-
-
-SHARED_OK = facts(BuildMode.CANON, CacheReason.NONE, CacheBackend.SHARED)
-FALLBACK = facts(BuildMode.CANON, CacheReason.STORE_UNREACHABLE, CacheBackend.LOCAL_FALLBACK)
 REAL_PATH = facts(BuildMode.REAL_PATH, CacheReason.NONE, CacheBackend.NONE)
 REAL_PATH_EXPECTED = facts(BuildMode.REAL_PATH, CacheReason.NONE, CacheBackend.NONE, expect_canon=True)
 READ_ONLY = facts(BuildMode.CANON, CacheReason.READ_ONLY_SERVER, CacheBackend.SHARED)
@@ -90,14 +76,6 @@ def observer(tmp_path: Path, queue: EscalationQueue) -> BuildCacheObserver:
     return built
 
 
-def observations(root: Path) -> Path:
-    return verify_logs_dir(root) / OBSERVATIONS_FILENAME
-
-
-def rows(root: Path) -> list[dict[str, object]]:
-    return [json.loads(line) for line in observations(root).read_text().splitlines()]
-
-
 def pending(queue: EscalationQueue, sentinel: str = LAPTOP_SENTINEL) -> list[Escalation]:
     return queue.get_by_task(sentinel, status='pending')
 
@@ -115,14 +93,14 @@ class TestRows:
     ) -> None:
         await observe_all(observer, None, None)
 
-        assert not observations(tmp_path).exists()
+        assert not observations_path(tmp_path).exists()
         assert queue.get_pending() == []
 
     @pytest.mark.asyncio
     async def test_a_task_observation_writes_one_row(self, tmp_path: Path, observer: BuildCacheObserver) -> None:
         await observer.observe(SHARED_OK, LAPTOP_TASK)
 
-        [row] = rows(tmp_path)
+        [row] = observation_rows(tmp_path)
         assert set(row) == {'time', 'host', 'role', 'task_id', 'build_cache'}
         stamp = datetime.fromisoformat(str(row['time']))
         assert stamp.tzinfo is not None
@@ -140,7 +118,7 @@ class TestRows:
 
         await observer.observe(SHARED_OK, origin)
 
-        [row] = rows(tmp_path)
+        [row] = observation_rows(tmp_path)
         assert row['role'] == 'merge'
         assert row['merge_commit'] == 'abc123'
         assert row['task_id'] == '7'
@@ -149,21 +127,21 @@ class TestRows:
     async def test_no_host_is_the_observing_host(self, tmp_path: Path, observer: BuildCacheObserver) -> None:
         await observer.observe(SHARED_OK, task_on(None))
 
-        [row] = rows(tmp_path)
+        [row] = observation_rows(tmp_path)
         assert row['host'] == 'ws'
 
     @pytest.mark.asyncio
     async def test_rows_append_in_order(self, tmp_path: Path, observer: BuildCacheObserver) -> None:
         await observe_all(observer, SHARED_OK, FALLBACK)
 
-        assert [row['build_cache'] for row in rows(tmp_path)] == [SHARED_OK.to_wire(), FALLBACK.to_wire()]
+        assert [row['build_cache'] for row in observation_rows(tmp_path)] == [SHARED_OK.to_wire(), FALLBACK.to_wire()]
 
     @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_the_in_service_check_reads_the_rows(self, tmp_path: Path, observer: BuildCacheObserver) -> None:
         def check() -> int:
             return run_on_own_time(
-                [sys.executable, str(IN_SERVICE_CHECK), '--observations', str(observations(tmp_path)),
+                [sys.executable, str(IN_SERVICE_CHECK), '--observations', str(observations_path(tmp_path)),
                  '--host', 'laptop', '--since', (NOW - timedelta(hours=1)).isoformat(), '--min-runs', '2'],
                 budget=_IN_SERVICE_CHECK_OWN_TIME_BUDGET_SECS,
             ).returncode
@@ -262,7 +240,7 @@ class TestAlarm:
 async def test_an_unwritable_log_still_feeds_the_alarm(
     tmp_path: Path, observer: BuildCacheObserver, queue: EscalationQueue, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    observations(tmp_path).mkdir(parents=True)
+    observations_path(tmp_path).mkdir(parents=True)
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.build_cache_observer'):
         await observe_all(observer, FALLBACK, FALLBACK)
@@ -276,7 +254,7 @@ class TestProcessSink:
     async def test_nothing_bound_writes_nothing(self, tmp_path: Path) -> None:
         await observe_verify(SHARED_OK, LAPTOP_TASK)
 
-        assert not observations(tmp_path).exists()
+        assert not observations_path(tmp_path).exists()
 
     @pytest.mark.asyncio
     async def test_a_bound_observer_is_reached_and_unbound_after_the_block(self, tmp_path: Path) -> None:
@@ -286,7 +264,7 @@ class TestProcessSink:
             await observe_verify(SHARED_OK, LAPTOP_TASK)
         await observe_verify(SHARED_OK, LAPTOP_TASK)
 
-        assert len(rows(tmp_path)) == 1
+        assert len(observation_rows(tmp_path)) == 1
 
     @pytest.mark.asyncio
     async def test_the_block_restores_the_previous_binding(self, tmp_path: Path) -> None:
@@ -298,8 +276,8 @@ class TestProcessSink:
             await observe_verify(SHARED_OK, LAPTOP_TASK)
         await observe_verify(SHARED_OK, LAPTOP_TASK)
 
-        assert len(rows(tmp_path / 'inner')) == 1
-        assert len(rows(tmp_path / 'outer')) == 1
+        assert len(observation_rows(tmp_path / 'inner')) == 1
+        assert len(observation_rows(tmp_path / 'outer')) == 1
 
     @pytest.mark.asyncio
     async def test_unbind_clears_a_binding(self, tmp_path: Path) -> None:
@@ -308,4 +286,4 @@ class TestProcessSink:
 
         await observe_verify(SHARED_OK, LAPTOP_TASK)
 
-        assert not observations(tmp_path).exists()
+        assert not observations_path(tmp_path).exists()

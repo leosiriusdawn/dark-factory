@@ -10,25 +10,16 @@ observer both verify call sites reach through
 from __future__ import annotations
 
 import collections.abc
-import json
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _build_cache_fakes import FALLBACK, observation_rows
 from _escalation_server_capture import create_server_kwargs
 from escalation.queue import EscalationQueue
-from shared.project_layout import verify_logs_dir
 
-from orchestrator.build_cache_facts import (
-    BuildCacheFacts,
-    BuildMode,
-    CacheBackend,
-    CachePolicy,
-    CacheReason,
-)
 from orchestrator.build_cache_observer import (
     DEGRADED_SENTINEL_PREFIX,
-    OBSERVATIONS_FILENAME,
     VerifyOrigin,
     observe_verify,
     unbind_process_observer,
@@ -38,11 +29,6 @@ from orchestrator.harness import Harness
 
 pytestmark = pytest.mark.medium
 
-FALLBACK = BuildCacheFacts(
-    mode=BuildMode.CANON, backend=CacheBackend.LOCAL_FALLBACK, policy=CachePolicy.SHARED,
-    reason=CacheReason.STORE_UNREACHABLE, hits=0, misses=40, write_errors=0, uncached_machine_flags=0,
-    detached_server=0, wall_secs=30.0, cpu_secs=120.0,
-)
 LAPTOP_TASK = VerifyOrigin(host='laptop', role='task', task_id='7', merge_commit=None)
 
 
@@ -81,5 +67,4 @@ async def test_a_verify_observed_after_startup_reaches_the_harness_queue_and_log
 
     pending = EscalationQueue(queue_dir).get_by_task(f'{DEGRADED_SENTINEL_PREFIX}laptop', status='pending')
     assert [(e.level, e.category) for e in pending] == [(1, 'infra_issue')]
-    rows = (verify_logs_dir(tmp_path) / OBSERVATIONS_FILENAME).read_text().splitlines()
-    assert [(row['host'], row['task_id']) for row in map(json.loads, rows)] == [('laptop', '7')] * 2
+    assert [(row['host'], row['task_id']) for row in observation_rows(tmp_path)] == [('laptop', '7')] * 2

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
@@ -42,21 +43,10 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
-from shared.project_layout import verify_logs_dir, verify_outcomes_db
+from shared.project_layout import verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
-from orchestrator.build_cache_facts import (
-    BuildCacheFacts,
-    BuildMode,
-    CacheBackend,
-    CachePolicy,
-    CacheReason,
-)
-from orchestrator.build_cache_observer import (
-    OBSERVATIONS_FILENAME,
-    BuildCacheObserver,
-    bound_process_observer,
-)
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import (
     GitConfig,
@@ -2149,21 +2139,8 @@ class TestRemotePriorityPick:
 # ---------------------------------------------------------------------------
 
 
-_BUILD_CACHE = BuildCacheFacts(
-    mode=BuildMode.CANON, backend=CacheBackend.SHARED, policy=CachePolicy.SHARED, reason=CacheReason.NONE,
-    hits=5, misses=1, write_errors=0, uncached_machine_flags=0, detached_server=0, wall_secs=2.0, cpu_secs=3.0,
-)
-
-
 def _with_build_cache(result: VerifyResult) -> VerifyResult:
-    return dataclasses.replace(result, build_cache=_BUILD_CACHE)
-
-
-def _observation_rows(root: Path) -> list[dict[str, Any]]:
-    path = verify_logs_dir(root) / OBSERVATIONS_FILENAME
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    return dataclasses.replace(result, build_cache=SHARED_OK)
 
 
 @pytest.mark.asyncio
@@ -2175,9 +2152,9 @@ class TestBuildCacheObservations:
         with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
             await h.call()
 
-        [row] = _observation_rows(tmp_path / 'obs')
+        [row] = observation_rows(tmp_path / 'obs')
         assert (row['host'], row['role'], row['task_id']) == ('ws', 'task', '7')
-        assert row['build_cache'] == _BUILD_CACHE.to_wire()
+        assert row['build_cache'] == SHARED_OK.to_wire()
 
     async def test_a_remote_verdict_is_observed_on_its_runner(self, tmp_path: Path) -> None:
         transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
@@ -2187,8 +2164,8 @@ class TestBuildCacheObservations:
             result = await h.call()
 
         assert h.local.calls == []
-        assert result.build_cache == _BUILD_CACHE
-        [row] = _observation_rows(tmp_path / 'obs')
+        assert result.build_cache == SHARED_OK
+        [row] = observation_rows(tmp_path / 'obs')
         assert (row['host'], row['role'], row['task_id']) == ('laptop', 'task', '7')
 
     async def test_a_cross_check_observes_the_remote_then_the_local_run(self, tmp_path: Path) -> None:
@@ -2201,7 +2178,7 @@ class TestBuildCacheObservations:
             await h.call()
 
         assert h.only_sidecar()['reason'] == 'cross_check'
-        assert [row['host'] for row in _observation_rows(tmp_path / 'obs')] == ['laptop', 'ws']
+        assert [row['host'] for row in observation_rows(tmp_path / 'obs')] == ['laptop', 'ws']
 
     async def test_a_verdict_without_facts_writes_no_row(self, tmp_path: Path) -> None:
         h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
@@ -2209,4 +2186,4 @@ class TestBuildCacheObservations:
         with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
             await h.call()
 
-        assert _observation_rows(tmp_path / 'obs') == []
+        assert observation_rows(tmp_path / 'obs') == []
