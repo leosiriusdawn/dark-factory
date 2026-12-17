@@ -49,6 +49,7 @@ import pytest
 import yaml
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.roles import RoleName
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
@@ -405,7 +406,7 @@ class TestInvokeForwardsEachRolesAbsoluteCap:
         self, git_repo, git_ops, task_assignment,
     ):
         config = OrchestratorConfig(
-            **_base_config_kwargs(git_repo), invocation_timeout_by_role={'leaf_owner': 9876.0},
+            **_base_config_kwargs(git_repo), invocation_timeout_by_role={RoleName.LEAF_OWNER: 9876.0},
         )
 
         call_kwargs, _workflow = await _invoke_probe(

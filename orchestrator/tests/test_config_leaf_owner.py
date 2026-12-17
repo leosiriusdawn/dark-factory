@@ -6,9 +6,11 @@ conftest.py edit would widen the merge-time verify to the whole owning package.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
-from shared.roles import DISPATCHABLE_ROLES
+from shared.roles import DISPATCHABLE_ROLES, RoleName
 
 from orchestrator.config import (
     RELOADABLE_FIELDS,
@@ -33,6 +35,12 @@ _SENTINEL_ROLE_DEFAULTS = RoleDefaults(
 )
 
 
+def _with_caps(caps: dict[str, Any]) -> OrchestratorConfig:
+    """A config whose ``invocation_timeout_by_role`` is *caps*, keyed by plain strings as YAML spells it."""
+    raw: dict[str, Any] = {'invocation_timeout_by_role': caps}
+    return OrchestratorConfig(**raw)
+
+
 class TestRoleSubmodelDefaults:
     def test_each_role_submodel_carries_the_leaf_owner_default(self):
         assert ModelsConfig().leaf_owner == 'opus'
@@ -53,15 +61,31 @@ class TestAbsoluteCap:
         config = OrchestratorConfig()
         assert config.absolute_cap_secs(role_name) == config.invocation_timeout
 
-    def test_an_empty_override_table_gives_invocation_timeout_to_leaf_owner_too(self):
-        config = OrchestratorConfig(invocation_timeout_by_role={})
-        assert config.absolute_cap_secs('leaf_owner') == config.invocation_timeout
+    def test_a_configured_mapping_naming_other_roles_keeps_the_leaf_owner_default(self):
+        config = _with_caps({'architect': 3600.0})
+
+        assert config.absolute_cap_secs('architect') == 3600.0
+        assert config.absolute_cap_secs('leaf_owner') == 14400.0
+
+    def test_an_empty_mapping_keeps_the_leaf_owner_default(self):
+        assert _with_caps({}).absolute_cap_secs('leaf_owner') == 14400.0
+
+    def test_restating_leaf_owner_overrides_its_default(self):
+        config = _with_caps({'leaf_owner': 7200.0})
+
+        assert config.absolute_cap_secs('leaf_owner') == 7200.0
+
+    def test_the_keys_parse_into_role_names(self):
+        config = _with_caps({'architect': 3600.0})
+
+        assert set(config.invocation_timeout_by_role) == {RoleName.ARCHITECT, RoleName.LEAF_OWNER}
+        assert all(isinstance(key, RoleName) for key in config.invocation_timeout_by_role)
 
 
 class TestAbsoluteCapValidation:
     def test_an_unknown_role_key_is_refused_naming_it_and_the_dispatchable_roles(self):
         with pytest.raises(ValidationError) as excinfo:
-            OrchestratorConfig(invocation_timeout_by_role={'leaf_ownr': 1.0})
+            _with_caps({'leaf_ownr': 1.0})
         message = str(excinfo.value)
         assert 'leaf_ownr' in message
         for role in DISPATCHABLE_ROLES:
@@ -70,7 +94,7 @@ class TestAbsoluteCapValidation:
     @pytest.mark.parametrize('value', [0.0, -5.0])
     def test_a_non_positive_cap_is_refused_naming_the_value(self, value):
         with pytest.raises(ValidationError) as excinfo:
-            OrchestratorConfig(invocation_timeout_by_role={'leaf_owner': value})
+            _with_caps({'leaf_owner': value})
         assert str(value) in str(excinfo.value)
 
 

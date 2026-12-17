@@ -14,6 +14,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 from pydantic import ValidationError
+from shared.roles import RoleName
 
 from orchestrator.cli import main
 from orchestrator.config import (
@@ -130,7 +131,7 @@ class TestStuckLimitCoversProduction:
         config = OrchestratorConfig()
 
         assert production_work_limit_secs(config) == 14400.0
-        assert config.invocation_timeout_by_role['leaf_owner'] == 14400.0
+        assert config.invocation_timeout_by_role[RoleName.LEAF_OWNER] == 14400.0
 
     @pytest.mark.parametrize(
         'overrides, bound_by, limit',

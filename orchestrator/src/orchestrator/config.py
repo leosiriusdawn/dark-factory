@@ -44,7 +44,7 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
-from shared.roles import DISPATCHABLE_ROLES, UnknownRole, config_role
+from shared.roles import DISPATCHABLE_ROLES, RoleName, UnknownRole, config_role
 from shared.secret_env import redact_secret_env_values
 from shared.task_claimant import (
     CLAIMANT_LIVENESS,
@@ -4542,6 +4542,13 @@ class ShadowEvalConfig(BaseModel):
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
 
 
+# The code default of OrchestratorConfig.invocation_timeout_by_role, which a
+# configured mapping is merged over: the leaf owner's 4 h session (task 5372).
+DEFAULT_INVOCATION_TIMEOUT_BY_ROLE: Mapping[RoleName, float] = MappingProxyType({
+    RoleName.LEAF_OWNER: 14400.0,
+})
+
+
 def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
     """Each limit production applies to one task's work, in seconds, by config path.
 
@@ -6517,13 +6524,16 @@ class OrchestratorConfig(BaseSettings):
     # was repurposed as the absolute cap. It is the DEFAULT absolute cap:
     # invocation_timeout_by_role overrides it per role (absolute_cap_secs).
     invocation_timeout: float = Field(default=7200.0)
-    invocation_timeout_by_role: dict[str, float] = Field(
-        default_factory=lambda: {'leaf_owner': 14400.0},
+    invocation_timeout_by_role: dict[RoleName, float] = Field(
+        default_factory=lambda: dict(DEFAULT_INVOCATION_TIMEOUT_BY_ROLE),
         description=(
             'Per-role working-regime absolute cap (seconds), keyed by '
             'dispatchable role name; a role absent here gets '
-            'invocation_timeout. Read through absolute_cap_secs. The leaf '
-            'owner (task 5372) gets 4 h; its idle floor stays timeouts.leaf_owner.'
+            'invocation_timeout. Read through absolute_cap_secs. A configured '
+            'mapping is merged over the code default, which gives the leaf '
+            'owner (task 5372) 4 h, so naming other roles keeps that 4 h; '
+            'restate leaf_owner to change it. Its idle floor stays '
+            'timeouts.leaf_owner.'
         ),
     )
 
@@ -6963,18 +6973,27 @@ class OrchestratorConfig(BaseSettings):
     def _resolve_project_root(cls, v: Path) -> Path:
         return v.resolve()
 
+    @field_validator('invocation_timeout_by_role', mode='before')
+    @classmethod
+    def _refuse_a_non_dispatchable_role_key(cls, v: object) -> object:
+        """Name the bad key and every dispatchable role, before pydantic parses the keys into RoleName."""
+        if isinstance(v, Mapping):
+            allowed = tuple(sorted(role.value for role in DISPATCHABLE_ROLES))
+            for role_name in v:
+                if role_name not in allowed:
+                    raise UnknownRole(str(role_name), allowed=allowed)
+        return v
+
     @field_validator('invocation_timeout_by_role', mode='after')
     @classmethod
-    def _validate_invocation_timeout_by_role(cls, v: dict[str, float]) -> dict[str, float]:
-        allowed = tuple(sorted(role.value for role in DISPATCHABLE_ROLES))
-        for role_name, secs in v.items():
-            if role_name not in allowed:
-                raise UnknownRole(role_name, allowed=allowed)
+    def _merge_invocation_timeout_by_role(cls, v: dict[RoleName, float]) -> dict[RoleName, float]:
+        """Refuse a non-positive cap, then merge the configured caps over the code default."""
+        for role, secs in v.items():
             if secs <= 0:
                 raise ValueError(
-                    f'invocation_timeout_by_role.{role_name} must be positive; got {secs!r}'
+                    f'invocation_timeout_by_role.{role} must be positive; got {secs!r}'
                 )
-        return v
+        return {**DEFAULT_INVOCATION_TIMEOUT_BY_ROLE, **v}
 
     @field_validator('verify_runners', mode='after')
     @classmethod
@@ -7533,10 +7552,10 @@ class OrchestratorConfig(BaseSettings):
         reviewer variant reads ``reviewer``), else ``invocation_timeout``.
         """
         try:
-            key = config_role(role_name).value
+            role = config_role(role_name)
         except UnknownRole:
             return self.invocation_timeout
-        return self.invocation_timeout_by_role.get(key, self.invocation_timeout)
+        return self.invocation_timeout_by_role.get(role, self.invocation_timeout)
 
     def for_module(self, module_path: str) -> ModuleConfig | None:
         """Return the ModuleConfig whose registered prefix is the longest (deepest) match
