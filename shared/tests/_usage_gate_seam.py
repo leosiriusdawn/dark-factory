@@ -10,7 +10,8 @@ collecting it. Nothing here names a private attribute of the gate.
 - :func:`account` reads one account's :class:`AccountSnapshot` by name.
 - :class:`SleepRecorder` stands in for ``asyncio.sleep`` in the gate's probe
   loops, which take no clock: it records each wait, returns at once a given
-  number of times, then parks until ``gate.shutdown()`` cancels the loop.
+  number of times, then parks until ``gate.shutdown()`` cancels the loop or
+  the test releases it.
 - :class:`RecordingCostStore` is a cost store whose rows a test reads, and
   awaits, instead of patching the gate's event writer.
 - :func:`install_probe_cli`, :func:`pin_inert_probe_cli`,
@@ -98,8 +99,9 @@ class SleepRecorder:
     positive delay is appended to :attr:`slept`. The first *returns* of them
     call ``on_sleep(index)`` (when given; ``index`` counts from 0) and return
     after one real zero yield, as if the time had passed. The next one parks:
-    :attr:`parked` is set and the caller waits on an event nobody sets, until
-    ``gate.shutdown()`` cancels it (both gate loops return on a cancelled sleep).
+    :attr:`parked` is set and the caller waits until ``gate.shutdown()``
+    cancels it (both gate loops return on a cancelled sleep) or the test calls
+    :meth:`release`.
     """
 
     def __init__(
@@ -129,6 +131,15 @@ class SleepRecorder:
             self._parked_more.notify_all()
         await self._never.wait()
         return result
+
+    def release(self) -> None:
+        """Let every sleep parked so far return, as if its time had passed.
+
+        A later sleep follows the *returns* rule again (raise :attr:`returns`
+        to let more of them pass).
+        """
+        self._never.set()
+        self._never = asyncio.Event()
 
     async def wait_parked(self, count: int = 1) -> None:
         """Return once *count* sleeps have parked."""

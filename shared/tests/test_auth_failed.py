@@ -12,25 +12,34 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from collections import Counter
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
-from _usage_gate_seam import RecordingCostStore, account, pin_inert_probe_cli
-from _usage_gate_test_helpers import make_mock_cost_store
-from _usage_gate_test_helpers import spawn_fault as _spawn_fault
+from _usage_gate_seam import (
+    SERVED,
+    RecordingCostStore,
+    SleepRecorder,
+    TaskWatch,
+    account,
+    break_probe_cli,
+    cap_result,
+    capture_sighup,
+    install_env_recording_probe_cli,
+    install_probe_cli,
+    isolate_dotenv,
+    pin_inert_probe_cli,
+)
 
+from shared import usage_gate
 from shared.account_state import AccountLease, AccountPhase, AccountState, PoolFrozen
 from shared.cli_invoke import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import AuthFailed, classify_invocation
 from shared.testing import claim_probe, drive_to
-from shared.testing_fake_claude import install_fake_claude_cli
 from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, AccountVerdict, InvokeSlot, UsageGate
 
 pytestmark = pytest.mark.medium
@@ -59,18 +68,19 @@ def _make_gate(
     return gate
 
 
-def _stubbed_gate(account_names: list[str], **kwargs) -> UsageGate:
-    """A _make_gate gate whose probe is stubbed to succeed: the re-probe classes'
-    set-up, until they too move onto the public seam."""
-    gate = _make_gate(account_names, **kwargs)
-    gate._run_probe = AsyncMock(return_value=True)
-    return gate
+def reset_ahead(delta: timedelta) -> datetime:
+    """An aware, whole-minute instant at least *delta* from now: a reset a cap banner can carry."""
+    return (datetime.now(UTC) + delta).replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
 @pytest.fixture(autouse=True)
-def _inert_probe_cli(tmp_path, monkeypatch):
-    """Pin the probe's CLI at a fake with no answers, so no probe reaches the real claude."""
-    pin_inert_probe_cli(tmp_path, monkeypatch)
+def probe_cli(tmp_path, monkeypatch):
+    """Pin the probe's CLI at a fake with no answers, so a probe the gate starts
+    is not served and never reaches the real claude; and keep a re-probe or
+    SIGHUP from loading the checkout's .env. A test that scripts answers
+    installs its own fake over this one."""
+    isolate_dotenv(monkeypatch)
+    return pin_inert_probe_cli(tmp_path, monkeypatch)
 
 
 def _rejected(status: int = 401, body: str = 'access denied') -> AgentResult:
@@ -328,12 +338,6 @@ def _leasable_names(gate: UsageGate) -> list[str]:
     return seen
 
 
-async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
-    async with asyncio.timeout(timeout):
-        while not predicate():
-            await asyncio.sleep(0.01)
-
-
 class TestAuthFailedAccountNames:
     """``auth_failed_account_names`` lets a loop-less caller (the legibility
     trickle, task 5947) tell an all-auth-failed pool, which never clears on its
@@ -375,58 +379,68 @@ class TestAuthFailedAccountNames:
         assert gate.auth_failed_account_names == ('acct-2',)
 
 
+def _count_matching(caplog, needle: str) -> int:
+    return sum(1 for r in caplog.records if needle in r.getMessage())
+
+
+def _reprobe_loop(monkeypatch, returns: int) -> SleepRecorder:
+    """Stand in for the auth re-probe loop's waits: *returns* re-probes run, then it parks."""
+    recorder = SleepRecorder(returns=returns)
+    monkeypatch.setattr(asyncio, 'sleep', recorder)
+    return recorder
+
+
 @pytest.mark.asyncio
 class TestAuthReprobeReReadsEnv:
-    """Re-probe loop must call load_dotenv(override=True) and re-read
+    """The auth re-probe loop must call load_dotenv(override=True) and re-read
     os.environ so a refreshed .env picks up the new token."""
 
-    async def test_reprobe_updates_token_from_env(self):
-        env_var = 'TEST_AUTH_TOKEN_A'
-        with patch.dict(os.environ, {env_var: 'old-token'}):
-            config = UsageCapConfig(
-                accounts=[AccountConfig(name='a', oauth_token_env=env_var)],
-                wait_for_reset=False,
-                auth_reprobe_secs=0,
-            )
-            gate = UsageGate(config)
+    async def test_reprobe_updates_token_from_env(self, tmp_path, monkeypatch):
+        dotenv_calls: list[dict] = []
+        monkeypatch.setattr(
+            usage_gate, 'load_dotenv', lambda *args, **kwargs: dotenv_calls.append(kwargs),
+        )
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        _reprobe_loop(monkeypatch, returns=1)
+        store = RecordingCostStore()
+        gate = _make_gate(['a'], auth_reprobe_secs=1, cost_store=store)
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+            monkeypatch.setenv('TEST_AUTH_TOKEN_A', 'new-token')  # the refreshed .env
 
-        gate._run_probe = AsyncMock(return_value=True)
-        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
-        gate._accounts[0].auth_failed_at = datetime.now(UTC)
+            await store.wait_for('auth_resumed')
 
-        with (
-            patch('shared.usage_gate.load_dotenv') as mock_load,
-            patch.dict(os.environ, {env_var: 'new-token'}, clear=False),
-        ):
-            await gate._reprobe_account(gate._accounts[0])
+            assert dotenv_calls == [{'override': True}]
+            (run,) = fake.runs()
+            assert run.token == 'new-token'
+            # Probe succeeded → auth_failed cleared, and the account leases its new token
+            assert gate.auth_failed_account_names == ()
+            lease = gate.try_lease()
+            assert lease is not None and lease.token == 'new-token'
+        finally:
+            await gate.shutdown()
 
-        mock_load.assert_called_once()
-        # load_dotenv is called with override=True
-        call_kwargs = mock_load.call_args.kwargs
-        assert call_kwargs.get('override') is True
-        # Token refreshed from env
-        assert gate._accounts[0].token == 'new-token'
-        # Probe succeeded → auth_failed cleared
-        assert gate._accounts[0].auth_failed is False
+    async def test_reprobe_failure_keeps_auth_failed(self, monkeypatch, probe_cli):
+        """A re-probe that ran and was not served: still AUTH_FAILED, and the loop waits again."""
+        recorder = _reprobe_loop(monkeypatch, returns=1)
+        gate = _make_gate(['a'], auth_reprobe_secs=1)
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+            await recorder.wait_parked()
 
-    async def test_reprobe_failure_keeps_auth_failed(self):
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        gate._run_probe = AsyncMock(return_value=False)
-        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
-        gate._accounts[0].auth_failed_at = datetime.now(UTC)
-
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._reprobe_account(gate._accounts[0])
-
-        assert gate._accounts[0].auth_failed is True
+            assert len(probe_cli.recorded_argv()) == 1
+            assert gate.auth_failed_account_names == ('a',)
+            assert recorder.slept == [1, 1]
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
 class TestAuthReprobeSpawnFault:
     """The auth path must classify a spawn fault exactly as the resume path does.
 
-    Task 4512. `_reprobe_account` had the same blindness `_run_probe` did: on a
-    failed probe it logged "auth re-probe failed - staying auth_failed", a
+    Task 4512. The auth re-probe had the same blindness the resume probe did:
+    on a failed probe it logged "auth re-probe failed - staying auth_failed", a
     sentence that ASSERTS a probe ran and came back negative. With `claude`
     unresolvable no probe ran at all, so that line reported evidence about the
     token that had never been gathered — pointing an operator at credentials
@@ -435,27 +449,40 @@ class TestAuthReprobeSpawnFault:
     Both probe callers share one accounting surface on purpose: an operator
     debugging a fleet where some accounts are capped and others auth_failed
     should see ONE infrastructure fault, not two unrelated-looking symptoms.
+
+    Each re-probe here is one iteration of the gate's own auth re-probe loop
+    against a CLAUDE_BINARY that does not exist.
     """
 
-    async def test_spawn_fault_does_not_propagate_and_is_recorded(self, caplog):
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+    async def _faulting_reprobes(
+        self, tmp_path, monkeypatch, *, returns: int, cost_store=None,
+    ) -> tuple[UsageGate, SleepRecorder, str]:
+        binary = break_probe_cli(tmp_path, monkeypatch)
+        recorder = _reprobe_loop(monkeypatch, returns=returns)
+        gate = _make_gate(['a'], auth_reprobe_secs=1, cost_store=cost_store)
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+        return gate, recorder, binary
 
-        with (
-            caplog.at_level(logging.DEBUG, logger='shared.usage_gate'),
-            patch('shared.usage_gate.load_dotenv'),
-        ):
-            await gate._reprobe_account(acct)
+    async def test_spawn_fault_does_not_propagate_and_is_recorded(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """The loop carries on to its next wait, and the fault is counted and loud."""
+        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+            gate, recorder, binary = await self._faulting_reprobes(
+                tmp_path, monkeypatch, returns=1,
+            )
+            try:
+                await recorder.wait_parked()
+            finally:
+                await gate.shutdown()
 
-        assert acct.probe_spawn_failures == 1
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert recorder.slept == [1, 1]
+        assert _count_matching(caplog, 'probe could not be spawned (1 consecutive)') == 1
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, 'a spawn fault on the auth path must reach ERROR'
-        assert 'claude' in ' '.join(r.getMessage() for r in errors)
+        assert binary in ' '.join(errors)
 
-    async def test_spawn_fault_does_not_claim_the_probe_ran(self, caplog):
+    async def test_spawn_fault_does_not_claim_the_probe_ran(self, tmp_path, monkeypatch, caplog):
         """The misleading line must not be emitted — and the honest one must be.
 
         "auth re-probe failed - staying auth_failed" is a claim about the
@@ -464,38 +491,30 @@ class TestAuthReprobeSpawnFault:
 
         Deliberately a PAIR of assertions (task 4512 review). A negative
         substring check on log prose is unfalsifiable on its own: merely
-        REWORDING the line in `_reprobe_account` would satisfy it while the
-        behaviour went away. Pairing it with a positive assertion that the
-        ERROR-level spawn-fault record WAS emitted means a rewording turns
-        the pair red rather than silently green — one of the two substrings
-        has to survive.
+        REWORDING the line would satisfy it while the behaviour went away.
+        Pairing it with a positive assertion that the ERROR-level spawn-fault
+        record WAS emitted means a rewording turns the pair red rather than
+        silently green — one of the two substrings has to survive.
         """
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+            gate, recorder, _ = await self._faulting_reprobes(tmp_path, monkeypatch, returns=1)
+            try:
+                await recorder.wait_parked()
+            finally:
+                await gate.shutdown()
 
-        with (
-            caplog.at_level(logging.DEBUG, logger='shared.usage_gate'),
-            patch('shared.usage_gate.load_dotenv'),
-        ):
-            await gate._reprobe_account(acct)
-
-        assert not [
-            r for r in caplog.records if 'staying auth_failed' in r.getMessage()
-        ]
+        assert _count_matching(caplog, 'staying auth_failed') == 0
         spawn_errors = [
             r for r in caplog.records
             if r.levelno >= logging.ERROR and 'INFRASTRUCTURE FAULT' in r.getMessage()
+            and '(1 consecutive)' in r.getMessage()
         ]
         assert len(spawn_errors) == 1, (
             'the probe-ran claim is suppressed, but nothing took its place: '
             'the operator is now told less, not something truer'
         )
-        assert acct.probe_spawn_failures == 1
 
-    async def test_spawn_fault_is_not_read_as_recovery(self):
+    async def test_spawn_fault_is_not_read_as_recovery(self, tmp_path, monkeypatch):
         """No AUTH_FAILED -> AVAILABLE edge, no auth_resumed event.
 
         An account we could not VERIFY must not be treated as verified. This
@@ -503,161 +522,135 @@ class TestAuthReprobeSpawnFault:
         account is recoverable; unblocking it burns real invocations against
         the same broken host.
         """
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        store = RecordingCostStore()
+        gate, recorder, _ = await self._faulting_reprobes(
+            tmp_path, monkeypatch, returns=1, cost_store=store,
+        )
+        try:
+            await recorder.wait_parked()
+            await gate.flush_events()
 
-        with (
-            patch('shared.usage_gate.load_dotenv'),
-            patch.object(gate, '_fire_cost_event') as mock_fire,
-        ):
-            await gate._reprobe_account(acct)
+            assert gate.auth_failed_account_names == ('a',)
+            assert store.of_type('auth_resumed') == []
+        finally:
+            await gate.shutdown()
 
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        assert 'auth_resumed' not in [c[0][1] for c in mock_fire.call_args_list]
-
-    async def test_auth_reprobe_loops_broad_handler_never_sees_it(self, caplog):
-        """`_auth_reprobe_loop`'s `except Exception` must not be the catcher.
+    async def test_auth_reprobe_loops_broad_handler_never_sees_it(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """The loop's broad `except Exception` must not be the catcher.
 
         That handler logs a WARNING "auth re-probe raised" and retries, which
         would downgrade the one signal saying this is NOT an auth problem back
-        into generic noise. Catching in `_reprobe_account` is what keeps the
+        into generic noise. Catching inside the re-probe is what keeps the
         classification.
 
-        Pinned on STATE and LEVEL, not only on log prose (task 4512 review).
-        `probe_spawn_failures` advancing once per `_reprobe_account` call is
-        positive proof the INNER handler ran to completion on each iteration —
-        the broad handler catching instead would skip `_note_probe_spawn_failure`
-        entirely and leave the count behind. "No WARNING record at all" is the
-        level-based twin of the substring check, and unlike the substring it
-        survives any rewording of the loop's message.
+        Pinned on the COUNT and LEVEL, not only on log prose (task 4512
+        review). The gate's consecutive count advancing once per re-probe is
+        positive proof the INNER handler ran to completion on each iteration
+        — the broad handler catching instead would skip the fault's
+        accounting entirely. Two full iterations (not one) are what make "once
+        per call" an assertion about the per-call handler rather than about a
+        single increment. "No WARNING record at all" is the level-based twin
+        of the substring check, and unlike the substring it survives any
+        rewording of the loop's message.
         """
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        gate, recorder, _ = await self._faulting_reprobes(tmp_path, monkeypatch, returns=2)
         caplog.clear()  # the drive's own 401 WARNING; only the loop's records are under test
+        try:
+            with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+                await recorder.wait_parked()
+        finally:
+            await gate.shutdown()
 
-        original_sleep = asyncio.sleep
-        sleeps = 0
-
-        async def capture_sleep(duration: float) -> None:
-            # End the loop on the THIRD sleep, not the first: the loop returns
-            # as soon as its sleep is cancelled, so ending it on the first
-            # would return before _reprobe_account ever runs and make this
-            # test vacuously green. Two full iterations (not one) are what
-            # make "once per call" an assertion about the per-call handler
-            # rather than about a single increment.
-            nonlocal sleeps
-            sleeps += 1
-            await original_sleep(0)
-            if sleeps >= 3:
-                raise asyncio.CancelledError
-
-        with (
-            caplog.at_level(logging.DEBUG, logger='shared.usage_gate'),
-            patch('shared.usage_gate.load_dotenv'),
-            patch('asyncio.sleep', side_effect=capture_sleep),
-        ):
-            # The AUTH_FAILED edge started the re-probe loop; await that one.
-            assert acct.auth_reprobe_task is not None
-            await asyncio.wait_for(acct.auth_reprobe_task, timeout=5)
-
-        assert gate._run_probe.await_count == 2
-        assert acct.probe_spawn_failures == 2, (
-            'the inner handler in _reprobe_account must run on every '
-            'iteration; a count short of the call count means the loop-level '
-            "`except Exception` caught one and skipped the fault's accounting"
+        assert _count_matching(caplog, 'probe could not be spawned (1 consecutive)') == 1
+        assert _count_matching(caplog, 'probe could not be spawned (2 consecutive)') == 1, (
+            'the inner handler must run on every iteration; a count short of '
+            "the call count means the loop-level `except Exception` caught one "
+            "and skipped the fault's accounting"
         )
-        assert not [
-            r for r in caplog.records if r.levelno == logging.WARNING
-        ], (
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING], (
             'a spawn fault on the auth path must never be narrated at '
             'WARNING — that is the level the broad handler downgrades it to'
         )
-        assert not [
-            r for r in caplog.records if 'auth re-probe raised' in r.getMessage()
-        ]
+        assert _count_matching(caplog, 'auth re-probe raised') == 0
 
-    async def test_auth_path_latches_the_same_gate_level_fault(self):
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+    async def test_auth_path_latches_the_same_gate_level_fault(self, tmp_path, monkeypatch):
+        gate, recorder, _ = await self._faulting_reprobes(
+            tmp_path, monkeypatch, returns=_SPAWN_FAULT_THRESHOLD,
+        )
+        try:
+            await recorder.wait_parked()
 
-        with patch('shared.usage_gate.load_dotenv'):
-            for _ in range(_SPAWN_FAULT_THRESHOLD):
-                await gate._reprobe_account(acct)
-
-        assert gate.probe_infra_fault is not None
+            assert gate.probe_infra_fault is not None
+        finally:
+            await gate.shutdown()
 
     # --- CONTROL: a probe that RAN keeps every existing behaviour --------
 
-    async def test_probe_that_ran_and_failed_still_says_staying_auth_failed(self, caplog):
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(return_value=False)
+    async def test_probe_that_ran_and_failed_still_says_staying_auth_failed(
+        self, monkeypatch, caplog,
+    ):
+        recorder = _reprobe_loop(monkeypatch, returns=1)
+        gate = _make_gate(['a'], auth_reprobe_secs=1)
+        try:
+            with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+                await recorder.wait_parked()
 
-        with (
-            caplog.at_level(logging.DEBUG, logger='shared.usage_gate'),
-            patch('shared.usage_gate.load_dotenv'),
-        ):
-            await gate._reprobe_account(acct)
+            assert _count_matching(caplog, 'staying auth_failed') == 1
+            assert gate.auth_failed_account_names == ('a',)
+            assert gate.probe_infra_fault is None
+            assert _count_matching(caplog, 'consecutive)') == 0
+        finally:
+            await gate.shutdown()
 
-        assert [r for r in caplog.records if 'staying auth_failed' in r.getMessage()]
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        assert gate.probe_infra_fault is None
-        assert acct.probe_spawn_failures == 0
+    async def test_probe_that_ran_and_succeeded_still_resumes(self, tmp_path, monkeypatch):
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        _reprobe_loop(monkeypatch, returns=1)
+        store = RecordingCostStore()
+        gate = _make_gate(['a'], auth_reprobe_secs=1, cost_store=store)
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
 
-    async def test_probe_that_ran_and_succeeded_still_resumes(self):
-        gate = _stubbed_gate(['a'], auth_reprobe_secs=0)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        acct.auth_failed_at = datetime.now(UTC)
-        gate._cost_store = AsyncMock()
-        gate._run_probe = AsyncMock(return_value=True)
+            (row,) = await store.wait_for('auth_resumed')
 
-        with (
-            patch('shared.usage_gate.load_dotenv'),
-            patch.object(gate, '_fire_cost_event') as mock_fire,
-        ):
-            await gate._reprobe_account(acct)
-
-        assert acct.auth_failed is False
-        assert 'auth_resumed' in [c[0][1] for c in mock_fire.call_args_list]
+            assert row.account_name == 'a'
+            assert gate.auth_failed_account_names == ()
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
 class TestSighupTriggersReprobe:
     """SIGHUP handler reloads tokens and probes ALL accounts (not just auth_failed)."""
 
-    async def test_sighup_handler_reprobes_every_account(self):
-        gate = _stubbed_gate(['a', 'b'])
-        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
-        gate._accounts[0].auth_failed_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(return_value=True)
+    async def test_sighup_handler_reprobes_every_account(self, tmp_path, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED, SERVED])
+        _reprobe_loop(monkeypatch, returns=0)
+        gate = _make_gate(['a', 'b'])
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
 
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
+            await sighup(gate)
 
-        # Both accounts probed; auth_failed cleared on the failing one.
-        assert gate._run_probe.await_count == 2
-        assert gate._accounts[0].auth_failed is False
-        assert gate._accounts[1].auth_failed is False
+            # Both accounts probed; auth_failed cleared on the failing one.
+            assert sorted(run.token for run in fake.runs()) == ['fake-token-a', 'fake-token-b']
+            assert gate.auth_failed_account_names == ()
+            assert [snap.phase for snap in gate.account_snapshot()] == [AccountPhase.AVAILABLE] * 2
+        finally:
+            await gate.shutdown()
 
-    async def test_sighup_probes_even_when_no_auth_failed(self):
-        gate = _stubbed_gate(['a'])
-        gate._run_probe = AsyncMock(return_value=True)
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
-        # New semantics: SIGHUP always probes every account.
-        gate._run_probe.assert_awaited_once()
+    async def test_sighup_probes_even_when_no_auth_failed(self, monkeypatch, probe_cli):
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a'])
+        try:
+            await sighup(gate)
+            # New semantics: SIGHUP always probes every account.
+            assert len(probe_cli.recorded_argv()) == 1
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
@@ -667,157 +660,184 @@ class TestSighupKeepsUnverifiedTokensBlocked:
     probe said. Only a probe that ran and succeeded may un-block it.
     """
 
-    @pytest.mark.parametrize(
-        'probe',
-        [
-            pytest.param(AsyncMock(return_value=False), id='probe-ran-and-failed'),
-            pytest.param(AsyncMock(side_effect=_spawn_fault()), id='probe-could-not-spawn'),
-        ],
-    )
-    async def test_unconfirmed_probe_keeps_the_account_out_of_service(self, probe: AsyncMock):
-        gate = _stubbed_gate(_ROSTER)
+    @pytest.mark.parametrize('unconfirmed', ['probe-ran-and-failed', 'probe-could-not-spawn'])
+    async def test_unconfirmed_probe_keeps_the_account_out_of_service(
+        self, tmp_path, monkeypatch, caplog, probe_cli, unconfirmed,
+    ):
+        if unconfirmed == 'probe-could-not-spawn':
+            break_probe_cli(tmp_path, monkeypatch)
+        sighup = capture_sighup(monkeypatch)
+        _reprobe_loop(monkeypatch, returns=0)
+        gate = _make_gate(_ROSTER)
         try:
             _settle_only(gate, 'acct-2', _ORG_DISABLED)
-            gate._run_probe = probe
 
-            with patch('shared.usage_gate.load_dotenv'):
-                await gate._on_sighup_async()
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                await sighup(gate)
 
-            assert gate._run_probe.await_count == 3
+            probes = (
+                len(probe_cli.recorded_argv()) if unconfirmed == 'probe-ran-and-failed'
+                else _count_matching(caplog, 'probe binary')
+            )
+            assert probes == 3
             assert gate.auth_failed_account_names == ('acct-2',)
             assert _leasable_names(gate) == ['acct-1', 'acct-3']
         finally:
             await gate.shutdown()
 
-    async def test_confirmed_probe_readmits_the_account_and_records_auth_resumed(self):
-        store = make_mock_cost_store()
-        gate = _stubbed_gate(_ROSTER, cost_store=store)
+    async def test_confirmed_probe_readmits_the_account_and_records_auth_resumed(
+        self, tmp_path, monkeypatch,
+    ):
+        install_probe_cli(tmp_path, monkeypatch, [SERVED] * 3)
+        sighup = capture_sighup(monkeypatch)
+        _reprobe_loop(monkeypatch, returns=0)
+        store = RecordingCostStore()
+        gate = _make_gate(_ROSTER, cost_store=store)
         try:
-            gate._run_probe = AsyncMock(return_value=True)
             _settle_only(gate, 'acct-2', _ORG_DISABLED)
 
-            with patch('shared.usage_gate.load_dotenv'):
-                await gate._on_sighup_async()
-            await asyncio.sleep(0)
+            await sighup(gate)
 
             assert gate.auth_failed_account_names == ()
             assert 'acct-2' in _leasable_names(gate)
-            resumed = [
-                call for call in store.save_account_event.await_args_list
-                if call.kwargs['event_type'] == 'auth_resumed'
-                and call.kwargs['account_name'] == 'acct-2'
-            ]
-            assert len(resumed) == 1
+            assert [row.account_name for row in store.of_type('auth_resumed')] == ['acct-2']
         finally:
             await gate.shutdown()
 
-    async def test_a_capped_account_keeps_the_hard_reset(self):
+    async def test_a_capped_account_keeps_the_hard_reset(self, monkeypatch):
         """CAPPED deliberately keeps SIGHUP's reset to AVAILABLE so a real
         dispatch can reclassify an auth failure masked by CAPPED (see the
-        UsageGate "Phase precedence" docstring).
+        UsageGate "Phase precedence" docstring). Its re-probe is not served.
         """
-        gate = _stubbed_gate(_ROSTER)
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(_ROSTER)
         try:
             _settle_only(gate, 'acct-1', _CAP_BANNER)
-            gate._run_probe = AsyncMock(return_value=False)
+            assert gate.capped_account_names == ('acct-1',)
 
-            with patch('shared.usage_gate.load_dotenv'):
-                await gate._on_sighup_async()
+            await sighup(gate)
 
             assert 'acct-1' in _leasable_names(gate)
         finally:
             await gate.shutdown()
 
-    async def test_a_pool_left_all_auth_failed_stays_paused_with_its_reason(self):
-        gate = _stubbed_gate(_ROSTER)
+    async def test_a_pool_left_all_auth_failed_stays_paused_with_its_reason(self, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        _reprobe_loop(monkeypatch, returns=0)
+        gate = _make_gate(_ROSTER)
         try:
             for name in _ROSTER:
                 _settle_only(gate, name, _ORG_DISABLED)
             reason = gate.paused_reason
             assert gate.is_paused
             assert reason
-            gate._run_probe = AsyncMock(return_value=False)
 
-            with patch('shared.usage_gate.load_dotenv'):
-                await gate._on_sighup_async()
+            await sighup(gate)
 
             assert gate.is_paused is True
             assert gate.paused_reason == reason
         finally:
             await gate.shutdown()
 
-    async def test_a_sighup_that_reopens_the_pool_clears_the_reason(self):
-        gate = _stubbed_gate(_ROSTER)
+    async def test_a_sighup_that_reopens_the_pool_clears_the_reason(self, tmp_path, monkeypatch):
+        install_probe_cli(tmp_path, monkeypatch, [SERVED] * 3)
+        sighup = capture_sighup(monkeypatch)
+        _reprobe_loop(monkeypatch, returns=0)
+        gate = _make_gate(_ROSTER)
         try:
             for name in _ROSTER:
                 _settle_only(gate, name, _ORG_DISABLED)
-            gate._run_probe = AsyncMock(return_value=True)
 
-            with patch('shared.usage_gate.load_dotenv'):
-                await gate._on_sighup_async()
+            await sighup(gate)
 
             assert gate.is_paused is False
             assert gate.paused_reason == ''
         finally:
             await gate.shutdown()
 
-    async def test_a_failed_sighup_probe_leaves_the_accounts_reprobe_loop_running(self):
+    async def test_a_failed_sighup_probe_leaves_the_accounts_reprobe_loop_running(
+        self, tmp_path, monkeypatch,
+    ):
         """After a failed SIGHUP probe the account's own re-probe loop is its
         only automatic way back, so SIGHUP must neither reset nor cancel it.
+
+        acct-2's loop is parked on its first wait when SIGHUP probes (not
+        served); the binary then starts serving and the wait is let pass: the
+        loop's own re-probe re-admits the account. Had SIGHUP cancelled the
+        loop, the gate's tasks would settle with acct-2 still blocked.
         """
-        gate = _stubbed_gate(_ROSTER, auth_reprobe_secs=1)
+        sighup = capture_sighup(monkeypatch)
+        recorder = _reprobe_loop(monkeypatch, returns=0)
+        store = RecordingCostStore()
+        watch = TaskWatch()
+        gate = _make_gate(_ROSTER, auth_reprobe_secs=1, cost_store=store)
         try:
-            with patch('shared.usage_gate.load_dotenv'):
-                _settle_only(gate, 'acct-2', _ORG_DISABLED)
-                gate._run_probe = AsyncMock(return_value=False)
-                await gate._on_sighup_async()
-                assert gate.auth_failed_account_names == ('acct-2',)
+            _settle_only(gate, 'acct-2', _ORG_DISABLED)
+            await sighup(gate)
+            assert recorder.parks == 1
+            assert gate.auth_failed_account_names == ('acct-2',)
 
-                gate._run_probe = AsyncMock(return_value=True)
-                await _until(lambda: gate.auth_failed_account_names == ())
+            install_probe_cli(tmp_path, monkeypatch, [SERVED])
+            recorder.release()
+            await watch.settle()
 
+            assert gate.auth_failed_account_names == ()
             assert 'acct-2' in _leasable_names(gate)
         finally:
             await gate.shutdown()
 
-    async def test_a_sighup_during_the_loops_probe_waits_for_it_to_finish(self):
+    async def test_a_sighup_during_the_loops_probe_waits_for_it_to_finish(self, monkeypatch):
         """Overlapping probes of one account would count a single host fault
         twice toward the spawn-fault latch. SIGHUP's probe queues behind the
         loop's instead of overlapping it, and still runs once it is free.
+
+        The spawn (asyncio.create_subprocess_exec, a stdlib name) is wrapped
+        to count each account's probes in flight by the token in their env,
+        and to hold acct-2's first one until the test lets it go.
         """
-        gate = _stubbed_gate(_ROSTER, auth_reprobe_secs=1)
+        real_spawn = asyncio.create_subprocess_exec
         calls: Counter[str] = Counter()
         running: Counter[str] = Counter()
         peak: Counter[str] = Counter()
+        loop_probe_held = asyncio.Event()
+        others_in = asyncio.Event()
         release = asyncio.Event()
 
-        async def held_probe(acct: AccountState) -> bool:
-            calls[acct.name] += 1
-            running[acct.name] += 1
-            peak[acct.name] = max(peak[acct.name], running[acct.name])
+        async def spawn(*args, **kwargs):
+            name = kwargs['env']['CLAUDE_CODE_OAUTH_TOKEN'].removeprefix('fake-token-')
+            calls[name] += 1
+            running[name] += 1
+            peak[name] = max(peak[name], running[name])
             try:
-                await release.wait()
+                if name == 'acct-2' and calls[name] == 1:
+                    loop_probe_held.set()
+                    await release.wait()
+                if calls['acct-1'] and calls['acct-3']:
+                    others_in.set()
+                return await real_spawn(*args, **kwargs)
             finally:
-                running[acct.name] -= 1
-            return False
+                running[name] -= 1
 
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+        sighup = capture_sighup(monkeypatch)
+        _reprobe_loop(monkeypatch, returns=1)
+        gate = _make_gate(_ROSTER, auth_reprobe_secs=1)
         try:
-            with patch('shared.usage_gate.load_dotenv'):
-                _settle_only(gate, 'acct-2', _ORG_DISABLED)
-                gate._run_probe = held_probe
-                await _until(lambda: running['acct-2'] == 1)
+            _settle_only(gate, 'acct-2', _ORG_DISABLED)
+            await loop_probe_held.wait()  # the loop's own re-probe is mid-spawn
 
-                sighup = asyncio.create_task(gate._on_sighup_async())
-                await _until(lambda: running['acct-1'] == running['acct-3'] == 1)
-                assert peak['acct-2'] == 1
+            sighup_done = asyncio.create_task(sighup(gate))
+            await others_in.wait()  # SIGHUP's probes of acct-1 and acct-3 have started
+            assert peak['acct-2'] == 1
 
-                release.set()
-                await sighup
+            release.set()
+            await sighup_done
 
             assert calls['acct-2'] == 2
             assert peak['acct-2'] == 1
             assert gate.auth_failed_account_names == ('acct-2',)
         finally:
+            release.set()
             await gate.shutdown()
 
 
@@ -825,158 +845,160 @@ class TestSighupKeepsUnverifiedTokensBlocked:
 class TestSighupClearsAllBlockedState:
     """SIGHUP must put every account back in a probe-worthy state."""
 
-    async def test_sighup_clears_capped_state(self):
-        gate = _stubbed_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC)
-        gate._accounts[0].pause_started_at = datetime.now(UTC)
-        gate._run_probe = AsyncMock(return_value=True)
+    async def test_sighup_clears_capped_state(self, monkeypatch, probe_cli):
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a'])
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            assert gate.is_paused
 
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
+            await sighup(gate)
 
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[0].resets_at is None
-        assert gate._accounts[0].pause_started_at is None
-        gate._run_probe.assert_awaited_once()
+            snap = account(gate, 'a')
+            assert snap.phase is AccountPhase.AVAILABLE
+            assert snap.resets_at is None
+            assert not gate.is_paused
+            paused = gate.total_pause_secs
+            assert gate.total_pause_secs == paused  # the pause clock stopped
+            assert len(probe_cli.recorded_argv()) == 1
+        finally:
+            await gate.shutdown()
 
-    async def test_sighup_refreshes_token_from_env(self):
-        env_var = 'TEST_AUTH_TOKEN_A'
-        with patch.dict(os.environ, {env_var: 'old-token'}):
-            config = UsageCapConfig(
-                accounts=[AccountConfig(name='a', oauth_token_env=env_var)],
-                wait_for_reset=False,
-                auth_reprobe_secs=0,
+    async def test_sighup_refreshes_token_from_env(self, tmp_path, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        gate = _make_gate(['a'])
+        try:
+            monkeypatch.setenv('TEST_AUTH_TOKEN_A', 'new-token')  # the refreshed .env
+
+            await sighup(gate)
+
+            (run,) = fake.runs()
+            assert run.token == 'new-token'
+            lease = gate.try_lease()
+            assert lease is not None and lease.token == 'new-token'
+        finally:
+            await gate.shutdown()
+
+    async def test_sighup_reopens_global_gate(self, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a', 'b'])
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            drive_to(gate, 'b', AccountPhase.CAPPED)
+            assert gate.is_paused
+
+            await sighup(gate)
+
+            assert gate.is_paused is False
+            assert gate.capped_account_names == ()
+        finally:
+            await gate.shutdown()
+
+    async def test_sighup_clears_probe_lifecycle_state(self, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a'])
+        try:
+            lease = claim_probe(gate, 'a')
+            gate.detect_cap_hit(
+                '', "You're close to reaching your usage limit. Your plan resets in 1h.",
+                oauth_token=lease.token,
             )
-            gate = UsageGate(config)
-        gate._run_probe = AsyncMock(return_value=True)
-        assert gate._accounts[0].token == 'old-token'
+            assert account(gate, 'a').near_cap is True
 
-        with (
-            patch('shared.usage_gate.load_dotenv'),
-            patch.dict(os.environ, {env_var: 'new-token'}, clear=False),
-        ):
-            await gate._on_sighup_async()
+            await sighup(gate)
 
-        assert gate._accounts[0].token == 'new-token'
+            snap = account(gate, 'a')
+            assert snap.phase is AccountPhase.AVAILABLE
+            assert gate.probe_in_flight_account_names == ()
+            assert snap.near_cap is False
+        finally:
+            await gate.shutdown()
 
-    async def test_sighup_reopens_global_gate(self):
-        gate = _stubbed_gate(['a', 'b'])
-        gate._open.clear()
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        drive_to(gate, 'b', AccountPhase.CAPPED)
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
-
-        assert gate._open.is_set() is True
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is False
-
-    async def test_sighup_clears_probe_lifecycle_state(self):
-        gate = _stubbed_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
-        gate._accounts[0].probe_count = 5
-        gate._accounts[0].near_cap = True
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
-
-        assert gate._accounts[0].probing is False
-        assert gate._accounts[0].probe_in_flight is False
-        assert gate._accounts[0].probe_count == 0
-        assert gate._accounts[0].near_cap is False
-
-    async def test_sighup_preserves_cumulative_cost(self):
+    async def test_sighup_preserves_cumulative_cost(self, monkeypatch):
         """cumulative_cost is a budget counter — SIGHUP must not reset it."""
-        gate = _stubbed_gate(['a'])
-        gate._cumulative_cost = 12.34
-        gate._run_probe = AsyncMock(return_value=True)
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a'])
+        try:
+            gate.on_agent_complete(12.34)
 
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
+            await sighup(gate)
 
-        assert gate._cumulative_cost == 12.34
+            assert gate.cumulative_cost == 12.34
+        finally:
+            await gate.shutdown()
 
-    async def test_sighup_cancels_in_flight_resume_tasks(self):
-        gate = _stubbed_gate(['a'])
-        gate._run_probe = AsyncMock(return_value=True)
+    async def test_sighup_cancels_in_flight_resume_tasks(self, monkeypatch, probe_cli):
+        """A capped account's resume loop, parked on its wait, ends at SIGHUP's
+        hard reset without probing; SIGHUP's own re-probe is the one probe."""
+        sighup = capture_sighup(monkeypatch)
+        recorder = SleepRecorder()
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        watch = TaskWatch()
+        gate = _make_gate(['a'], wait_for_reset=True)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            await recorder.wait_parked()
+            assert watch.live()
 
-        async def _hang():
-            try:
-                await asyncio.sleep(60)
-            except asyncio.CancelledError:
-                raise
+            await sighup(gate)
 
-        resume_task = asyncio.create_task(_hang())
-        reprobe_task = asyncio.create_task(_hang())
-        gate._accounts[0].resume_task = resume_task
-        gate._accounts[0].auth_reprobe_task = reprobe_task
-
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
-
-        # Allow the cancelled tasks to settle.
-        await asyncio.sleep(0)
-        assert resume_task.cancelled() or resume_task.done()
-        assert reprobe_task.cancelled() or reprobe_task.done()
+            assert watch.live() == set()
+            assert len(probe_cli.recorded_argv()) == 1
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
 class TestRegisterSignalHandlersIdempotent:
     """register_signal_handlers must be safe to call multiple times."""
 
-    async def test_idempotent_double_registration(self):
-        gate = _stubbed_gate(['a'])
-        # First call: should install (we're inside an asyncio test loop).
+    async def test_idempotent_double_registration(self, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a'])  # built inside the loop: registers once
+        # Two more calls: each must be a no-op, no exception.
         gate.register_signal_handlers()
-        assert gate._sighup_handler_installed is True
-        # Second call: must be a no-op, no exception.
         gate.register_signal_handlers()
-        assert gate._sighup_handler_installed is True
+
+        assert len(sighup.sighup_registrations()) == 1
 
 
 @pytest.mark.asyncio
 class TestRealProbeDemotesAuthFailedOnCapText:
     """B11, the gate half: the probe judges, and the gate applies the verdict.
 
-    A real gate's own probe adapter spawns a fake CLI (no ``_run_probe`` stub)
-    whose result carries a cap banner.  An AUTH_FAILED account is demoted to
-    CAPPED through one ``_transition`` edge, with the banner's reset stored.
+    A real gate's own probe spawns a fake CLI whose result carries a cap
+    banner. An AUTH_FAILED account re-probed by its auth loop is demoted to
+    CAPPED through one edge, with the banner's reset stored: one cap_hit row
+    carrying it, the auth loop waiting no more and the resume loop starting.
     """
 
-    async def test_a_cap_banner_demotes_auth_failed_to_capped(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path,
-    ):
-        banner = json.dumps({
-            'type': 'result',
-            'subtype': 'success',
-            'is_error': True,
-            'num_turns': 1,
-            'result': "You've hit your usage limit · resets in 2h",
-        })
-        fake = install_fake_claude_cli(tmp_path / 'fake', [banner])
-        monkeypatch.setenv('CLAUDE_BINARY', str(fake.executable))
-        monkeypatch.delenv('DF_AGENT_CPU_GOVERN', raising=False)
-
-        gate = _stubbed_gate(_ROSTER)
-        del gate._run_probe  # the class's own adapter, not _make_gate's stub
+    async def test_a_cap_banner_demotes_auth_failed_to_capped(self, tmp_path, monkeypatch):
+        install_probe_cli(
+            tmp_path, monkeypatch, [cap_result("You've hit your usage limit · resets in 2h")],
+        )
+        # The auth loop's first wait passes; the next wait, the demoted
+        # account's resume loop, parks.
+        recorder = _reprobe_loop(monkeypatch, returns=1)
+        store = RecordingCostStore()
+        gate = _make_gate(_ROSTER, wait_for_reset=True, auth_reprobe_secs=1, cost_store=store)
         try:
             _settle_only(gate, 'acct-1', _ORG_DISABLED)
-            acct = next(a for a in gate._accounts if a.name == 'acct-1')
-            assert acct.phase == AccountPhase.AUTH_FAILED
-            generation = acct.generation
+            assert gate.auth_failed_account_names == ('acct-1',)
 
-            served = await gate._run_probe(acct)
+            await recorder.wait_parked()
+            await gate.flush_events()
 
-            assert served is False
-            assert acct.phase == AccountPhase.CAPPED
-            assert acct.resets_at is not None
-            ahead = acct.resets_at - datetime.now(UTC)
+            snap = account(gate, 'acct-1')
+            assert snap.phase is AccountPhase.CAPPED
+            assert gate.auth_failed_account_names == ()
+            assert snap.resets_at is not None
+            ahead = snap.resets_at - datetime.now(UTC)
             assert timedelta(minutes=90) < ahead < timedelta(hours=3)
-            assert acct.generation == generation + 1
-            assert acct.auth_reprobe_task is None or acct.auth_reprobe_task.done()
+            assert [row.event_type for row in store.rows] == ['auth_failed', 'cap_hit']
+            assert store.rows[1].details is not None
+            assert store.rows[1].details['resets_at'] == snap.resets_at.isoformat()
+            # One auth re-probe wait, then the resume loop's first (300 s backoff).
+            assert recorder.slept == [1, 300]
         finally:
             await gate.shutdown()
