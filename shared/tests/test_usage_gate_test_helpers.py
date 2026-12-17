@@ -20,6 +20,7 @@ from _usage_gate_test_helpers import (
     cap_result,
     make_gate,
     make_mock_cost_store,
+    observed_reset,
     ok_result,
     scripted_invoke,
     set_scope_cap,
@@ -28,6 +29,7 @@ from _usage_gate_test_helpers import (
 from shared.account_state import ScopeCap
 from shared.cli_result import AgentResult
 from shared.invocation_outcome import CapHit, InvocationOutcome, classify_invocation
+from shared.testing import observe_alone, snapshot_of
 
 
 def test_make_gate_defaults_wait_for_reset_false_and_single_account():
@@ -126,3 +128,21 @@ def test_cap_banner_refuses_a_reset_no_banner_can_spell(resets_in):
     with pytest.raises(ValueError) as raised:
         cap_banner(resets_in)
     assert repr(resets_in) in str(raised.value)
+
+
+# ── observed_reset: the reset a Decision's observed cap carries ─────────────
+
+
+def test_observed_reset_is_the_reset_the_gate_recorded():
+    gate = make_gate(['a'])
+    decision = observe_alone(gate, 'a', cap_result(cap_banner(timedelta(hours=1))))
+    assert observed_reset(decision) == snapshot_of(gate, 'a').resets_at
+
+
+def test_observed_reset_fails_for_a_decision_that_observed_no_dated_cap():
+    gate = make_gate(['a', 'b'])
+    served = observe_alone(gate, 'a', ok_result())
+    undated = observe_alone(gate, 'b', cap_result(cap_banner()))
+    for decision in (served, undated):
+        with pytest.raises(AssertionError):
+            observed_reset(decision)

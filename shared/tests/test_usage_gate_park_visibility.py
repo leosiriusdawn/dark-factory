@@ -51,11 +51,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
-from _usage_gate_test_helpers import SCOPE, make_gate
+from _usage_gate_seam import reset_ahead
+from _usage_gate_test_helpers import SCOPE, cap_banner, cap_result, make_gate, observed_reset
 
 from shared import usage_gate as usage_gate_mod
 from shared.account_state import AccountPhase, PoolFrozen
-from shared.invocation_outcome import AuthFailed, CapHit
 from shared.testing import drive_to
 
 pytestmark = pytest.mark.medium
@@ -121,14 +121,13 @@ async def _scope_exhausted_gate(
 
     Capped through the public slot API: each scoped slot lands on the next
     account with headroom, so the first delta goes to a and the next to b.
-    Returns the gate and the soonest reset it reported.
+    Returns the gate and the soonest reset its observed caps carry.
     """
     gate = make_gate(['a', 'b'], wait_for_reset=False)
-    now = datetime.now(UTC)
-    resets = [now + delta for delta in resets_in]
-    for resets_at in resets:
+    resets = []
+    for delta in resets_in:
         async with gate.invoke_slot(model=SCOPE) as slot:
-            slot.report(CapHit(resets_at=resets_at, reason='test cap'))
+            resets.append(observed_reset(slot.observe(cap_result(cap_banner(delta)))))
     assert not gate.is_paused, (
         'fixture must leave the fleet open, or this is the all-capped park'
     )
@@ -479,12 +478,8 @@ class TestAllCappedParkIsVisible:
         without an operator. Counted together they read the same."""
         gate = make_gate(['a', 'b'], auth_reprobe_enabled=False)
         try:
-            async with gate.invoke_slot() as slot:
-                slot.report(CapHit(
-                    resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
-                ))
-            async with gate.invoke_slot() as slot:
-                slot.report(AuthFailed(status=401))
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+            drive_to(gate, 'b', AccountPhase.AUTH_FAILED)
             assert gate.is_paused, 'fixture must actually be parked'
             fast_heartbeat(0.02)
 
@@ -613,9 +608,7 @@ class TestScopedParkIsVisible:
         monkeypatch.setattr(usage_gate_mod, '_SCOPE_WAIT_REPOLL_CEIL_SECS', repoll_secs)
         gate = make_gate(['a', 'b'], wait_for_reset=False)
         async with gate.invoke_slot(model=SCOPE) as slot:
-            slot.report(CapHit(
-                resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
-            ))
+            slot.observe(cap_result(cap_banner(timedelta(hours=5))))
         drive_to(gate, 'b', AccountPhase.PROBE_IN_FLIGHT)
         assert not gate.is_paused, (
             'fixture must leave the fleet open, or this is the all-capped park'
@@ -720,34 +713,41 @@ class TestScopedParkIsVisible:
         )
 
     async def test_an_account_reset_is_served_within_one_interval_not_at_the_scope_deadline(
-        self, fast_scope_heartbeat
+        self, caplog, fast_scope_heartbeat
     ) -> None:
         """The wait cap's one effect on what a caller receives.
 
-        c is account-capped, resetting a few intervals out, and a and b are
-        capped for SCOPE for hours. c's reset sets no scope waiter, so only
-        the capped wait re-runs the sweep that serves c: an uncapped wait
-        sleeps toward the scope deadline hours away.
+        c is account-capped, resetting a minute out, and a and b are capped
+        for SCOPE for hours. Once the scoped caller has parked, the test
+        stands in for the clock reaching c's reset with
+        ``reopen_expired_caps``. c's reopen sets no scope waiter, so only the
+        capped wait re-runs the sweep that serves c: an uncapped wait sleeps
+        toward the scope deadline hours away.
         """
-        interval = fast_scope_heartbeat(0.05)
+        fast_scope_heartbeat(0.05)
         gate = make_gate(['c', 'a', 'b'], wait_for_reset=False)
         async with gate.invoke_slot() as slot:
-            slot.report(CapHit(
-                resets_at=datetime.now(UTC) + timedelta(seconds=interval * 4),
-                reason='test cap',
-            ))
+            c_cap = slot.observe(cap_result(cap_banner(timedelta(minutes=1))))
         for _ in range(2):
             async with gate.invoke_slot(model=SCOPE) as slot:
-                slot.report(CapHit(
-                    resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
-                ))
+                slot.observe(cap_result(cap_banner(timedelta(hours=5))))
         assert gate.capped_account_names == ('c',) and not gate.is_paused, (
             'fixture must account-cap c alone and leave the fleet open'
         )
 
+        parked = asyncio.create_task(gate.before_invoke(scope=SCOPE))
         try:
-            lease = await asyncio.wait_for(gate.before_invoke(scope=SCOPE), 5.0)
+            await _until(lambda: parked.done() or bool(_park_records(caplog, SCOPE_PARK_EVENT)))
+            assert not parked.done() and _park_records(caplog, SCOPE_PARK_EVENT), (
+                "the scoped caller must be parked before the clock reaches c's "
+                'reset, or the reopen serves a caller that never waited'
+            )
+            gate.reopen_expired_caps(now=observed_reset(c_cap))
+            lease = await asyncio.wait_for(parked, 5.0)
         finally:
+            parked.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await parked
             await gate.shutdown()
 
         assert lease is not None and lease.name == 'c', lease

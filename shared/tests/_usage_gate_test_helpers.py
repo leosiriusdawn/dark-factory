@@ -23,7 +23,8 @@ from unittest.mock import AsyncMock, patch
 from shared.account_state import ProbeSpawnError, ScopeCap
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.usage_gate import UsageGate
+from shared.invocation_outcome import CapHit
+from shared.usage_gate import Decision, UsageGate
 
 SCOPE = 'claude-fable-5'
 
@@ -145,6 +146,20 @@ def cap_banner(resets_in: timedelta | None = None) -> str:
             'must be a non-negative whole number of minutes'
         )
     return f'{_CAP_BANNER} · resets in {minutes}m'
+
+
+def observed_reset(decision: Decision) -> datetime:
+    """The reset of the cap *decision* observed, as the gate recorded it.
+
+    A banner's relative reset is read against the classifier's own clock, so a
+    test that needs the exact instant (to stand in for the clock reaching it,
+    or to compare a snapshot against it) reads it back from the Decision.
+    Fails the test unless *decision* observed a cap with a known reset.
+    """
+    outcome = decision.outcome
+    if not isinstance(outcome, CapHit) or outcome.resets_at is None:
+        raise AssertionError(f'expected an observed cap with a known reset, got {decision!r}')
+    return outcome.resets_at
 
 
 def ok_result(output: str = 'complete') -> AgentResult:
