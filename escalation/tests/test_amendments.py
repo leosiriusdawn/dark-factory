@@ -7,7 +7,7 @@ tests, test_amend_escalation.py) prove both through the queue's public methods;
 this file states what only the module's own seam can state, on in-memory
 records with no queue and no filesystem: that the module sits below the queue,
 how ``elide`` marks a cut, how ``append_amendment_capped`` records, refuses and
-sheds, and how the late-resolution predicate, builder and class stamp decide.
+sheds, and how the late-resolution predicate, builder, cap and class stamp decide.
 
 Bounds are derived from the constants' NAMES, never their values, so a retune
 of any cap leaves these tests meaningful.
@@ -34,6 +34,7 @@ from escalation.amendments import (
     RepeatScope,
     amendment_room,
     append_amendment_capped,
+    append_late_resolution_capped,
     build_late_resolution,
     elide,
     has_framing,
@@ -45,6 +46,7 @@ from escalation.models import (
     NOTE_TO_FILE_CLASS,
     RESOLUTION_CLASS_REQUIRED_CODE,
     Escalation,
+    LateResolution,
     ResolutionClassRequired,
 )
 
@@ -356,7 +358,7 @@ class TestIsLateResolutionWorthCapturing:
 class TestBuildLateResolution:
     """One size-bounded entry per capture, with the drop counted for the caller."""
 
-    def _build(self, resolution: str) -> tuple[Any, int]:
+    def _build(self, resolution: str) -> tuple[LateResolution, int]:
         return build_late_resolution(
             resolution=resolution, resolved_by=_STEWARD_RESOLVER, dismiss=False,
             prior_resolution_class='benign', ruled_by_human=None,
@@ -386,8 +388,54 @@ class TestBuildLateResolution:
         assert entry['resolution'].startswith(text[:MAX_LATE_RESOLUTION_CHARS])
         assert 'late-resolution' in entry['resolution'][MAX_LATE_RESOLUTION_CHARS:]
 
-    def test_the_entry_count_cap_is_a_positive_bound(self):
-        assert MAX_LATE_RESOLUTIONS > 0
+
+def _late(resolution: str) -> LateResolution:
+    """One late-resolution entry, built through the module's own builder."""
+    entry, _elided = build_late_resolution(
+        resolution=resolution, resolved_by=_STEWARD_RESOLVER, dismiss=False,
+        prior_resolution_class=None, ruled_by_human=None,
+        timestamp='2026-12-17T00:00:00+00:00',
+    )
+    return entry
+
+
+class TestAppendLateResolutionCapped:
+    """The append-and-trim of ``late_resolutions``: oldest shed, every loss counted."""
+
+    def test_an_entry_under_the_cap_is_appended_and_its_elision_counted(self):
+        esc = _swept(late_resolutions_chars_elided=5)
+        entry = _late('first')
+
+        dropped = append_late_resolution_capped(esc, entry, chars_elided=3)
+
+        assert dropped == 0
+        assert esc.late_resolutions == [entry]
+        assert esc.late_resolutions_chars_elided == 5 + 3
+        assert esc.late_resolutions_truncated == 0
+
+    def test_the_append_past_the_cap_sheds_the_oldest_and_counts_it(self):
+        esc = _swept()
+        texts = [f'finding {n}' for n in range(MAX_LATE_RESOLUTIONS + 1)]
+        results = [
+            append_late_resolution_capped(esc, _late(text), chars_elided=0)
+            for text in texts
+        ]
+
+        assert results == [0] * MAX_LATE_RESOLUTIONS + [1]
+        assert [e['resolution'] for e in esc.late_resolutions] == texts[1:]
+        assert esc.late_resolutions_truncated == 1
+
+    def test_the_list_never_exceeds_the_cap_and_the_drops_accumulate(self):
+        extra = 3
+        esc = _swept(late_resolutions_truncated=2)
+        for n in range(MAX_LATE_RESOLUTIONS + extra):
+            append_late_resolution_capped(esc, _late(f'finding {n}'), chars_elided=0)
+            assert len(esc.late_resolutions) <= MAX_LATE_RESOLUTIONS
+
+        assert esc.late_resolutions_truncated == 2 + extra
+        assert esc.late_resolutions[-1]['resolution'] == (
+            f'finding {MAX_LATE_RESOLUTIONS + extra - 1}'
+        )
 
 
 class TestStampedResolutionClass:
