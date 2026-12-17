@@ -572,7 +572,8 @@ allowlist test greps real imports.
    *Resolved in task 11406 (2026-12-17):* neither a coalescing key nor a count exclusion. A
    coalescing key would fold away the per-task rows row 15 needs. Excluding the rows from
    `count_buffered` alone would leave them in the trigger, the stats and the stage drains. Instead
-   the five follow-up hold events (`models/reconciliation.py::LEDGER_EVENT_TYPES`) are stored with
+   the five follow-up hold events and a registered holder's `holder_protected` refusal
+   (`models/reconciliation.py::LEDGER_EVENT_TYPES`) are stored with
    their own status, `recorded`, so every `buffered` query skips them by construction
    (`fused-memory/src/fused_memory/recon_state/event_buffer.py::EventBuffer.push`). `peek_recorded`
    reads them back, one row per task, and `cleanup_drained` sweeps them with the drained rows.

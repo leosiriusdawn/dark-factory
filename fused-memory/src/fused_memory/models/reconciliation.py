@@ -33,11 +33,13 @@ LEDGER_EVENT_TYPES: Final = frozenset({
     EventType.followup_held,
     EventType.followup_hold_backfilled,
     EventType.followup_holder_protected,
+    EventType.holder_protected,
     EventType.followup_promoted,
     EventType.followup_promotion_deferred,
 })
-"""Events that restate a task's own followup_hold record (or the holder marker), so
-reconciliation has no work for them; ``fused_memory/recon_state/event_buffer.py::EventBuffer.push``
+"""Events that restate a task's own followup_hold record, or refuse a write to a holder (the
+follow-up holder's ``followup_holder_protected``, any registered holder's ``holder_protected``),
+so reconciliation has no work for them; ``fused_memory/recon_state/event_buffer.py::EventBuffer.push``
 stores each as a recorded row outside the backlog."""
 
 

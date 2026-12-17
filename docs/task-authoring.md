@@ -1188,7 +1188,8 @@ write has landed (`followup_hold.py::promote_after_update`). It never writes
 `metadata.pending_since`, so a promoted task keeps its wait age. Every
 follow-up hold event (`followup_held`, `followup_promoted`,
 `followup_promotion_deferred`, `followup_hold_backfilled`,
-`followup_holder_protected`; `models/reconciliation.py::LEDGER_EVENT_TYPES`)
+`followup_holder_protected`) and a registered holder's `holder_protected`
+refusal (`models/reconciliation.py::LEDGER_EVENT_TYPES`)
 is a recorded row in the event buffer: it never counts toward
 `reconciliation.backlog_hard_limit`, never starts a reconciliation run and
 never reaches a stage, and it is swept with the drained rows once older than

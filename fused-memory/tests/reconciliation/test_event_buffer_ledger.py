@@ -1,7 +1,7 @@
 """Follow-up hold events are recorded ledger rows, outside the reconciliation backlog (task 11406).
 
 Each ``models.reconciliation.LEDGER_EVENT_TYPES`` event restates a task's own followup_hold
-record, so reconciliation has no work for it. ``EventBuffer.push`` stores it with status
+record, or refuses a write to a holder, so reconciliation has no work for it. ``EventBuffer.push`` stores it with status
 ``recorded``: never counted, triggered on, drained or folded, read back by ``peek_recorded``
 and swept with drained rows by ``cleanup_drained``.
 """
@@ -43,7 +43,7 @@ _IS_LEDGER: dict[EventType, bool] = {
     EventType.followup_held: True,
     EventType.followup_hold_backfilled: True,
     EventType.followup_holder_protected: True,
-    EventType.holder_protected: False,
+    EventType.holder_protected: True,  # the registered holder's twin of followup_holder_protected
     EventType.followup_promoted: True,
     EventType.followup_promotion_deferred: True,
 }
@@ -100,7 +100,7 @@ def test_every_event_type_is_decided():
     assert set(_IS_LEDGER) == set(EventType)
 
 
-def test_the_ledger_types_are_the_five_followup_hold_events():
+def test_the_ledger_types_are_the_followup_hold_events_and_the_holder_refusals():
     assert {event_type for event_type, ledger in _IS_LEDGER.items() if ledger} == LEDGER_EVENT_TYPES
 
 

@@ -376,7 +376,8 @@ class EventBuffer:
 
         A ``models.reconciliation.LEDGER_EVENT_TYPES`` event is stored with
         status ``recorded`` (task 11406): it restates a task's own
-        followup_hold record, so reconciliation has no work for it.  Every
+        followup_hold record or refuses a write to a holder, so
+        reconciliation has no work for it.  Every
         backlog reader selects ``status = 'buffered'``, so a recorded row is
         never counted, triggered on, drained or folded (no ledger type has a
         coalesce key).  ``peek_recorded`` reads it back, and
