@@ -38,7 +38,7 @@ from pathlib import Path
 # already gate on HAS_ESCALATION before reaching this module.
 try:
     from escalation.models import Escalation  # type: ignore[import-untyped]
-    from escalation.scan import iter_all_escalation_paths  # type: ignore[import-untyped]
+    from escalation.scan import iter_all_escalation_paths
     HAS_ESCALATION = True
 except ImportError:
     HAS_ESCALATION = False
