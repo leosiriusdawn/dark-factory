@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
@@ -167,6 +168,7 @@ OTHER_ACCOUNTS = 6
 HIGH_CALL_USD = 1.25
 STEWARD_CALL_USD = 0.75
 CURATOR_CALL_USD = 0.50
+RECON_CALL_USD = 0.40
 LOW_WAIT_SECS = 0.5
 SLOT_WAIT_SECS = 180
 SLOTS = 2
@@ -353,6 +355,19 @@ async def _write_curator(fleet: Fleet, tmp: Path) -> None:
         await store.written(CAP_HIT, OTHER_ACCOUNTS)
 
 
+async def _write_reconciliation(fleet: Fleet, tmp: Path) -> None:
+    """Reconciliation's gate on the store it shares with the curator, its block admitting it."""
+    async with attached_gate(
+        fleet.curator_store, tmp / 'gate-reconciliation', now=fleet.now,
+        block={**protected_block(fleet.now), 'admit_background_roles': ['reconciliation']},
+        run_id='run-r1', project_id=None,
+    ) as (gate, store):
+        cap_all_but_reserve(gate)
+        await _call(gate, RECONCILIATION_WORK_CLASS, RECON_CALL_USD)
+        await store.written(ReserveEvent.SERVED)
+        await store.written(CAP_HIT, OTHER_ACCOUNTS)
+
+
 PROXY_LOG = Path('.cli-proxy-api/auths/logs/main.log')
 
 
@@ -412,7 +427,8 @@ def write_rotated_proxy_log(home: Path, week_start: datetime, rotated_at: dateti
 
 
 async def build_fleet(tmp_path: Path) -> Fleet:
-    """alpha (active, waits, a cap on the reserve), beta (no reserve block), a curator store, a proxy log."""
+    """alpha (active, waits, a cap on the reserve), beta (no reserve block), a curator store that
+    reconciliation shares, a proxy log."""
     now = real_now()
     home = tmp_path / 'home'
     home.mkdir()
@@ -428,6 +444,7 @@ async def build_fleet(tmp_path: Path) -> Fleet:
     await _write_alpha(fleet, tmp_path)
     await _write_beta(fleet, tmp_path)
     await _write_curator(fleet, tmp_path)
+    await _write_reconciliation(fleet, tmp_path)
     return fleet
 
 
