@@ -3993,7 +3993,12 @@ class EnvProbeConfig(BaseModel):
             'and the ssh path can shlex-join explicitly.  Must be non-empty — a '
             'probe with no command is a config error, not a silent no-op.  Keep '
             'it short, read-only and fast: it runs on both hosts on every drift '
-            'check.'
+            'check.  An element that is the project root, or a path under it, '
+            'is sent to a remote host re-rooted at that runner\'s project '
+            'checkout (project_checkout_path); pass the root as its own element '
+            '(e.g. a positional $1), since text inside a script is never '
+            'rewritten.  Each host\'s $HOME prefix in the output is compared '
+            'as "~".'
         ),
     )
 
@@ -6794,7 +6799,11 @@ class OrchestratorConfig(BaseSettings):
             'event and files one deduped L1.  Default [] means the env detector '
             'is off (no host is probed).  Only these probes are compared — the '
             'hardcoded rustc/cargo/sccache dimensions are skipped, so a non-Rust '
-            'project is never false-alarmed; a Rust project declares them here.'
+            'project is never false-alarmed; a Rust project declares them here.  '
+            'An argv element that is the project root, or a path under it, is '
+            'sent to a remote host re-rooted at that runner\'s project checkout '
+            '(project_checkout_path), and each host\'s $HOME prefix is compared '
+            'as "~".'
         ),
     )
     verify_host_unreachable_escalate_after_n: int = Field(

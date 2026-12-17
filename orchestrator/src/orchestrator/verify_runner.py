@@ -1325,6 +1325,11 @@ async def _default_subprocess_run(
     return (result.returncode, result.stdout, result.stderr)
 
 
+def _env_probe_local_home() -> str:
+    """The local host's ``$HOME``, the one an env_probe_local_run child inherits."""
+    return os.path.expanduser('~')
+
+
 def _env_probe_local_cwd() -> str | None:
     """Working directory for a LOCAL env probe: ``$HOME``, or None to inherit.
 
@@ -1345,7 +1350,7 @@ def _env_probe_local_cwd() -> str | None:
     side only, i.e. manufacture exactly the divergence this seam exists to
     prevent).
     """
-    home = os.path.expanduser('~')
+    home = _env_probe_local_home()
     return home if os.path.isdir(home) else None
 
 
@@ -4447,7 +4452,8 @@ class DriftDetector:
         :func:`capture_env_fingerprint` (local via *local_run* /
         :func:`env_probe_local_run`, remote via ``await remote.env_probe_run()``),
         then compares them under :func:`compare_env_fingerprints` scoped to
-        *dimensions*.
+        *dimensions*.  Both fingerprints are home-relative, so the same tool
+        installed under two different ``$HOME`` directories compares equal.
 
         THE PROBE SEAM IS THE VERIFY SEAM, on both sides: the remote probes go
         through the same non-login ssh shell a remote verify runs in, and the
@@ -4569,6 +4575,7 @@ class DriftDetector:
             remote_seam = await probe_run()
             remote_fp = await capture_env_fingerprint(
                 remote_seam.run,
+                home=remote_seam.home,
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )
@@ -4578,6 +4585,7 @@ class DriftDetector:
                 # under the orchestrator daemon's venv activation rather than
                 # under the verify environment.  See env_probe_local_run.
                 local_run if local_run is not None else env_probe_local_run,
+                home=_env_probe_local_home(),
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )
