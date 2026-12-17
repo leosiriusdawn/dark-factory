@@ -91,7 +91,7 @@ async def test_given_a_store_the_gate_records_its_reserve_config_under_its_own_r
 
 
 @pytest.mark.asyncio
-async def test_without_a_store_the_gate_records_nothing(tmp_path, monkeypatch):
+async def test_without_a_store_the_gate_leaves_its_run_id_unset(tmp_path, monkeypatch):
     gate = build_reconciliation_usage_gate(_reserve_config(tmp_path, monkeypatch))
     try:
         assert isinstance(gate, UsageGate)

@@ -12,7 +12,7 @@ import contextlib
 import logging
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -86,8 +86,10 @@ class MonotonicClock:
         self.now += seconds
 
 
-def b2_gate(tmp_path: Path, clock: ReserveClock) -> UsageGate:
-    gate = reserve_gate(tmp_path, clock=clock)
+def b2_gate(
+    tmp_path: Path, clock: ReserveClock, *, block: Mapping[str, object] = DEFAULT_RESERVE_BLOCK,
+) -> UsageGate:
+    gate = reserve_gate(tmp_path, clock=clock, block=block)
     cap_all_but_reserve(gate)
     return gate
 
@@ -371,13 +373,6 @@ _LOW_TASK = WorkClass(
 )
 
 
-def admitting_b2_gate(tmp_path: Path) -> UsageGate:
-    """The B2 state under a reserve block that lists reconciliation's role."""
-    gate = reserve_gate(tmp_path, clock=ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
-    cap_all_but_reserve(gate)
-    return gate
-
-
 def assert_the_reserve_still_protects(gate: UsageGate) -> None:
     """The block was read and still refuses a low task: without this, an inert block (one the
     gate could not read) would admit reconciliation vacuously."""
@@ -392,7 +387,7 @@ class TestAdmittedReconciliation:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         caplog.set_level(logging.INFO, logger=_STEP_ASIDE_LOGGER)
-        gate = admitting_b2_gate(tmp_path)
+        gate = b2_gate(tmp_path, ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
 
         checks = [
             ReserveStepAside(gate, clock=MonotonicClock()).check('p', site=site)
@@ -405,7 +400,7 @@ class TestAdmittedReconciliation:
 
     @pytest.mark.asyncio
     async def test_a_recon_call_is_served_by_the_reserve(self, tmp_path: Path) -> None:
-        gate = admitting_b2_gate(tmp_path)
+        gate = b2_gate(tmp_path, ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
         try:
             async with gate.invoke_slot(park=False, work_class=RECONCILIATION_WORK_CLASS) as slot:
                 leased = slot.account_name
@@ -421,7 +416,7 @@ class TestAdmittedReconciliation:
     ) -> None:
         caplog.set_level(logging.INFO, logger=_STEP_ASIDE_LOGGER)
         entered = record_stage_runs(monkeypatch)
-        gate = admitting_b2_gate(tmp_path)
+        gate = b2_gate(tmp_path, ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
         async with open_reserve_harness(tmp_path, gate) as harness:
             await buffer_events(harness, 3)
             assert (await harness.buffer.should_trigger('test-project'))[0]
@@ -437,18 +432,21 @@ class TestAdmittedReconciliation:
 
 
 def test_the_shipped_accounts_file_admits_reconciliation_and_no_other_new_work() -> None:
-    """Leo's ruling of 2026-12-17, pinned to the tracked file: a misspelt role fails here."""
+    """Leo's ruling of 2026-12-17, pinned to the tracked file: a misspelt role, or a second
+    background role added beside reconciliation, fails here."""
     reserve = UsageCapConfig(accounts_file=str(usage_accounts_file(source_checkout()))).reserve
     assert isinstance(reserve, ActiveReserve)
     config = reserve.config
     protected = config.next_reset(datetime.now(UTC)) + timedelta(hours=1)
     assert not config.in_release_window(protected)
 
+    assert config.admit_background_roles == (RECONCILIATION_WORK_CLASS.role,)
     assert admits(config, RECONCILIATION_WORK_CLASS, protected)
     for tier in ('low', 'medium'):
         task = WorkClass(kind=WorkKind.TASK, project_id='dark_factory', tier=tier)
         assert not admits(config, task, protected), tier
-    assert not admits(config, WorkClass(kind=WorkKind.BACKGROUND), protected)
+    for role in (None, 'architect_eval', 'legibility'):
+        assert not admits(config, WorkClass(kind=WorkKind.BACKGROUND, role=role), protected), role
 
 
 async def wait_until(holds: Callable[[], Awaitable[bool]]) -> None:
