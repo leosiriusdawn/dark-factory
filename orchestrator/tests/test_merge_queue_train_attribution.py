@@ -97,6 +97,7 @@ def _make_group_req(
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.merge_verify_workspace = False
     config.max_advance_attempts = 3
+    config.verify_host_policy = 'prefer_local'
 
     return GroupMergeRequest(
         task_id=task_id,

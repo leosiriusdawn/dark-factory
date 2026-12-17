@@ -3049,10 +3049,6 @@ async def _advance_train(
         )
 
 
-# Until task 6106 lands, a remote MemoryMax kill reads as a red train verdict.
-_TRAIN_REMOTE_VERIFY_MAX_MEMBERS = 2
-
-
 async def _run_verify_reaped(
     verify: Coroutine[Any, Any, MergeOutcome | None],
     *,
@@ -3098,17 +3094,13 @@ class _TrainVerifyHost:
     async def acquire(
         cls, worker: _TrainMergeHost, req: GroupMergeRequest, merge_wt: Path,
     ) -> _TrainVerifyHost:
-        """Lease a host slot for *req*, never waiting for one.
-
-        A train of more than ``_TRAIN_REMOTE_VERIFY_MAX_MEMBERS`` members takes
-        only the local slot. No free slot leaves the train unleased on local.
+        """Lease a host slot for *req* under the project's
+        ``verify_host_policy``, never waiting for one. No free slot leaves the
+        train unleased on local.
         """
         allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
-        if len(req.member_task_ids) > _TRAIN_REMOTE_VERIFY_MAX_MEMBERS:
-            lease = allocator.acquire_local(factory)
-        else:
-            lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
+        lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
         return cls(worker, allocator, factory, lease, req.task_id, req.request_id)
 
     @property
@@ -3331,9 +3323,9 @@ async def _do_train_merge(
         (which, by stacking, already carries all member commits).
     (d) Workspace verify — ``run_scoped_verification`` with ``is_merge_verify=True``
         enforces the workspace-wide post-merge green gate (scenario 5).  It
-        runs on a host leased from the worker's allocator (a remote only for
-        trains of at most ``_TRAIN_REMOTE_VERIFY_MAX_MEMBERS`` members), or
-        unleased on local when no slot is free.  A transport fault on the
+        runs on a host leased from the worker's allocator under the project's
+        ``verify_host_policy``, whatever the member count, or unleased on
+        local when no slot is free.  A transport fault on the
         remote re-runs the verify on local and is never a derail.
     (e) CAS advance — :func:`_advance_train`'s bounded loop atomically
         updates the main ref, re-verifying a tip rebased onto a moved main
