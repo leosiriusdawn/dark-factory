@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from orchestrator.evals.price_sheet import (
@@ -40,6 +41,7 @@ from orchestrator.shadow_budget import (
     at_list,
     records_spend,
 )
+from orchestrator.shadow_types import CostBasis
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
@@ -48,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     'NoPlanBasis',
+    'SpendMemo',
     'budget_spend_pricer',
     'price_window',
     'read_budget_sheet',
@@ -74,15 +77,85 @@ def read_budget_sheet(env: Mapping[str, str]) -> PriceSheet | NoPlanBasis:
     return sheet
 
 
+@dataclass(frozen=True)
+class _CellKey:
+    """What one cell's spend reads besides the sheet and the rules: its row's cost fields and its result file's stat."""
+
+    cell_id: str
+    cost_basis: CostBasis
+    cost_usd: float
+    cost_credits: float
+    result_path: Path
+    result_inode: int
+    result_mtime_ns: int
+    result_size: int
+
+
+def _key_of(cell: ShadowCell) -> _CellKey | None:
+    """None when the row names no result file or it cannot be stat'ed: that cell is priced afresh every time."""
+    if cell.result_path is None:
+        return None
+    try:
+        stat = cell.result_path.stat()
+    except (OSError, ValueError):
+        return None
+    return _CellKey(
+        cell.cell_id, cell.cost_basis, cell.cost_usd, cell.cost_credits,
+        cell.result_path, stat.st_ino, stat.st_mtime_ns, stat.st_size,
+    )
+
+
+class SpendMemo:
+    """Each window cell's spend as last priced, reused while its key, the sheet and the rules are unchanged.
+
+    So an evaluation re-reads only the results that are new or rewritten. It
+    keeps only the last call's cells, so it never outgrows one window. The
+    open gate and the storm guard may price at once from their threads, so the
+    sheet and rules and the spends priced on them are read and replaced as one
+    pair: a racing call can only cost a re-read, never pair a spend with
+    another sheet.
+    """
+
+    def __init__(self) -> None:
+        self._last: tuple[tuple[PriceSheet, PurchaseRules] | None, Mapping[_CellKey, CellSpend]] = (
+            None, {},
+        )
+
+    def price(
+        self, cells: Sequence[ShadowCell], sheet: PriceSheet, rules: PurchaseRules,
+    ) -> BudgetSpend:
+        basis, last = self._last
+        known = last if basis == (sheet, rules) else {}
+        kept: dict[_CellKey, CellSpend] = {}
+        counted: list[CellSpend] = []
+        for cell in cells:
+            if not records_spend(cell):
+                continue
+            key = _key_of(cell)
+            spend = None if key is None else known.get(key)
+            if spend is None:
+                spend = _price_one(cell, sheet, rules)
+            if key is not None:
+                kept[key] = spend
+            counted.append(spend)
+        self._last = ((sheet, rules), kept)
+        return BudgetSpend(tuple(counted))
+
+
 def price_window(
-    cells: Sequence[ShadowCell], *, sheet: PriceSheet | NoPlanBasis, rules: PurchaseRules,
+    cells: Sequence[ShadowCell],
+    *,
+    sheet: PriceSheet | NoPlanBasis,
+    rules: PurchaseRules,
+    memo: SpendMemo | None = None,
 ) -> BudgetSpend:
-    """The budget's figure over *cells*: each one that records spend, on the plan basis where it can be."""
+    """The budget's figure over *cells*: each one that records spend, on the plan basis where it can be.
+
+    A *memo* kept across calls spares re-reading the results that did not change.
+    """
     if isinstance(sheet, NoPlanBasis):
         return BudgetSpend.all_at_list(cells, sheet.reason)
-    return BudgetSpend(tuple(
-        _price_one(cell, sheet, rules) for cell in cells if records_spend(cell)
-    ))
+    return (memo or SpendMemo()).price(cells, sheet, rules)
 
 
 def _price_one(cell: ShadowCell, sheet: PriceSheet, rules: PurchaseRules) -> CellSpend:
@@ -110,12 +183,15 @@ def budget_spend_pricer(config: OrchestratorConfig, env: Mapping[str, str]) -> B
     """The coordinator's budget pricer: each call re-reads the sheet and the purchase rules.
 
     So a newly dropped-in sheet, or a hot-reloaded ``routing.allowed_models``,
-    applies at the next storm or open evaluation, without a restart.
+    applies at the next storm or open evaluation, without a restart. A cell's
+    result is read again only when it, its row, the sheet or the rules changed
+    (:class:`SpendMemo`).
     """
+    memo = SpendMemo()
 
     def price(cells: Sequence[ShadowCell]) -> BudgetSpend:
         spend = price_window(
-            cells, sheet=read_budget_sheet(env), rules=PurchaseRules.from_config(config),
+            cells, sheet=read_budget_sheet(env), rules=PurchaseRules.from_config(config), memo=memo,
         )
         if spend.fallbacks:
             logger.warning(

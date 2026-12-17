@@ -11,6 +11,7 @@ price, a ChatGPT login with no measured capacity), never a real price.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ from orchestrator.evals.shadow_budget_pricing import (
     read_budget_sheet,
 )
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_budget import BudgetSpend, CellSpend, SpendBasis
+from orchestrator.shadow_budget import BudgetPricer, BudgetSpend, CellSpend, SpendBasis
 from orchestrator.shadow_types import CostBasis, ShadowCellState
 
 _LOGGER = 'orchestrator.evals.shadow_budget_pricing'
@@ -296,3 +297,52 @@ class TestBudgetSpendPricer:
         assert str(sheet_path) in (before.cells[0].fallback or '')
         assert after.cells[0].basis is SpendBasis.PLAN
         assert len(self._warnings(caplog)) == 1
+
+
+def _overwrite_keeping_stat(path: Path) -> None:
+    """Replace *path*'s bytes with garbage of the same length and restore its mtime: a read would now fail."""
+    before = path.stat()
+    path.write_bytes(b'x' * before.st_size)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+class TestPricerMemo:
+    """The pricer re-reads a cell's result only when its row, its result file, the sheet or the rules changed."""
+
+    def _pricer(self, tmp_path: Path) -> BudgetPricer:
+        return budget_spend_pricer(
+            OrchestratorConfig(), {PRICE_SHEET_ENV: str(write_sheet_file(tmp_path))},
+        )
+
+    def test_an_unchanged_result_is_not_read_again(self, tmp_path: Path) -> None:
+        price = self._pricer(tmp_path)
+        cell = seat_cell(tmp_path)
+        assert cell.result_path is not None
+        first = price([cell])
+        _overwrite_keeping_stat(cell.result_path)
+        assert first.cells[0].basis is SpendBasis.PLAN
+        assert price([cell]) == first
+
+    def test_a_rewritten_result_is_read_again(self, tmp_path: Path) -> None:
+        price = self._pricer(tmp_path)
+        cell = seat_cell(tmp_path)
+        assert cell.result_path is not None
+        price([cell])
+        cell.result_path.write_text('{not json')
+        [again] = price([cell]).cells
+        assert again.basis is SpendBasis.LIST
+        assert str(cell.result_path) in (again.fallback or '')
+
+    def test_a_changed_row_is_priced_again(self, tmp_path: Path) -> None:
+        price = self._pricer(tmp_path)
+        cell = glm_cell(tmp_path)
+        first = price([cell])
+        later = price([replace(cell, cost_credits=200.0)])
+        assert later.usd == pytest.approx(first.usd + 100.0 * 0.01)
+
+    def test_a_changed_sheet_prices_the_cell_again(self, tmp_path: Path) -> None:
+        price = self._pricer(tmp_path)
+        cell = seat_cell(tmp_path)
+        first = price([cell])
+        write_sheet_file(tmp_path, seat={**SHEET.seat.model_dump(mode='json'), 'monthly_price': 104.0})
+        assert price([cell]).usd == pytest.approx(2 * first.usd)
