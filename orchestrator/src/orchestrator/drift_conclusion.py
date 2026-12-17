@@ -58,12 +58,13 @@ class NoResultReason(StrEnum):
 class DriftLegRun:
     """One full-gate run of a drift leg on its host at one commit.
 
-    ``failing_names`` are the tests the run failed: junit ids (or, with no
-    junit collected, the ids parsed from the pytest text), then the run_all
+    ``failing_names`` are the tests the run failed: junit ids (or, when junit
+    named none, the ids parsed from the pytest text), then the run_all
     members that failed. A pass names nothing, ``()``; a failure names at
     least one test, or is ``None`` when nothing it printed names one (a lint
-    failure, say). ``archive_paths`` are the run's archived logs on the
-    dispatching host, and ``cause_hint`` is the run's own failure line.
+    failure, say). ``archive_paths`` are the archived logs the run reported on
+    the dispatching host, which need not be all it archived, and
+    ``cause_hint`` is the run's own failure line.
     """
 
     leg: DriftLeg
@@ -123,9 +124,10 @@ def _failing_names(result: VerifyResult) -> tuple[str, ...] | None:
     """The tests *result* failed, ``()`` for a pass, ``None`` for a failure that names none."""
     if result.passed:
         return ()
-    ids = result.failing_test_ids
-    if ids is None:
-        ids = node_ids_of(parse_pytest_failures(result.test_output))
+    # An empty junit list falls back too: a multi-module verify unions its
+    # children's ids, so a clean sibling's [] can stand beside a module whose
+    # junit was never collected but whose text names the failure.
+    ids = result.failing_test_ids or node_ids_of(parse_pytest_failures(result.test_output))
     names: tuple[str, ...] = tuple(dict.fromkeys([*ids, *(result.run_all_failed_members or [])]))
     return names or None
 
@@ -276,7 +278,9 @@ def _describe(run: DriftLegRun) -> str:
         text += _describe_failure(run)
     if run.archive_paths:
         return text + '; archived logs: ' + ', '.join(run.archive_paths)
-    return text + '; no logs archived'
+    # Not 'no logs archived': a passing local leg archives its junit report and
+    # plan but reports no paths for them (verify.run_verification).
+    return text + '; no archived log paths reported'
 
 
 def _describe_failure(run: DriftLegRun) -> str:

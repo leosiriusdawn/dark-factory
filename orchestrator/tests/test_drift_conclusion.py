@@ -411,6 +411,16 @@ def test_a_passing_run_names_no_failing_tests_and_keeps_its_archive_and_hint():
         (BOOM,),
     ),
     (
+        # A multi-module merge verify unions its children's junit ids: a clean
+        # sibling ([]) beside a module whose junit was never collected leaves
+        # [] although the text names the failure.
+        _result(
+            passed=False, category='test_failure', failing_test_ids=[],
+            test_output=f'FAILED {BOOM} - Failed: Timeout',
+        ),
+        (BOOM,),
+    ),
+    (
         _result(passed=False, category='test_failure', run_all_failed_members=['test_run_gui_scripts.sh']),
         ('test_run_gui_scripts.sh',),
     ),
@@ -422,7 +432,10 @@ def test_a_passing_run_names_no_failing_tests_and_keeps_its_archive_and_hint():
         ),
         (BOOM, 'tests/test_y.py::test_bang', 'test_run_gui_scripts.sh'),
     ),
-], ids=['junit_ids', 'pytest_text_fallback', 'run_all_members', 'ids_then_members_deduplicated'])
+], ids=[
+    'junit_ids', 'pytest_text_fallback', 'empty_junit_falls_back_to_pytest_text',
+    'run_all_members', 'ids_then_members_deduplicated',
+])
 def test_a_failing_run_names_its_failing_tests(result, names):
     assert _run(DriftLeg.REMOTE, result).failing_names == names
 
@@ -514,7 +527,10 @@ def test_the_divergence_escalation_detail_names_failing_tests_archives_and_the_c
         assert path in detail
     assert HINT in detail
     assert 'no parseable failing test names' in detail
-    assert 'no logs archived' in detail
+    # A passing local leg archives its junit report and plan without reporting
+    # their paths, so the detail claims only that none were reported.
+    assert 'no archived log paths reported' in detail
+    assert 'no logs archived' not in detail
     for name in MANY[:20]:
         assert name in detail
     for name in MANY[20:]:

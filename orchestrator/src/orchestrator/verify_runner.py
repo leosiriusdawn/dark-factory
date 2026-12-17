@@ -4061,8 +4061,10 @@ class DriftCheckResult:
                    .failing_names): () when that leg passed or nothing was
                    compared; None when the leg failed and named no test.
     local_archive_paths / remote_archive_paths:
-                   Each first run's archived logs on this host; () when it
-                   archived nothing or nothing was compared.
+                   The archived logs each first run reported on this host;
+                   () when it reported none or nothing was compared.  A
+                   passing local leg reports none, though it archives its
+                   junit report and plan.
     escalated:     True when a new divergence escalation was submitted.
     reason:        Why a NO_RESULT outcome concluded nothing; None otherwise.
     """

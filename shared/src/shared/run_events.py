@@ -317,8 +317,8 @@ class EventType(StrEnum):
     #     ALWAYS present, so a consumer never has to tell an absent key apart
     #     from a clean result: the two *_category keys carry '' for a clean arm,
     #     *_failing_names a list ([] for a green arm, null for a red arm that
-    #     named no test) and *_archive_paths a list of that arm's archived logs
-    #     (task 8927).  A non-empty category such as 'merge_flake_suppressed'
+    #     named no test) and *_archive_paths a list of the archived logs that
+    #     arm reported (task 8927).  A non-empty category such as 'merge_flake_suppressed'
     #     marks an arm whose green came from a flake-suppression rerun
     #     (verify.apply_merge_flake_suppression) rather than a clean first pass —
     #     i.e. the two hosts agreed, but one of them only agreed on a retry.
