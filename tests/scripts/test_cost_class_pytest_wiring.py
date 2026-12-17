@@ -9,13 +9,21 @@ marked large.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 from nested_pytest_session import run_nested_pytest
 
-from df_pytest_cost_class import CENSUS_ENV, MODE_ENV, VERIFY_ROLE_ENV
+from df_pytest_cost_class import (
+    CENSUS_ENV,
+    MODE_ENV,
+    VERIFY_ROLE_ENV,
+    CostClass,
+    Mode,
+    cost_class_scope,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -446,3 +454,48 @@ def test_enforcement_not_advice_is_the_default(inner: pytest.Pytester) -> None:
     result = inner.runpytest_inprocess()
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(['*CostClassViolation*spawn `true` requires medium*'])
+
+
+_TEMP_ROOT_CONFTEST = (
+    'import tempfile\n'
+    'from pathlib import Path\n'
+    '\n'
+    'import df_pytest_cost_class\n'
+    '\n'
+    '_PREVIOUS = []\n'
+    '\n'
+    '\n'
+    'def pytest_configure(config):\n'
+    '    _PREVIOUS.append(tempfile.tempdir)\n'
+    "    tempfile.tempdir = str(Path(__file__).parent / 'session-temp')\n"
+    '    df_pytest_cost_class.arm_cost_class_enforcement(config)\n'
+    '\n'
+    '\n'
+    'def pytest_unconfigure(config):\n'
+    '    tempfile.tempdir = _PREVIOUS.pop()\n'
+)
+
+
+def test_each_armed_session_classifies_walks_against_its_own_temp_root(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The temp root is read when a session arms, and an inner session's root never leaks out.
+
+    The inner session's temp root is ``session-temp``, so a walk of its sibling
+    is a walk outside every root it may touch for free. The outer session armed
+    first, against its own temp dir, which holds this test's tmp_path.
+    """
+    monkeypatch.setenv(MODE_ENV, 'raise')
+    inner.makeconftest(_TEMP_ROOT_CONFTEST)
+    (inner.path / 'session-temp').mkdir()
+    sibling = inner.path / 'sibling'
+    sibling.mkdir()
+    inner.makepyfile(test_inner=f'import os\n\n\ndef test_walks_a_sibling():\n    os.walk({str(sibling)!r})\n')
+
+    result = inner.runpytest_inprocess()
+
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(['*test_walks_a_sibling*walk*sibling*requires host*'])
+    with cost_class_scope(declared=CostClass.SMALL, mode=Mode.RAISE, label='outer') as scope:
+        os.walk(tmp_path)
+    assert scope.violations == []
