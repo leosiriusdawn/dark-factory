@@ -31,15 +31,15 @@ Check the current host's delegation instructions, tools, model list and
 limits. Use native discovery such as `list_agent_models` where offered.
 A native model can be absent from T3's list and vice versa.
 
-In T3 Code, call `orchestrator_capabilities` once per thread before the
-first `delegate_task`. Reuse an existing result. Use `search` on that call
-for a specific requested model if needed. The list can be shortened
-(`omittedModels`). Refresh only after an error or a user-named provider
-change, per the host. Check the actual tool schema where the host exposes
-different names or options.
+In T3 Code, use `orchestrator_capabilities` once per thread before the
+first `delegate_task`. Reuse an existing result. For a mixed team start
+with the unfiltered catalogue. For a specific model you can use `search`
+on that call. Refresh only after an error or a user-named provider change.
+If a filter or `omittedModels` leaves a requested route unconfirmed, say
+what the list omitted. Don't infer unavailability or guess its settings.
 
 - Check `canRunChildTask`, cross-provider eligibility
-  (`canRunCrossProviderChildTask`), constraints and supported runtime modes.
+  (`canRunCrossProviderChildTask`), constraints and any listed `runtimeModes`.
   Match the model on a runnable **instance**. Two instances of the same
   driver can have different availability.
 - Resolve names against model IDs and labels. Take the option ID, allowed
@@ -56,8 +56,10 @@ Post the roster before launch with a brief reason for each choice. Estimate
 usage from comparable runs where possible. As a rough historical guide,
 a Sonnet seat at medium to high effort used 50–150k tokens in 5–20 minutes.
 Mark unknown estimates and avoid extrapolating across providers. Wait for
-confirmation for a large run (roughly ten seats or a million tokens) or an
-unresolved proposal. Otherwise proceed.
+confirmation before a large run (roughly ten seats or a million tokens).
+Otherwise launch independent ready seats. Hold only an unresolved seat
+and its dependents. Unattended, report any binding request you cannot
+fulfil and the dependent work left undone.
 
 | Seat and assignment | Deliverable | Provider and model | Effort | Tool | Isolation | After |
 |---|---|---|---|---|---|---|
@@ -136,11 +138,12 @@ Assume a fresh context. Give each seat the following in its own brief.
    counting, exclusion, population and normalisation rules.
 4. Bound allowed edits, tools and side effects. Keep review seats read-only.
    Require the seat to return questions and blockers to you and stop there.
-   Reserve agent management, skills and workflows, scheduling, and
-   user-facing reports for the lead. For hosts without Claude's
-   [seat definitions](agents/team-medium.md), apply equivalent restrictions
-   including the excluded servers through available tool controls. State
-   remaining limits in the brief and flag any that cannot be enforced.
+   When the host doesn't load the Claude seat type, read the shared
+   restrictions in [team-medium.md](agents/team-medium.md) beside this
+   skill and translate them into the brief. Prohibit managing or spawning
+   agents, invoking skills or workflows, scheduling, publishing findings,
+   and using T3 orchestration or Playwright tools. Apply available tool
+   controls and flag any limits enforced only by instruction.
 5. Name the verification to perform and the evidence to return.
 
 Launch ready seats concurrently within host limits. Share a checkout for
@@ -150,57 +153,76 @@ capture usage and duration as completions arrive.
 
 ### In T3 Code
 
-Follow the host's native versus delegated routing rules for **each** seat.
+Apply the host's routing rules per seat. Use `delegate_task` for another
+provider (even with a native agent type), user-requested settings, settings
+beyond the lead's, a separate checkout or PR, background work, or an
+explicit request for that tool. Otherwise use a same-provider native
+foreground child when it offers the model. A background-only native tool
+such as some hosts' `invoke_subagent` cannot take that route. Use Workflow
+only when explicitly requested in T3.
 
-- Use `delegate_task` for another provider, user-requested settings, a
-  separate checkout or PR, background work, or an explicit request for
-  that tool. Use one call per seat. Keep the lead in this thread.
-  Use Workflow only when explicitly requested.
-- Otherwise use a native child for foreground work on the same provider
-  when the native tool offers the model and supports the route. For
-  Codex, check `spawn_agent`'s override rules, use `fork_turns: "none"`
-  for permitted model or effort overrides and wait with `wait_agent`.
-  Claude's native path is below.
+#### Configure a delegate
 
-For `delegate_task`, put the complete brief in `task`, without secrets.
-Choose a suitable `role`. Set `target.providerInstanceId` and `target.model`
-to the selected IDs and put model settings in `target.options`. Omitted
-fields can inherit the lead's settings. Check for unintended premium
-options. Use `options: {}` to clear inherited options for a deliberate
-provider default. Stay within the lead's permissions.
+Put the whole brief in `task`, without secrets. Select `role` and set
+`target.providerInstanceId` and `target.model` from the same catalogue
+entry. Build `target.options` as an object keyed by advertised option ID.
+For example, where supported, Neon at extra high uses
+`{"thought_level":"xhigh"}`, GPT at high uses `{"reasoningEffort":"high"}`
+and Claude at high uses `{"effort":"high"}`.
 
-Illustrative `target` objects, **only if confirmed by the live catalogue**.
-The option spelling belongs to the selected model.
+Inspect `inheritedOptions`. For an optionless model or clean provider
+defaults, clear inheritance with `options: {}`. For a custom effort, also
+override unwanted inherited premium settings with supported defaults
+where available. Check the returned model and options against the roster.
 
-```json
-[
-  {"providerInstanceId":"antigravity","model":"gemini-4-neon","options":{"thought_level":"xhigh"}},
-  {"providerInstanceId":"codex","model":"gpt-6.3-astra","options":{"reasoningEffort":"high"}},
-  {"providerInstanceId":"claude-proxy","model":"claude-fable-5-2","options":{"effort":"high"}}
-]
-```
+`delegate_task` cannot load Claude seat definitions or enforce their
+tool denies, even for a Claude model. A `review` role still permits writes
+if the environment does. Omit `runtimeMode` unless the user requests a
+supervised child. Narrower modes can pause for human approval in the host
+UI and do not enforce read-only access. Never exceed the lead's permissions.
 
-Use `isolation: "worktree"` on the call for a separate checkout. T3
-prepares it from the parent commit. Uncommitted edits stay behind. Let T3
-create it and have the seat return the commit and verification evidence.
-For a shared review, point to the exact accessible revision or draft.
-A lead working in a different checkout from the thread must identify it
-explicitly.
+#### Choose the checkout
 
-Keep the returned `taskId` and follow `next`. A wait timeout leaves the
-task running. Honour instructions to end the turn and let completion wake
-you. Don't poll a running task, start a watcher or launch a duplicate.
-Handle questions and approvals through the host. Use `task_cancel` on a
-running task before replacing it or when it is no longer wanted. If the
-user reduces the team, cancel the excess tasks without replacing them. Start
-each delegated review or re-check with a fresh `delegate_task` carrying
-the current brief, relevant findings and objections.
+- **Isolated writers.** Check the thread's checkout (`t3_worktree_status`
+  if unsure) and its HEAD. T3 creates each `isolation: "worktree"` from
+  that commit. Commit prerequisites there first when authorised. If the
+  intended base is elsewhere, serialise edits in the intended checkout
+  or integrate patches from readers. A path in the prompt cannot change
+  T3's base. Never create child worktrees yourself or direct isolated
+  writers into a shared path. Have each writer edit only its own checkout,
+  verify, commit and return the SHA, branch, path and test results.
+- **Reviewers.** Pin the exact integrated commit range and accessible
+  checkout. Use worktree isolation when the base matches and write
+  isolation matters. For `isolation: "shared"`, compare status and diff
+  before and after review. Freeze any uncommitted draft under review.
+
+#### Track completion
+
+Use the default asynchronous dispatch for parallel seats. Reserve `mode: "wait"` for
+a result needed this turn (at most 45 seconds). Timeouts, questions and
+approval requests end the wait without cancelling the task.
+
+Keep each `taskId` and follow `next`. After a completion wakeup, use
+`task_status` if the result wasn't delivered. Reading the `summary` marks
+it delivered. Check for `workState: "result_available"` and a successful
+outcome. A finished turn with `waiting_for_children` still has live work.
+Record each result and advance only seats whose inputs are complete.
+When nothing else is ready, end the turn for the next wakeup. Never poll
+running peers or launch watchers or duplicates.
+
+Use `task_cancel` by task ID for running seats you replace or no longer
+need. Discover deferred tools through the host. Never interrupt the child
+thread directly. If the user reduces the team, cancel the excess without
+replacement. Each new delegated review or re-check gets a fresh
+`delegate_task` with the current brief, relevant findings and objections.
 
 ### Native agents and Claude Code
 
-Outside T3, use the available native facilities within their advertised
-limits. If a model or control is unavailable, report the gap. Never
-substitute a CLI or a new session for a failed delegation.
+For eligible native seats inside or outside T3, follow the native tool's
+limits. For Codex, check `spawn_agent`'s override rules, use
+`fork_turns: "none"` for permitted model or effort overrides and wait with
+`wait_agent`. Report an unavailable route. Never switch tools, launch a CLI
+or open a new session to bypass a failed delegation.
 
 In standalone Claude Code, the user's `/team` invocation opts into team
 orchestration. Where the host permits, prefer Workflow for large or
@@ -213,10 +235,11 @@ In T3, the dispatch rules above take precedence.
   `team-xhigh`, `team-max`). The definitions in `agents/team-<effort>.md`
   carry effort and tool denies. Built-in types and forks lack those
   definitions. Use foreground agents in T3.
-- For Claude Workflow, load `workflow-authoring`
-  for the script API. Give each `agent()` a phase title and output schema.
+- For Claude Workflow, load `workflow-authoring` for the script API.
+  Give each `agent()` a phase title and output schema.
   Derive its route from a single effort value as in
-  `` const seat = (effort, model) => ({ effort, model, agentType: `team-${effort}` }) ``.
+  `` const seat = (effort, model) => ({ effort, agentType: `team-${effort}`, ...(model ? { model } : {}) }) ``.
+  Pass the chosen model unless deliberately inheriting that same model.
   Keep `disallowedTools` in the definitions only. A resumed script can
   still hand its critic a stale draft. Dispatch a critic of your edits
   separately against the current result.
@@ -226,8 +249,10 @@ In T3, the dispatch rules above take precedence.
 Read each result and check evidence, including schema-valid answers with
 empty or placeholder content. Verify critical claims yourself or have a
 skeptic try to refute them. For a degenerate result, correct the brief and
-retry once. Report any remaining gap. Keep large outputs in an accessible
-scratch file and digest them before forwarding.
+retry once. Use a fresh request ID for a new attempt if you supply one.
+Inspect earlier edits before retrying a writer and integrate only the
+accepted changes. Report any remaining gap. Keep large outputs in an
+accessible scratch file and digest them before forwarding.
 
 Check the join between results separately. Compare rules figure by figure
 before adding totals or publishing a ratio. For example, counting unattended
