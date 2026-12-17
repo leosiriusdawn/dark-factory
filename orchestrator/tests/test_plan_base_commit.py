@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _plan_model_helpers import read_model
 from test_plan_revalidation_skip import (
     _confirm,
     _confirm_plan_architect,
@@ -151,7 +152,7 @@ async def test_confirmed_revalidation_stamps_the_dispatch_base(
 
     assert outcome == WorkflowOutcome.PLANNED
     assert f.artifacts.read_base_commit() == 'oldmain123'
-    assert f.artifacts.read_plan_model().lifecycle.base_commit == 'oldmain123'
+    assert read_model(f.artifacts).lifecycle.base_commit == 'oldmain123'
 
 
 @pytest.mark.parametrize('success', [False, True], ids=['capped', 'no_confirm'])
@@ -168,7 +169,7 @@ async def test_unconfirmed_revalidation_keeps_the_prior_stamp(
     outcome = await f.wf._plan()
 
     assert outcome == WorkflowOutcome.PLANNED
-    assert f.artifacts.read_plan_model().lifecycle.base_commit == 'planbase789'
+    assert read_model(f.artifacts).lifecycle.base_commit == 'planbase789'
 
 
 @pytest.mark.parametrize('stamped_base', ['planbase789', None], ids=['stamped', 'unstamped'])
@@ -191,4 +192,4 @@ async def test_post_review_replan_restores_the_prior_plan_base(
 
     assert outcome == WorkflowOutcome.DONE
     replan.assert_awaited_once()
-    assert wf.artifacts.read_plan_model().lifecycle.base_commit == stamped_base
+    assert read_model(wf.artifacts).lifecycle.base_commit == stamped_base
