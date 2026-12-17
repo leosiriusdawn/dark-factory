@@ -1176,13 +1176,23 @@ and it promotes every held follow-up at once (below), whichever of the
 three statuses the holder takes.
 
 **Promotion** removes a held task's holder edge and stamps
-`followup_hold.promoted {by, at, ref}` in one backend write
-(`followup_hold.py::promote`), then journals one
-`followup_promoted {task_id, by, ref}` event. The exception is a human
+`followup_hold.promoted {by, at, ref}`, then journals one
+`followup_promoted {task_id, by, ref}` event. Its closure is walked level by
+level, and each level's tasks land in one backend write
+(`followup_hold.py::promote`,
+`TaskBackendProtocol.drop_edges_with_metadata`); a task's event is journaled
+only after its write. The exception is a human
 `update_task` replacement. There, the caller's own write drops the edge, and
 the stamp follows as a second write under the same lock, only once that
 write has landed (`followup_hold.py::promote_after_update`). It never writes
-`metadata.pending_since`, so a promoted task keeps its wait age. The
+`metadata.pending_since`, so a promoted task keeps its wait age. Every
+follow-up hold event (`followup_held`, `followup_promoted`,
+`followup_promotion_deferred`, `followup_hold_backfilled`,
+`followup_holder_protected`; `models/reconciliation.py::LEDGER_EVENT_TYPES`)
+is a recorded row in the event buffer: it never counts toward
+`reconciliation.backlog_hard_limit`, never starts a reconciliation run and
+never reaches a stage, and it is swept with the drained rows once older than
+`EventBuffer.cleanup_drained`'s max age. The
 contract is `plans/follow-up-filing-shape-prd.md` §3 decision 14 and §4.3.
 Every promotion runs under the write lock of the held task's project. For a
 trigger in the same project that is the trigger's own lock; an external
@@ -1238,13 +1248,17 @@ citation (below) takes it after the trigger's lock is released:
   so the cancelled-dependency sweep finds no held dependents. The same call
   on a holder already at that status releases whatever is still held, so a
   release that stopped partway, or that a guard deferred in part, can be
-  finished. Measured on 2026-11-22, df's holder had 2,903 held follow-ups;
-  releasing that many on a test SQLite store held the project's write lock
-  for 22.6 s. It also journals one `followup_promoted` per task, which is
-  more than the default reconciliation backlog limit of 500
-  (`reconciliation.backlog_hard_limit`). Until reconciliation drains those
-  events, the project's backlog gate escalates writes while an orchestrator
-  is live, and refuses them otherwise.
+  finished. The release journals its `followup_promoted` events in one
+  buffer write (`TaskInterceptor.hold_emit_batch`, `EventBuffer.push_many`),
+  not through the event queue, so neither the queue nor the backlog grows
+  with it; if that write fails, each event falls back to the queue with a
+  WARNING. df's holder had 2,903 held follow-ups on 2026-11-22. Measured on
+  2026-12-17 (task 11406) on a test SQLite store, a `set_task_status` that
+  released 3,000 took 8.8 s and 10.5 s in two runs, against 109.4 s for the
+  code before it, on the same host under heavy load. The backlog grew by 1,
+  the holder's own `task_status_changed` event. Before, it grew by 3,001,
+  which the default limit of 500 (`reconciliation.backlog_hard_limit`)
+  refused.
 
 **When a promotion fails.** A promotion that another write set off runs
 after that write has landed, and its failure never fails the write: the
