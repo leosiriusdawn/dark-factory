@@ -22,6 +22,7 @@ import dataclasses
 import logging
 import subprocess
 from collections.abc import AsyncIterator, Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -49,7 +50,7 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
-from shared.project_layout import verify_logs_dir
+from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify
@@ -62,6 +63,7 @@ from orchestrator.git_ops import (
     MergeVerifyLeaseHeld,
     WorktreeKind,
 )
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.merge_lane import MergeLane, intake
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
@@ -70,6 +72,13 @@ from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import lane_lock_path
+from orchestrator.verify_outcome_store import (
+    NodeExecution,
+    Outcome,
+    Stage,
+    non_passing,
+    run_identity,
+)
 from orchestrator.verify_runner import (
     DriftDetector,
     HostAllocator,
@@ -2385,15 +2394,20 @@ _REMOTE_DRIFT_RED = VerifyResult(
 )
 
 
-def _laptop_runner_answering(tmp_path: Path, verdict: VerifyResult, ssh_stderr: str) -> RemoteRunner:
-    """A REAL RemoteRunner named 'laptop' whose transport answers every git call, and every ssh verify with *verdict*."""
+def _laptop_runner_answering(
+    tmp_path: Path, verdict: VerifyResult, ssh_stderr: str, *, outcomes_db: Path | None = None,
+) -> RemoteRunner:
+    """A REAL RemoteRunner named 'laptop' whose transport answers every git call, and every ssh verify with *verdict*.
+
+    Given *outcomes_db*, the runner records the per-test outcomes *verdict* ships there.
+    """
 
     async def transport(argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
         if argv[0] == 'git':
             return (0, '', '')
         return (0, result_to_json(verdict), ssh_stderr)
 
-    return gated_remote_runner('laptop', 'laptop.local', 'origin', tmp_path, run=transport)
+    return gated_remote_runner('laptop', 'laptop.local', 'origin', tmp_path, outcomes_db=outcomes_db, run=transport)
 
 
 @pytest.mark.asyncio
@@ -2432,7 +2446,33 @@ class TestDriftLegsArchiveAndNameTheirFailures:
         archived = sorted(path for path in drift_dir.rglob('*') if path.is_file()) if drift_dir.exists() else []
         named = [path for path in archived if str(path) in escalation.detail]
         assert named, f'the escalation names no archived log under {drift_dir}: {escalation.detail}'
-        assert all(path.is_file() for path in named)
         (diverged,) = scene.event_store.data_for(EventType.drift_check_diverged)
         assert diverged['remote']['failing_names'] == [_DRIFT_PROBE_BOOM]
         assert diverged['remote']['archive_paths'], 'the remote run must name its archived logs'
+
+    async def test_each_remote_leg_run_records_its_outcomes_as_a_drift_check_of_the_sampled_task(
+        self, tmp_path: Path,
+    ) -> None:
+        db = verify_outcomes_db(tmp_path)
+        boom = NodeExecution(_DRIFT_PROBE_BOOM, Outcome.FAIL, 0.5, 'AssertionError', 'AssertionError: boom')
+        red = dataclasses.replace(
+            _REMOTE_DRIFT_RED, leg_outcomes=(LegOutcomes.of('orchestrator', None, [boom]),),
+        )
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        laptop = _laptop_runner_answering(tmp_path, red, '', outcomes_db=db)
+        scene.allocator = HostAllocator([laptop], quarantine=scene.quarantine)
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_diverged]
+        now = datetime.now(UTC)
+        recorded = non_passing(db, since=now - timedelta(hours=1), until=now + timedelta(hours=1))
+        assert recorded is not None
+        run_keys = sorted({row.run_key for row in recorded})
+        # The first remote leg and its same-commit re-run: a re-run records as a drift check too.
+        assert len(run_keys) == 2
+        identities = [run_identity(db, run_key) for run_key in run_keys]
+        assert [
+            None if run is None else (run.stage, run.runner, run.task_id, run.dispatch_reason)
+            for run in identities
+        ] == [(Stage.MERGE, 'laptop', 'task-11001', 'drift_check')] * 2

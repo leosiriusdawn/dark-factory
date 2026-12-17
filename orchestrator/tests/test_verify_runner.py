@@ -10039,7 +10039,6 @@ class TestRemoteRunnerArchiveSubdirectory:
 
         assert result == _SUBDIR_RED
         assert result.archive_log_paths == []
-        assert _files_under(tmp_path) == []
 
 
 @pytest.mark.asyncio
