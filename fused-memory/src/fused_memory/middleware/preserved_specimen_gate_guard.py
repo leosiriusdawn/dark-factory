@@ -22,10 +22,10 @@ filing passes trivially, and an unkeyable one reads back as "not preserved".
 
 THE DISCRIMINATOR.  A submission requests a reset when two readings agree.
 Both read the texts the gate is persisted from, the title and the description,
-as ``sqlite_task_backend.py::SqliteTaskBackend.add_task`` makes them: a
-title-less submission's prompt supplies its title and, absent a description,
-its description; a titled submission's prompt is never persisted and is not
-read.  Stage 1's ``flag_asserts_stranded``, over that title read as
+as ``fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.add_task``
+makes them: a title-less submission's prompt supplies its title and, absent a
+description, its description; a titled submission's prompt is never persisted
+and is not read.  Stage 1's ``flag_asserts_stranded``, over that title read as
 ``suggested_action`` and that description read as ``description``, bounds the
 class, so the vocabulary has one home; no ``flag_type`` is passed, because a
 title is not a flag type.  Inside that bound this layer also requires
@@ -216,10 +216,16 @@ def _requests_nothing(text: str, move: re.Match[str]) -> bool:
     )
 
 
-def _reset_view(
+def _persisted_title_and_description(
     title: str | None, description: str | None, prompt: str | None
 ) -> tuple[str | None, str | None]:
-    """The (title, description) the gate is persisted from, per ``sqlite_task_backend.py::SqliteTaskBackend.add_task``."""
+    """The (title, description) the gate is persisted from.
+
+    The rule is ``fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.add_task``'s,
+    copied rather than imported;
+    ``fused-memory/tests/test_preserved_specimen_gate_guard.py::TestPersistedTextsLockstep``
+    fails if the two drift apart.
+    """
     if title:
         return title, description
     return prompt, description or prompt
@@ -233,11 +239,14 @@ def submission_requests_reset(
     The module docstring's DISCRIMINATOR paragraph states the rule.  Total
     over ``None``.  Pure, sync, no I/O.
     """
-    view_title, view_description = _reset_view(title, description, prompt)
+    persisted_title, persisted_description = _persisted_title_and_description(
+        title, description, prompt
+    )
     return flag_asserts_stranded(
-        {'suggested_action': view_title, 'description': view_description}
+        {'suggested_action': persisted_title, 'description': persisted_description}
     ) and any(
-        _moves_a_task_out_of_in_progress(text) for text in (view_title, view_description)
+        _moves_a_task_out_of_in_progress(text)
+        for text in (persisted_title, persisted_description)
     )
 
 
