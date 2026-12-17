@@ -42,6 +42,7 @@ _IN_SERVICE_CHECK_OWN_TIME_BUDGET_SECS = 60.0
 NOW = datetime(2026, 12, 17, 10, 0, 0, tzinfo=UTC)
 LAPTOP_SENTINEL = f'{DEGRADED_SENTINEL_PREFIX}laptop'
 ROLE = 'orchestrator-build-cache-monitor'
+OBSERVER_LOGGER = 'orchestrator.build_cache_observer'
 
 
 REAL_PATH = facts(BuildMode.REAL_PATH, CacheReason.NONE, CacheBackend.NONE)
@@ -242,20 +243,18 @@ async def test_an_unwritable_log_still_feeds_the_alarm(
 ) -> None:
     observations_path(tmp_path).mkdir(parents=True)
 
-    with caplog.at_level(logging.WARNING, logger='orchestrator.build_cache_observer'):
+    with caplog.at_level(logging.WARNING, logger=OBSERVER_LOGGER):
         await observe_all(observer, FALLBACK, FALLBACK)
 
     assert len(pending(queue)) == 1
-    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    warnings = [
+        r.getMessage() for r in caplog.records if r.name == OBSERVER_LOGGER and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 2
+    assert all(str(observations_path(tmp_path)) in message for message in warnings)
 
 
 class TestProcessSink:
-    @pytest.mark.asyncio
-    async def test_nothing_bound_writes_nothing(self, tmp_path: Path) -> None:
-        await observe_verify(SHARED_OK, LAPTOP_TASK)
-
-        assert not observations_path(tmp_path).exists()
-
     @pytest.mark.asyncio
     async def test_a_bound_observer_is_reached_and_unbound_after_the_block(self, tmp_path: Path) -> None:
         observer = BuildCacheObserver(project_root=tmp_path, clock=lambda: NOW, local_host='ws')

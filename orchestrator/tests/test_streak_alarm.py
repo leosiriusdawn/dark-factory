@@ -25,6 +25,7 @@ from orchestrator.streak_alarm import (
 )
 
 ROLE = 'orchestrator-test-monitor'
+ALARM_LOGGER = 'orchestrator.streak_alarm'
 PREFIX = '__test_streak__'
 LAPTOP = f'{PREFIX}laptop'
 WS = f'{PREFIX}ws'
@@ -273,10 +274,13 @@ def test_a_failed_clear_is_retried_at_the_next_healthy_result(
     degrade(alarm, 2)
     [l1] = pending(queue)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger=ALARM_LOGGER):
         alarm.observe_healthy('laptop')
     assert [r.id for r in pending(queue)] == [l1.id]
-    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert any(
+        r.name == ALARM_LOGGER and r.levelno == logging.WARNING and LAPTOP in r.getMessage()
+        for r in caplog.records
+    )
 
     alarm.observe_healthy('laptop')
     assert pending(queue) == []
