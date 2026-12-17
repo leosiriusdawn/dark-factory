@@ -11178,8 +11178,10 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Exact lookup of the tasks whose top-level ``metadata[key]`` matches ``value``.
 
-        Searches every status, including ``deferred`` and ``cancelled``, which
-        ``search_tasks`` does not. Semantics: plans/task-metadata-lookup-prd.md.
+        Searches every status, including ``deferred`` and ``cancelled``. It reads
+        the task store, so unlike ``search_tasks`` it also sees a planning-mode task
+        before ``commit_planning`` (the curator corpus gains those only at commit).
+        Semantics: plans/task-metadata-lookup-prd.md.
 
         Args:
             project_root: Absolute path to project root.
