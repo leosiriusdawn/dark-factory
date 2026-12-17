@@ -11,8 +11,10 @@ from orchestrator.evals.paired_stats import (
     BOOTSTRAP_RESAMPLES,
     PairedDifference,
     RatioDifference,
+    RatioOfSums,
     bootstrap_mean_ci,
     bootstrap_ratio_difference,
+    bootstrap_ratio_of_sums,
     paired_field_difference,
 )
 
@@ -143,3 +145,62 @@ class TestRatioDifference:
     def test_a_non_finite_value_is_refused(self, bad: float) -> None:
         with pytest.raises(ValueError, match='finite'):
             bootstrap_ratio_difference([(1.0, 1.0, 1.0, 1.0), (bad, 1.0, 1.0, 1.0)])
+
+
+class TestRatioOfSums:
+    """sum(numerators)/sum(denominators), bootstrapped over paired units (tasks)."""
+
+    def test_the_ratio_is_the_fsum_of_numerators_over_the_fsum_of_denominators(self) -> None:
+        units = [(0.1, 0.3), (0.2, 0.7), (0.3, 1.0)]
+        result = bootstrap_ratio_of_sums(units)
+        assert result.n == 3
+        assert result.ratio == math.fsum([0.1, 0.2, 0.3]) / math.fsum([0.3, 0.7, 1.0])
+
+    def test_no_units_give_no_ratio_and_no_interval(self) -> None:
+        assert bootstrap_ratio_of_sums([]) == RatioOfSums(
+            n=0, ratio=None, ci_low=None, ci_high=None, undefined_resamples=0,
+        )
+
+    def test_one_unit_gives_a_ratio_but_no_interval(self) -> None:
+        result = bootstrap_ratio_of_sums([(3.0, 2.0)])
+        assert (result.n, result.ratio, result.ci_low, result.ci_high) == (1, 1.5, None, None)
+        assert result.undefined_resamples == 0
+
+    def test_a_constant_ratio_gives_a_degenerate_interval(self) -> None:
+        result = bootstrap_ratio_of_sums([(1.0, 2.0), (2.0, 4.0), (4.0, 8.0)])
+        assert (result.ratio, result.ci_low, result.ci_high) == (0.5, 0.5, 0.5)
+        assert result.undefined_resamples == 0
+
+    def test_a_ninety_percent_interval_lies_inside_the_ninety_five_percent_one(self) -> None:
+        units = [(1.0, 2.0), (3.0, 1.0), (2.0, 2.0), (0.5, 1.5), (4.0, 3.0), (1.0, 1.0)]
+        wide = bootstrap_ratio_of_sums(units, confidence=0.95)
+        narrow = bootstrap_ratio_of_sums(units, confidence=0.90)
+        assert wide.ci_low is not None and wide.ci_high is not None
+        assert narrow.ci_low is not None and narrow.ci_high is not None
+        assert wide.ci_low <= narrow.ci_low <= narrow.ci_high <= wide.ci_high
+        assert narrow == bootstrap_ratio_of_sums(units, confidence=0.90)
+
+    def test_a_zero_denominator_sum_gives_no_ratio_and_no_interval(self) -> None:
+        result = bootstrap_ratio_of_sums([(1.0, 0.0), (2.0, 0.0)])
+        assert (result.n, result.ratio, result.ci_low, result.ci_high) == (2, None, None, None)
+
+    def test_an_undefined_resample_is_dropped_from_the_interval_and_counted(self) -> None:
+        # Resampling the second unit twice leaves no denominator: that resample
+        # has no ratio. The defined ones are 1 (unit 1 twice) and 2.
+        result = bootstrap_ratio_of_sums([(1.0, 1.0), (1.0, 0.0)])
+        assert result.ratio == 2.0
+        assert 0 < result.undefined_resamples < BOOTSTRAP_RESAMPLES
+        assert (result.ci_low, result.ci_high) == (1.0, 2.0)
+
+    @pytest.mark.parametrize('bad', [math.nan, math.inf, -math.inf])
+    def test_a_non_finite_value_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValueError, match='finite'):
+            bootstrap_ratio_of_sums([(1.0, 1.0), (bad, 1.0)])
+
+    def test_an_interval_without_two_units_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='interval'):
+            RatioOfSums(n=1, ratio=1.0, ci_low=1.0, ci_high=1.0, undefined_resamples=0)
+
+    def test_two_units_with_a_ratio_but_no_interval_are_refused(self) -> None:
+        with pytest.raises(ValueError, match='interval'):
+            RatioOfSums(n=2, ratio=1.0, ci_low=None, ci_high=None, undefined_resamples=0)

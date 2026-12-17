@@ -18,6 +18,7 @@ gives.
 from __future__ import annotations
 
 import itertools
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -446,13 +447,30 @@ async def rendered(
     control: str | None = None,
     window: CellWindow | None = None,
 ) -> str:
-    """The full report's text over *project*'s *shape* cells, as ``eval-shadow report --shape`` prints it."""
+    """The full report's text over *project*'s *shape* cells, as ``eval-shadow report --shape`` prints it.
+
+    The price sheet is the one the CLI would read: under conftest's absent
+    ORCH_EVAL_PRICE_SHEET pin, none; and, as there, only for the implementer shape.
+    """
     # Imported here so a module that only seeds never loads the report stack.
+    from shared.config_models import UsageCapConfig
+
+    from orchestrator.evals.price_sheet import load_price_sheet, price_sheet_path
+    from orchestrator.evals.shadow_all_in import AllInPricing
+    from orchestrator.evals.shadow_cell_pricing import PurchaseRules
     from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
 
+    pricing = None
+    if shape is ShadowShape.IMPLEMENTER:
+        path = price_sheet_path(os.environ)
+        pricing = AllInPricing(
+            sheet=load_price_sheet(path),
+            rules=PurchaseRules(frozenset(), UsageCapConfig(), frozenset()),
+            path=path,
+        )
     report = await read_full_report(
         project.db_path, project_id=PROJECT_ID, shapes=(shape,), candidate=candidate,
-        control=control, n_min=n_min, window=window,
+        control=control, n_min=n_min, window=window, pricing=pricing,
     )
     return render_full_text(report)
 

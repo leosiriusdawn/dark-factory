@@ -5,7 +5,6 @@ the projects it verifies. Schema only lives here: remote path rules belong to
 orchestrator.config.VerifyRunnerConfig, which every consumer validates through.
 """
 
-import os
 import re
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
@@ -14,6 +13,8 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
+
+from orchestrator.operator_config_home import operator_config_dir
 
 ROSTER_FILE_ENV = 'ORCH_VERIFY_HOSTS_FILE'
 
@@ -30,15 +31,12 @@ def roster_file_path(env: Mapping[str, str]) -> Path:
     override = env.get(ROSTER_FILE_ENV)
     if override:
         return Path(override)
-    config_home = env.get('XDG_CONFIG_HOME')
-    if not config_home:
-        home = env.get('HOME')
-        if not home:
-            raise RosterFileError(
-                f'cannot locate the verify-host roster: none of {ROSTER_FILE_ENV}, XDG_CONFIG_HOME and HOME is set'
-            )
-        config_home = os.path.join(home, '.config')
-    return Path(config_home) / 'orchestrator' / 'verify-hosts.yaml'
+    config_dir = operator_config_dir(env)
+    if config_dir is None:
+        raise RosterFileError(
+            f'cannot locate the verify-host roster: none of {ROSTER_FILE_ENV}, XDG_CONFIG_HOME and HOME is set'
+        )
+    return config_dir / 'verify-hosts.yaml'
 
 
 class _Frozen(BaseModel):

@@ -78,6 +78,7 @@ __all__ = [
     'render_arm_pairs',
     'render_completeness',
     'render_headline',
+    'scored_by_arm',
 ]
 
 HEADLINE_TITLE = 'headline: each arm against the control (shadow_eval.control), over the tasks both scored'
@@ -166,7 +167,7 @@ def compare_arms(
     shape_cells: ShapeCells, *, control: str | None, n_min: int, candidate: str | None = None,
 ) -> tuple[ArmComparison, ...]:
     """Every pair of *shape_cells*' arms, the control's first; with *candidate*, only its own."""
-    scored = _scored_by_arm(shape_cells)
+    scored = scored_by_arm(shape_cells)
     controls = sorted(arm for arm in scored if arm.candidate == control)
     others = sorted(arm for arm in scored if arm.candidate != control)
     pairs = [
@@ -181,8 +182,12 @@ def compare_arms(
     )
 
 
-def _scored_by_arm(shape_cells: ShapeCells) -> dict[ArmKey, dict[str, ScoredCell]]:
-    """Each arm's decided, readable settled cells by task id."""
+def scored_by_arm(shape_cells: ShapeCells) -> dict[ArmKey, dict[str, ScoredCell]]:
+    """Each arm's decided, readable settled cells by task id: the tasks an arm scored.
+
+    The one definition of an arm's scored tasks, shared by the headline and the
+    all-in view (evals/shadow_all_in.py), so both speak of the same tasks.
+    """
     scored: defaultdict[ArmKey, dict[str, ScoredCell]] = defaultdict(dict)
     for reading in shape_cells.readings.values():
         if isinstance(reading, ScoredCell) and not reading.undecided:

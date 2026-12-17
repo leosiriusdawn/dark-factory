@@ -11,8 +11,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
+import _shadow_all_in_seed as all_in_seed
 from _shadow_judge_seed import seat, write_judgement
 from _shadow_report_seed import (
     BLOCKED_REVIEW_METRICS,
@@ -28,6 +30,8 @@ from _shadow_report_seed import (
     seed_tipped_cell,
 )
 
+from orchestrator.evals import configs
+from orchestrator.evals.shadow_all_in import AllInPricing
 from orchestrator.evals.shadow_judge_records import JudgeName, Side, swap_sampled
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
 from orchestrator.run_store import ShadowCell
@@ -57,6 +61,52 @@ _AFTER_OPEN = OPENED_AT + timedelta(hours=1)
 _TIMED = {'active_secs': 900.0, 'waited_secs': 300.0, 'iterations': 3, 'plan_steps': 2}
 _FAILING = {'tests_pass': False}
 
+GOLDEN_PRICING = AllInPricing(
+    sheet=all_in_seed.SHEET, rules=all_in_seed.RULES, path=Path('/sheets/eval-price-sheet.yaml'),
+)
+"""A test-local price sheet, so the golden shows the all-in section on both bases."""
+
+
+def _spend(
+    candidate: str, roles: Mapping[str, tuple[str, float, str]], verify_wall_secs: float,
+) -> dict[str, Any]:
+    """What an implementer cell records for the all-in section: role usage, dispatched models, verify time.
+
+    Built by ``_shadow_all_in_seed.arm_metrics``, the one builder of those fields,
+    for an arm that passes; its active time is ``_TIMED``'s, which the call sites
+    merge in beside it.
+    """
+    arm = all_in_seed.SeededArm(
+        candidate, roles, verify_wall_secs=verify_wall_secs,
+        active_secs=_TIMED['active_secs'], not_usable=frozenset(),
+    )
+    return all_in_seed.arm_metrics(arm, task_id='')
+
+
+_CONTROL_SPEND = _spend(
+    CONTROL,
+    {'implementer': ('opus', 3.0, 'cli'), 'debugger': ('opus', 0.5, 'cli'), 'reviewer': ('opus', 1.0, 'cli')},
+    1800.0,
+)
+_METERED_SPEND = _spend(
+    METERED,
+    {
+        'implementer': (configs.KIMI_MODEL, 1.5, 'price_table'),
+        'debugger': (configs.KIMI_MODEL, 0.5, 'price_table'),
+        'reviewer': ('opus', 1.0, 'cli'),
+    },
+    2400.0,
+)
+_SUBSCRIPTION_SPEND = _spend(
+    SUBSCRIPTION,
+    {
+        'implementer': (configs.GLM_MODEL, 0.3, 'price_table'),
+        'debugger': (configs.GLM_MODEL, 0.1, 'price_table'),
+        'reviewer': ('opus', 0.1, 'cli'),
+    },
+    1200.0,
+)
+
 
 async def seed_golden_store(project: SeededProject) -> None:
     """The implementer, architect, consequence and end-to-end cells, judgements, a skip and production spend."""
@@ -76,11 +126,15 @@ def _implementer(project: SeededProject, cell_id: str, candidate: str, task: str
 def _seed_implementer(project: SeededProject) -> None:
     """The control, a metered candidate, a subscription candidate and its one-step variant over four blocks."""
     controls = {
-        task: _implementer(project, f'ctl-{task}', CONTROL, task, cost_usd=4.0, metrics=_TIMED)
+        task: _implementer(
+            project, f'ctl-{task}', CONTROL, task, cost_usd=4.0, metrics={**_TIMED, **_CONTROL_SPEND},
+        )
         for task in _IMPLEMENTER_TASKS
     }
     for task in _IMPLEMENTER_TASKS:
-        metrics = {**_TIMED, 'active_secs': 600.0, **(_FAILING if task == '9103' else {})}
+        metrics = {
+            **_TIMED, **_METERED_SPEND, 'active_secs': 600.0, **(_FAILING if task == '9103' else {}),
+        }
         # The metered line's re-run has measured abandoned spend; the one-step line's lost cell has none.
         rerun = {'attempts': 2, 'abandoned_cost_usd': 0.4, 'abandoned_cost_credits': 0.0} if task == '9104' else {}
         cell = _implementer(project, f'met-{task}', METERED, task, cost_usd=2.5, metrics=metrics, **rerun)
@@ -88,20 +142,22 @@ def _seed_implementer(project: SeededProject) -> None:
             _judge(cell, controls[task])
     subscribed = {'cost_basis': CostBasis.SUBSCRIPTION, 'cost_usd': 0.5, 'cost_credits': 3.0}
     for task in ('9101', '9102'):
-        _implementer(project, f'sub-{task}', SUBSCRIPTION, task, metrics=_TIMED, **subscribed)
+        _implementer(
+            project, f'sub-{task}', SUBSCRIPTION, task, metrics={**_TIMED, **_SUBSCRIPTION_SPEND}, **subscribed,
+        )
     seed_cell(
         project.store, cell_id='sub-9103', candidate=SUBSCRIPTION, task_id='9103',
         stratum=_DF, cost_basis=CostBasis.SUBSCRIPTION, state=ShadowCellState.CAP_EXCLUDED,
         reason=CellEndReason.STUCK.value,
     )
     _implementer(project, 'sub-9104', SUBSCRIPTION, '9104', metrics=UNREVIEWED_METRICS, **subscribed)
-    _implementer(project, 'one-9101', ONE_STEP, '9101', metrics=_TIMED, **subscribed)
+    _implementer(project, 'one-9101', ONE_STEP, '9101', metrics={**_TIMED, **_SUBSCRIPTION_SPEND}, **subscribed)
     seed_cell(
         project.store, cell_id='one-9102', candidate=ONE_STEP, task_id='9102', stratum=_DF,
         cost_basis=CostBasis.SUBSCRIPTION, state=ShadowCellState.FAILED, reason=LOST_TO_RESTARTS,
         attempts=3, abandoned_cost_usd=None, abandoned_cost_credits=None,
     )
-    _implementer(project, 'one-9103', ONE_STEP, '9103', metrics=_TIMED, **subscribed)
+    _implementer(project, 'one-9103', ONE_STEP, '9103', metrics={**_TIMED, **_SUBSCRIPTION_SPEND}, **subscribed)
     written = EventStore(project.db_path, 'run-golden').emit(
         EventType.shadow_cell_skipped,
         task_id='9104',

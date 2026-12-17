@@ -11,6 +11,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+import _shadow_all_in_seed as all_in_seed
 import pytest
 from _shadow_judge_seed import seat, write_judgement
 from _shadow_report_seed import (
@@ -32,6 +33,7 @@ from _shadow_report_seed import (
     table_rows,
 )
 
+from orchestrator.evals.shadow_all_in import ALL_IN_TITLE, AllInPricing
 from orchestrator.evals.shadow_arms import (
     ARM_PAIRS_TITLE,
     COMPLETENESS_TITLE,
@@ -63,6 +65,9 @@ ARCHITECT = 'architect-fable52-max'
 E2E = 'end-to-end-fable52'
 PHASE_SHAPES = tuple(shape for shape in ShadowShape if shape.subject is ShadowSubject.PHASE)
 _N_MIN = 2
+_PRICING = AllInPricing(
+    sheet=all_in_seed.SHEET, rules=all_in_seed.RULES, path=Path('/sheets/eval-price-sheet.yaml'),
+)
 
 
 @pytest.fixture
@@ -104,6 +109,7 @@ async def _full(
     return await read_full_report(
         project.db_path, project_id=PROJECT_ID, shapes=shapes, candidate=candidate,
         control=control, n_min=_N_MIN, window=window,
+        pricing=_PRICING if ShadowShape.IMPLEMENTER in shapes else None,
     )
 
 
@@ -182,7 +188,7 @@ class TestComposition:
         with pytest.raises(RunsDbMissingError):
             await read_full_report(
                 missing, project_id=PROJECT_ID, shapes=PHASE_SHAPES, candidate=None,
-                control=None, n_min=_N_MIN,
+                control=None, n_min=_N_MIN, pricing=_PRICING,
             )
         assert not missing.parent.exists()
 
@@ -190,6 +196,25 @@ class TestComposition:
     async def test_the_steward_shape_is_refused_as_no_phase_shape(self, project):
         with pytest.raises(UnsupportedShapeError):
             await _full(project, shapes=(ShadowShape.STEWARD,))
+
+    @pytest.mark.asyncio
+    async def test_pricing_is_required_exactly_with_the_implementer_shape(self, project):
+        with pytest.raises(ValueError, match='pricing is required'):
+            await read_full_report(
+                project.db_path, project_id=PROJECT_ID, shapes=(ShadowShape.IMPLEMENTER,), candidate=None,
+                control=CTL, n_min=_N_MIN, pricing=None,
+            )
+        with pytest.raises(ValueError, match='pricing is required'):
+            await read_full_report(
+                project.db_path, project_id=PROJECT_ID, shapes=(ShadowShape.ARCHITECT,), candidate=None,
+                control=CTL, n_min=_N_MIN, pricing=_PRICING,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_report_without_the_implementer_shape_has_no_all_in_section(self, project):
+        report = await _full(project, shapes=(ShadowShape.ARCHITECT,))
+
+        assert report.all_in is None
 
 
 def _title_positions(text: str, titles: list[str]) -> list[int]:
@@ -414,7 +439,7 @@ class TestJson:
         payload = json.loads(json.dumps((await _full(project, window=window)).to_dict()))
 
         assert set(payload) == {
-            'kind', 'project_id', 'db_path', 'n_min', 'control', 'window', 'complete', 'shapes',
+            'kind', 'project_id', 'db_path', 'n_min', 'control', 'window', 'complete', 'shapes', 'all_in',
         }
         assert payload['kind'] == 'shadow_report'
         assert (payload['project_id'], payload['db_path']) == (PROJECT_ID, str(project.db_path))
@@ -442,3 +467,36 @@ class TestJson:
         [architect] = [e for e in payload['shapes'] if e['shape'] == ShadowShape.ARCHITECT.value]
         assert [line['candidate'] for line in architect['architect_lines']] == [ARCHITECT]
 
+
+
+class TestAllIn:
+    """The all-in section (evals/shadow_all_in.py), composed right after the headline."""
+
+    @pytest.mark.asyncio
+    async def test_the_all_in_block_sits_between_the_headline_and_arm_against_arm(self, project):
+        all_in_seed.seed_all_in_store(project)
+
+        text = render_full_text(await _full(project, shapes=(ShadowShape.IMPLEMENTER,)))
+
+        positions = _title_positions(text, [HEADLINE_TITLE, ALL_IN_TITLE, ARM_PAIRS_TITLE])
+        assert positions == sorted(positions)
+
+    @pytest.mark.asyncio
+    async def test_the_dict_carries_the_all_in_reports_dict(self, project):
+        all_in_seed.seed_all_in_store(project)
+
+        report = await _full(project, shapes=(ShadowShape.IMPLEMENTER,))
+
+        assert report.all_in is not None
+        assert json.loads(json.dumps(report.to_dict()))['all_in'] == json.loads(
+            json.dumps(report.all_in.to_dict()),
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_report_without_the_implementer_shape_has_no_all_in(self, project):
+        all_in_seed.seed_all_in_store(project)
+
+        report = await _full(project, shapes=(ShadowShape.ARCHITECT,))
+
+        assert report.all_in is None
+        assert ALL_IN_TITLE not in render_full_text(report)
