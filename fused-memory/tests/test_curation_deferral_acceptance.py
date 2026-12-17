@@ -458,19 +458,32 @@ async def test_a_dead_workers_ticket_is_replayed_once(server):
     config = _config()
     config.curator.batch_max = 1
     create = CuratorDecision(action='create', justification='new work')
-    curator = _Curator(_in_turn({'First': [_WorkerKilled(), create], 'Second': [create], 'Third': [create]}))
+    script = _in_turn({'First': [_WorkerKilled(), create], 'Second': [create], 'Third': [create]})
+    killing: list[asyncio.Task[Any]] = []
+    killed = asyncio.Event()
+
+    def answer(title: str) -> Verdict:
+        verdict = script(title)
+        if isinstance(verdict, _WorkerKilled):
+            # The task asking for a verdict is the worker this one kills.
+            killing.append(cast('asyncio.Task[Any]', asyncio.current_task()))
+            killed.set()
+        return verdict
+
+    curator = _Curator(answer)
     release = hold_first_prepare(curator)
     interceptor, janitor, _ = await server.boot(config, curator)
     try:
         tickets = {title: await _submit(interceptor, title) for title in ('First', 'Second', 'Third')}
-        [worker] = [
-            task for task in asyncio.all_tasks()
-            if task.get_name() == f'task-interceptor-curator-worker-{PROJECT_ID}'
-        ]
     finally:
         release.set()
+    await _bounded(killed.wait())
+    [worker] = killing
+    # Awaited so its exception is retrieved: an unretrieved one is logged at
+    # garbage collection, into whichever test's caplog is open then.
     with pytest.raises(_WorkerKilled):
         await _bounded(worker)
+    assert not interceptor.is_worker_alive(PROJECT_ID)
     assert curator.asked == ['First']
 
     await _bounded(janitor.tick())
