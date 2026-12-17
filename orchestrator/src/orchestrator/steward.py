@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING
 
 from escalation.classify import closed_by_non_sweep_resolver
 from shared.account_reserve import WorkClass, WorkKind
+from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
 from shared.cli_invoke import (
     BUDGET_EXHAUSTED_SUBTYPE,
     invoke_with_cap_retry,
@@ -1191,20 +1192,25 @@ class TaskSteward:
         return self.config.steward_lifetime_budget - self.metrics.total_cost_usd
 
     def _give_up_if_lifetime_budget_spent(self, escalation: Escalation) -> bool:
-        """Re-escalate *escalation* to L1 once the lifetime budget is spent.
+        """Re-escalate *escalation* to L1 once the lifetime budget cannot fund one invocation at the floor.
 
         Returns whether it gave up; the caller must then return at once.
         """
-        if self._remaining_lifetime_budget() > 0:
-            return False
-        self._auto_escalate_to_human(
-            escalation, 'Steward lifetime budget exhausted '
-            f'(${self.metrics.total_cost_usd:.2f} / '
-            f'${self.config.steward_lifetime_budget:.2f})',
-            outcome=StewardBudgetExhausted(),
-        )
-        self._mark_capped(escalation.id)
-        return True
+        remaining = self._remaining_lifetime_budget()
+        try:
+            require_budget_at_floor(remaining, model=self.config.models.steward)
+        except InvocationBudgetBelowFloor as below:
+            self._auto_escalate_to_human(
+                escalation, 'Steward lifetime budget exhausted '
+                f'(${self.metrics.total_cost_usd:.2f} / '
+                f'${self.config.steward_lifetime_budget:.2f}) — '
+                f'${remaining:.2f} left is below the ${below.floor_usd:.2f} '
+                'invocation cost floor (INVOCATION_COST_FLOOR_USD)',
+                outcome=StewardBudgetExhausted(),
+            )
+            self._mark_capped(escalation.id)
+            return True
+        return False
 
     def _give_up_with_wip(
         self, escalation: Escalation, outcome: StewardInterrupted,
