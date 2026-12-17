@@ -533,7 +533,7 @@ def _backend_cap_match(
 
     A standalone pattern wins outright; a GENERIC_CAP_PHRASES hit counts
     only under the same regime rule as the claude guard in
-    ``classify_invocation``.
+    ``_claude_cap_outcome``.
     """
     for pattern in standalone_patterns:
         if pattern.lower() in combined_lower:
@@ -544,6 +544,67 @@ def _backend_cap_match(
     if not confirmed:
         return None
     return next((p for p in GENERIC_CAP_PHRASES if p in combined_lower), None)
+
+
+def _claude_cap_outcome(
+    combined: str,
+    combined_lower: str,
+    *,
+    strict_confirm: bool,
+    has_usage_limit_field: bool,
+) -> CapHit | NearCap | None:
+    """The claude CapHit or NearCap that *combined* reports, or None.
+
+    In order: a CAP_HIT_PREFIXES banner is a CapHit whose reason is the
+    banner sentence; else the structured usage-limit field is a CapHit
+    naming the field; else a NEAR_CAP_PREFIXES banner is a NearCap. None of
+    them counts unless the confirm guard below passes.
+    """
+    # Require both a prefix match AND a secondary confirmation keyword
+    # (defence against false positives on generic prefixes like "You've
+    # used" or "You're close to") — UNLESS strict_confirm=False, which skips
+    # the confirm-keyword guard entirely.
+    #
+    # The CLI's structured usage-limit field (task 9890) is stronger evidence
+    # than a confirm keyword, so it satisfies the guard in both regimes and
+    # names a cap even when no banner prefix matches.
+    #
+    # NOTE — intentional asymmetry, DO NOT 'fix' by unifying the two regimes:
+    # strict_confirm=True is the detect_cap_hit regime (retry-loop / gate
+    # mutation path): a false-positive cap detection here would wrongly pause
+    # a healthy account, so it demands the extra confirm-keyword evidence.
+    # strict_confirm=False is the DD-2 _run_probe regime: the probe only runs
+    # while an account is ALREADY blocked (capped or auth_failed), so any
+    # whiff of a cap-like prefix means "still capped, do not resume" — a
+    # false positive there just means one extra probe cycle, whereas a false
+    # negative (wrongly resuming a still-capped account) burns quota on a
+    # limited account. The two regimes optimise for different failure costs,
+    # so the guard is intentionally asymmetric. See
+    # test_probe_prefix_only_without_confirm_keyword_still_returns_false in
+    # test_usage_gate_exhaustive.py for the historical rationale.
+    has_confirm_keyword = any(kw in combined_lower for kw in CAP_CONFIRM_KEYWORDS)
+    if not (has_usage_limit_field or not strict_confirm or has_confirm_keyword):
+        return None
+
+    for prefix in CAP_HIT_PREFIXES:
+        if prefix.lower() in combined_lower:
+            resets_at = _parse_resets_at(combined)
+            reason = _extract_cap_message(combined, prefix) or f'Cap detected: {prefix}'
+            return CapHit(resets_at=resets_at, reason=reason)
+
+    # Before the near-cap prefixes: the API said the limit was reached, so a
+    # near-cap banner beside the field is still a cap.
+    if has_usage_limit_field:
+        return CapHit(
+            resets_at=_parse_resets_at(combined),
+            reason=f'Cap detected: api_error {USAGE_LIMIT_API_ERROR}',
+        )
+
+    for prefix in NEAR_CAP_PREFIXES:
+        if prefix.lower() in combined_lower:
+            reason = _extract_cap_message(combined, prefix) or f'Near-cap warning: {prefix}'
+            return NearCap(reason=reason)
+    return None
 
 
 def classify_invocation(
@@ -650,49 +711,16 @@ def classify_invocation(
         if pattern is not None:
             return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
 
-    # Claude cap/near-cap detection: require both a prefix match AND a
-    # secondary confirmation keyword (defence against false positives on
-    # generic prefixes like "You've used" or "You're close to") — UNLESS
-    # strict_confirm=False, which skips the confirm-keyword guard entirely.
-    #
-    # The CLI's structured usage-limit field (task 9890) is stronger evidence
-    # than a confirm keyword, so it satisfies the guard in both regimes and
-    # names a cap even when no banner prefix matches.
-    #
-    # NOTE — intentional asymmetry, DO NOT 'fix' by unifying the two regimes:
-    # strict_confirm=True is the detect_cap_hit regime (retry-loop / gate
-    # mutation path): a false-positive cap detection here would wrongly pause
-    # a healthy account, so it demands the extra confirm-keyword evidence.
-    # strict_confirm=False is the DD-2 _run_probe regime: the probe only runs
-    # while an account is ALREADY blocked (capped or auth_failed), so any
-    # whiff of a cap-like prefix means "still capped, do not resume" — a
-    # false positive there just means one extra probe cycle, whereas a false
-    # negative (wrongly resuming a still-capped account) burns quota on a
-    # limited account. The two regimes optimise for different failure costs,
-    # so the guard is intentionally asymmetric. See
-    # test_probe_prefix_only_without_confirm_keyword_still_returns_false in
-    # test_usage_gate_exhaustive.py for the historical rationale.
-    has_confirm_keyword = any(kw in combined_lower for kw in CAP_CONFIRM_KEYWORDS)
-    has_usage_limit_field = result.api_error == USAGE_LIMIT_API_ERROR
-    if has_usage_limit_field or not strict_confirm or has_confirm_keyword:
-        for prefix in CAP_HIT_PREFIXES:
-            if prefix.lower() in combined_lower:
-                resets_at = _parse_resets_at(combined)
-                reason = _extract_cap_message(combined, prefix) or f'Cap detected: {prefix}'
-                return CapHit(resets_at=resets_at, reason=reason)
-
-        # Before the near-cap prefixes: the API said the limit was reached, so
-        # a near-cap banner beside the field is still a cap.
-        if has_usage_limit_field:
-            return CapHit(
-                resets_at=_parse_resets_at(combined),
-                reason=f'Cap detected: api_error {USAGE_LIMIT_API_ERROR}',
-            )
-
-        for prefix in NEAR_CAP_PREFIXES:
-            if prefix.lower() in combined_lower:
-                reason = _extract_cap_message(combined, prefix) or f'Near-cap warning: {prefix}'
-                return NearCap(reason=reason)
+    # Claude cap/near-cap detection (banner prefixes behind a confirm guard,
+    # or the CLI's structured usage-limit field); see _claude_cap_outcome.
+    cap_outcome = _claude_cap_outcome(
+        combined,
+        combined_lower,
+        strict_confirm=strict_confirm,
+        has_usage_limit_field=result.api_error == USAGE_LIMIT_API_ERROR,
+    )
+    if cap_outcome is not None:
+        return cap_outcome
 
     # ServerError — a server-side (HTTP 5xx, incl. 529 Overloaded) API failure.
     # Both sides of this placement are load-bearing (task 3314):
