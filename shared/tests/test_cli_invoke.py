@@ -21,9 +21,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _claude_runner_fixtures import (
-    no_swallowed_hook_errors,  # noqa: F401 — re-export: pytest fixture
-)
+from _transcript_fixtures import assert_no_hook_errors, take_hook_errors
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
@@ -41,6 +39,14 @@ from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountVerdict
 
 pytestmark = pytest.mark.medium
+
+
+@pytest.fixture(autouse=True)
+def _no_swallowed_hook_errors():
+    """Fail a test whose ObservedConfigDir hook raised (the locator swallows it)."""
+    take_hook_errors()
+    yield
+    assert_no_hook_errors()
 
 
 def _make_result(**overrides: Any) -> AgentResult:

@@ -14,16 +14,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import startup_completion_fixtures as scf
-from _claude_runner_fixtures import (
-    CLAUDE_VALID_JSON_STDOUT,
-    no_swallowed_hook_errors,  # noqa: F401 — re-export: pytest fixture
-)
+from _claude_runner_fixtures import CLAUDE_VALID_JSON_STDOUT
 from _transcript_fixtures import (
     append_records,
+    assert_no_hook_errors,
     assistant_record,
     bash_launch,
     bg_launch_result,
     observed_config_dir,
+    take_hook_errors,
     write_transcript,
 )
 from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
@@ -33,6 +32,14 @@ from shared.cli_result import parse_claude_output
 from shared.watchdog_bounds import KillRegime
 
 pytestmark = pytest.mark.medium
+
+
+@pytest.fixture(autouse=True)
+def _no_swallowed_hook_errors():
+    """Fail a test whose ObservedConfigDir hook raised (the locator swallows it)."""
+    take_hook_errors()
+    yield
+    assert_no_hook_errors()
 
 
 # ── run_cli_subprocess timed_out flag ─────────────────────────────────────────
@@ -761,6 +768,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
     _WITNESS_READS = _HELD_READ + 2
 
     @staticmethod
+    @pytest.mark.timing(
+        reason='the child outlives the old flat ceiling by real time; that crossing is the behaviour under test'
+    )
     def _make_delayed_success_proc(
         delay_secs, stdout_bytes, *, reads_observed, min_reads,
         working_idle_secs, absolute_cap_secs,
@@ -786,6 +796,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         async def communicate_side_effect(input=None):
             await asyncio.sleep(delay_secs)
             deadline = _time.monotonic() + _EXTENSION_READS_VALVE_SECS
+            # noqa: wall-clock-deadline — a valve, not a verdict: on expiry the reads witness reports the shortfall  # debt: ticket tkt_0RVCE77JGW0CZGWPSFFZ00REB5
             while len(reads_observed) < min_reads and _time.monotonic() < deadline:
                 await asyncio.sleep(0.005)
             return (stdout_bytes, b'')
@@ -1189,6 +1200,7 @@ class TestUnreadableTranscriptEscapeWiring:
 
         async def _communicate(input=None):
             with contextlib.suppress(TimeoutError):
+                # noqa: wall-clock-deadline — a never-opening barrier must end as a normal exit so the poll-count assertion reports it  # debt: ticket tkt_0RVCE77JGW0CZGWPSFFZ00REB5
                 await asyncio.wait_for(release.wait(), timeout=release_timeout_secs)
             return (payload, b'')
 
