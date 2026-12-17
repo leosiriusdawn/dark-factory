@@ -1103,3 +1103,62 @@ class TestMain:
         code, _, err = _run(WINDOW_ARGS, capsys)
         assert code == 2
         assert str(tmp_path / '.claude' / 'projects') in err
+
+    def test_a_census_without_a_window_exits_2_naming_both_flags(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, out, err = _run(['--projects-root', str(tmp_path)], capsys)
+        assert (code, out) == (2, '')
+        assert '--since' in err and '--until' in err
+
+
+def _write_json(path: Path, value: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+    return path
+
+
+class TestMainValidate:
+    def test_a_complete_report_beside_its_population_exits_0(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = _write_json(tmp_path / 'report.json', _report(_disposition(A_MERGE), _disposition(A_MEMORY)))
+        code, out, _ = _run(['--validate', str(report)], capsys)
+        assert code == 0
+        assert '0 violation(s)' in out
+
+    def test_an_incomplete_report_exits_1_naming_the_missing_entry(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = _write_json(tmp_path / 'report.json', _report(_disposition(A_MERGE)))
+        code, out, _ = _run(['--validate', str(report)], capsys)
+        assert code == 1
+        assert any(A_MEMORY in line for line in out.splitlines())
+        assert '1 violation(s)' in out
+
+    def test_population_overrides_the_sibling_default(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        population = _write_json(tmp_path / 'frozen' / 'roster.json', _small_population())
+        report = _write_json(
+            tmp_path / 'triage' / 'report.json', _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        )
+        code, out, _ = _run(['--validate', str(report), '--population', str(population)], capsys)
+        assert code == 0
+        assert '0 violation(s)' in out
+
+    @pytest.mark.parametrize('missing', ['report', 'population'])
+    def test_a_missing_file_exits_2_naming_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str
+    ) -> None:
+        report = tmp_path / 'report.json'
+        population = tmp_path / 'population.json'
+        if missing != 'report':
+            _write_json(report, _report(_disposition(A_MERGE), _disposition(A_MEMORY)))
+        if missing != 'population':
+            _write_json(population, _small_population())
+        code, out, err = _run(['--validate', str(report)], capsys)
+        assert (code, out) == (2, '')
+        assert str(report if missing == 'report' else population) in err
