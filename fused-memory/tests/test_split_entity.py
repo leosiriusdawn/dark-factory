@@ -13,10 +13,19 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _edge_detail_builder import edge_detail
 from _graph_mutations_fixtures import build_graph_mutations, graph_double
+from _id_resolver_fakes import FakeGraphiti, make_resolver
 from graphiti_core.errors import EdgeNotFoundError
 
 from fused_memory.backends.edge_detail import EdgeDetail, EdgeEndpoint, EdgeUuidNotUniqueError
+from fused_memory.config.schema import EntityMintConfig
 from fused_memory.models.reconciliation import EventType, ReconciliationEvent
+from fused_memory.reconciliation.cli_stage_runner import (
+    DISALLOW_MEMORY_WRITES,
+    STAGE1_DISALLOWED,
+    STAGE3_DISALLOWED,
+)
+from fused_memory.server.boundary_guards import install_boundary_guards
+from fused_memory.server.tools import create_mcp_server, per_use_prefix_resolver
 from fused_memory.services.write_journal import WriteJournal
 
 X = 'uuid-x'
@@ -289,3 +298,121 @@ class TestSplitEntityAfterTheLock:
         await _split(mutations, ['e1'], agent_id='curator-split')
 
         assert mutations.entity_mint_storm_tracked_agents == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# The split_entity MCP tool: ensure_entity_node's mint gate, full uuids only.
+# ---------------------------------------------------------------------------
+
+_TOOL_PROJECT = 'dark_factory'
+_ENTITY = '00000000-0000-4000-8000-0000000000aa'
+_EDGE_1 = '00000000-0000-4000-8000-0000000000e1'
+_EDGE_2 = '00000000-0000-4000-8000-0000000000e2'
+_CURATOR = 'curator-x'
+
+
+def _tool_service(**entity_mint_kwargs) -> AsyncMock:
+    """A mock MemoryService whose entity_mint leaves are a REAL EntityMintConfig.
+
+    Same shape as tests/server/test_entity_mint_authz_gate.py::_mock_service: a
+    bare AsyncMock leaf would be refused by the fail-closed resolver for the
+    wrong reason.
+    """
+    service = AsyncMock()
+    service.config.entity_mint = EntityMintConfig(**entity_mint_kwargs)
+    service.split_entity = AsyncMock(return_value={
+        'status': 'split', 'entity_uuid': _ENTITY, 'new_entity_uuid': 'uuid-new',
+        'new_entity_name': NEW_NAME, 'moved_edges': [], 'failed_edges': [],
+    })
+    return service
+
+
+async def _call_split(server, **overrides) -> dict:
+    return await server._tool_manager.call_tool('split_entity', {
+        'entity_uuid': _ENTITY,
+        'new_name': NEW_NAME,
+        'edge_uuids': [_EDGE_1, _EDGE_2],
+        'project_id': _TOOL_PROJECT,
+        'agent_id': _CURATOR,
+        **overrides,
+    })
+
+
+class TestSplitEntityTool:
+    @pytest.mark.asyncio
+    async def test_is_registered_and_delegates_to_the_service(self):
+        service = _tool_service()
+        server = create_mcp_server(service)
+        assert 'split_entity' in [tool.name for tool in await server.list_tools()]
+
+        result = await _call_split(
+            server, project_id='Dark_Factory', metadata={'_causation_id': 'cause-1'},
+        )
+
+        assert result['status'] == 'split'
+        service.split_entity.assert_awaited_once()
+        kwargs = service.split_entity.await_args.kwargs
+        assert kwargs['entity_uuid'] == _ENTITY
+        assert kwargs['new_name'] == NEW_NAME
+        assert kwargs['edge_uuids'] == [_EDGE_1, _EDGE_2]
+        assert kwargs['project_id'] == _TOOL_PROJECT
+        assert kwargs['agent_id'] == _CURATOR
+        assert kwargs['causation_id'] == 'cause-1'
+        assert '_source' in kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('mint_config', 'overrides', 'error_type'), [
+        pytest.param({}, {'agent_id': 'claude-interactive'}, 'EntityMintNotAuthorized', id='not-allowlisted'),
+        pytest.param({'enabled': False}, {}, 'EntityMintToolDisabled', id='kill-switch'),
+        pytest.param({}, {'new_name': 'task #3222'}, 'EntityMintNonCanonicalName', id='non-canonical-name'),
+    ])
+    async def test_shares_ensure_entity_nodes_mint_gate(self, mint_config, overrides, error_type):
+        service = _tool_service(**mint_config)
+
+        result = await _call_split(create_mcp_server(service), **overrides)
+
+        assert result['status'] == 'refused'
+        assert result['error_type'] == error_type
+        service.split_entity.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('overrides', [
+        pytest.param({'entity_uuid': _ENTITY[:8]}, id='entity-prefix'),
+        pytest.param({'edge_uuids': [_EDGE_1, _EDGE_2[:8]]}, id='edge-prefix'),
+        pytest.param({'edge_uuids': []}, id='no-edges'),
+    ])
+    async def test_requires_full_uuids_and_at_least_one_edge(self, overrides):
+        service = _tool_service()
+
+        result = await _call_split(create_mcp_server(service), **overrides)
+
+        assert result['error_type'] == 'ValidationError'
+        service.split_entity.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_boundary_guard_does_not_expand_an_edge_prefix(self):
+        service = _tool_service()
+        server = create_mcp_server(service)
+        graph_reads = FakeGraphiti(edges={_EDGE_2: 'fact'})
+        install_boundary_guards(
+            server,
+            known_projects={_TOOL_PROJECT: '/df'},
+            prefix_resolver=per_use_prefix_resolver(service, make_resolver(graphiti=graph_reads)),
+        )
+
+        result = await _call_split(server, edge_uuids=[_EDGE_2[:8]])
+
+        assert graph_reads.calls == []
+        assert result['error_type'] == 'ValidationError'
+        service.split_entity.assert_not_awaited()
+
+
+class TestSplitEntityStageClassification:
+    """split_entity mints and moves edges: Stage 3 denied, Stage 1 kept, like ensure_entity_node."""
+
+    def test_is_a_memory_write_denied_to_stage_3_and_kept_for_stage_1(self):
+        tool = 'mcp__fused-memory__split_entity'
+
+        assert tool in DISALLOW_MEMORY_WRITES
+        assert tool in STAGE3_DISALLOWED
+        assert tool not in STAGE1_DISALLOWED
