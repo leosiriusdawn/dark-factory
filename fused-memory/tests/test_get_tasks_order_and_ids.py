@@ -62,10 +62,11 @@ async def _seed(stack: HermeticTaskStack) -> list[str]:
     return ids
 
 
-def _recency(ids: list[str]) -> list[str]:
-    """``ids`` sorted most-recently-updated first, ties by descending id."""
-    stamps = dict(zip(ids, (updated_at for updated_at, _ in _SEED), strict=True))
-    return sorted(ids, key=lambda task_id: (stamps[task_id], int(task_id)), reverse=True)
+def _recency(seeded: list[str], among: list[str] | None = None) -> list[str]:
+    """``among`` (default all of ``seeded``) most-recently-updated first, ties by descending id."""
+    stamps = dict(zip(seeded, (updated_at for updated_at, _ in _SEED), strict=True))
+    chosen = seeded if among is None else among
+    return sorted(chosen, key=lambda task_id: (stamps[task_id], int(task_id)), reverse=True)
 
 
 def _ids_of(result: dict[str, Any]) -> list[str]:
@@ -139,7 +140,7 @@ async def test_ids_compose_with_statuses_fields_and_recency_on_both_seams(tmp_pa
                 order_by=TaskOrder.UPDATED_AT_DESC,
             )
 
-            assert _ids_of(result) == _recency(done_chosen)
+            assert _ids_of(result) == _recency(ids, done_chosen)
             assert all(set(task) == {'id', 'status'} for task in result['tasks'])
             assert {task['status'] for task in result['tasks']} == {'done'}
 

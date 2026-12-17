@@ -37,6 +37,7 @@ from fused_memory.backends.task_backend_types import (
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
+from fused_memory.backends.task_rows_sql import TaskOrder
 
 
 @runtime_checkable
@@ -77,8 +78,15 @@ class TaskBackendProtocol(Protocol):
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
         fields: Sequence[str] | None = None,
+        *,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> GetTasksResult:
-        """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``."""
+        """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``.
+
+        ``ids`` narrows to those tasks, an unknown or non-numeric id omitted;
+        ``order_by`` is ``fused_memory/backends/task_rows_sql.py::TaskOrder``.
+        """
         ...
 
     async def get_task_page(
@@ -88,8 +96,13 @@ class TaskBackendProtocol(Protocol):
         *,
         limit: int,
         offset: int,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
-        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``."""
+        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``.
+
+        ``ids`` and ``order_by`` are as for :meth:`get_tasks`.
+        """
         ...
 
     async def get_task(

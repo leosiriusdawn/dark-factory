@@ -74,6 +74,7 @@ from fused_memory.backends.task_backend_types import (
     TaskFactsRow,
     TaskPageResult,
 )
+from fused_memory.backends.task_rows_sql import TaskOrder
 from fused_memory.config.schema import CuratorConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import (
@@ -7234,9 +7235,14 @@ class TaskInterceptor:
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
         fields: Sequence[str] | None = None,
+        *,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> dict:
         tm = await self._ensure_taskmaster()
-        return dict(await tm.get_tasks(project_root, tag, statuses=statuses, fields=fields))
+        return dict(await tm.get_tasks(
+            project_root, tag, statuses=statuses, fields=fields, ids=ids, order_by=order_by,
+        ))
 
     async def get_task_page(
         self, project_root: str, tag: str | None = None,
@@ -7245,10 +7251,13 @@ class TaskInterceptor:
         *,
         limit: int,
         offset: int,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
         tm = await self._ensure_taskmaster()
         return await tm.get_task_page(
             project_root, tag, statuses=statuses, fields=fields, limit=limit, offset=offset,
+            ids=ids, order_by=order_by,
         )
 
     async def get_statuses(
