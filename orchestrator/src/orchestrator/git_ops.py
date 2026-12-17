@@ -5479,11 +5479,8 @@ class GitOps:
                     _log_reused_on_old_base(worktree_path, train, actual_base)
 
                 await arm_worktree_hooks(worktree_path)
-                # Re-run on reuse so the requeued agent re-acquires a free
-                # port and re-patches its .mcp.json.  The script must be
-                # idempotent (return the same port for the same worktree dir)
-                # to avoid leaking ports across requeues — see the docstring
-                # of _provision_reify_debug_port for the full contract.
+                # Re-run on reuse so the requeued task gets this
+                # provisioning's port; see _provision_reify_debug_port.
                 port = await self._provision_reify_debug_port(worktree_path)
                 reused = WorktreeInfo(
                     path=worktree_path,
@@ -9194,7 +9191,7 @@ class GitOps:
         :meth:`_reattach_cold_worktree`.  Mirrors :meth:`create_worktree`'s
         cold-requeue reuse block:
         0. Lift skip-worktree flags (orchestrator/src/orchestrator/skip_worktree.py);
-           step 6 re-applies the per-lane patch.
+           step 6 re-runs the debug-port script.
         1. Attach the lane onto *full_branch* without moving the branch
            backward or sideways — :meth:`_attach_lane_to_branch` — then
            restore the entry tip and raise :class:`BranchResetError` if the
@@ -10145,20 +10142,23 @@ class GitOps:
     async def _provision_reify_debug_port(self, worktree_path: Path) -> int | None:
         """Run setup-worktree-debug-port.sh in the worktree and return the allocated port.
 
+        The port is the last non-blank line the script prints on stdout.
         Best-effort and fail-open: returns None on any miss or failure so
         worktree creation is never blocked by a debug-port hiccup.
 
-        **Idempotency contract**: This helper is invoked on *both* the
-        fresh-create and reuse/requeue return paths of ``create_worktree``.
-        On reuse the script is re-run to re-acquire a free port and re-patch
-        ``<worktree>/.mcp.json``.  The script (``scripts/setup-worktree-
-        debug-port.sh`` in the provisioned worktree) is therefore expected to
-        be idempotent with respect to the worktree directory — successive calls
-        for the same worktree must return the same port rather than allocating
-        a new one each time.  If the script is not idempotent it may churn
-        (leak) ports across requeues; the existence guard and ``try/except``
-        wrapper below ensure this function itself is always safe to call, but
-        port stability is the script's responsibility.
+        The script's contract is its own header in reify. It picks a free
+        port on each run unless REIFY_DEBUG_PORT is already set, so every
+        provisioning path that runs it (fresh create, cold reuse, warm
+        acquire or reuse) may yield a new port. A task's sessions agree
+        because the workflow reads the port once from
+        ``WorktreeInfo.reify_debug_port`` and exports it as REIFY_DEBUG_PORT
+        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._build_agent_env).
+
+        A script that predates reify task 12230 also writes the port into the
+        lane's .mcp.json and flags it skip-worktree
+        (orchestrator/src/orchestrator/skip_worktree.py). From 12230 on,
+        .mcp.json templates the URL on REIFY_DEBUG_PORT and the script only
+        prints the port and lifts a flag an older run left.
         """
         try:
             script = worktree_path / 'scripts' / 'setup-worktree-debug-port.sh'
