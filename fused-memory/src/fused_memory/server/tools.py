@@ -6084,7 +6084,8 @@ def create_mcp_server(
         yourself first. That refusal is checked BEFORE the citation gate
         repoints anything, so a delete refused for having children has not
         rewritten any task's metadata either — nothing happened, in both
-        senses.
+        senses. A record carrying ``metadata.curator_retain`` is refused
+        first, the same way (``CuratorRetainedError``).
 
         A confirmed ``store='mem0'`` delete leaves a deletion tombstone for
         every record it destroyed, cascaded children included, readable from
@@ -6179,6 +6180,12 @@ def create_mcp_server(
         err, motivating_names = validate_motivating_finding_ids(motivating_finding_ids)
         if err:
             return err
+        # Curator-retain pre-flight, the `refuse_if_children` precedent below:
+        # FIRST, because every later gate may mutate task metadata.
+        if store == 'mem0':
+            await memory_service.refuse_if_curator_retained(
+                [resolved_id], project_id=project_id, cascade=cascade,
+            )
         causation_id, source, _ = _extract_causation(metadata, agent_id)
         # Same write-time override idiom as add_memory's allow_near_duplicate
         # (see below in this module): read off the RAW envelope, and only a
@@ -6675,8 +6682,9 @@ def create_mcp_server(
 
         WHAT "A REFUSED CONSOLIDATION LEAVES THE CORPUS BYTE-IDENTICAL"
         COVERS, exactly: refusals from steps (1)-(4) — authorization,
-        validation, the ``scan_only`` pre-flight and the canonical write
-        itself. It does NOT extend to a per-id refusal below step (4). The
+        validation, a supersede carrying ``metadata.curator_retain``
+        (``CuratorRetainedError``), the ``scan_only`` pre-flight and the
+        canonical write itself. It does NOT extend to a per-id refusal below step (4). The
         MUTATING repoint pass runs over the whole delete set immediately
         after the canonical write, before it is known whether any given id's
         delete can be EARNED, so an id later refused for a non-citation
@@ -6924,6 +6932,11 @@ def create_mcp_server(
         # CitationRepointRequired: writing the canonical cannot clear a
         # finding citation.
         replacement_cache: dict[tuple[str, str], Any] = {}
+        # A curator-retained supersede refuses the whole op here, ahead of
+        # every write. The retain arm is not gated: tagging deletes nothing.
+        await memory_service.refuse_if_curator_retained(
+            supersedes_ids, project_id=project_id,
+        )
         finding_outcomes = await finding_gate.check_many(
             supersedes_ids, 'mem0', motivating_finding_ids=motivating_names,
         )
