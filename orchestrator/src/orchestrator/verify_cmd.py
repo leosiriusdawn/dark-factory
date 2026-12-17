@@ -2152,11 +2152,11 @@ def _xdist_in_play(cmd: VerifyCmd, ini_addopts: Sequence[str]) -> bool:
     else:
         on_argv = any(_is_xdist_option(token) for token in cmd.base_flags)
     in_config = any(_is_xdist_option(token) for token in ini_addopts)
-    disabled = _disables_xdist_plugin(cmd) or 'no:xdist' in ini_addopts
+    disabled = disables_xdist_plugin(cmd) or 'no:xdist' in ini_addopts
     return (on_argv or in_config) and not disabled
 
 
-def _disables_xdist_plugin(cmd: VerifyCmd) -> bool:
+def disables_xdist_plugin(cmd: VerifyCmd) -> bool:
     """True when *cmd* carries ``no:xdist`` (see ``_is_serial_forced``)."""
     if cmd.raw is not None:
         return 'no:xdist' in cmd.raw
@@ -2263,7 +2263,7 @@ def _is_serial_forced(cmd: VerifyCmd) -> bool:
     too — the ``targets`` check is now defensive-only (guards a
     hand-constructed or pre-fix-shaped ``VerifyCmd``) but harmless to keep.
     """
-    if _disables_xdist_plugin(cmd):
+    if disables_xdist_plugin(cmd):
         return True
     if cmd.raw is not None:
         return _raw_pytest_pins_zero_workers(cmd.raw)
