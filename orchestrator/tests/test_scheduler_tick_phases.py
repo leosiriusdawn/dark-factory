@@ -11,7 +11,6 @@ import dataclasses
 import inspect
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -87,7 +86,7 @@ class TestHygienePhases:
     @pytest.mark.asyncio
     async def test_phase_park_gc_evicts_terminal_owner(self, scheduler: Scheduler):
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         scheduler.lock_table.install_parks('A', ['backend'], priority='medium')
         assert scheduler.lock_table.has_parks('A')
 
@@ -535,7 +534,7 @@ class TestPolicySelectionPrepPhases:
     async def test_phase_override_diff_seeds_without_emitting_on_first_tick(self, schedulers: Schedulers):
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         assert scheduler._overrides_initialized is False
@@ -563,7 +562,7 @@ class TestPolicySelectionPrepPhases:
     async def test_phase_override_diff_emits_on_subsequent_tick(self, schedulers: Schedulers):
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         # Simulate "already past the first tick": initialized, with an empty
@@ -810,7 +809,7 @@ class TestSelectionPhases:
             max_per_module=1, psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0),
         )
         store = OverrideStore(tmp_path / 'o.db')
-        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
@@ -902,7 +901,7 @@ class TestSelectionPhases:
             max_per_module=1,
             psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0, min_inflight_floor=1),
         )
-        scheduler = schedulers.own(Scheduler(config, event_store=cast(EventStore, event_store)))
+        scheduler = schedulers.own(Scheduler(config, event_store=event_store))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: PsiSample(
             cpu_some10=90.0, mem_some10=0.0, mem_full10=0.0, io_some10=0.0, read_ok=True,
@@ -1087,7 +1086,7 @@ class TestTickTelemetry:
         self, scheduler: Scheduler,
     ):
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         task = {
             'id': 'A', 'title': 'Task A', 'status': 'pending', 'dependencies': [],
             'metadata': {'files': ['backend']}, 'priority': 'medium',
@@ -1174,7 +1173,7 @@ class TestTickTelemetry:
         ``'no_active_tasks'`` pseudo-label rather than emitting nothing.
         """
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         scheduler.get_tasks = AsyncMock(return_value=[])
 
         result = await scheduler.acquire_next()
@@ -1197,7 +1196,7 @@ class TestTickTelemetry:
         ``idle_poll_secs`` for its whole duration.
         """
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         scheduler.pause('test-pause', PauseClass.OPERATOR)
         scheduler.get_tasks = AsyncMock(return_value=[])
 
