@@ -27,7 +27,6 @@ from shared.cli_result import AgentResult
 from shared.testing import (
     claim_probe,
     drive_to,
-    let_tasks_run,
     observe_alone,
     snapshot_of,
 )
@@ -59,12 +58,15 @@ def _cap_result(resets_at: datetime | None = None) -> AgentResult:
     return AgentResult(success=False, output='', stderr=_cap_banner(resets_at))
 
 
-async def _account_events(store: AsyncMock, event_type: str) -> list[tuple[str, dict[str, object]]]:
-    """The ``(account_name, details)`` of every *event_type* row the gate wrote to *store*.
+async def _account_events(
+    gate: UsageGate, store: AsyncMock, event_type: str,
+) -> list[tuple[str, dict[str, object]]]:
+    """The ``(account_name, details)`` of every *event_type* row *gate* wrote to *store*.
 
-    Gate events are fire-and-forget tasks, so the loop is given a few turns to run them first.
+    Gate events are fire-and-forget tasks, so this first waits on ``UsageGate.flush_events``
+    until every event write the gate owes has landed.
     """
-    await let_tasks_run()
+    await gate.flush_events()
     return [
         (call.kwargs['account_name'], json.loads(call.kwargs['details']))
         for call in store.save_account_event.call_args_list
@@ -358,7 +360,7 @@ class TestDriveTo:
 
         drive_to(gate, RESERVE_ACCOUNT, AccountPhase.CAPPED)
 
-        served = await _account_events(store, 'reserve_served')
+        served = await _account_events(gate, store, 'reserve_served')
         assert [(name, details['kind']) for name, details in served] == [
             (RESERVE_ACCOUNT, 'essential')
         ]
