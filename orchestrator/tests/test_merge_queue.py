@@ -1783,6 +1783,9 @@ class TestMergeLaneSingleRequest:
         )
         assert rc == 0, f'orphan_landing.py not on main after merge: {err}'
         assert 'landed = True' in content
+        # The landing marker names the request's own ref, not a double-prefixed
+        # 'task/task/...' one, so a re-dispatch classifies as already_merged.
+        assert await git_ops.find_merge_marker('task/orphan-merge-test') is not None
 
     async def test_misroute_worktree_head_on_main_still_unknown_branch(
         self, git_ops: GitOps, config: OrchestratorConfig,

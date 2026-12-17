@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from escalation.models import Escalation
+from shared.branch_names import queued_branch_ref_candidates
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_evidence import Evidence
 
@@ -772,16 +773,17 @@ async def _classify_branch_presence(
     (``'task/4778'``), and full non-task names (``'cost-min-prd'``).  When a
     live ref is found the method returns ``None`` (proceed).
 
-    For the already-merged check, both candidate forms are tried in priority
-    order — ``{branch_prefix}{branch}`` then ``branch`` as-is — because a
-    merged+deleted branch has no live ref and the merge-commit subject on main
-    reflects whichever form ``merge_to_main`` used at merge time.  Trying both
-    ensures prefixed-input callers (``branch='task/4778'``) still classify
-    as ``already_merged`` rather than collapsing to ``unknown_branch``.
+    For the already-merged check, the same candidate refs are tried in the
+    same order (``shared/src/shared/branch_names.py::queued_branch_ref_candidates``)
+    because a merged+deleted branch has no live ref and the merge-commit
+    subject on main reflects whichever form ``merge_to_main`` used at merge
+    time.  A prefixed input (``branch='task/4778'``) probes only
+    ``'task/4778'``, so it still classifies as ``already_merged`` rather than
+    collapsing to ``unknown_branch``.
 
-    The ``unknown_branch`` reason reports both candidate forms tried
-    (``{prefixed!r}`` and ``{branch!r}``) so operators can see exactly what
-    was submitted and what was attempted during triage.
+    The ``unknown_branch`` reason reports the candidate forms tried so
+    operators can see exactly what was submitted and what was attempted
+    during triage.
 
     **Worktree-HEAD fallback**: when *worktree* is supplied (keyword-only) and
     the ref is absent with no merge marker, BEFORE emitting unknown_branch this
@@ -800,11 +802,10 @@ async def _classify_branch_presence(
         return None  # common case: ref present (bare, prefixed, or full name)
 
     # ── No live ref: check for an already-merged marker on main ───────────
-    # Try both candidate forms in priority order (prefixed wins tie-break).
     # A merged+deleted branch has no live ref, so the resolver returned None;
-    # the merge-commit subject is under whichever form merge_to_main used.
-    prefixed = f'{git_ops.config.branch_prefix}{branch}'
-    for candidate in (prefixed, branch):
+    # the merge-commit subject is under whichever candidate merge_to_main used.
+    candidates = queued_branch_ref_candidates(branch, git_ops.config.branch_prefix)
+    for candidate in candidates:
         if await git_ops.find_merge_marker(candidate) is not None:
             _emit_merge_attempt(
                 event_store, task_id, OutcomeKind.already_merged, duration_ms=_elapsed_ms(t0),
@@ -830,10 +831,10 @@ async def _classify_branch_presence(
         sym_ref = sym_ref.strip()
         is_detached = (rc_sym != 0)
 
-        # For an attached HEAD, the symbolic ref must end with the expected
-        # branch (prefixed or bare).  A mismatch is a misroute — skip fallback.
-        branch_matches = is_detached or (
-            sym_ref.endswith('/' + prefixed) or sym_ref.endswith('/' + branch)
+        # For an attached HEAD, the symbolic ref must end with one of the
+        # branch's candidate refs.  A mismatch is a misroute — skip fallback.
+        branch_matches = is_detached or any(
+            sym_ref.endswith('/' + candidate) for candidate in candidates
         )
 
         # Use the shared helper so the proceed-decision here and the
@@ -852,7 +853,7 @@ async def _classify_branch_presence(
     )
     return MergeOutcome(
         'unknown_branch',
-        reason=f'branch not found in repo (tried {prefixed!r} and {branch!r})',
+        reason=f"branch not found in repo (tried {' and '.join(map(repr, candidates))})",
     )
 
 

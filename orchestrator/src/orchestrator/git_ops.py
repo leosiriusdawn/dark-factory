@@ -13728,8 +13728,8 @@ class GitOps:
         ``merge_branch_into_worktree`` does not — see divergence 4 there), so
         that decision stays in the callers rather than being folded in here.
         """
-        resolved = await self.resolve_queued_branch_ref(branch)
-        return resolved, resolved or f'{self.config.branch_prefix}{branch}'
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return (found.ref if found.sha is not None else None), found.ref
 
     async def _run_no_ff_merge(
         self,
@@ -13786,11 +13786,12 @@ class GitOps:
         Never touches ``project_root``'s working tree or index.
         Called by the MergeWorker (serialized via the merge queue).
 
-        **Absent-ref fallback**: when ``resolve_queued_branch_ref(branch)``
-        returns None (the named ``task/<id>`` ref was deleted while the work
+        **Absent-ref fallback**: when no candidate ref of *branch* resolves
+        (the named ``task/<id>`` ref was deleted while the work
         still sat in the worktree), the merge SOURCE is derived from the
         worktree HEAD via :meth:`worktree_head_beyond_main`.  The merge-commit
-        subject remains the canonical ``Merge task/<id> into main`` form so
+        subject remains the canonical ``Merge task/<id> into main`` form
+        (``task/<id>`` and ``<id>`` alike, never ``task/task/<id>``) so
         that ``find_merge_marker`` keeps already_merged idempotency on
         re-dispatch.  If the worktree HEAD cannot be resolved or is already an
         ancestor of main, the prior ``full_branch`` fallback is preserved so a
@@ -15309,7 +15310,8 @@ class GitOps:
         For each candidate, reads its HEAD commit subject with
         ``git log -1 --format=%s`` and compares it by **literal equality** to
         ``shared/src/shared/merge_subject.py::format_merge_subject``
-        over ``f'{branch_prefix}{branch}'`` and ``main_branch``.
+        over *branch*'s resolved ref (the canonical name when none resolves,
+        the same name :meth:`merge_to_main` writes) and ``main_branch``.
 
         Returns the first matching :class:`~pathlib.Path`, or ``None`` if no
         match is found.
@@ -15326,9 +15328,8 @@ class GitOps:
         correctly detected here.
         """
         full_branch = (
-            await self.resolve_queued_branch_ref(branch)
-            or f'{self.config.branch_prefix}{branch}'
-        )
+            await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        ).ref
         target_subject = format_merge_subject(full_branch, self.config.main_branch)
 
         async for wt_path, _ in self._iter_merge_worktrees():
@@ -15809,7 +15810,7 @@ class GitOps:
         main respectively).
         """
         full_branch = (
-            (await self.resolve_queued_branch_ref(branch) or f'{self.config.branch_prefix}{branch}')
+            (await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)).ref
             if branch else None
         )
         rebased = False  # Track whether any rebase/re-merge occurred this call
