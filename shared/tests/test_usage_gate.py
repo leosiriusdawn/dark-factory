@@ -10,7 +10,9 @@ import os
 import random
 import tempfile
 import warnings
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +20,7 @@ import pytest
 from _measured_cli_results import MEASURED_ORG_DISABLED_403
 from _usage_gate_seam import (
     SERVED,
+    CapturedSighup,
     EnvRecordingProbeCli,
     ProbeRun,
     RecordingCostStore,
@@ -46,7 +49,7 @@ from shared.invocation_outcome import CapHit, NearCap, classify_invocation
 from shared.testing import claim_probe, drive_to, snapshot_of
 from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
-    _LEGAL_TRANSITIONS,
+    AccountLease,
     AccountPhase,
     AccountState,
     AccountVerdict,
@@ -98,13 +101,6 @@ def make_gate(
         gate = UsageGate(config, cost_store=cost_store)
 
     return gate
-
-
-def make_mock_cost_store() -> AsyncMock:
-    """Return an AsyncMock that satisfies the CostStore interface."""
-    store = AsyncMock()
-    store.save_account_event = AsyncMock(return_value=None)
-    return store
 
 
 class HeldCostStore:
@@ -1287,16 +1283,6 @@ class TestTransitionLegality:
 # ---------------------------------------------------------------------------
 
 
-async def _drain_task(task: asyncio.Task | None) -> None:
-    """Cancel *task* and await its settling, so a background task the gate
-    started does not leak past the end of the current test."""
-    if task is None:
-        return
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-
-
 @pytest.mark.asyncio
 class TestCapEdgeSideEffects:
     """step-07: the pause a cap leaves (or does not), and the backoff the clock's reopen restarts."""
@@ -1509,272 +1495,318 @@ class TestCapExit:
 
 
 # ---------------------------------------------------------------------------
-# step-15/16: B8 — _on_sighup_async's per-account hard reset migrated onto a
-# single forced _transition(acct, AVAILABLE, force=True) call, replacing the
-# old 9-field inline reset + standalone self._open.set().
-# ---------------------------------------------------------------------------
-
-
-async def _idle_task() -> asyncio.Task:
-    async def _hang() -> None:
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.sleep(60)
-    return asyncio.get_event_loop().create_task(_hang())
-
-
-@pytest.mark.asyncio
-class TestSighupUncapsViaTransition:
-    """step-15: _on_sighup_async drives every account that is not
-    AUTH_FAILED to AVAILABLE through one forced _transition call each (DD-4)."""
-
-    async def test_sighup_forces_every_account_to_available_via_transition(self):
-        gate = make_gate(['a', 'b'], wait_for_reset=False, cost_store=None)
-        a, b = gate._accounts
-        a.phase = AccountPhase.CAPPED
-        a.resets_at = datetime.now(UTC) + timedelta(hours=1)
-        a.pause_started_at = datetime.now(UTC) - timedelta(seconds=30)
-        a.probe_count = 2
-        a.resume_task = await _idle_task()
-
-        b.phase = AccountPhase.PROBE_IN_FLIGHT
-        b.auth_reprobe_task = await _idle_task()
-
-        gate._open.clear()
-        gate._paused_reason = 'some prior reason'
-        gate._reprobe_account = AsyncMock(return_value=None)
-
-        with (
-            patch.object(gate, '_transition', wraps=gate._transition) as mock_transition,
-            patch('shared.usage_gate.load_dotenv'),
-        ):
-            await gate._on_sighup_async()
-
-        assert mock_transition.call_count == 2
-        for call in mock_transition.call_args_list:
-            args, kwargs = call
-            assert args[1] == AccountPhase.AVAILABLE
-            assert kwargs.get('force') is True
-
-        assert a.phase == AccountPhase.AVAILABLE
-        assert b.phase == AccountPhase.AVAILABLE
-        await asyncio.sleep(0)
-        assert a.resume_task.cancelled() or a.resume_task.done()
-        assert b.auth_reprobe_task.cancelled() or b.auth_reprobe_task.done()
-        assert a.resets_at is None
-        assert a.pause_started_at is None
-        assert a.probe_count == 0
-        assert gate._open.is_set() is True
-        assert gate._paused_reason == ''
-
-
-# ---------------------------------------------------------------------------
-# step-17/18: B2 (DD-5) — the centralized _open recompute invariant
-# (gate._open.is_set() <=> any(acct.phase in {AVAILABLE, PROBING})) must hold
-# after EVERY _transition call. hypothesis is NOT installed (import fails),
-# so this is hand-rolled: an exhaustive walk of every _LEGAL_TRANSITIONS edge
-# plus a seeded random.Random multi-account walk, mirroring what a
-# hypothesis @given(...) strategy would otherwise generate.
-# ---------------------------------------------------------------------------
-
-
-def _open_invariant_holds(gate: UsageGate) -> bool:
-    expected_open = any(
-        a.phase in (AccountPhase.AVAILABLE, AccountPhase.PROBING)
-        for a in gate._accounts
-    )
-    return gate._open.is_set() == expected_open
-
-
-@pytest.mark.asyncio
-class TestOpenInvariantProperty:
-    """step-17: DD-5 property — _open.is_set() <=> any account in
-    {AVAILABLE, PROBING} — holds after every legal _transition edge, both
-    exhaustively and over long seeded random walks."""
-
-    async def test_exhaustive_every_legal_edge_preserves_invariant(self):
-        for from_phase, targets in _LEGAL_TRANSITIONS.items():
-            for to_phase in targets:
-                gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-                acct = gate._accounts[0]
-                acct.phase = from_phase
-
-                gate._transition(acct, to_phase)
-
-                assert _open_invariant_holds(gate), (
-                    f'{from_phase} -> {to_phase} broke the DD-5 _open invariant'
-                )
-                await _drain_task(acct.resume_task)
-                await _drain_task(acct.auth_reprobe_task)
-
-    async def test_random_walk_two_accounts_preserves_invariant(self):
-        rng = random.Random(1234)
-        gate = make_gate(['a', 'b'], wait_for_reset=False, cost_store=None)
-        assert _open_invariant_holds(gate)
-
-        for _ in range(300):
-            acct = rng.choice(gate._accounts)
-            legal = sorted(_LEGAL_TRANSITIONS.get(acct.phase, frozenset()))
-            if not legal:
-                continue
-            gate._transition(acct, rng.choice(legal))
-            assert _open_invariant_holds(gate)
-
-        for acct in gate._accounts:
-            await _drain_task(acct.resume_task)
-            await _drain_task(acct.auth_reprobe_task)
-
-    async def test_random_walk_three_accounts_preserves_invariant(self):
-        rng = random.Random(5678)
-        gate = make_gate(['a', 'b', 'c'], wait_for_reset=False, cost_store=None)
-        assert _open_invariant_holds(gate)
-
-        for _ in range(300):
-            acct = rng.choice(gate._accounts)
-            legal = sorted(_LEGAL_TRANSITIONS.get(acct.phase, frozenset()))
-            if not legal:
-                continue
-            gate._transition(acct, rng.choice(legal))
-            assert _open_invariant_holds(gate)
-
-        for acct in gate._accounts:
-            await _drain_task(acct.resume_task)
-            await _drain_task(acct.auth_reprobe_task)
-
-    async def test_force_reset_preserves_invariant(self):
-        gate = make_gate(['a', 'b'], wait_for_reset=False, cost_store=None)
-        a, b = gate._accounts
-        a.phase = AccountPhase.CAPPED
-        b.phase = AccountPhase.AUTH_FAILED
-
-        gate._transition(a, AccountPhase.AVAILABLE, force=True)
-        assert _open_invariant_holds(gate)
-
-        gate._transition(b, AccountPhase.AVAILABLE, force=True)
-        assert _open_invariant_holds(gate)
-
-
-# ---------------------------------------------------------------------------
-# step-19: regression for the review-flagged CAPPED->AUTH_FAILED illegal-edge
-# crash (usage_gate.py:744). A concurrent sibling task can cap an account
-# (via _handle_cap_detected) after before_invoke already handed it out
-# AVAILABLE; when the in-flight caller's request then fails with a 403, the
-# unconditional _transition(acct, AUTH_FAILED) call raised
-# IllegalTransitionError because CAPPED->AUTH_FAILED is not a legal edge
-# (_LEGAL_TRANSITIONS[CAPPED] == {PROBING}). _handle_auth_failure must
-# short-circuit to a no-op for an already-CAPPED account instead of crashing.
+# step-15/16: B8 — SIGHUP, the operator's hard reset: every account that is
+# not AUTH_FAILED is forced to AVAILABLE (cancelling its loop), and an
+# AUTH_FAILED one leaves only on a probe that ran and was served.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestHandleAuthFailureOnCappedAccountIsNoop:
-    """step-19: _handle_auth_failure on an already-CAPPED account is a no-op
-    that does not raise, does not demote the cap, and still returns True."""
+class TestSighupResetsEveryBlockedAccount:
+    """step-15: SIGHUP takes every blocked or claimed account to AVAILABLE and opens the gate."""
 
-    async def test_capped_account_auth_failure_does_not_raise_and_stays_capped(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=make_mock_cost_store())
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
-        stashed_resets_at = acct.resets_at
+    async def test_sighup_resets_every_account_and_ends_their_loops(self, tmp_path, monkeypatch):
+        """acct-a CAPPED with its resume loop waiting, acct-b AUTH_FAILED with
+        its re-probe loop waiting, acct-c holding a probe claim. SIGHUP (every
+        probe served) leaves all three AVAILABLE, the cap's reset gone and the
+        pause reason cleared. acct-a's loop is cancelled; acct-b's ends once
+        its wait passes, its account no longer AUTH_FAILED."""
+        isolate_dotenv(monkeypatch)
+        install_probe_cli(tmp_path, monkeypatch, [SERVED] * 3)
+        recorder = SleepRecorder().install(monkeypatch)
+        sighup = capture_sighup(monkeypatch)
+        watch = TaskWatch()
+        gate = make_gate(['acct-a', 'acct-b', 'acct-c'], wait_for_reset=True)
+        try:
+            drive_to(gate, 'acct-a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            drive_to(gate, 'acct-b', AccountPhase.AUTH_FAILED)
+            claim_probe(gate, 'acct-c')
+            await recorder.wait_parked(2)  # acct-a's resume loop and acct-b's re-probe loop
+            assert gate.paused_reason != ''
 
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            result = gate._handle_auth_failure('HTTP 403: forbidden', acct.token)
+            await sighup(gate)
 
-        assert result is True
-        assert acct.phase == AccountPhase.CAPPED
-        assert acct.resets_at == stashed_resets_at
-        mock_fire.assert_not_called()
-
-    async def test_available_account_still_transitions_to_auth_failed(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-
-        result = gate._handle_auth_failure('HTTP 403: forbidden', acct.token)
-
-        assert result is True
-        assert acct.phase == AccountPhase.AUTH_FAILED
+            assert [snap.phase for snap in gate.account_snapshot()] == [AccountPhase.AVAILABLE] * 3
+            assert snapshot_of(gate, 'acct-a').resets_at is None
+            assert gate.is_paused is False
+            assert gate.paused_reason == ''
+            assert len(watch.live()) == 1  # acct-b's re-probe loop, still in its wait
+            recorder.release()
+            await watch.settle()
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
-# task 2129 (W4-beta) step-1: rewired detect_cap_hit must route through the
-# single classify_invocation seam (strict_confirm=True regime) so CliLocalError
-# precedence (reify-3604) applies uniformly, not just at the cli_invoke layer.
+# step-17/18: B2 (DD-5) — the gate serves a caller <=> some account is
+# AVAILABLE or PROBING, after every edge. Read publicly: a wait_for_open()
+# parked while every account was blocked has returned once one serves, and
+# while every account is blocked wait_for_open(timeout=0) answers False (the
+# gate is closed). Walked through public moves only (drive_to, claim_probe,
+# observe or release on a held claim, a captured SIGHUP): every move from
+# every phase on a fresh gate, then seeded random walks on two and three
+# accounts. hypothesis is not installed, so the walks are hand-rolled.
 # ---------------------------------------------------------------------------
 
+_BLOCKED = (AccountPhase.CAPPED, AccountPhase.AUTH_FAILED)
+_SERVING = (AccountPhase.AVAILABLE, AccountPhase.PROBING)
+# The held claim settled by observing a result, or released (None). The keys
+# are no phase's value: AccountPhase is a StrEnum, so 'capped' would equal CAPPED.
+_SETTLES: dict[str, AgentResult | None] = {
+    'settle-served': AgentResult(success=True, output=''),
+    'settle-cap': AgentResult(success=False, output='', stderr="You've hit your usage limit"),
+    'settle-401': AgentResult(success=False, output='', api_error_status=401),
+    'settle-release': None,
+}
+_SIGHUP = 'sighup'
 
-class TestDetectCapHitClassifyInvocationConsistency:
-    """detect_cap_hit's verdicts must agree with classify_invocation(strict_confirm=True).
 
-    The first test below is RED against today's detect_cap_hit: it scans
-    CAP_HIT_PREFIXES/CAP_CONFIRM_KEYWORDS directly and has no notion of
-    NON_CAP_CLI_ERROR_MARKERS, so a message that satisfies the cap regime but
-    also contains a local-CLI-error marker is (incorrectly) detected as a cap
-    hit today. Once detect_cap_hit is rewired onto classify_invocation
-    (step-2), CliLocalError precedence applies uniformly and this goes green.
-    The remaining tests pin the already-correct claude/codex/near-cap verdicts
-    against the classifier so the rewire is verified not to regress them.
+async def _move(
+    gate: UsageGate,
+    sighup: CapturedSighup,
+    claims: dict[str, AccountLease],
+    name: str,
+    move: AccountPhase | str,
+    resets_at: datetime | None = None,
+) -> None:
+    """Make one public move on account *name*; raises drive_to's ValueError when no route exists.
+
+    *move* is a target phase (drive_to, or claim_probe for PROBE_IN_FLIGHT,
+    whose lease *claims* keeps), a key of ``_SETTLES`` (the held claim settled
+    by observing that result, or released), or ``_SIGHUP``. A claim SIGHUP
+    reset is dropped from *claims*.
     """
+    if move == _SIGHUP:
+        await sighup(gate)
+    elif move in _SETTLES:
+        if name not in claims:
+            raise ValueError(f'no claim held on {name!r} to settle')
+        lease = claims.pop(name)
+        result = _SETTLES[move]
+        if result is None:
+            gate.release_probe_slot(lease.token)
+        else:
+            InvokeSlot(gate, lease).observe(result)
+    elif move is AccountPhase.PROBE_IN_FLIGHT:
+        claims[name] = claim_probe(gate, name)
+    else:
+        drive_to(gate, name, AccountPhase(move), resets_at=resets_at)
+    in_flight = set(gate.probe_in_flight_account_names)
+    for held in [held for held in claims if held not in in_flight]:
+        del claims[held]
 
-    def test_cap_message_with_non_cap_marker_is_not_a_cap_hit(self):
-        """reify-3604 structural fix applied to detect_cap_hit, not just cli_invoke.
 
-        The text below satisfies the strict-confirm cap regime (CAP_HIT_PREFIX
-        "You've hit your" + CAP_CONFIRM_KEYWORD "usage limit"/"resets") but ALSO
-        contains the NON_CAP_CLI_ERROR_MARKER "permission denied". CliLocalError
-        must outrank CapHit, so detect_cap_hit must return False and mark no
-        account as capped or near-cap.
+async def _check_the_open_state_around(
+    gate: UsageGate, move: Callable[[], Awaitable[None]],
+) -> None:
+    """Await ``move()``, a public move, checking DD-5 publicly around it."""
+    waiter = asyncio.create_task(gate.wait_for_open()) if gate.is_paused else None
+    try:
+        await _let_tasks_run()
+        assert waiter is None or not waiter.done(), 'wait_for_open returned while every account was blocked'
+        await move()
+        await _let_tasks_run()
+        phases = [snap.phase for snap in gate.account_snapshot()]
+        assert gate.is_paused == all(phase in _BLOCKED for phase in phases), phases
+        if gate.is_paused:
+            assert await gate.wait_for_open(timeout=0) is False, f'the gate is open at {phases}'
+        if waiter is not None and any(phase in _SERVING for phase in phases):
+            assert waiter.done(), f'a parked caller was not woken at {phases}'
+    finally:
+        if waiter is not None:
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+
+
+async def _check_a_caller_is_served_iff_an_account_serves(gate: UsageGate) -> None:
+    """A before_invoke completes iff some account is AVAILABLE or PROBING; it parks otherwise."""
+    phases = [snap.phase for snap in gate.account_snapshot()]
+    caller = asyncio.create_task(gate.before_invoke())
+    try:
+        await _let_tasks_run()
+        assert caller.done() is any(phase in _SERVING for phase in phases), phases
+    finally:
+        caller.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await caller
+
+
+@pytest.mark.asyncio
+class TestTheGateServesIffAnAccountServes:
+    """step-17: DD-5 holds after every public move, from every phase and along random walks."""
+
+    async def test_every_move_from_every_phase(self, tmp_path, monkeypatch):
+        isolate_dotenv(monkeypatch)
+        install_probe_cli(tmp_path, monkeypatch, [SERVED] * len(AccountPhase))
+        taken: list[tuple[AccountPhase, AccountPhase | str]] = []
+        for start in AccountPhase:
+            for move in [*AccountPhase, *_SETTLES, _SIGHUP]:
+                if move is start:
+                    continue
+                sighup = capture_sighup(monkeypatch)
+                gate = make_gate(['a'])
+                claims: dict[str, AccountLease] = {}
+                try:
+                    await _move(gate, sighup, claims, 'a', start, resets_at=(
+                        reset_ahead(timedelta(hours=1)) if start is AccountPhase.CAPPED else None
+                    ))
+                    try:
+                        await _check_the_open_state_around(
+                            gate, partial(_move, gate, sighup, claims, 'a', move),
+                        )
+                    except ValueError:
+                        continue  # no public route for this move from this phase
+                    taken.append((start, move))
+                    await _check_a_caller_is_served_iff_an_account_serves(gate)
+                finally:
+                    await gate.shutdown()
+
+        assert {start for start, _ in taken} == set(AccountPhase)
+        assert len(taken) >= 20, taken
+
+    @pytest.mark.parametrize('names', [['a', 'b'], ['a', 'b', 'c']], ids=['two', 'three'])
+    async def test_seeded_random_walks(self, tmp_path, monkeypatch, names):
+        isolate_dotenv(monkeypatch)
+        install_probe_cli(tmp_path, monkeypatch, [SERVED] * 400)
+        for seed in range(8):
+            rng = random.Random(1234 + seed)
+            sighup = capture_sighup(monkeypatch)
+            gate = make_gate(names)
+            claims: dict[str, AccountLease] = {}
+            try:
+                for _ in range(20):
+                    await self._random_move(gate, sighup, claims, rng)
+                await _check_a_caller_is_served_iff_an_account_serves(gate)
+            finally:
+                await gate.shutdown()
+
+    @staticmethod
+    async def _random_move(
+        gate: UsageGate,
+        sighup: CapturedSighup,
+        claims: dict[str, AccountLease],
+        rng: random.Random,
+    ) -> None:
+        """Take one move *rng* picks, picking again while no public route takes it.
+
+        SIGHUP, the only way out of AUTH_FAILED and of a cap with no known
+        reset, is offered while every account is blocked; an account that is
+        not blocked always has a move. Each SIGHUP probes every account, which
+        is what keeps it rare.
         """
+        for _ in range(500):
+            moves: list[tuple[str, AccountPhase | str]] = [
+                (name, phase) for name in gate.account_names for phase in AccountPhase
+            ]
+            moves += [(name, settle) for name in claims for settle in _SETTLES]
+            if gate.is_paused:
+                moves.append(('', _SIGHUP))
+            name, move = rng.choice(moves)
+            resets_at = rng.choice([None, reset_ahead(timedelta(hours=rng.randint(1, 48)))])
+            try:
+                await _check_the_open_state_around(gate, partial(
+                    _move, gate, sighup, claims, name, move,
+                    resets_at=resets_at if move is AccountPhase.CAPPED else None,
+                ))
+            except ValueError:
+                continue
+            return
+        pytest.fail(f'no public move was taken in 500 picks at {gate.account_snapshot()}')
+
+
+# ---------------------------------------------------------------------------
+# step-19: a 401/403 on an account another slot capped meanwhile. Before the
+# fix the auth failure took CAPPED -> AUTH_FAILED, which is no legal edge, and
+# raised IllegalTransitionError; the cap now takes precedence.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestAuthRejectionOnACappedAccount:
+    """step-19: a rejection seen on a lease taken before the cap leaves the cap in place."""
+
+    async def test_a_stale_rejection_leaves_the_cap_in_place(self):
+        """Two callers lease acct-A; the first sees a cap, the second a 403.
+        The second reads AUTH_FAILED (its caller fails over) and raises
+        nothing; acct-A stays CAPPED with its reset, and the only rows are the
+        cap's and the stale lease's."""
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A'], cost_store=store)
+        capping = gate.try_lease()
+        rejecting = gate.try_lease()
+        assert capping is not None and rejecting is not None
+        assert capping.name == rejecting.name == 'acct-A'
+        try:
+            InvokeSlot(gate, capping).observe(
+                AgentResult(success=False, output='', stderr="You've hit your usage limit · resets in 1h"),
+            )
+            capped = snapshot_of(gate, 'acct-A')
+            assert capped.phase is AccountPhase.CAPPED and capped.resets_at is not None
+
+            decision = InvokeSlot(gate, rejecting).observe(
+                AgentResult(success=False, output='', api_error_status=403),
+            )
+            await gate.flush_events()
+
+            assert decision.verdict is AccountVerdict.AUTH_FAILED
+            assert snapshot_of(gate, 'acct-A') == capped
+            assert [row.event_type for row in store.rows] == ['cap_hit', 'lease_stale']
+        finally:
+            await gate.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# task 2129 (W4-beta) step-1: the slot's account verdict comes from the single
+# classify_invocation seam (strict_confirm=True regime), so CliLocalError
+# precedence (reify-3604) applies on the account path too, not just at the
+# cli_invoke layer.
+# ---------------------------------------------------------------------------
+
+
+class TestObserveAgreesWithTheClassifier:
+    """observe's outcome is classify_invocation(strict_confirm=True)'s, and its effect follows it."""
+
+    @pytest.mark.parametrize(
+        ('text', 'backend', 'verdict', 'phase', 'near_cap'),
+        [
+            pytest.param(
+                "You've hit your usage limit. Your plan resets in 3h. permission denied: /tmp/x",
+                'claude', AccountVerdict.NOT_ACCOUNT, AccountPhase.AVAILABLE, False,
+                id='cap-text-with-a-non-cap-marker-is-no-cap',
+            ),
+            pytest.param(
+                "You've hit your usage limit for Claude Pro. Your plan resets in 3 hours.",
+                'claude', AccountVerdict.CAPPED, AccountPhase.CAPPED, False,
+                id='cap-prefix-with-a-confirm-keyword',
+            ),
+            pytest.param(
+                'Error: usage limit reached',
+                'codex', AccountVerdict.CAPPED, AccountPhase.CAPPED, False,
+                id='codex-usage-limit-reached',
+            ),
+            pytest.param(
+                "You're close to reaching your usage limit. Your plan resets in 1h.",
+                'claude', AccountVerdict.NOT_ACCOUNT, AccountPhase.AVAILABLE, True,
+                id='near-cap-resets-phrase',
+            ),
+        ],
+    )
+    def test_the_verdict_follows_the_classifier(self, text, backend, verdict, phase, near_cap):
         gate = make_gate(['a'])
-        text = (
-            "You've hit your usage limit. Your plan resets in 3h. "
-            'permission denied: /tmp/x'
-        )
-        outcome = classify_invocation(
-            AgentResult(success=False, output=text), strict_confirm=True,
-        )
-        assert not isinstance(outcome, CapHit)
+        result = AgentResult(success=False, output=text)
+        lease = gate.try_lease()
+        assert lease is not None
 
-        result = gate.detect_cap_hit('', text)
-        assert result is False
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[0].near_cap is False
+        decision = InvokeSlot(gate, lease, backend=backend).observe(result)
 
-    def test_cap_hit_prefix_with_confirm_keyword_agrees_with_classifier(self):
-        gate = make_gate(['a'])
-        text = "You've hit your usage limit for Claude Pro. Your plan resets in 3 hours."
-        outcome = classify_invocation(
-            AgentResult(success=False, output=text), strict_confirm=True,
-        )
-        assert isinstance(outcome, CapHit)
-
-        result = gate.detect_cap_hit('', text)
-        assert result is True
-        assert gate._accounts[0].capped is True
-
-    def test_codex_usage_limit_reached_agrees_with_classifier(self):
-        gate = make_gate(['a'])
-        text = 'Error: usage limit reached'
-        outcome = classify_invocation(
-            AgentResult(success=False, output=text), strict_confirm=True, backend='codex',
-        )
-        assert isinstance(outcome, CapHit)
-
-        result = gate.detect_cap_hit('', text, backend='codex')
-        assert result is True
-        assert gate._accounts[0].capped is True
-
-    def test_near_cap_resets_phrase_agrees_with_classifier_and_sets_near_cap(self):
-        gate = make_gate(['a'])
-        text = "You're close to reaching your usage limit. Your plan resets in 1h."
-        outcome = classify_invocation(
-            AgentResult(success=False, output=text), strict_confirm=True,
-        )
-        assert isinstance(outcome, NearCap)
-
-        result = gate.detect_cap_hit('', text)
-        assert result is True
-        assert gate._accounts[0].near_cap is True
-        assert gate._accounts[0].capped is False
+        expected = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert type(decision.outcome) is type(expected)
+        assert isinstance(expected, CapHit) is (verdict is AccountVerdict.CAPPED)
+        assert isinstance(expected, NearCap) is near_cap
+        assert decision.verdict is verdict
+        snap = snapshot_of(gate, 'a')
+        assert (snap.phase, snap.near_cap) == (phase, near_cap)
 
 
 # ---------------------------------------------------------------------------
@@ -1814,13 +1846,10 @@ class TestParksAreLimitWaits:
         clock = FakeClock()
         ledger = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
 
         parked = await _park_then(ledger, clock, gate)
         drive_to(gate, 'a', AccountPhase.AVAILABLE)
-        gate._open.set()
         lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
         clock.advance(4)
 
@@ -1839,6 +1868,9 @@ class TestParksAreLimitWaits:
         assert not gate.is_paused, 'a scope cap must leave the fleet open, or this is the all-capped park'
 
         parked = await _park_then(ledger, clock, gate, scope=SCOPE)
+        # KEPT private reach (gate._accounts, gate._scope_waiter): a scope cap
+        # ends only when its deadline passes on the wall clock, and only that
+        # sweep wakes the scoped park, so no public call releases it now.
         gate._accounts[0].scope_caps[SCOPE].capped = False
         gate._scope_waiter(SCOPE).set()
         lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
@@ -1863,9 +1895,7 @@ class TestParksAreLimitWaits:
         clock = FakeClock()
         elsewhere = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
 
         parked = asyncio.create_task(gate.before_invoke())
         for _ in range(5):
@@ -1874,7 +1904,6 @@ class TestParksAreLimitWaits:
         with bound_ledger(elsewhere):
             clock.advance(30)
             drive_to(gate, 'a', AccountPhase.AVAILABLE)
-            gate._open.set()
             lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
 
         assert lease is not None and lease.token == 'fake-token-a'
