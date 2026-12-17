@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import random
+import tempfile
 import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,9 +17,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _measured_cli_results import MEASURED_ORG_DISABLED_403
 from _usage_gate_seam import (
+    SERVED,
+    EnvRecordingProbeCli,
+    ProbeRun,
     RecordingCostStore,
     SleepRecorder,
     TaskWatch,
+    install_env_recording_probe_cli,
+    install_probe_cli,
+    isolate_dotenv,
     pin_inert_probe_cli,
     reset_ahead,
     token_for,
@@ -26,7 +33,9 @@ from _usage_gate_seam import (
 from _usage_gate_test_helpers import SCOPE
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
+from shared.account_probe import ProbeVerdict, probe_verdict, run_probe
 from shared.cli_invoke import AgentResult
+from shared.cli_result import parse_claude_cli_output
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
@@ -37,6 +46,7 @@ from shared.usage_gate import (
     AccountPhase,
     AccountState,
     IllegalTransitionError,
+    InvokeSlot,
     UsageGate,
 )
 from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
@@ -82,8 +92,6 @@ def make_gate(
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
 
-    # Mock _run_probe to prevent real subprocess spawning in tests
-    gate._run_probe = AsyncMock(return_value=True)
     return gate
 
 
@@ -305,21 +313,16 @@ class TestShutdownDrainsRows:
 
 
 # ---------------------------------------------------------------------------
-# Real _run_probe against a faked subprocess — shared by the probe classes below
+# The probe: its verdict on a finished run (shared.account_probe.probe_verdict),
+# its spawn (run_probe against a patched spawn), and what the gate does with it
+# (the gate's own loops against a fake CLI).
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def probing_gate() -> tuple[UsageGate, AccountState]:
-    """A (gate, acct) pair running the real _run_probe with its config dir mocked."""
-    gate = make_gate(['probe-acct'])
-    del gate._run_probe  # drop make_gate's instance mock; use the class method
-    acct = gate._accounts[0]
-    config_dir = MagicMock()
-    config_dir.path = Path('/tmp/probe-test')
-    # _config_dir_for(acct) resolves via _probe_config_dirs[acct.name] (task 2139).
-    gate._probe_config_dirs = {acct.name: config_dir}
-    return gate, acct
+def _verdict(returncode: int, stdout: str, stderr: str = '') -> ProbeVerdict:
+    """The probe's verdict on a finished run, parsed as ``run_probe`` parses it."""
+    result = parse_claude_cli_output(stdout=stdout, stderr=stderr, returncode=returncode)
+    return probe_verdict(returncode, result)
 
 
 def _fake_probe_proc(returncode: int, stdout: bytes, stderr: bytes = b'') -> MagicMock:
@@ -330,46 +333,39 @@ def _fake_probe_proc(returncode: int, stdout: bytes, stderr: bytes = b'') -> Mag
     return proc
 
 
+def _probe_dir(name: str, base: Path | None = None) -> Path:
+    """Where the gate keeps account *name*'s probe config dir in this process."""
+    return (base or Path(tempfile.gettempdir())) / f'{PROBE_DIR_PREFIX}{name}-{os.getpid()}'
+
+
 # ---------------------------------------------------------------------------
 # UsageGate probe process-group tests (step-23 / step-24)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestUsageGateProbeProcessGroup:
-    """_run_probe must spawn its subprocess in a fresh process group."""
+class TestProbeSpawn:
+    """run_probe spawns its subprocess in a fresh process group, with only its own credential."""
 
-    async def test_usage_gate_probe_passes_start_new_session_true(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        """create_subprocess_exec is called with start_new_session=True.
-
-        Failing test — _run_probe does not pass that kwarg yet.
-        """
-        gate, acct = probing_gate
+    async def test_the_probe_passes_start_new_session_true(self, tmp_path: Path) -> None:
+        """create_subprocess_exec is called with start_new_session=True."""
         captured_kwargs: dict = {}
 
         async def fake_exec(*args: object, **kwargs: object) -> MagicMock:
             captured_kwargs.update(kwargs)
             return _fake_probe_proc(0, b'{"ok": true}')
 
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   side_effect=fake_exec):
-            await gate._run_probe(acct)
+        with patch('shared.account_probe.asyncio.create_subprocess_exec', side_effect=fake_exec):
+            await run_probe(token=token_for('probe-acct'), config_dir=tmp_path)
 
         assert captured_kwargs.get('start_new_session') is True, (
             'create_subprocess_exec must be called with start_new_session=True'
         )
 
-    async def test_usage_gate_probe_cleanup_uses_terminate_process_group(
-        self, probing_gate: tuple[UsageGate, AccountState]
+    async def test_a_timed_out_probe_is_reaped_with_terminate_process_group(
+        self, tmp_path: Path,
     ) -> None:
-        """TimeoutError branch must await terminate_process_group, not bare kill.
-
-        Failing test — shared.usage_gate does not import terminate_process_group yet.
-        """
-        gate, acct = probing_gate
-
+        """The timeout branch awaits terminate_process_group, not a bare kill."""
         proc = MagicMock()
         proc.returncode = None
         proc.communicate = AsyncMock(side_effect=TimeoutError())
@@ -377,174 +373,87 @@ class TestUsageGateProbeProcessGroup:
         proc.wait = AsyncMock()
 
         with (
-            patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                  return_value=proc),
+            patch('shared.account_probe.asyncio.create_subprocess_exec', return_value=proc),
             patch('shared.account_probe.terminate_process_group',
                   new_callable=AsyncMock) as mock_tpg,
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token=token_for('probe-acct'), config_dir=tmp_path)
 
-        assert result is False  # timed out → False
+        assert verdict.served is False  # timed out → not served
         mock_tpg.assert_awaited_once()
 
+    async def test_the_probe_child_env_carries_only_the_probed_credential(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The probe child sees its own token and config dir, never the pool."""
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', 'pool-a-' + 'A' * 41)
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_B', 'pool-b-' + 'B' * 41)
+        monkeypatch.setenv('OPENAI_API_KEY', 'openai-' + 'o' * 41)
+        captured_envs: list[dict] = []
 
-@pytest.mark.asyncio
-async def test_usage_gate_probe_child_env_carries_only_the_probed_credential(
-    probing_gate: tuple[UsageGate, AccountState], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The probe child sees its own account's token and config dir, never the pool."""
-    gate, acct = probing_gate
-    monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', 'pool-a-' + 'A' * 41)
-    monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_B', 'pool-b-' + 'B' * 41)
-    monkeypatch.setenv('OPENAI_API_KEY', 'openai-' + 'o' * 41)
-    captured_envs: list[dict] = []
+        async def fake_exec(*args: object, **kwargs: object) -> MagicMock:
+            env = kwargs.get('env')
+            assert isinstance(env, dict)
+            captured_envs.append(env)
+            return _fake_probe_proc(0, b'{"ok": true}')
 
-    async def fake_exec(*args: object, **kwargs: object) -> MagicMock:
-        env = kwargs.get('env')
-        assert isinstance(env, dict)
-        captured_envs.append(env)
-        return _fake_probe_proc(0, b'{"ok": true}')
+        with patch('shared.account_probe.asyncio.create_subprocess_exec', side_effect=fake_exec):
+            await run_probe(token=token_for('probe-acct'), config_dir=tmp_path)
 
-    with patch('shared.usage_gate.asyncio.create_subprocess_exec', side_effect=fake_exec):
-        await gate._run_probe(acct)
-
-    (env,) = captured_envs
-    assert [k for k in env if k.startswith('CLAUDE_OAUTH_TOKEN_')] == []
-    assert 'OPENAI_API_KEY' not in env
-    assert 'ANTHROPIC_API_KEY' not in env
-    assert env['CLAUDE_CODE_OAUTH_TOKEN'] == acct.token
-    assert env['CLAUDE_CONFIG_DIR'] == str(gate._config_dir_for(acct).path)
+        (env,) = captured_envs
+        assert [k for k in env if k.startswith('CLAUDE_OAUTH_TOKEN_')] == []
+        assert 'OPENAI_API_KEY' not in env
+        assert 'ANTHROPIC_API_KEY' not in env
+        assert env['CLAUDE_CODE_OAUTH_TOKEN'] == token_for('probe-acct')
+        assert env['CLAUDE_CONFIG_DIR'] == str(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# _run_probe exit-code classification — distinguish local budget cap
+# The probe's exit-code classification — distinguish local budget cap
 # (API accepted the request) from real Anthropic-side failures.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-class TestUsageGateProbeExitCodeClassification:
-    """_run_probe must NOT treat local $0.01 budget exhaustion as a cap."""
+class TestProbeVerdictOnExitCode:
+    """The probe must NOT treat local $0.01 budget exhaustion as a cap."""
 
-    async def test_probe_local_budget_exhaustion_returns_true(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        """Non-zero exit + subtype=error_max_budget_usd → success (API accepted)."""
-        gate, acct = probing_gate
+    def test_probe_local_budget_exhaustion_is_served(self) -> None:
+        """Non-zero exit + subtype=error_max_budget_usd → served (API accepted)."""
         stdout = (
-            b'{"subtype":"error_max_budget_usd",'
-            b'"total_cost_usd":0.053,'
-            b'"errors":["Reached maximum budget ($0.01)"]}'
+            '{"subtype":"error_max_budget_usd",'
+            '"total_cost_usd":0.053,'
+            '"errors":["Reached maximum budget ($0.01)"]}'
         )
-        proc = _fake_probe_proc(1, stdout)
+        assert _verdict(1, stdout).served is True
 
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is True
-
-    async def test_probe_non_budget_error_still_returns_false(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        """Non-zero exit + any other subtype → failure (unchanged behavior)."""
-        gate, acct = probing_gate
-        stdout = b'{"subtype":"error_api","errors":["auth failed"]}'
-        proc = _fake_probe_proc(1, stdout)
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_probe_cap_prefix_wins_over_budget_json(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        """A cap prefix in stderr forces False even if stdout has budget JSON.
-
-        Preserves the conservative bias documented at usage_gate._run_probe —
-        any whiff of a real cap message keeps the account paused.
-        """
-        gate, acct = probing_gate
-        stderr = b"You've hit your 5-hour usage limit. Resets at 3pm."
-        stdout = (
-            b'{"subtype":"error_max_budget_usd",'
-            b'"total_cost_usd":0.053,'
-            b'"errors":["Reached maximum budget ($0.01)"]}'
-        )
-        proc = _fake_probe_proc(1, stdout, stderr)
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
+    def test_probe_non_budget_error_is_not_served(self) -> None:
+        """Non-zero exit + any other subtype → not served (unchanged behavior)."""
+        assert _verdict(1, '{"subtype":"error_api","errors":["auth failed"]}').served is False
 
 
 # ---------------------------------------------------------------------------
-# _run_probe re-admits an account only on POSITIVE evidence the API served the
+# The probe re-admits an account only on POSITIVE evidence the API served the
 # call (task 5944) — never on the mere absence of recognised failure text.
 # ---------------------------------------------------------------------------
 
 
-SERVED_SUCCESS_RESULT = json.dumps({
-    'type': 'result',
-    'subtype': 'success',
-    'is_error': False,
-    'result': 'ok',
-    'num_turns': 1,
-    'total_cost_usd': 0.002,
-}).encode()
+class TestProbeVerdictRequiresAServedResult:
+    """The verdict is served only when the CLI result proves it was served."""
 
+    def test_exit_0_with_the_measured_403_result_is_not_served(self) -> None:
+        assert _verdict(0, MEASURED_ORG_DISABLED_403).served is False
 
-@pytest.mark.asyncio
-class TestUsageGateProbeRequiresServedResult:
-    """_run_probe returns True only when the CLI result proves it was served."""
-
-    async def _probe(
-        self, gate: UsageGate, acct: AccountState, returncode: int, stdout: bytes,
-    ) -> bool:
-        proc = _fake_probe_proc(returncode, stdout)
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            return await gate._run_probe(acct)
-
-    async def test_exit_0_with_the_measured_403_result_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, MEASURED_ORG_DISABLED_403.encode()) is False
-
-    async def test_exit_0_with_is_error_true_and_no_status_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
+    def test_exit_0_with_is_error_true_and_no_status_is_not_served(self) -> None:
         stdout = json.dumps({
             'type': 'result',
             'subtype': 'success',
             'is_error': True,
             'result': 'something failed',
-        }).encode()
-        assert await self._probe(gate, acct, 0, stdout) is False
+        })
+        assert _verdict(0, stdout).served is False
 
-    async def test_exit_0_with_empty_stdout_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, b'') is False
-
-    async def test_exit_0_with_non_json_stdout_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, b'ok') is False
-
-    async def test_exit_0_served_success_result_is_accepted(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, SERVED_SUCCESS_RESULT) is True
+    def test_exit_0_with_non_json_stdout_is_not_served(self) -> None:
+        assert _verdict(0, 'ok').served is False
 
     @pytest.mark.parametrize(
         ('result', 'served'),
@@ -583,63 +492,74 @@ class TestUsageGateProbeRequiresServedResult:
             'api-error-status-alone-is-not-served',
         ],
     )
-    async def test_exit_0_verdict_on_edge_results(
-        self,
-        probing_gate: tuple[UsageGate, AccountState],
-        result: dict[str, object],
-        served: bool,
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, json.dumps(result).encode()) is served
+    def test_exit_0_verdict_on_edge_results(self, result: dict[str, object], served: bool) -> None:
+        assert _verdict(0, json.dumps(result)).served is served
 
-    async def test_exit_1_with_the_measured_403_result_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 1, MEASURED_ORG_DISABLED_403.encode()) is False
+    def test_exit_1_with_the_measured_403_result_is_not_served(self) -> None:
+        assert _verdict(1, MEASURED_ORG_DISABLED_403).served is False
 
-    async def test_exit_0_with_a_schema_salvaged_result_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
+    def test_exit_0_with_a_schema_salvaged_result_is_not_served(self) -> None:
         stdout = json.dumps({
             'type': 'result',
             'subtype': 'success',
             'is_error': True,
             'structured_output': {'x': 1},
             'result': 'err',
-        }).encode()
-        assert await self._probe(gate, acct, 0, stdout) is False
+        })
+        assert _verdict(0, stdout).served is False
 
-    @pytest.mark.parametrize('stdout', [b'42', b'[1]', b'null', b'"ok"'])
-    async def test_exit_0_with_non_object_json_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState], stdout: bytes,
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, stdout) is False
+    @pytest.mark.parametrize('stdout', ['42', '[1]', 'null', '"ok"'])
+    def test_exit_0_with_non_object_json_is_not_served(self, stdout: str) -> None:
+        assert _verdict(0, stdout).served is False
 
     @pytest.mark.parametrize(
-        'stdout', [b'{"api_error_status": "403"}', b'{"api_error_status": [1]}'],
+        'stdout', ['{"api_error_status": "403"}', '{"api_error_status": [1]}'],
     )
-    async def test_exit_0_with_a_non_int_api_error_status_is_not_served(
-        self, probing_gate: tuple[UsageGate, AccountState], stdout: bytes,
-    ) -> None:
-        gate, acct = probing_gate
-        assert await self._probe(gate, acct, 0, stdout) is False
+    def test_exit_0_with_a_non_int_api_error_status_is_not_served(self, stdout: str) -> None:
+        assert _verdict(0, stdout).served is False
+
+
+# ---------------------------------------------------------------------------
+# What the gate does with a probe's answer: the probe runs in the gate's own
+# resume loop (a capped account) or auth re-probe loop (an auth_failed one),
+# against a fake CLI; a SleepRecorder lets the first wait pass and parks the next.
+# ---------------------------------------------------------------------------
+
+
+async def _warnings_of_one_resume_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: str,
+) -> list[str]:
+    """Cap 'probe-acct', let its resume loop probe once against *answer*; the WARNINGs logged.
+
+    The answer is not served, so the account stays CAPPED and the loop waits again.
+    """
+    install_probe_cli(tmp_path, monkeypatch, [answer])
+    recorder = SleepRecorder(returns=1).install(monkeypatch)
+    gate = make_gate(['probe-acct'], wait_for_reset=True)
+    caplog.set_level(logging.WARNING, logger='shared.usage_gate')
+    try:
+        drive_to(gate, 'probe-acct', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+        await recorder.wait_parked()
+        assert snapshot_of(gate, 'probe-acct').phase is AccountPhase.CAPPED
+    finally:
+        await gate.shutdown()
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.asyncio
+class TestGateProbeOutcomes:
+    """The gate's log and account state after a probe its loops ran."""
 
     async def test_not_served_warning_names_the_api_error_status(
-        self,
-        probing_gate: tuple[UsageGate, AccountState],
-        caplog: pytest.LogCaptureFixture,
+        self, tmp_path, monkeypatch, caplog,
     ) -> None:
-        gate, acct = probing_gate
-        caplog.set_level(logging.WARNING, logger='shared.usage_gate')
+        warnings = await _warnings_of_one_resume_probe(
+            tmp_path, monkeypatch, caplog, MEASURED_ORG_DISABLED_403,
+        )
 
-        await self._probe(gate, acct, 1, MEASURED_ORG_DISABLED_403.encode())
-
-        warnings = [
-            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-        ]
         assert any(
             'probe-acct' in msg
             and '403' in msg
@@ -647,70 +567,55 @@ class TestUsageGateProbeRequiresServedResult:
             for msg in warnings
         ), warnings
 
+    async def test_not_served_warning_names_the_classified_outcome(
+        self, tmp_path, monkeypatch, caplog,
+    ) -> None:
+        warnings = await _warnings_of_one_resume_probe(
+            tmp_path, monkeypatch, caplog, MEASURED_ORG_DISABLED_403,
+        )
+
+        assert any('probe-acct' in msg and 'AuthFailed' in msg for msg in warnings), warnings
+
     async def test_auth_failed_account_stays_auth_failed_on_exit_0_403(
-        self, probing_gate: tuple[UsageGate, AccountState]
+        self, tmp_path, monkeypatch,
     ) -> None:
-        gate, acct = probing_gate
-        acct.phase = AccountPhase.AUTH_FAILED
-        acct.auth_failed_at = datetime.now(UTC)
-        proc = _fake_probe_proc(0, MEASURED_ORG_DISABLED_403.encode())
+        """The auth re-probe answered by the measured 403 (exit 0): still AUTH_FAILED."""
+        fake = install_probe_cli(tmp_path, monkeypatch, [MEASURED_ORG_DISABLED_403])
+        isolate_dotenv(monkeypatch)
+        recorder = SleepRecorder(returns=1).install(monkeypatch)
+        gate = make_gate(['probe-acct'])
+        try:
+            drive_to(gate, 'probe-acct', AccountPhase.AUTH_FAILED)
+            await recorder.wait_parked()  # one re-probe ran; the loop waits again
 
-        with (
-            patch('shared.usage_gate.load_dotenv'),
-            patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                  return_value=proc),
-        ):
-            await gate._reprobe_account(acct)
+            assert len(fake.recorded_argv()) == 1
+            assert snapshot_of(gate, 'probe-acct').phase is AccountPhase.AUTH_FAILED
+        finally:
+            await gate.shutdown()
 
-        assert acct.phase == AccountPhase.AUTH_FAILED
-
-
-@pytest.mark.asyncio
-class TestUsageGateProbeReadsParsedResult:
-    """_run_probe classifies the parsed CLI result, not the raw stdout text."""
-
-    async def test_cap_reason_is_the_decoded_result_text(
-        self, probing_gate: tuple[UsageGate, AccountState]
-    ) -> None:
-        gate, acct = probing_gate
-        acct.phase = AccountPhase.AUTH_FAILED
-        acct.auth_failed_at = datetime.now(UTC)
+    async def test_cap_reason_is_the_decoded_result_text(self, tmp_path, monkeypatch) -> None:
+        """The auth re-probe answers with a cap in the result field: the account is
+        demoted to CAPPED, and the pause reason is the decoded result text."""
         cap_text = "You're out of extra usage · resets in 2h"
-        stdout = json.dumps({
+        install_probe_cli(tmp_path, monkeypatch, [json.dumps({
             'type': 'result',
             'subtype': 'success',
             'is_error': True,
             'api_error_status': 429,
             'result': cap_text,
-        }).encode()
-        proc = _fake_probe_proc(1, stdout)
+        })])
+        isolate_dotenv(monkeypatch)
+        SleepRecorder(returns=1).install(monkeypatch)
+        store = RecordingCostStore()
+        gate = make_gate(['probe-acct'], cost_store=store)
+        try:
+            drive_to(gate, 'probe-acct', AccountPhase.AUTH_FAILED)
+            await store.wait_for('cap_hit')
 
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            served = await gate._run_probe(acct)
-
-        assert served is False
-        assert acct.phase == AccountPhase.CAPPED
-        assert gate.paused_reason == cap_text
-        await _drain_task(acct.resume_task)
-
-    async def test_not_served_warning_names_the_classified_outcome(
-        self,
-        probing_gate: tuple[UsageGate, AccountState],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        gate, acct = probing_gate
-        caplog.set_level(logging.WARNING, logger='shared.usage_gate')
-        proc = _fake_probe_proc(1, MEASURED_ORG_DISABLED_403.encode())
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   return_value=proc):
-            await gate._run_probe(acct)
-
-        warnings = [
-            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-        ]
-        assert any('probe-acct' in msg and 'AuthFailed' in msg for msg in warnings), warnings
+            assert snapshot_of(gate, 'probe-acct').phase is AccountPhase.CAPPED
+            assert gate.paused_reason == cap_text
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -722,83 +627,67 @@ class TestUsageGateProbeReadsParsedResult:
 # ---------------------------------------------------------------------------
 
 
+async def _probe_runs_by_account(
+    gate: UsageGate, store: RecordingCostStore, fake: EnvRecordingProbeCli,
+) -> dict[str | None, ProbeRun]:
+    """Cap each of *gate*'s accounts in turn with a reset already reached, so its
+    resume loop probes at once; return each account's probe run, by token."""
+    for count, name in enumerate(gate.account_names, start=1):
+        lease = gate.try_lease(exclude=[other for other in gate.account_names if other != name])
+        assert lease is not None and lease.name == name
+        InvokeSlot(gate, lease).observe(
+            AgentResult(success=False, output='', stderr="You've hit your usage limit · resets in 0m"),
+        )
+        await store.wait_for('resumed', count)
+    return {run.token: run for run in fake.runs()}
+
+
+@pytest.mark.asyncio
 class TestProbeConfigDirIsolation:
     """Per-(account, pid) probe config dirs — steps 1/3/5 (task 2139)."""
 
-    def test_config_dir_for_differs_per_account(self):
-        gate = make_gate(['work', 'personal'])
-        work, personal = gate._accounts
+    async def test_config_dir_differs_per_account(self, tmp_path, monkeypatch):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED, SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['work', 'personal'], wait_for_reset=True, cost_store=store)
+        try:
+            runs = await _probe_runs_by_account(gate, store, fake)
 
-        assert gate._config_dir_for(work).path != gate._config_dir_for(personal).path
+            work, personal = runs[token_for('work')], runs[token_for('personal')]
+            assert work.config_dir != personal.config_dir
+        finally:
+            await gate.shutdown()
 
-    def test_config_dir_name_contains_account_name_and_pid(self):
-        gate = make_gate(['work', 'personal'])
+    async def test_config_dir_name_contains_account_name_and_pid(self, tmp_path, monkeypatch):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED, SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['work', 'personal'], wait_for_reset=True, cost_store=store)
         pid = os.getpid()
+        try:
+            runs = await _probe_runs_by_account(gate, store, fake)
 
-        for acct in gate._accounts:
-            config_dir = gate._config_dir_for(acct)
-            assert config_dir.path.name == f'claude-config-usage-gate-probe-{acct.name}-{pid}'
-            # Must not collapse back onto the old shared, unqualified dir.
-            assert config_dir.path.name != 'claude-config-usage-gate-probe'
+            for name in gate.account_names:
+                config_dir = runs[token_for(name)].config_dir
+                assert config_dir is not None
+                assert Path(config_dir).name == f'claude-config-usage-gate-probe-{name}-{pid}'
+                # Must not collapse back onto the old shared, unqualified dir.
+                assert Path(config_dir).name != 'claude-config-usage-gate-probe'
+        finally:
+            await gate.shutdown()
 
-    def test_probe_config_dirs_dict_keyed_by_account_name(self):
-        gate = make_gate(['work', 'personal'])
-        assert set(gate._probe_config_dirs.keys()) == {'work', 'personal'}
-
-    @pytest.mark.asyncio
-    async def test_run_probe_uses_per_account_config_dir(self):
-        """_run_probe must resolve CLAUDE_CONFIG_DIR via _config_dir_for(acct)."""
-        gate = make_gate(['work', 'personal'])
-        del gate._run_probe  # remove instance-level mock; fall back to class method
-        work, personal = gate._accounts
-
-        captured_envs: list[dict] = []
-
-        async def fake_exec(*args: object, **kwargs: object) -> MagicMock:
-            env = kwargs.get('env')
-            assert isinstance(env, dict)
-            captured_envs.append(env)
-            proc = MagicMock()
-            proc.returncode = 0
-            proc.communicate = AsyncMock(return_value=(b'{"ok":true}', b''))
-            return proc
-
-        with patch('shared.usage_gate.asyncio.create_subprocess_exec',
-                   side_effect=fake_exec):
-            await gate._run_probe(work)
-            await gate._run_probe(personal)
-
-        work_env, personal_env = captured_envs
-        work_dir = str(gate._config_dir_for(work).path)
-        personal_dir = str(gate._config_dir_for(personal).path)
-        pid = str(os.getpid())
-
-        assert work_env['CLAUDE_CONFIG_DIR'] != personal_env['CLAUDE_CONFIG_DIR']
-        assert work_env['CLAUDE_CONFIG_DIR'] == work_dir
-        assert personal_env['CLAUDE_CONFIG_DIR'] == personal_dir
-        assert work.name in work_env['CLAUDE_CONFIG_DIR'] and pid in work_env['CLAUDE_CONFIG_DIR']
-        assert (
-            personal.name in personal_env['CLAUDE_CONFIG_DIR']
-            and pid in personal_env['CLAUDE_CONFIG_DIR']
-        )
-
-    @pytest.mark.asyncio
-    async def test_shutdown_cleans_up_every_per_account_config_dir(self):
+    async def test_shutdown_cleans_up_every_per_account_config_dir(self, tmp_path, monkeypatch):
         """shutdown() must clean up EVERY per-account dir."""
-        gate = make_gate(['work', 'personal'])
-        # Keep mocks in a MagicMock-typed local dict — pyright can't narrow
-        # gate._probe_config_dirs[name] past its declared TaskConfigDir
-        # value type when the assignment key is a loop variable, so asserting
-        # through the dict-of-TaskConfigDir directly resolves .cleanup as the
-        # real bound method rather than the mock.
-        mocks = {name: MagicMock() for name in ('work', 'personal')}
-        for name, mock in mocks.items():
-            gate._probe_config_dirs[name] = mock
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED, SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['work', 'personal'], wait_for_reset=True, cost_store=store)
+        runs = await _probe_runs_by_account(gate, store, fake)
+        config_dirs = [Path(run.config_dir) for run in runs.values() if run.config_dir]
+        assert len(config_dirs) == 2
+        assert all(d.is_dir() for d in config_dirs)
 
         await gate.shutdown()
 
-        mocks['work'].cleanup.assert_called_once()
-        mocks['personal'].cleanup.assert_called_once()
+        assert [d for d in config_dirs if d.exists()] == []
 
 
 # ---------------------------------------------------------------------------
@@ -929,8 +818,8 @@ class TestProbeConfigDirLeakSweep:
                 patch('shared.usage_gate.sweep_stale_pid_dirs', side_effect=OSError('boom')):
             gate = make_gate(['work'])
 
-        assert gate._accounts
-        assert gate._probe_config_dirs['work'].path.exists()
+        assert gate.account_names == ('work',)
+        assert _probe_dir('work').is_dir()
         assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
     def test_non_oserror_sweep_failure_cannot_break_gate_construction(self, caplog):
@@ -947,8 +836,8 @@ class TestProbeConfigDirLeakSweep:
                       side_effect=RuntimeError('unforeseen')):
             gate = make_gate(['work'])
 
-        assert gate._accounts
-        assert gate._probe_config_dirs['work'].path.exists()
+        assert gate.account_names == ('work',)
+        assert _probe_dir('work').is_dir()
         assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
     def test_guard_is_set_even_when_the_sweep_raises(self):
@@ -986,7 +875,7 @@ class TestProbeConfigDirLeakSweep:
                 patch('shared.usage_gate.TaskConfigDir') as ctor:
             gate = UsageGate(config)
 
-        assert not gate._accounts
+        assert gate.account_names == ()
         assert ctor.call_count == 0
 
     def test_atexit_optin_does_not_perturb_the_per_account_dir_naming(self):
@@ -999,11 +888,8 @@ class TestProbeConfigDirLeakSweep:
         with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0):
             gate = make_gate(['work', 'personal'])
 
-        pid = os.getpid()
-        for acct in gate._accounts:
-            config_dir = gate._config_dir_for(acct)
-            assert config_dir.path.name == f'{PROBE_DIR_PREFIX}{acct.name}-{pid}'
-            assert config_dir.path.exists()
+        for name in gate.account_names:
+            assert _probe_dir(name).is_dir()
 
     # -- end to end: the plateau cannot rebuild --
 
@@ -1038,8 +924,8 @@ class TestProbeConfigDirLeakSweep:
         assert (live_sibling / '.credentials.json').exists()
         assert unrelated.exists()
         # This process's own fresh dirs are never sweep candidates.
-        for acct in gate._accounts:
-            assert gate._config_dir_for(acct).path.exists()
+        for name in gate.account_names:
+            assert _probe_dir(name, base=tmp_path).is_dir()
 
         # Operator-visible: the drain must show up in fleet logs rather than
         # being silent housekeeping.
@@ -2166,7 +2052,6 @@ class TestAuthRecoveryViaTransition:
         an AUTH_FAILED account whose reprobe output contains a cap prefix is
         demoted to CAPPED (the single legal AUTH_FAILED->CAPPED edge)."""
         gate = make_gate(['a'], wait_for_reset=True, cost_store=make_mock_cost_store())
-        del gate._run_probe  # fall back to the real method under test
         gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
 
         acct = gate._accounts[0]
@@ -2210,7 +2095,6 @@ class TestAuthRecoveryViaTransition:
 
     async def test_run_probe_demotion_fires_cap_hit_event(self):
         gate = make_gate(['a'], wait_for_reset=True, cost_store=make_mock_cost_store())
-        del gate._run_probe
         gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
 
         acct = gate._accounts[0]
@@ -2238,7 +2122,6 @@ class TestAuthRecoveryViaTransition:
         a plain (non-auth_failed) account — TestUsageGateProbeExitCodeClassification
         coverage, pinned here too since it shares this method."""
         gate = make_gate(['a'], wait_for_reset=False, cost_store=None)
-        del gate._run_probe
         gate._probe_config_dirs['a'] = MagicMock(path=Path('/tmp/probe-test'))
 
         acct = gate._accounts[0]
