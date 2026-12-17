@@ -176,10 +176,13 @@ async def probe_models(
     and discard every status already collected.
 
     *budget_usd* is a per-invocation ceiling, forwarded as
-    ``max_budget_usd`` on every probe call. It must clear one turn of the
-    MOST expensive probed model -- undershooting it does not fail quietly:
-    the pair is recorded as the distinct ``'budget_too_low'`` status rather
-    than as unavailability (see ``classify_probe_outcome``).
+    ``max_budget_usd`` on every probe call. A value below
+    ``shared/src/shared/claude_argv.py::INVOCATION_COST_FLOOR_USD`` raises
+    ``InvocationBudgetBelowFloor`` before any probe runs. It must also clear
+    one turn of the MOST expensive probed model -- undershooting that does
+    not fail quietly: the pair is recorded as the distinct
+    ``'budget_too_low'`` status rather than as unavailability (see
+    ``classify_probe_outcome``).
 
     *invoke_fn* and *token_resolver* are dependency-injected (mirrors
     ``invoke_with_cap_retry``'s ``invoke_fn=`` seam) so callers can drive
@@ -194,6 +197,7 @@ async def probe_models(
     """
     from pathlib import Path as _Path
 
+    from shared.claude_argv import require_budget_at_floor
     from shared.cli_invoke import invoke_claude_agent
 
     invoke = invoke_fn or invoke_claude_agent
@@ -202,6 +206,10 @@ async def probe_models(
         if models is not None
         else _dedup_preserve_order([*allowed_models, FABLE_CANDIDATE_MODEL])
     )
+    # Checked once, OUTSIDE the per-pair ``except Exception`` below: there a
+    # sub-floor budget would surface as a uniformly wrong 'invoke_error' row
+    # for every pair instead of as the operator error it is.
+    require_budget_at_floor(budget_usd, model=','.join(target_models))
     resolved_cwd = cwd or _Path.cwd()
 
     report_accounts: dict[str, dict[str, str]] = {}
