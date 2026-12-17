@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
 from shared.billing_mode import BillingMode
 from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.landings import landings, parse_utc

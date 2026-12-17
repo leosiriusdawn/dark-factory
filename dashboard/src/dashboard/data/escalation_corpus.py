@@ -38,7 +38,7 @@ from types import MappingProxyType
 from typing import TypeVar
 
 from escalation.models import Escalation
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
 from shared.task_tags import DEFAULT_TAG
 
 from dashboard.config import DashboardConfig

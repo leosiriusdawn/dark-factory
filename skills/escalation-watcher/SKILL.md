@@ -2874,7 +2874,7 @@ mcp__escalation__resolve_issue(
 
 - **Every resolve or dismiss of a level-2 record passes `resolution_class`.** Without it the server
   refuses the call with code `resolution_class_required` and changes nothing
-  (`escalation/src/escalation/queue.py::ResolutionClassRequired`).
+  (`escalation/src/escalation/models.py::ResolutionClassRequired`).
 - **The class vocabulary** is `skills/escalation-watcher-auto/SKILL.md` "Classify the resolution
   (`resolution_class`)" and `escalation/src/escalation/models.py::RESOLUTION_CLASSES`. Pick from
   there.
