@@ -1398,6 +1398,32 @@ def _without_run_flags(db: Path) -> None:
         conn.close()
 
 
+def _action_id_lookup_plan(db: Path) -> list[str]:
+    """The query plan's detail lines for looking up examinations by action_id."""
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            'EXPLAIN QUERY PLAN SELECT 1 FROM examinations WHERE action_id = ?', (1,),
+        ).fetchall()
+        return [row[3] for row in rows]
+    finally:
+        conn.close()
+
+
+def _drop_action_id_indexes(db: Path) -> None:
+    """Drop every examinations index led by action_id, as a ledger written before it lacks one."""
+    conn = sqlite3.connect(db)
+    try:
+        names = [row[1] for row in conn.execute("PRAGMA index_list('examinations')")]
+        for name in names:
+            columns = conn.execute(f"PRAGMA index_info('{name}')").fetchall()
+            if columns and columns[0][2] == 'action_id':
+                conn.execute(f'DROP INDEX "{name}"')
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class TestReadOnlyOpen:
     def _written(self, db: Path) -> str:
         ledger = LinkHealLedger(db)
@@ -1449,3 +1475,34 @@ class TestReadOnlyOpen:
         assert 'runs.projects_json' in message
         assert db.read_bytes() == before
         assert 'dry_run' not in _columns(db, 'runs')
+
+
+def _assert_searched_by_action_id(plan: list[str]) -> None:
+    assert any(
+        line.startswith('SEARCH examinations') and '(action_id=?)' in line for line in plan
+    ), plan
+    assert not any(line.startswith('SCAN examinations') for line in plan), plan
+
+
+class TestExaminationsByAction:
+    @pytest.mark.defect('review:9606:e4faf0ac67f4')
+    def test_a_new_ledger_looks_up_examinations_by_action_through_an_index(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_action_id(_action_id_lookup_plan(db))
+
+    @pytest.mark.defect('review:9606:e4faf0ac67f4')
+    def test_a_ledger_whose_examinations_predate_the_index_gains_it_on_a_read_write_open(
+        self, tmp_path,
+    ):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+        _drop_action_id_indexes(db)
+        assert any(
+            line.startswith('SCAN examinations') for line in _action_id_lookup_plan(db)
+        )
+
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_action_id(_action_id_lookup_plan(db))
