@@ -1662,6 +1662,19 @@ def test_stamp_reason_carries_the_reason_and_the_stamp(reason: CancelReason):
     assert (record.stamped_at, record.stamped_by) == (NOW, 'claude-x')
 
 
+def test_restamping_a_record_keeps_its_reason_and_takes_the_new_stamp():
+    """A record is a CancelReason too, so stamp_reason accepts one: the new stamp wins."""
+    reason = CancelReason(kind=CancelReasonKind.FOLDED_INTO, target=9, note='r')
+    earlier = stamp_reason(reason, stamped_at=datetime(2026, 1, 1, tzinfo=UTC), stamped_by='old')
+
+    record = stamp_reason(earlier, **_REASON_STAMP)
+
+    assert CancelReason.model_validate(
+        record.model_dump(exclude={'stamped_at', 'stamped_by'})
+    ) == reason
+    assert (record.stamped_at, record.stamped_by) == (NOW, 'claude-x')
+
+
 def test_legacy_reason_points_at_the_legacy_keys():
     record = legacy_reason(legacy_keys=('x_cancel_reason',), **_REASON_STAMP)
 
