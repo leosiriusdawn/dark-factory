@@ -18,7 +18,8 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
-from _shadow_all_in_seed import RULES, SHEET, dispatch, usage
+from _shadow_all_in_seed import RULES, SHEET
+from _shadow_budget_seed import RoleSpend, write_roles_result
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -32,7 +33,6 @@ from _shadow_coordinator_doubles import (
     restarted,
     shadow_config,
 )
-from _shadow_report_seed import build_cell, write_result
 from shared.cost_store import CostStore
 
 from orchestrator.evals import configs
@@ -158,31 +158,30 @@ def _budget_rig(tmp_path, costs, candidate: str, pricer: BudgetPricer) -> Coordi
     )
 
 
-def _write_roles(tmp_path, candidate: str, roles: dict[str, tuple[str, float, str]]):
-    """A real result recording *roles* (role -> model, list dollars, cost_source), as a cell's run writes one."""
-    template = build_cell(candidate=candidate, configured_model=roles['implementer'][0])
-    return write_result(
-        tmp_path / 'results', template,
-        role_usage={role: usage(dollars, source) for role, (_, dollars, source) in roles.items()},
-        dispatched_models={role: [dispatch(model)] for role, (model, _, _) in roles.items()},
+_SEAT_ROLES: dict[str, RoleSpend] = {
+    'implementer': ('sonnet', 0.3, 'cli'), 'reviewer': ('opus', 0.2, 'cli'),
+    'judge': ('sonnet', 0.1, 'cli'),
+}
+"""0.6 list dollars, every role on the Claude seat: 0.072 on the fixture sheet."""
+
+_GLM_ROLES: dict[str, RoleSpend] = {
+    'implementer': (configs.GLM_MODEL, 0.2, 'price_table'),
+    'debugger': (configs.GLM_MODEL, 0.1, 'price_table'),
+    'reviewer': ('opus', 0.1, 'cli'), 'judge': ('sonnet', 0.1, 'cli'),
+}
+"""GLM implementer and debugger on the row's credits, an opus reviewer and the judge on the seat."""
+
+
+def _runs_record(
+    rig: CoordinatorRig, tmp_path, candidate: str, roles: dict[str, RoleSpend], **outcome,
+) -> None:
+    """Each *candidate* run completes, writing a real result under its own cell that records *roles*."""
+    rig.runner.script(
+        ShadowShape.IMPLEMENTER, candidate,
+        outcome_for=lambda request: completed(
+            result_path=write_roles_result(tmp_path / 'results', request.cell, roles), **outcome,
+        ),
     )
-
-
-def _seat_result(tmp_path):
-    """0.6 list dollars, every role on the Claude seat: 0.072 on the fixture sheet."""
-    return _write_roles(tmp_path, _METERED_CANDIDATE, {
-        'implementer': ('sonnet', 0.3, 'cli'), 'reviewer': ('opus', 0.2, 'cli'),
-        'judge': ('sonnet', 0.1, 'cli'),
-    })
-
-
-def _glm_result(tmp_path):
-    """GLM implementer and debugger on the row's credits, an opus reviewer and the judge on the seat."""
-    return _write_roles(tmp_path, _SUBSCRIPTION_CANDIDATE, {
-        'implementer': (configs.GLM_MODEL, 0.2, 'price_table'),
-        'debugger': (configs.GLM_MODEL, 0.1, 'price_table'),
-        'reviewer': ('opus', 0.1, 'cli'), 'judge': ('sonnet', 0.1, 'cli'),
-    })
 
 
 async def _seed_production_cost(costs: CostStore, task_id: str, cost_usd: float) -> None:
@@ -325,7 +324,7 @@ class TestCostGuardsEscape:
     @pytest.mark.asyncio
     async def test_seat_cells_count_their_plan_basis_dollars_under_the_cap(self, tmp_path, costs):
         rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(SHEET))
-        rig.runner.default = completed(result_path=_seat_result(tmp_path), cost_usd=0.6)
+        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         opened = await _open_and_finish(rig, 'budget-a', 'budget-b')
 
@@ -337,7 +336,7 @@ class TestCostGuardsEscape:
     @pytest.mark.asyncio
     async def test_without_a_sheet_the_same_cells_trip_at_list_dollars_naming_why(self, tmp_path, costs):
         rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(_NO_SHEET))
-        rig.runner.default = completed(result_path=_seat_result(tmp_path), cost_usd=0.6)
+        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         await _open_and_finish(rig, 'budget-a', 'budget-b')
 
@@ -350,8 +349,8 @@ class TestCostGuardsEscape:
     @pytest.mark.asyncio
     async def test_credit_plan_cells_count_their_credits_and_trip(self, tmp_path, costs):
         rig = _budget_rig(tmp_path, costs, _SUBSCRIPTION_CANDIDATE, _priced_on(SHEET))
-        rig.runner.default = completed(
-            result_path=_glm_result(tmp_path), cost_usd=0.4, cost_credits=60.0,
+        _runs_record(
+            rig, tmp_path, _SUBSCRIPTION_CANDIDATE, _GLM_ROLES, cost_usd=0.4, cost_credits=60.0,
         )
 
         await _open_and_finish(rig, 'budget-a', 'budget-b')
@@ -368,7 +367,7 @@ class TestCostGuardsEscape:
             raise RuntimeError('pricer broke')
 
         rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, broken)
-        rig.runner.default = completed(result_path=_seat_result(tmp_path), cost_usd=0.6)
+        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         await _open_and_finish(rig, 'budget-a', 'budget-b')
 

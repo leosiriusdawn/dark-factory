@@ -18,7 +18,8 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
-from _shadow_all_in_seed import RULES, SHEET, dispatch, usage
+from _shadow_all_in_seed import RULES, SHEET
+from _shadow_budget_seed import write_roles_result
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -40,7 +41,6 @@ from _shadow_coordinator_doubles import (
     minimax_metered_config,
     shadow_config,
 )
-from _shadow_report_seed import build_cell, write_result
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
 
@@ -545,11 +545,25 @@ def _seed_cell(
     state: ShadowCellState,
     cost_usd: float = 0.0,
     reason: str | None = None,
-    result_path: Path | None = None,
 ) -> None:
     """Store a metered implementer cell already in *state*, opened and ended now."""
+    rig.store.insert_shadow_cell(_cell_row(
+        rig, task_id=task_id, candidate=candidate, state=state, cost_usd=cost_usd, reason=reason,
+    ))
+
+
+def _cell_row(
+    rig: CoordinatorRig,
+    *,
+    task_id: str,
+    candidate: str,
+    state: ShadowCellState,
+    cost_usd: float = 0.0,
+    reason: str | None = None,
+) -> ShadowCell:
+    """A metered implementer cell already in *state*, opened and ended now, not yet stored."""
     now = rig.clock.now()
-    rig.store.insert_shadow_cell(ShadowCell(
+    return ShadowCell(
         cell_id=f'seed-{task_id}-{candidate}',
         project_id=PROJECT_ID,
         task_id=task_id,
@@ -564,13 +578,12 @@ def _seed_cell(
         plan_source=PlanSource.PRODUCTION,
         reason=reason,
         cost_usd=cost_usd,
-        result_path=result_path,
         run_id=RUN_ID,
         opened_at=now,
         running_at=now,
         run_ended_at=now,
         settle_deadline=now + timedelta(hours=168),
-    ))
+    )
 
 
 def _over_the_psi_threshold() -> tuple[PsiAdmissionConfig, PsiSample]:
@@ -656,16 +669,14 @@ async def test_the_open_gate_counts_the_plan_basis_figure(tmp_path, costs):
         tmp_path, costs, budget_spend=functools.partial(price_window, sheet=SHEET, rules=RULES),
     )
     cap = rig.config.daily_budget_usd
-    template = build_cell(candidate='claude-sonnet-max', configured_model='sonnet')
-    result = write_result(
-        tmp_path / 'results', template,
-        role_usage={'implementer': usage(cap), 'judge': usage(0.5)},
-        dispatched_models={'implementer': [dispatch('sonnet')], 'judge': [dispatch('sonnet')]},
-    )
-    _seed_cell(
+    row = _cell_row(
         rig, task_id='another-task', candidate='claude-sonnet-max',
-        state=_S.AWAITING_REFERENCE, cost_usd=cap + 0.5, result_path=result,
+        state=_S.AWAITING_REFERENCE, cost_usd=cap + 0.5,
     )
+    result = write_roles_result(tmp_path / 'results', row, {
+        'implementer': ('sonnet', cap, 'cli'), 'judge': ('sonnet', 0.5, 'cli'),
+    })
+    rig.store.insert_shadow_cell(dataclasses.replace(row, result_path=result))
 
     opened = await _plan_exit(rig, make_task('11756'))
     await rig.coordinator.join()

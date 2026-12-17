@@ -23,10 +23,10 @@ from _shadow_all_in_seed import (
     GLM,
     RULES,
     SHEET,
-    dispatch,
     usage,
     write_sheet_file,
 )
+from _shadow_budget_seed import RoleSpend, write_roles_result
 from _shadow_report_seed import build_cell, write_result
 
 from orchestrator.config import OrchestratorConfig
@@ -48,19 +48,14 @@ _NO_SHEET = NoPlanBasis('no eval price sheet at /nowhere/eval-price-sheet.yaml')
 
 
 def _result_cell(
-    results_dir: Path, roles: dict[str, tuple[str, float, str]] | None, **overrides: Any,
+    results_dir: Path, roles: dict[str, RoleSpend] | None, **overrides: Any,
 ) -> ShadowCell:
     """A cell whose result records *roles* (role -> model, list dollars, cost_source), the judge on sonnet at 1.0."""
     cell = build_cell(**overrides)
     if roles is None:
         path = write_result(results_dir, cell, role_usage=None, dispatched_models=None)
     else:
-        roles = {**roles, 'judge': ('sonnet', 1.0, 'cli')}
-        path = write_result(
-            results_dir, cell,
-            role_usage={role: usage(dollars, source) for role, (_, dollars, source) in roles.items()},
-            dispatched_models={role: [dispatch(model)] for role, (model, _, _) in roles.items()},
-        )
+        path = write_roles_result(results_dir, cell, {**roles, 'judge': ('sonnet', 1.0, 'cli')})
     return replace(cell, result_path=path)
 
 

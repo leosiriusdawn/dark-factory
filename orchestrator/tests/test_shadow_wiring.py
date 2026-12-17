@@ -13,7 +13,7 @@ import json
 import logging
 import subprocess
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,9 +22,9 @@ from unittest.mock import MagicMock
 import pytest
 import pytest_asyncio
 from _named_project_root import named_project_root
-from _shadow_all_in_seed import dispatch, usage, write_sheet_file
+from _shadow_all_in_seed import write_sheet_file
+from _shadow_budget_seed import write_roles_result
 from _shadow_coordinator_doubles import FakeRunner
-from _shadow_report_seed import build_cell, write_result
 from _steward_shadow_doubles import steward_cell, steward_l0
 from escalation.queue import Escalation, EscalationQueue
 from shared.cost_store import CostStore
@@ -330,20 +330,18 @@ async def _production_steward_route(config: OrchestratorConfig, task: dict) -> R
 
 def _awaiting_seat_cell(tmp_path: Path, *, list_usd: float) -> ShadowCell:
     """An awaiting cell opened now whose result records *list_usd* of sonnet spend, the judge's included."""
-    template = build_cell(candidate='claude-sonnet-max', configured_model='sonnet')
-    result = write_result(
-        tmp_path / 'results', template,
-        role_usage={'implementer': usage(list_usd - 0.5), 'judge': usage(0.5)},
-        dispatched_models={'implementer': [dispatch('sonnet')], 'judge': [dispatch('sonnet')]},
-    )
     now = datetime.now(UTC)
-    return ShadowCell(
+    cell = ShadowCell(
         cell_id='cell-budget', project_id=_PROJECT, task_id=_TASK, shape=ShadowShape.IMPLEMENTER,
         candidate='claude-sonnet-max', incumbent='opus', stratum=('df', 'small', 'feature'),
         base_sha='a' * 40, state=ShadowCellState.AWAITING_REFERENCE, cost_basis=CostBasis.METERED,
         configured_model='sonnet', opened_at=now, running_at=now, run_ended_at=now,
-        settle_deadline=now + timedelta(hours=168), result_path=result, cost_usd=list_usd,
+        settle_deadline=now + timedelta(hours=168), cost_usd=list_usd,
     )
+    result = write_roles_result(tmp_path / 'results', cell, {
+        'implementer': ('sonnet', list_usd - 0.5, 'cli'), 'judge': ('sonnet', 0.5, 'cli'),
+    })
+    return replace(cell, result_path=result)
 
 
 class TestStewardShapeDeps:

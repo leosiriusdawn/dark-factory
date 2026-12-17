@@ -121,6 +121,8 @@ class Script:
     """What the fake runner does for one (shape, candidate)."""
 
     outcome: CellRunOutcome | None = None
+    outcome_for: Callable[[CellRequest], CellRunOutcome] | None = None
+    """Builds each run's outcome from its request, e.g. to write a result under the cell that ran."""
     prepare_raises: BaseException | None = None
     after_prepare: Callable[[CellRequest], None] | None = None
     run_raises: BaseException | None = None
@@ -177,6 +179,8 @@ class FakeRunner:
             script.before_return(request)
         if script.run_raises is not None:
             raise script.run_raises
+        if script.outcome_for is not None:
+            return script.outcome_for(request)
         return script.outcome or self.default
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
