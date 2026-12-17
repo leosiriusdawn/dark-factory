@@ -26,7 +26,16 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
-from shared.account_reserve import ReserveRefusal, ReserveState, WorkClass, WorkKind
+from shared.account_reserve import (
+    ActiveReserve,
+    ReserveRefusal,
+    ReserveState,
+    WorkClass,
+    WorkKind,
+    admits,
+)
+from shared.config_models import UsageCapConfig
+from shared.project_layout import source_checkout, usage_accounts_file
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     PROTECTED,
@@ -425,6 +434,21 @@ class TestAdmittedReconciliation:
         assert len(runs) == 1
         assert entered and set(entered) == {runs[0].id}
         assert deferral_records(caplog) == []
+
+
+def test_the_shipped_accounts_file_admits_reconciliation_and_no_other_new_work() -> None:
+    """Leo's ruling of 2026-12-17, pinned to the tracked file: a misspelt role fails here."""
+    reserve = UsageCapConfig(accounts_file=str(usage_accounts_file(source_checkout()))).reserve
+    assert isinstance(reserve, ActiveReserve)
+    config = reserve.config
+    protected = config.next_reset(datetime.now(UTC)) + timedelta(hours=1)
+    assert not config.in_release_window(protected)
+
+    assert admits(config, RECONCILIATION_WORK_CLASS, protected)
+    for tier in ('low', 'medium'):
+        task = WorkClass(kind=WorkKind.TASK, project_id='dark_factory', tier=tier)
+        assert not admits(config, task, protected), tier
+    assert not admits(config, WorkClass(kind=WorkKind.BACKGROUND), protected)
 
 
 async def wait_until(holds: Callable[[], Awaitable[bool]]) -> None:
