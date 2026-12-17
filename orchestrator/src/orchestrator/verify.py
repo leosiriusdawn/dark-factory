@@ -93,6 +93,7 @@ from orchestrator.cargo_scope import (
     files_to_crates,
     read_workspace_crates,
 )
+from orchestrator.command_resources_event import LOCAL_RUNNER, emit_command_resources
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 # The discriminator's VOCABULARY only (flake-ledger PRD task β). Deliberately
@@ -10180,8 +10181,9 @@ async def run_full_verification(
     ``run_main_tip_sweep`` passes ``0`` (task 5812).
 
     A gated *role* verifies its subprojects as ONE admission plan, recorded on
-    *event_store* as a ``verify_admission_plan`` event (task 5628; see
-    :func:`_recorded_admission_plan`).
+    *event_store* as a ``verify_admission_plan`` event (task 5628), and each
+    command run is recorded there as a ``verify_command_resources`` event with
+    no task (task 10459); see :func:`_recorded_verify`.
 
     Discovery reuse: ``config._module_configs`` uses a sentinel of ``None`` to
     mean "discovery never ran".  When it holds any dict (including ``{}``,
@@ -10238,7 +10240,22 @@ async def run_full_verification(
         )
         return _aggregate_results(list(results))
 
-    return await _recorded_admission_plan(config, event_store, admission_plan, verify_all())
+    return await _recorded_verify(config, event_store, admission_plan, verify_all(), task_id=None)
+
+
+async def _recorded_verify(
+    config: OrchestratorConfig,
+    event_store: 'EventStore | None',
+    plan: AdmissionPlan | None,
+    verify: Awaitable[VerifyResult],
+    *,
+    task_id: str | None,
+) -> VerifyResult:
+    """Await *verify* recorded as `_recorded_admission_plan` records it, then record each
+    command it ran as a verify_command_resources event (command_resources_event.py)."""
+    result = await _recorded_admission_plan(config, event_store, plan, verify)
+    emit_command_resources(event_store, result.command_resources or (), runner=LOCAL_RUNNER, task_id=task_id)
+    return result
 
 
 async def _recorded_admission_plan(
@@ -11063,8 +11080,10 @@ async def run_scoped_verification(
 
     A gated *role* verifies as ONE admission plan, stamped here so every leg
     and retry keeps the plan's place in the admission gate's order, and
-    recorded on *event_store* as a ``verify_admission_plan`` event (task 5628;
-    see :func:`_recorded_admission_plan`). The task-verify dispatcher passes
+    recorded on *event_store* as a ``verify_admission_plan`` event (task 5628).
+    Each command it runs, at any role, is recorded there as a
+    ``verify_command_resources`` event (task 10459); see
+    :func:`_recorded_verify`. The task-verify dispatcher passes
     the *admission_plan* it began, which carries the priority wiring; a verify
     it moves between hosts keeps that plan's arrival.
 
@@ -11145,7 +11164,7 @@ async def run_scoped_verification(
         only_units=only_units,
         outcome_run=outcome_run,
     )
-    result = await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
+    result = await _recorded_verify(config, event_store, admission_plan, scoped_verify, task_id=task_id)
     return replace(result, run_key=None if outcome_run is None else outcome_run.run_key)
 
 
