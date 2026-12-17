@@ -7,6 +7,7 @@ drive the backend and interceptor seams, and the MCP tool, over a real store.
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -191,3 +192,107 @@ async def test_explicit_defaults_equal_omitting_them_on_both_seams(tmp_path: Pat
             assert await seam.get_task_page(
                 stack.root, ids=None, order_by=TaskOrder.ID, limit=4, offset=1,
             ) == await seam.get_task_page(stack.root, limit=4, offset=1)
+
+
+# ── the MCP tool ──────────────────────────────────────────────────────
+
+
+async def _tool(stack: HermeticTaskStack, **args: Any) -> dict[str, Any]:
+    return await stack.call('get_tasks', {'project_root': stack.root, **args})
+
+
+@pytest.mark.asyncio
+async def test_the_tool_reads_the_most_recently_updated_page(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        ids = await _seed(stack)
+
+        result = await _tool(stack, order_by='updated_at_desc', page_size=3)
+
+        assert _ids_of(result) == _recency(ids)[:3]
+        assert result['pagination']['total'] == len(ids)
+        assert result['pagination']['has_more'] is True
+
+
+@pytest.mark.asyncio
+async def test_the_tools_recency_pages_tile_the_unpaged_recency_read(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        await _seed(stack)
+        unpaged = _ids_of(await _tool(stack, order_by='updated_at_desc'))
+
+        walked: list[str] = []
+        offset = 0
+        while True:
+            page = await _tool(stack, order_by='updated_at_desc', page_size=2, offset=offset)
+            walked.extend(_ids_of(page))
+            if not page['pagination']['has_more']:
+                break
+            offset += page['pagination']['page_size']
+
+        assert walked == unpaged
+        assert len(set(walked)) == len(walked)
+
+
+@pytest.mark.asyncio
+async def test_the_tool_fetches_explicit_members(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        ids = await _seed(stack)
+        first, second = ids[1], ids[4]
+
+        result = await _tool(stack, ids=[first, int(second), '999999'])
+        narrowed = await _tool(
+            stack, ids=[first, second, ids[3]], fields=['id', 'status'], statuses=['done'],
+        )
+
+        assert _ids_of(result) == [first, second]
+        assert 'pagination' not in result
+        assert result['project_root'] == stack.root
+        assert 'project_id' in result
+        assert _ids_of(narrowed) == sorted([second, ids[3]], key=int)
+        assert all(set(task) == {'id', 'status'} for task in narrowed['tasks'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('order_by', ['bogus', 5])
+async def test_the_tool_rejects_an_unknown_order_by(tmp_path: Path, order_by: object):
+    async with hermetic_task_stack(tmp_path) as stack:
+        result = await _tool(stack, order_by=order_by)
+
+        assert result['error_type'] == 'ValidationError'
+        assert repr(order_by) in result['error']
+        assert result['allowed'] == ['id', 'updated_at_desc']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('ids', 'named'),
+    [('12', "'12'"), ([True], 'True'), ([{'x': 1}], "{'x': 1}"), ([1.5], '1.5')],
+)
+async def test_the_tool_rejects_malformed_ids(tmp_path: Path, ids: object, named: str):
+    async with hermetic_task_stack(tmp_path) as stack:
+        result = await _tool(stack, ids=ids)
+
+        assert result['error_type'] == 'ValidationError'
+        assert named in result['error']
+
+
+@pytest.mark.asyncio
+async def test_the_tool_rejects_a_ticket_shaped_id(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        result = await _tool(stack, ids=['tkt_01ABC'])
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'tkt_01ABC' in result['error']
+        assert 'resolve_ticket' in result['error']
+
+
+@pytest.mark.asyncio
+async def test_the_tools_explicit_defaults_equal_omitting_them(tmp_path: Path):
+    async with hermetic_task_stack(tmp_path) as stack:
+        await _seed(stack)
+
+        omitted = await _tool(stack)
+        explicit = await _tool(stack, order_by=None, ids=None)
+        by_id = await _tool(stack, order_by='id')
+
+        assert json.dumps(explicit) == json.dumps(omitted)
+        assert by_id['tasks'] == omitted['tasks']
