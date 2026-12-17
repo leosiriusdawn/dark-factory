@@ -726,12 +726,21 @@ summary_rebuild:
 # commented values are the shipped defaults, shown so the knobs are
 # discoverable. Uncomment to change one.
 link_heal:
-  # The projects with write-triage children in the 2026-10-19 soak.
-  projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake]
+  # The projects with write-triage children in the 2026-10-19 soak, plus know_live,
+  # pump_web_ui and stream_touch, where the 2026-12-02 hand sweep (task 10524) found
+  # triage children too (Leo 2026-12-17, esc-link-heal-backlog-2).
+  projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake,
+             know_live, pump_web_ui, stream_touch]
   # Writes stay off until gate θ (task 6191, the report-mode week) and task ξ (6192) turn them on;
   # a writing sweep also needs a passing calibration (INV-12 owned hold; runbook: OPERATIONS.md).
-  # Flipped on 2026-11-16 by Leo (esc-9407-1, step 4) after calibration 44579c3c passed and dry-run backlog 62c63cc6.
+  # Leo ruled the flip on 2026-11-16 (esc-9407-1, step 4) after calibration 44579c3c passed and
+  # dry-run backlog 62c63cc6. It has been live since 2026-12-16 (task 6192); the first writing
+  # sweep ran on 2026-12-17.
   writes: true
+  # Re-based from the shipped 25 (Leo 2026-12-17, esc-link-heal-backlog-2): the nightly sweeps
+  # of 2026-11-16 to 12-17 staged 36 new heals a night on average, 55 at most
+  # (plans/write-triage-link-healing-prd.md section 9).
+  max_actions_per_run: 100
   # Re-based 2026-12-07 from the hand links to the triage population the sweep adjudicates
   # (plans/write-triage-link-healing-prd.md section 9, "Threshold home and re-bases").
   misfile_share_ceiling: 0.50
