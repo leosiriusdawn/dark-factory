@@ -905,3 +905,9 @@ What changed: a cancel now says why. The contract prose lives in `docs/task-auth
   runs these callers, and task 13129 retires it.
 - `scripts/migrate_cancel_reasons.py` stamps the server-only `legacy` kind on pre-gate
   cancelled rows; task 13128 applies it.
+- Task 14074 adds a write-authority floor: `update_task` and `submit_task` refuse any add,
+  alteration or removal of `metadata.cancel_reason` with `cancel_reason_write_authority` (an
+  unchanged echo passes), so the status write is its only writer. The migration now stamps through
+  a restamp-only seam, the `stamp_legacy_cancel_reason` tool, which computes the record
+  server-side and stamps only a cancelled row with no record. Task 13128 applies the migration only
+  after fused-memory restarts onto this change.
