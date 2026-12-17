@@ -50,6 +50,7 @@ _ALLOWED_FIRST_PARTY = {
     'shared.mcp_post',
     'shared.mcp_envelope',
     'shared.mcp_unknown_arguments',
+    'shared.merge_carrier_hold',
 }
 _LOADED_NON_STDLIB = """
 import json, sys
