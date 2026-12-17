@@ -30,44 +30,11 @@ import project_report
 from mcp_servers import StoreUnreachable
 from orchestrator_projects import ProjectTarget
 from project_report import UnreadableProject
-from shared.cancel_dispositions import (
-    CANCEL_REASON_KEY,
-    PRESERVED_TEXT_KEY,
-    is_reason_record,
-    legacy_reason,
-    preserved_text_fields,
-    reason_record_to_json,
-)
+from shared.cancel_dispositions import PRESERVED_TEXT_KEY
+from shared.legacy_cancel_reason import LegacyStamp, plan_legacy_stamp
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 
-LEGACY_REASON_KEYS: Final = frozenset({
-    PRESERVED_TEXT_KEY,
-    'cancellation_reason',
-    'cancelled_reason',
-    'x_cancelled_reason',
-    'cancellation_rationale',
-    'superseded_reason',
-    'x_superseded_reason',
-    'x_acceptance_reason',
-    'superseded_by',
-    'x_superseded_by',
-    'x_subsumed_by',
-    'subsumed_by',
-    'x_coalesced_into',
-    'x_replacement',
-    'duplicate_of',
-    'x_cancelled_as_duplicate_of',
-    'x_subsumed_reason',
-    'x_superseded_note',
-    'x_superseded_by_prd',
-    'x_superseded_by_task',
-    'x_superseded_by_label',
-    'superseded_by_ruling',
-    'x_superseded_by_ruling',
-    'x_cancel_ruling',
-    'duplicate_note',
-})
 MIGRATION_AGENT_ID: Final = 'migrate-cancel-reasons'
 _TOOL: Final = 'migrate_cancel_reasons'
 
@@ -124,18 +91,6 @@ class CancelReasonStore:
 
 
 @dataclass(frozen=True)
-class LegacyStamp:
-    """One row's write: the keys its legacy record names, and any free text moved aside."""
-
-    legacy_keys: tuple[str, ...]
-    moved: Mapping[str, str] = field(default_factory=dict)
-
-    def metadata(self, *, now: datetime) -> dict[str, Any]:
-        record = legacy_reason(legacy_keys=self.legacy_keys, stamped_at=now, stamped_by=MIGRATION_AGENT_ID)
-        return {**self.moved, CANCEL_REASON_KEY: reason_record_to_json(record)}
-
-
-@dataclass(frozen=True)
 class ProjectReport:
     target: ProjectTarget
     applied: bool
@@ -145,25 +100,13 @@ class ProjectReport:
     stamped: tuple[str, ...] = field(default=())
 
 
-def _legacy_keys(metadata: Mapping[str, Any]) -> tuple[str, ...]:
-    return tuple(sorted(LEGACY_REASON_KEYS.intersection(metadata)))
-
-
-def _row_outcome(metadata: Mapping[str, Any]) -> LegacyStamp | None:
-    """The row's legacy stamp, or None for a row already stamped."""
-    if is_reason_record(metadata.get(CANCEL_REASON_KEY)):
-        return None
-    moved = preserved_text_fields(metadata)
-    return LegacyStamp(tuple(sorted({*_legacy_keys(metadata), *moved})), moved=moved)
-
-
 def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], list[str]]:
     to_stamp: dict[str, LegacyStamp] = {}
     unreadable: list[str] = []
     for row in rows:
         if row.metadata is None:
             unreadable.append(row.task_id)
-        elif (outcome := _row_outcome(row.metadata)) is not None:
+        elif (outcome := plan_legacy_stamp(row.metadata)) is not None:
             to_stamp[row.task_id] = outcome
     return to_stamp, unreadable
 
@@ -183,7 +126,7 @@ def migrate_project(
     if apply:
         for task_id, legacy_stamp in to_stamp.items():
             try:
-                store.stamp(target.root, task_id, legacy_stamp.metadata(now=now))
+                store.stamp(target.root, task_id, legacy_stamp.fields(stamped_at=now, stamped_by=MIGRATION_AGENT_ID))
             except StoreUnreachable as exc:
                 failed = str(exc)
                 break
