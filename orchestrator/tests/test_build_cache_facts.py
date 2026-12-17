@@ -11,7 +11,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -107,7 +109,7 @@ class TestFromEvent:
         assert from_event(record) is None
 
     def test_not_a_mapping_is_dropped(self) -> None:
-        assert from_event(['build_cache']) is None  # type: ignore[arg-type]
+        assert from_event(cast('Mapping[str, object]', ['build_cache'])) is None
 
     @pytest.mark.parametrize('bad', [None, True, False, 'seven', [1], {'n': 1}])
     @pytest.mark.parametrize(

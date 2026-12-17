@@ -9,7 +9,6 @@ from __future__ import annotations
 import collections.abc
 import json
 import logging
-import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +18,7 @@ from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.project_layout import verify_logs_dir
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.build_cache_facts import (
     BuildCacheFacts,
@@ -40,6 +40,7 @@ from orchestrator.build_cache_observer import (
 
 REPO = Path(__file__).resolve().parents[2]
 IN_SERVICE_CHECK = REPO / 'scripts' / 'deploy' / 'check_build_cache_in_service.py'
+_IN_SERVICE_CHECK_OWN_TIME_BUDGET_SECS = 60.0
 NOW = datetime(2026, 12, 17, 10, 0, 0, tzinfo=UTC)
 LAPTOP_SENTINEL = f'{DEGRADED_SENTINEL_PREFIX}laptop'
 ROLE = 'orchestrator-build-cache-monitor'
@@ -165,10 +166,10 @@ class TestRows:
     @pytest.mark.asyncio
     async def test_the_in_service_check_reads_the_rows(self, tmp_path: Path, observer: BuildCacheObserver) -> None:
         def check() -> int:
-            return subprocess.run(
+            return run_on_own_time(
                 [sys.executable, str(IN_SERVICE_CHECK), '--observations', str(observations(tmp_path)),
                  '--host', 'laptop', '--since', (NOW - timedelta(hours=1)).isoformat(), '--min-runs', '2'],
-                capture_output=True, text=True, check=False, timeout=60,
+                budget=_IN_SERVICE_CHECK_OWN_TIME_BUDGET_SECS,
             ).returncode
 
         await observe_all(observer, SHARED_OK, SHARED_OK)
