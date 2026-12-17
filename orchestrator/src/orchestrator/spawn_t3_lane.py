@@ -439,13 +439,13 @@ def _launch_arguments(
     message: str,
     model: str | None,
     instance_id: str,
-    effort: spawn_effort.EffortLevel | None,
+    effort: spawn_effort.EffortChoice | None,
     *,
     skip_permissions: bool,
     strategy: WorkspaceStrategy,
     request_id: str,
 ) -> dict[str, Any]:
-    options = {'options': [spawn_effort.effort_option(effort)]} if effort else {}
+    options = {'options': [effort.option()]} if effort else {}
     model_selection = {'modelSelection': {'instanceId': instance_id, 'model': model, **options}} if model else {}
     return {
         'projectId': project.project_id,
@@ -463,8 +463,8 @@ class LaunchedThread:
     thread_id: str
     project_id: str | None
     run_id: str | None
-    held_effort: str | None
-    """The effort of the selection T3 answered it stored for the thread; None when it names none."""
+    model_selection: object
+    """The ``modelSelection`` T3 answered it stored for the thread, as T3 sent it."""
 
 
 _LOST_REPLY = frozenset({t3_mcp_client.TransportFault.UNREACHABLE, t3_mcp_client.TransportFault.PROTOCOL})
@@ -495,7 +495,7 @@ def _launch_outcome(reply: t3_mcp_client.CallResult, strategy: WorkspaceStrategy
         thread_id,
         reply.value.get('projectId'),
         reply.value.get('runId'),
-        spawn_effort.selection_effort(reply.value.get('modelSelection')),
+        reply.value.get('modelSelection'),
     )
 
 
@@ -560,27 +560,30 @@ def _provider_verdict(choice: spawn_t3_provider.ProviderChoice) -> str:
     return _verdict('instance', **named)
 
 
-def _unoffered_effort(
+def _effort_choice(
     client: t3_mcp_client.T3McpClient, instance_id: str, model: str, effort: spawn_effort.EffortLevel
-) -> LaunchFailed | None:
-    """Why T3's catalogue rules *effort* out for *model*; None when it is offered, or T3 lists no answer.
+) -> spawn_effort.EffortChoice | LaunchFailed:
+    """*effort* under the option id T3's catalogue lists for *model*, or why the catalogue rules it out.
 
     ``t3_thread_launch`` validates no option, and at run time T3 swaps a
-    level the model does not offer for the model's default.
+    level the model does not offer for the model's default. When the
+    catalogue gives no answer the level goes unchecked under Claude's id.
     """
     reply = client.call('orchestrator_capabilities', {'search': model}, read_timeout=CALL_TIMEOUT_SECS)
     if not isinstance(reply, t3_mcp_client.ToolOk):
         logger.warning(f'effort {effort} is unverified before launch: {_incomplete("orchestrator_capabilities", reply).detail}')
-        return None
-    offered = spawn_effort.offered_levels(reply.value, instance_id, model)
-    if offered is None:
+        return spawn_effort.EffortChoice(effort)
+    listed = spawn_effort.listed_effort(reply.value, instance_id, model)
+    if listed is None:
         logger.warning(f'effort {effort} is unverified before launch: T3 lists no effort for {model} on {instance_id}')
-        return None
-    if effort.value in offered:
-        return None
-    levels = ', '.join(spawn_effort.in_level_order(offered))
+        return spawn_effort.EffortChoice(effort)
+    chosen = listed.choose(effort)
+    if chosen is not None:
+        return chosen
+    levels = ', '.join(spawn_effort.in_level_order(listed.levels))
     return LaunchFailed(
-        f'T3 offers effort {levels} for model {model} on instance {instance_id}, not {effort} (orchestrator_capabilities)'
+        f'T3 offers {listed.option_id} {levels} for model {model} on instance {instance_id}, not {effort}'
+        ' (orchestrator_capabilities)'
     )
 
 
@@ -608,9 +611,9 @@ def launch(
     choice = _provider_for(project, provider, env)
     if model and choice.enabled is False:
         return _provider_verdict(choice)
-    unoffered = _unoffered_effort(client, choice.instance_id, model, effort) if model and effort else None
-    if unoffered is not None:
-        return unoffered.verdict()
+    effort_choice = _effort_choice(client, choice.instance_id, model, effort) if model and effort else None
+    if isinstance(effort_choice, LaunchFailed):
+        return effort_choice.verdict()
 
     _sweep_listed_threads(client, routine=False)
     message = _message_for(Path(prompt_file).read_text(encoding='utf-8'), record_dir)
@@ -621,7 +624,7 @@ def launch(
         message,
         model,
         choice.instance_id,
-        effort,
+        effort_choice,
         skip_permissions=skip_permissions,
         strategy=strategy,
         request_id=str(uuid.uuid4()),
@@ -631,8 +634,9 @@ def launch(
         return launched.verdict()
     if record_dir:
         _stamp_launched_record(record_dir, title, launched, client.environment_id, _usable_parent(parent))
-    if effort and launched.held_effort != effort.value:
-        return _verdict('effort-unconfirmed', thread_id=launched.thread_id, asked=effort.value, got=launched.held_effort)
+    held = effort_choice.held_by(launched.model_selection) if effort_choice else None
+    if effort_choice and held != effort_choice.level.value:
+        return _verdict('effort-unconfirmed', thread_id=launched.thread_id, asked=effort_choice.level.value, got=held)
     return _verdict(
         'started',
         thread_id=launched.thread_id,

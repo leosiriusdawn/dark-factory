@@ -97,41 +97,9 @@ def listed_effort(capabilities: object, instance_id: str, model: str) -> ListedE
     return ListedEffort(entries[0]['id'], levels) if levels else None
 
 
-def effort_option(level: EffortLevel) -> dict[str, str]:
-    """*level* as one entry of a T3 ``modelSelection.options`` list."""
-    return {'id': 'effort', 'value': level.value}
-
-
 def _option_entry(options: object, option_id: str) -> Mapping[str, Any] | None:
     entries = options if isinstance(options, list) else []
     return next((entry for entry in entries if isinstance(entry, Mapping) and entry.get('id') == option_id), None)
-
-
-def _effort_entry(options: object) -> Mapping[str, Any] | None:
-    return _option_entry(options, CLAUDE_EFFORT_OPTION_ID)
-
-
-def selection_effort(model_selection: object) -> str | None:
-    """The effort a T3 ``modelSelection`` carries in its ``options``, or None when it names none."""
-    entry = _effort_entry(model_selection.get('options') if isinstance(model_selection, Mapping) else None)
-    value = entry.get('value') if entry is not None else None
-    return value if isinstance(value, str) else None
-
-
-def offered_levels(capabilities: object, instance_id: str, model: str) -> frozenset[str] | None:
-    """The effort values ``orchestrator_capabilities`` lists for *model* on *instance_id*, or None when it lists none.
-
-    *model* is matched by id, else it is the one model listed there: the
-    single match of a search for an alias.
-    """
-    matched = _matched_model(capabilities, instance_id, model)
-    if matched is None:
-        return None
-    entry = _effort_entry(matched.get('options'))
-    values = entry.get('values') if entry is not None else None
-    if not isinstance(values, list):
-        return None
-    return frozenset(value for value in values if isinstance(value, str)) or None
 
 
 def _matched_model(capabilities: object, instance_id: str, model: str) -> Mapping[str, Any] | None:
