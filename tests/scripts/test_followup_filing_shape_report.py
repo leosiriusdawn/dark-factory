@@ -490,3 +490,135 @@ def test_bundles_filed_only_before_the_window_are_a_measured_zero(tmp_path, caps
         'filing_time_unknown': 0,
         'undecodable': 0,
     }
+
+
+# --- the landings series (merge_finalized) ----------------------------------------------
+
+
+def _low_fu(task_id: int, *, priority: str = 'low', source: str = 'agent-followup',
+            items: int = 0) -> dict[str, object]:
+    metadata: dict[str, object] = {'source': source}
+    if items:
+        metadata['followup_items'] = _items(items, origin=str(task_id))
+    return _task(task_id, priority=priority, metadata=metadata)
+
+
+def _plan(task_id: str, at: datetime, *, role: str = 'task', outcome: str = 'returned',
+          held: Sequence[bool] = (True,)) -> dict[str, object]:
+    """A verify_admission_plan row; *held* gives each leg's slot_held."""
+    return {
+        'timestamp': _iso(at), 'task_id': task_id, 'event_type': EventType.verify_admission_plan,
+        'data': {'task_id': task_id, 'role': role, 'outcome': outcome,
+                 'legs': [{'module': f'm{n}', 'slot_held': slot_held} for n, slot_held in enumerate(held)]},
+    }
+
+
+def _merge_verify(task_id: str, at: datetime) -> dict[str, object]:
+    return _event(EventType.merge_verify, at, task_id, passed=True)
+
+
+LANDED_1 = INSIDE
+LANDED_2 = INSIDE + timedelta(hours=1)
+LANDED_4 = INSIDE + timedelta(hours=3)
+
+LANDING_TASKS = [
+    _low_fu(1, items=2),  # low-FU and a bundle
+    _low_fu(2, priority='polish'),  # low-FU: blocked, then done twice
+    _low_fu(3, items=3),  # landed before --since
+    _low_fu(4, priority='medium', items=1),  # a bundle, not low-FU
+    _low_fu(5, source='reviewer'),  # low, another source: neither
+    _low_fu(6),  # never landed
+    _low_fu(7),  # first done before --since, done again inside: no window landing
+]
+
+LANDING_EVENTS = [
+    _finalized('1', LANDED_1),
+    _finalized('2', INSIDE - timedelta(days=1), state='blocked'),
+    _finalized('2', LANDED_2),
+    _finalized('2', INSIDE + timedelta(days=2)),
+    _finalized('3', BEFORE),
+    _finalized('4', LANDED_4),
+    _finalized('5', INSIDE),
+    _finalized('7', BEFORE),
+    _finalized('7', INSIDE),
+    # Task 1: three task verifies count, at or before its landing.
+    _plan('1', LANDED_1 - timedelta(hours=2)),
+    _plan('1', LANDED_1 - timedelta(hours=1), held=(False, True)),
+    _plan('1', LANDED_1),
+    _plan('1', LANDED_1 - timedelta(hours=3), role='background'),
+    _plan('1', LANDED_1 - timedelta(hours=3), outcome='raised'),
+    _plan('1', LANDED_1 - timedelta(hours=3), held=(False, False)),
+    _plan('1', LANDED_1 - timedelta(hours=3), held=()),
+    _plan('1', LANDED_1 + timedelta(hours=1)),
+    _merge_verify('1', LANDED_1 - timedelta(minutes=30)),
+    _merge_verify('1', LANDED_1 - timedelta(minutes=10)),
+    _merge_verify('1', LANDED_1 + timedelta(hours=1)),
+    # Task 2: one task verify; two merge verifies before its first done.
+    _plan('2', INSIDE - timedelta(days=1)),
+    _merge_verify('2', INSIDE - timedelta(days=1)),
+    _merge_verify('2', LANDED_2 - timedelta(minutes=30)),
+    _merge_verify('2', INSIDE + timedelta(days=2)),
+    # Task 4: two task verifies, no merge verify.
+    _plan('4', LANDED_4 - timedelta(hours=2)),
+    _plan('4', LANDED_4 - timedelta(hours=1)),
+]
+
+
+def test_the_landings_series_measures_low_fu_and_bundle_landings_against_the_baselines(tmp_path, capsys):
+    root = _make_root(tmp_path, 'dark-factory', tasks=LANDING_TASKS, events=LANDING_EVENTS)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['landings']
+
+    assert series['state'] == MEASURED
+    assert series['figures'] == {
+        'low_fu_landings': 2,
+        'low_fu_landings_per_s5_window': 4.5,
+        'bundle_landings': 2,
+        'items_landed': 3,
+        'low_fu_verifies': {'landings': 2, 'task_verifies': 2.0, 'merge_verifies': 2.0, 'total_verifies': 4.0},
+        'bundle_verifies': {'landings': 2, 'task_verifies': 2.5, 'merge_verifies': 1.0, 'total_verifies': 3.5},
+        'baseline': {
+            'low_fu_landings_per_s5_window': 230,
+            'task_verifies_per_landing': 2.58,
+            'merge_verifies_per_landing': 1.36,
+            'total_verifies_per_landing': 3.94,
+        },
+    }
+
+
+def test_a_project_with_no_baseline_reports_none_and_says_so(tmp_path, capsys):
+    root = _make_root(tmp_path, 'unbaselined', tasks=LANDING_TASKS, events=LANDING_EVENTS)
+    audit = tmp_path / 'combine_audit.jsonl'
+
+    series = _project(_report(capsys, [root], audit), root)['series']['landings']
+
+    assert series['figures']['baseline'] is None
+    assert series['figures']['low_fu_landings'] == 2
+    assert 'no baseline' in _section(_text(capsys, [root], audit), 'unbaselined', 'Landings')
+
+
+def test_landings_only_before_the_window_are_a_measured_zero(tmp_path, capsys):
+    root = _every_producer_wrote_before_the_window(tmp_path)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['landings']
+
+    assert series['state'] == MEASURED
+    empty = {'landings': 0, 'task_verifies': None, 'merge_verifies': None, 'total_verifies': None}
+    assert series['figures'] == {
+        'low_fu_landings': 0,
+        'low_fu_landings_per_s5_window': 0.0,
+        'bundle_landings': 0,
+        'items_landed': 0,
+        'low_fu_verifies': empty,
+        'bundle_verifies': empty,
+        'baseline': None,
+    }
+
+
+def test_a_runs_db_with_no_merge_finalized_row_reads_landings_not_written(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=LANDING_TASKS, events=[_plan('1', INSIDE), _merge_verify('1', INSIDE)])
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['landings']
+
+    assert series['state'] == NOT_WRITTEN
+    assert series['figures'] is None
