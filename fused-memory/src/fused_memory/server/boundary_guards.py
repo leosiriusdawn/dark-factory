@@ -44,7 +44,10 @@ from shared.uuid_prefix_guard import (
     project_from_arguments,
 )
 
-from fused_memory.backends.sqlite_task_backend import PASSTHROUGH_ONLY_METADATA_KEYS
+from fused_memory.backends.sqlite_task_backend import (
+    PASSTHROUGH_ONLY_METADATA_KEYS,
+    STATUS_OWNED_METADATA_KEYS,
+)
 from fused_memory.server.markup_guard import ResidueFloor, build_markup_guard
 from fused_memory.server.rejected_write_recording import RecordingMarkupGuard
 from fused_memory.server.tool_middleware_bridge import install_tool_middleware
@@ -77,11 +80,17 @@ UUID_PREFIX_EXEMPT_TOOLS: frozenset[str] = frozenset({
 #: (PRD D3): losing the write is worse than the defect.
 UUID_PREFIX_FORWARD_ON_AMBIGUITY_TOOLS: frozenset[str] = frozenset({'update_task'})
 
-#: update_task accepts these values only verbatim
-#: (``sqlite_task_backend.py::_assert_passthrough_only_keys``), so repairing a
-#: stored value inside them turns an exact echo into a refusal (task 11331).
+#: update_task accepts these values only as an exact echo of the stored row
+#: (``sqlite_task_backend.py::_assert_passthrough_only_keys`` for the
+#: passthrough-only keys, task 11331;
+#: ``sqlite_task_backend.py::_assert_status_owned_keys_unchanged`` for the
+#: status-owned keys, task 14074), so repairing a stored value inside them
+#: turns an exact echo into a refusal.
 UUID_PREFIX_EXEMPT_PATHS: Mapping[str, frozenset[tuple[str, ...]]] = MappingProxyType({
-    'update_task': frozenset(('metadata', key) for key in PASSTHROUGH_ONLY_METADATA_KEYS),
+    'update_task': frozenset(
+        ('metadata', key)
+        for key in PASSTHROUGH_ONLY_METADATA_KEYS | STATUS_OWNED_METADATA_KEYS
+    ),
 })
 
 #: Also folded into the result proper, because the agent's client drops

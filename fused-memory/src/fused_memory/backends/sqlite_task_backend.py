@@ -5014,6 +5014,20 @@ def _assert_status_owned_keys_unchanged(
             raise refusal(task_id)
 
 
+def status_owned_creation_refusal(incoming: Mapping[str, Any] | None) -> TaskmasterError | None:
+    """The refusal of a new task whose metadata carries a status-owned key, or None.
+
+    A task is born without any :data:`_STATUS_OWNED_REFUSALS` key: only a later
+    status write stamps one, so submit_task refuses the first key it finds.
+    """
+    if incoming is None:
+        return None
+    for key, refusal in _STATUS_OWNED_REFUSALS.items():
+        if key in incoming:
+            return refusal(None)
+    return None
+
+
 def _merge_metadata(
     existing_raw: str | None,
     incoming: str,
