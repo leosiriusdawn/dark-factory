@@ -554,36 +554,22 @@ class EscalationQueue:
             yield from archive_root.rglob(pattern)
 
     def submit(self, escalation: Escalation) -> str:
-        """Atomic write: {id}.tmp -> rename to {id}.json.
+        """Write *escalation* as a new pending record, notify, and return its id.
 
-        The write is serialized per-id by ``escalation_id_lock`` to prevent a
-        concurrent same-id submit from clobbering an in-progress RMW mutator
-        (add_members_to_l2, attach_dedupe_child, resolve).  The notify callback
-        fires OUTSIDE the lock so a callback that re-enters the queue for the
+        The write is atomic (``{id}.tmp`` renamed to ``{id}.json``), fsync'd
+        before return like the seq counter that names it, and serialized per id
+        by ``escalation_id_lock`` (``_write_created``).  The notify callback
+        fires outside the lock, so a callback that re-enters the queue for the
         same id does not deadlock.
 
-        Durability contract: the pending record is written with
-        ``durable=True`` — fsync-flushed (temp-file fd, then the containing
-        directory fd) before this call returns — so it is at least as
-        crash-durable as the per-task seq counter that names it
-        (``_write_seq_counter``, also durable=True). This closes the window
-        in which a machine-level crash / power-loss / storage fault (e.g.
-        during a merge-triggered service restart) could drop a just-filed
-        born-at-L2 gate escalation while its durable seq counter and the
-        orchestrator's ``gate_escalated_at`` stamp survived.
+        An id that does not start with ``esc-{task_id}-`` is legal and lands
+        unchanged; an INFO line records both values (see ``make_id``).
 
-        Divergence guard: when ``escalation.id`` does not start with
-        ``f'esc-{escalation.task_id}-'`` an INFO line records both values.  This
-        is OBSERVABILITY ONLY — it never rejects and never raises.  ``make_id``'s
-        argument is an id-namespace KEY rather than a task_id and five
-        production sites diverge deliberately, so a divergent submit is correct
-        and must land unchanged; the line exists only so the divergence is
-        visible where it is created.  See ``make_id`` for the full contract.
-
-        An unregistered ``escalation.category`` raises
-        ``UnregisteredEscalationCategory`` before anything is written (see
-        ``escalation.categories``).  A ``note_to_file`` record raises
-        ``ValueError`` before anything is written: it is never pending.
+        Raises:
+            UnregisteredEscalationCategory: an unregistered
+                ``escalation.category``, before anything is written.
+            ValueError: a ``note_to_file`` record, before anything is written;
+                it is never pending.
         """
         require_registered_category(escalation.category)
         if escalation.note_to_file:
@@ -624,47 +610,20 @@ class EscalationQueue:
         return escalation.id
 
     def _locate_path(self, escalation_id: str) -> Path | None:
-        """Return the on-disk path for *escalation_id*, or None if not found.
+        """Return the on-disk path for *escalation_id*, or None if it is in neither tier.
 
-        Lookup order:
-        1. ``queue_dir/{escalation_id}.json`` (queue root).
-        2. Archive subtree (``archive/YYYY-MM-DD/{escalation_id}.json``), resolved
-           via the memoised per-subdir listing:
-           - If exactly one candidate: return it.
-           - If multiple candidates (multi-date duplicates): emit a WARNING naming the id
-             and return the newest by ``parent.name`` lexicographic order
-             (YYYY-MM-DD sorts lexicographically == chronologically; non-date names fall back
-             to ``''`` and are treated as oldest).
-        3. Cross-process staleness fallback: when the memoised listing yields NO
-           candidates, the memo may simply predate another ``EscalationQueue``
-           instance (e.g. a long-lived escalation-server process) archiving this
-           id — a memo miss is therefore not authoritative on its own.  A single
-           TARGETED archive re-probe (``_iter_archive_paths``) is performed
-           before concluding the id is genuinely absent (unless the id is
-           already negative-cached — see below).  A re-probe HIT is folded
-           into the memoised listing (mirroring the incremental update in
-           ``_archive_resolved``) so a subsequent lookup for the same
-           archived-elsewhere id is a cache hit — bounding the re-probe to at
-           most one targeted rglob per id per instance lifetime FOR IDS THAT
-           EVENTUALLY RESOLVE TO AN ARCHIVED FILE.
+        1. The queue root, ``queue_dir/{escalation_id}.json``.
+        2. The archive, through the memoised per-dated-subdir listing.  Several
+           dated copies log a WARNING, and the newest ``YYYY-MM-DD`` parent wins
+           (a non-date parent name sorts oldest).
+        3. On a listing miss, one targeted archive re-probe, because the memo
+           can predate another instance's archival.  A hit is folded into the
+           memo.  A miss is negative-cached (``_cache_archive_negative``) and
+           not re-probed until this instance's next self-archival or the
+           ``_ARCHIVE_NEGATIVE_CACHE_MAX_SIZE`` reset.
 
-        Negative caching (genuinely-absent ids): a re-probe MISS is recorded
-        in ``self._archive_negative_cache`` (see ``_cache_archive_negative``)
-        so a repeatedly-polled nonexistent id (a typo, a stale client
-        reference, an already-swept id) does not re-trigger a full archive
-        rglob on *every* call — this is the path a polling client or a bad
-        id amplifies into repeated full-archive scans if left uncached. This
-        trades a bounded staleness window (an id negative-cached here that
-        some OTHER instance archives afterward will not be found by THIS
-        instance until the cache next clears) for that protection: the cache
-        is cleared wholesale on this instance's next self-archival
-        (``_archive_resolved``) and hard-capped at
-        ``_ARCHIVE_NEGATIVE_CACHE_MAX_SIZE``.
-
-        Shared by ``get()`` and the terminal tier of ``_mutate()`` so that the
-        archive fallback and newest-by-date selection logic live in exactly one
-        place.  The pending tier of ``_mutate()`` deliberately does NOT call it:
-        see that method.
+        Shared by ``get()`` and the terminal tier of ``_mutate()``; the pending
+        tier deliberately does not call it.
         """
         path = self.queue_dir / f'{escalation_id}.json'
         if path.exists():
@@ -749,44 +708,14 @@ class EscalationQueue:
         self._archive_negative_cache.add(escalation_id)
 
     def get(self, escalation_id: str) -> Escalation | None:
-        """Read a single escalation by ID.
+        """Read one escalation by id, from the queue root or else the archive.
 
-        Falls back to the archive directory when the file is not in the
-        queue root (i.e. the escalation has been resolved and archived).
-
-        The archive fallback uses a memoised per-dated-subdir listing
-        (_archive_listing) so that repeated get() calls for archived ids
-        scan the archive at most once per instance lifetime.  The listing
-        is lazily built on the first archive miss and incrementally updated
-        by _archive_resolved() when this instance archives a new escalation.
-
-        Cross-process freshness: an escalation resolved+archived by another
-        EscalationQueue instance (e.g. a concurrent process) after this
-        instance's listing was built is still found — a memo miss triggers a
-        single targeted archive re-probe in _locate_path (see its docstring)
-        rather than being treated as authoritative absence.  This closes the
-        window that previously made a just-archived-elsewhere escalation
-        appear to vanish from a long-lived instance (e.g. the escalation
-        server) until it happened to archive something itself.  A genuinely
-        nonexistent id is negative-cached after its first re-probe miss (see
-        _locate_path / _cache_archive_negative) — repeated get() calls for
-        that same nonexistent id do not re-scan the archive, at the cost of
-        a bounded staleness window that clears on this instance's next
-        self-archival.
-
-        TOCTOU retry (task 5118): ``_locate_path`` and ``read_text`` are two
-        separate filesystem operations with no lock held across them, so the
-        archive sweep (or a concurrent ``resolve()``) can relocate the record
-        in between -- ``_locate_path`` can return a path that is gone by the
-        time it is read.  That is a MOVE, not a vanish, so a single retry
-        re-locates (a fresh ``_locate_path`` call, which finds the record at
-        its new location via the archive fallback/re-probe logic above) and
-        re-reads before concluding the id is genuinely absent, rather than
-        raising ``FileNotFoundError`` or silently returning ``None`` on the
-        first miss.  This is the per-record case ``read_escalation_for_scan``'s
-        docstring named "EXPLICITLY OUT OF SCOPE" for that helper (this
-        method's blast radius is one record, not a whole listing); it is
-        handled here instead, with the same re-locate-and-retry shape.
+        Locates the record with ``_locate_path`` (root first, then the newest
+        archive copy, behind its re-probe and negative cache) and reads it
+        holding no lock.  A ``FileNotFoundError`` between locate and read means
+        the record moved, so ``get`` re-locates and retries the read once.
+        Returns None when the id is in neither tier, is gone after the retry,
+        or does not parse (``_parse_record`` logs a WARNING).
         """
         for attempt in range(2):
             path = self._locate_path(escalation_id)
@@ -1830,114 +1759,41 @@ class EscalationQueue:
         summary: str = '', agent_role: str = '',
         outcome: AmendmentOutcome | None = None,
     ) -> Escalation | None:
-        """Append *new_member_ids* to a pending L2 escalation's ``members`` list.
+        """Fold *new_member_ids* and any incoming framing into a pending L2 record.
 
-        A pending-tier mutation (:meth:`_mutate_pending`): one locked
-        read-modify-write, so concurrent appends from several processes are
-        union-preserving.  A closed L2, archived or still in the root, was
-        already adjudicated and is refused rather than re-opened.
+        One locked read-modify-write (:meth:`_mutate_pending`), so concurrent
+        folds from several processes preserve the union and every change below
+        lands in a single write.  A closed L2, archived or still in the root, is
+        refused rather than re-opened.
 
-        Set-union semantics: member ids already present in ``esc.members`` are
-        not added again.  *new_member_ids* is also deduplicated internally via
-        ``dict.fromkeys`` so passing ``['a', 'a', 'b']`` adds 'a' exactly once.
-        New ids are appended in the order they first appear in *new_member_ids*.
-        Each appended id is stamped in ``member_folded_at`` with the same write
-        time as ``updated_at``; an id already present keeps its stamp.
+        - ``members``: set-union.  *new_member_ids* is deduplicated in
+          first-seen order; each new id is stamped in ``member_folded_at`` with
+          the write time, and an id already present keeps its stamp.
+        - ``severity``: raised to *severity_floor* through ``max_severity``,
+          never lowered; with no floor it is untouched.
+        - Framing: the record's own ``root_cause`` / ``summary`` / ``detail`` /
+          ``options`` / ``timestamp`` are never overwritten.  Non-empty
+          incoming *root_cause* / *evidence* (stored as ``detail``) /
+          *options* / *summary* become one
+          :class:`~escalation.models.Amendment` through
+          ``escalation/src/escalation/amendments.py::append_amendment_capped``,
+          which elides each field, caps the list at ``MAX_AMENDMENTS``
+          (oldest shed, each drop counted) and skips framing identical to what
+          the record already says.
+        - ``root_cause_variants``: each distinct stripped pre-canonical
+          *root_cause* spelling, the record's own seeded first, oldest-shed at
+          ``_MAX_ROOT_CAUSE_VARIANTS`` with each drop counted in
+          ``root_cause_variants_truncated``.
+        - ``updated_at`` is bumped when a member, a severity rise, an amendment
+          or a variant is recorded, and only then: the watcher re-assesses on
+          ``updated_at > triaged_at``.
 
-        ``members`` is modified, and — when *severity_floor* is given —
-        ``severity`` is additionally promoted UPWARD via ``max_severity``.
-        The invariant is that **an L2's severity is monotonically
-        non-decreasing after mint**: the floor can raise the record but never
-        lower it, so it can only ever add human attention, never suppress it.
-        Omitting *severity_floor* leaves ``severity`` untouched (task 3976).
-        **Incoming framing is PRESERVED, not discarded (task 3997).**  The
-        record's own ``root_cause``, ``options``, ``summary``, ``detail`` and
-        ``timestamp`` are still never OVERWRITTEN — the human-facing decision
-        context stays the L2's original framing across repeated auto-watcher
-        triage passes.  But the framing a fold carries IN is no longer dropped
-        on the floor either (measured: 336,875 characters lost): when any of
-        *root_cause* / *evidence* / *options* / *summary* is non-empty, one
-        :class:`~escalation.models.Amendment` is APPENDED to ``esc.amendments``
-        recording it, alongside *agent_role* and a ``timestamp`` this method
-        stamps itself (the write chokepoint owns its clock, mirroring
-        ``stamp_triage``/``triaged_at``, so a caller cannot backdate one).
-        The incoming *evidence* is stored under the amendment's ``detail`` key —
-        the same field the create path writes that argument into.  Passing no
-        framing appends no amendment, so every existing two-positional-arg
-        caller is byte-unchanged.  Framing byte-identical to what the record
-        ALREADY says is likewise not re-recorded (see
-        ``escalation/src/escalation/amendments.py::_is_repeat_framing``): a
-        re-promote with unchanged text has contributed nothing, so it stays a
-        true no-op and does NOT bump
-        ``updated_at``.  "What the record already says" is the LAST amendment
-        when there is one and **the record's OWN framing when there is not** —
-        so the FIRST re-promote of a freshly-created L2, the one most likely to
-        re-send the create's exact text, is a no-op too rather than a verbatim
-        copy of the record's own fields.
+        *outcome*, when given, is filled on every return path with what this
+        call did to ``amendments`` and ``root_cause_variants``
+        (:class:`AmendmentOutcome`), computed inside the lock.
 
-        **Each entry is size-bounded too.**  Every free-text field is elided to
-        its named per-field cap (``MAX_AMENDMENT_LINE_CHARS`` /
-        ``MAX_AMENDMENT_DETAIL_CHARS``) with an in-band marker, and the options
-        list is capped at
-        ``escalation/src/escalation/amendments.py::MAX_AMENDMENT_OPTIONS`` —
-        without that, the entry count alone would bound nothing, since
-        *evidence* is unbounded free
-        text.  Characters dropped are added to ``amendments_chars_elided``,
-        the byte-side counterpart of ``amendments_truncated``.
-
-        **The list is capped at**
-        ``escalation/src/escalation/amendments.py::MAX_AMENDMENTS``.  The trim
-        happens at write time (:func:`append_amendment_capped`), in the same
-        critical section and the same single write as the append — so cap
-        enforcement is atomic with it and no over-cap list is ever durable.  It
-        sheds the OLDEST entries, which is
-        safe because the ORIGINAL framing is never in this list at all: it lives
-        permanently in the record's own immutable ``root_cause``/``detail``/
-        ``options``/``summary``.  The oldest amendment is therefore the
-        least-informative thing to shed, and a rotation triaging now needs the
-        most recent framing.  Every dropped entry increments
-        ``amendments_truncated`` and the event logs a WARNING, so the loss is a
-        durable structured fact rather than a silent one.
-
-        A severity promotion is a real content change, so it bumps
-        ``updated_at`` even when no new member id was appended — the watcher's
-        stamp-then-skip protocol keys off ``updated_at > triaged_at``, and a
-        record that silently got more severe would otherwise be skipped
-        forever.  A recorded amendment bumps it for the identical reason: new
-        framing IS the re-assess trigger.  A floor at or below the current
-        severity, with no new members and no framing, remains a true no-op and
-        does NOT bump.
-
-        Both the member append and the severity bump happen inside the same
-        locked mutation and land in a single write, so they are
-        atomic together — a second write after the fact would be racy against a
-        concurrent append.
-
-        Returns the updated ``Escalation`` (or the unchanged escalation when
-        there is nothing to append and no floor to apply).  Returns ``None``
-        when there is no pending record in the queue root to append to.
-
-        **Distinct root-cause spellings are tracked (task 3998).**  Since the
-        pending-L2 lookup matches on the CANONICAL form, a fold can arrive
-        spelled differently from the record's own ``root_cause``.  Every such
-        PRE-canonical spelling is accumulated in ``esc.root_cause_variants``
-        (the record's own spelling seeded first), because canonicalisation's
-        failure mode is OVER-folding — distinct causes silently merged under one
-        canonical key — and the set of mutually-distinct spellings one cluster
-        has been addressed by is that failure's only observable signature.  This
-        method is the SOLE writer and sole trimmer: the list is oldest-shed at
-        ``_MAX_ROOT_CAUSE_VARIANTS`` with every drop counted in
-        ``root_cause_variants_truncated``, so the TRUE distinct count
-        (``len(variants) + truncated``) stays readable from the record and never
-        plateaus.  It lands in the SAME single write as everything else
-        above.
-
-        Pass *outcome* to learn what this call did to ``amendments`` and to
-        ``root_cause_variants`` — whether it recorded an amendment, how many it
-        shed, whether it added a new spelling, and the running distinct total —
-        as computed HERE, inside the lock, rather than inferred by a caller from
-        a racy pre-read.  See :class:`AmendmentOutcome`.  It is filled on every
-        return path.
+        Returns the updated record, the unchanged record when there is nothing
+        to apply, or None when no pending record is in the queue root.
         """
         # Defaults FIRST: the two early returns below leave them as-is, so the
         # caller's dict is complete no matter which path this call takes.
@@ -2928,76 +2784,22 @@ class EscalationQueue:
         self._atomic_write_path(path, str(value), durable=True)
 
     def _recover_seq_from_disk(self, key: str) -> int:
-        """Highest sequence observed on disk under *key*, or 0 if none.
+        """Highest sequence on disk under id-namespace *key* (see ``make_id``), or 0.
 
-        *key* is an id-NAMESPACE key, not a task_id — see ``make_id``, which is
-        the sole caller and whose docstring carries the full contract.
+        Run only when ``make_id`` finds the counter absent or unparseable, so
+        the counter stays the sole source of the next sequence in steady state;
+        a brand-new key's first mint takes this path once.
 
-        Consulted ONLY when the counter file is ABSENT or UNPARSEABLE, never
-        while it is present and parseable, so PRD C9's contract — the
-        counter, not a directory scan, is the sole source of the next
-        sequence — holds in steady state, and task 1879's retired per-mint
-        archive glob + ``_archive_max_seq_cache`` stays retired.  ``make_id``
-        immediately makes the result durable via ``_write_seq_counter``, so
-        this runs at most once per key per counter lifetime and never
-        gates a steady-state mint.
+        Scans the queue root plus a FRESH targeted archive rglob for
+        ``esc-{key}-*.json``.  Not the memoised archive listing: a stale memo
+        would under-report the maximum and mint a colliding id.  The ``.json``
+        suffix excludes the ``.seq`` counter, the ``.json.lock`` sidecars and
+        the ``.tmp`` staging files.  Extraction is prefix-anchored on the known
+        key, so key ``'1-2'`` ignores ``esc-1-2-3-9.json``, and the maximum is
+        numeric, never lexicographic.
 
-        Not *purely* a repair path, despite the framing above: the FIRST
-        mint for every brand-new key also lands on the absent-counter
-        branch and pays one scan.  See "Cost" below.
-
-        Scans both halves of the id namespace, because a key whose
-        escalations were all resolved has evidence ONLY in the archive — and
-        that is precisely the case ``get()``'s archive fallback would
-        otherwise resolve a re-minted id to (task 3238):
-
-        - queue root: ``esc-{key}-*.json``
-        - archive subtree: ``_iter_archive_paths('esc-{key}-*.json')``
-
-        The ``.json`` suffix in the pattern is load-bearing: it excludes the
-        ``esc-{key}.seq`` counter itself, the ``{id}.json.lock``
-        sidecars, and submit's ``{id}.tmp`` staging files.
-
-        Sequence extraction is PREFIX-ANCHORED: the literal
-        ``esc-{key}-`` is stripped from the stem and the remainder must
-        parse as an int.  The key is known, never parsed back out of a
-        filename, so this is hyphen-safe by construction — recovering key
-        ``'1-2'`` correctly ignores ``esc-1-2-3-9.json`` (key ``'1-2-3'``),
-        which the glob over-matches.  Reintroducing the retired
-        parse-after-last-hyphen derivation here would resurrect that bug.
-
-        THE SCOPED GLOB HERE IS CORRECT BECAUSE IT SCOPES ON THE KEY — the
-        thing that IS in the filename.  It would NOT be correct if it scoped
-        on a stored ``task_id``, which the filename does not encode; do not
-        read this argument as transferring to ``get_by_task`` (see
-        ``make_id``).  That is exactly the trap this paragraph is worded to
-        close.
-        The comparison is NUMERIC (``max`` over parsed ints, not over stem
-        suffixes as strings): lexicographically ``'9' > '10'``, which would
-        under-report the max and mint a colliding id.
-
-        Cost, and why the archive half is a FRESH targeted rglob rather than
-        the memoised ``_get_archive_listing()``: that memo is built once per
-        instance and can predate another ``EscalationQueue`` instance's
-        archival of records under this key.  ``_locate_path`` tolerates
-        that staleness because it is an EXISTENCE lookup — it verifies a
-        memo hit with ``.exists()`` and re-probes on a memo miss — but a
-        MAXIMUM derived from a merely-incomplete memo is wrong in the
-        collision-producing direction: it under-reports and mints an id an
-        archived record already holds, the exact defect this scan exists to
-        prevent.  The freshness is therefore deliberate, and the price is
-        one archive rglob per key per counter lifetime (so, in a
-        long-lived instance, once per new key) rather than one per
-        instance — paid off the steady-state mint path, under the per-counter
-        lock, and bounded by ``prune_archive`` retention.
-
-        Recovery observes SUBMITTED records only.  An id that was minted but
-        not yet submitted when the counter was lost is invisible here and
-        can therefore still be re-minted — a residual hole inherent to any
-        disk-derived recovery, and far narrower than the pre-3238 behaviour
-        of restarting from 1.  It is also why ``make_id``'s ``OSError``
-        branch is NOT routed here: there the counter still exists and
-        remains authoritative over disk.
+        Observes submitted records only: an id minted but not yet submitted
+        when the counter was lost can still be re-minted.
         """
         prefix = f'esc-{key}-'
         pattern = f'{prefix}*.json'
@@ -3018,97 +2820,30 @@ class EscalationQueue:
         return highest
 
     def make_id(self, key: str) -> str:
-        """Generate a unique escalation ID from a durable per-KEY counter.
+        """Mint the next escalation id, ``esc-{key}-{n}``, from a durable per-key counter.
 
-        *key* IS AN ID-NAMESPACE KEY, NOT A TASK_ID.  It names two things and
-        nothing more: the durable counter ``esc-{key}.seq`` and the id stem
-        ``esc-{key}-{n}``.  It NEED NOT equal the record's stored ``task_id``,
-        and five production sites diverge deliberately:
+        *key* is an id-namespace key, not a task_id: it names the counter
+        ``esc-{key}.seq`` and the id stem, and need not equal the record's
+        stored ``task_id`` (several production minters diverge deliberately).
+        Nothing may derive a task_id from a filename or an escalation id, so
+        ``get_by_task`` filters on the stored field over an unscoped glob
+        (pinned by
+        ``tests/test_queue.py::TestGetByTaskFindsRecordsWhoseStemDoesNotEncodeTaskId``).
 
-        - ``fused-memory/src/fused_memory/middleware/curator_escalator.py`` —
-          three sites, ``make_id('curator')`` with ``task_id='task-curator'``
-        - ``fused-memory/src/fused_memory/middleware/ticket_janitor.py`` —
-          two sites, both ``make_id('ticket-janitor')``, that differ in task_id:
-          ``ticket_janitor.py::TicketJanitor._surface_probe_defect`` stores the
-          literal ``task_id='task-curator'``; the second, in
-          ``ticket_janitor.py::TicketJanitor.tick``, stores the ticket's own
-          ``task_id`` whenever one is set and not ``'_unparseable_'``, and falls
-          back to ``'task-curator'`` only otherwise.  So the second site mints
-          stem ``esc-ticket-janitor-N`` carrying a REAL NUMERIC task_id (a live
-          specimen: stem ``esc-ticket-janitor-2`` with task_id ``'2859'``).
+        The counter file holds the last-issued sequence as integer text:
 
-        So the divergence is NOT confined to synthetic anchor ids: an ordinary
-        numeric task id can own a record whose stem does not encode it.
+        - present and parseable: authoritative, with no disk scan;
+        - unparseable: reconciled by ``_recover_seq_from_disk``, logged at ERROR;
+        - absent: reconciled the same way, silent when nothing is found (a new
+          key) and logged at ERROR when records under the key already exist;
+        - ``OSError`` reading an existing file: propagates, because a
+          momentarily unreadable counter is not evidence of loss.
 
-        THEREFORE NOTHING MAY DERIVE A TASK_ID FROM A FILENAME OR FROM AN
-        ESCALATION ID.  State the false identity plainly so a future reader
-        recognises it on sight: ``stem.startswith(f'esc-{record.task_id}-')`` is
-        FALSE — 42 of 2,972 corpus records violate it, and ``'task-curator'``
-        alone carries three stem families (``esc-curator-*``,
-        ``esc-ticket-janitor-*``, ``esc-task-curator-*``).  Believing it cost TWO
-        design cycles: task 3999's 2026-08-11 amendment and
-        ``plans/resume-charter-loss-remediation-prd.md``, both withdrawn
-        2026-08-20 under ruling esc-3999-2.
-
-        The practical consequence: ``get_by_task`` globs the UNSCOPED
-        ``esc-*.json`` and filters on the STORED ``task_id`` FIELD, and must not
-        be "optimised" to a scoped ``f'esc-{task_id}-*.json'`` glob.  That was
-        rejected on its own merits in esc-3999-2, and contract D11
-        (``index_drift_detector.py``, task 3709) put an opaque dedup key in the
-        task_id slot precisely BECAUSE get_by_task filters on the stored field.
-        Pinned by
-        ``tests/test_queue.py::TestGetByTaskFindsRecordsWhoseStemDoesNotEncodeTaskId``,
-        which fails under exactly that swap.
-
-        The counter file ``queue_dir/esc-{key}.seq`` holds the
-        last-issued sequence number as plain integer text. In steady state
-        this file is the SOLE source of the next sequence: unlike the
-        retired directory/archive-scan derivation, make_id() never globs the
-        archive to "catch up" — the counter is authoritative (PRD
-        task-status-authority-prd.md contract C9 / finding 10.4).
-
-        The four read outcomes, in full:
-
-        - Present and parseable (the steady state): authoritative, taken
-          verbatim, with ZERO disk scans of any kind.
-        - Unparseable contents (``ValueError``): reconciled from a one-shot
-          bounded ``_recover_seq_from_disk`` scan and logged as an ERROR.
-          Still ERROR, not WARNING — a corrupt counter is unrecoverable data
-          loss an operator must see — but it is now self-healing rather than
-          collision-producing.
-        - An absent file: reconciled the same way.  0 recovered is the
-          common, legitimate case (a brand-new key) and stays SILENT;
-          a non-zero recovery means the counter was LOST (aggressive
-          cleanup, fresh checkout, disk restore, accidental rm of the
-          non-.json sidecar) while escalations under this key already
-          exist, and is logged as an ERROR.  Note this branch is not only a
-          repair path — every brand-new key's FIRST mint takes it and
-          pays one reconciliation scan (see ``_recover_seq_from_disk``
-          "Cost"); every mint after that is counter-derived and scan-free.
-        - An ``OSError`` while reading an EXISTING file (transient I/O error,
-          EINTR, fd exhaustion, permission flap) is NOT reconciled — it is
-          allowed to propagate so the mint fails loudly.  A present-but-
-          momentarily-unreadable counter is not evidence of loss, and
-          reconciling there would derive a maximum from SUBMITTED records
-          only, silently rewinding the counter below any id that was minted
-          but never submitted.
-
-        Reconciliation returns ``max(observed sequence on disk) + 1``, so a
-        recovered id is strictly greater than every root and archived record
-        under this key — it can never be one that ``get()``'s archive
-        fallback resolves to a pre-existing, already-resolved record (task
-        3238).  The reconciled value is written durably BEFORE the id is
-        returned, which is what bounds the repair scan to once per key
-        per counter lifetime.  The residual hole: recovery observes
-        SUBMITTED records only, so an id minted but not yet submitted when
-        the counter was lost is invisible to it and can still be re-minted.
-
-        The read -> increment -> durable write (tmp+fsync+rename+dir-fsync,
-        see ``_write_seq_counter``) all happen inside
-        ``escalation_id_lock(queue_dir, f'esc-{key}.seq')`` so concurrent
-        OS processes minting ids under the SAME key serialize on the
-        stable ``esc-{key}.seq.json.lock`` sidecar inode and never
-        observe the same counter value.
+        A reconciled id is ``max(observed) + 1``, so it never collides with a
+        root or archived record.  The read, the increment and the durable write
+        (``_write_seq_counter``) happen under
+        ``escalation_id_lock(queue_dir, f'esc-{key}.seq')``, so concurrent
+        processes minting under one key never observe the same value.
         """
         counter_id = f'esc-{key}{SEQ_COUNTER_SUFFIX}'
         counter_path = self.queue_dir / counter_id
