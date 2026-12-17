@@ -340,15 +340,10 @@ Use escalation when:
 """ + ESCALATE_INFO_CONTRACT + ESCALATE_BLOCKER_DECISION_ROUTE + _OBSERVATIONS_VS_HYPOTHESES + """
 ### Severity policy
 
-`escalate_blocker` defaults to severity `blocking` — the correct level for agent-filed
-blockers.  Severities above `blocking` — `critical` and `urgent` — are **reserved for
-harness sentinels** (agent_role prefixed `harness-` or `orchestrator-`).  These route
-directly to a human (born at L2), bypassing the auto-watcher.
-
-If an agent files `critical` or `urgent`, the escalation server **downgrades it to
-`blocking`** at the chokepoint (logged at WARNING; summary gains a
-`[downgraded:critical]` / `[downgraded:urgent]` suffix).  Self-assigning a higher
-severity buys no faster human attention — only noise.
+Leave `severity` at its default, `blocking`. `critical` and `urgent` are reserved for
+harness sentinels (agent_role prefixed `harness-` or `orchestrator-`); the escalation
+server downgrades an agent's filing at those levels to `blocking`, so a higher severity
+buys no faster human attention.
 
 To reach a human, use the existing ladder: agents file with `escalate_blocker`
 at L0 → steward; the steward re-escalates unresolved issues by passing
