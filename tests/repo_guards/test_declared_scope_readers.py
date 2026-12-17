@@ -55,9 +55,7 @@ ALLOWED_IMPORTERS: Mapping[str, Allowed] = MappingProxyType({
     ),
 })
 
-_PENDING: Mapping[str, str] = MappingProxyType({
-    'scripts/followup_filing_shape_report.py': 'θ',
-})
+_PENDING: Mapping[str, str] = MappingProxyType({})
 
 FORBIDDEN_READERS: frozenset[str] = frozenset({
     'orchestrator/src/orchestrator/verify_admission_gate.py',
