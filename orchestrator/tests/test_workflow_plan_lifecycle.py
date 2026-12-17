@@ -22,6 +22,7 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _plan_model_helpers import read_model
 from shared.cli_invoke import AgentResult
+from shared.cli_result import CliSubtype
 
 from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, PlanState, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -61,6 +62,13 @@ def succeeded() -> AgentResult:
     return AgentResult(success=True, output='done', cost_usd=1.2, duration_ms=90_000, turns=14)
 
 
+def cut_off_at_max_turns() -> AgentResult:
+    return AgentResult(
+        success=False, output='', subtype=CliSubtype.ERROR_MAX_TURNS,
+        cost_usd=3.0, duration_ms=600_000, turns=80,
+    )
+
+
 @dataclass
 class Scene:
     wf: TaskWorkflow
@@ -73,6 +81,13 @@ class Scene:
     def script(self, *passes: list[Action], result: Callable[[], AgentResult] = succeeded) -> None:
         """Architect invocation n runs ``passes[n]`` and returns *result*."""
         self.passes.extend((list(actions), result()) for actions in passes)
+
+    def assert_stalled(self) -> None:
+        """The task blocked ``planning_stalled``, naming the PARTIAL state it found."""
+        self.mark_blocked.assert_awaited_once()
+        call = self.mark_blocked.await_args
+        assert call.kwargs['category'] == 'planning_stalled'
+        assert 'PlanState partial' in call.kwargs['detail']
 
     @property
     def invocations(self) -> int:
@@ -226,3 +241,65 @@ class TestPlanDispatchesOnState:
         assert scene.plan_on_disk_at_invoke == [False]
         scene.briefing.build_architect_prompt.assert_awaited_once()
         assert scene.briefing.build_architect_prompt.await_args.kwargs['include_prior_proposals'] is False
+
+
+@pytest.mark.asyncio
+class TestAPartialPassGetsOneCompletionPass:
+    """OQ-2: a structuring pass that ends PARTIAL is finished once in process, then blocks planning_stalled."""
+
+    @pytest.mark.parametrize('result', [succeeded, cut_off_at_max_turns], ids=['no_confirm', 'max_turns'])
+    async def test_a_revalidation_that_restructures_without_confirming_is_restored_after_one_completion_pass(
+        self, scene: Scene, result: Callable[[], AgentResult],
+    ):
+        seed_plan(scene.artifacts, confirmed=True, session=_PRIOR_SESSION)
+        before = scene.artifacts.read_plan()
+        scene.script([add_step('step-3')], result=result)
+        scene.script([])
+
+        outcome = await scene.wf._plan()
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        scene.briefing.build_revalidation_prompt.assert_awaited_once()
+        scene.briefing.build_plan_completion_prompt.assert_awaited_once()
+        assert scene.invocations == 2
+        scene.assert_stalled()
+        assert scene.artifacts.read_plan() == before
+        assert read_model(scene.artifacts).lifecycle.session_id == _PRIOR_SESSION
+
+    async def test_a_fresh_plan_cut_off_before_confirming_gets_one_completion_pass_then_stalls(self, scene: Scene):
+        scene.script([create, add_step('step-1', 'test'), add_step('step-2')], [])
+
+        outcome = await scene.wf._plan()
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        assert scene.invocations == 2
+        scene.briefing.build_plan_completion_prompt.assert_awaited_once()
+        scene.assert_stalled()
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.PARTIAL
+        assert plan.lifecycle.session_id is None
+
+    async def test_a_completion_pass_that_confirms_plans_the_task(self, scene: Scene):
+        scene.script([create, add_step('step-1', 'test'), add_step('step-2')], [confirm])
+
+        outcome = await scene.wf._plan()
+
+        assert outcome is WorkflowOutcome.PLANNED
+        assert scene.invocations == 2
+        scene.mark_blocked.assert_not_awaited()
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.session_id == scene.wf.session_id
+
+    async def test_a_partial_plan_whose_own_completion_pass_leaves_it_partial_stalls_without_a_second(
+        self, scene: Scene,
+    ):
+        seed_plan(scene.artifacts, confirmed=False, session=None)
+        scene.script([add_step('step-3')])
+
+        outcome = await scene.wf._plan()
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        assert scene.invocations == 1
+        scene.briefing.build_plan_completion_prompt.assert_awaited_once()
+        scene.assert_stalled()
