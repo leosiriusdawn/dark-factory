@@ -186,9 +186,10 @@ Reconciliation attaches `memory_hints` to some tasks' metadata: pointers for pre
 
 Only the first three queries (`HINT_QUERIES_EXECUTED` in
 `shared/src/shared/memory_hints.py`) are ever executed, by reconciliation and by
-the dispatched-agent briefing alike. A dispatched agent receives their results,
-less anything already in its `# Context` block, under `## Task Hints`, so it
-need do nothing more.
+the dispatched-agent briefing alike. Most dispatched agents receive their results,
+less anything already in the `# Context` block, under `## Task Hints`: every
+task-scoped role plus the implementer and debugger. The amender, completion judge
+and scope-drift follow-up do not; run a hint with `search` there if you need it.
 
 To execute hints in an interactive session:
 1. Run each of the first three queries via `search(query=..., project_id="dark_factory")`
@@ -224,7 +225,7 @@ To execute hints in an interactive session:
 
 1. **Recall memory context and the task tree:** run the queries in [Context Briefing](#context-briefing) below.
 
-2. **If working on a specific task** in an interactive session, fetch it and execute its memory_hints queries (a dispatched agent's briefing already did, under `## Task Hints`):
+2. **If working on a specific task** in an interactive session, fetch it and execute its memory_hints queries (most dispatched briefings already did, under `## Task Hints`):
    ```
    get_task(id="7", project_root="/home/leo/src/dark-factory")
    # Then run its first three memory_hints queries with search

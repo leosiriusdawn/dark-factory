@@ -130,6 +130,18 @@ class BriefingScope:
     Recon-authored text, not a template: memory recall fires each one as
     :data:`TASK_HINT` after the templated table, and :func:`queries_for`
     never reads it.
+
+    Which dispatches fire hints follows from how their scope is built, by
+    decision (task 3254). Every task-scoped dispatch gets them through
+    :meth:`from_task`: the architect family, simple_task, leaf_owner, both
+    reviewer forms, the steward and resume. The plan-scoped implementer and
+    debugger get them only because the workflow relays them. The amender,
+    completion judge and scope-drift follow-up never do: their work is
+    bounded by review findings or a verdict. Reviewers and the steward are
+    included on purpose: the context recon attached to a task (prior
+    decisions, known gotchas) informs judging its diff or its escalation as
+    much as writing it, and the cost is bounded at three concurrent searches
+    at limit 3 per dispatch.
     """
 
     @classmethod

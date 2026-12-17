@@ -309,11 +309,13 @@ the `--path` that expands it.
 - **Encountering unfamiliar entities** — `get_entity` to understand relationships
 - **Before architectural decisions** — search for prior decisions and rationale
 - **Tasks with memory_hints** — reconciliation attaches `metadata.memory_hints` to some
-  tasks. A dispatched agent's briefing runs the first `HINT_QUERIES_EXECUTED` queries
-  (`shared/src/shared/memory_hints.py`) and shows the results not already in its
-  `# Context` block under `## Task Hints`, so a dispatched agent need do nothing more.
-  The `entities` half is not delivered. An interactive session reads the hints with
-  `get_task` and runs the queries with `search`.
+  tasks. Most dispatched briefings run the first `HINT_QUERIES_EXECUTED` queries
+  (`shared/src/shared/memory_hints.py`) and show the results not already in the
+  `# Context` block under `## Task Hints`: every task-scoped role (architect, simple_task,
+  leaf_owner, reviewers, steward, resume) plus the implementer and debugger. The amender,
+  completion judge and scope-drift follow-up get none, so such a session that needs a
+  hint runs it with `search`. The `entities` half is never delivered. An interactive
+  session reads the hints with `get_task` and runs the queries with `search`.
 
 ### When to write memory
 - **Decisions made** — immediately, don't wait until session end
@@ -443,8 +445,9 @@ the task-author pin is in `docs/task-authoring.md`.
 1. Build the context briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`). Its query phrasing has one home, `shared/src/shared/briefing_queries.py`; this file does not restate it. There is no project-overview search: for orientation read the documents that section's "Two queries are absent on purpose" paragraph names.
 2. Read task state narrowly, as item 3 of that section says. Never call `get_tasks` without `statuses` and `fields`.
 3. If working on a specific task in an interactive session, read it with `get_task`,
-   and if it carries `memory_hints`, run its hint queries with `search`. A dispatched
-   agent's briefing has already done this (see "When to read memory" above).
+   and if it carries `memory_hints`, run its hint queries with `search`. Most dispatched
+   briefings have already done this; "When to read memory" above names the ones that
+   have not.
 
 ### During a session
 - Write decisions and discoveries immediately via `add_memory` — don't batch until the end
