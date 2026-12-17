@@ -19,7 +19,8 @@ import os
 import secrets
 import shutil
 import stat
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,10 +40,12 @@ __all__ = [
     'REAL_HOST',
     'ScratchTempChoice',
     'allocate_root',
+    'arm_scratch_temp_root',
     'choose',
     'new_root_path',
     'read_host',
     'release',
+    'scratch_temp_choice',
 ]
 
 TMPFS_MOUNT = Path('/dev/shm')
@@ -93,6 +96,9 @@ class Fallback(enum.Enum):
     TMPFS_FREE_BELOW_FLOOR = 'tmpfs free below floor'
     MEM_AVAILABLE_BELOW_FLOOR = 'MemAvailable below floor'
     CGROUP_HEADROOM_BELOW_FLOOR = 'cgroup headroom below floor'
+    BASETEMP_GIVEN = 'basetemp given'
+    WORKER_OF_A_DISK_SESSION = 'xdist worker of a disk session'
+    ALLOCATION_FAILED = 'allocation failed'
 
 
 @dataclass(frozen=True)
@@ -346,3 +352,121 @@ def release(held: HeldRoot) -> None:
         held.lock.unlink()
     with contextlib.suppress(OSError):
         os.close(held.lock_fd)
+
+
+#: The variables a tmpfs session re-points at its root; children inherit them.
+_POINTED_ENV = ('TMPDIR', 'PYTEST_DEBUG_TEMPROOT', ROOT_ENV)
+_BASETEMP_NAME = 'b'
+_CHOICE = pytest.StashKey[ScratchTempChoice]()
+_SUMMARY_PREFIX = 'df-scratch-temp:'
+_MIB = 1024 ** 2
+
+
+def scratch_temp_choice(config: pytest.Config) -> ScratchTempChoice | None:
+    """The temp root *config*'s session armed with, or None when it never armed one."""
+    return config.stash.get(_CHOICE, None)
+
+
+def _inherited(config: pytest.Config) -> ScratchTempChoice | None:
+    """The root a controlling session allocated, for an xdist worker or a nested session; else None."""
+    named = os.environ.get(ROOT_ENV)
+    root = Path(named).resolve() if named else None
+    if root is not None and root.is_dir():
+        return ScratchTempChoice(root, None, 'inherited from the controlling session')
+    if hasattr(config, 'workerinput'):
+        return ScratchTempChoice(None, Fallback.WORKER_OF_A_DISK_SESSION, 'the controller keeps its temp root on disk')
+    return None
+
+
+def _point_at(root: Path) -> Callable[[], None]:
+    """Point the temp variables and ``tempfile.tempdir`` at *root*; the returned callable restores them."""
+    previous_env = {name: os.environ.get(name) for name in _POINTED_ENV}
+    previous_tempdir = tempfile.tempdir
+    for name in _POINTED_ENV:
+        os.environ[name] = str(root)
+    tempfile.tempdir = str(root)
+
+    def restore() -> None:
+        for name, value in previous_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        tempfile.tempdir = previous_tempdir
+
+    return restore
+
+
+def _decide(config: pytest.Config, host: Host) -> tuple[ScratchTempChoice, bool]:
+    """This session's choice, and whether this session allocated its root."""
+    inherited = _inherited(config)
+    if inherited is not None:
+        return inherited, False
+    if config.option.basetemp:
+        return ScratchTempChoice(None, Fallback.BASETEMP_GIVEN, f'--basetemp={config.option.basetemp}'), False
+    choice = choose(read_host(host), os.environ)
+    if choice.fallback is not None:
+        return choice, False
+    try:
+        held = allocate_root(host.mount)
+    except OSError as exc:
+        return ScratchTempChoice(None, Fallback.ALLOCATION_FAILED, f'{type(exc).__name__}: {exc}'), False
+    root = held.root.resolve()
+    restore = _point_at(root)
+    config.option.basetemp = str(root / _BASETEMP_NAME)
+
+    def cleanup() -> None:
+        release(held)
+        restore()
+
+    config.add_cleanup(cleanup)
+    return ScratchTempChoice(root, None, choice.detail), True
+
+
+def _bytes_held(root: Path) -> int:
+    total = 0
+    for parent, dirnames, filenames in os.walk(root):
+        for name in (*dirnames, *filenames):
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(parent, name)).st_blocks * 512
+    return total
+
+
+class _Summary:
+    """One terminal-summary line: where this session's temp root went, and why or how much."""
+
+    def __init__(self, choice: ScratchTempChoice, allocated: bool) -> None:
+        self.choice = choice
+        self.allocated = allocated
+
+    def line(self) -> str:
+        choice = self.choice
+        if choice.root is None:
+            reason = choice.fallback.value if choice.fallback is not None else 'no reason recorded'
+            return f'{_SUMMARY_PREFIX} disk ({reason}: {choice.detail})'
+        if not self.allocated:
+            return f'{_SUMMARY_PREFIX} tmpfs root {choice.root} ({choice.detail})'
+        held = _bytes_held(choice.root) / _MIB
+        return (
+            f'{_SUMMARY_PREFIX} tmpfs root {choice.root} held {held:.1f} MiB at session end '
+            f'(tmpfs free floor {TMPFS_FREE_FLOOR_BYTES / _MIB:.0f} MiB)'
+        )
+
+    def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
+        terminalreporter.write_line(self.line())
+
+
+def arm_scratch_temp_root(config: pytest.Config, host: Host = REAL_HOST) -> None:
+    """Choose this session's temp root, from ``pytest_configure``, before anything reads the basetemp or temp dir.
+
+    Call it before ``reject_unsafe_basetemp`` and ``arm_cost_class_enforcement``,
+    so both see the chosen basetemp and temp root. An xdist worker or a nested
+    session keeps the root its controller allocated; a given ``--basetemp`` is
+    kept. A tmpfs root is released, and every variable restored, when the
+    session's config is cleaned up.
+    """
+    if _CHOICE in config.stash:
+        return
+    choice, allocated = _decide(config, host)
+    config.stash[_CHOICE] = choice
+    config.pluginmanager.register(_Summary(choice, allocated), 'df-scratch-temp-summary')

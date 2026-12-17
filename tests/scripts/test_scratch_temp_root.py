@@ -313,7 +313,7 @@ def _arming_conftest(host: Host, *, keep_basetemp: bool = False, worker: bool = 
         'def pytest_configure(config):',
     ]
     if not keep_basetemp:
-        lines.append('    config.option.basetemp = None  # pytester always passes one; a plain session does not')
+        lines.append('    config.option.basetemp = None  # a plain session gives none, whatever pytester passes')
     if worker:
         lines.append("    config.workerinput = {'workerid': 'gw0'}")
     lines.append('    df_pytest_scratch_temp.arm_scratch_temp_root(config, host=HOST)')
@@ -395,7 +395,7 @@ class TestArming:
             f'    assert tempfile.gettempdir() == {tempdir!r}\n'
         ))
 
-        inner.runpytest_inprocess().assert_outcomes(passed=1)
+        inner.runpytest_inprocess(f'--basetemp={tmp_path / "given-basetemp"}').assert_outcomes(passed=1)
 
         assert not _private_parent_of(host).exists()
         assert _environment() == environment
