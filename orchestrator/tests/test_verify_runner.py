@@ -3780,6 +3780,28 @@ class TestRunMergeVerifyOnWorktree:
         assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
         assert 'src/a' in result.summary
 
+    async def test_gate_broken_keeps_the_scoped_runs_build_cache(self):
+        """The unscoped gate's red still carries the facts of the scoped run that built (task 10786, PRD C10)."""
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+        run_scoped = AsyncMock(return_value=_make_pass_result(build_cache=SHARED_OK))
+        run_unscoped = AsyncMock(
+            return_value=MagicMock(
+                broken=True,
+                timed_out=False,
+                timed_out_subprojects=[],
+                failing_subprojects=['src/a'],
+                detail='type err',
+            )
+        )
+
+        result = await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), self._make_two_command_spec(),
+            run_scoped=run_scoped, run_unscoped=run_unscoped,
+        )
+
+        assert result.passed is False
+        assert result.build_cache == SHARED_OK
+
     async def test_type_check_command_survives_into_unscoped_module_configs(self):
         """type_check_command on verify_commands survives into module_configs passed to run_unscoped.
 

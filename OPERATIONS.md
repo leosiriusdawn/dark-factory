@@ -3943,7 +3943,12 @@ merge, run reify's `scripts/seed-warm-base-initial.sh` between steps 2 and 3.
 ### Reading observations
 
 - `<project>/data/verify-logs/build-cache-observations.jsonl` holds one row per
-  verify result that carried a `build_cache` fact. Its keys are `time`, `host`,
+  verify result that carried a `build_cache` fact and came back through one of
+  two call sites: `TaskVerifyDispatcher` (every task verify, local or remote,
+  and the local run of a cross-check) or `VerifyRunnerPool.dispatch` (merge
+  verifies). The drift check's own legs and the remote-green cross-check's
+  trust-anchor verify use neither, so they write no row and never step the
+  alarm below. Its keys are `time`, `host`,
   `role` (`task` or `merge`), `task_id`, `merge_commit` (merge verifies only)
   and `build_cache`. `build_cache` holds C9's `mode`, `backend`, `policy`,
   `reason`, the counters, `wall_secs` and `cpu_secs`, plus `expect_canon`: the
