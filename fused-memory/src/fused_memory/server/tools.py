@@ -11179,8 +11179,11 @@ def create_mcp_server(
         """Exact lookup of the tasks whose top-level ``metadata[key]`` matches ``value``.
 
         Searches every status, including ``deferred`` and ``cancelled``. It reads
-        the task store, so unlike ``search_tasks`` it also sees a planning-mode task
-        before ``commit_planning`` (the curator corpus gains those only at commit).
+        the task store, so unlike ``search_tasks`` it also sees every planning-mode
+        task the curator corpus never indexed: one not yet committed, and one whose
+        ``commit_planning`` did not target ``pending``. Which commits are indexed:
+        ``fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks``
+        and its call site in ``commit_planning``.
         Semantics: plans/task-metadata-lookup-prd.md.
 
         Args:
