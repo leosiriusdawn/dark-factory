@@ -1978,14 +1978,14 @@ def _carrier_parked_rejections(row: TaskRow) -> list[Rejection]:
         f'must be parked {statuses.MERGE_DEFERRED} under {key} until its PRD family lands')]
 
 
-def _carrier_family_rejections(ret: PrdReturn, row: TaskRow) -> list[Rejection]:
+def _carrier_family_rejections(prd_path: str | None, row: TaskRow) -> list[Rejection]:
     """A carrier lands this stream's PRD family, so its files name the stream's PRD."""
     files = row.metadata.get('files')
-    if ret.prd_path is None or (isinstance(files, list) and ret.prd_path in files):
+    if prd_path is None or (isinstance(files, list) and prd_path in files):
         return []
     return [_contradiction(
         'carrier', f'task {row.task_id} carries files {files!r}, which do not name '
-        f'{ret.prd_path!r}; a carrier lands its own stream\'s PRD family')]
+        f'{prd_path!r}; a carrier lands its own stream\'s PRD family')]
 
 
 def _unwired_root(row: TaskRow, batch: set[int], carrier: int) -> bool:
@@ -2004,15 +2004,20 @@ def _carrier_root_rejections(ret: PrdReturn, carrier: int, reads: _StoreReads) -
     ]
 
 
-def _carrier_rejections(ret: PrdReturn, reads: _StoreReads) -> list[Rejection]:
-    """The carrier is no program task, is parked, lands this PRD, and every batch root waits on it."""
+def _carrier_rejections(ret: PrdReturn, view: StreamView, reads: _StoreReads) -> list[Rejection]:
+    """The carrier is no program task, is parked, lands this PRD, and every batch root waits on it.
+
+    The PRD is the stream's recorded one once authored, so a return that also moves its
+    PRD is refused once, by _moved_prd_rejections, not again here.
+    """
     if ret.carrier is None:
         return []
     listed = _carrier_listed_rejections(ret)
     row = reads.task(ret.carrier)
     if row is None:
         return [*listed, _contradiction('carrier', f'task {ret.carrier} is absent from the store')]
-    return [*listed, *_carrier_parked_rejections(row), *_carrier_family_rejections(ret, row),
+    prd_path = view.prd_path if view.authored else ret.prd_path
+    return [*listed, *_carrier_parked_rejections(row), *_carrier_family_rejections(prd_path, row),
             *_carrier_root_rejections(ret, ret.carrier, reads)]
 
 
@@ -2029,6 +2034,6 @@ def _check_store(
         *_gate_dep_rejections(ret, reads),
         *_held_rejections(ret, reads),
         *_released_rejections(ret, reads),
-        *_carrier_rejections(ret, reads),
+        *_carrier_rejections(ret, view, reads),
     ]
     return rejections, reads.measured_at
