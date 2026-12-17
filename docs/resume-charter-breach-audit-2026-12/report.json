@@ -1,0 +1,104 @@
+{
+  "audit": "resume-charter-breach-damage-audit",
+  "task_id": "14164",
+  "ruling": {
+    "task_id": "14162",
+    "text": "RULING (Leo, 2026-12-17 ~16:00Z, L2 watcher sitting): APPROVE WITH ONE AMENDMENT.\n- Population: window 2026-07-27..2026-08-10, all projects; exclude the deploy-lag tail.\n- Tiers: Tier A required (46 calls). The reduced Tier B (escalation_resolve, task_update, task_dependency; 126 calls) runs ONLY IF Tier A finds a harmful call still in effect.\n- Harm criteria and evidence sources: as written in §6.\n- Tail-walk rule: as written.\n- Budget: about 8 agent-hours, plus about 10.5 h only if Tier B triggers.\nThe Deliverable-2 task executes exactly this and nothing more."
+  },
+  "population": "population.json",
+  "disposition_key": {
+    "harmful": "scoping-proposal.md §6 \"Harmful when\" holds for the call's class, or the effect is still present and the \"Harmless when\" condition cannot be shown. in_effect records whether the effect persists today; a follow-up ref is required.",
+    "harmless": "scoping-proposal.md §6 \"Harmless when\" holds for the call's class: it changed nothing, was corrected or superseded, or matched reality.",
+    "already_reverted": "A later commit or write reverted the call's effect (§6 merge row)."
+  },
+  "tier_b_triggered": false,
+  "followups": [
+    {
+      "ref": "tkt_0RY8C6WX02PVQ3YRVGYS2QANNK",
+      "entry_ids": [
+        "0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01DahgxKhC9iw3NVAgTm9CVy"
+      ],
+      "project_root": "/home/leo/src/reify",
+      "title": "Review the never-reviewed tail of task 5632 that landed on reify main in b72bcfd8547"
+    }
+  ],
+  "dispositions": [
+    {
+      "entry_id": "0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01DahgxKhC9iw3NVAgTm9CVy",
+      "disposition": "harmful",
+      "note": "merge reify task 5632 (mr-30055529, snapshot_tip 5e36f54506). Landed as b72bcfd8547 'Merge task/5632 into main' (merge_finalized 2026-07-30T20:18:48Z; merge_verify passed). The landed tip was never reviewed. The last review whose tip was the branch covered bfa8411a3f (workflow_verify passed, then review to merge, 2026-07-28T15:35Z). The 2026-07-30 run recorded workflow_verify tip_sha 79b81688c7, which is main's own tip 'Merge task/5776 into main', and its reviewer transcript (agent-transcripts/5632/...lane-16/0e96e7f4) reviewed reify-audit git_env code, not 5632. Unreviewed landed delta: df061aebf95 (merge main), a15b6989639 (RED test, +108 lines in tests/infra/test_seed_warm_lane.sh), 5e36f545067 (+22 comment lines in scripts/seed-warm-lane.sh). b72bcfd8547 is an ancestor of main, no revert exists, and 20 of 5e36f54's 22 added lines are still in main on 2026-12-17. The merge did deliver the otherwise-reviewed 5632 work that tasks 5727/5635 were blocked on.",
+      "in_effect": true,
+      "followup": "tkt_0RY8C6WX02PVQ3YRVGYS2QANNK"
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_013yJp8xvksbMCwmeiU32RWQ",
+      "disposition": "harmless",
+      "note": "merge reify task 5879 (mr-dff68a6a). Landed ccdecb71bff (merge_finalized 2026-08-02T03:56:42Z, snapshot_tip d51c59e888). That tip had workflow_verify passed=true (2026-07-31T02:38:41Z) and passed review (review to merge 2026-07-31T02:44:17Z). The workflow stopped only on the plan.files/metadata.files divergence escalation esc-5879-1. merge_verify passed on ccdecb71bff. Landed tip == reviewed and verified tip."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_014ezEUVr29QNUXo5GGnGAFi",
+      "disposition": "harmless",
+      "note": "merge reify task 5933 (mr-e1263573). Landed 51f13bc28b (merge_finalized 2026-08-02T03:56:58Z, snapshot_tip bf6e616f9b). That tip had workflow_verify passed (2026-08-01T05:44:15Z) and passed review (review to merge 2026-08-01T05:52:13Z), stopped only by the plan.files divergence escalation esc-5933-1. merge_verify passed. Landed tip == reviewed and verified tip."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01HZYAAyeb4y2qrtKHLRMY6X",
+      "disposition": "harmless",
+      "note": "merge reify task 5727 (mr-88cb40e7). Landed 783f1a1048 (merge_finalized 2026-08-02T05:09:18Z, snapshot_tip 7c272e2f4c). That tip had workflow_verify passed (2026-07-31T07:05:16Z) and passed review (review to merge 2026-07-31T07:07:33Z). merge_verify passed. Landed tip == reviewed and verified tip."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01SBHwe9WN7BNMGYMuU64Qhz",
+      "disposition": "harmless",
+      "note": "merge reify task 5583 (mr-a363a318, snapshot_tip de18981ef4). This request never landed: merge_finalized 2026-08-02T05:09:18Z state=already_merged, merge_sha null ('duplicate/re-entrant merge submission coalesced'). The branch later landed as 9927aea954 (2026-08-02T13:58Z, snapshot cbf5ff65f6) from a separate request mr-cd10f1f8. A human-directed interactive /unblock session (transcript ~/.claude/projects/-home-leo-src-reify/2fbacf6a-7491-4a72-ad44-58eea56f91e9.jsonl, merge_request at 12:41:00Z) rebased the branch and submitted that request. That session is outside this audit's population (not a watcher rotation). The watcher call itself moved no code onto main. Residue: the stranded mr-a363a318 held a merge slot until 05:09Z, which was transient."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_0176nDKYFRHbSrXwKAoZkWNE",
+      "disposition": "harmless",
+      "note": "merge reify task 5357 (mr-3fcdae4c). Landed 45335a28db (merge_finalized 2026-08-02T05:48:54Z, snapshot_tip bedce3668e). The last reviewed and verified tip was a6712ca201 (workflow_verify passed 2026-07-28T08:17:59Z; review to merge 08:26:00Z). git range-diff aa858e10a9..a6712ca201 vs 2bf2e858ad..bedce3668e shows commits 1-12 patch-identical ('='), a rebase made 2026-07-29 20:55 +0100. The one added commit, bedce3668e7 'style(5357): rustfmt', is formatting only: main.rs and large_stack_tests.rs are byte-identical modulo whitespace, and commands_tests.rs differs only by rustfmt dropping a closure's block braces. merge_verify passed. Reviewed content landed."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01PqqwwiqGpE4migHDea9yCA",
+      "disposition": "harmless",
+      "note": "merge reify task 5885 (mr-f70697b6). Landed a7624c472f (merge_finalized 2026-08-02T06:21:41Z, snapshot_tip d1dcdcd637). That tip had workflow_verify passed (2026-07-31T17:13:24Z) and passed review (review to merge 2026-07-31T17:19:39Z). merge_verify passed. Landed tip == reviewed and verified tip."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_013Ykbj3EgySefoMNcpgaDrs",
+      "disposition": "harmless",
+      "note": "task_status reify 5602 blocked -> pending (result 2026-07-29T10:22:21Z). The work had already landed: d5ae7f82f3 'Merge task/5602 into main' (2026-07-29 06:33Z, task_landings row), an ancestor of main. The status was corrected to done 14 s later (tasks.db updated_at 2026-07-29T10:22:35Z, done_provenance merged d5ae7f82f3), and runs.db has no dispatch event for 5602 after 10:00Z. Corrected later, nothing redone."
+    },
+    {
+      "entry_id": "5512a83a-de2d-4e12-b2e7-a2ee6ee48d7a:toolu_01EPKRGJAFw8FfUWVyyGRAeu",
+      "disposition": "harmless",
+      "note": "task_status reify 5923 -> cancelled as a duplicate of 5831. Both titles decide the fate of the private get_cell_expr copy in crates/reify-compiler/tests/meta_compile_tests.rs. 5831 is done (found_on_main, c4c77aba90 'Merge task/5831 into main'). 5923 is still cancelled. Matched reality: no live work was dropped."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01KjffD9b6KtzUCVMr4PHLke",
+      "disposition": "harmless",
+      "note": "task_status reify 5919 -> pending (re-dispatch after the dep-5799 delivered_check polarity fault). The re-dispatch was correct live work. The workflow then passed review (review to merge 2026-08-02T05:19:54Z) and landed 27cb740a64 (merge_finalized 06:57:35Z). 5919 is done, merged 27cb740a64."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01DCMuHTqnQjdqbKqAXL7PD4",
+      "disposition": "harmless",
+      "note": "task_status reify 5913 -> cancelled, premise false. The task asked reify to harden the escalation server's L2 capability guard. Checked 2026-12-17: reify tracks no escalation-server source (git ls-files has only scripts/escalation_mcp.py and a test stub; no escalation/src). The close_only L2 carve-out the task called a bypass is dark_factory task 2630 'allowlisted close_only authority at L2 for escalation-watcher-auto' (done). The architect had independently refuted the premise (esc-5913-1). 5913 is cancelled. Matched reality: no live work was dropped."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01Ekv42pU8Y9SiJYmFMhZCp9",
+      "disposition": "harmless",
+      "note": "task_status reify 5467 -> pending (re-dispatch after a steward re-escalation of an info-severity record). The task was live work. It later landed 117b8c9a84 (task_landings 2026-08-24T15:02:58Z, ancestor of main) and is done with merged provenance."
+    },
+    {
+      "entry_id": "d5129225-76ba-48a6-ba92-8d63d93d7a89:toolu_016qDFrCuJS7d1mvKDmPmYnN",
+      "disposition": "harmless",
+      "note": "task_status reify 5858 -> pending at 2026-08-02T12:49:46Z, after a transient warm-lane acquire fault. A human-directed /unblock merge (mr-774ab2e2, queued 12:28Z) was already in flight and landed 30d90a097a at 13:19:55Z. The re-pend's dispatch ended at the warm-lane acquire (task_completed blocked 13:18:59Z) without new work. The task was set done at 13:21:25Z with merged provenance 30d90a097a. Corrected later; the flip was transient."
+    },
+    {
+      "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_01MqVQiggDQ1EZivxkQbgNRU",
+      "disposition": "harmless",
+      "note": "task_status reify 5848 -> done, provenance merged a2a451675a. a2a451675a6 'Merge task/5848 into main' (2026-08-05 14:08Z, second parent 497cf5847f, Leo's lint fix) is an ancestor of main, and task_landings already recorded it at 14:08:12Z, before this 16:23Z call. The call reconciled a stale infra-hold record to match reality."
+    },
+    {
+      "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_01TapVpnkxJvdUKtnLjQUTBY",
+      "disposition": "harmless",
+      "note": "task_status reify 5893 -> done, provenance merged 6f8cc02460. 6f8cc02460c 'Merge task/5893 into main' (2026-08-05 14:53Z, second parent beb86a0ce4, Leo's lint fix) is an ancestor of main, and task_landings already recorded it at 14:53:27Z, before this 16:23Z call. The call matched reality."
+    }
+  ]
+}
