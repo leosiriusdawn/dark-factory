@@ -405,9 +405,11 @@ becomes dispatch-eligible only once every dependency gate is satisfied:
 - **Milestones** (`metadata.milestone`) — a `dated` or `delayed` time gate,
   independent of `task_kind`.
 
-Beyond dependency gates, a live-claimant check, a dispatch cooldown, and
-fairness/starvation logic (skip-threshold parking for repeatedly-passed-over
-tasks) all factor into whether a ready task is actually selected. Eligible
+Beyond dependency gates, a live-claimant check, a dispatch cooldown, the
+starvation watchdog (which counts a repeatedly-passed-over top's skips and can
+auto-pin it), and operator pins and `reserve_now` parks all factor into
+whether a ready task is actually selected. No skip count installs a park on
+its own: the skip-earned automatic reservation was retired (task 12326). Eligible
 tasks are scored by
 `score = TIER_BASE[priority] + min(age_alpha·age + cpm_beta·log1p(transitive_dependents), TIER_WIDTH-1)` —
 tier-bucketed so priority dominates, with age and downstream fan-out

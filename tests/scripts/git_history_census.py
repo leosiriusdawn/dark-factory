@@ -103,6 +103,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_landed_test_trees.py': (
         'every history call runs in the blinded tree materialise_blinded_tree builds under tmp_path'
     ),
+    'orchestrator/tests/test_lane_skip_worktree.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_chain_unstack.py': 'GitOps over a tmp_path repo',
     'orchestrator/tests/test_merge_gate_already_on_main.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_gates_descope_dispositions.py': (

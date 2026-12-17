@@ -2,13 +2,14 @@
 """scripts/legibility/nightly.py — nightly trickle pipeline assembly (PRD task ε).
 
 Assembles the per-project nightly trickle: inventory+sample (β) -> digest
-(α) -> code (δ) -> merge (γ) -> docs-only commit -> census trigger (ζ). See
+(α) -> code (δ) -> merge (γ) -> landing -> census trigger (ζ). See
 plans/confusion-reduction-prd.md §5.5 (pipeline), §7.4 (per-project config),
 decisions 7/8 (fail-loud contract, liveness probes git history never),
 boundary test §8.8.
 
 Every stage is injected through :func:`run_nightly` (``selector``,
-``digest_builder``, ``invoke`` for the LLM, ``committer`` for git,
+``digest_builder``, ``invoke`` for the LLM, ``committer`` for the direct
+route's git commit (``scripts/legibility/landing_route.py`` picks the route),
 ``census_launcher`` and ``completion_runner`` for the census, ``poster`` for
 the alarm (:func:`alarm.raise_alarm`), ``recorder``/``retry_recorder`` for
 run state). Each seam
@@ -51,6 +52,7 @@ from legibility import (
     digest,
     invariants,
     inventory,
+    landing_route,
     layout,
     plan_deviation_census,
     sampling,
@@ -321,8 +323,9 @@ def build_digests(
 
 
 # ---------------------------------------------------------------------------
-# git status — did tonight's dump change the codebook? (The commit itself is
-# unlanded.commit_only.)
+# git status — did tonight's dump change the codebook in the checkout the night
+# writes into (the main checkout on the direct route, a generation worktree on
+# the merge-queue route)? The landing itself is landing_route.WriteLanding's.
 # ---------------------------------------------------------------------------
 
 def _git_status_changed(repo: Path | str, relpath: Path | str, *, runner=None) -> bool:
@@ -659,6 +662,8 @@ class AlarmKind(StrEnum):
     DELETION_DIRECTIVE = 'deletion_directive'
     BARREN_STREAK = 'barren_streak'
     COMPLETION_ERROR_STREAK = 'completion_error_streak'
+    LANDING_IN_FLIGHT = 'landing_in_flight'
+    NO_GENERATION_TREE = 'no_generation_tree'
 
     @property
     def level(self) -> int:
@@ -674,6 +679,8 @@ _NIGHT_FAILING_ALARMS = frozenset({
     AlarmKind.VALIDATION_FAILED,
     AlarmKind.COMMIT_FAILED,
     AlarmKind.CRASHED,
+    AlarmKind.LANDING_IN_FLIGHT,
+    AlarmKind.NO_GENERATION_TREE,
 })
 
 
@@ -1470,18 +1477,30 @@ def _run_configured_nightly(
 
     sample = _nothing_sampled()
     try:
-        rendered: dict[tuple, str] = {}
-        skips = _ledger_skips(cfg, pass_kind, target_date)
-        sample = seams.selector(
-            cfg, projects_root if projects_root is not None else DEFAULT_PROJECTS_ROOT,
-            target_date, rendered=rendered, skip_sessions=skips.before_sampling,
-        )
-        _report_sample_outcome(cfg, sample, target_date, raise_alarm=raise_alarm)
-        end = _code_and_land(
-            cfg, resolved_config_path, seams, sample,
-            _uncoded(cfg, sample, skips.from_selection, target_date),
-            rendered=rendered, target_date=target_date, now=now, pass_kind=pass_kind,
-            raise_alarm=raise_alarm,
+        with landing_route.open_write_landing(
+            cfg, label=f'trickle-{target_date.isoformat()}', committer=seams.committer,
+        ) as landing:
+            if isinstance(landing, landing_route.LandingSkipped):
+                settled = _landing_skipped(cfg, landing, raise_alarm)
+            else:
+                rendered: dict[tuple, str] = {}
+                skips = _ledger_skips(cfg, pass_kind, target_date)
+                sample = seams.selector(
+                    cfg, projects_root if projects_root is not None else DEFAULT_PROJECTS_ROOT,
+                    target_date, rendered=rendered, skip_sessions=skips.before_sampling,
+                )
+                _report_sample_outcome(cfg, sample, target_date, raise_alarm=raise_alarm)
+                settled = _code_and_commit(
+                    cfg, seams, landing,
+                    _uncoded(cfg, sample, skips.from_selection, target_date),
+                    rendered=rendered, target_date=target_date, raise_alarm=raise_alarm,
+                )
+        # The landing (on the queue route, a whole generation worktree) is
+        # closed once the commit has settled: the ledger and the hours-long
+        # census stage need none of it.
+        end = settled if isinstance(settled, _NightEnd) else _ledger_and_census(
+            cfg, resolved_config_path, seams, sample, settled,
+            target_date=target_date, now=now, pass_kind=pass_kind,
         )
     except Exception as exc:
         end = _crashed(exc, raise_alarm)
@@ -1504,6 +1523,27 @@ def _run_configured_nightly(
     )
 
 
+def _landing_skipped(
+    cfg: LegibilityConfig, skipped: landing_route.LandingSkipped, raise_alarm: _RaiseAlarm,
+) -> _NightEnd:
+    """A night that must not write: one alarm, whose kind is the skip's
+    cause (an earlier legibility landing of the project may still land, or,
+    a fault, no generation worktree), and a failed night, so the date is
+    retried like any failed night."""
+    summary = f'legibility trickle did not run for {cfg.project_id}: it cannot land tonight'
+    kind = (
+        AlarmKind.NO_GENERATION_TREE
+        if skipped.cause is landing_route.SkipCause.NO_GENERATION_TREE
+        else AlarmKind.LANDING_IN_FLIGHT
+    )
+    raise_alarm(
+        kind, summary,
+        f'{skipped.reason}\n\nThe night is recorded failed and its date is retried like any '
+        f'failed night.',
+    )
+    return _NightEnd(outcome=trickle_state.RunOutcome.FAILED, reason=skipped.reason)
+
+
 def _crashed(exc: Exception, raise_alarm: _RaiseAlarm) -> _NightEnd:
     """A raise from any stage: one CRASHED alarm carrying the full
     traceback, and a failed night."""
@@ -1512,25 +1552,34 @@ def _crashed(exc: Exception, raise_alarm: _RaiseAlarm) -> _NightEnd:
     return _NightEnd(outcome=trickle_state.RunOutcome.FAILED, reason=summary)
 
 
-def _code_and_land(
+@dataclass(frozen=True)
+class _Committed:
+    """A night whose commit stage settled without ending it: the coder's
+    status, the merge, and whether a commit was made."""
+
+    coder_status: coder.CodingStatus
+    merge: codebook.MergeResult
+    commit_made: bool
+
+
+def _code_and_commit(
     cfg: LegibilityConfig,
-    resolved_config_path: Path,
     seams: _NightSeams,
-    sample: sampling.SampleResult,
+    landing: landing_route.WriteLanding,
     to_code: Sequence[sampling.ScoredRecord],
     *,
     rendered: dict[tuple, str],
     target_date: date,
-    now: datetime | None,
-    pass_kind: PassKind,
     raise_alarm: _RaiseAlarm,
-) -> _NightEnd:
-    """The stages after sampling, in order: digest, code, merge, commit,
-    ledger, census. The first stage to end the night returns its end."""
+) -> _NightEnd | _Committed:
+    """The stages after sampling that need *landing*, in order: digest, code,
+    merge, commit. The first stage to end the night returns its end. The
+    codebook is read from and dumped into *landing*'s root, and lands through
+    it."""
     digests = _digest_stage(seams.digest_builder, to_code, rendered=rendered, raise_alarm=raise_alarm)
     if isinstance(digests, _NightEnd):
         return digests
-    cb = _load_codebook(cfg)
+    cb = _load_codebook(landing.root)
     invariant_slugs = invariants.read_slugs(cfg.project_root)
     run = _code_stage(cfg, seams.invoke, digests, cb, invariant_slugs, raise_alarm=raise_alarm)
     if isinstance(run, _NightEnd):
@@ -1539,10 +1588,27 @@ def _code_and_land(
     if isinstance(merge, _NightEnd):
         return merge
     commit_made = _commit_stage(
-        cfg, seams.committer, target_date, merge, run.status, raise_alarm=raise_alarm,
+        landing, target_date, merge, run.status, raise_alarm=raise_alarm,
     )
     if isinstance(commit_made, _NightEnd):
         return commit_made
+    return _Committed(coder_status=run.status, merge=merge, commit_made=commit_made)
+
+
+def _ledger_and_census(
+    cfg: LegibilityConfig,
+    resolved_config_path: Path,
+    seams: _NightSeams,
+    sample: sampling.SampleResult,
+    committed: _Committed,
+    *,
+    target_date: date,
+    now: datetime | None,
+    pass_kind: PassKind,
+) -> _NightEnd:
+    """The stages after the commit, run with no landing open: ledger, then
+    census. Neither ends the night."""
+    merge = committed.merge
     ledger = _ledger_coded_sessions(cfg, merge.merged_records, target_date, now)
     census = _census_stage(
         cfg, resolved_config_path, target_date,
@@ -1554,9 +1620,9 @@ def _code_and_land(
             exit_code=0, counters=_run_counters(sample), capped=False,
         ),
         reason='; '.join(filter(None, (_deletion_reason(merge), _ledger_reason(ledger)))) or None,
-        coder_status=run.status,
+        coder_status=committed.coder_status,
         applied=merge.counts.mutations,
-        commit_made=commit_made,
+        commit_made=committed.commit_made,
         census=census,
         ledger=ledger,
     )
@@ -1579,10 +1645,10 @@ def _digest_stage(
     return _NightEnd(outcome=trickle_state.RunOutcome.FAILED, reason=summary)
 
 
-def _load_codebook(cfg: LegibilityConfig) -> dict:
-    """*cfg*'s codebook, or an empty v2 document for a project onboarded
-    without one."""
-    codebook_path = layout.codebook_path(cfg.project_root)
+def _load_codebook(root: Path) -> dict:
+    """The codebook in the checkout *root*, or an empty v2 document for a
+    project onboarded without one."""
+    codebook_path = layout.codebook_path(root)
     try:
         return codebook.load(codebook_path)
     except FileNotFoundError:
@@ -1688,31 +1754,36 @@ def _merge_stage(
 
 
 def _commit_stage(
-    cfg: LegibilityConfig,
-    committer: Callable[..., unlanded.CommitResult],
+    landing: landing_route.WriteLanding,
     target_date: date,
     merge: codebook.MergeResult,
     coder_status: coder.CodingStatus,
     *,
     raise_alarm: _RaiseAlarm,
 ) -> bool | _NightEnd:
-    """Dump and commit a merge that changed the codebook; whether a commit
-    landed. A refused commit, the committer's raise included, fails the night
-    loud and never leaves its dump in the checkout
-    (scripts/legibility/unlanded.py)."""
+    """Dump into *landing*'s root and land a merge that changed the codebook;
+    whether it landed. A refused landing, the commit's raise included, fails
+    the night loud and never leaves its dump in the checkout: *landing* rolls
+    it back into the quarantine (scripts/legibility/unlanded.py)."""
     if merge.mutated:
-        codebook.dump(merge.codebook, layout.codebook_path(cfg.project_root))
-        if _git_status_changed(cfg.project_root, layout.CODEBOOK_RELPATH):
+        codebook.dump(merge.codebook, layout.codebook_path(landing.root))
+        if _git_status_changed(landing.root, layout.CODEBOOK_RELPATH):
             message = f'legibility: nightly trickle sightings for {target_date.isoformat()}'
-            refusal = _commit_refusal(committer, cfg.project_root, message)
+            refusal = _commit_refusal(landing, message)
             if refusal is None:
                 return True
-            rollback = unlanded.roll_back(
-                cfg.project_root, [layout.CODEBOOK_RELPATH],
-                project_id=cfg.project_id, label=f'trickle-{target_date.isoformat()}',
+            rollback = landing.roll_back([str(layout.CODEBOOK_RELPATH)])
+            summary, may_land = 'legibility trickle codebook commit failed', ''
+            if refusal.may_still_land:
+                summary = 'legibility trickle codebook landing unconfirmed: it may still land'
+                may_land = (
+                    '\n\nIts merge request may still land the codebook on main. Do not '
+                    're-apply the quarantine until that request settles.'
+                )
+            raise_alarm(
+                AlarmKind.COMMIT_FAILED, summary,
+                f'{refusal.text}\n\n{rollback.describe()}{may_land}',
             )
-            summary = 'legibility trickle codebook commit failed'
-            raise_alarm(AlarmKind.COMMIT_FAILED, summary, f'{refusal}\n\n{rollback.describe()}')
             return _NightEnd(
                 outcome=trickle_state.RunOutcome.FAILED, reason=summary,
                 coder_status=coder_status, applied=merge.counts.mutations, rollback=rollback,
@@ -1724,16 +1795,23 @@ def _commit_stage(
     return False
 
 
-def _commit_refusal(
-    committer: Callable[..., unlanded.CommitResult], repo: str, message: str,
-) -> str | None:
-    """``None`` once *committer* lands the codebook dump, else why it did not:
-    git's diagnostic, or the traceback of the committer's raise."""
+@dataclass(frozen=True)
+class _CommitRefusal:
+    """Why a codebook landing was not confirmed, and whether its merge
+    request may still land it (merge-queue route only)."""
+
+    text: str
+    may_still_land: bool = False
+
+
+def _commit_refusal(landing: landing_route.WriteLanding, message: str) -> _CommitRefusal | None:
+    """``None`` once *landing* lands the codebook dump, else why it did not:
+    the landing's diagnostic, or the traceback of its raise."""
     try:
-        result = committer(repo, [layout.CODEBOOK_RELPATH], message)
+        result = landing.commit([str(layout.CODEBOOK_RELPATH)], message)
     except Exception as exc:
-        return ''.join(traceback.format_exception(exc))
-    return None if result.ok else result.stderr
+        return _CommitRefusal(''.join(traceback.format_exception(exc)))
+    return None if result.ok else _CommitRefusal(result.stderr, result.may_still_land)
 
 
 def _ledger_reason(ledger: _LedgerWrite) -> str | None:

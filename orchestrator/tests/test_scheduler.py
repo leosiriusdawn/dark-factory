@@ -27,7 +27,6 @@ from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.config import (
     TIER_BASE,
     TIER_WIDTH,
-    FairnessConfig,
     ModuleConfig,
     OrchestratorConfig,
     apply_reload,
@@ -37,6 +36,7 @@ from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
 from orchestrator.module_charter import derive_modules
+from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -2940,15 +2940,15 @@ class TestDispatchCooldownGate:
         )
 
 
-class TestFairness:
-    """Scheduler anti-starvation (Mode-2 cross-module race) fairness.
+class TestParksAndTopSkips:
+    """Parks on the lock table, and the scored top's skip counter.
 
     The strict top candidate's consecutive-skip counter is incremented whenever
-    a lower-ranked task takes its slot (or when the full loop fails). Once the
-    counter reaches ``skip_threshold``, the scheduler installs a reservation
-    on each of the top candidate's normalized modules.  Reserved modules
-    refuse ``try_acquire`` from everyone except the owner until the owner
-    acquires or the lease expires.
+    a lower-ranked task takes its slot (or when the full loop fails), and is
+    cleared when it dispatches.  The counter installs nothing (task 12326):
+    parks come from pin reservations and reserve_now.  A parked module refuses
+    ``try_acquire`` from every task the park outranks until the owner
+    dispatches or the park is released.
     """
 
     # ---- ModuleLockTable park-level unit tests ----
@@ -2995,23 +2995,11 @@ class TestFairness:
         # Unrelated tasks can now acquire.
         assert lt.try_acquire('B', ['backend'])
 
-    # ---- Mode-2 integration: skip-count promotion ----
+    # ---- Scheduler integration: the top-skip counter and parks ----
 
-    @pytest.fixture
-    def fair_config(self) -> OrchestratorConfig:
-        """OrchestratorConfig tuned for quick fairness testing."""
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        config.fairness.skip_threshold = 3
-        return config
-
-    @pytest.fixture
-    def per_tier_config(self) -> OrchestratorConfig:
-        """OrchestratorConfig with per-tier thresholds; high parks on its first skip."""
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        config.fairness.skip_threshold = {
-            'critical': 0, 'high': 1, 'medium': 2, 'low': 4, 'polish': 9999,
-        }
-        return config
+    @staticmethod
+    def _config() -> OrchestratorConfig:
+        return OrchestratorConfig(max_per_module=1, lock_depth=2)
 
     @staticmethod
     def _broad_task():
@@ -3036,9 +3024,9 @@ class TestFairness:
         }
 
     @pytest.mark.asyncio
-    async def test_skip_count_increments_when_top_passed_over(self, fair_config):
+    async def test_skip_count_increments_when_top_passed_over(self):
         """A (broad, top) fails, B (narrow, lower) succeeds → A's skip_count = 1."""
-        scheduler = Scheduler(fair_config)
+        scheduler = Scheduler(self._config())
         scheduler.finish_startup()
         # Seed compiler/src lock so A can't acquire (eval/src free, but broad lock fails).
         scheduler.lock_table.try_acquire('seed', ['compiler/src'])
@@ -3056,9 +3044,9 @@ class TestFairness:
         assert scheduler._skip_count.get('A') == 1
 
     @pytest.mark.asyncio
-    async def test_skip_count_resets_on_successful_acquire(self, fair_config):
+    async def test_skip_count_resets_on_successful_acquire(self):
         """If the top candidate acquires, its skip counter is cleared."""
-        scheduler = Scheduler(fair_config)
+        scheduler = Scheduler(self._config())
         scheduler.finish_startup()
         scheduler._skip_count['A'] = 2
         a = self._broad_task()
@@ -3069,32 +3057,9 @@ class TestFairness:
         assert 'A' not in scheduler._skip_count
 
     @pytest.mark.asyncio
-    async def test_reservation_installed_after_threshold(self, fair_config):
-        """After skip_threshold consecutive skips, A's modules are parked."""
-        scheduler = Scheduler(fair_config)
-        scheduler.finish_startup()
-        scheduler.lock_table.try_acquire('seed', ['compiler/src'])
-        scheduler._dispatched.add('seed')
-
-        a = self._broad_task()
-        b = self._narrow_task('B', 'eval/src', priority='medium')
-        scheduler.get_tasks = AsyncMock(return_value=[a, b])
-
-        # Run skip_threshold ticks. Between ticks, free up 'eval/src' (via
-        # release of B) so there's a fresh acquire each time for B.
-        threshold = fair_config.fairness.skip_threshold
-        for _ in range(threshold):
-            result = await scheduler.acquire_next()
-            assert result is not None and result.task_id == 'B'
-            scheduler.release('B')
-
-        assert scheduler._skip_count['A'] == threshold
-        assert scheduler.lock_table.has_parks('A')
-
-    @pytest.mark.asyncio
-    async def test_reservation_blocks_lower_ranked_tasks(self, fair_config):
+    async def test_reservation_blocks_lower_ranked_tasks(self):
         """Once A's park is installed, B can no longer take A's modules."""
-        scheduler = Scheduler(fair_config)
+        scheduler = Scheduler(self._config())
         scheduler.finish_startup()
         # Manually install a park for A on compiler/src + eval/src.
         scheduler.lock_table.install_parks(
@@ -3108,9 +3073,9 @@ class TestFairness:
         assert scheduler.lock_table.try_acquire('C', ['other/src'])
 
     @pytest.mark.asyncio
-    async def test_owner_acquires_despite_own_park(self, fair_config):
+    async def test_owner_acquires_despite_own_park(self):
         """The park owner can still acquire its own reserved modules."""
-        scheduler = Scheduler(fair_config)
+        scheduler = Scheduler(self._config())
         scheduler.finish_startup()
         scheduler.lock_table.install_parks(
             'A', ['compiler/src', 'eval/src'], priority='medium'
@@ -3124,81 +3089,19 @@ class TestFairness:
         assert not scheduler.lock_table.has_parks('A')
 
     @pytest.mark.asyncio
-    async def test_mode2_broad_task_eventually_wins(self, fair_config):
-        """End-to-end Mode-2 regression guard.
-
-        Broad high-priority A is starved by narrow medium-priority B on
-        compiler/src.  After skip_threshold ticks, A's reservation parks
-        compiler/src; B can no longer grab it; the next tick frees the
-        seed lock on compiler/src and A runs.
-        """
-        scheduler = Scheduler(fair_config)
-        scheduler.finish_startup()
-
-        # Seed: block compiler/src with a long-running task.
-        scheduler.lock_table.try_acquire('seed', ['compiler/src'])
-        scheduler._dispatched.add('seed')
-
-        a = self._broad_task()
-        b = self._narrow_task('B', 'eval/src', priority='medium')
-        scheduler.get_tasks = AsyncMock(return_value=[a, b])
-
-        threshold = fair_config.fairness.skip_threshold
-        # skip_threshold ticks: B wins, A's skip counter climbs.
-        for _ in range(threshold):
-            result = await scheduler.acquire_next()
-            assert result is not None and result.task_id == 'B'
-            scheduler.release('B')
-
-        # A's reservation is now installed.
-        assert scheduler.lock_table.has_parks('A')
-
-        # Release the seed task. Now compiler/src is free, but B is blocked
-        # by A's park on it.
-        scheduler.release('seed')
-        scheduler._dispatched.discard('seed')
-
-        result = await scheduler.acquire_next()
-        assert result is not None and result.task_id == 'A'
-        # And A's park was cleaned up on successful acquire.
-        assert not scheduler.lock_table.has_parks('A')
-
-    # ---- skip-threshold / unconditional park tests ----
-
-    @pytest.mark.asyncio
-    async def test_parks_install_unconditionally_without_v2_flag(self, per_tier_config):
-        """Parks install after the per-tier threshold with no flag set.
-
-        Regression guard: no flag is needed.  High-tier threshold=1,
-        so one skip is enough.
-        """
-        scheduler = Scheduler(per_tier_config)
-        scheduler.finish_startup()
-
-        # Seed compiler/src so A (high priority) is forced to skip.
-        scheduler.lock_table.try_acquire('seed', ['compiler/src'])
-        scheduler._dispatched.add('seed')
-
-        a = self._broad_task()  # high priority
-        b = self._narrow_task('B', 'eval/src', priority='medium')
-        scheduler.get_tasks = AsyncMock(return_value=[a, b])
-
-        # One tick: high threshold=1, so A should park after this single skip.
-        result = await scheduler.acquire_next()
-        assert result is not None and result.task_id == 'B'
-
-        # Parks must be installed unconditionally — no flag required.
-        assert scheduler.lock_table.has_parks('A')
-
-    @pytest.mark.asyncio
-    async def test_eager_park_full_module_set(self, per_tier_config):
-        """Parks install on ALL of A's modules at once (eager, full coverage).
+    async def test_eager_park_full_module_set(self, schedulers: Schedulers, tmp_path):
+        """reserve_now parks ALL of A's modules at once (eager, full coverage).
 
         Even modules not currently held by another task are covered — this
         prevents racing lower-priority tasks from grabbing a free module
         while A waits for a blocked one.
         """
-        scheduler = Scheduler(per_tier_config)
+        config = OrchestratorConfig(max_per_module=1, lock_depth=2, project_root=tmp_path)
+        overrides = OverrideStore(tmp_path / 'o.db')
+        overrides.set_override(str(config.project_root), 'A', reserve_now=True)
+        scheduler = schedulers.own(Scheduler(
+            config, override_store=overrides, mcp_session=HermeticMcpSession(),
+        ))
         scheduler.finish_startup()
 
         # B holds compiler/src; C holds eval/src; tools/src is FREE.
@@ -3214,84 +3117,16 @@ class TestFairness:
             'dependencies': [],
             'metadata': {'files': ['compiler/src/main.py', 'eval/src/main.py', 'tools/src/main.py']},
         }
-        b = self._narrow_task('D', 'tools/src', priority='low')
-        scheduler.get_tasks = AsyncMock(return_value=[a, b])
+        d = self._narrow_task('D', 'tools/src', priority='low')
+        scheduler.get_tasks = AsyncMock(return_value=[a, d])
 
-        # One tick — A skips, park fires on all three modules.
-        await scheduler.acquire_next()
+        result = await scheduler.acquire_next()
 
-        # A's park covers all three modules.
-        assert scheduler.lock_table.has_parks('A')
+        assert result is None or result.task_id != 'D', 'D must not take the free tools/src'
+        assert scheduler.lock_table.snapshot_holders().get('tools/src') != 'D'
         # A's park covers tools/src too: a task holding nothing is refused on it by A.
         assert scheduler.lock_table.park_owners_blocking('E', ['tools/src']) == ['A']
         assert not scheduler.lock_table.try_acquire('E', ['tools/src'])
-
-    @pytest.mark.asyncio
-    async def test_cross_tier_preemption(self, per_tier_config):
-        """A high-tier skip-bump SHADOWS (not destroys) an overlapping low-tier park.
-
-        Setup: low-priority L is already parked on m1+m2 with skip_count=3.
-        A high-priority H wants m1 and is also forced to skip.  When H's
-        _bump_skip_and_maybe_park fires, it SHADOWS L's park on m1 (pushes H
-        on top, L stays buried); L's park on m2 remains active.
-
-        Expected events: reservation_installed (H on m1) + reservation_shadowed
-        (L shadowed on m1).  ZERO reservation_evicted events — the old destructive
-        eviction is no longer emitted on preemption.
-        """
-        config = per_tier_config
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
-        scheduler.finish_startup()
-
-        # Pre-install L's low-tier park on m1 + m2 and seed its skip_count.
-        scheduler.lock_table.install_parks('L', ['m1', 'm2'], priority='low')
-        scheduler._skip_count['L'] = 3
-
-        # Trigger H's skip-bump-and-park directly; high threshold=1 fires
-        # parking on the first call.
-        scheduler._bump_skip_and_maybe_park('H', ['m1'], tier='high')
-
-        # H is the active top on m1; L is SHADOWED on m1 (buried) but still
-        # has its park there (INV-5) AND is still active on m2.
-        assert scheduler.lock_table.has_parks('H')
-        assert scheduler.lock_table.has_parks('L'), 'L must be retained in the shadow stack'
-        # H's park on m1 blocks ALL other tasks (including shadowed L).
-        assert not scheduler.lock_table.try_acquire('X', ['m1'])   # stranger blocked
-        assert not scheduler.lock_table.try_acquire('L', ['m1'])   # shadowed L blocked (INV-2)
-        # L's park on m2 remains active: it blocks a parkless task, and H,
-        # which outranks it, passes it (task 7799, INV-8).
-        assert not scheduler.lock_table.try_acquire('Y', ['m2'])   # L's active park
-        assert scheduler.lock_table.park_owners_blocking('H', ['m2']) == []
-
-        # L's skip_count was NOT cleared by preemption.
-        assert scheduler._skip_count['L'] == 3
-
-        # Exactly one reservation_installed (for H) and ZERO reservation_evicted.
-        installed_events = [
-            e for e in event_store.events
-            if 'reservation_installed' in e[0]
-        ]
-        evicted_events = [
-            e for e in event_store.events
-            if 'reservation_evicted' in e[0]
-        ]
-        shadowed_events = [
-            e for e in event_store.events
-            if 'reservation_shadowed' in e[0]
-        ]
-        assert len(installed_events) == 1, f'Expected 1 installed event; got {installed_events}'
-        assert installed_events[0][1]['task_id'] == 'H'
-        assert len(evicted_events) == 0, (
-            f'reservation_evicted must NOT be emitted on shadow preemption; got {evicted_events}'
-        )
-        assert len(shadowed_events) == 1, f'Expected 1 shadowed event; got {shadowed_events}'
-        shadowed_payload = shadowed_events[0][1]
-        assert shadowed_payload['task_id'] == 'H'
-        assert shadowed_payload['data']['modules'] == ['m1']
-        assert shadowed_payload['data']['preempted_by'] == 'H'
-        assert shadowed_payload['data']['preempted_by_priority'] == 'high'
-        assert shadowed_payload['data']['victim'] == 'L'
 
     # ---- reservation_restored emission at all three pop sites (step-7) ----
 
@@ -4608,78 +4443,6 @@ class TestScoreFunction:
         """Age + CPM together never cross a tier boundary."""
         huge = scheduler._compute_score_legacy('low', age=10_000, transitive_count=10_000)
         assert huge < TIER_BASE['medium']
-
-
-class TestPerTierSkipThreshold:
-    """Fix 2: skip_threshold dict unlocks per-tier parking behaviour."""
-
-    def _config(self, thresholds: dict[str, int]) -> OrchestratorConfig:
-        config = OrchestratorConfig(max_per_module=1)
-        config.fairness.skip_threshold = thresholds
-        return config
-
-    def test_skip_threshold_for_lookup(self):
-        config = self._config({'critical': 1, 'high': 2, 'medium': 6,
-                               'low': 9999, 'polish': 9999})
-        assert config.fairness.skip_threshold_for('critical') == 1
-        assert config.fairness.skip_threshold_for('high') == 2
-        assert config.fairness.skip_threshold_for('medium') == 6
-        assert config.fairness.skip_threshold_for('low') == 9999
-
-    def test_skip_threshold_int_legacy(self):
-        """int skip_threshold still works — applies to every tier."""
-        config = OrchestratorConfig(max_per_module=1)
-        config.fairness.skip_threshold = 4
-        assert config.fairness.skip_threshold_for('critical') == 4
-        assert config.fairness.skip_threshold_for('polish') == 4
-
-    def test_critical_parks_after_one_skip(self):
-        """With threshold=1, a single skip is enough to install a park."""
-        config = self._config({'critical': 1, 'high': 2, 'medium': 6,
-                               'low': 9999, 'polish': 9999})
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
-        scheduler.finish_startup()
-        scheduler._bump_skip_and_maybe_park('A', ['mod'], tier='critical')
-        assert scheduler.lock_table.has_parks('A')
-
-    def test_low_never_parks_even_after_many_skips(self):
-        """With low=9999, parking is effectively disabled."""
-        config = self._config({'critical': 1, 'high': 2, 'medium': 6,
-                               'low': 9999, 'polish': 9999})
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-        for _ in range(50):
-            scheduler._bump_skip_and_maybe_park('A', ['mod'], tier='low')
-        assert not scheduler.lock_table.has_parks('A')
-
-    def test_task_skipped_rate_limit_for_inf_threshold(self):
-        """With threshold>=1000, task_skipped only emits at geometric counts."""
-        config = self._config({'critical': 1, 'high': 2, 'medium': 6,
-                               'low': 9999, 'polish': 9999})
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
-        scheduler.finish_startup()
-        for _ in range(150):
-            scheduler._bump_skip_and_maybe_park('A', ['mod'], tier='low')
-        skip_events = [e for e in event_store.events
-                       if e[0] == EventType.task_skipped.value]
-        # Only counts 1, 10, 100 should have emitted.
-        counts = [e[1]['data']['skip_count'] for e in skip_events]
-        assert counts == [1, 10, 100]
-
-    def test_task_skipped_no_rate_limit_for_finite_threshold(self):
-        """With finite threshold, every skip emits an event."""
-        config = self._config({'critical': 1, 'high': 2, 'medium': 6,
-                               'low': 9999, 'polish': 9999})
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
-        scheduler.finish_startup()
-        for _ in range(3):
-            scheduler._bump_skip_and_maybe_park('A', ['mod'], tier='medium')
-        skip_events = [e for e in event_store.events
-                       if e[0] == EventType.task_skipped.value]
-        assert len(skip_events) == 3
 
 
 class TestLegacyOrderingPreserved:
@@ -6196,41 +5959,12 @@ class TestGetStatusesPaging:
             assert session.requests[0]['ids'] == ids
 
 
-class TestFairnessConfigSchema:
-    """Schema assertions for FairnessConfig and the scheduler's fairness config."""
+class TestRetiredSchedulerSchema:
+    """Retired scheduler config fields stay gone; a retired event type stays defined.
 
-    def test_scheduler_v2_field_removed(self):
-        """scheduler_v2 must no longer exist on FairnessConfig.
-
-        Regression guard mirroring test_lease_fields_removed_from_fairness_config.
-        """
-        assert not hasattr(FairnessConfig(), 'scheduler_v2'), (
-            'scheduler_v2 field must be removed from FairnessConfig'
-        )
-
-    @pytest.mark.usefixtures("code_default_config")
-    def test_skip_threshold_is_per_tier_dict(self):
-        """Default skip_threshold is a per-tier dict."""
-        cfg = OrchestratorConfig()
-        assert cfg.fairness.skip_threshold == {
-            'critical': 0,
-            'high': 1,
-            'medium': 2,
-            'low': 4,
-            'polish': 9999,
-        }
-
-    def test_lease_fields_removed_from_fairness_config(self):
-        """lease_min_secs, lease_max_secs, lease_multiplier, lease_multiplier_for,
-        and median_window must no longer exist on FairnessConfig."""
-        fc = FairnessConfig()
-        assert not hasattr(fc, 'lease_min_secs'), 'lease_min_secs must be removed'
-        assert not hasattr(fc, 'lease_max_secs'), 'lease_max_secs must be removed'
-        assert not hasattr(fc, 'lease_multiplier'), 'lease_multiplier must be removed'
-        assert not hasattr(fc, 'lease_multiplier_for'), (
-            'lease_multiplier_for must be removed'
-        )
-        assert not hasattr(fc, 'median_window'), 'median_window must be removed'
+    reservation_evicted is no longer emitted but is kept so historical event
+    logs still parse.
+    """
 
     def test_tier_slot_caps_removed_from_orchestrator_config(self):
         """tier_slot_caps, tier_slot_cap_for, and tier_slot_limit must not exist

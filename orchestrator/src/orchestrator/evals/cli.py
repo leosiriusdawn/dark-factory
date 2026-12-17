@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -756,14 +757,21 @@ def _cell_window(running_from, running_before, served_model):
               help='Report only this cell shape (default: every phase shape).')
 @click.option('--candidate', default=None, help='Report only this candidate.')
 @_window_options
+@click.option('--price-sheet', 'price_sheet', type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help='The private eval price sheet the all-in section prices cells from (default: '
+                   '$ORCH_EVAL_PRICE_SHEET, else $XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml, '
+                   'else ~/.config/orchestrator/eval-price-sheet.yaml). Without one the plan basis is '
+                   'unavailable; config/eval-price-sheet.example.yaml shows its shape.')
 @click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
-def eval_shadow_report_cmd(config, shape, candidate, window, as_json):
+def eval_shadow_report_cmd(config, shape, candidate, window, price_sheet, as_json):
     """Report one project's shadow cells: every phase shape, or the one --shape names.
 
     A phase shape prints the C5 report: the headline against
     shadow_eval.control, arm against arm, block completeness, the lines
     against production, the architect and per-stratum sections, all settled
-    and the side-by-side judging. The steward shape prints the steward view
+    and the side-by-side judging; the implementer shape adds each candidate's
+    all-in cost per finished task against the control, on the plan and list
+    bases, right after the headline. The steward shape prints the steward view
     (paired cost and action agreement per L0). Exits 1 when a settled cell's
     result is missing, in either form, so a short table never reads as a
     complete measurement.
@@ -799,6 +807,9 @@ def eval_shadow_report_cmd(config, shape, candidate, window, as_json):
             report = asyncio.run(read_full_report(
                 db_path, project_id=project_id, shapes=shapes, candidate=candidate,
                 control=config.shadow_eval.control, n_min=n_min, window=window,
+                pricing=(
+                    _all_in_pricing(config, price_sheet) if ShadowShape.IMPLEMENTER in shapes else None
+                ),
             ))
             rendered = render_full_text(report)
     except RunsDbMissingError as e:
@@ -809,6 +820,25 @@ def eval_shadow_report_cmd(config, shape, candidate, window, as_json):
         click.echo(rendered, nl=False)
     if not report.complete:
         sys.exit(1)
+
+
+def _all_in_pricing(config, price_sheet):
+    """The price sheet at *price_sheet* (else its default location) and the config's purchase rules.
+
+    Read only for a report that includes the implementer shape, the one whose
+    all-in section uses it. A sheet that cannot be located or read is refused naming the file and
+    field, never read as missing.
+    """
+    from orchestrator.evals.price_sheet import PriceSheetError, load_price_sheet, price_sheet_path
+    from orchestrator.evals.shadow_all_in import AllInPricing
+    from orchestrator.evals.shadow_cell_pricing import PurchaseRules
+
+    try:
+        path = price_sheet if price_sheet is not None else price_sheet_path(os.environ)
+        sheet = load_price_sheet(path)
+    except PriceSheetError as e:
+        raise click.ClickException(str(e)) from e
+    return AllInPricing(sheet=sheet, rules=PurchaseRules.from_config(config), path=path)
 
 
 @eval_shadow.command('consequence-view')

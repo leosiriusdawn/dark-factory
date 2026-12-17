@@ -228,6 +228,10 @@ class LaunchRig:
         assert assignment is not None and assignment.task_id == task['id'], assignment
         return await self.run_slot(assignment)
 
+    def past_the_requeue_cooldown(self) -> None:
+        """Every requeue arms ``requeue_cooldown_secs`` before its task is offered again; step the clock past it."""
+        self.clock.now += self.scheduler.config.requeue_cooldown_secs + 1.0
+
 
 async def build_launch_rig(
     schedulers: Schedulers,
@@ -237,15 +241,18 @@ async def build_launch_rig(
     settle_poll_secs: float = 300.0,
     refusal_streak_pause: int = 5,
     git_ops: GitOps | None = None,
+    requeue_cap: int | None = None,
 ) -> LaunchRig:
     """A harness whose scheduler, git, events and escalations are real, on a fresh repository.
 
     With *git_ops*, the harness runs over that repository instead: a second
     rig on the same *tmp_path* and *git_ops* is a restart, with a fresh
     Scheduler over the same repository, event store and escalation queue.
+    *requeue_cap*, when given, overrides the config's code default.
     """
     if git_ops is None:
         git_ops = await make_repo(tmp_path / 'repo')
+    overrides: dict[str, Any] = {} if requeue_cap is None else {'requeue_cap': requeue_cap}
     config = rig_config(
         git_ops.project_root,
         early_start=EarlyStartConfig(
@@ -255,6 +262,7 @@ async def build_launch_rig(
         sandbox=SandboxConfig(enabled=False),
         transcript_archive=TranscriptArchiveConfig(enabled=False),
         git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+        **overrides,
     )
     with (
         patch('orchestrator.harness.McpLifecycle'),

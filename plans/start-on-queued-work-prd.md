@@ -459,6 +459,7 @@ by the task named, in the way that invariant requires, and noted on the schedule
 | "Waiting at merge entry" and its escalation | dropped (task T6): the task starts again and the escalation is closed at start-up |
 | Delivered checks at a tip | dropped (task T4): evaluated again |
 | Remembered base refusals; streak counts | dropped (tasks T4 and T5): the set is tried once more, the streak starts again; each open storm-escape escalation is closed at start-up (task 12881) |
+| Later-start unknowns in a row | dropped (task T7): the row starts again from zero |
 
 ## 6. Design choices (ruled by Leo)
 

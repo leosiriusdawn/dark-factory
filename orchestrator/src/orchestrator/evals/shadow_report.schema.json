@@ -1798,6 +1798,426 @@
         }
       }
     },
+    "all_in_ratio": {
+      "type": "object",
+      "description": "sum(candidate all-in) / sum(control all-in) over the shared tasks, with its percentile-bootstrap interval over tasks (paired_stats.py::RatioOfSums).",
+      "additionalProperties": false,
+      "required": [
+        "n",
+        "ratio",
+        "ci90_low",
+        "ci90_high",
+        "undefined_resamples"
+      ],
+      "properties": {
+        "n": {
+          "type": "integer",
+          "description": "Shared tasks.",
+          "minimum": 0
+        },
+        "ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The ratio; null when the control sums to zero."
+        },
+        "ci90_low": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lower 90% bound; null below two tasks."
+        },
+        "ci90_high": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Upper 90% bound; null below two tasks."
+        },
+        "undefined_resamples": {
+          "type": "integer",
+          "description": "Resamples dropped because the control summed to zero in them.",
+          "minimum": 0
+        }
+      }
+    },
+    "all_in_basis": {
+      "type": "object",
+      "description": "One all-in line's figures on one basis (shadow_all_in.py::BasisFigure).",
+      "additionalProperties": false,
+      "required": [
+        "basis",
+        "arm_usd_per_finished_task",
+        "control_usd_per_finished_task",
+        "arm_usd_imputed",
+        "control_usd_imputed",
+        "ratio",
+        "interval_below_one",
+        "unpriced",
+        "partial"
+      ],
+      "properties": {
+        "basis": {
+          "type": "string",
+          "description": "What the operator pays (plan) or list price (list).",
+          "enum": [
+            "plan",
+            "list"
+          ]
+        },
+        "arm_usd_per_finished_task": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The arm's all-in dollars per finished task; null when unpriced or with no task."
+        },
+        "control_usd_per_finished_task": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The control's all-in dollars per finished task over the same tasks; null on the control's own line."
+        },
+        "arm_usd_imputed": {
+          "type": "boolean",
+          "description": "The arm's dollars are list prices modelled onto credits."
+        },
+        "control_usd_imputed": {
+          "type": "boolean",
+          "description": "The control's dollars are list prices modelled onto credits."
+        },
+        "ratio": {
+          "description": "Candidate over control; null on the control's own line or when unpriced.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_ratio"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interval_below_one": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the whole 90% interval lies below 1; null without an interval."
+        },
+        "unpriced": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why this basis has no figure; null when priced."
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "A list basis read without a price sheet: model spend plus fallback, no verify or escalation term."
+        }
+      }
+    },
+    "all_in_landed_line": {
+      "type": "object",
+      "description": "Production's landed tests on the arm and the control over the line's tasks (landed_test_report.py::LandedTestLine).",
+      "additionalProperties": false,
+      "required": [
+        "candidate",
+        "tasks",
+        "arm",
+        "control",
+        "unmeasured_records",
+        "tag"
+      ],
+      "properties": {
+        "candidate": {
+          "type": "string",
+          "description": "The arm."
+        },
+        "tasks": {
+          "type": "array",
+          "description": "Tasks both measured.",
+          "items": {
+            "type": "string",
+            "description": "A task id."
+          }
+        },
+        "arm": {
+          "$ref": "#/$defs/landed_tests"
+        },
+        "control": {
+          "$ref": "#/$defs/landed_tests"
+        },
+        "unmeasured_records": {
+          "type": "integer",
+          "description": "The arm's unmeasured records.",
+          "minimum": 0
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The audit tag; null for none."
+        }
+      }
+    },
+    "all_in_line": {
+      "type": "object",
+      "description": "One arm's all-in cost per finished task (shadow_all_in.py::AllInLine); control is null on the control's own line.",
+      "additionalProperties": false,
+      "required": [
+        "arm",
+        "control",
+        "tasks",
+        "not_shared",
+        "unmeasured",
+        "plan",
+        "list",
+        "active_minutes",
+        "judging",
+        "judging_unreadable",
+        "landed",
+        "landed_unreadable"
+      ],
+      "properties": {
+        "arm": {
+          "$ref": "#/$defs/arm_key"
+        },
+        "control": {
+          "description": "The control arm; null on its own line.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/arm_key"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tasks": {
+          "type": "array",
+          "description": "The tasks the figures cover.",
+          "items": {
+            "type": "string",
+            "description": "A task id."
+          }
+        },
+        "not_shared": {
+          "type": "integer",
+          "description": "The arm's tasks with no decided scored cell on both sides.",
+          "minimum": 0
+        },
+        "unmeasured": {
+          "type": "array",
+          "description": "Cells whose pricing inputs were not recorded, left out of the figures.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        },
+        "plan": {
+          "$ref": "#/$defs/all_in_basis"
+        },
+        "list": {
+          "$ref": "#/$defs/all_in_basis"
+        },
+        "active_minutes": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Active minutes per finished task under the same fallback; null when any is unmeasured."
+        },
+        "judging": {
+          "description": "The blind side-by-side judging of the arm against the control; null for none.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/judging_report/properties/lines/items"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "judging_unreadable": {
+          "type": "array",
+          "description": "The line's cells whose stored judgement could not be read, left out of judging.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        },
+        "landed": {
+          "description": "Production's landed tests on the line's tasks; null for none.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_landed_line"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "landed_unreadable": {
+          "type": "array",
+          "description": "The line's cells whose stored landed-test record could not be read, left out of landed.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        }
+      }
+    },
+    "all_in_level_two_share": {
+      "type": "object",
+      "description": "The measured level-2 share of implementer-caused failures, with its window and method.",
+      "additionalProperties": false,
+      "required": [
+        "share",
+        "window_from",
+        "window_before",
+        "failed_runs",
+        "method"
+      ],
+      "properties": {
+        "share": {
+          "type": "number",
+          "description": "The share.",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "window_from": {
+          "type": "string",
+          "description": "First day of the measured window.",
+          "format": "date"
+        },
+        "window_before": {
+          "type": "string",
+          "description": "Day after the measured window.",
+          "format": "date"
+        },
+        "failed_runs": {
+          "type": "integer",
+          "description": "The population measured.",
+          "minimum": 1
+        },
+        "method": {
+          "type": "string",
+          "description": "How it was measured."
+        }
+      }
+    },
+    "all_in_price_sheet": {
+      "type": "object",
+      "description": "The price sheet the section used, or why none was read (price_sheet.py).",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "read",
+        "missing_reason",
+        "escalation_charge_usd",
+        "level_two_share",
+        "verify_usd_per_hour"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Where the sheet was looked for."
+        },
+        "read": {
+          "type": "boolean",
+          "description": "A sheet was read."
+        },
+        "missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why no sheet was read; null when one was."
+        },
+        "escalation_charge_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Charge per implementer-caused level-2 escalation; null without a sheet."
+        },
+        "level_two_share": {
+          "description": "The measured level-2 share; null without a sheet.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_level_two_share"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verify_usd_per_hour": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Price of one hour of merge verify; null without a sheet."
+        }
+      }
+    },
+    "all_in_report": {
+      "type": "object",
+      "description": "All-in cost per finished task, each candidate against the control (shadow_all_in.py::AllInReport, task 11779).",
+      "additionalProperties": false,
+      "required": [
+        "control",
+        "no_control",
+        "confidence",
+        "price_sheet",
+        "lines",
+        "control_lines"
+      ],
+      "properties": {
+        "control": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The control (shadow_eval.control); null for none."
+        },
+        "no_control": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why there are no lines; null when the control scored."
+        },
+        "confidence": {
+          "type": "number",
+          "description": "The ratio interval's confidence.",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "price_sheet": {
+          "$ref": "#/$defs/all_in_price_sheet"
+        },
+        "lines": {
+          "type": "array",
+          "description": "Each candidate arm against each control arm.",
+          "items": {
+            "$ref": "#/$defs/all_in_line"
+          }
+        },
+        "control_lines": {
+          "type": "array",
+          "description": "The control arm's own line.",
+          "items": {
+            "$ref": "#/$defs/all_in_line"
+          }
+        }
+      }
+    },
     "shadow_report": {
       "type": "object",
       "description": "`eval-shadow report --json`: the full multi-shape report (shadow_full_report.py).",
@@ -1810,7 +2230,8 @@
         "control",
         "window",
         "complete",
-        "shapes"
+        "shapes",
+        "all_in"
       ],
       "properties": {
         "kind": {
@@ -1859,6 +2280,17 @@
           "items": {
             "$ref": "#/$defs/shape_entry"
           }
+        },
+        "all_in": {
+          "description": "The implementer shape's all-in cost per finished task; null when that shape was not requested.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_report"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },

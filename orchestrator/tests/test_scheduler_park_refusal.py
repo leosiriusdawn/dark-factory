@@ -1,13 +1,13 @@
 """A candidate refused its locks by a peer's park is named in ``park_refused`` (task 6328).
 
-Only the scored scan's strict top earns skips and parks, so a non-top candidate
+Only the scored scan's strict top earns skips, so a non-top candidate
 refused by a same-tier (or weaker) park earns nothing while it waits.  The
 scheduler names that wait once it has lasted ``park_refused_emit_interval_secs``
 and then once per interval; pinning the waiting task is the operator lever.
 
-Every world keeps the waiting candidate NON-top: ``park_world`` parks the top's
-full footprint on its first skip, so an older refused critical task always
-outranks it.  Parks the tests rely on are installed directly.  Every module is
+Every world keeps the waiting candidate NON-top, the class under test: an
+older refused critical task always outranks it.  No skip installs a park
+(task 12326), so the parks the tests rely on are installed directly.  Every module is
 a single-segment ``.py`` file, so its lock key is its own name.  Holders take
 their locks through ``lock_table.try_acquire`` and appear in the task list as
 ``in-progress``.

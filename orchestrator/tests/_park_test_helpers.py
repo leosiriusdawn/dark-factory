@@ -1,4 +1,4 @@
-"""Shared scaffolding for the scheduler fairness-park tests (task 5308).
+"""Shared scaffolding for the scheduler park tests (task 5308).
 
 Lives in ``_park_test_helpers.py`` (not ``conftest.py``) to follow the
 ``_recording_event_store.py`` pattern: importable from any test file without
@@ -42,7 +42,7 @@ def park_world(
     state_snapshot_path: Path | None = None,
     **config_overrides: Any,
 ) -> ParkWorld:
-    """A started Scheduler whose top parks on its first skip.
+    """A started Scheduler.
 
     One holder per module, ``lock_depth=2`` and ``project_root=tmp_path``,
     with *config_overrides* applied on top.  Each id in *pinned* is pinned in
@@ -57,7 +57,6 @@ def park_world(
         'project_root': tmp_path,
         **config_overrides,
     })
-    config.fairness.skip_threshold = 1
     root = str(config.project_root)
     overrides = OverrideStore(tmp_path / 'o.db')
     for tid in pinned:

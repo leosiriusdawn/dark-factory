@@ -1607,8 +1607,8 @@ def test_a_failing_submit_never_breaks_the_release(schedulers: Schedulers):
 # `try_acquire` fails, on every tick, and `_provable_assembly_delay` rebuilds
 # the whole park map and re-medians every blocking holder's remaining time
 # each time it is called.  Nothing it reads is mutated inside the candidate
-# loop — `clear_parks_for` and `_bump_skip_and_maybe_park` are on the dispatch
-# path, which returns immediately, or run after the loop — so without a memo
+# loop — `clear_parks_for` is on the dispatch path, which returns immediately,
+# and `_bump_skip` runs after the loop and parks nothing — so without a memo
 # every candidate in a tick re-derives an identical answer.
 #
 # The memo is scoped to ONE scan rather than kept on the Scheduler, because

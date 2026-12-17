@@ -2192,7 +2192,7 @@ Each project has its own queue, so for the fleet:
 
 ### A task waiting on a peer's park (`park_refused`, task 6328)
 
-Only the scored scan's top candidate earns skips and fairness parks. A task
+Only the scored scan's top candidate earns skips. A task
 below it that is refused its locks by a same-tier (or lower-tier) park earns
 nothing and waits as long as that park's owner does, which can be days when
 the owner itself waits on a holder. The scheduler reports that wait as
@@ -2239,10 +2239,9 @@ The automatic backstop is the starvation watchdog's `lock_refused` gate (knobs
 task, but only while an auto-pin slot (`starvation_watchdog.auto_pin_max_concurrent`)
 is free.
 
-While the `fairness.skip_threshold` TRIAL block in
-`dark-factory-orchestrator.yaml` is in force (review: gate task 10128),
-skip-earned fairness parks are effectively off, but `reserve_now` still
-installs tier-ranked parks, and those can produce this event.
+No skip earns a park (task 12326, Leo's ruling on gate task 10128): tier-ranked
+parks now come only from `reserve_now`, including a main-health fix's
+`reserve_now` pin, and those can produce this event.
 
 ### Merging: the submit → poll protocol
 
@@ -2606,9 +2605,9 @@ Contrast the two categories above, and `stash_failed` (which *does* halt:
 `project_root` carries dirty tracked files that could not be parked — a
 shared hygiene fault that recurs identically for every subsequent task).
 `park_lock_contended` is the opposite and **never halts the queue**: a
-foreign git process held `project_root`'s `.git/index.lock` — dominantly a
-`git commit --only` holding it across its pre-commit hook (see CLAUDE.md
-§"Working in the main checkout"). `advance_main` stands off for up to
+foreign git process held `project_root`'s `.git/index.lock` — typically a
+red-main fix's `git commit --only`, or any other foreign git commit, holding it
+across its pre-commit hook (see CLAUDE.md §"Working in the main checkout"). `advance_main` stands off for up to
 `git.merge_park_lock_grace_seconds` (default 300s) and, if the lock is
 still held, gives up having modified **nothing** — no ref move, no tree
 write, no park, and the foreign lock left strictly alone.
@@ -2634,8 +2633,8 @@ whether real WIP is implicated:
 That clause is absent on the ordinary gate path, where the dirty snapshot
 has not been taken yet and no WIP is known to be at risk.
 
-A normal `git commit --only` whose pre-commit hook outlives the 300s
-grace produces exactly that: a blocked merge, **no** destructive advice,
+A foreign `git commit --only` (a red-main fix, say) whose pre-commit hook
+outlives the 300s grace produces exactly that: a blocked merge, **no** destructive advice,
 and **nothing for you to do** — it is retried on re-dispatch.
 
 The reason's last sentence comes from a holder check on the lock
@@ -2843,6 +2842,21 @@ A hand-stamped done goes through `set_task_status`, not
 done by hand or cancel it. A hold left `true` holds the task again if it is
 ever reopened and parked `merge-deferred`, and the sweep then never re-drives
 it.
+
+**Parking a carrier before you submit it.** A `/prd` decompose lands its PRD
+family through one carrier task, parked `merge-deferred` under
+`merge_carrier_hold` before any root task depends on it; this is the walk's one
+home. While the carrier is still `deferred` in the planning batch, give it a
+guard dependency on a task that stays `deferred` through the walk (a
+not-yet-committed task of the same batch works), so the scheduler cannot
+dispatch it in the moment it is `pending`. Then `commit_planning` the carrier
+alone to `pending`, and `set_task_status` it `pending` → `in-progress` →
+`merge-deferred` (all three edges are in
+`shared/src/shared/task_transitions.py::_UNION`, which `ActorClass.HUMAN`
+uses; `deferred` → `in-progress` is not). Set `metadata.merge_carrier_hold`
+to `true` with `update_task`, and remove the guard dependency. When the
+carrier's branch lands, the closer above marks it done, kind `merged`, at the
+landed commit, and `Scheduler.mark_done` resets the hold.
 
 **Holding a member during a hand-carry.** `merge-deferred` is no longer a
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
@@ -4344,6 +4358,9 @@ effect until a full restart):**
   start from the merge-verify budget; an edit that breaks an INV-16
   `lane-budgets-exceed-verify-timeouts` ordering is refused at load and at
   reload, naming both values
+- `env_overrides` and `role_env_overrides`, including each role's
+  `MCP_TIMEOUT`, which must stay 30 s inside `timeouts.startup_grace_secs` —
+  see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)
 
 **Always read the returned `applied` / `restart_required` dispositions**
 from the reload call — not just its top-level `reloaded` flag. A reload
@@ -4515,6 +4532,53 @@ the cold start pays a warm-lane reseed and up to a few minutes waiting on
 fused-memory to answer. For a pure tuning-knob
 change, reload buys you all of that for free — reserve a restart for
 red-tier changes.
+
+### The MCP connect limit (`MCP_TIMEOUT`)
+
+`MCP_TIMEOUT` is the Claude CLI's connect limit, in milliseconds, for the
+per-session stdio servers (`plan-tools`, `verdict-tools`). The CLI drops a
+server that misses it and never retries it in that process. Since task 14083
+the run's watchdog stops such a session and `TaskWorkflow._invoke` resumes it;
+the recovery is described in the [§10](#10-troubleshooting) row for absent
+`plan-tools` / `verdict-tools` tools.
+
+A start is pure CPU: about 2 s at loadavg ~100, and 4-26 s of CPU at loadavg
+217-264. Healthy connects run p50 2.2-3.2 s and p90 4-10 s (measured
+2026-12-15). The code default is 60000 ms
+(`orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS`).
+
+Two config routes set it, and both are restart tier:
+
+- `role_env_overrides.<role>.MCP_TIMEOUT` reaches any TaskWorkflow role,
+  keyed by its dispatch role name.
+- `env_overrides.MCP_TIMEOUT` reaches only the implementer and debugger
+  (`orchestrator/src/orchestrator/config.py::ENV_OVERRIDE_ROLES`), and NOT the
+  architect.
+
+A `role_env_overrides` entry wins over `env_overrides`. The steward and the
+deep reviewer read neither map and always run at the code default.
+
+The invariant (`mcp-connect-limit-below-startup-grace`): the code default,
+and every configured route (each `role_env_overrides` entry other than a
+retired role's, and `env_overrides` while the implementer or debugger still
+reads it), plus a 30 s margin must not exceed `timeouts.startup_grace_secs`.
+A config that breaks it is refused at load, naming each violating route
+(`code default`, `role_env_overrides['architect']`, ...) and both values. A
+`code default` violation is fixed only by raising the grace. `startup_grace_secs` is green tier, so a
+reload that lowers it under a live limit is refused as a hybrid-invariant
+error and rolled back.
+
+Why: in headless mode the CLI holds turn 1 until its pending servers connect
+or the limit passes, and the transcript then has zero assistant turns.
+`shared/src/shared/cli_invoke.py::run_cli_subprocess` kills such a run at the
+startup grace (`KillRegime.STARTUP_GRACE`). The CLI's timer has fired up to
+7.8 s late, and the first turn follows the wait by 3-15 s; the margin covers
+both.
+
+A long limit meets a second ceiling. The watchdog's startup MCP watch disarms
+after `shared/src/shared/cli_invoke.py::_MCP_CONNECT_WATCH_SECS` with no
+settling record, so a limit near or past that window is caught only after the
+session ends (event `path` `post_session`), not by the startup poll.
 
 ---
 
@@ -4696,8 +4760,7 @@ keys under `verify_env:` with no census entries and no noise.
 model fields — `cpu_governance.enabled` is an `OrchestratorConfig` field,
 while its siblings `cpu_governance.weights` / `agent_admit` /
 `DF_AGENT_CPU_GOVERN` / `fleet_load_detector` are read verbatim by
-`scripts/cpu-governed-exec.sh` and friends. Same for
-`fairness.skip_threshold` (model) vs `fairness.scheduler_v2` (reify).
+`scripts/cpu-governed-exec.sh` and friends.
 
 Its top-level `warm_lane_pool:` is the cautionary case: the census hints at
 `git.warm_lane_pool`, but that field is a **`bool`** and reify already sets
@@ -6544,9 +6607,13 @@ The dark-factory repo's own `project_root` checkout is **machine-operated**
 — the merge worker, the startup reconciler, and git hooks all act on it
 directly, not just interactive sessions. Treat it accordingly:
 
-- For a direct-to-main commit under contention, use
-  `git commit --only <path>` (not a bare `git commit`) so you don't sweep
-  up unrelated staged or dirty state from a concurrent process.
+- Docs reach main through the merge queue from a branch in a worktree, never
+  by a commit in this checkout; a direct commit to main is for a red-main fix
+  only. The rule's one home is CLAUDE.md §"Working in the main checkout"; the
+  rest of this section is what such a red-main fix needs.
+- A red-main fix commits with `git commit --only <path>` (not a bare
+  `git commit`), hooks running, so it does not sweep up unrelated staged or
+  dirty state from a concurrent process.
 - On main, `pre-commit` runs the merge gate's own checks for what the
   commit stages, plus the hook's own `root:type` unit for repo-root Python
   that no module owns (task 8531; `scripts/hook_module_checks.py` derives
@@ -6581,8 +6648,8 @@ directly, not just interactive sessions. Treat it accordingly:
     `plans/merge-pre-verify-screen-prd.md` §3, decision 4.
   - **Nothing above** — the hook prints `pre-commit: merge-gate checks
     skipped (no staged file maps to a module, a reader or the screen) in Ns`. A
-    commit like that needs no bumped timeout: reach for a plain gated
-    `git commit --only <paths>` first.
+    red-main fix like that needs no bumped timeout: a plain gated
+    `git commit --only <paths>` is enough.
 
   The hook prints each unit it runs and the elapsed time. A module type
   check can take minutes: the measurements are recorded at
@@ -6596,19 +6663,13 @@ directly, not just interactive sessions. Treat it accordingly:
   consumed by the merge worker's own advance path, so a stash you push can
   be popped out from under you by an unrelated process. Park work-in-progress
   as commits on a branch instead.
-- A pure docs-only commit landing under contention (index lock held by a
-  concurrent process) may use `--no-verify` — docs changes don't need the
-  code-quality hooks, and retrying past a lock contest is safe for a
-  no-code change. Reach for `--only` first regardless. A docs-only commit
-  pays for the screen (about 10 s warm) when it stages anything under
-  `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md` outside a
-  workspace package, root-level docs such as this file included. A
-  yaml or data file the reader map names also runs its `reader:` unit, up
-  to about a minute for `dark-factory-orchestrator.yaml`, so pass a
-  `300000` ms timeout for that commit. Other docs-only commits skip the
-  merge-gate checks. Either way, `--no-verify`
-  is a last resort for genuine index-lock contention, not a way to dodge
-  a slow hook.
+- There is no docs-only `--no-verify` licence: a docs change no longer
+  commits on main at all, it lands through the merge queue. A red-main fix
+  that stages docs pays the screen (about 10 s warm) when it stages anything
+  under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
+  outside a workspace package, and a yaml or data file the reader map names
+  also runs its `reader:` unit, up to about a minute for
+  `dark-factory-orchestrator.yaml`, so pass a `300000` ms timeout for it.
 
 ---
 
@@ -6752,9 +6813,9 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | A `recon_cycle_stalled` escalation appears on the reconciliation queue (port 8103, `task_id` `recon-<run8>`) | A reconciliation full cycle stopped advancing (no stage transition and no stage-CLI transcript write for longer than `reconciliation.cycle_progress_stall_threshold_seconds`) while `/alive` and `/health` stay green: a half-wedge. The detail names `project_id`, `run_id`, `stage`, `stage_run_id` and `last_progress_at` | First record whether the run is still in flight: from the checkout root, `curl -s --max-time 5 http://127.0.0.1:8002/health | python3 scripts/recon_busy_check.py` prints `busy` with one `recon_busy_cycle` line per run, or `idle`. Then read the journal (`journalctl --user -u fused-memory`) around `last_progress_at` for that `run_id`. A `cycle_progress_alarm: a check is still running` WARNING there means the alarm's own worker thread is blocked on transcript or queue I/O. No tool on this host shows the stuck coroutine's await chain: `py-spy dump --pid <pid>` shows thread stacks only, which helps when a worker thread is blocked, not when a coroutine awaits forever. Do not send SIGUSR1 for a stack dump: in fused-memory it starts a harness drain (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`), which changes the state you are diagnosing. Do not restart without a diagnosis: a restart destroys the in-flight cycle and the evidence. The alarm never resolves its own record; `/recon-escalation-watcher` closes it once the run has advanced or ended. See `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm` |
 | A `durable_write_dead_letter` escalation appears (`esc-durable-write-dead-letter-N`, agent_role `fused-memory/dead-letter-guard`) | A durably-queued memory write exhausted its attempts and was **permanently abandoned** — `add_episode`, `add_memory`'s Graphiti leg, or a derived `mem0_classify_and_add` fact. The caller was already told it succeeded: the record's `reported_to_caller=` line says exactly what it was told (`add_episode` returned `status='queued'`; `add_memory` returned `stores_queued` containing graphiti), or says plainly that no synchronous claim was made — an `add_memory_graphiti` death carrying that neutral line came from `replay_from_store`, the operation's second producer, which has no caller and mints no `write_op_id`, so there is nobody to warn. One record folds every death sharing `(project_id, operation, error class)` — deliberately keyed on the error CLASS, not its message, because the esc-3561-3 errors carried a different uuid per write — so `dedupe_count` is the VOLUME, not the record count: 28 lost writes page once | Read **`post_execute` first**; it decides the remedy and the two are opposites. `True` means the backend write LANDED and only the post-write callback kept failing (`durable_queue.py::POST_EXECUTE_DEAD_PREFIX`), so a blind replay **duplicates** it — check `backend_ops` joined on `write_op_id`, never on `backend_ops.operation`, which is the literal `'add_episode'` for both the add_episode and add_memory_graphiti paths, before acting. `False` means the write never landed: `replay_dead_letters` is the safe default once the cause is fixed, `delete_dead_letters` only when the item is known unrecoverable. The escalation is self-sufficient for triage by design — corroborating PULL surfaces exist but are not substitutes: `dead_by_operation` on `get_queue_stats` / `memory_service.py::MemoryService.get_status`, and `reconciliation/queue_health.py::summarize_graphiti_queue_health`'s aggregate `dead_count`, both read the LIVE `write_queue` table and go to zero once `delete_dead_letters` sweeps the rows (that sweep had already erased 26 of the 28 rows in esc-3561-3). `dead_by_operation` is also GROUP-scoped, so a `project_id`-scoped call covers that project's Graphiti group only: a dead `mem0_classify_and_add` for the same project appears under group `mem0_<project_id>` or in the unscoped call, and `{}` from the scoped probe does not contradict the alarm. Anyone holding a `write_op_id` can read the durable per-write record via `write_journal.py::WriteJournal.get_write_op` (`terminal_status`/`terminal_error`, task 3582) |
 | A reviewer verdict carried `note_dispositions` that were not applied: the info note is still pending after the review, or was later closed by the router or promoted instead of carrying the reviewer's class | One of four mechanisms. (i) The workflow rejected the entry: `orchestrator/src/orchestrator/escalation_router.py::reviewer_note_refusal` admits only a pending, router-owned info L0 of the reviewed task that is agent-filed, not mechanical, and not already held on a curator ticket, so an unknown id, another task's record, a non-info or eval-lane record, a harness or mechanical notice, or a router-disabled config is refused; a refusal logs the WARNING `info-l0-router: rejected the reviewer disposition` with the reason and emits `info_l0_dispositioned` with class `rejected_disposition`. (ii) `work` never closes a note, by design: it stamps the reviewer mark (triaged_by `reviewer-comprehensive/workflow`) and the exit router converts the note. (iii) The verdict was lost or errored, so nothing was applied: `TaskWorkflow._salvageable_verdict_payload` drops a malformed payload whole, and an ERROR verdict carries no dispositions (`orchestrator/src/orchestrator/review_payload.py::normalize_review`). (iv) Applying raised, which logs an exception and emits class `router-error` | Read the task's `info_l0_dispositioned` events (`class`, `reason`) and the journal WARNING to see which case applied. Nothing needs repairing, and a pending note must not be hand-closed: the exit finalizer, or the orphan reaper or startup amnesty, routes it, which is the designed backstop (`plans/info-l0-disposition-router-prd.md` boundary row 17). A `convert_to_task` L1 under `harness-info-l0-router` with reason `router_error` means the router already dismissed the note (`orchestrator/src/orchestrator/escalation_router.py::_promote` dismisses before it files the L1), so act on that L1, not the note. If the journal shows the ERROR `could not file its fallback L1`, the note is dismissed and its text survives only in that log line. A recurring (i) for the reviewer's own notes points at a briefing/eligibility mismatch; file it against `reviewer_notes` / `reviewer_note_refusal` |
-| A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
+| A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate (direct route), or the merge queue (queue route), refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
 | An orchestrator unit restarts every ~100 s | A startup step, or a crash site between steps, raises a process-killing fault on every start (a `BaseException` such as `SystemExit`, or a fatal step's refusal), so systemd's `Restart=` loops the unit. A non-fatal step that raises an ordinary `Exception` is reported on `orchestrator-startup-<step>` and skipped instead, and does not loop | `journalctl --user -u orchestrator-<name>.service` for the traceback. Then `sqlite3 <project_root>/data/orchestrator/runs.db "SELECT run_id, started_at, startup_completed_at, exit_reason FROM runs ORDER BY rowid DESC LIMIT 10"`: `startup_crash:<site>` names the step, or `before-first-step` / `after-<step>` for a crash between steps; `cancelled` is a SIGTERM; `startup_completed_at` is written the moment startup finishes (`orchestrator/src/orchestrator/run_store.py::RunStore.mark_startup_completed`), so a NULL `exit_reason` with it set is a start that came up: still live, returned cleanly, or killed later (SIGKILL included). Both NULL is a start still in startup, or one killed before it came up, unless the journal shows the WARNING `Failed to record startup completion for run <run_id>`: that start came up but its stamp failed (`orchestrator/src/orchestrator/harness.py::Harness._stamp_startup_completed`). `cat <project_root>/data/orchestrator/startup_failures.json` shows the current streak. After 3 consecutive crashes at one non-fatal step, the next start skips that step and files the born-at-L2 `orchestrator-startup-crash-loop` (`orchestrator/src/orchestrator/startup_steps.py::page_crash_loop`); a fatal step, or a crash outside any step, still runs and pages the same way. The `finish_startup` of a start that comes up clears the journal, so fix the cause before the next restart. A crash the process cannot record itself (SIGKILL, an import error) is the [§8](#8-fleet-redeploy--watchdog) watchdog's `orchestrator-crash-loop-<unit>` page instead |
-| An agent reports its `plan-tools` or `verdict-tools` tools absent, or a task blocks with "required MCP server(s) [...] never registered" | The Claude CLI dropped a per-invocation stdio server that missed `MCP_TIMEOUT` (30000 ms) or exited at startup, and it reports no MCP status of its own. The run's watchdog stops a session as soon as its own transcript lists a required server in a `deferred_tools_delta`'s `failedMcpServers` (kill regime `mcp_connect_failed`; an optional server such as `reify-debug` never triggers it); a session that ends without the server is caught afterwards from its transcript. Either way `TaskWorkflow._invoke` resumes the SAME session with a reconnect prompt, up to `orchestrator/src/orchestrator/session_mcp_registration.py::MCP_RECOVERY_MAX_ATTEMPTS` sessions, and once a resume registers the server it dismisses the agent's own pending `infra_issue` escalation that names it. A `.claude.json` showing `mcpServers: null` is expected and is NOT evidence: `--mcp-config` is a temp file | Read the task's `mcp_server_unregistered` events, one per session that lost a server. `attempt` counts sessions; `path` is `startup_poll` (the watchdog stopped it) or `post_session` (caught afterwards); `error_codes` gives the CLI's `errorCode` per server (`CONNECT_TIMEOUT` is a slow start, `CONNECTION_CLOSED` a server that crashed at startup, null when the transcript gave none); `resumed` says whether the workflow resumed that session. A run that failed with "required MCP server(s) [...] never registered" ends with a `resumed: false` event: the attempts ran out, the prompt builder declined the resume, or the backend cannot resume. Then read the CLI's own connect log at `~/.cache/claude-cli-nodejs/<cwd with / and . as ->/mcp-logs-<server>/<timestamp>.jsonl`, matching the session by each line's `sessionId` field: "connection timed out" is a slow start, `CONNECTION_CLOSED` is a server that crashed at startup. Go straight to the worktree's own subdirectory; never glob the whole cache dir, which holds ~19k entries |
+| An agent reports its `plan-tools` or `verdict-tools` tools absent, or a task blocks with "required MCP server(s) [...] never registered" | The Claude CLI dropped a per-invocation stdio server that missed `MCP_TIMEOUT` (60000 ms code default; see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)) or exited at startup, and it reports no MCP status of its own. The run's watchdog stops a session as soon as its own transcript lists a required server in a `deferred_tools_delta`'s `failedMcpServers` (kill regime `mcp_connect_failed`; an optional server such as `reify-debug` never triggers it); a session that ends without the server is caught afterwards from its transcript. Either way `TaskWorkflow._invoke` resumes the SAME session with a reconnect prompt, up to `orchestrator/src/orchestrator/session_mcp_registration.py::MCP_RECOVERY_MAX_ATTEMPTS` sessions, and once a resume registers the server it dismisses the agent's own pending `infra_issue` escalation that names it. A `.claude.json` showing `mcpServers: null` is expected and is NOT evidence: `--mcp-config` is a temp file | Read the task's `mcp_server_unregistered` events, one per session that lost a server. `attempt` counts sessions; `path` is `startup_poll` (the watchdog stopped it) or `post_session` (caught afterwards); `error_codes` gives the CLI's `errorCode` per server (`CONNECT_TIMEOUT` is a slow start, `CONNECTION_CLOSED` a server that crashed at startup, null when the transcript gave none); `resumed` says whether the workflow resumed that session. A run that failed with "required MCP server(s) [...] never registered" ends with a `resumed: false` event: the attempts ran out, the prompt builder declined the resume, or the backend cannot resume. Then read the CLI's own connect log at `~/.cache/claude-cli-nodejs/<cwd with / and . as ->/mcp-logs-<server>/<timestamp>.jsonl`, matching the session by each line's `sessionId` field: "connection timed out" is a slow start, `CONNECTION_CLOSED` is a server that crashed at startup. Go straight to the worktree's own subdirectory; never glob the whole cache dir, which holds ~19k entries |
 
 ---
 
@@ -8805,17 +8866,64 @@ half is exactly how the writer/reader divergence comes back.
 (`scripts/legibility/nightly.py::_commit_stage`) and the census's outputs
 (`scripts/legibility/census_run.py::persist`: the report `.md`, its `.json`
 record, the codebook, `census-state.json`, and the payloads file under
-`--dry-run-filing`) are committed into the target's main checkout by
-`scripts/legibility/unlanded.py::commit_only`, which never skips the hooks. A
-write does not land when the pre-commit hook refuses it, when a lock is still
-contended after `unlanded.py::COMMIT_ATTEMPTS` attempts, when git fails for
-any other reason, or, for the census only, when its `census.landing_gate`
-command does not pass (`scripts/legibility/landing_gate.py`).
+`--dry-run-filing`) land by one of two routes, picked once per run from the
+target's `legibility.yaml` `landing` field
+(`scripts/legibility/landing_route.py::open_write_landing`). Dark-factory is
+`merge_queue`; every other target is `direct` (the default) until task 7501
+decides theirs.
+
+- **`direct`.** The outputs are written in, and committed into, the target's
+  main checkout by `scripts/legibility/unlanded.py::commit_only`, which never
+  skips the hooks. A write does not land when the pre-commit hook refuses it,
+  when a lock is still contended after `unlanded.py::COMMIT_ATTEMPTS`
+  attempts, when git fails for any other reason, or, for the census only,
+  when its `census.landing_gate` command does not pass
+  (`scripts/legibility/landing_gate.py`).
+- **`merge_queue`.** The run reads its tracked legibility files from, and
+  writes its outputs into, a detached generation worktree of main's tip in a
+  scratch dir, and lands them as one merge request through
+  `scripts/legibility/queue_landing.py::land`
+  (`scripts/_merge_queue_landing.py::land_files`, deploy label
+  `legibility-<project_id>`, waiting up to
+  `queue_landing.py::LANDING_TIMEOUT_SECS`). The main checkout is never
+  written. A write does not land when the queue refuses the request or the
+  wait times out; the queue's reason is in the escalation detail. The
+  census's local landing gate is not run (its verdict is `merge-queue`): the
+  codebook yaml and the census json are outside
+  `narrow_merge_gate.docs_paths`, so the request is not docs-only and takes
+  the full merge gate in the normal lane, which runs the same tests.
+
+  A run first asks whether an earlier legibility landing of its project may
+  still land (`queue_landing.py::in_flight`, which tears down every deploy
+  branch that no longer can). If one may, the run writes nothing, and this is
+  benign: the trickle raises a `landing_in_flight` alarm and records the
+  night `failed`, so its date is retried like any failed night; the census
+  prints `census: SKIPPED for <project_id> -- <reason>` and exits 0, and the
+  next fire tries again. If the generation worktree cannot be made (main is
+  missing, or `git worktree add` failed), that is a fault
+  (`landing_route.py::SkipCause.NO_GENERATION_TREE`): the trickle raises a
+  `no_generation_tree` alarm and records the night `failed`; the census
+  escalates it as a failed precondition and exits 1.
+
+  A landing git confirms on main whose copy in the main checkout is not yet
+  synced is a landing on this route (the route never reads the main
+  checkout): it is journaled and treated as landed. A landing that timed out
+  or was interrupted, whose cancel the queue refused, keeps its deploy and
+  may still land: the escalation then says it may still land instead of
+  "NOT advanced", and its quarantine must not be re-applied until that
+  request settles (`merge_status` on the deploy branch named in the detail).
 
 Then `unlanded.py::roll_back` copies every written file into a fresh
 quarantine dir FIRST, and only then restores those paths to HEAD in the index
-and the worktree; a path HEAD does not track is deleted. If the copy cannot be
-made, the checkout is left untouched (dirty) instead. `census-state.json`
+and the worktree; a path HEAD does not track is deleted. On the direct route
+that is the main checkout, and if the copy cannot be made, the checkout is
+left untouched (dirty) instead. On the queue route the copies come from the
+generation worktree, which is removed once the roll-back completes, so the
+main checkout is never dirty. If the quarantine cannot be written there, or
+the restore fails, that worktree is KEPT
+(`scripts/legibility/queue_landing.py::roll_back`): detached, registered in
+the target repo's `git worktree list`, under a `legibility-generation-*`
+scratch dir, and the escalation names it. `census-state.json`
 rolls back with the rest, so `last_census_at` and the session watermark do not
 move, and the trigger fires again on its next evaluation. Three effects are
 not undone, or were never made:
@@ -8838,8 +8946,11 @@ not undone, or were never made:
 
 - `legibility census commit did not land (<project_id>): outputs rolled back, census-state NOT advanced`
 - `legibility census refused by its landing gate (<project_id>): outputs rolled back, census-state NOT advanced`
-- either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs still dirty in the checkout`
+- either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs left in <dir>`, where `<dir>` is the main checkout on the direct route and the kept generation worktree on the queue route (`unlanded.py::Rollback.left_in`)
+- `legibility census landing unconfirmed, its merge request may still land (<project_id>): outputs rolled back here, census-state may still advance on main` (queue route only)
 - `legibility trickle codebook commit failed`
+- `legibility trickle codebook landing unconfirmed: it may still land` (queue route only)
+- `legibility trickle did not run for <project_id>: it cannot land tonight` (queue route: the `landing_in_flight` alarm, its detail naming the in-flight deploy branches, or the `no_generation_tree` alarm, its detail naming why no generation worktree)
 
 The detail opens with git's diagnostic (the trickle's may be the committer's
 traceback instead), or with the gate command's verdict and its output tail. Next
@@ -8864,8 +8975,8 @@ what one holds, `find <dir> -type f`.
 **Recovering.**
 
 1. Fix why the write did not land first: the escalation names git's
-   diagnostic or the gate command, which you can re-run by hand in the
-   checkout.
+   diagnostic, the queue's refusal reason, or (direct route) the gate
+   command, which you can re-run by hand in the checkout.
 2. Diff before you copy, for each file:
    `git diff --no-index <project_root>/<path> <dir>/<path>`. Lines the copy
    would REMOVE (`-` lines) are content that landed after the refusal, such as
@@ -8881,8 +8992,12 @@ what one holds, `find <dir> -type f`.
    (`census_run.py::_ledger_census_codings`), so the next census re-mines any
    of them its window still covers, the same re-mine cost a failed ledger
    write has.
-4. Re-apply with a normal hooked commit, per
-   [§9](#9-working-in-the-main-checkout): copy the files to their repo paths,
+4. On the queue route, re-apply through the merge queue from a worktree, per
+   [§9](#9-working-in-the-main-checkout): add a worktree on a branch from
+   main's tip, copy the files to their repo paths there, commit them on the
+   branch, and land it with `/merge-queue`. The rest of this step is the
+   direct route's re-apply: a normal hooked commit in the target's checkout.
+   Copy the files to their repo paths,
    then `git -C <project_root> add -- <paths>` and
    `git -C <project_root> commit --only -m '<msg>' -- <paths>`. **Never
    `--no-verify`.** If the hook refuses again, the cause is not fixed: put the
@@ -8894,12 +9009,21 @@ what one holds, `find <dir> -type f`.
 **Cleaning up.** Once the content is on main, or you have decided to drop it,
 `rm -r <dir>`. Nothing else reads a quarantine dir, and nothing expires one.
 
-**Rollback INCOMPLETE.** The paths are still dirty in the main checkout, which
-blocks the target's redeploys and trips the dirty-tree guard
-([§10](#10-troubleshooting)), so fix this first. If a quarantine dir is named,
-confirm it holds every written file by comparing it with the checkout; if none
-is named, copy the files out yourself. Then restore those paths to HEAD as in
-step 4.
+**Rollback INCOMPLETE.** The escalation names `<dir>`, where the written
+outputs still are.
+
+- Direct route: `<dir>` is the main checkout. The paths are still dirty
+  there, which blocks the target's redeploys and trips the dirty-tree guard
+  ([§10](#10-troubleshooting)), so fix this first. If a quarantine dir is
+  named, confirm it holds every written file by comparing it with the
+  checkout; if none is named, copy the files out yourself. Then restore those
+  paths to HEAD as in step 4.
+- Queue route: the main checkout is clean and main's census-state did not
+  advance. `<dir>` is the kept generation worktree. Copy the outputs out of
+  it, into a quarantine dir or into a branch worktree to re-apply per step 4.
+  Then remove the tree with
+  `git -C <project_root> worktree remove --force <dir>` and `rm -r` its
+  `legibility-generation-*` parent. Nothing expires a kept tree.
 
 **Breaking a repeated-unlanded-census loop.** The signs: the same census
 escalation recurs on every FIRE night, each adding a `census-<date>-*` dir
@@ -9084,10 +9208,11 @@ not an oversight: the JSON is a **cited, read** artifact —
 `fused-memory/scripts/memory_eval_retrieval_probe.py`
 (`DEFAULT_CENSUS_PATH`) reads it from the repo, so a snapshot that is
 only regenerated on demand would be silently stale for whoever reads it
-next. Each drift night also costs **one full-gate merge**: the landing takes
-the normal lane unverified, so it pays the project's whole merge gate (no
-docs gate exists until task 5411 lands; `land_files` special-cases nothing,
-so the census inherits one through that module when it does). If the growth
+next. Each drift night also costs **one full-gate merge**: the request is
+submitted to the normal lane unverified, and the queue moves a request to the
+docs lane by itself only when every path it lands is on
+`narrow_merge_gate.docs_paths`; the census JSON is not, so the landing pays
+the project's whole merge gate. If the growth
 or the gate cost ever needs bounding, the `ARTIFACTS` array in the wrapper
 is the single place that decides which paths are landed — change it there,
 and update this paragraph.
@@ -9121,7 +9246,9 @@ advance main, which halts the whole queue (`wip_overlap`).
   `scripts/_merge_queue_landing.py::land_files` as one commit,
   `chore(census): nightly canonical/topic coverage census <UTC date>`, on a
   unique `task/deploy-memory-metadata-census-<UTC stamp>` branch, through
-  one **normal-lane**, unverified merge request. There is no carrier task:
+  one unverified merge request submitted to the normal lane (the queue lanes
+  a request itself, and the census JSON is not a docs path, so it stays
+  there). There is no carrier task:
   the deploy branch is both the request's task id and its branch.
 - The run **waits** for its landing to settle, confirmed by git, before it
   exits. The request is named on stderr as soon as the queue accepts it.

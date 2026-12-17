@@ -552,11 +552,12 @@ above and still be correctly rejected against it.
   consumes the stash stack as part of its own bookkeeping — a stash you
   push can be popped out from under you by an unrelated concurrent
   process. Park WIP as commits on a branch instead.
-- If you must commit directly to `main` under contention (rare — prefer
-  §1(b)'s worktree + merge-queue flow), use
-  `git commit --only <path> [<path> ...]`, never a bare `git commit`, so
-  you don't sweep up unrelated staged/dirty state some concurrent process
-  left behind.
+- A direct commit to `main` is for a red-main fix only; everything else,
+  docs included, lands through §1(b)'s worktree + merge-queue flow (the
+  rule's home is CLAUDE.md §"Working in the main checkout"). A red-main fix
+  commits with `git commit --only <path> [<path> ...]`, hooks running, never
+  a bare `git commit`, so it does not sweep up unrelated staged/dirty state
+  some concurrent process left behind.
 - **Merge via `/merge-queue`**, not raw `git merge --no-ff`, whenever the
   orchestrator might be running. `hooks/pre-merge-commit` actively blocks a
   direct merge commit on `main` outside the merge worker's own

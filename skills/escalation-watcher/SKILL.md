@@ -664,9 +664,9 @@ list only points at it.
   Authority: Leo. Record each as a `standing` with a `manual` release predicate (see "Investigate
   before you `record`"), so it renders in the **Standing / no action** footer. Recorded 2026-09-25.
 
-When Leo corrects a non-anomaly you raised, add a dated entry here. That is a docs-only commit, which
-the self-execute tier below allows direct to main; CLAUDE.md "Working in the main checkout" says when
-such a commit may land.
+When Leo corrects a non-anomaly you raised, add a dated entry here. That is a docs-only change,
+which the self-execute tier below allows: make it on a branch in your own worktree and land it
+through `/merge-queue` (CLAUDE.md "Working in the main checkout").
 
 ### Self-execute tier
 
@@ -735,7 +735,7 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     main, and the check fails only because later landed work reshaped the code it greps (a moved
     file, a renamed idiom, a refactor). Edit only the owner's sites: its `delivered_checks`, re-sent
     whole, and its sidecar on main when `on_main` is `declares` (plus the `.md` twin if that quotes
-    the old form), as a docs-only commit. Verify yourself before the resume: the new check passes at
+    the old form), as a docs-only change landed through `/merge-queue`. Verify yourself before the resume: the new check passes at
     `main`, the owner's other checks still pass, and the new form still states what the check meant.
     A capability missing from main is case 2 and still goes to Leo (Leo, 2026-10-30,
     solar_challenge esc-224-3 and its six twins: "Always fix this sort of check breakage").
@@ -799,7 +799,8 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     Name that task and commit in the amendment, and verify the capability yourself; any rewording
     of it would pass vacuously. Re-send the task's whole `delivered_checks` list with only the
     change, add a dated `delivered_checks_amendment` note, and edit the capability-manifest sidecar
-    to match (a dropped check becomes `kind: manual` with its reason), as a docs-only commit. Then
+    to match (a dropped check becomes `kind: manual` with its reason), as a docs-only change landed
+    through `/merge-queue`. Then
     `resume`. A check whose capability is missing from `main`, or any doubt about meaning, still
     goes to Leo (Leo, 2026-12-13, solar_challenge_platform esc-460-3, esc-1237-3, esc-1280-3 and
     esc-2678-3).
@@ -867,8 +868,7 @@ it, and the gate slug where one corresponds:
   children is not this class: it self-executes when the supersession carve-out below holds and its
   disposition map is complete.
 - Bypasses: no-verify, skipping the merge queue, force lease release, widening an allowlist past a
-  guard. **Except** direct-to-main docs-only commits, which are allowed; CLAUDE.md "Working in the
-  main checkout" says when one may land.
+  guard. A docs-only change landed through `/merge-queue` skips nothing, so it is not this class.
 - Behavioural config: concurrency, timeouts, thresholds, alarm retunes, merge breadth, scheduler.
 - A record whose `pin_declared_by` field is set, that is under a Leo HOLD, or that names Leo's
   other session or his personal backlog. The runner's `task-<id>-human-curator-gate` pin

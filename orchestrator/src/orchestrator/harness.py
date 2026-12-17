@@ -624,7 +624,7 @@ _AUTO_EVAL_FLIP_FAILED_NOTE = 'auto-eval redo cancelled: its deferred -> pending
 _AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE = 'auto-eval redo superseded by a newer redo'
 
 
-def _auto_eval_supersede_reason(new_task_id: str) -> dict[str, Any]:
+def _auto_eval_supersede_cancel_args(new_task_id: str) -> dict[str, Any]:
     """The cancel arguments naming the new redo as each prior redo's superseder; a
     non-decimal id cannot be a superseded_by entry, so it is recorded as moot instead."""
     if new_task_id.isdecimal():
@@ -1945,10 +1945,6 @@ class Harness:
         # dir path as a string. Kept separate from the adopted sidecar dict
         # (which flows into build_workflow) to keep the resume payload clean.
         self._recovered_session_config_dirs: dict[str, str] = {}
-        # Later starts that answered unknown in a row (task 12591): the bound
-        # the storm escape cannot give, as each claim ends that escape.
-        # See queued_work_later_start.py::UnknownStreaks.
-        self._later_start_unknowns = queued_work_later_start.UnknownStreaks()
         # session_resume_fallback streak (task γ storm escape, INV-4).
         # Incremented on each GENUINE eligible-but-FAILED resume reported to
         # note_resume_failed; reset to 0 by one that ADOPTED AND SURVIVED
@@ -9860,47 +9856,14 @@ class Harness:
         dispatch. The questions live in orchestrator/queued_work_later_start.py.
         """
         task_id = assignment.task_id
-        # Only a marked task is asked (queued_work_later_start.py::ask_later_start),
-        # so only a marked task has a row of unknowns: every re-cut that drops
-        # the mark ends its row below.
+        # The one mark gate (invariant 12): only a marked task is asked, so an
+        # unmarked dispatch reads no git here and has no row of unknowns.
         if not has_early_start_mark(coerce_task_metadata(assignment.task.get('metadata'))):
             return None
-        # A ruling still to execute (a restart resolution's or a human's)
-        # already discards the record, plan and session: the gate below
-        # executes or refuses it, so there is nothing left to ask. Not
-        # carries_recut_ruling: key presence stays true after any re-cut.
-        if recut_ruling.read_recut_ruling(assignment.task).state in (
-            recut_ruling.RecutState.PENDING, recut_ruling.RecutState.MALFORMED,
-        ):
-            self._later_start_unknowns.passed(task_id)
-            return None
-        verdict = await queued_work_later_start.ask_later_start(
-            task_id, marked=True, git_ops=self.git_ops, run=_run,
-            scheduler=self.scheduler, rows=self.event_store,
-        )
-        if isinstance(verdict, queued_work_later_start.Recut):
-            ruling = recut_ruling.built_on_dependency_ruling(task_id, verdict.edge.task, now=datetime.now(UTC))
-            failure = await recut_ruling.issue_ruling(
-                ruling, persist=functools.partial(self.scheduler.update_task, task_id),
-            )
-            if failure is None:
-                assignment.task = recut_ruling.with_ruling(assignment.task, ruling)
-                logger.warning(
-                    'Task %s: dependency %s it was built on will never land; re-cutting it fresh '
-                    'off main under ruling %s', task_id, verdict.edge.task, ruling.ruling_id,
-                )
-                self._later_start_unknowns.passed(task_id)
-                return None
-            verdict = queued_work_later_start.Requeue(
-                queued_work_later_start.LaterStartRequeue.UNKNOWN,
-                f'issuing the re-cut for dependency {verdict.edge.task} failed: {failure}',
-            )
+        verdict = await self._ask_later_start_and_issue_recut(assignment)
+        counted = self.scheduler.observe_later_start(task_id, verdict)
         if not isinstance(verdict, queued_work_later_start.Requeue):
-            self._later_start_unknowns.passed(task_id)
             return None
-        counted = verdict.reason is queued_work_later_start.LaterStartRequeue.UNKNOWN and self._later_start_unknowns.note(
-            task_id, self.config.early_start.requeue_streak_alert,
-        )
         logger.info(
             'Task %s not started: later start %s (%s)%s', task_id, verdict.reason.value, verdict.detail,
             '; unknown too many times in a row, so this requeue counts' if counted else '',
@@ -9920,6 +9883,44 @@ class Harness:
             counts_against_requeue_cap=counted,
             requeue_cause=queued_work_later_start.requeue_cause_of(verdict.reason, counted=counted),
         )
+
+    async def _ask_later_start_and_issue_recut(self, assignment) -> queued_work_later_start.LaterStartVerdict:
+        """The FINAL later-start verdict of a marked dispatch: a re-cut is already issued, or failed as unknown.
+
+        Not a pure query: on a Recut it issues the automatic ruling (persisted
+        through scheduler.update_task) and hands it on through
+        *assignment*'s task, so call it once per dispatch.
+        """
+        task_id = assignment.task_id
+        # A ruling still to execute (a restart resolution's or a human's)
+        # already discards the record, plan and session: the gate below
+        # executes or refuses it, so there is nothing left to ask, and the
+        # later start proceeds to that gate. Not carries_recut_ruling: key
+        # presence stays true after any re-cut.
+        if recut_ruling.read_recut_ruling(assignment.task).state in (
+            recut_ruling.RecutState.PENDING, recut_ruling.RecutState.MALFORMED,
+        ):
+            return queued_work_later_start.Proceed()
+        verdict = await queued_work_later_start.ask_later_start(
+            task_id, git_ops=self.git_ops, run=_run, scheduler=self.scheduler, rows=self.event_store,
+        )
+        if not isinstance(verdict, queued_work_later_start.Recut):
+            return verdict
+        ruling = recut_ruling.built_on_dependency_ruling(task_id, verdict.edge.task, now=datetime.now(UTC))
+        failure = await recut_ruling.issue_ruling(
+            ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+        )
+        if failure is not None:
+            return queued_work_later_start.Requeue(
+                queued_work_later_start.LaterStartRequeue.UNKNOWN,
+                f'issuing the re-cut for dependency {verdict.edge.task} failed: {failure}',
+            )
+        assignment.task = recut_ruling.with_ruling(assignment.task, ruling)
+        logger.warning(
+            'Task %s: dependency %s it was built on will never land; re-cutting it fresh '
+            'off main under ruling %s', task_id, verdict.edge.task, ruling.ruling_id,
+        )
+        return verdict
 
     async def _run_recut_ruling_gate(self, assignment) -> recut_ruling.RecutGateResult:
         """Execute or refuse a task's re-cut ruling before dispatch (task 3154).
@@ -11931,7 +11932,7 @@ class Harness:
         cancellable_redo_ids = await self._filter_cancellable_redos(
             prior_redo_ids,
         )
-        supersede_reason = _auto_eval_supersede_reason(str(new_task_id))
+        supersede_args = _auto_eval_supersede_cancel_args(str(new_task_id))
         for stale_id in cancellable_redo_ids:
             try:
                 await self.scheduler.dispatch_tool(
@@ -11940,7 +11941,7 @@ class Harness:
                         'project_root': str(self.config.project_root),
                         'id': stale_id,
                         'status': 'cancelled',
-                        **supersede_reason,
+                        **supersede_args,
                     },
                     timeout=15,
                 )

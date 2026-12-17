@@ -17,7 +17,7 @@ import string
 import sys
 import types
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -441,14 +441,19 @@ def _refuse_missing_parents(copies: Sequence[Copy], made: Path) -> None:
                                    'nothing published')
 
 
-def copy_plan(render: Render) -> tuple[Copy, ...]:
+def copy_plan(render: Render, into: Path | None = None) -> tuple[Copy, ...]:
     """Every copy publish makes, in the order it makes them, each refusal checked before any is made.
 
+    Each lands at its project_root-relative path under *into*, project_root itself when None.
     The program doc comes last, so a published doc that changed means every copy before it landed.
     """
     run, program = render.home.run, render.home.run.program
-    if not Path(program.project_root).is_dir():
+    project_root = Path(program.project_root)
+    if not project_root.is_dir():
         raise state.StateError(f'project_root {program.project_root} is not a directory; nothing published')
+    root = project_root if into is None else into
+    if not root.is_dir():
+        raise state.StateError(f'--into {root} is not a directory; nothing published')
     snapshot = state.snapshot_dir(program)
     copies = [
         *(Copy(run.home.render_state_dir / name, snapshot / name, 'the snapshot')
@@ -456,9 +461,15 @@ def copy_plan(render: Render) -> tuple[Copy, ...]:
         *(copy for stream in program.stream_ids for copy in _drafts(run, stream)),
         Copy(render.doc, state.published_doc(program), 'the program doc'),
     ]
+    copies = [replace(copy, destination=_rebased(copy.destination, project_root, root)) for copy in copies]
     _refuse_clashes(copies)
-    _refuse_missing_parents(copies, snapshot)
+    _refuse_missing_parents(copies, _rebased(snapshot, project_root, root))
     return tuple(copies)
+
+
+def _rebased(path: Path, project_root: Path, root: Path) -> Path:
+    """*path*, under *project_root*, at the same relative path under *root*."""
+    return root / path.relative_to(project_root)
 
 
 def _checkout_path(copy: Copy, root: Path) -> str:
@@ -483,12 +494,14 @@ def _publish(args: argparse.Namespace) -> Exit:
     render = _checked_render(args)
     if render is None:
         return Exit.REFUSED
-    copies = copy_plan(render)
     program = render.home.run.program
-    root = Path(program.project_root)
-    state.snapshot_dir(program).mkdir(exist_ok=True)
+    root = Path(program.project_root) if args.into is None else Path(args.into)
+    copies = copy_plan(render, root)
+    _rebased(state.snapshot_dir(program), Path(program.project_root), root).mkdir(exist_ok=True)
     _copy_all(copies, root)
-    print(f'published {len(copies)} paths into {root}; commit them with one git commit --only')
+    print(f'published {len(copies)} paths into {root}; land them as one docs change through the '
+          'merge queue (/merge-queue from that worktree on dark-factory; another project by its own '
+          'docs rule)')
     for copy in copies:
         print(_checkout_path(copy, root))
     print(f'store read {render.store.measured_at}')
@@ -756,7 +769,10 @@ def _parser() -> argparse.ArgumentParser:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--publish', action='store_true',
                        help='render, then copy the doc, its snapshot and every prds/<S>/ file '
-                            'into the checkout and list the paths for one commit')
+                            'into the checkout and list the paths for one docs landing')
+    parser.add_argument('--into', type=Path, metavar='PATH',
+                        help='with --publish, the checkout to publish into (on dark-factory the '
+                             "session's own worktree on a branch); default: the program's project_root")
     modes.add_argument('--roster', action='store_true',
                        help='print one line per stream, each unreleased held leaf and the gate')
     modes.add_argument('--sitting', type=int, metavar='WAVE',
@@ -774,6 +790,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode = _selected(args)
     if not mode.renders and (args.template is not None or args.allow_drop):
         parser.error('--template and --allow-drop go only with a render or --publish')
+    if args.into is not None and mode.flag != 'publish':
+        parser.error('--into goes only with --publish')
     try:
         return mode.body(args)
     except (state.StateError, OSError) as failed:

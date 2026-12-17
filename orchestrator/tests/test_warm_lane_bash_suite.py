@@ -203,6 +203,21 @@ SCRIPT_COVERAGE = {
 #: ported half, which still deducts its 8 root-guarded asserts, and the native
 #: floor is its measured count.  The decision is recorded in
 #: ``orchestrator/tests/warm-lane/README.md`` "Delta 10".
+#:
+#: Dark-factory task 14277 then ported reify task 8635's worktrees-dir env
+#: contract into ``warm-lane-gc.sh`` and ``warm-lane-gc-sweep.sh`` with its
+#: coverage — gc's A5 extra assert, A13 (reify's A11) and H7-H10, 37 asserts,
+#: and the sweep's Block E, 18 — so the floors moved 226 → 263 and 130 → 148.
+#: RE-MEASURED against the suites (``Results: 271 passed, 0 failed`` less
+#: S-discard3's 8 root-guarded asserts, and ``Results: 148 passed, 0
+#: failed``), not raised to absorb a red.  The new asserts carry no skip guard.
+#: NON-VACUOUS by construction: against the pre-port scripts the same files
+#: report ``248 passed, 23 failed`` and ``137 passed, 11 failed``.  Its review
+#: pass added gc's A14 and the sweep's A5, 3 asserts each, which pin that
+#: ``--help`` renders the retired names from the lib's array: the floors moved
+#: 263 → 266 and 148 → 151, re-measured as ``Results: 274 passed`` (less the
+#: same 8) and ``Results: 151 passed``.  Against the hand-typed ``--help`` lists
+#: each suite reported exactly 1 failure, the probe name assert.
 ASSERT_FLOORS = {
     'test_warm_lane_disk_guard.sh': 89,  # 79 + 10 (A10, task 5940)
     'test_warm_lane_degenerate_ref.sh': 95,  # 70 + 11 (K1-K6: the conventional-commit citation arm)
@@ -210,9 +225,11 @@ ASSERT_FLOORS = {
                                              # + 6 (M1-M3: merge arm from shared.merge_subject, task 6716)
                                              # + 5 (M4-M5: the lib refuses an empty merge arm, task 6716)
     'test_thin_warm_lane.sh': 74,  # 45 + 29 (A12 3, B3 2, B3b 6, Block F 18)
-    'test_warm_lane_gc.sh': 226,  # 234 measured − 8 (S-discard3, root-guarded)
+    'test_warm_lane_gc.sh': 266,  # 274 measured − 8 (S-discard3, root-guarded);
+                                  # incl. A5 extra, A13, A14, H7-H10 (40, task 14277)
     'test_warm_lane_gc_native.sh': 217,  # 215 moved from test_warm_lane_gc.sh + 2 (its own TRASH pair)
-    'test_warm_lane_gc_sweep.sh': 130,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
+    'test_warm_lane_gc_sweep.sh': 151,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
+                                        # + 18 (Block E) + 3 (A5) (task 14277)
     'test_warm_lane_audit.sh': 232,  # 235 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
     'test_warm_lane_sizing_lifecycle.sh': 65,
     'test_provision_warm_lane_fs.sh': 110,  # 115 measured − 5 (Block I, xfsprogs)
@@ -272,7 +289,7 @@ _HOSTILE_ENV_KEYS = ('GIT_DIR', 'GIT_WORK_TREE')
 #: A PREFIX rule, not a name list.  The relocated scripts read ~30 ``REIFY_*``
 #: override/seam variables (``REIFY_WARM_LANE_MOUNT``,
 #: ``REIFY_WARM_LANE_AUDIT_STATE_DIR``, ``REIFY_WARM_LANE_AUDIT_SAFETY``,
-#: ``REIFY_WARM_LANE_GC_PROTECT_GLOB``, ``REIFY_WARM_LANE_GC_MOUNT``,
+#: ``REIFY_WARM_LANE_GC_PROTECT_GLOB``, ``REIFY_WARM_LANE_WORKTREES``,
 #: ``REIFY_WARM_LANE_SUDO``, ``REIFY_WARM_LANE_ALLOW_MKFS``, …), and the reasoning
 #: that made ``REIFY_WARM_LANE_MOUNT`` hostile applies unchanged to every sibling:
 #: this host also develops reify, so an operator debugging warm lanes there may
@@ -405,7 +422,9 @@ def test_every_invocable_script_has_ported_coverage() -> None:
       relocated scripts) and therefore travels UNEXERCISED — the standing gap
       ``lib_portable.sh``'s ``allocate_free_port`` and ``portable_timeout``
       already carry, recorded in
-      ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566).
+      ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566);
+    * ``lib_warm_lane_worktrees.sh`` by ``test_warm_lane_gc.sh`` A13, A14 and
+      H7-H10, and by ``test_warm_lane_gc_sweep.sh`` A5 and Block E (task 14277).
     """
     invocable = {
         p.name for p in WARM_LANE_SCRIPT_DIR.glob('*.sh')

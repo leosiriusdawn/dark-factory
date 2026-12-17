@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import _landed_test_rig as landed_rig
+import _shadow_all_in_seed as all_in_seed
 import _shadow_full_report_seed as golden
 import jsonschema
 import pytest
@@ -61,7 +62,8 @@ from orchestrator.evals.cli import JudgeSeatsHook
 from orchestrator.evals.judge import PairwiseJudge
 from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured, landed_tests_path
 from orchestrator.evals.landed_test_report import build_landed_test_report
-from orchestrator.evals.shadow_arms import HEADLINE_TITLE
+from orchestrator.evals.shadow_all_in import ALL_IN_TITLE
+from orchestrator.evals.shadow_arms import ARM_PAIRS_TITLE, HEADLINE_TITLE
 from orchestrator.evals.shadow_cell_readings import UnsupportedShapeError
 from orchestrator.evals.shadow_judge_records import (
     JudgeName,
@@ -859,3 +861,100 @@ def test_the_judge_json_form_validates_against_the_schemas_judging_definition(pr
 
     assert result.exit_code == 0, result.output
     _validator('judging_report').validate(json.loads(result.stdout))
+
+
+def _all_in_config(tmp_path: Path, project: SeededProject) -> str:
+    """The all-in store (a control and two candidates on six tasks), with a config naming its control."""
+    all_in_seed.seed_all_in_store(project)
+    return str(write_config(
+        tmp_path, project.project_root, 3,
+        shadow_eval={'n_min': 3, 'candidates': [all_in_seed.CONTROL], 'control': all_in_seed.CONTROL},
+    ))
+
+
+def test_the_all_in_section_follows_the_headline_with_both_bases(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+    sheet = all_in_seed.write_sheet_file(tmp_path)
+
+    result = _report('--config', config, '--price-sheet', str(sheet))
+
+    assert result.exit_code == 0, result.output
+    text = result.stdout
+    assert text.index(HEADLINE_TITLE) < text.index(ALL_IN_TITLE) < text.index(ARM_PAIRS_TITLE)
+    assert f'price sheet: {sheet}' in text
+    row = all_in_seed.all_in_rows(text)[all_in_seed.DEEPSEEK]
+    for basis in ('plan', 'list'):
+        assert float(row[f'{basis} $/finished cand']) > 0
+        assert float(row[f'{basis} $/finished ctl']) > 0
+        ratio, interval = row[f'{basis} ratio [90% CI]'].split(' ', 1)
+        assert float(ratio) > 0 and interval.startswith('[') and interval.endswith(']')
+
+
+def test_without_a_sheet_the_list_basis_prints_and_the_plan_basis_is_unavailable(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+
+    result = _report('--config', config)
+
+    assert result.exit_code == 0, result.output
+    assert 'plan basis unavailable: no eval price sheet at /nonexistent/df-eval-price-sheet.yaml' in result.stdout
+    row = all_in_seed.all_in_rows(result.stdout)[all_in_seed.DEEPSEEK]
+    assert float(row['list $/finished cand']) > 0
+    assert row['plan $/finished cand'].startswith('unpriced: ')
+
+
+def test_the_price_sheet_variable_is_honoured_without_the_flag(project, tmp_path, monkeypatch):
+    config = _all_in_config(tmp_path, project)
+    sheet = all_in_seed.write_sheet_file(tmp_path)
+    monkeypatch.setenv('ORCH_EVAL_PRICE_SHEET', str(sheet))
+
+    result = _report('--config', config)
+
+    assert result.exit_code == 0, result.output
+    assert f'price sheet: {sheet}' in result.stdout
+
+
+def test_a_malformed_sheet_exits_non_zero_naming_the_file_and_field(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+    sheet = all_in_seed.write_sheet_file(tmp_path, verify_usd_per_hour=-1)
+
+    result = _report('--config', config, '--price-sheet', str(sheet))
+
+    assert result.exit_code != 0
+    assert str(sheet) in result.output and 'verify_usd_per_hour' in result.output
+    assert 'shadow-eval report' not in result.output
+
+
+def test_a_report_without_the_implementer_shape_never_reads_the_sheet(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+    sheet = all_in_seed.write_sheet_file(tmp_path, verify_usd_per_hour=-1)
+
+    result = _report('--config', config, '--shape', 'architect', '--price-sheet', str(sheet))
+
+    assert 'shadow-eval report' in result.output, result.output
+    assert 'verify_usd_per_hour' not in result.output
+    assert 'all-in cost per finished task' not in result.output
+
+
+def test_the_json_form_carries_the_all_in_object_and_validates(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+    sheet = all_in_seed.write_sheet_file(tmp_path)
+
+    result = _report('--config', config, '--price-sheet', str(sheet), '--json')
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    _validator().validate(payload)
+    all_in = payload['all_in']
+    assert all_in['control'] == all_in_seed.CONTROL
+    assert {line['arm']['candidate'] for line in all_in['lines']} == {all_in_seed.DEEPSEEK, all_in_seed.CODEX}
+
+
+def test_the_architect_shape_carries_no_all_in_section(project, tmp_path):
+    config = _all_in_config(tmp_path, project)
+
+    text = _report('--config', config, '--shape', 'architect')
+    as_json = _report('--config', config, '--shape', 'architect', '--json')
+
+    assert text.exit_code == 0, text.output
+    assert ALL_IN_TITLE not in text.stdout
+    assert json.loads(as_json.stdout)['all_in'] is None

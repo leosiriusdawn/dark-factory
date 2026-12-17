@@ -30,7 +30,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - fused-memory's primary and recon-report MCP servers now refuse a tool call naming an argument the tool does not declare, instead of silently dropping it: a structured `ToolError` with `code='unknown_argument'`, each unknown name with its `closest_declared` name (a spelling guess, so no ready-to-resubmit call is offered) and the `declared` list. Nothing runs, and the server logs one WARNING per refusal. The declared set is read live from the tool's schema; the guard lets the call through unchecked when there is no usable schema. Fixed the in-repo callers that relied on the drop: the dashboard's Unpin no longer clears the whole override row (it sent `fields`; now one `field` per call), and its pin-queue reorder sends `ordered_task_ids` (task 4867).
 - fused-memory's task-mention scan (`fused_memory/utils/canonical_labels.py::scan_content`) now refuses digits glued to a letter or underscore (`task 8c7e163fcf` and `reify:8c7e163` yield nothing, no longer Task 8 and reify:8), reads every number of a `tasks A, B and C` / `tasks A/B` list after the plural task word (not only the first), and, given a project registry, reads `Reify task N` and `in reify, task N` as `reify:N` instead of the local Task N. Write-time derived referents (`utils/referent_resolution.py::resolve_referents`) change accordingly; without a registry the project-name reading is off (task 10082).
 
+### Removed
+
+- The scheduler's skip-triggered automatic file reservation is retired (Leo's ruling on gate task 10128, 2026-12-01). It had been off for dark_factory since the 2026-11-15 trial (task 10127). **This is a behaviour change for every project that ran on the package defaults.** A project with no `fairness:` override used critical 0, high 1, medium 2, low 4 and installed skip-earned reservations. On this host that is every project other than dark_factory: autopilot-video, know-live, solar-challenge, pump-web-ui, reify, scoping-intake, solar-challenge-platform and stream-touch. Their orchestrators stop installing these reservations at their next restart. Parks already installed stay until their owners start or park GC clears them. Removed: `fairness.skip_threshold`, `FairnessConfig`, the `defaults.yaml` `fairness:` block and the `dark-factory-orchestrator.yaml` TRIAL block. A project yaml that still carries `fairness:` loads with the block ignored, and the unknown-key census (`orchestrator check-config`) reports it; delete the block. Kept: the top-skip counter (the starvation watchdog's dual gate and the dashboard's skip counts), pin reservations, `reserve_now` and main-health-fix parks, and `data.source: 'fairness'` on tier-ranked parks' `reservation_*` events. `task_skipped` is now emitted at skip counts 1, 10, 100, 1000 and 10000 for every tier, and its data no longer carries `threshold`. A released pin reservation no longer completes tier parks for its owner (task 12326).
+
 ### Added
+
+#### Holder tasks as a class, and a project can hold filings by path (task 11766)
+
+A holder is now any task whose metadata carries a registered marker, not only
+the follow-up holder. Before, a second holder built the same way (reify task
+10510, marker `old_core_holder`) had no protection: one `set_task_status` to
+`done` or `cancelled` released everything behind it. See
+`docs/task-authoring.md` §3.4.
+
+- New fused-memory config section `holders`, restart-only
+  (`fused_memory/config/holders.py::HoldersConfig`). `holders.markers` lists
+  the metadata keys, besides the built-in `followup_holder`, that make a task a
+  holder. The deployed `fused-memory/config/config.yaml` registers
+  `old_core_holder`.
+- Every registered holder gets the follow-up holder's refusals: `done`,
+  `cancelled` and `deferred` need `release_holder=True`, and `update_task` may
+  not strip the marker or `deferred_watch` nor set `trigger_met`. Any holder
+  other than the follow-up holder answers the new `holder_protected`
+  (`HolderProtectedError`, naming its `marker`) and journals the new event
+  type `holder_protected {holder_id, marker, attempted_status, protection,
+  held_count}`. Its release only lets the status through, with no promotion:
+  `done` or `cancelled` releases its dependents by the satisfied edge, and
+  `deferred` releases nothing.
+  The follow-up holder's `followup_holder_protected` is unchanged.
+- A machine actor's `update_task` dependencies replacement that drops an edge
+  onto an active registered holder is now refused on the edge alone, with no
+  `followup_hold` record needed (`followup_hold.py::edge_strip_refusal`). Any
+  holder other than the follow-up holder answers the new
+  `holder_edge_strip_refused`, with `error_type`
+  `HolderEdgeStripRefusedError` and its `marker`; the follow-up holder keeps
+  `followup_holder_edge_strip_refused`.
+- New config `holders.path_holds.<project_id>` = `{holder, paths_file,
+  release_key}` (`config/holders.py::PathHoldConfig`). A filing on either
+  creation path whose `metadata.files` names a path listed in the project's
+  tracked TOML `paths_file` (`files` array; a trailing slash names a
+  directory) is created depending on `holder`, unless its metadata carries a
+  truthy `release_key`. The rule is independent of the follow-up hold rule:
+  every priority, `prd_path` and planning-mode births are held. It writes no
+  record. A list that cannot be read, or a holder that is missing or carries
+  no registered marker, fails any filing that names files with the new
+  `path_hold_unavailable` (`PathHoldUnavailableError`) and creates no task
+  (`fused_memory/middleware/path_hold.py`). No project enables a path hold
+  yet.
 
 #### A merge phase stranded before enqueue is recovered (task 4589)
 

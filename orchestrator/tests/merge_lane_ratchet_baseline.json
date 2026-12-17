@@ -109,7 +109,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1595, "function_local_imports": 4, "lines": 17912, "prose_lines": 9930, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1595, "function_local_imports": 4, "lines": 17927, "prose_lines": 9936, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 870, "prose_lines": 361, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 237, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/batch_rule.py": {"cognitive": 36, "function_local_imports": 0, "lines": 416, "prose_lines": 52, "reexport_names": 0},
@@ -127,7 +127,7 @@
     "orchestrator/src/orchestrator/merge_lane/dispatch_ports.py": {"cognitive": 0, "function_local_imports": 0, "lines": 236, "prose_lines": 35, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/disposition.py": {"cognitive": 56, "function_local_imports": 0, "lines": 726, "prose_lines": 442, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/docs_landing.py": {"cognitive": 27, "function_local_imports": 0, "lines": 227, "prose_lines": 36, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/drift.py": {"cognitive": 73, "function_local_imports": 0, "lines": 626, "prose_lines": 105, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/drift.py": {"cognitive": 73, "function_local_imports": 0, "lines": 654, "prose_lines": 112, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/drift_state.py": {"cognitive": 29, "function_local_imports": 0, "lines": 266, "prose_lines": 28, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py": {"cognitive": 35, "function_local_imports": 0, "lines": 298, "prose_lines": 52, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/gate_reaper_watch.py": {"cognitive": 12, "function_local_imports": 0, "lines": 179, "prose_lines": 28, "reexport_names": 0},
@@ -184,7 +184,7 @@
     "orchestrator/src/orchestrator/recover_main.py": {"cognitive": 3, "function_local_imports": 0, "lines": 79, "prose_lines": 25, "reexport_names": 0},
     "orchestrator/src/orchestrator/warm_lane_pool.py": {"cognitive": 74, "function_local_imports": 0, "lines": 940, "prose_lines": 496, "reexport_names": 0},
     "orchestrator/tests/_merge_queue_harness.py": {"cognitive": 12, "function_local_imports": 0, "lines": 149, "prose_lines": 55, "reexport_names": 0},
-    "orchestrator/tests/conftest.py": {"cognitive": 58, "function_local_imports": 10, "lines": 1430, "prose_lines": 791, "reexport_names": 2}
+    "orchestrator/tests/conftest.py": {"cognitive": 58, "function_local_imports": 10, "lines": 1433, "prose_lines": 792, "reexport_names": 2}
   },
   "functions": {
     "orchestrator/src/orchestrator/git_ops.py::BranchResetError::__init__": 6,
@@ -438,6 +438,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::restack_trial": 2,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::restore_pre_stack_tip": 1,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::screen_lane": 1,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::skip_worktree_cleared": 0,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::stack_base_read": 0,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::stack_train_branches": 8,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::task_verify_lease": 1,
@@ -854,6 +855,7 @@
     "orchestrator/src/orchestrator/merge_lane/drift.py::_DriftLegRunner::__init__": 0,
     "orchestrator/src/orchestrator/merge_lane/drift.py::_DriftLegRunner::health": 0,
     "orchestrator/src/orchestrator/merge_lane/drift.py::_DriftLegRunner::run_merge_verify": 0,
+    "orchestrator/src/orchestrator/merge_lane/drift.py::_SampleRun::archive_root": 0,
     "orchestrator/src/orchestrator/merge_lane/drift.py::_SampleRun::host": 1,
     "orchestrator/src/orchestrator/merge_lane/drift.py::_SampleRun::of": 0,
     "orchestrator/src/orchestrator/merge_lane/drift.py::_accepted_first_leg": 0,
@@ -2505,6 +2507,7 @@
     "orchestrator/tests/test_cold_fallback_sites.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_concurrent_verify_boundary.py": {"patch_targets": [], "private_reads": 17},
     "orchestrator/tests/test_config_disjoint_skip_reload.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_config_mcp_connect_limit.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_config_merge_verify_progress.py": {"patch_targets": [], "private_reads": 5},
     "orchestrator/tests/test_config_reload_integration_gate.py": {"patch_targets": [], "private_reads": 6},
     "orchestrator/tests/test_convert_to_blocked.py": {"patch_targets": ["gates._check_plan_files_touched_in_branch", "gates._run", "gates.resolve_already_landed_branch", "intake.register_and_enqueue_merge_request", "worker._emit_merge_attempt"], "private_reads": 33},
@@ -2589,6 +2592,7 @@
     "orchestrator/tests/test_lane_lifecycle_integration.py": {"patch_targets": [], "private_reads": 13},
     "orchestrator/tests/test_lane_lock_leak_guard.py": {"patch_targets": [], "private_reads": 30},
     "orchestrator/tests/test_lane_record_divergence.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_lane_skip_worktree.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_lane_state_lib.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_laptop_warm_verify_boundary.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_locked_dangling_worktree_entry.py": {"patch_targets": [], "private_reads": 0},

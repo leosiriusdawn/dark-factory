@@ -665,8 +665,8 @@ class ModuleLockTable:
         at ANY stack level.  Sorted.
 
         For a tier *priority*, or none, an entry at ANY rank counts as owned —
-        a buried entry and a pin entry included — because fairness completion
-        fills coverage gaps and never re-ranks.  For a :class:`PinOrder`, a
+        a buried entry and a pin entry included: a tier remainder never
+        re-ranks a key the owner already parks.  For a :class:`PinOrder`, a
         key counts as owned only at that pin rank or better (task 6040): the
         owner's own fairness entry does not cover its pin reservation, which
         :meth:`install_parks` then stacks above it.

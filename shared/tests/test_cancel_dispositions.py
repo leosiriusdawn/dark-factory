@@ -1640,14 +1640,39 @@ def test_reason_records_round_trip_through_their_json_form(record):
     assert parse_reason_record(wire) == record
 
 
-def test_stamp_reason_carries_the_stamp():
-    record = stamp_reason(CancelReason(kind=CancelReasonKind.MOOT), **_REASON_STAMP)
+@pytest.mark.parametrize(
+    'reason',
+    [
+        pytest.param(
+            CancelReason(kind=CancelReasonKind.FOLDED_INTO, target=9, note='r'), id='folded_into',
+        ),
+        pytest.param(CancelReason(kind=CancelReasonKind.SUPERSEDED_BY), id='superseded_by'),
+        pytest.param(
+            CancelReason(kind=CancelReasonKind.LEGACY, legacy_keys=('x_cancel_reason',)),
+            id='legacy',
+        ),
+    ],
+)
+def test_stamp_reason_carries_the_reason_and_the_stamp(reason: CancelReason):
+    record = stamp_reason(reason, **_REASON_STAMP)
 
-    assert (record.kind, record.stamped_at, record.stamped_by) == (
-        CancelReasonKind.MOOT,
-        NOW,
-        'claude-x',
-    )
+    assert CancelReason.model_validate(
+        record.model_dump(exclude={'stamped_at', 'stamped_by'})
+    ) == reason
+    assert (record.stamped_at, record.stamped_by) == (NOW, 'claude-x')
+
+
+def test_restamping_a_record_keeps_its_reason_and_takes_the_new_stamp():
+    """A record is a CancelReason too, so stamp_reason accepts one: the new stamp wins."""
+    reason = CancelReason(kind=CancelReasonKind.FOLDED_INTO, target=9, note='r')
+    earlier = stamp_reason(reason, stamped_at=datetime(2026, 1, 1, tzinfo=UTC), stamped_by='old')
+
+    record = stamp_reason(earlier, **_REASON_STAMP)
+
+    assert CancelReason.model_validate(
+        record.model_dump(exclude={'stamped_at', 'stamped_by'})
+    ) == reason
+    assert (record.stamped_at, record.stamped_by) == (NOW, 'claude-x')
 
 
 def test_legacy_reason_points_at_the_legacy_keys():

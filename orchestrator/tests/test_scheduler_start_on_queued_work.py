@@ -932,11 +932,10 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
 
 
 class TestAStartRefusedByItsPlanIsNotLockContention:
-    """An escaped N beside sealed S is refused STORM_ESCAPE by its plan; one passed-over tick would park it."""
+    """An escaped N beside sealed S is refused STORM_ESCAPE by its plan, which is not a top-skip."""
 
     def _rig(self, schedulers: Schedulers, tmp_path, monkeypatch, **kwargs) -> Rig:
         rig = build_rig(schedulers, tmp_path, monkeypatch, **kwargs)
-        rig.scheduler.config.fairness.skip_threshold = 1
         rig.scheduler.config.early_start.requeue_streak_alert = 3
         return rig
 
@@ -958,13 +957,10 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
             event for event in rig.store.fetch_events_by_type(EventType.task_skipped)
             if event['task_id'] == 'N'
         ]
-        parked = Blocker('f.py', 'N', PARKED) in rig.scheduler.lock_table.blockers('L', ['f.py'])
-        contended = refused_by == 'locks'
-        assert bool(skipped) is contended
-        assert parked is contended
+        assert bool(skipped) is (refused_by == 'locks')
 
     @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
-    async def test_the_scored_scan_neither_skips_nor_parks_a_plan_refusal(
+    async def test_the_scored_scan_never_skips_a_plan_refusal(
         self, schedulers: Schedulers, tmp_path, monkeypatch, refused_by,
     ):
         rig = self._rig(schedulers, tmp_path, monkeypatch)
@@ -975,7 +971,7 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         self._assert_n_bumped_only_if_contended(rig, refused_by)
 
     @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
-    async def test_a_lower_ranked_winner_neither_skips_nor_parks_a_plan_refused_top(
+    async def test_a_lower_ranked_winner_never_skips_a_plan_refused_top(
         self, schedulers: Schedulers, tmp_path, monkeypatch, refused_by,
     ):
         rig = self._rig(schedulers, tmp_path, monkeypatch)

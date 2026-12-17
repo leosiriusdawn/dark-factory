@@ -69,6 +69,12 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 )
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.mcp_connect_limit import (
+    MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
+    MCP_TIMEOUT_ENV_VAR,
+    parse_mcp_connect_limit_ms,
+    require_mcp_connect_limits_below_startup_grace,
+)
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
@@ -692,77 +698,6 @@ class ReviewConfig(BaseModel):
     )
 
 
-_DEFAULT_SKIP_THRESHOLD: dict[str, int] = {
-    'critical': 0,
-    'high': 1,
-    'medium': 2,
-    'low': 4,
-    'polish': 9999,
-}
-
-
-class FairnessConfig(BaseModel):
-    """Scheduler fairness / anti-starvation configuration.
-
-    When a broad-footprint task keeps losing the greedy lock race to narrow
-    tasks, the scheduler increments a per-task skip counter.  Once the counter
-    reaches ``skip_threshold`` for the task's tier, the scheduler installs a
-    reservation ("park") on every module the starved task wants.  Parks use
-    eager, full-module-set coverage: every module the starved task needs is
-    reserved at once, including modules that are currently free, to prevent
-    lower-priority tasks from grabbing them while the owner waits.
-
-    Parks are coupled to the owner's live state via owner-state GC: they
-    evaporate the moment the owner completes, is cancelled, or has its
-    dependencies un-satisfied — no wall-clock lease needed.  Cross-tier
-    preemption ensures a parked high-priority task is not blocked indefinitely
-    by a flood of lower-priority tasks.
-    """
-
-    skip_threshold: int | dict[str, int] = Field(
-        default_factory=lambda: dict(_DEFAULT_SKIP_THRESHOLD),
-        description=(
-            'Consecutive top-candidate skips before installing a reservation.  '
-            'Accepts either an int (applies to every tier) or a '
-            'dict[tier -> int] for per-tier thresholds.  Thresholds >= 1000 '
-            'effectively disable parking for that tier and auto-enable '
-            'rate-limited task_skipped emission.'
-        ),
-    )
-
-    @field_validator('skip_threshold', mode='before')
-    @classmethod
-    def _validate_skip_threshold(cls, v: Any) -> Any:
-        if v is None:
-            return dict(_DEFAULT_SKIP_THRESHOLD)
-        if isinstance(v, int):
-            return v
-        if isinstance(v, dict):
-            bad_keys = set(v) - set(PRIORITY_RANK)
-            if bad_keys:
-                raise ValueError(
-                    f'fairness.skip_threshold has unknown priority tier(s): '
-                    f'{sorted(bad_keys)}.  Known tiers: {list(PRIORITY_RANK)}.'
-                )
-            return {k: int(val) for k, val in v.items()}
-        raise ValueError(
-            f'fairness.skip_threshold must be int or dict[tier -> int]; '
-            f'got {type(v).__name__}.'
-        )
-
-    def skip_threshold_for(self, tier: str) -> int:
-        """Return the skip threshold that applies to *tier*."""
-        tier = coerce_tier(tier)
-        if isinstance(self.skip_threshold, dict):
-            return int(
-                self.skip_threshold.get(
-                    tier,
-                    self.skip_threshold.get(DEFAULT_TIER, _DEFAULT_SKIP_THRESHOLD.get(tier, 4)),
-                )
-            )
-        return int(self.skip_threshold)
-
-
 class DeterministicConfig(BaseModel):
     """Deterministic-task runner knobs (plans/completion-driven-triggers-prd.md C1).
 
@@ -939,8 +874,7 @@ class StarvationWatchdogConfig(BaseModel):
         description=(
             'Count threshold of the stuck signal, for BOTH gates that count: '
             'top-candidate skips (dual gate) and rank-relative lock refusals '
-            '(lock_refused gate).  Must be >= 1.  Well above the fairness park '
-            'thresholds (0–9 / polish 9999).  Crossing it alone never fires: '
+            '(lock_refused gate).  Must be >= 1.  Crossing it alone never fires: '
             'the gate\'s eligibility-age floor must also be crossed.'
         ),
     )
@@ -6602,9 +6536,6 @@ class OrchestratorConfig(BaseSettings):
     # Review checkpoints
     review: ReviewConfig = Field(default_factory=ReviewConfig)
 
-    # Scheduler fairness / anti-starvation
-    fairness: FairnessConfig = Field(default_factory=FairnessConfig)
-
     # Dispatch-score sub-budgets (task 3819).  An absent stanza yields the
     # default instance; age_alpha / cpm_beta below remain the legacy formula's
     # knobs, which the anchor-coverage gate still falls back to.
@@ -7162,6 +7093,19 @@ class OrchestratorConfig(BaseSettings):
             )
         return self
 
+    def mcp_connect_limit_ms(self, role_name: str) -> int:
+        """*role_name*'s MCP connect limit: role_env_overrides, else env_overrides for ENV_OVERRIDE_ROLES, else the default (mirrors workflow.py::TaskWorkflow._build_agent_env then mcp_connect_limit.py::apply_mcp_startup_env)."""
+        role_env = self.role_env_overrides.get(role_name, {})
+        if MCP_TIMEOUT_ENV_VAR in role_env:
+            return parse_mcp_connect_limit_ms(
+                role_env[MCP_TIMEOUT_ENV_VAR], source=f"role_env_overrides['{role_name}']",
+            )
+        if role_name in ENV_OVERRIDE_ROLES and MCP_TIMEOUT_ENV_VAR in self.env_overrides:
+            return parse_mcp_connect_limit_ms(
+                self.env_overrides[MCP_TIMEOUT_ENV_VAR], source='env_overrides',
+            )
+        return parse_mcp_connect_limit_ms(None, source='default')
+
     @model_validator(mode='after')
     def _default_verify_admission_slots_dir(self) -> 'OrchestratorConfig':
         """Fill the per-project verify-admission slots dir when unset.
@@ -7322,6 +7266,42 @@ class OrchestratorConfig(BaseSettings):
                 'Raise timeouts.steward to >= steward_completion_timeout, or lower '
                 'steward_completion_timeout in your orchestrator.yaml.'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _mcp_connect_limit_below_startup_grace(self) -> 'OrchestratorConfig':
+        """Check the code default and each configured MCP_TIMEOUT route against the grace.
+
+        Checks routes, not role names: the steward and deep reviewer read
+        neither override map, so a per-role resolution for them would judge a
+        value no dispatch uses. A retired role's entry is skipped, and
+        env_overrides only while some ENV_OVERRIDE_ROLES role still reads it.
+        See mcp_connect_limit.py::require_mcp_connect_limits_below_startup_grace.
+        """
+        routes: dict[str, int] = {
+            MCP_CONNECT_LIMIT_DEFAULT_ROUTE: parse_mcp_connect_limit_ms(
+                None, source=MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
+            ),
+        }
+        for role_name, role_env in self.role_env_overrides.items():
+            if role_name in RETIRED_ROLE_NAMES or MCP_TIMEOUT_ENV_VAR not in role_env:
+                continue
+            source = f"role_env_overrides['{role_name}']"
+            routes[source] = parse_mcp_connect_limit_ms(
+                role_env[MCP_TIMEOUT_ENV_VAR], source=source,
+            )
+        env_override_readers = sorted(
+            role for role in ENV_OVERRIDE_ROLES
+            if MCP_TIMEOUT_ENV_VAR not in self.role_env_overrides.get(role, {})
+        )
+        if MCP_TIMEOUT_ENV_VAR in self.env_overrides and env_override_readers:
+            source = f"env_overrides (read by {', '.join(env_override_readers)})"
+            routes[source] = parse_mcp_connect_limit_ms(
+                self.env_overrides[MCP_TIMEOUT_ENV_VAR], source=source,
+            )
+        require_mcp_connect_limits_below_startup_grace(
+            routes, startup_grace_secs=self.timeouts.startup_grace_secs,
+        )
         return self
 
     @model_validator(mode='after')
@@ -8064,7 +8044,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('backends', BackendsConfig),
     _submodel_leaf_paths('unblock_auto', UnblockAutoConfig),
     # L3b dispatch-admission gate (task 2327, DA2) — mirrors the
-    # fairness/starvation_watchdog submodel-group pattern: every threshold
+    # starvation_watchdog submodel-group pattern: every threshold
     # is green-tier hot-reloadable.
     _submodel_leaf_paths('psi_admission', PsiAdmissionConfig),
     # Read at each verify scope spawn (verify.py::_run_cmd via _scope_kw), so a
@@ -8189,7 +8169,6 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'steward_lifetime_budget',
         'steward_session_mode',
         # Scheduler tuning
-        'fairness.skip_threshold',
         # Requeue cooldown and the transient-requeue jittered backoff (task
         # 3317 / PRD contract C3, open question 2 decided GREEN; flat cooldown
         # added by task 5309).  Explicit literals, not a _submodel_leaf_paths
@@ -8442,7 +8421,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Delivered-check dep-gate sweep budget (task 2580, capability-
         # delivered-checks PRD delta) and the terminal-dep record-fetch budget
         # (task 9029, S16 D13) — scheduler tuning, same tier as
-        # fairness.skip_threshold / starvation_watchdog.*.
+        # starvation_watchdog.*.
         'delivered_checks.max_checks_per_tick',
         'delivered_checks.max_record_fetches_per_tick',
         # Delivered-check grace-streak escalation knobs (task 2583, epsilon

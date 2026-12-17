@@ -60,14 +60,13 @@ from legibility import (  # noqa: E402
     config,
     embeddings,
     filing_policy,
-    landing_gate,
+    landing_route,
     layout,
     session_ledger,
     session_runner,
     sighting_fit,
     synthesis,
     task_store,
-    unlanded,
 )
 from orchestrator.agents import code_quality  # noqa: E402
 
@@ -262,10 +261,13 @@ def main(argv: list[str] | None = None, *, poster: alarm.Poster | None = None) -
     mining/verify/synthesis, the fused-memory poster for ``submit_fn``,
     :func:`alarm.raise_alarm` (through *poster*) for ``escalate_fn``,
     ``census_trigger.default_status_fetcher`` for the outcome feed's get_statuses snapshot,
-    a :class:`census_window.WindowBatchSource` over the mining window,
-    ``unlanded.commit_only`` for the scoped commit, and the ``unlanded.roll_back`` that puts
-    back a commit that did not land) and runs the full pipeline via
-    ``census_run.run_census``. ``--harness-config`` (default ``DEFAULT_HARNESS_CONFIG_PATH``)
+    a :class:`census_window.WindowBatchSource` over the mining window, and
+    the commit and roll back of the project's landing route
+    (``landing_route.open_write_landing``: ``unlanded.commit_only`` in the
+    main checkout on the direct route, a landing through the target's merge
+    queue from a generation worktree on the ``merge_queue`` route, which
+    skips the run while an earlier legibility landing may still land), and
+    runs the full pipeline via ``census_run.run_census``. ``--harness-config`` (default ``DEFAULT_HARNESS_CONFIG_PATH``)
     names the project whose task tree receives harness-owned fix surfaces,
     and is loaded before the trigger gate so an unloadable one fails loud
     rather than quietly filing them into the censused project.
@@ -474,15 +476,40 @@ def _run_configured_census(
                 print(f"  {reason}")
             return 0
 
+    with landing_route.open_write_landing(cfg, label=f"census-{date_str}") as landing:
+        if isinstance(landing, landing_route.LandingSkipped):
+            if landing.cause is landing_route.SkipCause.NO_GENERATION_TREE:
+                raise CensusPreconditionFailed(landing.reason)
+            print(f"census: SKIPPED for {cfg.project_id} -- {landing.reason}")
+            return 0
+        return _run_census_into(
+            args, landing, project_root=project_root, cfg=cfg, now=now, census_day=census_day,
+            status_fetcher=status_fetcher, harness_project=harness_project, escalate_fn=escalate_fn,
+        )
+
+
+def _run_census_into(
+    args: argparse.Namespace, landing: landing_route.WriteLanding, *, project_root: Path,
+    cfg: config.LegibilityConfig, now: datetime, census_day: date, status_fetcher,
+    harness_project: filing_policy.ProjectRef, escalate_fn,
+) -> int:
+    """The census once it may write: its tracked outputs (report, record,
+    codebook, census-state, dry-run payloads) are read from and written under
+    *landing*'s root and land through it. The verifier's cwd, the task store,
+    the transcripts and the filing keep the real *project_root*. The gate
+    run before the commit is *landing*'s (on the merge-queue route the
+    target's merge gate verifies the landing instead)."""
+    output_root = Path(landing.root).resolve()
+    date_str = census_day.isoformat()
     try:
-        as_of_sha = census_identity.resolve_as_of_sha(project_root)
+        as_of_sha = census_identity.resolve_as_of_sha(output_root)
     except RuntimeError as exc:
         raise CensusPreconditionFailed(f"cannot resolve as_of_sha -- {exc}") from exc
 
-    codebook_path = layout.codebook_path(project_root)
-    census_state_path = layout.census_state_path(project_root)
+    codebook_path = layout.codebook_path(output_root)
+    census_state_path = layout.census_state_path(output_root)
     prior = census_identity.prior_census(census_state.load(census_state_path))
-    plans_dir = project_root / "plans"
+    plans_dir = output_root / "plans"
     identity = census_identity.allocate_run_identity(
         project_id=cfg.project_id,
         day=census_day,
@@ -548,12 +575,9 @@ def _run_configured_census(
             ),
             status_fetcher=status_fetcher,
             escalate_fn=escalate_fn,
-            gate=functools.partial(landing_gate.run_gate, project_root, cfg.census.landing_gate),
-            commit=functools.partial(unlanded.commit_only, project_root),
-            roll_back=functools.partial(
-                unlanded.roll_back, project_root,
-                project_id=cfg.project_id, label=f"census-{date_str}",
-            ),
+            gate=landing.gate,
+            commit=lambda *, paths, message: landing.commit(paths, message),
+            roll_back=lambda *, paths: landing.roll_back(paths),
         )
         outcome = census_run.run_census(
             effects=effects,
@@ -573,6 +597,7 @@ def _run_configured_census(
             max_verify_clusters=args.max_verify_clusters,
             dry_run_payloads_path=dry_run_payloads_path,
             harness_project=harness_project,
+            output_root=str(output_root),
         )
 
     return _exit_code(outcome)

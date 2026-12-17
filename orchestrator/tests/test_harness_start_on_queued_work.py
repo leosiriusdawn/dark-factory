@@ -272,11 +272,6 @@ def _pause_escalations(rig: LaunchRig) -> list:
     return [esc for esc in rig.escalations.get_pending() if esc.task_id == pause_sentinel()]
 
 
-def _past_the_requeue_cooldown(rig: LaunchRig) -> None:
-    """Every requeue arms ``requeue_cooldown_secs`` before its task is offered again; step the clock past it."""
-    rig.clock.now += rig.scheduler.config.requeue_cooldown_secs + 1.0
-
-
 def _assert_abandoned(rig: LaunchRig, run: SlotRun, task_id: str, reason: str) -> dict:
     """Invariant 9: an abandoned start requeues uncounted, before any agent, and leaves nothing held."""
     report = run.report
@@ -313,7 +308,7 @@ class TestRow13TipsThatDoNotMerge:
         refused = _assert_abandoned(rig, await rig.launch(n), 'N', 'tips_do_not_merge')
 
         assert _tip_rows(refused) == {('S1', LOCK, s1_tip), ('S2', LOCK, s2_tip)}
-        _past_the_requeue_cooldown(rig)
+        rig.past_the_requeue_cooldown()
         assert await rig.claim(n) is None
         assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
 
@@ -338,7 +333,7 @@ class TestRow14AHolderThatIsNoLongerSealed:
         _assert_abandoned(rig, await rig.run_slot(assignment), 'N', 'not_sealed')
 
         assert _paused_events(rig) == []
-        _past_the_requeue_cooldown(rig)
+        rig.past_the_requeue_cooldown()
         rig.open_request('S')
         again = await rig.claim(n)
         assert again is not None and again.task_id == 'N'
@@ -370,7 +365,7 @@ class TestRow41OwnCommitsThatDoNotReplay:
         assert await ledger_of(rig.git_ops).base_of('task/N') == old_base
         assert await rev_parse(n_worktree, 'HEAD') == n_tip
         assert await git(rig.repo, 'worktree', 'list', '--porcelain') == worktrees
-        _past_the_requeue_cooldown(rig)
+        rig.past_the_requeue_cooldown()
         assert await rig.claim(pending('N', 'f.py')) is None
         assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
 
@@ -428,7 +423,7 @@ class TestAnAbandonAfterTheWorktreeIsMade:
     async def _lands(rig: LaunchRig, task_id: str) -> None:
         rig.scheduler.release(task_id)
         del rig.queued[task_id]
-        _past_the_requeue_cooldown(rig)
+        rig.past_the_requeue_cooldown()
 
     async def _assert_a_later_ordinary_start_runs_on_main(self, rig: LaunchRig, s_tip: str) -> None:
         await self._lands(rig, 'S')
@@ -478,7 +473,7 @@ class TestATransientRefusal:
         refused = _assert_abandoned(rig, await rig.launch(n), 'N', 'worktree_dirty')
 
         assert _tip_rows(refused) == {('S', LOCK, await rig.tip('S'))}
-        _past_the_requeue_cooldown(rig)
+        rig.past_the_requeue_cooldown()
         assert await rig.claim(n) is None
         assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
         rig.clock.now += 300.0

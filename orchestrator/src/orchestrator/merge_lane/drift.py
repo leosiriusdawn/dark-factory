@@ -28,6 +28,10 @@ check, its sample and each leg's result persist through
 :class:`~orchestrator.merge_lane.drift_state.DriftStateStore`, so a restart
 resumes on the same commit with only the legs still owed (:meth:`DriftCheck.resume`).
 
+Each leg run, re-runs included, archives under
+``data/verify-logs/<task_id>/drift/`` (the sampled landing's task) and records
+its per-test outcomes as a ``drift_check`` dispatch (task 8927).
+
 A leg honours the halts a merge dispatch honours (operator halt, the restart
 drain's admission halt), checked before it claims and again once the slot is
 handed over.  A remote leg whose host is quarantined or no longer a verify
@@ -51,6 +55,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from shared.project_layout import verify_logs_dir
+
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import (
@@ -63,6 +69,7 @@ from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, Dr
 from orchestrator.merge_lane.liveness import drift_check_lane
 from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 from orchestrator.verify_plan import effective_merge_module_configs, merge_breadth_is_full
 from orchestrator.verify_runner import (
@@ -76,9 +83,12 @@ from orchestrator.verify_runner import (
     RunnerUnavailableSink,
     VerifyRunnerPool,
     build_merge_verify_spec,
+    run_merge_verify_on,
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.ports import VerifyPort
 
@@ -86,6 +96,10 @@ logger = logging.getLogger('orchestrator.merge_lane')
 
 _LegRun = Callable[[str, MergeVerifySpec], Awaitable[VerifyResult]]
 _Settle = Callable[[VerifyResult], None]
+
+# The subdirectory of the sampled task's verify-logs directory a drift leg
+# archives into, apart from that task's own merge verify (verify.task_archive_dir).
+_DRIFT_ARCHIVE_SUBDIR = 'drift'
 
 
 @dataclass(frozen=True)
@@ -248,6 +262,11 @@ class _SampleRun:
 
     def host(self, leg: DriftLeg) -> str:
         return self.allocator.local_name if leg is DriftLeg.LOCAL else self.sample.remote_host
+
+    @property
+    def archive_root(self) -> Path:
+        """The project's verify-logs directory, which each leg run archives under."""
+        return verify_logs_dir(self.config.project_root)
 
 
 @dataclass(eq=False)
@@ -575,7 +594,13 @@ class DriftCheck:
     async def _run_remote(self, run: _SampleRun, lease: HostLease, sha: str) -> VerifyResult:
         """The remote leg on its held *lease*; an unavailable host is benched while the slot is still held."""
         try:
-            return await lease.runner.run_merge_verify(sha, run.spec)
+            return await run_merge_verify_on(
+                lease.runner, sha, run.spec,
+                task_id=run.sample.task_id,
+                archive_root=run.archive_root,
+                archive_subdir=_DRIFT_ARCHIVE_SUBDIR,
+                dispatch_reason=RunnerReason.DRIFT_CHECK,
+            )
         except RunnerUnavailable as exc:
             self._ports.on_unavailable(lease.name, exc)
             raise
@@ -591,6 +616,9 @@ class DriftCheck:
                     run_scoped=verifier.run_scoped,
                     run_unscoped=verifier.run_unscoped_typechecks,
                     task_id=run.sample.task_id,
+                    archive_root=run.archive_root,
+                    archive_subdir=_DRIFT_ARCHIVE_SUBDIR,
+                    dispatch_reason=RunnerReason.DRIFT_CHECK,
                 )
                 result = await runner.run_merge_verify(sha, run.spec)
                 settle(result)

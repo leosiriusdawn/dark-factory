@@ -104,24 +104,32 @@ class TestModuleLevelAll:
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
             'PromptBuilder',
             'AllAccountsCappedException',
-            'TranscriptEvidence',
             'claude_binary_spec',
+            'invoke_claude_agent',
+            'invoke_with_cap_retry',
+            'require_non_blank_prompt',
+            'resolve_claude_binary',
+        }
+
+    def test_transcript_all(self):
+        from shared import transcript
+
+        assert set(transcript.__all__) == {
+            'TranscriptEvidence',
+            'content_blocks',
             'count_transcript_turns',
             'detect_ended_awaiting_background',
             'detect_resumable_progress',
             'detect_transcript_model_id',
             'ended_awaiting_background_for_session',
-            'invoke_claude_agent',
-            'invoke_with_cap_retry',
             'note_unreadable_transcript',
             'read_transcript_records',
-            'require_non_blank_prompt',
-            'resolve_claude_binary',
             'resumable_progress_for_session',
             'transcript_evidence',
             'transcript_evidence_for_session',
             'transcript_exists',
             'transcript_model_id_for_session',
+            'transcript_path',
         }
 
     def test_cli_result_all(self):
@@ -239,6 +247,7 @@ class TestInitAllCompleteness:
             mcp_idempotency,
             safe_io,
             sqlite_sync_base,
+            transcript,
             usage_gate,
         )
 
@@ -255,6 +264,7 @@ class TestInitAllCompleteness:
             | set(mcp_idempotency.__all__)
             | set(safe_io.__all__)
             | set(sqlite_sync_base.__all__)
+            | set(transcript.__all__)
         )
         assert set(shared.__all__) == union, (
             f'shared.__all__ must equal union of submodule __all__.\n'
@@ -276,6 +286,7 @@ class TestInitAllCompleteness:
             mcp_idempotency,
             safe_io,
             sqlite_sync_base,
+            transcript,
             usage_gate,
         )
 
@@ -293,6 +304,7 @@ class TestInitAllCompleteness:
             (mcp_idempotency, 'mcp_idempotency'),
             (safe_io, 'safe_io'),
             (sqlite_sync_base, 'sqlite_sync_base'),
+            (transcript, 'transcript'),
         ]:
             private = [s for s in module.__all__ if s.startswith('_')]
             assert private == [], (

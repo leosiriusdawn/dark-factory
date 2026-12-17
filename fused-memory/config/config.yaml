@@ -432,6 +432,20 @@ task_status:
 cancel_reason:
   enforce: false
 
+# holders — RESTART-ONLY (task 11766; docs/task-authoring.md §3.4). markers lists the task-metadata
+# keys, besides the built-in followup_holder, that make a task a registered holder with the
+# follow-up holder's protection (release_holder=True for done/cancelled/deferred; no marker,
+# deferred_watch or trigger_met strip; no machine-actor edge drop). old_core_holder is the
+# marker on reify task 10510. path_holds holds a project's filings by path behind a holder of
+# its own; none is enabled. An entry would look like:
+#   path_holds:
+#     reify:
+#       holder: 10510
+#       paths_file: docs/notes/old-evaluation-core-hold.toml
+#       release_key: old_core_release
+holders:
+  markers: [old_core_holder]
+
 reconciliation:
   enabled: true
   # Leo 2026-09-27 (esc-3135-8, A′): ζ's autoseed stays on; the three derived

@@ -183,6 +183,7 @@ from orchestrator.queued_work_claim import (
     dependency_start_refusal,
     plan_built_on,
 )
+from orchestrator.queued_work_later_start import LaterStartVerdict, UnknownStreaks
 from orchestrator.recovery_emission import (
     LeaveReason,
     RecoverySite,
@@ -260,10 +261,9 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
 # Geometric emission schedule for per-task diagnostics that can repeat every
-# tick: task_skipped under an "effectively infinite" skip threshold (>= the
-# value below) and reservation_install_blocked.  Emitting only at these counts
-# keeps the event store from flooding for tasks that perpetually lose a race.
-_INF_SKIP_THRESHOLD: int = 1000
+# tick: task_skipped and reservation_install_blocked.  Emitting only at these
+# counts keeps the event store from flooding for tasks that perpetually lose a
+# race.
 _GEOMETRIC_EMIT_COUNTS: frozenset[int] = frozenset({1, 10, 100, 1000, 10000})
 
 # set_task_status transient-failure retry attempt count and backoff schedule
@@ -1438,8 +1438,8 @@ class _BackfillScanCache:
     ``try_acquire`` fails, on every tick, and ``_provable_assembly_delay``
     rebuilds the whole park map and re-medians every blocking holder's
     remaining time each time it is called.  Between the loop's awaits nothing
-    it reads is mutated — ``clear_parks_for`` and ``_bump_skip_and_maybe_park``
-    are on the dispatch path, which returns, or run after the loop — so every
+    it reads is mutated — ``clear_parks_for`` is on the dispatch path, which
+    returns, and ``_bump_skip`` runs after the loop and parks nothing — so every
     candidate in that stretch re-derives an identical answer.  The loop's one
     await that resumes the scan is the confirmation of a winner the store then
     drops (:meth:`Scheduler._confirm_claim`): a release or a concurrent pass
@@ -1760,6 +1760,10 @@ class Scheduler:
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
         )
+        # Later starts that answered unknown in a row (task 12591): the bound
+        # the storm escape cannot give, as each start ends that escape.
+        # Folded by :meth:`observe_later_start`.
+        self._later_start_unknowns = UnknownStreaks()
         self._queued_work_pause = RefusalStreakPause(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
@@ -1966,7 +1970,9 @@ class Scheduler:
         # cap-exhaust shape), and ``clear_requeue_count`` drops it alongside
         # the counters.
         self._pending_transient_cooldown: dict[str, int] = {}
-        # --- Fairness state (see orchestrator.config.FairnessConfig) ---
+        # --- Fairness state: the top-skip counter and per-episode cadences ---
+        # The starvation watchdog and get_state_snapshot().skip_counts read the
+        # counter; no skip count installs a park (task 12326).
         self._skip_count: dict[str, int] = {}  # task_id -> consecutive top-skip count
         # Per-pin pin_blocked cadence (task 6040): a pin's blocked episode
         # ends when it dispatches or leaves the pin queue.
@@ -4480,13 +4486,16 @@ class Scheduler:
         return {tid: statuses[tid] for tid in absent if statuses.get(tid) in TERMINAL_STATUSES}
 
     async def _end_finished_tracked_state(self, ctx: TickContext) -> None:
-        """Drop the first-eligible stamp and end the storm escape of each task read done or cancelled.
+        """Drop the first-eligible stamp, and end the storm escape and the later-start row, of each task read done or cancelled.
 
-        Ending a storm escape also resolves its escalation.
+        Ending a storm escape also resolves its escalation.  Ending the row
+        of later-start unknowns (:meth:`observe_later_start`) means a task
+        reopened after it finished starts that row from zero.
         """
         stamped = self._eligibility.first_eligible_ids()
         escaped = self._storm_escapes.escaped_tasks
-        finished = await self._terminal_among_absent(stamped | escaped, ctx)
+        in_a_row = self._later_start_unknowns.tasks
+        finished = await self._terminal_among_absent(stamped | escaped | in_a_row, ctx)
         if not finished:
             return
         self._eligibility.drop_first_eligible(sorted(stamped & finished.keys()))
@@ -4494,6 +4503,8 @@ class Scheduler:
             self._storm_escapes.forget(
                 tid, f'Task {tid} is {finished[tid]}, which ends its storm escape.',
             )
+        for tid in in_a_row & finished.keys():
+            self._later_start_unknowns.forget(tid)
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -5404,34 +5415,24 @@ class Scheduler:
             escaped=self._storm_escapes.escaped(tid),
         )
 
-    def _bump_skip_and_maybe_park(
+    def _bump_skip(
         self,
         task_id: str,
         modules: list[str],
         tier: str = DEFAULT_TIER,
     ) -> None:
-        """Increment *task_id*'s skip counter; once it is at or past
-        ``skip_threshold``, complete its reservation (:meth:`_complete_parks`)
-        over every module it has not parked yet.
+        """Count one more top-skip for *task_id*; it parks nothing (task 12326).
 
-        *tier* is the task's effective priority — it selects a per-tier
-        threshold and lease multiplier.  When the per-tier threshold is
-        >= ``_INF_SKIP_THRESHOLD`` (e.g. ``9999`` for low/polish in the
-        default config) parking is effectively disabled and the
-        ``task_skipped`` event stream is rate-limited to geometric counts.
+        The counter feeds the starvation watchdog and the dashboard's skip
+        counts.  ``task_skipped`` is emitted only when the new count is one of
+        ``_GEOMETRIC_EMIT_COUNTS``, for every *tier*, so a task that
+        perpetually loses a race cannot flood the event store.
         """
         if not task_id:
             return
         count = self._skip_count.get(task_id, 0) + 1
         self._skip_count[task_id] = count
-        threshold = self.config.fairness.skip_threshold_for(tier)
-        # Rate-limit task_skipped for tiers that will never park: emit only
-        # at {1, 10, 100, 1000, 10000, ...} so the event store is not flooded.
-        should_emit = (
-            threshold < _INF_SKIP_THRESHOLD
-            or count in _GEOMETRIC_EMIT_COUNTS
-        )
-        if self.event_store and should_emit:
+        if self.event_store and count in _GEOMETRIC_EMIT_COUNTS:
             self.event_store.emit(
                 EventType.task_skipped,
                 task_id=task_id,
@@ -5439,11 +5440,8 @@ class Scheduler:
                     'skip_count': count,
                     'modules': modules,
                     'priority': tier,
-                    'threshold': threshold,
                 },
             )
-        if count >= threshold:
-            self._complete_parks(task_id, modules, tier, skip_count=count)
 
     def _settle_fairness_on_dispatch(
         self, task_id: str, modules: list[str], priority: str
@@ -5521,9 +5519,9 @@ class Scheduler:
     ) -> None:
         """The park completion rule (task 5308): park whatever is still unparked.
 
-        *priority* is the park's priority: the owner's tier for a fairness
-        park, or a :class:`PinOrder` for the head pin's reservation (task
-        6040).  It alone decides the install rank, the remainder rule
+        Its one caller is the pin phase, for the head pin's reservation (task
+        6040), so *priority* is in practice a :class:`PinOrder`; the
+        signature keeps the general :data:`ParkPriority`.  It alone decides the install rank, the remainder rule
         (:meth:`ModuleLockTable.unparked_modules`), each event's ``source``
         and how the events name the priority (:func:`priority_payload`).
 
@@ -5541,9 +5539,9 @@ class Scheduler:
         - ``reservation_install_blocked`` whenever fewer modules were parked
           than requested — empty and partial installs are one signal.
 
-        The ATTEMPT runs on every qualifying skip, deliberately unthrottled:
-        a module whose foreign park clears must be parked on the very next
-        skip, or a lower-tier task takes it in between.  Only the blocked
+        The ATTEMPT runs on every tick the pin is a lock-blocked head,
+        deliberately unthrottled: a module whose foreign park clears must be
+        parked on the very next tick, or a lower-tier task takes it in between.  Only the blocked
         EVENT is rate-limited, geometrically on the owner's consecutive
         blocked-attempt streak, which any attempt that leaves nothing
         blocked resets, as does the owner's dispatch
@@ -6601,7 +6599,7 @@ class Scheduler:
         every entry of each named owner goes, and the event carries the
         owner's own source as it stood before the removal.  With *source*,
         only the owner's entries of that source go (task 6040: a released pin
-        reservation leaves its owner's fairness parks in place), and the
+        reservation leaves its owner's tier parks in place), and the
         event names that source.  Reasons and sources are captured while
         ``prune_owners`` evaluates the predicate, i.e. before any owner is
         removed; then ``reservation_expired`` is emitted per evicted owner,
@@ -7604,7 +7602,7 @@ class Scheduler:
             # _dispatch_cooldown_signal is not called a second time.
             # Note: cooldown-suppressed tasks intentionally bypass the fairness
             # skip-bookkeeping machinery for the duration of the settle window.
-            # They are invisible to skip counters and parking logic until the
+            # They are invisible to the skip counter until the
             # window elapses, at which point they re-enter the normal candidate
             # pool and can accumulate skips like any other task.
             candidates.append(t)
@@ -8064,9 +8062,7 @@ class Scheduler:
         reservation owners in that order — none when the kill switch is off.
         Every other pin owner loses its pin reservation through
         :meth:`_expire_parks`, with its :func:`pin_release_reason`.  Only the
-        pin entries go: the owner's fairness parks stay where they were, and
-        an owner whose skips have earned fairness parks completes them at once
-        (:meth:`_complete_earned_fairness_parks`).
+        pin entries go: the owner's tier parks stay where they were.
 
         Order inside the loop is safe: when a head reserves, every reservable
         pin ahead of it in the queue has already been tried this tick, so the
@@ -8076,8 +8072,7 @@ class Scheduler:
         tie-break, so only a head whose id follows the displaced pin's
         waits for its next completion on the shared key.)  Owners that fail the park-hold predicate
         (:meth:`_park_hold_refusal`) lost every park, pin entries included, in
-        park GC earlier in the tick; completion runs only for an owner that
-        is still a dispatch candidate.
+        park GC earlier in the tick.
         """
         owners = self.lock_table.snapshot_pin_reservations()
         if not owners:
@@ -8103,34 +8098,6 @@ class Scheduler:
             )
 
         self._expire_parks(_release_reason, source=ReservationSource.PIN)
-        for owner in released:
-            self._complete_earned_fairness_parks(ctx, owner)
-
-    def _complete_earned_fairness_parks(self, ctx: TickContext, task_id: str) -> None:
-        """Apply the fairness completion rule to a just-released pin owner.
-
-        While a pin reservation covered a module, the owner's top-skips parked
-        nothing more there: the pin entry already covered it
-        (:meth:`ModuleLockTable.unparked_modules`).  Once the pin reservation
-        is gone, an owner that is still a dispatch candidate this tick
-        (:meth:`_dispatch_candidacy`) and whose skip count has reached its
-        tier's threshold completes those fairness parks now, through the
-        ordinary rule, rather than leaving the modules open until it is next
-        top-skipped.  An owner below the threshold, or no dispatch candidate,
-        is left alone: no later skip would park for a non-candidate either
-        (esc-6040-7 D5).  The gate is candidacy, not the release reason,
-        which is first-match and can read ``unpinned`` or
-        ``pin_reservations_disabled`` for an ineligible owner.
-        """
-        candidate, _signal = self._dispatch_candidacy(ctx, task_id)
-        if not candidate:
-            return
-        task = ctx.tasks_by_id[task_id]
-        tier = ctx.tier_of(task_id, task)
-        skip_count = self._skip_count.get(task_id, 0)
-        if skip_count < self.config.fairness.skip_threshold_for(tier):
-            return
-        self._complete_parks(task_id, self._get_modules(task), tier, skip_count=skip_count)
 
     def _dispatch_candidacy(self, ctx: TickContext, tid: str) -> tuple[bool, str | None]:
         """Whether *tid* is a dispatch candidate this tick, with its cooldown signal.
@@ -8374,7 +8341,7 @@ class Scheduler:
             )
 
         # Strict top is the highest-scoring eligible candidate.  We track it
-        # for fairness bookkeeping (skip counter / park installation).
+        # for the top-skip counter.
         top_score, top_id, top_task, top_pri = scored[0]
         top_modules = self._get_modules(top_task)
 
@@ -8423,8 +8390,7 @@ class Scheduler:
                         self._backfill_scan_cache = _BackfillScanCache()
                     case _ConfirmedClaim() as winner:
                         self._watchdog_state.note_scan(refused)
-                        # Settle the winner BEFORE bumping a passed-over top: the
-                        # winner's own park would otherwise block the top's install.
+                        # Settle the winner, then count the passed-over top's skip.
                         await self._settle_dispatch(task_id, modules, tier=pri, signal=winner.signal)
                         if task_id != top_id:
                             self._bump_passed_over_top(
@@ -8481,12 +8447,12 @@ class Scheduler:
         """Bump the scan's top as passed over, unless confirmation *dropped* it, its own plan refused it, or it was started meanwhile (invariant 11).
 
         A plan refusal (a ``QueuedWorkRefusal``) is not lock contention: the
-        plan, not the lock table, refused the top, so a skip or a park would
-        not change the answer.
+        plan, not the lock table, refused the top, so a skip would not change
+        the answer.
         """
         if top_id in dropped or top_id in refused_by_plan or top_id in self._dispatched:
             return
-        self._bump_skip_and_maybe_park(top_id, top_modules, top_pri)
+        self._bump_skip(top_id, top_modules, top_pri)
 
     def _claim(
         self,
@@ -9760,6 +9726,16 @@ class Scheduler:
         """
         self._storm_escapes.note(task_id, self.config.early_start.requeue_streak_alert)
 
+    def observe_later_start(self, task_id: str, verdict: LaterStartVerdict) -> bool:
+        """Fold a later start's final *verdict* into *task_id*'s row of unknowns; True when that requeue counts against the cap.
+
+        Reads ``early_start.requeue_streak_alert`` live, as
+        :meth:`note_uncounted_requeue` does, so a reload applies.  Called once
+        per later start by ``harness.py::Harness._ask_later_start``; the row's
+        rules are ``queued_work_later_start.py::UnknownStreaks.observe``.
+        """
+        return self._later_start_unknowns.observe(task_id, verdict, self.config.early_start.requeue_streak_alert)
+
     def _arm_requeue_cooldown(self, task_id: str, armed_n: int | None) -> None:
         """Write *task_id*'s re-dispatch cooldown deadline and snapshot meta.
 
@@ -10806,11 +10782,14 @@ class Scheduler:
 
         Invoked on a DONE outcome (task recovered) and at the end of
         ``trigger_retry_cap_exhausted`` (human-resolution starts from zero).
+        It also ends the task's row of later-start unknowns
+        (:meth:`observe_later_start`), so that row starts from zero too.
         """
         self._requeue_counts.pop(task_id, None)
         self._transient_requeue_counts.pop(task_id, None)
         self._requeue_history.pop(task_id, None)
         self._storm_escapes.forget(task_id, f'Task {task_id}\'s requeue history was cleared, which ends its storm escape.')
+        self._later_start_unknowns.forget(task_id)
         # Drop any un-armed cooldown stamp too (task 3317): it is keyed off a
         # count that no longer exists, so leaving it would arm a backoff sized
         # from a cleared history.

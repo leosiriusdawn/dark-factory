@@ -436,6 +436,10 @@
         "Read only cells served by this model. A consequence chain is kept by its leg 1 (the candidate architect's) model, since the incumbent implementer serves every leg 2."
       ],
       [
+        "--price-sheet FILE",
+        "The private eval price sheet the all-in section prices cells from (default: $ORCH_EVAL_PRICE_SHEET, else $XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml, else ~/.config/orchestrator/eval-price-sheet.yaml). Without one the plan basis is unavailable; config/eval-price-sheet.example.yaml shows its shape."
+      ],
+      [
         "--json",
         "Emit the report as JSON."
       ],

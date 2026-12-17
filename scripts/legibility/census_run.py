@@ -665,9 +665,17 @@ class _Refusal:
 
     headline: str
     cause: str
+    may_still_land: bool = False
+    """The merge-queue route kept the request's deploy: it may still land."""
 
 
 def _commit_refusal(landing: unlanded.CommitResult) -> _Refusal:
+    if landing.may_still_land:
+        return _Refusal(
+            "legibility census landing unconfirmed, its merge request may still land",
+            f"the landing was not confirmed: {landing.stderr}",
+            may_still_land=True,
+        )
     return _Refusal(
         "legibility census commit did not land",
         f"git commit did not land after {landing.attempts} attempt(s): {landing.stderr}",
@@ -700,7 +708,19 @@ def _unlanded(
     alike -- is rolled back.
     """
     rollback = roll_back(paths=commit_paths)
-    if rollback.restored:
+    if rollback.restored and refusal.may_still_land:
+        summary = (
+            f"{refusal.headline} ({project_id}): outputs rolled back here, "
+            "census-state may still advance on main"
+        )
+        state_line = (
+            "Its merge request may still land these outputs, the advanced "
+            "last_census_at among them, on main. Do not re-apply the "
+            "quarantine until that request settles: if it lands, the census "
+            "is on main; if not, last_census_at was NOT advanced and the "
+            "census trigger will fire again."
+        )
+    elif rollback.restored:
         summary = (
             f"{refusal.headline} ({project_id}): outputs "
             "rolled back, census-state NOT advanced"
@@ -710,13 +730,19 @@ def _unlanded(
             "fire again."
         )
     else:
+        left_in = rollback.left_in if rollback.left_in is not None else "the checkout"
         summary = (
             f"{refusal.headline} ({project_id}): rollback "
-            "INCOMPLETE, outputs still dirty in the checkout"
+            f"INCOMPLETE, outputs left in {left_in}"
         )
         state_line = (
-            "census-state.json may still carry the advanced last_census_at "
-            "in the working tree."
+            f"census-state.json in {left_in} may still carry the advanced "
+            "last_census_at; "
+            + (
+                "main's census-state may still be advanced: its merge request may still land."
+                if refusal.may_still_land
+                else "main's census-state was not advanced by this run."
+            )
         )
     detail = (
         f"{refusal.cause}\n\n"
@@ -780,6 +806,9 @@ class CensusRun:
     max_verify_clusters: int | None = None
     dry_run_payloads_path: Path | str | None = None
     harness_project: filing_policy.ProjectRef | None = None
+    output_root: str | None = None
+    """The checkout holding the run's outputs: *project_root* when None, a
+    generation worktree on the merge-queue landing route."""
     started: float = field(default_factory=time.monotonic)
     report_relpath: str = field(init=False)
 
@@ -795,7 +824,10 @@ class CensusRun:
                 "-- a negative cap would slice novel_clusters[:N] from the END rather "
                 "than bounding it; omit it entirely to verify every novel cluster"
             )
-        object.__setattr__(self, "report_relpath", _repo_relative(self.report_path, self.project_root))
+        object.__setattr__(
+            self, "report_relpath",
+            _repo_relative(self.report_path, self.output_root or self.project_root),
+        )
 
 
 @dataclass(frozen=True)
@@ -1617,6 +1649,7 @@ def run_census(
     max_verify_clusters: int | None = None,
     dry_run_payloads_path: str | Path | None = None,
     harness_project: filing_policy.ProjectRef | None = None,
+    output_root: str | None = None,
 ) -> CensusOutcome:
     """Run one periodic legibility census end to end: preflight, then
     ``mine``, ``merge``, ``adjudicate``, ``place_verdicts``, ``synthesize``,
@@ -1628,7 +1661,8 @@ def run_census(
     and, in ``merge``, the embedder's vector cache. What the
     operator caps (*max_batches*, *max_verify_clusters*) and
     *dry_run_payloads_path* cost and leave behind is stated in ``census.main``'s
-    flag help and in ``census_report.VerifyCoverage``.
+    flag help and in ``census_report.VerifyCoverage``. *output_root* is the
+    checkout the output paths lie in when it is not *project_root*.
     """
     run = CensusRun(
         standing=codebook_dict,
@@ -1647,6 +1681,7 @@ def run_census(
         max_verify_clusters=max_verify_clusters,
         dry_run_payloads_path=dry_run_payloads_path,
         harness_project=harness_project,
+        output_root=output_root,
     )
     headroom = census_headroom.preflight_headroom(effects.invoke, model=config.models.trickle)
     if not headroom.ok:

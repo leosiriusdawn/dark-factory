@@ -187,6 +187,7 @@ __all__ = [
     "ConcurrentDispatchError",
     "VerifyCancelledByDispatcher",
     "VerifyRunnerPool",
+    "run_merge_verify_on",
     "RunnerUnavailableSink",
     "REMOTE_TOOL_PATH_PRELUDE",
     "GIT_PUSH_SSH_CONFIG",
@@ -992,6 +993,7 @@ class LocalRunner:
         chain_task_ids: tuple[str, ...] | None = None,
         dispatch_reason: str | None = None,
         test_selection: WireSelection | None = None,
+        archive_subdir: str | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -1002,8 +1004,11 @@ class LocalRunner:
         when set.  Default ``None`` preserves byte-identical behaviour for all
         existing constructions and the CLI ``run_merge_verify_on_worktree`` path.
         Policy lives in the caller (merge_queue.py wires the concrete path);
-        cold-shadow / drift intentionally leave this ``None`` so they are
-        auto-excluded from archival without any extra deny-list logic.
+        cold-shadow intentionally leaves this ``None`` so it is auto-excluded
+        from archival without any extra deny-list logic.  A drift check's leg
+        archives into a subdirectory instead: *archive_subdir*, handed to
+        ``run_scoped`` only when set, puts its files under
+        ``data/verify-logs/<task_id>/<archive_subdir>/`` (task 8927).
 
         *event_store* threads the dispatching store into ``run_scoped``'s merge
         gate, so a trivial pass emits ``trivial_pass_escalated`` (INV-1, task 2883).
@@ -1046,6 +1051,7 @@ class LocalRunner:
         self._chain_task_ids = chain_task_ids
         self._dispatch_reason = dispatch_reason
         self._test_selection = test_selection
+        self._archive_subdir = archive_subdir
 
     async def health(self) -> bool:
         return True
@@ -1087,6 +1093,8 @@ class LocalRunner:
             options_when_set['chain_task_ids'] = self._chain_task_ids
         if self._dispatch_reason is not None:
             options_when_set['dispatch_reason'] = self._dispatch_reason
+        if self._archive_subdir is not None:
+            options_when_set['archive_subdir'] = self._archive_subdir
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,
@@ -1616,12 +1624,16 @@ class _DispatchOutcome:
 
 @dataclass(frozen=True)
 class _RemoteArchiveTarget:
-    """Where one remote verify's artefacts go: ``<root>/<task_id>/attempt-<attempt_id>.remote-<name>...``."""
+    """Where one remote verify's artefacts go: ``<root>/<task_id>[/<subdir>]/attempt-<attempt_id>.remote-<name>...``.
+
+    The directory is ``verify.task_archive_dir(root, task_id, subdir)``.
+    """
 
     root: Path
     task_id: str
     attempt_id: int
     role: Literal['merge', 'task']
+    subdir: str | None = None
 
 
 def _no_verdict_record_payload(
@@ -2147,6 +2159,7 @@ class RemoteRunner:
         *,
         task_id: str | None = None,
         archive_root: Path | None = None,
+        archive_subdir: str | None = None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
         chain_task_ids: tuple[str, ...] | None = None,
@@ -2164,15 +2177,21 @@ class RemoteRunner:
 
         When the result has passed=False and both *task_id* and *archive_root*
         are provided, the remote ssh stderr is archived best-effort to
-        ``<archive_root>/<task_id>/attempt-1.remote-<name>-<utc_ts>.stderr.log``
-        (task 1920).  Symmetrically, when the result has passed=True and both are
-        provided, a JSON pass-summary (scope+result+timing) is archived best-effort
-        to ``<archive_root>/<task_id>/attempt-1.remote-<name>.pass-summary-<utc_ts>.json``
+        ``<dir>/attempt-1.remote-<name>-<utc_ts>.stderr.log`` (task 1920), where
+        ``<dir>`` is ``<archive_root>/<task_id>``, or its *archive_subdir* when
+        one is given (task 8927).  Symmetrically, when the result has
+        passed=True and both are provided, a JSON pass-summary
+        (scope+result+timing) is archived best-effort to
+        ``<dir>/attempt-1.remote-<name>.pass-summary-<utc_ts>.json``
         (task 2822 fix c) so a remote GREEN is auditable.  Every parsed verdict,
         either colour, also archives its test legs' timings tables as
         ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
-        Any archival error is swallowed so the VerifyResult is always returned
-        unchanged (PRD §A Invariant 5).  Given both, and an outcomes store, the
+        Given both, the verdict comes back with ``archive_log_paths`` naming
+        the stderr, stream and summary files, or the pass-summary, that were
+        written on this host (:meth:`_archive_verdict`); timings are cost
+        records and are not named.  Any archival error is swallowed, so the
+        verdict itself is always returned unchanged (PRD §A Invariant 5).
+        Given both, and an outcomes store, the
         verdict's per-test outcomes are recorded too, with *chain_task_ids* and
         *dispatch_reason*, under the ``run_key`` the result carries (:meth:`_dispatch`).
 
@@ -2180,14 +2199,15 @@ class RemoteRunner:
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
         its stderr, streams and summary exactly as a red does, plus an
         ``attempt-1.remote-<name>.no-verdict-<utc_ts>.json`` record.
-        Returns any other VerifyResult unchanged — even passed=False or
-        timed_out=True (PRD §A Invariant 5) — but for the verify-result cache:
+        Returns any other verdict unchanged — even passed=False or
+        timed_out=True (PRD §A Invariant 5) — but for its archive_log_paths
+        and the verify-result cache:
         with *verify_cache* the spec ships a view of the dispatcher's registry,
         and the verdict is settled against it (:meth:`_settled`).
         """
         request_id = self._id_factory()
         archive = (
-            _RemoteArchiveTarget(archive_root, task_id, _MERGE_ARCHIVE_ATTEMPT_ID, 'merge')
+            _RemoteArchiveTarget(archive_root, task_id, _MERGE_ARCHIVE_ATTEMPT_ID, 'merge', archive_subdir)
             if archive_root is not None and task_id is not None else None
         )
         commands = (*spec.verify_commands, spec.global_verify_command)
@@ -2208,16 +2228,11 @@ class RemoteRunner:
         )
         result = outcome.result
         if archive is not None:
-            if not result.passed:
-                self._archive_remote_output(archive, outcome)
-            else:
-                # task-2822 fix (c): a remote GREEN is auditable beside the red archives.
-                self._archive_record(
-                    archive, 'pass-summary',
-                    _merge_pass_summary_payload(
-                        self.name, spec, result, merge_sha, outcome.duration_ms,
-                    ),
-                )
+            archived = self._archive_verdict(
+                archive, outcome,
+                _merge_pass_summary_payload(self.name, spec, result, merge_sha, outcome.duration_ms),
+            )
+            result = dataclasses.replace(result, archive_log_paths=[str(path) for path in archived])
         return await self._settled(verify_cache, view, 'merge', commands, result, landing_sha=merge_sha)
 
     async def run_task_verify(
@@ -2283,19 +2298,13 @@ class RemoteRunner:
                 archive, spec.tip_sha, base_sha=base_sha, chain_task_ids=None, dispatch_reason=dispatch_reason,
             ),
         )
-        archived: list[Path] = []
-        if archive is not None:
-            if not outcome.result.passed:
-                archived = self._archive_remote_output(archive, outcome)
-            else:
-                pass_summary = self._archive_record(
-                    archive, 'pass-summary',
-                    _task_pass_summary_payload(
-                        self.name, spec, outcome.result, outcome.duration_ms,
-                    ),
-                )
-                archived = [pass_summary] if pass_summary is not None else []
-                self._archive_attempt_summaries(archive, outcome.result)
+        archived = (
+            self._archive_verdict(
+                archive, outcome,
+                _task_pass_summary_payload(self.name, spec, outcome.result, outcome.duration_ms),
+            )
+            if archive is not None else []
+        )
         result = dataclasses.replace(
             outcome.result,
             worktree_log_paths=[],
@@ -2648,6 +2657,29 @@ class RemoteRunner:
         archived = [record] if record is not None else []
         return archived + self._archive_remote_output(archive, outcome)
 
+    def _archive_verdict(
+        self,
+        archive: _RemoteArchiveTarget,
+        outcome: _DispatchOutcome,
+        pass_summary_payload: dict[str, Any],
+    ) -> list[Path]:
+        """Archive a parsed verdict; the files a reader of its archive_log_paths is pointed at.
+
+        A red archives its output (:meth:`_archive_remote_output`) and returns
+        those paths.  A green archives *pass_summary_payload* as its
+        pass-summary (task 2822 fix c), then each attempt summary it shipped
+        (:meth:`_archive_attempt_summaries`, task 14087), and returns the
+        pass-summary path alone, or [] when that write failed.  Attempt
+        summaries are cost records and are never returned; a merge verdict
+        ships none, because ``verify.run_verification`` sets them only on its
+        task path.  Shared by :meth:`run_merge_verify` and :meth:`run_task_verify`.
+        """
+        if not outcome.result.passed:
+            return self._archive_remote_output(archive, outcome)
+        pass_summary = self._archive_record(archive, 'pass-summary', pass_summary_payload)
+        self._archive_attempt_summaries(archive, outcome.result)
+        return [pass_summary] if pass_summary is not None else []
+
     def _archive_remote_output(
         self, archive: _RemoteArchiveTarget, outcome: _DispatchOutcome,
     ) -> list[Path]:
@@ -2667,10 +2699,10 @@ class RemoteRunner:
         name_tail: Callable[[str], str],
         render: Callable[[], str],
     ) -> Path | None:
-        """Write ``render()`` to ``<root>/<task_id>/attempt-<attempt_id>.remote-<safe_name><name_tail(stamp)>``.
+        """Write ``render()`` to ``<root>/<task_id>[/<subdir>]/attempt-<attempt_id>.remote-<safe_name><name_tail(stamp)>``.
 
         The one home of the remote archive file naming that this runner owns:
-        the directory, the ``attempt-<attempt_id>.remote-<safe_name>`` stem
+        the directory (``verify.task_archive_dir``), the ``attempt-<attempt_id>.remote-<safe_name>`` stem
         (_safe_name_component) and the microsecond UTC stamp
         (_STDERR_ARCHIVE_TS_FMT), co-located with local verify archives for
         side-by-side triage.  The I/O is synchronous, matching the local-archive
@@ -2681,7 +2713,7 @@ class RemoteRunner:
         raise is unchanged (PRD §A Invariant 5).
         """
         try:
-            target_dir = archive.root / archive.task_id
+            target_dir = verify.task_archive_dir(archive.root, archive.task_id, archive.subdir)
             target_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(UTC).strftime(_STDERR_ARCHIVE_TS_FMT)
             stem = f'attempt-{archive.attempt_id}.remote-{_safe_name_component(self.name)}'
@@ -2835,6 +2867,7 @@ class RemoteRunner:
                 result.cause_hint,
                 module_prefix=f'remote-{self.name}',
                 role=archive.role,
+                archive_subdir=archive.subdir,
             )
         except Exception as exc:
             logger.warning(
@@ -3118,6 +3151,47 @@ def retry_scope_event_fields(verify_env: Mapping[str, str]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+async def run_merge_verify_on(
+    runner: VerifyRunner,
+    merge_sha: str,
+    spec: MergeVerifySpec,
+    *,
+    task_id: str | None = None,
+    archive_root: Path | None = None,
+    archive_subdir: str | None = None,
+    event_store: Any = None,
+    verify_cache: RemoteCache | None = None,
+    chain_task_ids: tuple[str, ...] | None = None,
+    dispatch_reason: str | None = None,
+) -> VerifyResult:
+    """*runner*'s merge verify of *merge_sha*, archived and recorded as the keywords say.
+
+    The one home of the per-runner archive dispatch: a RemoteRunner archives
+    per call, so it receives every keyword; any other runner receives the
+    2-argument protocol call, because a LocalRunner archives as it was
+    constructed.  Used by ``VerifyRunnerPool.dispatch`` and the drift check's
+    remote leg (merge_lane/drift.py).
+    """
+    # task-1920: thread archive_root + task_id into RemoteRunner only.
+    # Existing 2-arg test doubles and LocalRunner (which archives via its own
+    # constructor) are left untouched — the isinstance branch confines the
+    # change to the one runner that needs it.
+    # event_store is threaded too so run_merge_verify can emit the
+    # gate-build and project-main mirror-push events.
+    if isinstance(runner, RemoteRunner):
+        return await runner.run_merge_verify(
+            merge_sha, spec,
+            task_id=task_id,
+            archive_root=archive_root,
+            archive_subdir=archive_subdir,
+            event_store=event_store,
+            verify_cache=verify_cache,
+            chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
+        )
+    return await runner.run_merge_verify(merge_sha, spec)
+
+
 class VerifyRunnerPool:
     """Dispatches a merge-verify bundle to a VerifyRunner and emits a telemetry event.
 
@@ -3297,27 +3371,18 @@ class VerifyRunnerPool:
 
         t0 = time.monotonic()
         try:
-            # task-1920: thread archive_root + task_id into RemoteRunner only.
-            # Existing 2-arg test doubles and LocalRunner (which archives via its own
-            # constructor) are left untouched — the isinstance branch confines the
-            # change to the one runner that needs it.
-            # event_store is threaded too so run_merge_verify can emit the
-            # gate-build and project-main mirror-push events.
-            if isinstance(selected, RemoteRunner):
-                result = await selected.run_merge_verify(
-                    merge_sha, spec,
-                    task_id=self._task_id,
-                    archive_root=self._archive_root,
-                    event_store=self._event_store,
-                    verify_cache=self._remote_cache,
-                    chain_task_ids=(
-                        dispatch_facts.members.task_ids
-                        if dispatch_facts is not None and dispatch_facts.members is not None else None
-                    ),
-                    dispatch_reason=None if dispatch_facts is None else dispatch_facts.runner_reason,
-                )
-            else:
-                result = await selected.run_merge_verify(merge_sha, spec)
+            result = await run_merge_verify_on(
+                selected, merge_sha, spec,
+                task_id=self._task_id,
+                archive_root=self._archive_root,
+                event_store=self._event_store,
+                verify_cache=self._remote_cache,
+                chain_task_ids=(
+                    dispatch_facts.members.task_ids
+                    if dispatch_facts is not None and dispatch_facts.members is not None else None
+                ),
+                dispatch_reason=None if dispatch_facts is None else dispatch_facts.runner_reason,
+            )
             actual_runner = selected
         except RunnerUnavailable as exc:
             # Fall back to the local runner if one exists and is not the
@@ -4041,6 +4106,15 @@ class DriftCheckResult:
                    category, so '' never means "missing".  A non-empty value such
                    as 'merge_flake_suppressed' marks an arm whose verdict came
                    from a sentinel path rather than a clean first-pass run.
+    local_failing_names / remote_failing_names:
+                   The tests each FIRST run failed (drift_conclusion.DriftLegRun
+                   .failing_names): () when that leg passed or nothing was
+                   compared; None when the leg failed and named no test.
+    local_archive_paths / remote_archive_paths:
+                   The archived logs each first run reported on this host;
+                   () when it reported none or nothing was compared.  A
+                   passing local leg reports none, though it archives its
+                   junit report and plan.
     escalated:     True when a new divergence escalation was submitted.
     reason:        Why a NO_RESULT outcome concluded nothing; None otherwise.
     """
@@ -4053,6 +4127,10 @@ class DriftCheckResult:
     # remote_category) -- the sibling record of the same two-arm comparison.
     local_category: str = ''
     remote_category: str = ''
+    local_failing_names: tuple[str, ...] | None = ()
+    remote_failing_names: tuple[str, ...] | None = ()
+    local_archive_paths: tuple[str, ...] = ()
+    remote_archive_paths: tuple[str, ...] = ()
     escalated: bool = False
     reason: NoResultReason | None = None
 
@@ -4137,18 +4215,24 @@ def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any
         if finding.outcome is DriftOutcome.DIVERGED:
             data['escalated'] = escalated
         return data
-    local, remote = finding.local, finding.remote
-    assert local is not None and remote is not None
-    # verdict_parity_ok's drift-detective payload, unchanged.  Both *_category
-    # keys are emitted UNCONDITIONALLY ('' for a clean arm) so a consumer never
-    # has to tell an absent key apart from a clean result.
+    assert finding.local is not None and finding.remote is not None
+    # verdict_parity_ok's drift-detective payload.  Every per-arm key is
+    # emitted UNCONDITIONALLY ('' / [] for a clean arm; failing names None for
+    # a red arm that named no test) so a consumer never has to tell an absent
+    # key apart from a clean result.  The per-arm values are each run's own
+    # wire form (DriftLegRun.to_wire), the encoding drift_check_* carries too.
+    local, remote = finding.local.to_wire(), finding.remote.to_wire()
     return {
         'merge_sha': finding.merge_sha,
-        'local_runner': local.host,
-        'remote_runner': remote.host,
-        'passed': local.passed,
-        'local_category': local.category,
-        'remote_category': remote.category,
+        'local_runner': local['host'],
+        'remote_runner': remote['host'],
+        'passed': local['passed'],
+        'local_category': local['category'],
+        'remote_category': remote['category'],
+        'local_failing_names': local['failing_names'],
+        'remote_failing_names': remote['failing_names'],
+        'local_archive_paths': local['archive_paths'],
+        'remote_archive_paths': remote['archive_paths'],
     }
 
 
@@ -4168,6 +4252,10 @@ def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
         remote_passed=remote.passed,
         local_category=local.category,
         remote_category=remote.category,
+        local_failing_names=local.failing_names,
+        remote_failing_names=remote.failing_names,
+        local_archive_paths=local.archive_paths,
+        remote_archive_paths=remote.archive_paths,
         escalated=escalated,
     )
 
@@ -4230,9 +4318,10 @@ class DriftDetector:
         because its sibling failed; an unexpected leg exception is raised once
         both legs have ended.
 
-        Side-effects, None-safe: one outcome event (verdict_parity_ok keeps its
+        Side-effects, None-safe: one outcome event (verdict_parity_ok carries
         {merge_sha, local_runner, remote_runner, passed, local_category,
-        remote_category} payload; drift_check_* carry
+        remote_category, local_failing_names, remote_failing_names,
+        local_archive_paths, remote_archive_paths}; drift_check_* carry
         DriftFinding.event_data), and on DIVERGED alone the dedup'd L1
         escalation.  No eligible remote or a RunnerUnavailable leg is
         NO_RESULT; a remote RunnerUnavailable is also reported through

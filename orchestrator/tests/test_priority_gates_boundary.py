@@ -160,7 +160,6 @@ class _SchedulerRig:
             psi_admission=PsiAdmissionConfig(enabled=False),
             starvation_watchdog=StarvationWatchdogConfig(enabled=False),
         )
-        config.fairness.skip_threshold = 9999
         return Scheduler(
             config,
             event_store=EventStore(self.root / 'runs.db', 'run-9940'),
