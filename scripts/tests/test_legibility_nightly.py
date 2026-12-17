@@ -5428,6 +5428,34 @@ class TestAPoolRefusalDeferral:
         assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
         assert runner.recorded()['deferral_release_at'] is None
 
+    @staticmethod
+    def _raising_recorder(night, *, barren_escalated, completion_alarm_landed):
+        raise OSError('synthetic state-write failure')
+
+    @pytest.mark.parametrize('broken', ['recorder-raises', 'state-file-garbage'])
+    def test_a_deferral_naming_no_release_posts_even_when_its_state_is_broken(
+        self, tmp_path, broken,
+    ):
+        """The alarm is decided inside the pass's best-effort recording, which
+        swallows a state failure. A deferral naming no release must still post
+        exactly once when the record cannot be written or the prior cannot be
+        read."""
+        if broken == 'recorder-raises':
+            runner = _NightRunner(tmp_path, recorder=self._raising_recorder)
+        else:
+            runner = _NightRunner(tmp_path)
+            path = trickle_state.trickle_state_path('testproj')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{not json')
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+
     @pytest.mark.parametrize(('invoke', 'posts'), [
         pytest.param(_fake_invoke_reserve_refused(_RESERVE_RELEASE), 0, id='promised'),
         pytest.param(_fake_invoke_capped, 1, id='no-release'),
