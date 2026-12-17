@@ -1,7 +1,10 @@
 """Test helpers for :mod:`shared.usage_gate`.
 
 ``make_gate_mock()`` is the canonical way to build a mock ``UsageGate`` for
-tests. Use it anywhere a real gate would be overkill.
+tests. Use it anywhere a real gate would be overkill. ``drive_to()`` puts one
+account of a REAL gate in a chosen phase through the gate's public calls only;
+use it wherever a test needs an account capped, probing, claimed or failing
+authentication.
 
 **Why a helper and not bare ``MagicMock(spec=UsageGate)``.**  Since
 commit 065e95a4c9, ``shared.cli_invoke.invoke_with_cap_retry`` routes every
@@ -32,9 +35,19 @@ with ``detect_cap_hit``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
-from shared.account_state import ACCOUNT_POOL_BACKENDS, scope_for
+from shared.account_reserve import WorkClass, WorkKind
+from shared.account_state import (
+    ACCOUNT_POOL_BACKENDS,
+    AccountLease,
+    AccountPhase,
+    AccountSnapshot,
+    scope_for,
+)
+from shared.cli_result import AgentResult
 from shared.config_models import UsageCapConfig
 from shared.invocation_outcome import (
     OK,
@@ -53,7 +66,7 @@ from shared.usage_gate import (
     UsageGate,
 )
 
-__all__ = ['make_gate_mock']
+__all__ = ['drive_to', 'make_gate_mock']
 
 
 def make_gate_mock(**overrides) -> MagicMock:
@@ -272,3 +285,206 @@ def make_gate_mock(**overrides) -> MagicMock:
 
     gate.invoke_slot = MagicMock(side_effect=_make_invoke_slot_cm)
     return gate
+
+
+# ── drive_to: a real gate's account, put in a phase through public calls ─────
+
+_ESSENTIAL = WorkClass(kind=WorkKind.ESSENTIAL)
+_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+_CAP_BANNER = "You've hit your usage limit"
+
+_Step = Callable[[UsageGate, str, datetime | None], None]
+
+
+def drive_to(
+    gate: UsageGate,
+    name: str,
+    phase: AccountPhase,
+    *,
+    resets_at: datetime | None = None,
+) -> AccountSnapshot:
+    """Put account *name* of the real *gate* in *phase*; return its snapshot.
+
+    Every move is one of the gate's public calls: ``try_lease`` (with an
+    ESSENTIAL work class, so an allowance reserve never refuses the drive),
+    ``InvokeSlot.observe`` on a scripted CLI result (a cap banner, an HTTP
+    401, a success) and ``reopen_expired_caps`` standing in for the clock.
+    ``phase`` is never written. So each edge carries the side effects the real
+    one does: the generation bump and ``_open`` recompute, the cap_hit,
+    resumed, auth_failed and failover cost events, the failover tracker, and,
+    when an event loop is running, the resume-probe task (``wait_for_reset``)
+    or the auth re-probe task (``auth_reprobe_enabled``) the gate starts on
+    entering CAPPED or AUTH_FAILED.
+
+    Synchronous and never yields, so no parked ``before_invoke`` waiter runs
+    in the middle of a drive (``try_lease``'s single-caller contract).
+
+    *resets_at* is allowed only with CAPPED, and must be an aware, whole-minute
+    instant in the future: the cap banner carries it in its dated form, which
+    the classifier reads to the minute. A test needing any other reset writes
+    ``resets_at`` itself after the drive.
+
+    A drive to the current phase takes no edge. Raises ValueError, naming the
+    account, its phase and the target, for an unknown account and for every
+    route with no public edge: out of AUTH_FAILED (only a re-probe or SIGHUP
+    leaves it), out of PROBE_IN_FLIGHT (only the claim's holder settles it),
+    CAPPED to AUTH_FAILED, CAPPED to an open phase with no known reset, a
+    capped account to another reset, and a clock move that would also reopen
+    another capped account.
+    """
+    _check_reset_request(name, phase, resets_at)
+    if name not in gate.account_names:
+        raise ValueError(
+            f'drive_to: account {name!r} (phase unknown) cannot be driven to {phase.value}: '
+            f'the gate has no such account; it has {list(gate.account_names)}'
+        )
+    current = _snapshot(gate, name)
+    if current.phase is phase:
+        if resets_at is not None and resets_at != current.resets_at:
+            raise _refused(current, phase, f'it is already capped until {current.resets_at}')
+        return current
+    route = _ROUTES.get((current.phase, phase))
+    if route is None:
+        raise _refused(current, phase, _NO_ROUTE_REASONS.get(current.phase, _NO_EDGE))
+    if _reopen in route:
+        _check_reopen(gate, current, phase)
+    for step in route:
+        step(gate, name, resets_at)
+    reached = _snapshot(gate, name)
+    if reached.phase is not phase or (resets_at is not None and reached.resets_at != resets_at):
+        raise ValueError(
+            f'drive_to: account {name!r} asked for {phase.value} (resets_at={resets_at}) '
+            f'but reached {reached.phase.value} (resets_at={reached.resets_at})'
+        )
+    return reached
+
+
+def _check_reset_request(name: str, phase: AccountPhase, resets_at: datetime | None) -> None:
+    if resets_at is None:
+        return
+    problem = (
+        'it carries no reset' if phase is not AccountPhase.CAPPED
+        else 'it is naive' if resets_at.utcoffset() is None
+        else 'it is not a whole minute' if resets_at.second or resets_at.microsecond
+        else 'it is not in the future' if resets_at <= datetime.now(UTC)
+        else None
+    )
+    if problem is not None:
+        raise ValueError(
+            f'drive_to: account {name!r} to {phase.value} cannot take resets_at='
+            f'{resets_at.isoformat()}: {problem}; a cap banner carries only an aware, '
+            f'whole-minute, future reset, and only on a cap'
+        )
+
+
+def _snapshot(gate: UsageGate, name: str) -> AccountSnapshot:
+    return next(snap for snap in gate.account_snapshot() if snap.name == name)
+
+
+def _refused(current: AccountSnapshot, phase: AccountPhase, why: str) -> ValueError:
+    return ValueError(
+        f'drive_to: account {current.name!r} is {current.phase.value}; no public edge '
+        f'reaches {phase.value}: {why}'
+    )
+
+
+def _lease(gate: UsageGate, name: str) -> AccountLease:
+    """Select *name* alone; selecting a PROBING account claims its probe slot."""
+    others = [other for other in gate.account_names if other != name]
+    lease = gate.try_lease(exclude=others, work_class=_ESSENTIAL)
+    if lease is None or lease.name != name:
+        raise ValueError(f'drive_to: account {name!r} could not be leased (got {lease!r})')
+    return lease
+
+
+def _observe(gate: UsageGate, name: str, result: AgentResult) -> None:
+    InvokeSlot(gate, _lease(gate, name)).observe(result)
+
+
+def _cap_banner(resets_at: datetime | None) -> str:
+    if resets_at is None:
+        return _CAP_BANNER
+    at = resets_at.astimezone(UTC)
+    meridiem = 'AM' if at.hour < 12 else 'PM'
+    return (
+        f'{_CAP_BANNER} · resets {_MONTHS[at.month - 1]} {at.day}, '
+        f'{at.hour % 12 or 12}:{at.minute:02d}{meridiem} (UTC)'
+    )
+
+
+def _observe_cap(gate: UsageGate, name: str, resets_at: datetime | None) -> None:
+    _observe(gate, name, AgentResult(success=False, output='', stderr=_cap_banner(resets_at)))
+
+
+def _cap_until_now(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
+    banner = f'{_CAP_BANNER} · resets in 0m'
+    _observe(gate, name, AgentResult(success=False, output='', stderr=banner))
+
+
+def _observe_auth_failure(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
+    _observe(gate, name, AgentResult(success=False, output='', api_error_status=401))
+
+
+def _observe_success(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
+    _observe(gate, name, AgentResult(success=True, output=''))
+
+
+def _claim(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
+    _lease(gate, name)
+
+
+def _reopen_instant(reset: datetime) -> datetime:
+    return max(reset, datetime.now(UTC))
+
+
+def _reopen(gate: UsageGate, name: str, _resets_at: datetime | None) -> None:
+    """Stand in for the clock passing *name*'s reset (``_check_reopen`` vetted it)."""
+    reset = _snapshot(gate, name).resets_at
+    gate.reopen_expired_caps(now=_reopen_instant(reset or datetime.now(UTC)))
+
+
+def _check_reopen(gate: UsageGate, current: AccountSnapshot, phase: AccountPhase) -> None:
+    """Refuse a clock move with no known reset, or one that would reopen another cap too."""
+    if current.phase is AccountPhase.CAPPED and current.resets_at is None:
+        raise _refused(current, phase, 'the clock reopens only a cap with a known reset')
+    instant = _reopen_instant(current.resets_at or datetime.now(UTC))
+    swept = [
+        snap.name for snap in gate.account_snapshot()
+        if snap.name != current.name and snap.phase is AccountPhase.CAPPED
+        and snap.resets_at is not None and snap.resets_at <= instant
+    ]
+    if swept:
+        raise _refused(
+            current, phase,
+            f'the clock reaching {instant.isoformat()} also reopens {swept}',
+        )
+
+
+# Each (current, target) pair the machine offers public edges for, as the steps
+# that take them in order. A pair absent here has no public route.
+_ROUTES: dict[tuple[AccountPhase, AccountPhase], tuple[_Step, ...]] = {
+    (AccountPhase.AVAILABLE, AccountPhase.CAPPED): (_observe_cap,),
+    (AccountPhase.PROBING, AccountPhase.CAPPED): (_observe_cap,),
+    (AccountPhase.AVAILABLE, AccountPhase.AUTH_FAILED): (_observe_auth_failure,),
+    (AccountPhase.PROBING, AccountPhase.AUTH_FAILED): (_observe_auth_failure,),
+    (AccountPhase.AVAILABLE, AccountPhase.PROBING): (_cap_until_now, _reopen),
+    (AccountPhase.CAPPED, AccountPhase.PROBING): (_reopen,),
+    (AccountPhase.AVAILABLE, AccountPhase.PROBE_IN_FLIGHT): (_cap_until_now, _reopen, _claim),
+    (AccountPhase.PROBING, AccountPhase.PROBE_IN_FLIGHT): (_claim,),
+    (AccountPhase.CAPPED, AccountPhase.PROBE_IN_FLIGHT): (_reopen, _claim),
+    (AccountPhase.PROBING, AccountPhase.AVAILABLE): (_observe_success,),
+    (AccountPhase.CAPPED, AccountPhase.AVAILABLE): (_reopen, _observe_success),
+}
+
+_NO_EDGE = 'the phase machine has no edge between them'
+_NO_ROUTE_REASONS: dict[AccountPhase, str] = {
+    AccountPhase.AUTH_FAILED: (
+        'only a successful auth re-probe or a SIGHUP leaves AUTH_FAILED, and neither '
+        'is a public call'
+    ),
+    AccountPhase.PROBE_IN_FLIGHT: (
+        'only the probe claim\'s holder settles it (observe on its slot, or '
+        'gate.release_probe_slot(token))'
+    ),
+    AccountPhase.CAPPED: 'CAPPED leaves only for PROBING, when the clock passes its reset',
+}
