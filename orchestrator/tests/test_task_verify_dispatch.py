@@ -42,9 +42,21 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
-from shared.project_layout import verify_outcomes_db
+from shared.project_layout import verify_logs_dir, verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
+from orchestrator.build_cache_facts import (
+    BuildCacheFacts,
+    BuildMode,
+    CacheBackend,
+    CachePolicy,
+    CacheReason,
+)
+from orchestrator.build_cache_observer import (
+    OBSERVATIONS_FILENAME,
+    BuildCacheObserver,
+    bound_process_observer,
+)
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import (
     GitConfig,
@@ -2129,3 +2141,72 @@ class TestRemotePriorityPick:
         assert result.passed is True
         assert h.only_sidecar()['reason'] == 'remote'
         assert h.picks == []
+
+
+# ---------------------------------------------------------------------------
+# Task 10786 (PRD canonical-build-path C10): every task verify that returns
+# reports its build_cache facts to the process observer
+# ---------------------------------------------------------------------------
+
+
+_BUILD_CACHE = BuildCacheFacts(
+    mode=BuildMode.CANON, backend=CacheBackend.SHARED, policy=CachePolicy.SHARED, reason=CacheReason.NONE,
+    hits=5, misses=1, write_errors=0, uncached_machine_flags=0, detached_server=0, wall_secs=2.0, cpu_secs=3.0,
+)
+
+
+def _with_build_cache(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(result, build_cache=_BUILD_CACHE)
+
+
+def _observation_rows(root: Path) -> list[dict[str, Any]]:
+    path = verify_logs_dir(root) / OBSERVATIONS_FILENAME
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+@pytest.mark.asyncio
+class TestBuildCacheObservations:
+    async def test_a_local_verdict_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy())
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        [row] = _observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('ws', 'task', '7')
+        assert row['build_cache'] == _BUILD_CACHE.to_wire()
+
+    async def test_a_remote_verdict_is_observed_on_its_runner(self, tmp_path: Path) -> None:
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, _ORCH_ONLY, transport=transport)
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            result = await h.call()
+
+        assert h.local.calls == []
+        assert result.build_cache == _BUILD_CACHE
+        [row] = _observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('laptop', 'task', '7')
+
+    async def test_a_cross_check_observes_the_remote_then_the_local_run(self, tmp_path: Path) -> None:
+        policy = dataclasses.replace(_ORCH_ONLY, cross_check_every_n=1)
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, policy, transport=transport)
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert h.only_sidecar()['reason'] == 'cross_check'
+        assert [row['host'] for row in _observation_rows(tmp_path / 'obs')] == ['laptop', 'ws']
+
+    async def test_a_verdict_without_facts_writes_no_row(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert _observation_rows(tmp_path / 'obs') == []
