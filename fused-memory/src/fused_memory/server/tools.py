@@ -10740,6 +10740,7 @@ def create_mcp_server(
             project_root,
             title=title,
             description=description,
+            prompt=prompt,
             memory_service=memory_service,
         )
         if _specimen_err is not None:
