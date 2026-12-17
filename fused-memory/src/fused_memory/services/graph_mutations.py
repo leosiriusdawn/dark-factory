@@ -21,6 +21,7 @@ from fused_memory.backends.graphiti_client import (
     read_all_valid_edges_checked,
     read_entity_nodes_checked,
 )
+from fused_memory.backends.identity_lock import IdentityLockOrder, IdentityLockReentry
 from fused_memory.middleware.entity_mint_storm_escalator import (
     emit_entity_mint_storm_escalation,
 )
@@ -518,7 +519,7 @@ class GraphMutations:
 
         1. Read every requested edge (deduplicated, first-seen order) and
            classify it with ``entity_split.py::plan_edge_move``. Any rejection
-           (not_found, duplicate_uuid, not_incident, self_loop) refuses the
+           (not_found, uuid_not_unique, not_incident, self_loop) refuses the
            whole split as ``SplitEntityInvalidEdges``, listing them all.
         2. Resolve or mint *new_name* through ``_resolve_or_mint``. A name that
            already resolves is refused (``SplitEntityNameExists``): a split
@@ -527,7 +528,9 @@ class GraphMutations:
         3. Move each edge with the BACKEND reassign_edge, guarded by
            ``expected_old_endpoint_uuid=entity_uuid``. Inside the hold only
            lock-free backend primitives run; the locking GraphMutations
-           wrappers would raise IdentityLockReentry. A failed move is
+           wrappers would raise IdentityLockReentry, which (like
+           IdentityLockOrder) escapes the split rather than being contained,
+           because it is a code defect. A failed move is
            contained: the outcome is 'partial', journaled as
            ``SplitEntityPartial``, and ``failed_edges`` says what to finish
            with reassign_edge. Each move refreshes the summaries of the node
@@ -539,6 +542,8 @@ class GraphMutations:
         Raises:
             ValueError: *edge_uuids* is empty; nothing is locked, read or journaled.
             IdentityLockBusy: the identity lock stayed held past the bound.
+            IdentityLockReentry, IdentityLockOrder: a move took an identity
+                lock; journaled as a failed op, never reported as 'partial'.
         """
         requested = list(dict.fromkeys(edge_uuids))
         if not requested:
@@ -590,7 +595,7 @@ class GraphMutations:
                 rejected.append(RejectedEdge(edge_uuid, EdgeRejection.NOT_FOUND))
                 continue
             except EdgeUuidNotUniqueError:
-                rejected.append(RejectedEdge(edge_uuid, EdgeRejection.DUPLICATE_UUID))
+                rejected.append(RejectedEdge(edge_uuid, EdgeRejection.UUID_NOT_UNIQUE))
                 continue
             planned = plan_edge_move(entity_uuid, detail)
             if isinstance(planned, RejectedEdge):
@@ -626,6 +631,9 @@ class GraphMutations:
                     move.edge_uuid, new_uuid, which_end=move.which_end, group_id=project_id,
                     expected_old_endpoint_uuid=entity_uuid,
                 )
+            except (IdentityLockReentry, IdentityLockOrder):
+                # A lock-discipline bug, not a failed move: let it fail the split loudly.
+                raise
             except Exception as exc:  # contained: the caller finishes it with reassign_edge
                 logger.warning(
                     'split_entity: moving edge %s off %s failed: %s',

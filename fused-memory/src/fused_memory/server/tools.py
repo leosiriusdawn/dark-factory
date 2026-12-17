@@ -8442,13 +8442,17 @@ def create_mcp_server(
         Mints through ensure_entity_node's gate (same allowlist and kill
         switch; canonical task names only, e.g. 'Task 3222'). Each move is
         lossless, as reassign_edge's is. Every edge is checked before anything
-        is written; an edge that is missing, duplicated, not touching
-        entity_uuid or a self-loop refuses the whole split
-        (SplitEntityInvalidEdges). A name that already resolves is refused
-        (SplitEntityNameExists): use reassign_edge to move edges onto an
-        existing node. Status 'partial' means the node was minted but some
-        moves failed: finish failed_edges with reassign_edge. IdentityLockBusy
-        is safe to retry. Use get_edge_by_uuid to choose the edges.
+        is written; an edge that is missing, shares its uuid with another
+        edge (repair the duplicate first), does not touch entity_uuid or is a
+        self-loop refuses the whole split (SplitEntityInvalidEdges). A name
+        that already resolves is refused (SplitEntityNameExists): use
+        reassign_edge to move edges onto an existing node. Status 'partial'
+        means the node was minted but some moves failed: finish failed_edges
+        with reassign_edge. IdentityLockBusy is safe to retry. Use
+        get_edge_by_uuid to choose the edges. The identity lock is held for
+        the whole split, re-summarising entity_uuid per edge, so a long list
+        blocks other identity writes: split a first batch, then reassign_edge
+        the rest onto new_entity_uuid.
 
         Args:
             entity_uuid: Full uuid of the node being split

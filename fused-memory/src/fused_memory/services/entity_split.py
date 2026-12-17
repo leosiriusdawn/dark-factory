@@ -22,7 +22,7 @@ class EdgeRejection(StrEnum):
     """Why a requested edge cannot be moved off the entity being split."""
 
     NOT_FOUND = 'not_found'
-    DUPLICATE_UUID = 'duplicate_uuid'
+    UUID_NOT_UNIQUE = 'uuid_not_unique'
     NOT_INCIDENT = 'not_incident'
     SELF_LOOP = 'self_loop'
 

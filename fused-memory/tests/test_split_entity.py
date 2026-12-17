@@ -17,6 +17,7 @@ from _id_resolver_fakes import FakeGraphiti, make_resolver
 from graphiti_core.errors import EdgeNotFoundError
 
 from fused_memory.backends.edge_detail import EdgeDetail, EdgeEndpoint, EdgeUuidNotUniqueError
+from fused_memory.backends.identity_lock import IdentityLockReentry
 from fused_memory.config.schema import EntityMintConfig
 from fused_memory.models.reconciliation import EventType, ReconciliationEvent
 from fused_memory.reconciliation.cli_stage_runner import (
@@ -179,7 +180,7 @@ class TestSplitEntityRefusals:
         assert result['error_type'] == 'SplitEntityInvalidEdges'
         assert result['invalid_edges'] == [
             {'edge_uuid': 'missing', 'reason': 'not_found'},
-            {'edge_uuid': 'dup', 'reason': 'duplicate_uuid'},
+            {'edge_uuid': 'dup', 'reason': 'uuid_not_unique'},
             {'edge_uuid': 'far', 'reason': 'not_incident'},
             {'edge_uuid': 'loop', 'reason': 'self_loop'},
         ]
@@ -249,6 +250,23 @@ class TestSplitEntityPartial:
         assert row['success'] is False
         assert row['error'] == 'SplitEntityPartial'
 
+    @pytest.mark.asyncio
+    async def test_a_lock_reentry_escapes_the_split_instead_of_becoming_partial(
+        self, mutations, graphiti, journal,
+    ):
+        """A move that re-takes the identity lock is a code defect: it must
+        fail the split loudly, not read as a transient partial."""
+        graphiti.reassign_edge.side_effect = IdentityLockReentry(PROJECT)
+
+        with pytest.raises(IdentityLockReentry):
+            await _split(mutations, ['e1', 'e2'])
+
+        graphiti.reassign_edge.assert_awaited_once()
+        row = _journal_row(journal)
+        assert row['success'] is False
+        assert row['error'] != 'SplitEntityPartial'
+        assert graphiti.identity_lock_held(PROJECT) is False
+
 
 class TestSplitEntityAfterTheLock:
     """The memory_updated events and the mint-storm count run once the lock is released."""
@@ -296,6 +314,21 @@ class TestSplitEntityAfterTheLock:
         await _split(mutations, ['e1'], agent_id='curator-split')
 
         assert mutations.entity_mint_storm_tracked_agents == {'curator-split'}
+
+    @pytest.mark.asyncio
+    async def test_a_split_whose_every_move_failed_still_counts_its_mint(
+        self, mutations, graphiti, pushes,
+    ):
+        """The node was minted even though it carries no moved edge, so the
+        storm alarm counts it, and nothing is announced."""
+        graphiti.reassign_edge.side_effect = RuntimeError('FalkorDB went away')
+
+        result = await _split(mutations, ['e1', 'e2'], agent_id='curator-split')
+
+        assert result['status'] == 'partial'
+        assert result['moved_edges'] == []
+        assert mutations.entity_mint_storm_tracked_agents == {'curator-split'}
+        assert pushes == []
 
     @pytest.mark.asyncio
     async def test_a_refused_split_counts_no_mint(self, mutations, graphiti):
