@@ -2114,11 +2114,12 @@ merge_evidence:
 # request below 'high' rises one tier per promote_after_secs waited since its own
 # enqueue. That period is what scripts/merge_pool_promotion_period.py printed for
 # 2026-11-28..2026-12-12: n=402 merge requests, p95 33947 s, rounded up to the
-# hour. Order stays arrival until gate ι2 (the human gate of D14) flips it; picks
-# still record the promoted rank. Both leaves are green tier: they apply at the
-# next mcp__escalation__reload_config.
+# hour. Leo's 2026-12-17 ruling on gate 9937 flipped order to priority (task
+# 14414) on a 14-day readout of 153 picks: 35 would differ, 0 overtakes across a
+# confirmed conflict. Picks record the promoted rank. Both leaves are green tier:
+# they apply at the next mcp__escalation__reload_config.
 merge_pool:
-  order: arrival
+  order: priority
   promote_after_secs: 36000
 
 # Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
