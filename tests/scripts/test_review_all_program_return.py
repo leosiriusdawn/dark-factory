@@ -289,10 +289,10 @@ def test_a_filed_task_of_another_run_is_a_contradiction(reader: Any) -> None:
 
 
 def test_an_unadopted_filed_task_must_carry_the_streams_prd_path(reader: Any) -> None:
-    unadopted = _mutated('S1.decompose.json', _set_filed(0, task_id=108, gate_dep=False))
-    reasons = _contradictions(_validate(unadopted, reader, AUTHORED))['filed[0].task_id']
+    unadopted = _mutated('S1.decompose.json', _set_filed(1, task_id=108, gate_dep=False))
+    reasons = _contradictions(_validate(unadopted, reader, AUTHORED))['filed[1].task_id']
     assert any('prd_path' in reason for reason in reasons)
-    adopted = _mutated('S1.decompose.json', _set_filed(0, task_id=108, gate_dep=False, adopted=True))
+    adopted = _mutated('S1.decompose.json', _set_filed(1, task_id=108, gate_dep=False, adopted=True))
     assert _validate(adopted, reader, AUTHORED).ok
 
 

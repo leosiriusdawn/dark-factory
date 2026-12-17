@@ -1958,6 +1958,51 @@ def _released_rejections(ret: PrdReturn, reads: _StoreReads) -> list[Rejection]:
     return rejections
 
 
+def _carrier_listed_rejections(ret: PrdReturn) -> list[Rejection]:
+    listed = [*(f'filed[{i}]' for i, filed in enumerate(ret.filed) if filed.task_id == ret.carrier),
+              *(f'held[{i}]' for i, held in enumerate(ret.held) if held.task_id == ret.carrier)]
+    return [_contradiction('carrier', f'task {ret.carrier} is also {where}; the carrier is no '
+                           'program task of the batch') for where in listed]
+
+
+def _carrier_parked_rejections(row: TaskRow) -> list[Rejection]:
+    """A carrier holds its batch merge-deferred under merge_carrier_hold until its PRD family lands."""
+    statuses = task_statuses.TaskStatus
+    hold = row.metadata.get('merge_carrier_hold')
+    if row.status == statuses.DONE or (row.status == statuses.MERGE_DEFERRED and hold is True):
+        return []
+    return [_contradiction(
+        'carrier', f'task {row.task_id} is {row.status} with merge_carrier_hold {hold!r}; a carrier '
+        f'must be parked {statuses.MERGE_DEFERRED} under merge_carrier_hold until its PRD family lands')]
+
+
+def _unwired_root(row: TaskRow, batch: set[int], carrier: int) -> bool:
+    """A batch task with no batch prerequisite that does not wait on the carrier."""
+    return not batch.intersection(row.dependencies) and carrier not in row.dependencies
+
+
+def _carrier_root_rejections(ret: PrdReturn, carrier: int, reads: _StoreReads) -> list[Rejection]:
+    batch = {f.task_id for f in ret.filed if not f.adopted} | {h.task_id for h in ret.held}
+    batch.discard(carrier)
+    rows = [row for row in map(reads.task, sorted(batch)) if row is not None]
+    return [
+        _contradiction('carrier', f'task {row.task_id} is a root of the batch (no batch '
+                       f'prerequisite) and does not depend on carrier {carrier}: {list(row.dependencies)}')
+        for row in rows if _unwired_root(row, batch, carrier)
+    ]
+
+
+def _carrier_rejections(ret: PrdReturn, reads: _StoreReads) -> list[Rejection]:
+    """The carrier is no program task, is parked, and every root of the batch waits on it."""
+    if ret.carrier is None:
+        return []
+    listed = _carrier_listed_rejections(ret)
+    row = reads.task(ret.carrier)
+    if row is None:
+        return [*listed, _contradiction('carrier', f'task {ret.carrier} is absent from the store')]
+    return [*listed, *_carrier_parked_rejections(row), *_carrier_root_rejections(ret, ret.carrier, reads)]
+
+
 def _check_store(
     ret: PrdReturn, views: Mapping[str, StreamView], store: StoreView,
 ) -> tuple[list[Rejection], str | None]:
@@ -1971,5 +2016,6 @@ def _check_store(
         *_gate_dep_rejections(ret, reads),
         *_held_rejections(ret, reads),
         *_released_rejections(ret, reads),
+        *_carrier_rejections(ret, reads),
     ]
     return rejections, reads.measured_at
