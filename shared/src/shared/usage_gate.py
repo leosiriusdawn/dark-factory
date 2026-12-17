@@ -729,9 +729,17 @@ class UsageGate:
         per-account ``pause_started_at``/``auth_failed_at`` clearing).
         ``_total_pause_secs`` is a purely gate-level measure: only the
         gate-level ``_pause_started_at`` clock above feeds it, so a pause is
-        counted exactly once regardless of how many accounts it affects. The
-        ``resumed``/``auth_resumed`` cost events are NOT fired here — they
-        stay in the async callers that carry a probe-count label.
+        counted exactly once regardless of how many accounts it affects.
+
+        It is also the sole writer of ``acct.resets_at`` across a phase edge
+        (D11): entering CAPPED stores *resets_at* and writes the account's
+        ``cap_hit`` (:meth:`_record_cap_event`), and every edge out of CAPPED,
+        SIGHUP's forced reset included, writes its ``resumed`` dual
+        (:meth:`_record_cap_resumed`) labelled with *reason*.  A repeat cap
+        detection on a CAPPED account takes no edge and goes through
+        :meth:`_refresh_resets_at`.  ``auth_resumed`` stays in
+        ``_reprobe_account``.  The AUTH_FAILED entry carries *resets_at* as
+        event detail only.
 
         ``clear_near_cap`` defaults to True (the phase write always implies
         a fresh near-cap read for every caller except one): ``release_probe_slot``
@@ -776,6 +784,7 @@ class UsageGate:
         # assertion).
         if old_phase == AccountPhase.CAPPED and new_phase != AccountPhase.CAPPED:
             acct.pause_started_at = None
+            self._record_cap_resumed(acct, reason or f'left capped for {new_phase.value}')
         if old_phase == AccountPhase.AUTH_FAILED and new_phase != AccountPhase.AUTH_FAILED:
             acct.auth_failed_at = None
         if (old_phase == AccountPhase.CAPPED and new_phase == AccountPhase.PROBING) or (
@@ -866,19 +875,16 @@ class UsageGate:
                 acct.pause_started_at = datetime.now(UTC)
             if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
                 acct.auth_reprobe_task.cancel()
+            acct.resets_at = resets_at
             self._start_account_resume_probe(acct)
-            if self._cost_store:
-                details: dict[str, str] = {'reason': reason}
-                if resets_at is not None:
-                    details['resets_at'] = resets_at.isoformat()
-                self._fire_cost_event(acct.name, 'cap_hit', json.dumps(details))
+            self._record_cap_event(acct, reason, resets_at, None)
         elif new_phase == AccountPhase.AUTH_FAILED:
             acct.auth_failed_at = datetime.now(UTC)
             if acct.resume_task is not None and not acct.resume_task.done():
                 acct.resume_task.cancel()
             self._start_auth_reprobe(acct)
             if self._cost_store:
-                details = {'reason': reason}
+                details: dict[str, str] = {'reason': reason}
                 if resets_at is not None:
                     details['resets_at'] = resets_at.isoformat()
                 self._fire_cost_event(acct.name, 'auth_failed', json.dumps(details))
@@ -886,6 +892,46 @@ class UsageGate:
             self._arm_probe_hold(acct)
 
         self._after_transition_for_reserve(acct, new_phase)
+
+    def _refresh_resets_at(self, acct: AccountState, resets_at: datetime | None) -> None:
+        """Overwrite a CAPPED account's reset on a repeat detection: no edge, no event.
+
+        The one writer of ``acct.resets_at`` besides :meth:`_transition`
+        (D11).  The overwrite is verbatim, as before: whether a repeat without
+        a reset should erase a known one is not this method's question.
+
+        Raises :class:`IllegalTransitionError` unless *acct* is CAPPED (INV-2):
+        any other phase takes its reset only through a phase edge.
+        """
+        if acct.phase != AccountPhase.CAPPED:
+            raise IllegalTransitionError(
+                f'resets_at of account {acct.name!r} refreshed in phase {acct.phase}: '
+                'only a CAPPED account takes a repeat reset'
+            )
+        acct.resets_at = resets_at
+
+    def _record_cap_event(
+        self, acct: AccountState, reason: str, resets_at: datetime | None, scope: str | None,
+    ) -> None:
+        """Write the one ``cap_hit`` row for a cap on *acct* (D11).
+
+        Details are the reason, the reset (ISO) when known, and the scope when
+        the cap is a per-model overlay.
+        """
+        if not self._cost_store:
+            return
+        details: dict[str, str] = {'reason': reason}
+        if resets_at is not None:
+            details['resets_at'] = resets_at.isoformat()
+        if scope is not None:
+            details['scope'] = scope
+        self._fire_cost_event(acct.name, 'cap_hit', json.dumps(details))
+
+    def _record_cap_resumed(self, acct: AccountState, label: str) -> None:
+        """Write the ``resumed`` row that answers *acct*'s account-level ``cap_hit`` (D11)."""
+        if not self._cost_store:
+            return
+        self._fire_cost_event(acct.name, 'resumed', json.dumps({'label': label}))
 
     def _after_transition_for_reserve(self, acct: AccountState, new_phase: AccountPhase) -> None:
         """The reserve's side of a phase edge (PRD §6.3 and §6.6).
@@ -1848,10 +1894,9 @@ class UsageGate:
         if scope is not None:
             # Scoped (per-model) cap overlay — invariant S5: cap ONLY this
             # account's model-scope, leaving the account-level phase machine
-            # untouched. _transition is both the sole phase writer AND the
-            # account-level cap_hit event site, so the scoped path deliberately
-            # bypasses it and fires its own cap_hit event (scope detail added)
-            # to preserve observability without transitioning the account.
+            # untouched. The scoped path takes no edge, so it writes its
+            # cap_hit (scope detail added) through the same _record_cap_event
+            # the account-level edge uses.
             # Consequence (task 4096): because this branch takes NO phase
             # transition, a caller holding a PROBE_IN_FLIGHT claim owns
             # releasing it — this handler will not do it for them (see
@@ -1861,28 +1906,22 @@ class UsageGate:
             # None-backoff policy is γ's (task 2857).
             self._scopes().record_cap(acct, scope, resets_at, datetime.now(UTC))
             logger.warning(f'Account {acct.name} scope {scope!r} CAPPED: {reason}')
-            if self._cost_store:
-                details: dict[str, str] = {'reason': reason, 'scope': scope}
-                if resets_at is not None:
-                    details['resets_at'] = resets_at.isoformat()
-                self._fire_cost_event(acct.name, 'cap_hit', json.dumps(details))
+            self._record_cap_event(acct, reason, resets_at, scope)
             return True
 
-        # resets_at is refreshed unconditionally (even on a same-phase repeat
-        # detection) — it feeds the resume-probe backoff target and
-        # _refresh_capped_accounts, independent of whether a phase edge fires.
-        acct.resets_at = resets_at
         logger.warning(f'Account {acct.name} CAPPED: {reason}')
         self._note_reserve_drift(acct, resets_at)
         if acct.phase != AccountPhase.CAPPED:
-            # _transition owns: the phase write, near_cap clear, the
-            # centralized _open recompute, cancelling/starting the
+            # _transition owns: the phase write, the resets_at write, near_cap
+            # clear, the centralized _open recompute, cancelling/starting the
             # opposite/matching background task, the cap_hit cost event, and
-            # gate-level pause bookkeeping. A same-phase repeat call (already
-            # CAPPED) is a pure no-op here — the old inline mutations had no
-            # legality concept and would silently re-run every field write
-            # and re-fire the cost event on every repeat detection.
+            # gate-level pause bookkeeping.
             self._transition(acct, AccountPhase.CAPPED, resets_at=resets_at, reason=reason)
+        else:
+            # A repeat detection takes no edge and writes no second cap_hit,
+            # but its reset still feeds the resume-probe backoff target and
+            # _refresh_capped_accounts.
+            self._refresh_resets_at(acct, resets_at)
         return True
 
     def _note_reserve_drift(self, acct: AccountState, resets_at: datetime | None) -> None:
@@ -2208,7 +2247,9 @@ class UsageGate:
             # An AUTH_FAILED account is left to _reprobe_account, which
             # un-blocks it only on a probe that ran and succeeded (task 5946).
             if acct.phase != AccountPhase.AUTH_FAILED:
-                self._transition(acct, AccountPhase.AVAILABLE, force=True)
+                self._transition(
+                    acct, AccountPhase.AVAILABLE, force=True, reason='operator reset (SIGHUP)',
+                )
         logger.info(f'SIGHUP: reloaded {len(self._accounts)} account(s); firing probes')
         await asyncio.gather(
             *(self._reprobe_account(a) for a in self._accounts),
@@ -2568,7 +2609,7 @@ class UsageGate:
                 # reset, pause-time consumption into _total_pause_secs, and the
                 # centralized _open recompute (gate: one task confirms before
                 # opening to all — PROBING, not AVAILABLE).
-                self._transition(acct, AccountPhase.PROBING)
+                self._transition(acct, AccountPhase.PROBING, reason='reset time passed')
                 any_uncapped = True
 
         return any_uncapped
@@ -2674,21 +2715,15 @@ class UsageGate:
                 # IllegalTransitionError inside this fire-and-forget task. The
                 # confirmed probe still ends the loop either way (return below).
                 if acct.phase == AccountPhase.CAPPED:
-                    # Captured before _transition resets probe_count — the event
-                    # label below reports the probe number that confirmed.
-                    confirmed_probe_num = acct.probe_count
+                    # Captured before _transition resets probe_count — the
+                    # resumed label reports the probe number that confirmed.
+                    n = acct.probe_count
                     # _transition owns: the phase write (-> PROBING, gate: let one
                     # real task confirm first), near_cap clear, probe_count reset,
-                    # pause-time consumption into _total_pause_secs, and the
-                    # centralized _open recompute.
-                    self._transition(acct, AccountPhase.PROBING)
+                    # pause-time consumption into _total_pause_secs, the
+                    # centralized _open recompute, and the resumed row.
+                    self._transition(acct, AccountPhase.PROBING, reason=f'probe #{n} confirmed')
                     logger.info(f'Account {acct.name} RESUMED (probe confirmed)')
-                    if self._cost_store:
-                        await self._write_cost_event(
-                            acct.name,
-                            'resumed',
-                            json.dumps({'label': f'probe #{confirmed_probe_num} confirmed'}),
-                        )
                 return
             else:
                 logger.info(
@@ -2760,13 +2795,9 @@ class UsageGate:
         if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
             acct.auth_reprobe_task.cancel()
         acct.auth_reprobe_task = None
-        # resets_at is persisted here (mirrors _handle_cap_detected) —
-        # _transition only threads resets_at into the cap_hit cost-event
-        # details, it does not write acct.resets_at itself.
-        acct.resets_at = verdict.resets_at
-        # _transition owns: the phase write, clearing auth_failed_at, starting
-        # the account-resume probe loop, the cap_hit cost event, and the
-        # centralized _open recompute.
+        # _transition owns: the phase write, the resets_at write, clearing
+        # auth_failed_at, starting the account-resume probe loop, the cap_hit
+        # cost event, and the centralized _open recompute.
         self._transition(
             acct,
             AccountPhase.CAPPED,

@@ -512,6 +512,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         mock_write.assert_awaited_once()
         args = mock_write.call_args[0]
@@ -541,6 +543,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         details = json.loads(mock_write.call_args[0][2])
         assert 'label' in details
@@ -567,6 +571,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         mock_write.assert_not_awaited()
 
@@ -594,6 +600,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         # Only the 'resumed' event on success, not a 'failed' event
         assert mock_write.await_count == 1
@@ -622,6 +630,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         details = json.loads(mock_write.call_args[0][2])
         assert details['label'] == 'probe #1 confirmed'
@@ -651,6 +661,8 @@ class TestProbeLoopCostEvents:
             await asyncio.wait_for(
                 gate._account_resume_probe_loop(acct), timeout=5,
             )
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         assert mock_write.await_count == 1
         details = json.loads(mock_write.call_args[0][2])
@@ -2229,6 +2241,8 @@ class TestProbeLoopSpawnFault:
 
         with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
             await _drive_loop(gate, acct, max_sleeps=20)
+            # _transition writes 'resumed' fire-and-forget (D11): let it land.
+            await asyncio.sleep(0)
 
         assert not acct.capped
         assert mock_write.await_count == 1

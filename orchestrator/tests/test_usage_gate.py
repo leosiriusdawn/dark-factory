@@ -1062,6 +1062,17 @@ class TestCostStoreCapHitEvent:
 # --- CostStore resumed event ---
 
 
+async def _drain_cost_events(gate) -> None:
+    """Await the gate's fire-and-forget cost-event writes.
+
+    Since task 9804 (D11) _transition writes the 'resumed' row through the
+    gate's fire-and-forget writer, so it lands one tick after the loop returns.
+    """
+    tasks = list(getattr(gate, '_background_tasks', ()))
+    if tasks:
+        await asyncio.gather(*tasks)
+
+
 class TestCostStoreResumedEvent:
     @pytest.mark.asyncio
     async def test_resumed_event_after_past_reset(self):
@@ -1078,6 +1089,7 @@ class TestCostStoreResumedEvent:
         acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)  # past
 
         await gate._account_resume_probe_loop(acct)
+        await _drain_cost_events(gate)
 
         mock_cs.save_account_event.assert_called_once()
         call = mock_cs.save_account_event.call_args
@@ -1102,6 +1114,7 @@ class TestCostStoreResumedEvent:
         await asyncio.wait_for(
             gate._account_resume_probe_loop(acct), timeout=3.0,
         )
+        await _drain_cost_events(gate)
 
         mock_cs.save_account_event.assert_called_once()
         call = mock_cs.save_account_event.call_args
@@ -1121,6 +1134,7 @@ class TestCostStoreResumedEvent:
         acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
 
         await gate._account_resume_probe_loop(acct)
+        await _drain_cost_events(gate)
 
         call = mock_cs.save_account_event.call_args
         all_args = list(call.args) + list(call.kwargs.values())
