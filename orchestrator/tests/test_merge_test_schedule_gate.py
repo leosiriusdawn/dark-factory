@@ -70,6 +70,8 @@ from orchestrator.verify_runner import LocalRunner
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
 BOUND = 8
+# How long the verify may legitimately take to be entered on a loaded host.
+_ENTRY_TIMEOUT = 30.0
 NON_GUARD_FILES = tuple(sorted((*A_FILES, *B_FILES)))
 
 
@@ -207,7 +209,7 @@ async def test_scenario_6_a_cancelled_verify_on_a_files_turn_covers_nothing(tmp_
     verifier = answering(green(), release=asyncio.Event())
 
     running = asyncio.create_task(scene.verify(merged, verifier))
-    await asyncio.wait_for(verifier.await_entry(), timeout=30)
+    await asyncio.wait_for(verifier.await_entry(), timeout=_ENTRY_TIMEOUT)
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running

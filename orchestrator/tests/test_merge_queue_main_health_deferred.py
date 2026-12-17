@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -353,7 +354,7 @@ class TestSpawnForwardsOriginIsLocal:
     """
 
     @staticmethod
-    def _red_signals(tmp_path: Path, **spawn_kwargs: bool) -> list[dict]:
+    def _red_signals(tmp_path: Path, **spawn_kwargs: Any) -> list[dict]:
         """Drive the real spawn to completion; return its main_health_red data.
 
         The probe verdict is forced positive so the signal is emitted at all;
