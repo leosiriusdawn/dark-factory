@@ -814,8 +814,10 @@ class TestTheWriteTimeCalibrationGate:
 
         report = await run_apply(
             store=harness.store(), ledger=ledger, limits=LIMITS, filer=RecordingFiler(),
-            source=RunSource.SWEEP,
-            approved_plan_sha256=pending_plan_sha256(ledger.pending_actions(RunSource.SWEEP)),
+            source=RunSource.SWEEP, projects=PROJECTS,
+            approved_plan_sha256=pending_plan_sha256(
+                ledger.pending_actions(RunSource.SWEEP, PROJECTS),
+            ),
         )
 
         rows = ledger.run_actions(planned.plan_run_id)
