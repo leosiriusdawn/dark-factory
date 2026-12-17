@@ -27,6 +27,21 @@ class ActiveHolds:
 
     holds: tuple[PauseHold, ...] = ()
 
+    def __post_init__(self) -> None:
+        classes = [hold.pause_class.value for hold in self.holds]
+        repeated = sorted({c for c in classes if classes.count(c) > 1})
+        if repeated:
+            raise ValueError(f'at most one hold per class; repeated: {repeated}')
+        out_of_order = [
+            (earlier.pause_class.value, later.pause_class.value)
+            for earlier, later in zip(self.holds, self.holds[1:], strict=False)
+            if later.held_since < earlier.held_since
+        ]
+        if out_of_order:
+            raise ValueError(
+                f'holds must be ordered oldest first by held_since; out of order: {out_of_order}'
+            )
+
     def __contains__(self, pause_class: object) -> bool:
         return any(hold.pause_class == pause_class for hold in self.holds)
 

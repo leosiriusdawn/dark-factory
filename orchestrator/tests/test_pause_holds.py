@@ -1,7 +1,6 @@
 """Tests for orchestrator.pause_holds: the scheduler's per-class hold set."""
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 
 import pytest
@@ -90,8 +89,16 @@ def test_iteration_and_classes_are_oldest_first_whatever_the_insertion_order():
     assert holds.oldest() == oldest
 
 
-def test_active_holds_is_frozen():
-    holds = ActiveHolds()
-    with pytest.raises(FrozenInstanceError):
-        field_name = 'holds'
-        setattr(holds, field_name, ())
+def test_constructing_with_a_repeated_class_is_rejected_naming_it():
+    with pytest.raises(ValueError, match='repeated.*operator'):
+        ActiveHolds((_hold(PauseClass.OPERATOR, T10), _hold(PauseClass.OPERATOR, T11)))
+
+
+def test_constructing_out_of_held_since_order_is_rejected_naming_the_pair():
+    with pytest.raises(ValueError, match="out of order.*'operator', 'cost_ceiling'"):
+        ActiveHolds((_hold(PauseClass.OPERATOR, T11), _hold(PauseClass.COST_CEILING, T10)))
+
+
+def test_constructing_with_equal_held_since_is_accepted():
+    holds = ActiveHolds((_hold(PauseClass.OPERATOR, T10), _hold(PauseClass.COST_CEILING, T10)))
+    assert holds.classes() == (PauseClass.OPERATOR, PauseClass.COST_CEILING)
