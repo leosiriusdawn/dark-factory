@@ -29,7 +29,6 @@ import pytest
 from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
-    RetryClock,
     SubprocessResult,
     build_failure_message,
     classify_agent_failure,
@@ -47,7 +46,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing import make_gate_mock
-from shared.testing_fake_clock import FakeClock
+from shared.testing_retry_clock import fake_retry_clock
 
 # The two stderr lines observed verbatim in esc-3118-1 (2026-07-28 ~16:31Z).
 FAST_EXIT_STDERR = (
@@ -521,8 +520,7 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
         # max_cap_retries is a second, independent bound: if the synthetic-cap
         # path ever fires, this turns what would be an unbounded pool-churn
         # loop into a loud AllAccountsCappedException instead of a hang.
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate,
             'test[cli-input-rejected]',
@@ -606,8 +604,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate,
             'test[reject-then-ok]',
@@ -632,8 +629,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate,
             'test[reject-fresh]',
@@ -660,8 +656,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate,
             'test[reject-no-session]',
@@ -681,8 +676,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate,
             'test[reject-prompt]',
@@ -701,8 +695,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _rejected())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate,
             'test[reject-twice]',
@@ -724,8 +717,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         slots = TestCliInputRejectedIsNeverReportedAsACapHit._capture_slots(gate)
         cli = _CountingCli(_rejected(), _rejected())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate,
             'test[reject-no-mutation]',
@@ -747,8 +739,7 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_plain_empty_output(), _succeeded())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate,
             'test[plain-empty]',

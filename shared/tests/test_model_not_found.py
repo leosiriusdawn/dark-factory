@@ -22,7 +22,6 @@ from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
     AllAccountsCappedException,
-    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
 )
@@ -34,7 +33,7 @@ from shared.invocation_outcome import (
     ServerError,
     classify_invocation,
 )
-from shared.testing_fake_clock import FakeClock
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountPhase, UsageGate
 
 NOT_FOUND_ERROR_BODY = (
@@ -236,8 +235,7 @@ class TestInvokeWithCapRetryModelNotFoundTerminalNoChurn:
         )
         cli = _CountingModelNotFoundCli(result)
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         try:
             returned = await invoke_with_cap_retry(
                 gate, 'model-not-found[terminal]',

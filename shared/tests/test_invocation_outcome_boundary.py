@@ -38,7 +38,6 @@ import pytest
 
 from shared.cli_invoke import (
     AgentResult,
-    RetryClock,
     invoke_with_cap_retry,
 )
 from shared.config_models import AccountConfig, UsageCapConfig
@@ -55,7 +54,7 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
-from shared.testing_fake_clock import FakeClock
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
     AccountPhase,
@@ -452,8 +451,7 @@ async def _drive_caphit_record_to_capped(record: dict) -> None:
     cap_result = agent_result_from_record(record)
     ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
 
-    fake = FakeClock()
-    clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+    fake, clock = fake_retry_clock()
     result = await invoke_with_cap_retry(
         gate, f'B3[{record["id"]}]',
         invoke_fn=scripted_cli(cap_result, ok_result),
@@ -540,8 +538,7 @@ class TestB3StrictFalseOnlyCapIsReturned:
             AgentResult(success=True, output='done', cost_usd=0.01),
         )
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         result = await invoke_with_cap_retry(
             gate, f'B3[{record["id"]}]', invoke_fn=cli, prompt='hi', clock=clock,
         )
@@ -577,8 +574,7 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
             AgentResult(success=True, output='done', cost_usd=0.01),
         )
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         result = await invoke_with_cap_retry(
             gate, f'B3[{record["id"]}]',
             invoke_fn=cli,
@@ -621,8 +617,7 @@ async def _drive_non_cap_error_and_assert_bounded(result: AgentResult) -> None:
     acct = gate._accounts[0]
     cli = scripted_cli(result)
 
-    fake = FakeClock()
-    clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+    fake, clock = fake_retry_clock()
     returned = await invoke_with_cap_retry(
         gate, 'B4[non-cap-marker]',
         invoke_fn=cli,
@@ -707,8 +702,7 @@ async def _assert_probe_in_flight_skew_does_not_skew_attribution(gate: UsageGate
     # sibling), not the skewed PROBE_IN_FLIGHT account.
     cost_store = RecordingCostStore()
     ok_result = AgentResult(success=True, output='done', cost_usd=0.02)
-    fake = FakeClock()
-    clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+    fake, clock = fake_retry_clock()
     result = await invoke_with_cap_retry(
         gate, 'B5[attribution]',
         invoke_fn=scripted_cli(ok_result),
@@ -788,8 +782,7 @@ class TestB6ReportAtomicity:
         gate._transition(probing_acct, AccountPhase.CAPPED)
         gate._transition(probing_acct, AccountPhase.PROBING)
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with pytest.raises(RuntimeError, match='boom'):
             await invoke_with_cap_retry(
                 gate, 'B6[exception]',
@@ -855,8 +848,7 @@ class TestB7StewardWedgeGuardInherited:
             builds += 1
             return 'rebuilt fresh prompt'
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         result = await invoke_with_cap_retry(
             gate, 'B7[wedge-guard]',
             invoke_fn=cli,

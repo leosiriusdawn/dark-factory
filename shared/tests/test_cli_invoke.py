@@ -28,14 +28,13 @@ from shared.cli_invoke import (
     _CAP_HIT_COOLDOWN_SECS,
     _MAX_CAP_COOLDOWN_SECS,
     CAP_HIT_RESUME_PROMPT,
-    RetryClock,
     invoke_with_cap_retry,
 )
 from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
-from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict
 
 pytestmark = pytest.mark.medium
@@ -120,8 +119,7 @@ class TestAccountNameThreading:
         result = _make_result()
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result(), result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
         )
@@ -157,8 +155,7 @@ class TestCapHitBackoff:
         result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[_make_cap_result(), result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label', prompt='hi', invoke_fn=mock_invoke, clock=clock,
         )
@@ -177,8 +174,7 @@ class TestCapHitBackoff:
         result = _make_result()
 
         invoke_fn = AsyncMock(return_value=result)
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
         )
@@ -200,8 +196,7 @@ class TestCapHitBackoff:
         result = _make_result()
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * 2 + [result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
         )
@@ -225,8 +220,7 @@ class TestCapHitBackoff:
         result = _make_result()
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * 3 + [result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
         )
@@ -252,8 +246,7 @@ class TestCapHitBackoff:
         result = _make_result()
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * num_hits + [result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label', prompt='hi', invoke_fn=invoke_fn, clock=clock,
         )
@@ -364,8 +357,7 @@ class TestInvokeWithCapRetryCostStore:
         result = _make_result()
 
         invoke_fn = AsyncMock(return_value=result)
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label',
             cost_store=cost_store, prompt='hi', invoke_fn=invoke_fn, clock=clock,
@@ -390,8 +382,7 @@ class TestCapHitResume:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[capped_result, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke, clock=clock,
         )
@@ -414,8 +405,7 @@ class TestCapHitResume:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[capped_result, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke, clock=clock,
         )
@@ -438,8 +428,7 @@ class TestCapHitResume:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[capped_result, failed_resume, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label', prompt='do stuff', invoke_fn=mock_invoke, clock=clock,
         )
@@ -468,8 +457,7 @@ class TestCapHitResume:
         r3 = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[r1, r2, r3])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label', prompt='original prompt here', invoke_fn=mock_invoke, clock=clock,
         )
@@ -503,8 +491,7 @@ class TestCapHitResume:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[failed_resume, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'test-label',
             prompt='do stuff',
@@ -566,8 +553,7 @@ class TestResumeFallbackCounter:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[failed_resume, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label',
             prompt='do stuff',
@@ -607,8 +593,7 @@ class TestResumeFallbackCounter:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[failed_resume_1, capped, failed_resume_2, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label',
             prompt='do stuff',
@@ -713,8 +698,7 @@ class TestResumeDiscardProgressTimeout:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[progress_timeout, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label',
             prompt='do stuff',
@@ -746,8 +730,7 @@ class TestResumeDiscardProgressTimeout:
         ok_result = _make_result()
 
         mock_invoke = AsyncMock(side_effect=[zero_output_timeout, ok_result])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'test-label',
             prompt='real prompt',
@@ -833,8 +816,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             stderr='Error: is already in use foo bar',
         )
         mock_invoke = AsyncMock(return_value=result)
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', prompt='hi', invoke_fn=mock_invoke, clock=clock,
         )
@@ -871,8 +853,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
             ),
         )
         mock_invoke = AsyncMock(return_value=result)
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', prompt='hi', invoke_fn=mock_invoke, clock=clock,
         )
@@ -897,8 +878,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
         )
         ok = _make_result(success=True, cost_usd=0.5)
         mock_invoke = AsyncMock(side_effect=[auth_failed, ok])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', prompt='hi', invoke_fn=mock_invoke, clock=clock,
         )
@@ -921,8 +901,7 @@ class TestInvokeWithCapRetryOutcomeRouting:
         )
         ok = _make_result(success=True, cost_usd=0.5)
         mock_invoke = AsyncMock(side_effect=[wedge, ok])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', prompt='real-prompt', resume_session_id='wedged-Y', invoke_fn=mock_invoke, clock=clock,
         )
@@ -961,8 +940,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1)
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
             await invoke_with_cap_retry(
                 gate, 'my-task', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
@@ -983,8 +961,7 @@ class TestCapWaitPeriodicLog:
         label = 'task-99-architect'
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
             await invoke_with_cap_retry(
                 gate, label, prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
@@ -1000,8 +977,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1, soonest_resets_at=reset_dt)
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
             await invoke_with_cap_retry(
                 gate, 'task-x', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
@@ -1016,8 +992,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1, soonest_resets_at=None)
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] + [_make_result()])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
             await invoke_with_cap_retry(
                 gate, 'task-x', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
@@ -1032,8 +1007,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=3)
 
         invoke_fn = AsyncMock(side_effect=[_make_cap_result()] * 3 + [_make_result()])
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
             await invoke_with_cap_retry(
                 gate, 'task', prompt='hi', cap_wait_sanity_secs=None, invoke_fn=invoke_fn, clock=clock,
@@ -1053,8 +1027,7 @@ class TestCapWaitPeriodicLog:
         #   hit-1 at t=0          → log emitted (last=0)
         #   hit-2 at t=5+295=300  → 300−0 < 600 → throttled
         #   hit-3 at t=310+395=705 → 705−0 >= 600 → log emitted
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         results = iter([_make_cap_result()] * 3 + [_make_result()])
         advances = iter([0.0, 295.0, 395.0, 0.0])
 

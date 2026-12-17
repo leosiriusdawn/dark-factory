@@ -25,23 +25,17 @@ from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
-    RetryClock,
     invoke_with_cap_retry,
     is_cli_invocation_rejected,
 )
 from shared.config_dir import TaskConfigDir
 from shared.testing import make_gate_mock
-from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict
 
 _ORIGINAL = 'the original prompt'
 _BUILT = 'BUILT FROM LIVE STATE'
-
-
-def _clock() -> RetryClock:
-    fake = FakeClock()
-    return RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
 
 
 def _ok() -> AgentResult:
@@ -153,7 +147,7 @@ async def _drive(
     inv = AsyncMock(side_effect=[trigger.first, _ok()])
     result = await invoke_with_cap_retry(
         gate, 'lbl-builder', config_dir=config_dir,
-        prompt=_ORIGINAL, rebuild_prompt=builder, invoke_fn=inv, clock=_clock(),
+        prompt=_ORIGINAL, rebuild_prompt=builder, invoke_fn=inv, clock=fake_retry_clock()[1],
         **trigger.invoke_kwargs,
     )
     return result, inv
@@ -196,7 +190,7 @@ class TestBuilderConsultedBeforeEveryRedispatch:
         inv = AsyncMock(side_effect=[_cap_banner(), _cap_banner(), _ok()])
         await invoke_with_cap_retry(
             gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            invoke_fn=inv, clock=_clock(),
+            invoke_fn=inv, clock=fake_retry_clock()[1],
         )
 
         assert builder.await_args_list == [call(), call()]
@@ -228,7 +222,7 @@ class TestBuilderConsultedBeforeEveryRedispatch:
         )
         await invoke_with_cap_retry(
             gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            invoke_fn=AsyncMock(side_effect=dispatch), clock=_clock(),
+            invoke_fn=AsyncMock(side_effect=dispatch), clock=fake_retry_clock()[1],
         )
 
         assert order == ['acquire', 'dispatch', 'acquire', 'build', 'dispatch']
@@ -259,7 +253,7 @@ class TestBuilderReturningNoneCancelsTheRetry:
         inv = AsyncMock(side_effect=[capped_attempt])
         result = await invoke_with_cap_retry(
             gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            invoke_fn=inv, clock=_clock(),
+            invoke_fn=inv, clock=fake_retry_clock()[1],
         )
 
         assert inv.await_count == 1
@@ -274,7 +268,7 @@ class TestBuilderReturningNoneCancelsTheRetry:
         builder = AsyncMock(return_value=None)
         await invoke_with_cap_retry(
             gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
-            invoke_fn=AsyncMock(side_effect=[_cap_banner()]), clock=_clock(),
+            invoke_fn=AsyncMock(side_effect=[_cap_banner()]), clock=fake_retry_clock()[1],
         )
 
         assert call('tok-second') not in gate.confirm_account_ok.call_args_list

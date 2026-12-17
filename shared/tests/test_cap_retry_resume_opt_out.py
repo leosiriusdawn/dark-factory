@@ -22,12 +22,11 @@ from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
-    RetryClock,
     invoke_with_cap_retry,
 )
 from shared.config_dir import TaskConfigDir
 from shared.testing import make_gate_mock
-from shared.testing_fake_clock import FakeClock
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict
 
 _ORIGINAL = 'the original prompt'
@@ -73,17 +72,12 @@ def _gate(caps: int) -> MagicMock:
     )
 
 
-def _clock() -> RetryClock:
-    fake = FakeClock()
-    return RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
-
-
 @pytest.mark.asyncio
 class TestResumeOnCapHitOptOut:
     async def test_first_dispatch_honours_preset_resume_then_cap_hit_retry_is_fresh(self):
         inv = AsyncMock(side_effect=[_capped('sess-1'), _ok()])
         await invoke_with_cap_retry(
-            _gate(1), 'lbl-preset', invoke_fn=inv, clock=_clock(),
+            _gate(1), 'lbl-preset', invoke_fn=inv, clock=fake_retry_clock()[1],
             resume_on_cap_hit=False, prompt=_ORIGINAL,
             resume_session_id='crashed-sess',
         )
@@ -96,7 +90,7 @@ class TestResumeOnCapHitOptOut:
     async def test_opt_out_retries_fresh_without_config_dir(self):
         inv = AsyncMock(side_effect=[_capped('sess-1'), _ok()])
         result = await invoke_with_cap_retry(
-            _gate(1), 'lbl-opt-out', invoke_fn=inv, clock=_clock(),
+            _gate(1), 'lbl-opt-out', invoke_fn=inv, clock=fake_retry_clock()[1],
             resume_on_cap_hit=False, prompt=_ORIGINAL,
         )
 
@@ -113,7 +107,7 @@ class TestResumeOnCapHitOptOut:
         _write_progressed_transcript(config_dir.path, 'sess-1')
         inv = AsyncMock(side_effect=[_capped('sess-1'), _ok()])
         await invoke_with_cap_retry(
-            _gate(1), 'lbl-opt-out', config_dir=config_dir, invoke_fn=inv, clock=_clock(),
+            _gate(1), 'lbl-opt-out', config_dir=config_dir, invoke_fn=inv, clock=fake_retry_clock()[1],
             resume_on_cap_hit=False, prompt=_ORIGINAL, session_id='sess-1',
         )
 
@@ -128,7 +122,7 @@ class TestResumeOnCapHitOptOut:
             _capped('sess-1'), _capped('sess-2'), _capped('sess-3'), _ok(),
         ])
         await invoke_with_cap_retry(
-            _gate(3), 'lbl-opt-out', invoke_fn=inv, clock=_clock(),
+            _gate(3), 'lbl-opt-out', invoke_fn=inv, clock=fake_retry_clock()[1],
             resume_on_cap_hit=False, prompt=_ORIGINAL,
         )
 
@@ -141,7 +135,7 @@ class TestResumeOnCapHitOptOut:
         inv = AsyncMock(side_effect=[_capped('sess-1'), _ok()])
         with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
             await invoke_with_cap_retry(
-                _gate(1), 'lbl-opt-out', invoke_fn=inv, clock=_clock(),
+                _gate(1), 'lbl-opt-out', invoke_fn=inv, clock=fake_retry_clock()[1],
                 resume_on_cap_hit=False, prompt=_ORIGINAL,
             )
 
@@ -156,7 +150,7 @@ class TestResumeOnCapHitOptOut:
     async def test_default_still_resumes(self):
         inv = AsyncMock(side_effect=[_capped('sess-1'), _ok()])
         await invoke_with_cap_retry(
-            _gate(1), 'lbl-default', invoke_fn=inv, clock=_clock(), prompt=_ORIGINAL,
+            _gate(1), 'lbl-default', invoke_fn=inv, clock=fake_retry_clock()[1], prompt=_ORIGINAL,
         )
 
         retry = inv.call_args_list[1].kwargs

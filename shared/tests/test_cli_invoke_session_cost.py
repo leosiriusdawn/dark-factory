@@ -20,12 +20,12 @@ import pytest
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_runner import invoke_claude_agent
-from shared.cli_invoke import AgentResult, RetryClock, invoke_with_cap_retry
+from shared.cli_invoke import AgentResult, invoke_with_cap_retry
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
-from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict
 
 pytestmark = pytest.mark.medium
@@ -186,10 +186,10 @@ async def _retry(
     invoke_fn = AsyncMock(side_effect=list(results))
     gate = make_gate_mock(verdicts=verdicts)
     kwargs.setdefault('prompt', 'p')
-    fake = FakeClock()
+    fake, clock = fake_retry_clock()
     await invoke_with_cap_retry(
         gate, 'lbl', invoke_fn=invoke_fn,
-        clock=RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep), **kwargs,
+        clock=clock, **kwargs,
     )
     return invoke_fn
 

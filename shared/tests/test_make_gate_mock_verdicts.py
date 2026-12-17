@@ -14,11 +14,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import RetryClock, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.invocation_outcome import classify_invocation
 from shared.testing import make_gate_mock
-from shared.testing_fake_clock import FakeClock
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict, SlotAlreadySettled
 
 pytestmark = pytest.mark.medium
@@ -44,14 +44,14 @@ async def _observe(gate: MagicMock, result: AgentResult, **slot_kwargs):
 
 
 async def test_the_loop_retries_a_capped_verdict_and_returns_the_served_one():
-    fake = FakeClock()
+    fake, clock = fake_retry_clock()
     gate = make_gate_mock(verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED])
     ok = _ok()
     invoke_fn = AsyncMock(side_effect=[_cap(), ok])
 
     got = await invoke_with_cap_retry(
         gate, 'verdicts', invoke_fn=invoke_fn, prompt='hi',
-        clock=RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep),
+        clock=clock,
     )
 
     assert invoke_fn.await_count == 2

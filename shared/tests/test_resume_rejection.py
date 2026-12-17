@@ -14,10 +14,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AgentResult, RetryClock, invoke_with_cap_retry, is_resume_rejected
+from shared.cli_invoke import AgentResult, invoke_with_cap_retry, is_resume_rejected
 from shared.testing import make_gate_mock
-from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict
 
 
@@ -109,10 +109,10 @@ async def _drive(
         verdicts=verdicts,
     )
     mock_invoke = AsyncMock(side_effect=side_effect)
-    fake = FakeClock()
+    fake, clock = fake_retry_clock()
     got = await invoke_with_cap_retry(
         gate, 'test-label', prompt='real task', invoke_fn=mock_invoke,
-        clock=RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep), **kwargs,
+        clock=clock, **kwargs,
     )
     return got, mock_invoke
 

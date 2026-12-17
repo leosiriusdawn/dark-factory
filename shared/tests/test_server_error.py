@@ -31,7 +31,6 @@ from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
     AllAccountsCappedException,
-    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
     is_server_error_status,
@@ -49,7 +48,7 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
-from shared.testing_fake_clock import FakeClock
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountPhase, UsageGate
 
 # The 529 "Overloaded" body the provider returns during a server-side outage.
@@ -591,8 +590,7 @@ class TestInvokeWithCapRetryServerError:
         cli = _CountingCli(result)
         store = _SpyCostStore()
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         try:
             returned = await invoke_with_cap_retry(
                 gate, 'server-error[row9]',
@@ -636,8 +634,7 @@ class TestInvokeWithCapRetryServerError:
         cli = _CountingCli(result)
         store = _SpyCostStore()
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         try:
             returned = await invoke_with_cap_retry(
                 gate, 'server-error[row1]',
@@ -688,8 +685,7 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(cap_result, ok_result)
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate, 'server-error[row10-cap]',
             invoke_fn=cli,
@@ -714,8 +710,7 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(auth_result, ok_result)
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate, 'server-error[row10-auth]',
             invoke_fn=cli,
@@ -748,8 +743,7 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(result, ok_result)
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         returned = await invoke_with_cap_retry(
             gate, 'server-error[non-5xx-no-net]',
             invoke_fn=cli,

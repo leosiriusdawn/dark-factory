@@ -73,8 +73,8 @@ from _usage_gate_test_helpers import (
     set_scope_cap,
 )
 
-from shared.cli_invoke import AgentResult, RetryClock, invoke_with_cap_retry
-from shared.testing_fake_clock import FakeClock
+from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountPhase
 
 pytestmark = pytest.mark.medium
@@ -100,8 +100,7 @@ class TestB1FableCapLeavesGeneralOpen:
         gate = make_gate(['a', 'b'])
         a, b = gate._accounts
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', model='claude-fable-5', backend='claude',
             invoke_fn=scripted_invoke(
@@ -116,8 +115,7 @@ class TestB1FableCapLeavesGeneralOpen:
         assert a.phase == AccountPhase.AVAILABLE  # NOT capped by the fable hit
         assert a.scope_caps[SCOPE].capped is True
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         general = await invoke_with_cap_retry(
             gate, 'lbl', model='sonnet', backend='claude',
             invoke_fn=scripted_invoke(ok_result()),
@@ -148,8 +146,7 @@ class TestB2ScopedFailoverCarriesScope:
     async def test_b2_scoped_failover_event_carries_scope(self):
         gate = make_gate(['a', 'b'], cost_store=make_mock_cost_store())
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         with patch.object(gate, '_fire_cost_event') as mock_fire:
             got = await invoke_with_cap_retry(
                 gate, 'lbl', model='claude-fable-5', backend='claude',
@@ -239,8 +236,7 @@ class TestB4GeneralCapDominatesEveryScope:
         gate = make_gate(['a', 'b'])
         a, b = gate._accounts
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', model='sonnet', backend='claude',
             invoke_fn=scripted_invoke(
@@ -288,8 +284,7 @@ class TestB5TimerUncapReactiveRecap:
             a, resets_at=now - timedelta(seconds=5), capped_at=now - timedelta(hours=1),
         )
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', model='claude-fable-5', backend='claude',
             invoke_fn=scripted_invoke(
@@ -337,8 +332,7 @@ class TestB6KillSwitchByteEquivalence:
         gate = make_gate(['a', 'b'], scoped_cap_models=[])
         a, b = gate._accounts
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', model='claude-fable-5', backend='claude',
             invoke_fn=scripted_invoke(
@@ -376,8 +370,7 @@ class TestB8NonClaudeBackendBypass:
             AgentResult(success=False, output='Error: usage limit reached'), ok_result(),
         )
 
-        fake = FakeClock()
-        clock = RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep)
+        fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
             gate, 'lbl', model='claude-fable-5', backend='codex',
             invoke_fn=invoke_fn,
