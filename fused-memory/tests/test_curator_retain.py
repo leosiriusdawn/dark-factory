@@ -80,7 +80,7 @@ class TestMarkerAbsent:
 
 class TestCuratorRetainedError:
     def test_retained_is_a_copy(self):
-        retained = {_RETAINED_A: True}
+        retained: dict[str, object] = {_RETAINED_A: True}
         err = CuratorRetainedError(retained=retained)
         retained[_RETAINED_B] = 'yes'
         assert err.retained == {_RETAINED_A: True}
