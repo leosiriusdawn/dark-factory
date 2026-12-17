@@ -148,6 +148,13 @@ def _status_clause(statuses: Sequence[str] | None, params: dict[str, Any]) -> st
     return 'AND status IN (' + ', '.join(f':{name}' for name in names) + ')'
 
 
+def _ids_clause(ids: Sequence[int] | None, params: dict[str, Any]) -> str:
+    if ids is None:
+        return ''
+    params['ids'] = json.dumps(list(ids))
+    return 'AND id IN (SELECT value FROM json_each(:ids))'
+
+
 def task_rows_query(
     *,
     tag: str,
@@ -156,22 +163,25 @@ def task_rows_query(
     window: TaskWindow | None,
     columns: Sequence[str] = TASK_COLUMNS,
     order: TaskOrder = TaskOrder.ID,
+    ids: Sequence[int] | None = None,
 ) -> TaskRowsQuery:
     """The task rows, ordered by ``order``, of ``tag``, each with ``metadata`` already narrowed to ``projection``.
 
-    ``statuses`` is ``None`` for every status, else non-empty. A ``window``
+    ``statuses`` is ``None`` for every status, else non-empty. ``ids`` narrows
+    to those integer ids, ``None`` meaning every id. A ``window``
     keeps only its slice and adds a ``total`` column holding the filtered
     count; a window past the end yields one row whose task columns are NULL.
     ``columns`` are the ``TASK_COLUMNS`` the store's table really has.
     """
     params: dict[str, Any] = {'tag': tag}
     status_clause = _status_clause(statuses, params)
+    ids_clause = _ids_clause(ids, params)
     metadata = _metadata_expr(projection, params)
     selected = ', '.join(columns)
     scoped = f"""WITH scoped AS (
     SELECT {selected}, metadata, {metadata_object_doc('metadata')} AS doc
     FROM tasks
-    WHERE tag = :tag {status_clause}
+    WHERE tag = :tag {status_clause} {ids_clause}
 )"""
     if window is None:
         sql = f'{scoped}\nSELECT {selected}, {metadata} AS metadata FROM scoped {_order_by(order)}'
