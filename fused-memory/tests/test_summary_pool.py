@@ -18,15 +18,20 @@ import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from _code_writer_links import assert_writes_c5
+from _memory_metadata_census_lines import census_messages
 
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore
-from fused_memory.recon_state.recon_pool_map import STAGE1_CYCLE_SUMMARY_RECON_POOL
+from fused_memory.recon_state.recon_pool_map import (
+    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
+    STAGE1_CYCLE_SUMMARY_RECON_POOL,
+    STAGE2_CYCLE_SUMMARY_RECON_POOL,
+)
 from fused_memory.reconciliation.stages.memory_consolidator import (
     STAGE1_CYCLE_SUMMARY_POOL_CAP,
 )
@@ -567,6 +572,96 @@ class TestWriteCycleSummaryRemediationFlag:
         memory_service.add_system_record.assert_awaited_once()
         metadata = memory_service.add_system_record.call_args.kwargs.get('metadata') or {}
         assert metadata.get('remediation') is False
+
+
+class _CensusMem0:
+    """The ``Mem0Backend`` seam the cycle-summary mirror and pool-cap trim reach.
+
+    Records the metadata each ``add_system_record`` received; the pool it
+    enumerates and counts is empty, so the trim deletes nothing.
+    """
+
+    def __init__(self) -> None:
+        self.system_records: list[dict[str, Any]] = []
+
+    async def add_system_record(
+        self, *, content: str, scope: Any, metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.system_records.append(dict(metadata))
+        return {'results': [{'id': 'sys-1', 'event': 'ADD'}]}
+
+    async def scroll_by_metadata(
+        self, scope: Any, filters: dict[str, Any], limit: int = 1000, **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def count_by_metadata(self, scope: Any, filters: dict[str, Any]) -> int:
+        return 0
+
+
+class TestCycleSummaryMirrorCensus:
+    """The cycle-summary Mem0 mirror censuses no unknown metadata key (task 14416).
+
+    Drives ``write_cycle_summary`` through a real ``MemoryService``, so the
+    write runs the same validation, cycle-summary tagging and census emission
+    as production. Every key the mirror writes must be one the vocabulary
+    knows; before task 14416 ``record_type`` and ``remediation`` each logged a
+    ``code=unknown_key`` census line on every Stage 1 and Stage 2 cycle.
+    """
+
+    @pytest.fixture
+    def mem0(self) -> _CensusMem0:
+        return _CensusMem0()
+
+    @pytest.fixture
+    def service(self, build_memory_service, mock_config, mem0):
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=mem0)
+        svc.durable_queue = MagicMock()
+        svc.durable_queue.enqueue = AsyncMock(return_value=1)
+        return svc
+
+    @pytest.mark.parametrize('remediation', [True, False], ids=['remediation', 'full-cycle'])
+    @pytest.mark.parametrize(
+        'stage,recon_pool',
+        [
+            ('memory_consolidator', STAGE1_CYCLE_SUMMARY_RECON_POOL),
+            ('task_knowledge_sync', STAGE2_CYCLE_SUMMARY_RECON_POOL),
+        ],
+        ids=['stage1', 'stage2'],
+    )
+    @pytest.mark.asyncio
+    async def test_mirror_write_logs_no_unknown_key_census_line(
+        self, service, mem0, caplog, stage, recon_pool, remediation,
+    ):
+        caplog.set_level(logging.WARNING, logger='fused_memory.services.memory_metadata_census')
+        report = StageReport(
+            stage=StageId.task_knowledge_sync,
+            started_at=datetime(2026, 7, 10, 11, 0, 0, tzinfo=UTC),
+            completed_at=datetime(2026, 7, 10, 11, 5, 0, tzinfo=UTC),
+            items_flagged=[],
+            stats={},
+            llm_calls=1,
+            tokens_used=10,
+        )
+
+        await write_cycle_summary(
+            service,
+            'dark_factory',
+            report,
+            'run-census',
+            stage=stage,
+            recon_pool=recon_pool,
+            trim_source='trim',
+            cap=2,
+            remediation=remediation,
+        )
+
+        assert census_messages(caplog, 'unknown_key') == []
+        # Not vacuous: the mirror was written, and still carries the
+        # discriminator enforce_summary_pool_cap and
+        # mem0_tombstone.is_protected_mirror_record read.
+        [metadata] = mem0.system_records
+        assert metadata['record_type'] == CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP
 
 
 class TestWriteCycleSummaryMirrorAndTrim:

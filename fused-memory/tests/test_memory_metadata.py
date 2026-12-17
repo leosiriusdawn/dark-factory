@@ -363,6 +363,12 @@ class TestKeyLayers:
             'unverified_claim',  # stamped by MemoryService.add_memory when the
                                  # completion-claim gate flags a write (task 4715).
             'category_source',  # stamped beside `category` at both write seams (task 4870).
+            # Written by the cycle-summary mirror,
+            # reconciliation/summary_pool.py::write_cycle_summary; read by
+            # summary_pool.py::enforce_summary_pool_cap (eviction order) and
+            # reconciliation/mem0_tombstone.py::is_protected_mirror_record
+            # (task 14416).
+            'record_type',
             # The declared links, stamped by memory_metadata.stamp_declaration
             # on every notes write (task 12464).
             'task_links',
