@@ -170,7 +170,7 @@ from orchestrator.defect_tests import (
     plan_reproduces_declared_defects,
     recorded_retirements,
     undelivered_plan_declarations,
-    vetoes_simple_path,
+    vetoes_single_session_path,
 )
 from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.delivered_checks import (
@@ -7474,7 +7474,7 @@ class TaskWorkflow:
         (``_stamp_simple_saturated``), the "simple" label is retired and every
         subsequent dispatch takes the full architect path.
 
-        ``vetoes_simple_path`` is the defect-test runtime veto (task 7052): in
+        ``vetoes_single_session_path`` is the defect-test runtime veto (task 7052): in
         enforce, a task with an open declared defect takes the architect path,
         whose plan check can repair or block its plan.
         """
@@ -7486,7 +7486,7 @@ class TaskWorkflow:
             and not metadata.get('force_full_path')
             and is_declared_simple_task(self.task)
             and not RoutingState.from_metadata(metadata).simple_saturated
-            and not vetoes_simple_path(self.config.defect_tests.mode, declared_defects(metadata))
+            and not vetoes_single_session_path(self.config.defect_tests.mode, declared_defects(metadata))
         )
 
     async def _run_simple_task(self) -> WorkflowOutcome | None:

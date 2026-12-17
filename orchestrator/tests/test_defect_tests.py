@@ -477,7 +477,7 @@ def action(
 class TestPlanCheckAction:
     def test_the_vocabularies(self):
         assert {site.value for site in PlanCheckSite} == {
-            'plan', 'replan', 'revalidation_skip', 'simple_task',
+            'plan', 'replan', 'revalidation_skip', 'simple_task', 'leaf_owner',
         }
         assert {member.value for member in PlanCheckAction} == {
             'proceed', 'repair', 'block', 'fall_through',
