@@ -406,10 +406,9 @@ class SuffixConflictTracker:
                 # SHA in the same pass avoids a redundant third rev-parse vs
                 # the previous resolve_queued_branch_ref + resolve_branch_sha
                 # pattern (each call forks a git subprocess).
-                # task ν: req.branch.full_name IS the canonical ref, so a single
-                # resolve replaces the old prefixed-then-bare try-both (the bare
-                # fallback only ever mattered for a non-task shape, which a typed
-                # QueuedBranch no longer produces).
+                # task ν: req.branch.full_name IS the branch's real ref (a
+                # non-task branch was resolved to it at intake), so a single
+                # resolve replaces the old prefixed-then-bare try-both.
                 prefixed = req.branch.full_name
                 sha = await self._git_ops().resolve_branch_sha(prefixed)
                 if sha is not None:
