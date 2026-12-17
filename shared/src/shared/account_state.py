@@ -71,8 +71,8 @@ class ProbeSpawnError(Exception):
     An INFRASTRUCTURE fault — a missing or non-executable ``claude`` binary, a
     broken self-update symlink, an unresolvable PATH — never a usage cap. The
     distinction matters because the two are indistinguishable downstream once
-    collapsed: the gate's probe (``shared.usage_gate.UsageGate._run_probe``)
-    used to swallow the spawn's ``FileNotFoundError`` and return the same
+    collapsed: the probe (today ``shared.account_probe.run_probe``, which
+    raises this from its spawn) used to swallow the spawn's ``FileNotFoundError`` and return the same
     ``False`` it returns for "the probe ran and the account is still capped", so
     ``UsageGate._account_resume_probe_loop`` took the cap path, invented a
     reset time an hour out, and reported a synthetic countdown forever. A

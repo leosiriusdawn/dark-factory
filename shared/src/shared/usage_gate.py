@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from dotenv import load_dotenv
 
 from shared import invocation_outcome
+from shared.account_probe import ProbeFinding, ProbeVerdict, run_probe
 from shared.account_reserve import (
     ActiveReserve,
     InvalidReserve,
@@ -52,8 +53,7 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.claude_argv import claude_binary_spec
-from shared.cli_result import AgentResult, CliSubtype, parse_claude_cli_output
+from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
@@ -79,8 +79,6 @@ from shared.invocation_outcome import (
 # fails any production call to the bare name outside the owning module — the
 # guard that keeps a fabricating fork from being re-introduced here.
 from shared.invocation_outcome import _parse_resets_at as _parse_resets_at_strict
-from shared.proc_group import terminate_process_group
-from shared.secret_env import agent_subprocess_env
 from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
@@ -227,56 +225,6 @@ def _sweep_stale_probe_dirs_once() -> int:
             '(the next process start retries)', _PROBE_DIR_PREFIX, exc_info=True,
         ),
     )
-
-
-def _classify_probe_result(result: AgentResult) -> InvocationOutcome:
-    """Classify the probe's parsed CLI result under the DD-2 probe regime.
-
-    ``success`` is withheld so ``classify_invocation``'s OK short-circuit
-    cannot skip the cap tier: the probe runs only while an account is already
-    blocked, and any cap prefix in its output means the account is still
-    capped, even beside a served result. ``strict_confirm=False`` for the same
-    reason: a bare prefix with no confirm keyword still counts, deliberately
-    asymmetric with ``detect_cap_hit``. Served-ness is decided afterwards by
-    ``_probe_hit_local_budget_cap`` and ``_probe_succeeded``. Pinned by
-    ``shared/tests/test_probe_loop.py::TestRunProbe::test_probe_prefix_only_without_confirm_keyword_still_returns_false``.
-    """
-    return classify_invocation(replace(result, success=False), strict_confirm=False, backend='claude')
-
-
-def _probe_hit_local_budget_cap(result: AgentResult) -> bool:
-    """Return True iff the probe's CLI result reports that the local
-    ``--max-budget-usd`` cap was hit, with no API error status.
-
-    This indicates the Anthropic API accepted the request and consumed real
-    tokens — the account is NOT capped. Distinct from account-level cap hits
-    (which surface as text prefixes in stderr, not JSON subtypes).
-    """
-    return result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD and result.api_error_status is None
-
-
-def _probe_succeeded(returncode: int, result: AgentResult) -> bool:
-    """Return True iff the probe's CLI result is POSITIVE evidence that the
-    API served the request: exit 0, subtype ``success``, no ``is_error`` and
-    no ``api_error_status``.
-
-    Under subtype ``success``, ``success and not schema_salvaged`` is exactly
-    ``not is_error``. The absence of recognised failure text is never enough —
-    an org-disabled account answers with a ``success``-subtype result carrying
-    ``is_error`` and a 403 (task 5944).
-    """
-    return (
-        returncode == 0
-        and result.subtype == CliSubtype.SUCCESS
-        and result.success
-        and not result.schema_salvaged
-        and result.api_error_status is None
-    )
-
-
-def _probe_result_snippet(result: AgentResult) -> str:
-    """One line of the probe's result text, cut to 120 characters."""
-    return ' '.join(result.output.split())[:120]
 
 
 @dataclass(frozen=True)
@@ -2887,14 +2835,12 @@ class UsageGate:
                 )
 
     async def _run_probe(self, acct: AccountState) -> bool:
-        """Fire a minimal Claude invocation to test if *acct* has capacity.
+        """Probe *acct* once (``shared.account_probe.run_probe``) and apply the verdict.
 
         Returns ``True`` only when the CLI result proves the API served the
         request — a success result, or the local budget cap after real spend —
-        and ``False`` otherwise.  The result is parsed once, by
-        ``shared.cli_result.parse_claude_cli_output``, and that one parse feeds
-        both the cap classification and the served check in
-        ``_probe_verdict``.  Uses haiku to minimise cost (~$0.001 per probe).
+        and ``False`` otherwise.  Uses haiku to minimise cost (~$0.001 per
+        probe).
 
         Raises:
             ProbeSpawnError: The probe could not be SPAWNED (task 4512) — the
@@ -2908,184 +2854,63 @@ class UsageGate:
                 enum member would silently compare unequal to those and be
                 re-read as "still capped".
         """
-        _PROBE_TIMEOUT = 30
-
         config_dir = self._config_dir_for(acct)
         config_dir.recreate_if_missing()
-
-        cmd = [
-            claude_binary_spec(),
-            '--print',
-            '--output-format',
-            'json',
-            '--model',
-            'haiku',
-            '--max-turns',
-            '1',
-            '--max-budget-usd',
-            '0.01',
-            '--permission-mode',
-            'bypassPermissions',
-            '--',
-            'Say ok',
-        ]
-
-        env = agent_subprocess_env(os.environ)
-        if acct.token is not None:
-            env['CLAUDE_CODE_OAUTH_TOKEN'] = acct.token
-        env['CLAUDE_CONFIG_DIR'] = str(config_dir.path)
-
-        # The spawn is guarded SEPARATELY from the read (task 4512), and the
-        # separation is structural rather than a matter of arm ordering.
-        # On py3.13 `issubclass(TimeoutError, OSError)` is True and
-        # `asyncio.TimeoutError is TimeoutError`, so an `except OSError` arm
-        # sharing a try with `communicate()` — at ANY position ahead of the
-        # existing `except TimeoutError` — would silently reclassify every
-        # 30-second probe timeout as a missing-binary host fault. Keeping the
-        # OSError arm on a try that cannot raise TimeoutError (no timeout is
-        # applied to the spawn) means a later edit reshuffling handlers cannot
-        # reintroduce that. It also gets a second case right for free: a
-        # mid-read BrokenPipeError/ConnectionResetError is an OSError, but the
-        # probe DID run, so it correctly keeps its `False` verdict below.
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as exc:
+            verdict = await run_probe(token=acct.token, config_dir=config_dir.path)
+        except ProbeSpawnError as exc:
             logger.error(
                 'Account %s: probe binary %r could not be spawned: %s — '
                 'INFRASTRUCTURE FAULT, not a usage cap',
-                acct.name, cmd[0], exc,
+                acct.name, exc.binary, exc.cause,
             )
-            raise ProbeSpawnError(cmd[0], exc) from exc
-        except Exception as exc:
-            # Deliberately NARROWER than the OSError arm above. Splitting the
-            # try moved the spawn out from under the read's generic handler,
-            # so this restores it — a non-OSError here is a caller-side bug or
-            # a mocking accident, not evidence about the host, and must not
-            # latch the gate unhealthy. asyncio.CancelledError is a
-            # BaseException and so still propagates past this, keeping the
-            # shutdown-drain contract intact.
-            logger.warning(f'Account {acct.name}: probe error: {exc}')
-            return False
-
-        # Capture pgid at spawn (pgid == pid under start_new_session).
-        pgid = proc.pid
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=_PROBE_TIMEOUT,
-            )
-        except TimeoutError:
-            logger.warning(f'Account {acct.name}: probe timed out')
-            if proc is not None and pgid is not None:
-                await terminate_process_group(proc, pgid, grace_secs=5.0)
-            return False
-        except asyncio.CancelledError:
-            # Shutdown path: reap the subprocess and re-raise so the probe
-            # task actually terminates. Swallowing the cancel would leave
-            # usage_gate.shutdown() blocked waiting for this task forever.
-            if proc is not None and pgid is not None:
-                await terminate_process_group(proc, pgid, grace_secs=5.0)
             raise
-        except Exception as exc:
-            logger.warning(f'Account {acct.name}: probe error: {exc}')
-            # Symmetric with the TimeoutError/CancelledError arms above (task
-            # 4512 review). We are past the split try, so the spawn SUCCEEDED
-            # and `claude` is live in its own session/process group
-            # (start_new_session=True). A mid-read failure — BrokenPipeError,
-            # ConnectionResetError, a decode error — would otherwise orphan
-            # that group with nothing left to reap it. No `is not None` guard
-            # is needed on proc/pgid: unlike before the split, both are
-            # unconditionally bound by the time control reaches here.
-            await terminate_process_group(proc, pgid, grace_secs=5.0)
-            return False
+        self._apply_probe_verdict(acct, verdict)
+        return verdict.served
 
-        stdout_text = stdout_bytes.decode(errors='replace') if stdout_bytes else ''
-        stderr_text = stderr_bytes.decode(errors='replace') if stderr_bytes else ''
-        returncode = proc.returncode if proc.returncode is not None else 1
-        result = parse_claude_cli_output(
-            stdout=stdout_text, stderr=stderr_text, returncode=returncode,
-        )
-        return self._probe_verdict(acct, returncode, result)
-
-    def _probe_verdict(self, acct: AccountState, returncode: int, result: AgentResult) -> bool:
-        """Judge one finished probe of *acct* from its parsed CLI *result*.
-
-        A cap message keeps the account blocked (demoting AUTH_FAILED to
-        CAPPED); otherwise only positive evidence the API served the call
-        returns True.
-        """
-        outcome = _classify_probe_result(result)
-        if isinstance(outcome, (CapHit, NearCap)):
-            logger.info(
-                f'Account {acct.name}: probe got cap message: {outcome.reason}',
+    def _apply_probe_verdict(self, acct: AccountState, verdict: ProbeVerdict) -> None:
+        """Log *verdict* under *acct*'s name, and demote AUTH_FAILED to CAPPED on cap text."""
+        if verdict.finding is ProbeFinding.SERVED:
+            logger.info('Account %s: %s', acct.name, verdict.reason)
+            return
+        if verdict.finding is not ProbeFinding.CAPPED:
+            logger.warning(
+                'Account %s: probe did not succeed (%s) — %s — account stays blocked',
+                acct.name, verdict.finding.value, verdict.reason,
             )
-            # Demote auth_failed → capped on cap-prefix: an auth_failed
-            # account whose reprobe shows a cap-prefix is a 429
-            # misclassification we correct in-flight via the single legal
-            # AUTH_FAILED -> CAPPED edge (see _LEGAL_TRANSITIONS) rather than
-            # leaving it on the longer-cadence auth-reprobe loop.
-            if acct.phase == AccountPhase.AUTH_FAILED:
-                resets_at = outcome.resets_at if isinstance(outcome, CapHit) else None
-                reason = outcome.reason
-                logger.warning(
-                    f'Account {acct.name}: auth-reprobe saw cap '
-                    f'message — demoting auth_failed → capped'
-                )
-                # Cancel + clear the stale auth-reprobe task now (the
-                # current call IS that task; cancel() only takes
-                # effect at its next suspension point, so the field
-                # is cleared explicitly here rather than left to
-                # settle asynchronously).
-                if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
-                    acct.auth_reprobe_task.cancel()
-                acct.auth_reprobe_task = None
-                # resets_at is persisted here (mirrors
-                # _handle_cap_detected) — _transition only threads
-                # resets_at into the cap_hit cost-event details, it
-                # does not write acct.resets_at itself.
-                acct.resets_at = resets_at
-                # _transition owns: the phase write, clearing
-                # auth_failed_at, starting the account-resume probe
-                # loop, the cap_hit cost event, and the centralized
-                # _open recompute.
-                self._transition(
-                    acct,
-                    AccountPhase.CAPPED,
-                    resets_at=resets_at,
-                    reason=reason,
-                )
-            return False
-
-        # The probe's own $0.01 budget exhaustion means the API accepted the
-        # request and consumed real tokens — the account has capacity. Cache
-        # creation on a fresh session easily pushes total_cost past $0.01, so
-        # this is a routine outcome, not a cap hit.
-        if _probe_hit_local_budget_cap(result):
-            logger.info(
-                f'Account {acct.name}: probe hit local $0.01 budget '
-                f'cap (API accepted request) — treating as success',
-            )
-            return True
-        if _probe_succeeded(returncode, result):
-            logger.info(f'Account {acct.name}: probe succeeded')
-            return True
+            return
+        logger.info('Account %s: probe got cap message: %s', acct.name, verdict.reason)
+        # Demote auth_failed → capped on cap-prefix: an auth_failed account
+        # whose reprobe shows a cap-prefix is a 429 misclassification we
+        # correct in-flight via the single legal AUTH_FAILED -> CAPPED edge
+        # (see _LEGAL_TRANSITIONS) rather than leaving it on the
+        # longer-cadence auth-reprobe loop.
+        if acct.phase != AccountPhase.AUTH_FAILED:
+            return
         logger.warning(
-            'Account %s: probe did not succeed — exit %s, subtype=%r, '
-            'api_error_status=%s, outcome=%s: %s — account stays blocked',
+            'Account %s: auth-reprobe saw cap message — demoting auth_failed → capped',
             acct.name,
-            returncode,
-            result.subtype,
-            result.api_error_status,
-            type(outcome).__name__,
-            _probe_result_snippet(result),
         )
-        return False
+        # Cancel + clear the stale auth-reprobe task now (the current call IS
+        # that task; cancel() only takes effect at its next suspension point,
+        # so the field is cleared explicitly here rather than left to settle
+        # asynchronously).
+        if acct.auth_reprobe_task is not None and not acct.auth_reprobe_task.done():
+            acct.auth_reprobe_task.cancel()
+        acct.auth_reprobe_task = None
+        # resets_at is persisted here (mirrors _handle_cap_detected) —
+        # _transition only threads resets_at into the cap_hit cost-event
+        # details, it does not write acct.resets_at itself.
+        acct.resets_at = verdict.resets_at
+        # _transition owns: the phase write, clearing auth_failed_at, starting
+        # the account-resume probe loop, the cap_hit cost event, and the
+        # centralized _open recompute.
+        self._transition(
+            acct,
+            AccountPhase.CAPPED,
+            resets_at=verdict.resets_at,
+            reason=verdict.reason,
+        )
 
     async def shutdown(self) -> None:
         """Cancel all resume probe tasks and drain in-flight background cost-event tasks."""

@@ -610,7 +610,7 @@ class TestUsageGateProbeProcessGroup:
         with (
             patch('shared.usage_gate.asyncio.create_subprocess_exec',
                   return_value=proc),
-            patch('shared.usage_gate.terminate_process_group',
+            patch('shared.account_probe.terminate_process_group',
                   new_callable=AsyncMock) as mock_tpg,
         ):
             result = await gate._run_probe(acct)

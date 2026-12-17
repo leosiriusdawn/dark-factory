@@ -1239,7 +1239,7 @@ class TestRunProbeSpawnFault:
         with (
             patch('asyncio.create_subprocess_exec', return_value=proc),
             patch(
-                'shared.usage_gate.terminate_process_group',
+                'shared.account_probe.terminate_process_group',
                 new_callable=AsyncMock,
             ) as mock_terminate,
         ):
