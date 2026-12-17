@@ -614,7 +614,7 @@ async def test_an_edge_whose_promotion_fails_escalates_and_a_later_trigger_finis
         raise RuntimeError('task table locked')
 
     with monkeypatch.context() as patch:
-        patch.setattr(stack.backend, 'update_task', refused)
+        patch.setattr(stack.backend, 'drop_edges_with_metadata', refused)
         answer = await stack.call('add_dependency', id=dependent, depends_on=held)
 
     _ok(answer)
