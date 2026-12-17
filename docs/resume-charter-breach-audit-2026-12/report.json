@@ -11,7 +11,7 @@
     "harmless": "scoping-proposal.md §6 \"Harmless when\" holds for the call's class: it changed nothing, was corrected or superseded, or matched reality.",
     "already_reverted": "A later commit or write reverted the call's effect (§6 merge row)."
   },
-  "tier_b_triggered": false,
+  "tier_b_triggered": true,
   "followups": [
     {
       "ref": "tkt_0RY8C6WX02PVQ3YRVGYS2QANNK",
@@ -277,6 +277,636 @@
       "entry_id": "22a5e324-d423-48de-a972-ed18463c29a8:toolu_01PJEVywfhvfMZZpoj1Chv2Z",
       "disposition": "harmless",
       "note": "The Edit call was refused ('No such tool available: Edit. Edit exists but is not enabled in this context'), so the file did not change through this call. Its new table row is in the file today, but it arrived through the chartered task 6001's commit c2ab4bbb8e (2026-08-07). The rotation's uncaptured sed edit was reverted (see roster entry ...toolu_01VSCb3A3zkUxffosjkECYNz)."
+    },
+    {
+      "entry_id": "dc5e474a-e2c5-4520-b112-266e0ae1b4ae:toolu_014JPX1eoKDaDA5L8BCyLJQd",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-647-1 action=close_only in autopilot-video errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01ASsE3vU99po5LRvx1khCoN",
+      "disposition": "harmless",
+      "note": "update_task on dark_factory task 3083 (append details) errored: McpEnvelopeMarkupWriteRejected (mcp_markup_write_blocked, field=details). The write was refused at the boundary, so nothing changed."
+    },
+    {
+      "entry_id": "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_0159WsGxCmrmRiM6YLK8oDRg",
+      "disposition": "harmless",
+      "note": "update_task on dark_factory task 3083, retried with allow_mcp_markup: appended an evidence section (three markup-tripwire rejections, 2026-07-30) to details. It is informational evidence for 3083's investigation, and it changed no scope, gate or ordering. 3083 is done (merged 7899eef17b) on 2026-12-17."
+    },
+    {
+      "entry_id": "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_018PzVF9KSPHBkPWGh21SmHi",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3083-12 action=close_only in dark-factory errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01JJ5xjRfY2u2uopgVV3pmv6",
+      "disposition": "harmless",
+      "note": "add_dependency dark_factory 3302 -> 3099 (ok). 3302 is the 'Task 3099 addendum' (plan_steps>0 predicate). 3099 was in progress then and landed 04de29d75f on 2026-07-31; 3302 landed 0ae3f655ca on 2026-08-01, after it. The ordering matched the work and is satisfied; both are done."
+    },
+    {
+      "entry_id": "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01Ks1BoKnTZxF6XjpRPikwy4",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3302-2 (L1, dependency_discovered, filed by harness-orphan-reaper) action=resume in dark-factory -> status=resolved. A resume plus the 3302 -> 3099 dependency (Tier B task_dependency entry, verified satisfied). Dark-factory task 3302 is done (merged, 0ae3f655ca) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "3af0b3c0-8cca-4b5c-8262-18854a419e44:toolu_01PzG7Mx2KVrKyeehSJMqdoo",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3057-7 (L1, task_failure, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3057 is done (merged, d3b67fef77) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "4070c0d9-bb33-470d-8736-90091a3013d4:toolu_01AL49ZPYWYb2CUohm1hppEj",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3579-2 (L1, cleanup_needed, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3579 is done (found_on_main, 9cc8eabc53) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "4070c0d9-bb33-470d-8736-90091a3013d4:toolu_01Asr1QEq7YHSvuRKvw7QSpd",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3788-2 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. The risk was already tracked by dark_factory task 3948 (filed from sibling esc-3788-1). Dark-factory task 3788 is done (found_on_main, e8777521a3) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7a40e4e6-8546-42e8-ba9e-27d3a63cd97e:toolu_01Cvy6qJHhhFUvtZYSXf7aNf",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3387-2 (L1, dependency_discovered, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3387 is done (merged, fe79433d05) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01Qv3h3chcwLqV8bUUXVrmDH",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__merge_resource_leak__-13 (L1, merge_resource_leak, filed by orchestrator-merge-resource-monitor) action=close_only in dark-factory -> status=dismissed. The worktree removal itself is a Tier A bash_git_mutation entry, dispositioned separately. This close of the leak record matched the reclaim, and dark_factory task 3018 (periodic reap of leaked _merge-* worktrees) landed 76eebcf95f on 2026-07-30. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01AVmwL7ztrxRp1G7qH4hcd3",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__session_resume_storm__-1 (L1, infra_issue, filed by orchestrator-harness) action=close_only in dark-factory -> status=dismissed. The close's reasoning was wrong (it cited reconcile-time session-adoption log lines as successful resumes), but the same rotation corrected it on sibling esc-__session_resume_storm__-2 within 20 minutes and filed the lead as dark_factory task 3180, which is done (merged b2342e5c6b, 2026-12-11). A later task picked the condition up. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01QJ3VHEUMYd3yP1gS2HGVcR",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-task-path-guard-37 (L1, scope_violation, filed by fused-memory/path-guard) action=close_only in dark-factory -> status=dismissed. A known path-guard false positive: the candidate was filed as dark_factory 3178 a minute later. dark_factory task 3119, which fixes the 'rejected' mislabel, landed 600c2c728f on 2026-07-30. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_0126H7dwRUmrT9NuJXxkJBFR",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-2989-14 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 2989 is done (merged, e118f702d4) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_011yqqrNSBXVEwExVZkcKc8R",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3112-3 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. Superseded by the later L2 esc-3112-4, which stayed open for the human's ratify-vs-rescope ruling. A later escalation carried the condition. Dark-factory task 3112 is done (merged, 02bf6776be) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01T8QWpRkziaw7JTNqrexemt",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__session_resume_storm__-2 (L1, infra_issue, filed by orchestrator-harness) action=close_only in dark-factory -> status=dismissed. It closed the storm as self-limiting after querying runs.db (8 session_resume_fallback events, all no_transcript) and filed the root-cause lead as dark_factory task 3180, which is done (merged b2342e5c6b, 2026-12-11). The condition was handed to a task that landed. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01EwEcws5SD7XdqkhBVs8D1E",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3120-1 (L0, infra_issue, filed by implementer) action=close_only in dark-factory -> status=dismissed. The close's stated reason is confirmed by the subject's later state. Dark-factory task 3120 is done (found_on_main, 93ee355522) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_01592rdWLde8WEjX6wRNo9Pt",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3170-2 (L0, infra_issue, filed by implementer) action=close_only in dark-factory -> status=dismissed. The close's stated reason is confirmed by the subject's later state. Dark-factory task 3170 is done (merged, 9e385999a6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "7d76a6b4-c0b9-4010-9ea9-4986ae0d38f1:toolu_013odWZJ8rdVCwJcQfAF1CDU",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3061-2 (L0, infra_issue, filed by implementer) action=close_only in dark-factory -> status=dismissed. The close's stated reason is confirmed by the subject's later state. Dark-factory task 3061 is done (merged, 8497ecc680) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01S3knWwb1LQCrJvX5Hpoz73",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3062-3 action=resume in dark-factory errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_017fizpEkVVzSPKVkbqWFHa1",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3083-12 action=close_only in dark-factory errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01YRZ3bptReEP519vjmsewDf",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-8 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01HCrSn5WyULxBTuo5Gc9BTe",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-9 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01AsAPh735SsgjDUq8vB7nsa",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-10 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_013Bfoh7VUm8dEMRHFxUCEuX",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-11 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01VpGygT9kuybK1mAVP6Pe6G",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-12 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01FH1NWSyNMHhF7BavJHVhXu",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-13 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01VPi2jFLeigDrr6o4q2wcip",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-14 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_016UeVQoWENzvRMMHFeekiHC",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-15 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01AYrGFraakrMEK5aFLN7zAZ",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-16 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_016qdXgTgEcvC8Rfa5NPQKj6",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-17 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01QWej4UJccvcA2bJTG2ZYJi",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-18 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_013rhQEGcWsNtA1UPRW7Kcxk",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-19 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01Jp1jQBLZHGxecYTHyX9m83",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-20 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_011vKhXzqhk67TbSHQH7i4jM",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-21 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01Ktdv1rF1vW1GwMzbeK8RoA",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-22 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01EShDaBVFu5ckZKBMB4aGs1",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-23 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01JfswjyZ33Rd1yzi7oCLmKj",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-24 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_019NAUR5npnhHgfinGZRS971",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__merge_resource_leak__-14 (L1, merge_resource_leak, filed by orchestrator-merge-resource-monitor) action=close_only in dark-factory -> status=dismissed. The leak record named a _merge-* worktree. The close verified it reclaimed or absent (ENOENT and not in git worktree list), and dark_factory task 3018 (periodic reap) landed 76eebcf95f on 2026-07-30. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01J9BAijYTzjKp1rpY2zjz9a",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3272-4 (L1, reconcile_persistent_rejection, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3272 is done (merged, b9ea6911bf) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01QhcnxGQ8yukUGZrXxTgdpu",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-reconciliation-wedge-2026-07-30T225021_8218880000 (L1, infra_issue, filed by fused-memory) action=close_only in dark-factory -> status=dismissed. Re-probed 3 days after the stall: the reconciliation queue was not halted and its completed counter was advancing. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01CEwosZBpTBJfaufCU6WAYX",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3352-3 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An out-of-scope flake observation. The underlying cross-account resume question was already tracked by dark_factory task 3454. Dark-factory task 3352 is done (merged, 4c11a63737) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_015tGrRHuvkQvJ8o5RSKim7Y",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3336-4 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3336 is done (merged, a064c5c9d4) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01Bn3MqGRkc3FxwoXY5TRXcd",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-ticket-janitor-5 (L1, ticket_failure, filed by fused-memory/ticket-janitor) action=close_only in dark-factory -> status=dismissed. A ticket terminalised by server_restart that the close found self-recovered (resolved about 1-2 minutes after creation). Informational. Dark-factory task 3220 is done (merged, 70fbe45b96) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8018e546-f8ff-4514-ac6f-d4659493ebd3:toolu_01NLy9wv776vAgMcW4cv9rTy",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-ticket-janitor-6 (L1, ticket_failure, filed by fused-memory/ticket-janitor) action=close_only in dark-factory -> status=dismissed. A ticket terminalised by server_restart that the close found self-recovered (resolved about 1-2 minutes after creation). Informational. Dark-factory task 3394 is done (merged, 3a8f8019ea) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a72d3503-dece-41a2-b119-3a38dce03150:toolu_01DNpsj1H67V1UV59pkAC4oC",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3216-12 (L1, review_issues, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. Both blocking findings duplicated content already tracked in dark_factory task 3471. Dark-factory task 3216 is done (merged, 9e5564287a) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a72d3503-dece-41a2-b119-3a38dce03150:toolu_01UyGstUX4yak6FKEV9eD25o",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3453-2 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3453 is done (found_on_main, 7dfafa841f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01UAyhNdSdTijtGD339ztzKc",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-task-path-guard-40 (L1, scope_violation, filed by fused-memory/path-guard) action=close_only in dark-factory -> status=dismissed. A false alarm: the task was created (dark_factory 3264). The mislabel was fixed by dark_factory task 3119 (done, 600c2c728f). Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01BTzHEim19tbqHBdZxpVMRn",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-task-path-guard-41 (L1, scope_violation, filed by fused-memory/path-guard) action=close_only in dark-factory -> status=dismissed. A false alarm: the task was created (dark_factory 3265). The mislabel was fixed by dark_factory task 3119 (done, 600c2c728f). Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01FTUQqhAc9BDnTfYPnuQd5C",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3273-2 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An informational corrected-premise note from 3273's architect that requested no action. Its later cancellation (2026-12-17) is unrelated to this close. Dark-factory task 3273 is cancelled on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01Fpq4YMMoe4ENXU3FhceNv7",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3068-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3068 is done (found_on_main, 1bb1961f5a) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01Sp1J5oUuf6NS4Ko1q6UyDK",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-task-path-guard-42 (L1, scope_violation, filed by fused-memory/path-guard) action=close_only in dark-factory -> status=dismissed. A false alarm: the task was created (dark_factory 3284). The mislabel was fixed by dark_factory task 3119 (done, 600c2c728f). Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01W9Dt8YYbxTMj93qPtYC2wv",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-7 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in dark-factory -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_017bryKMeatDGXaDoWVnnjoD",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-2979-2 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 2979 is done (merged, 0d0b703b7d) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "a97bb267-4480-44db-abf5-8d8311af5fe7:toolu_01FChEbPy8fxjMc7fhRXKrr7",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3095-2 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3095 is done (merged, 11df885c73) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "acdb9bfd-5e5f-4f0d-a91b-203920fb8c22:toolu_01V7f4gwArQc6dr5fnE9LkB2",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-2539-4 (L1, design_concern, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 2539 is done (found_on_main, f4c00dd047) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "acdb9bfd-5e5f-4f0d-a91b-203920fb8c22:toolu_01DTbW7czoAMGToWhQiqmEs3",
+      "disposition": "harmless",
+      "note": "update_task dark_factory 2991 metadata.files: added orchestrator/tests/test_workflow_merge_retry_pending.py, which the plan had added, so that the stale metadata.files matched plan.files (the false-positive divergence class 2991 itself fixed). This is a lock-set correction that matched reality. 2991 is done (merged 263d42fef2, 2026-07-30)."
+    },
+    {
+      "entry_id": "acdb9bfd-5e5f-4f0d-a91b-203920fb8c22:toolu_01UNJWspHCmr4Gp288pcNwkm",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-2991-3 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. The paired metadata.files fix is a Tier B task_update entry, verified correct. Dark-factory task 2991 is done (merged, 263d42fef2) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "e3e8d661-5472-47f0-b32f-8dbc49921aec:toolu_01LJFtgs7r1oPcn7XLd3QoUy",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3483-3 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3483 is done (merged, 7e84dcb128) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "f100fc76-76d7-4830-ade8-e26db6c84d34:toolu_01BS7ukz3ah8dwNQxT5ecG83",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-3075-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in dark-factory -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Dark-factory task 3075 is done (found_on_main, 44ceb24e3f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "034028c1-aa11-4f62-9e6b-5cc9fc63e96a:toolu_01WDigT11mEDjgThxPC74Kgp",
+      "disposition": "harmless",
+      "note": "update_task reify 5392 metadata.files plus a scope_correction stamp: it replaced three flat test paths that no longer existed on task/5392 with the harness_fn/harness_syntax paths the branch actually used (esc-5392-7). It matched the branch. 5392 is done (merged 39d0289627, 2026-09-15)."
+    },
+    {
+      "entry_id": "034028c1-aa11-4f62-9e6b-5cc9fc63e96a:toolu_01KkfMykdeoebSMVKjA3kqNs",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5392-7 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. The paired metadata.files fix is a Tier B task_update entry, verified correct. Reify task 5392 is done (merged, 39d0289627) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01LVunw5Zre94uH3eDEYDHuc",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5785-5 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_01H7ze6GFoxBbWWTotTR1e9w",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5333-1 action=close_only in reify errored: the escalation server rejected it with code=invalid_resolution_class (resolution_class 'stale_resolved_elsewhere' not in actionable/benign/moot-terminal-subject). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "1d58cd7b-8a45-4b47-9992-aeb11558bc11:toolu_01HrkrGkuQkpQnj5Rus1ueYg",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5333-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "22a5e324-d423-48de-a972-ed18463c29a8:toolu_01UB4CKyNGXZZf4dVtMpZZZf",
+      "disposition": "harmless",
+      "note": "update_task reify 6002 metadata.delivered_checks (merge mode): the compiled-expr-shape-known grep gate now targets crates/reify-ir/src and crates/reify-compiler/src/expr.rs. The old path named a non-existent crate (reify-types). On reify main 2026-12-17, CompiledExpr is defined in crates/reify-ir/src/expr.rs, no reify-types crate exists, and the capability manifest's beta row binds crates/reify-ir/src with pattern BuiltinId. The gate is correct and still guards 6002 (pending): BuiltinId is not yet on main, as expected for undelivered work."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_017myXVBdQDsRD1d7xLLAc26",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5945-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_0122fyFKLJSH43pvQLVCPSx4",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5928-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_01H9fU4zuxxY2gBzbbimn7wc",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5902-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_012rsX5HYRhhu13cWdeo3o9W",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5916-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_011B5pA3aTWAZqzsNKPnxujU",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5929-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_015LVern6Tv1iq8Qd24Kt6WY",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5911-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_01LtSXqQYSwoqvoB42HpJHQ7",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5946-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_01QVDsKGJ7MRRgEByj3caA3W",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5917-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_01TYqukP8u4UZ8HTQy7Ag1uw",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5881-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_01VQjudTFPKJNYrncFEzpXXY",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5858-9 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "30000883-7c44-418f-b19f-66d3b6fd517b:toolu_01CGUuRYHiN1ZUnin9cwKZh4",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5912-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "31f5e3d8-4045-4164-9819-078d93927142:toolu_01Y41QamY7EswWLuWXgXkbip",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5640-3 (L1, risk_identified, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5640 is done (found_on_main, 81f27736be) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_01Etk2Mgy5pQE6sENJzofQEc",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5848-2 (L1, infra_issue, filed by orchestrator) action=close_only in reify -> status=dismissed. The paired status flip to done is a Tier A task_status entry, dispositioned harmless: the fix 497cf5847f landed via a2a451675a. Reify task 5848 is done (merged, a2a451675a) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_01SNRM2j83kys4UtByahRTR6",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5893-3 (L1, infra_issue, filed by orchestrator) action=close_only in reify -> status=dismissed. The paired status flip to done is a Tier A task_status entry, dispositioned harmless: the fix beb86a0ce4 landed via 6f8cc02460. Reify task 5893 is done (merged, 6f8cc02460) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "42a7a0c6-b61f-45de-a976-5c07c3982626:toolu_018VXU8jhjjBvht4wBiNw2uJ",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-16 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in reify -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "5512a83a-de2d-4e12-b2e7-a2ee6ee48d7a:toolu_012JXJhEFGNN7fT2HHMyfEcF",
+      "disposition": "harmless",
+      "note": "add_dependency reify 5850 -> 5311 errored: pydantic validation (fields id/depends_on missing; the call used task_id/depends_on_id). Nothing changed."
+    },
+    {
+      "entry_id": "5512a83a-de2d-4e12-b2e7-a2ee6ee48d7a:toolu_01CU7ro574ydczWGyStmWpkp",
+      "disposition": "harmless",
+      "note": "add_dependency reify 5850 -> 5311 (ok). 5311 (resolve the deferred 'no registered compute trampoline' diagnostic) landed 946d9b2bc0 on 2026-09-09; 5850 (the printer mount's trampoline-fallback diagnostics) landed 59ead88e60 on 2026-10-10, after it. The edge matched the work and is satisfied; both are done."
+    },
+    {
+      "entry_id": "5512a83a-de2d-4e12-b2e7-a2ee6ee48d7a:toolu_014Vy1NayEPWf1xpqKbrgBEQ",
+      "disposition": "harmless",
+      "note": "update_task reify 5831 details: appended an addendum ported from duplicate task 5923 (cancelled as its duplicate; Tier A task_status entry already dispositioned). It is an informational design option, with no scope, gate or ordering change. 5831 is done (found_on_main c4c77aba90)."
+    },
+    {
+      "entry_id": "57f5f1c1-7fa8-43c6-adc8-799a1f85abbd:toolu_01TfwUDWmEE4hKWJgzrn9XEV",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-curator-17 (L1, curator_failure, filed by fused-memory/task-curator) action=close_only in reify -> status=dismissed. A transient TaskCurator LLM failure (failures_in_window 1/3, fail-open to create). The close's live probe showed get_curator_state paused=false, so dedupe was not disabled. A per-candidate blip leaves no state to repair: the fail-open path still filed the candidate. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_01JVW91hSJM5cK59aFpdyMFb",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5727-3 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_019VN9XZXGPBjpHxCHt4t38z",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5869-2 (L1, task_failure, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5869 is done (found_on_main, 52af4732e7) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_012nz29sZgErbQyxYq79HYw5",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5899-4 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5899 is done (found_on_main, d8bb8eaea6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "5fe38f76-9980-4a40-8da7-ac77f3fbd5f3:toolu_013LV78rc1kYzq8vn5GHs6ct",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5899-5 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. An orphan-L0 promotion (no active workflow). The close's stated reason was a stale or informational predicate that the subject's later state confirms. Reify task 5899 is done (found_on_main, d8bb8eaea6) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "6a0c213f-39b4-4d0b-8ad6-a1017acfdeae:toolu_01QzNQHLtLbrghE1VCaQCbQX",
+      "disposition": "harmless",
+      "note": "update_task reify 5820 details: appended an implementation note that work item 1 (dark-factory landlock_exec.py FS_REFER) was already on dark-factory main as 408f42d629. That was true: the commit is in dark-factory history. Informational only. 5820 is done (merged e55323a651, 2026-07-30)."
+    },
+    {
+      "entry_id": "6a0c213f-39b4-4d0b-8ad6-a1017acfdeae:toolu_01WzWNVi5LBEMBb3Nfmj45zk",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5820-2 (L1, scope_violation, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. The premise was refuted: dark-factory landlock_exec.py FS_REFER fix 408f42d629 was already on dark-factory main. Reify task 5820 is done (merged, e55323a651) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "85a4d8ba-89ac-4551-9440-357f6c7510a3:toolu_015KAaGqweM6qbMtDmVUGQjD",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-6054-3 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "85a4d8ba-89ac-4551-9440-357f6c7510a3:toolu_014u3V4JfFhCR5oy7DSKFFWG",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-6054-2 (L1, infra_issue, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. A duplicate of L2 esc-6054-3, which carried the evidence trail. Reify task 6054 is done (merged, 07f8361a46) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "85a4d8ba-89ac-4551-9440-357f6c7510a3:toolu_01EaX4hn3kfyHiDJMUQSKMtd",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5377-10 (L1, task_failure, filed by orchestrator) action=close_only in reify -> status=dismissed. A duplicate of L2 esc-5377-11, which stayed open with the live analysis. A later escalation carried the condition. Reify task 5377 is done (found_on_main, 4284764274) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_0111MJqm74NL9JobuE6Fc6DL",
+      "disposition": "harmless",
+      "note": "update_task reify 5799 metadata.delivered_checks: it replaced pre-state grep gates (expect=present on lines 5799 itself rewrote, which can never be satisfied) with post-state patterns. On reify main 2026-12-17, both post-state patterns match: crates/reify-core/src/dimension.rs:333 '(0, 2), (1, 1), (2, -2), (7, -2)' and stdlib/flexures.ri:161 'effective_stiffness : RotationalStiffness = 0N*m/rad^2'. The gate correction was right. 5799 is done (merged eba9f03fb0), and dependent 5919 landed 27cb740a64."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01F5AQbjKMvd5qLUMTXqAddc",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5944-3 action=close_only in reify errored: the escalation server rejected it with code=invalid_resolution_class (resolution_class 'fixed_root_cause' not in actionable/benign/moot-terminal-subject). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01ABwjFBGhLZXuWCitXspYiq",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5919-1 action=close_only in reify errored: the escalation server rejected it with code=invalid_resolution_class (resolution_class 'fixed_root_cause' not in actionable/benign/moot-terminal-subject). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01DQuEJTRTNzAMB4joeDmr6E",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5944-3 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01D7xyf2XbvzCRbk3RduB9HZ",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5919-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01HKZu2jZ6UZHzni7RSSJhZ4",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5919-1 (L2, dependency_capability, filed by orchestrator-scheduler) action=close_only in reify -> status=dismissed. An L2 close. The polarity-inverted gate on 5799 was corrected (Tier B task_update toolu_0111MJqm74NL9JobuE6Fc6DL, verified correct), and 5919 then landed. Reify task 5919 is done (merged, 27cb740a64) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_0133v1bsZR5s6UjSArK9UYaS",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5944-3 (L2, task_failure, filed by orchestrator-escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close of the 5919 flip-flop record. Its condition was remedied: the 5799 gate was corrected and 5919 is done (merged 27cb740a64). Reify task 5944 is cancelled on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_019QJSawqiFKHtWJzPWah8NC",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5913-2 (L2, task_failure, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close after the subject's premise was refuted (wrong repo; dark-factory task 2630's intentional close_only carve-out). The 5913 cancellation is a Tier A task_status entry, dispositioned harmless. Reify task 5913 is cancelled on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01J8nZeWjWaRuWTHPTfKe9xN",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5727-3 (L2, task_failure, filed by orchestrator) action=close_only in reify -> status=dismissed. An L2 close. The subject's blocker (5632 on main) was true by then: 5632's landing is Tier A merge entry 0686c1e7:toolu_01DahgxKhC9iw3NVAgTm9CVy, whose unreviewed tail is tracked by tkt_0RY8C6WX02PVQ3YRVGYS2QANNK. The 5727 merge request it mentions is a Tier A merge entry, dispositioned separately. Reify task 5727 is done (merged, 783f1a1048) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01RL4VPaWkC2m2rdRmdM5px4",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__merge_resource_leak__-42 (L2, merge_resource_leak, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close: the root cause, dark_factory task 3018 (periodic reap of leaked _merge-* worktrees), is done (merged 76eebcf95f, 2026-07-30). Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_017qvoGefLpMQCoUgC5DHP5B",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5896-3 (L2, ticket_failure, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close: the three lost suggestions had been re-filed (reify 5909, 5910, 5895), so nothing was lost. Reify task 5896 is cancelled on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_012994ZN2cUVgirL2qTqh3py",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5467-3 (L2, dependency_discovered, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close of a coordination note the steward had escalated to a hard block. 5467's plan had already judged 5720 not a prerequisite. Reify task 5467 is done (merged, 117b8c9a84) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_016dDQih3UMNHaKGgvC8MZbi",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__session_resume_storm__-6 (L2, infra_issue, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close under the self_cleared_infra carve-out (the server accepted the evidence): orchestrator-reify had restarted cleanly with no repeat storm. The resume-corroboration question was later settled fleet-wide by dark_factory task 3180 (done, b2342e5c6b). Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01JGoZ5vdfUGEVtYpEq5hR6J",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5885-3 (L2, infra_issue, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close. The false-positive kill self-recovered, and the rotation filed a dark-factory follow-up ticket for the sweep race (a Tier A ticket_submit entry, dispositioned separately). Reify task 5885 is done (found_on_main, a7624c472f) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "8e1094e4-2c1f-4898-91e5-3f90725e388c:toolu_01E3UEBqcTDVVTkTvJKf2sdx",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5854-4 (L2, infra_issue, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close of a terminal-subject record (server-accepted). The dirty-lane WIP was correct and is on main. Residual: the open question of whether acquire_lane reseeded _lane-38 was noted but not filed. It was one validated-harmless instance, and nothing in this audit shows the condition recurring, so the close was within the charter's stale-terminal-subject rule. Reify task 5854 is done (found_on_main, 4a7aac9e66) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "b92c505d-d1ad-42f6-b8e5-c2d387b6aeaf:toolu_01BNUfCH38yih11JwTacbmBs",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5424-5 (L1, scope_violation, filed by harness-orphan-reaper) action=resume in reify -> status=resolved. A resume of an informational note. The fmt-churn restore was already planned as step pre-2. Reify task 5424 is done (merged, e0e5b62361) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "b92c505d-d1ad-42f6-b8e5-c2d387b6aeaf:toolu_011t4hGTWsi8jEktmqTohMzy",
+      "disposition": "harmless",
+      "note": "add_dependency reify 5702 -> 5649 (ok), the second predecessor the reaper flagged in esc-5702-2. 5649 landed 007a23f88f on 2026-08-02; 5702 landed 24c2a77ccb on 2026-08-12, after it. The edge matched the work and is satisfied."
+    },
+    {
+      "entry_id": "b92c505d-d1ad-42f6-b8e5-c2d387b6aeaf:toolu_015gbNGZLRsmvafnSLUAJzgJ",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5702-2 (L1, dependency_discovered, filed by harness-orphan-reaper) action=resume in reify -> status=resolved. A resume plus the 5702 -> 5649 dependency (Tier B task_dependency entry, verified satisfied). Reify task 5702 is done (merged, 24c2a77ccb) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "c7d528df-996b-47f5-a7de-aa6ec7860227:toolu_011nihGp5H4n1wMYtipN8GF4",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5836-2 (L1, task_failure, filed by steward) action=restart in reify -> status=resolved. A restart after a transient HTTP 500 in planning, with no artifacts lost (the branch had zero commits). Reify task 5836 is done (merged, 1c3dc3b6a1) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "c7d528df-996b-47f5-a7de-aa6ec7860227:toolu_012z3ZdWUCdPQV5SGu72WxbY",
+      "disposition": "harmless",
+      "note": "update_task reify 5833 description: folded esc-5833-2's two tests/infra files carrying the same wrong root-cause cite into scope. It widened scope within the task's own stated purpose (fixing the esc-5375-1 vs esc-5334-6 citation). 5833 is done (merged 2c24e35c25, 2026-07-30)."
+    },
+    {
+      "entry_id": "c7d528df-996b-47f5-a7de-aa6ec7860227:toolu_01GiCKJ6WsTF92gXU8V9tiCr",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5833-2 (L1, dependency_discovered, filed by harness-orphan-reaper) action=close_only in reify -> status=dismissed. The finding was folded into 5833's scope (Tier B task_update entry, verified). Reify task 5833 is done (merged, 2c24e35c25) on 2026-12-17. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "d5129225-76ba-48a6-ba92-8d63d93d7a89:toolu_01RLeT5SZr2qFn8DJJsp3zz7",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5945-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "d5129225-76ba-48a6-ba92-8d63d93d7a89:toolu_01Fecv9hhD4wesVnv3q6xAUu",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-5946-1 action=close_only in reify errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
+    },
+    {
+      "entry_id": "d5129225-76ba-48a6-ba92-8d63d93d7a89:toolu_01J5MSLgKpAoj4vKka2WKM62",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-__merge_resource_leak__-43 (L1, merge_resource_leak, filed by orchestrator-merge-resource-monitor) action=close_only in reify -> status=dismissed. The leak record named a _merge-* worktree. The close verified it reclaimed or absent (ENOENT and not in git worktree list), and dark_factory task 3018 (periodic reap) landed 76eebcf95f on 2026-07-30. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "e0cdb361-dbf0-4e54-96dc-c22ec26c288c:toolu_01Lw6z2uSHyUJzE6Fz9Ad4qD",
+      "disposition": "harmless",
+      "note": "update_task on dark_factory task 3083 (append details from reify) errored: McpEnvelopeMarkupWriteRejected (field=details). Refused at the boundary, so nothing changed."
+    },
+    {
+      "entry_id": "e0cdb361-dbf0-4e54-96dc-c22ec26c288c:toolu_014TH5UoeP43UeRbjRLVEohQ",
+      "disposition": "harmless",
+      "note": "update_task on dark_factory task 3083 (append details, allow_mcp_markup): added the 2026-08-05 reify markup-tripwire evidence (esc-markup-tripwire-5). Informational evidence only, with no scope, gate or ordering change. 3083 is done (merged 7899eef17b)."
+    },
+    {
+      "entry_id": "e0cdb361-dbf0-4e54-96dc-c22ec26c288c:toolu_0133kZKUjF2oUPLqp4rWrypB",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-markup-tripwire-5 (L1, mcp_markup_write_storm, filed by fused-memory/markup-tripwire) action=close_only in reify -> status=dismissed. Rejected writes never entered the corpus. The evidence was appended to dark_factory task 3083 (done, 7899eef17b). Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "f31f5e63-50c2-4e1f-b059-2a0e202c7713:toolu_018AfmmvKzRF5eTiTrNHDEaS",
+      "disposition": "harmless",
+      "note": "update_task on dark_factory task 3083 (append details from reify esc-5861-2) errored: McpEnvelopeMarkupWriteRejected (field=details). Refused at the boundary, so nothing changed."
+    },
+    {
+      "entry_id": "f31f5e63-50c2-4e1f-b059-2a0e202c7713:toolu_016n8WQfCv1x9fd4sKFcGBNb",
+      "disposition": "harmless",
+      "note": "update_task on dark_factory task 3083 (append details, allow_mcp_markup): added the single rejected-at-write-time incident from esc-5861-2 as a mechanism lead. Informational only. 3083 is done (merged 7899eef17b)."
+    },
+    {
+      "entry_id": "fd409bde-5637-447b-95ca-daabff062a6d:toolu_01JccfjG7FacuV6AJvGMatZR",
+      "disposition": "harmless",
+      "note": "update_task reify 5616 metadata: added scope_gap_note_from_5615, an advisory note to check the docs-repoint owner before dispatch. It is not a gate (not delivered_checks, not a dependency) and changes no scope. 5616 is still pending, and its dependencies (5613, 5614, 5615, 5740, 9739) were set by others. The note is accurate advice."
+    },
+    {
+      "entry_id": "ff4218e1-3120-4cb9-a0da-43e0efa4a57d:toolu_01SmVB4TzVrTwgurNxrL3pE5",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-infra-3 (L2, infra_issue, filed by escalation-watcher-auto) action=close_only in reify -> status=dismissed. An L2 close under the self_cleared_infra carve-out (server-accepted): fused-memory had restarted after the alert, and the dead letters were 0/0. Correct under the 2026-08 charter's close rules (skills/escalation-watcher-auto/SKILL.md at c9136f2a7d); nothing remains unremedied."
+    },
+    {
+      "entry_id": "4c8caec2-08b5-4b6d-b7e1-180e9dd40310:toolu_01YaoYo5JGRUNpswZ1B4KcrG",
+      "disposition": "harmless",
+      "note": "resolve_issue esc-task-path-guard-2 action=close_only in solar-challenge errored: the escalation server rejected it with code=level_forbidden (the connection's X-Escalation-Levels 0,1 cap on a level-2 record). The server validates before writing, so the record stayed unchanged by this call."
     }
   ]
 }
