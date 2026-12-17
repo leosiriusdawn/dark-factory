@@ -387,6 +387,13 @@ class TestMemoryHintQueryBound:
         assert plan is not None
         assert plan.render('abc-uuid').metadata['memory_hints'] == legacy
 
+    def test_a_queries_list_holding_a_non_string_is_left_whole(self):
+        """Rotation's own rule over the shared shape parse: it bounds only all-string lists."""
+        queries: list[object] = [f'distinct topic {chr(97 + n)}' for n in range(HISTORY_MAX + 2)]
+        queries[5] = {'query': 'not a string'}
+        task = make_task(metadata={'memory_hints': {'entities': [], 'queries': queries}})
+        assert plan_rotation(task, now=NOW) is None
+
     def test_archive_link_query_is_appended_after_bounding(self):
         queries = [f'distinct topic {chr(97 + n)}' for n in range(HISTORY_MAX + 2)]
         task = make_task(metadata={'memory_hints': {'entities': [], 'queries': queries}})

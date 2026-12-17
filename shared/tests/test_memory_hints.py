@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from shared.memory_hints import HINT_QUERIES_EXECUTED, executed_hint_queries
+from shared.memory_hints import HINT_QUERIES_EXECUTED, executed_hint_queries, hint_query_list
 
 
 def _metadata(queries: object) -> dict[str, object]:
@@ -33,8 +33,8 @@ class TestExecutedHintQueries:
 
     def test_raw_prefix_is_sliced_before_blank_and_non_string_entries_drop(self):
         # The prefix rotation protects is positional
-        # (audit_trail_rotation.py::_bounded_query_indexes), so a bad entry
-        # inside it is dropped, never back-filled from a later position.
+        # (fused-memory/src/fused_memory/recon_state/audit_trail_rotation.py::_bounded_query_indexes),
+        # so a bad entry inside it is dropped, never back-filled from a later position.
         queries = ['ok', '', 7, 'fourth']
         assert HINT_QUERIES_EXECUTED == 3
 
@@ -59,3 +59,27 @@ class TestExecutedHintQueries:
     )
     def test_shapes_without_a_queries_list_yield_nothing(self, metadata):
         assert executed_hint_queries(metadata) == ()
+
+
+class TestHintQueryList:
+    """The one shape parse execution and rotation both start from."""
+
+    def test_returns_the_raw_list_entries_unchecked(self):
+        queries = ['ok', '', 7, 'fourth']
+
+        assert hint_query_list(_metadata(queries)) == queries
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [
+            pytest.param(None, id='none'),
+            pytest.param({'files': ['a.py']}, id='no-memory-hints'),
+            pytest.param(
+                {'memory_hints': [{'entity': 'Task 7', 'query': 'legacy list shape'}]},
+                id='legacy-list-shape',
+            ),
+            pytest.param({'memory_hints': {'queries': 'not a list'}}, id='queries-not-a-list'),
+        ],
+    )
+    def test_shapes_without_a_queries_list_are_none(self, metadata):
+        assert hint_query_list(metadata) is None

@@ -8,8 +8,8 @@ compare-and-swap commit.
 
 Import-light by design, like ``consolidation_gate.py``: stdlib and ``shared``,
 which also owns the executed hint-query prefix it must never shed
-(``shared/memory_hints.py::HINT_QUERIES_EXECUTED``).  The interceptor imports
-this module, and the memory service is duck-typed.
+(``shared/src/shared/memory_hints.py::HINT_QUERIES_EXECUTED``).  The
+interceptor imports this module, and the memory service is duck-typed.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal, Protocol, get_args
 
-from shared.memory_hints import HINT_QUERIES_EXECUTED
+from shared.memory_hints import HINT_QUERIES_EXECUTED, hint_query_list
 from shared.task_metadata import is_known_metadata_key
 from shared.task_statuses import TERMINAL
 
@@ -493,12 +493,17 @@ def _with_archive_link(metadata: dict[str, Any], link: str) -> dict[str, Any]:
 
 
 def _hint_queries(metadata: Mapping[str, Any]) -> list[str] | None:
-    """The dict-shaped ``memory_hints.queries``; None for any shape the bound leaves alone."""
-    hints = metadata.get('memory_hints')
-    queries = hints.get('queries') if isinstance(hints, dict) else None
-    if not isinstance(queries, list) or not all(isinstance(query, str) for query in queries):
+    """The dict-shaped ``memory_hints.queries``; None for any shape the bound leaves alone.
+
+    The shape parse is :func:`shared.memory_hints.hint_query_list`'s, shared
+    with execution. The all-strings rule is rotation's own: a list holding
+    any other entry is left whole rather than bounded.
+    """
+    queries = hint_query_list(metadata)
+    if queries is None:
         return None
-    return queries
+    strings = [query for query in queries if isinstance(query, str)]
+    return strings if len(strings) == len(queries) else None
 
 
 def _bounded_query_indexes(queries: list[str]) -> set[int]:
