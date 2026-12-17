@@ -11,6 +11,7 @@ runs.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -43,6 +44,10 @@ _HINTS = (
 )
 _HINTS_HEADING = '## Task Hints'
 _TASK_CONTEXT_HEADING = f'## {TASK_SEMANTIC.section_title}'
+_RAW = 'RAW HINT TEXT {"results": [{"id": "r1", "metadata": {"project_id": "reify"}'
+"""A hint reply that is not JSON: prose, then a cut-off result tagged to another project."""
+_DROP_NOTE_TAIL = 'were tagged to another project and filtered out'
+"""The drop note's wording: asserted present for a foreign hint, so its absence elsewhere is meaningful."""
 
 
 def _task(hints: tuple[str, ...] | None = _HINTS) -> dict[str, Any]:
@@ -233,6 +238,50 @@ class TestTaskScopedDispatchFiresHints:
             assert context.count(notice) == 1
         assert _HINTS_HEADING not in context
 
+    async def test_a_hint_answered_with_non_json_text_renders_it_verbatim_under_its_label(
+        self, briefing: BriefingAssembler, caplog,
+    ):
+        """The reply fails open, as orchestrator/src/orchestrator/agents/memory_recall.py::UnparsedReply
+        decides: shown as sent, unfiltered."""
+        task = _task()
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            _HINTS[0]: _RAW,
+        })
+
+        with caplog.at_level(logging.WARNING):
+            context = await _architect_context(briefing, task, transport)
+
+        assert f'{_label(_HINTS[0])}\n\n{_RAW}' in context[context.index(_HINTS_HEADING):]
+        for failure in MemoryFailure:
+            assert MEMORY_HINT_FAILURE_NOTICE.format(
+                section=TASK_HINT.section_title, query=_HINTS[0], reason=failure.value,
+            ) not in context
+        assert _DROP_NOTE_TAIL not in context
+        assert any(
+            r.levelno == logging.WARNING and _HINTS[0] in r.getMessage() for r in caplog.records
+        )
+
+    async def test_a_non_json_hint_reply_does_not_break_dedup_for_the_hints_after_it(
+        self, briefing: BriefingAssembler,
+    ):
+        task = _task()
+        transport = answering_by_query({
+            _semantic_query(task): _results(('t1', 'TASK CONTEXT FACT')),
+            _HINTS[0]: _RAW,
+            _HINTS[1]: _results(('t1', 'TASK CONTEXT FACT'), ('h2', 'SECOND HINT FACT')),
+            _HINTS[2]: _results(('h2', 'SECOND HINT FACT')),
+        })
+
+        context = await _architect_context(briefing, task, transport)
+
+        assert context.count('TASK CONTEXT FACT') == 1
+        assert context.count('SECOND HINT FACT') == 1
+        hints_section = context[context.index(_HINTS_HEADING):]
+        assert f'{_label(_HINTS[0])}\n\n{_RAW}' in hints_section
+        assert hints_section.index(_label(_HINTS[1])) < hints_section.index('SECOND HINT FACT')
+        assert _label(_HINTS[2]) not in context
+
     async def test_a_child_shown_nested_is_not_repeated_as_a_later_top_level_hit(
         self, briefing: BriefingAssembler,
     ):
@@ -312,10 +361,7 @@ class TestHintsCountTowardTheWholeBlock:
 
         assert 'FOREIGN HINT FACT' not in context
         queries = len(_table_queries(task)) + 3
-        assert (
-            f'1 memory result slot(s) across {queries} queries '
-            'were tagged to another project and filtered out'
-        ) in context
+        assert f'1 memory result slot(s) across {queries} queries {_DROP_NOTE_TAIL}' in context
 
 
 _PLAN = {
