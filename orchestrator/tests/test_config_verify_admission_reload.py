@@ -9,12 +9,16 @@ test_config_psi_admission_reload.py's stated rationale).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from orchestrator.config import (
@@ -22,8 +26,13 @@ from orchestrator.config import (
     OrchestratorConfig,
     apply_reload,
     diff_config,
+    load_config,
 )
+from orchestrator.event_store import EventStore
+from orchestrator.harness import Harness
+from orchestrator.run_store import RunStore
 from orchestrator.verify import admission_policy
+from orchestrator.verify_admission_gate import AdmissionPlan, gate_for
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -237,3 +246,77 @@ class TestVerifyAdmissionOrderingKnobs:
         ))
 
         assert admission_policy(live).priority_age_secs == 900.0
+
+
+def _write_admission_yaml(path: Path, slots_dir: Path, *, task_slots: int) -> None:
+    path.write_text(yaml.safe_dump({
+        'verify_admission_slots_dir': str(slots_dir),
+        'verify_admission_task_slots': task_slots,
+        'verify_admission_order': 'arrival',
+    }))
+
+
+def _make_reload_harness(tmp_path: Path, monkeypatch) -> tuple[Harness, Path]:
+    """A Harness whose config the REAL load_config() reads off an on-disk YAML,
+    so a later YAML edit plus ``harness.reload_config()`` is the operator's path.
+
+    Mirrors test_config_reload_integration_gate.py::_make_reload_harness (copied,
+    not imported: a test file never imports another test file).
+    """
+    config_path = tmp_path / 'orchestrator.yaml'
+    _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=1)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+
+    harness = Harness(load_config())
+    harness._run_store = MagicMock(spec=RunStore)
+    harness._run_id = 'run-test-0001'
+    harness.event_store = EventStore(tmp_path / 'events.db', 'run-test-0001')
+    return harness, config_path
+
+
+async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+class TestReloadReoffersQueuedTurns:
+    """A reload that raises the slot count grants queued legs at once, with no
+    arrival or departure to run the gate's dispatch (task 12399)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('explore:20261202T072310:1')
+    async def test_a_raised_slot_count_grants_both_queued_waiters(self, tmp_path, monkeypatch):
+        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        gate = gate_for(Path(harness.config.verify_admission_slots_dir))
+        release = asyncio.Event()
+        entered = {task_id: asyncio.Event() for task_id in ('H', 'W1', 'W2')}
+
+        async def leg(task_id: str) -> None:
+            request = AdmissionPlan.begin(role='task', task_id=task_id).request(
+                module='orchestrator', scope_kind=None,
+            )
+            async with gate.admit(request, lambda: admission_policy(harness.config)):
+                entered[task_id].set()
+                await release.wait()
+
+        legs = [asyncio.create_task(leg('H'))]
+        await _until(lambda: len(gate.snapshot().holders) == 1)
+        legs += [asyncio.create_task(leg(task_id)) for task_id in ('W1', 'W2')]
+        try:
+            await _until(lambda: gate.snapshot().depth == 2)
+
+            _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=3)
+            report = await harness.reload_config()
+
+            assert report['applied']['verify_admission_task_slots'] == {'old': 1, 'new': 3}
+            async with asyncio.timeout(5):
+                await entered['W1'].wait()
+                await entered['W2'].wait()
+            assert not release.is_set()
+            assert [h.request.task_id for h in gate.snapshot().holders] == ['H', 'W1', 'W2']
+            assert gate.snapshot().depth == 0
+        finally:
+            release.set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(*legs, return_exceptions=True)
