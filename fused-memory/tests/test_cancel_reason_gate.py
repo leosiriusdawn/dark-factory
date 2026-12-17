@@ -7,9 +7,8 @@ real stack _fm_cancel_children_stack builds; nothing private is patched.
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +24,7 @@ from _fm_cancel_children_stack import (
 from shared.cancel_dispositions import (
     CALLER_REASON_KINDS,
     CancelReasonKind,
-    legacy_reason,
     parse_reason_record,
-    reason_record_to_json,
 )
 
 from fused_memory.config.reload import apply_reload
@@ -489,12 +486,7 @@ async def test_free_text_beside_a_differing_x_cancel_reason_moves_to_the_next_fr
 async def test_a_stored_cancel_reason_that_is_not_a_record_never_refuses_a_reasoned_cancel(
     stack: Stack, stored: object, preserved: str | None,
 ) -> None:
-    task_id = await stack.seed('pending', 'T')
-    written = await stack.interceptor.update_task(
-        task_id, stack.root, metadata=json.dumps({'cancel_reason': stored}),
-        metadata_mode='merge', agent_id=_CANCELLER,
-    )
-    assert written.get('error') is None, written
+    task_id = await stack.seed('pending', 'T', {'cancel_reason': stored})
 
     result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
 
@@ -579,30 +571,3 @@ async def test_commit_planning_without_a_reason_is_refused_per_id(stack: Stack) 
     for task_id in planned:
         _assert_required(per_id[task_id], task_id)
         assert (await stack.read(task_id))['status'] == 'deferred'
-
-
-# --- the migration's premise -----------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_legacy_record_merges_onto_a_cancelled_task(stack: Stack) -> None:
-    task_id = await stack.seed('cancelled', 'T', {'x_cancel_reason': 'old text', 'files': ['a']})
-    record = reason_record_to_json(
-        legacy_reason(
-            legacy_keys=('x_cancel_reason',),
-            stamped_at=datetime(2026, 12, 15, tzinfo=UTC),
-            stamped_by='migrate-cancel-reasons',
-        )
-    )
-
-    result = await stack.interceptor.update_task(
-        task_id, stack.root, metadata=json.dumps({'cancel_reason': record}),
-        metadata_mode='merge', agent_id='migrate-cancel-reasons',
-    )
-
-    assert result.get('error') is None, result
-    metadata = await _metadata(stack, task_id)
-    stored = parse_reason_record(metadata['cancel_reason'])
-    assert (stored.kind, stored.legacy_keys) == (CancelReasonKind.LEGACY, ('x_cancel_reason',))
-    assert metadata['x_cancel_reason'] == 'old text'
-    assert metadata['files'] == ['a']

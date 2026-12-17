@@ -1,0 +1,194 @@
+"""metadata.cancel_reason has one writer: the status write (task 14074).
+
+Contract: docs/task-authoring.md §8 and §9; plans/cancel-with-children-prd.md, the task-8264
+amendment. Only set_task_status/commit_planning entering ``cancelled`` stamp the record and only
+leaving ``cancelled`` clears it. update_task (every metadata mode) and the audit-trail rotation
+may not add, alter or remove it; an unchanged echo passes, as the deferral floor's does. Every
+row drives the public MCP, interceptor and backend seams against the real stack
+_fm_cancel_children_stack builds; nothing private is patched.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
+from shared.cancel_dispositions import legacy_reason, reason_record_to_json
+
+from fused_memory.backends.task_backend_errors import CancelReasonWriteAuthorityError
+
+pytestmark = pytest.mark.medium
+
+_CANCELLER = 'claude-task-14074-tester'
+_MODES = ['merge', 'additive', 'replace']
+
+
+@pytest_asyncio.fixture
+async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
+    """StackFactory.build; every stack built is closed at teardown."""
+    factory = StackFactory(tmp_path)
+    try:
+        yield factory.build
+    finally:
+        await factory.close()
+
+
+@pytest_asyncio.fixture
+async def stack(build_stack: StackBuilder) -> Stack:
+    return await build_stack(reason_enforce=True)
+
+
+def _sorted_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True)
+
+
+def _legacy_record() -> dict[str, Any]:
+    return reason_record_to_json(
+        legacy_reason(
+            legacy_keys=('x_cancel_reason',),
+            stamped_at=datetime(2026, 12, 15, tzinfo=UTC),
+            stamped_by='migrate-cancel-reasons',
+        )
+    )
+
+
+async def _metadata(stack: Stack, task_id: str) -> dict[str, Any]:
+    return (await stack.read(task_id)).get('metadata') or {}
+
+
+async def _cancelled_with_moot(stack: Stack, title: str) -> tuple[str, dict[str, Any]]:
+    task_id = await stack.seed('pending', title, {'x_note': 'kept'})
+    result = await stack.interceptor.set_task_status(
+        task_id, 'cancelled', stack.root, agent_id=_CANCELLER,
+        cancel_reason={'kind': 'moot', 'note': 'gone'},
+    )
+    assert result.get('error') is None, result
+    return task_id, await _metadata(stack, task_id)
+
+
+def _assert_write_authority(result: Any, task_id: str) -> None:
+    assert result['success'] is False, result
+    assert result['error'] == 'cancel_reason_write_authority', result
+    assert result['error_type'] == 'CancelReasonWriteAuthority', result
+    assert result['path'] == 'metadata.cancel_reason', result
+    assert result['task_id'] == task_id, result
+
+
+# --- update_task over MCP -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', _MODES)
+async def test_update_task_cannot_alter_a_stamped_record(stack: Stack, mode: str) -> None:
+    task_id, metadata = await _cancelled_with_moot(stack, f'alter {mode}')
+    altered = {**metadata['cancel_reason'], 'note': 'rewritten'}
+    payload = {**metadata, 'cancel_reason': altered} if mode == 'replace' else {'cancel_reason': altered}
+
+    result = await stack.call('update_task', id=task_id, metadata=payload, metadata_mode=mode)
+
+    _assert_write_authority(result, task_id)
+    assert (await _metadata(stack, task_id))['cancel_reason'] == metadata['cancel_reason']
+
+
+@pytest.mark.asyncio
+async def test_update_task_cannot_forge_a_legacy_record_on_a_live_row(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'forge')
+
+    result = await stack.call(
+        'update_task', id=task_id, metadata={'cancel_reason': _legacy_record()}, metadata_mode='merge',
+    )
+
+    _assert_write_authority(result, task_id)
+    assert 'cancel_reason' not in await _metadata(stack, task_id)
+
+
+@pytest.mark.asyncio
+async def test_update_task_cannot_stamp_a_legacy_record_on_a_cancelled_row(stack: Stack) -> None:
+    # The reverse of the pre-14074 migration premise: the restamp now has its own seam.
+    task_id = await stack.seed('cancelled', 'legacy', {'x_cancel_reason': 'old text', 'files': ['a']})
+
+    result = await stack.call(
+        'update_task', id=task_id, metadata={'cancel_reason': _legacy_record()}, metadata_mode='merge',
+    )
+
+    _assert_write_authority(result, task_id)
+    assert 'cancel_reason' not in await _metadata(stack, task_id)
+
+
+@pytest.mark.asyncio
+async def test_update_task_cannot_remove_a_record(stack: Stack) -> None:
+    task_id, metadata = await _cancelled_with_moot(stack, 'remove')
+    without = {k: v for k, v in metadata.items() if k != 'cancel_reason'}
+
+    nulled = await stack.call(
+        'update_task', id=task_id, metadata={'cancel_reason': None}, metadata_mode='merge',
+    )
+    dropped = await stack.call('update_task', id=task_id, metadata=without, metadata_mode='replace')
+
+    _assert_write_authority(nulled, task_id)
+    _assert_write_authority(dropped, task_id)
+    assert (await _metadata(stack, task_id))['cancel_reason'] == metadata['cancel_reason']
+
+
+@pytest.mark.asyncio
+async def test_update_task_cannot_change_pre_gate_free_text(stack: Stack) -> None:
+    task_id = await stack.seed('cancelled', 'free text', {'cancel_reason': 'old text'})
+
+    result = await stack.call(
+        'update_task', id=task_id, metadata={'cancel_reason': 'new text'}, metadata_mode='merge',
+    )
+
+    _assert_write_authority(result, task_id)
+    assert (await _metadata(stack, task_id))['cancel_reason'] == 'old text'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', _MODES)
+async def test_update_task_echo_of_the_stored_record_lands(stack: Stack, mode: str) -> None:
+    task_id, metadata = await _cancelled_with_moot(stack, f'echo {mode}')
+    echoed = {**metadata, f'x_echo_{mode}': 'written'}
+
+    result = await stack.call('update_task', id=task_id, metadata=echoed, metadata_mode=mode)
+
+    assert result.get('error') is None, result
+    after = await _metadata(stack, task_id)
+    assert _sorted_json(after['cancel_reason']) == _sorted_json(metadata['cancel_reason'])
+    assert after[f'x_echo_{mode}'] == 'written'
+
+
+# --- the backend's own writers --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_backend_update_task_raises_the_typed_refusal(stack: Stack) -> None:
+    task_id, metadata = await _cancelled_with_moot(stack, 'backend')
+    altered = {**metadata['cancel_reason'], 'note': 'rewritten'}
+
+    with pytest.raises(CancelReasonWriteAuthorityError):
+        await stack.backend.update_task(
+            task_id, project_root=stack.root,
+            metadata=json.dumps({'cancel_reason': altered}), metadata_mode='merge',
+        )
+
+    assert (await _metadata(stack, task_id))['cancel_reason'] == metadata['cancel_reason']
+
+
+@pytest.mark.asyncio
+async def test_rewrite_audit_trail_carries_the_record(stack: Stack) -> None:
+    task_id, metadata = await _cancelled_with_moot(stack, 'rotation')
+    without = {k: v for k, v in metadata.items() if k != 'cancel_reason'}
+    altered = {**metadata, 'cancel_reason': {**metadata['cancel_reason'], 'note': 'rewritten'}}
+
+    await stack.backend.rewrite_audit_trail(task_id, stack.root, description=None, metadata=metadata)
+    assert (await _metadata(stack, task_id))['cancel_reason'] == metadata['cancel_reason']
+    with pytest.raises(CancelReasonWriteAuthorityError):
+        await stack.backend.rewrite_audit_trail(task_id, stack.root, description=None, metadata=without)
+    with pytest.raises(CancelReasonWriteAuthorityError):
+        await stack.backend.rewrite_audit_trail(task_id, stack.root, description=None, metadata=altered)
+    assert (await _metadata(stack, task_id))['cancel_reason'] == metadata['cancel_reason']
