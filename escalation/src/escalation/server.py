@@ -66,7 +66,7 @@ from escalation.abandon_children import (
     parse_abandon_dispositions,
     unverified,
 )
-from escalation.action_effects import effect_for
+from escalation.action_effects import WORKFLOW_ABANDON, effect_for
 from escalation.agent_tool_descriptions import (
     ESCALATE_BLOCKER_DESCRIPTION,
     ESCALATE_INFO_DESCRIPTION,
@@ -145,6 +145,7 @@ from escalation.queue import (
 )
 from escalation.queue import observed_submit_response as _observed_submit_response
 from escalation.related_pending import related_pending
+from escalation.ruling_target import ruling_target, sentinel_ruling_refusal
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
 from escalation.sha_citations import resolve_cited_shas
 from escalation.store_identity import StoreIdentity
@@ -2800,7 +2801,12 @@ def create_server(
         identity gate (``ruled_by_human_forbidden`` /
         ``resolution_class_required`` / ``policy_state_unreadable`` /
         ``level_forbidden`` / ``claimed_by_executor``) → this Table B
-        legality gate (``illegal_transition``) → the park-on-info gate
+        legality gate (``illegal_transition``) → the sentinel-subject gate
+        (``park_on_sentinel_subject`` / ``ruling_names_no_task``, via
+        ``escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal``;
+        ``restart``, ``park`` and ``abandon`` only, when a record the ruling
+        acts on is filed under a sentinel and reaches no store task) → the
+        park-on-info gate
         (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
@@ -2975,7 +2981,10 @@ def create_server(
             return {'error': conflict, 'code': 'invalid_resolution_class'}
         dispositions = parse_abandon_dispositions(
             children=children, superseded_by=superseded_by, action=action,
-            head_task_id=rec.task_id,
+            head_task_id=(
+                (ruling_target(rec, WORKFLOW_ABANDON) or rec.task_id)
+                if action == ABANDON_ACTION else rec.task_id
+            ),
             project_id=store_identity.project_id if store_identity is not None else None,
         )
         if not isinstance(dispositions, AbandonDispositions):
@@ -3071,6 +3080,19 @@ def create_server(
                 'code': 'illegal_transition',
             }
 
+        # SENTINEL-SUBJECT GATE (task 14098): a restart, park or abandon whose
+        # acting record names no store task is refused here, before park's
+        # early return and before any write. `members`/`candidates` are read
+        # once here and reused by the declared-pin, residue and abandon gates
+        # below; see the declared-pin comment for why candidates are pending.
+        members = [queue.get(member_id) for member_id in rec.members]
+        candidates = cascade_candidates(rec, members)
+        if (refusal := sentinel_ruling_refusal(
+            action=action, disposition=effect.workflow_disposition, head=rec,
+            candidates=candidates,
+        )) is not None:
+            return refusal
+
         if action == 'park':
             if (refusal := _park_on_info_refusal(rec)) is not None:
                 return refusal
@@ -3132,8 +3154,7 @@ def create_server(
         # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
-        members = [queue.get(member_id) for member_id in rec.members]
-        candidates = cascade_candidates(rec, members)
+        # `members` and `candidates` were read above the sentinel-subject gate.
         blocked = blocking_pin_declarations(
             candidates, acknowledged=acknowledge_declared_pins or (),
         )
