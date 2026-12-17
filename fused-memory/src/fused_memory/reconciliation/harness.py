@@ -136,6 +136,7 @@ from fused_memory.services.live_workflow_detector import (
 )
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
+from fused_memory.utils.gate_recording import attach_recording_store, mint_process_run_id
 from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
@@ -818,6 +819,10 @@ def _log_dropped_escalation(category: str, run_id: str, summary: str, *, reason:
     )
 
 
+#: The reconciliation gate's run ids start with this, apart from the curator gate's in the same store.
+RECONCILIATION_RUN_PREFIX = 'reconciliation'
+
+
 def build_reconciliation_usage_gate(
     config: ReconciliationConfig, *, cost_store: CostStore | None = None,
 ) -> UsageGate | None:
@@ -827,8 +832,7 @@ def build_reconciliation_usage_gate(
         return None
     gate = UsageGate(config.usage_cap)
     if cost_store is not None:
-        gate.run_id = f'reconciliation-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{os.getpid()}'
-        gate.attach_cost_store(cost_store)
+        attach_recording_store(gate, cost_store, mint_process_run_id(RECONCILIATION_RUN_PREFIX))
     return gate
 
 
