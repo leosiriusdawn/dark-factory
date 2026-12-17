@@ -944,16 +944,21 @@ class WaiterRecord:
 class QueuedBranch:
     """A merge-queue branch name in both its bare and full-ref shapes.
 
-    ``bare_id`` is the task id alone (e.g. ``'4778'``); ``full_name`` is the
-    branch name with the configured prefix applied (e.g. ``'task/4778'``).
+    ``full_name`` is the branch's real git ref; ``bare_id`` is that ref with
+    the configured prefix stripped (``'task/4778'`` -> ``'4778'``), or the
+    ref itself for a branch outside the prefix namespace (``'docs/x'``).
 
-    :meth:`parse` is the ONLY place bare/full pairing logic lives
+    Bare/full pairing lives only in this class's two constructors
     (parse-don't-validate, ``plans/merge-queue-reliability-prd.md`` DD7) —
-    construct instances through it rather than the dataclass constructor
-    directly. It delegates the actual prefix-prepend rule to
-    :func:`shared.branch_names.canonical_queued_branch_name`, the existing
-    single source of truth for that rule, so the two never diverge. Git
-    refs should always be built from ``.full_name``; task/branch
+    construct instances through them rather than the dataclass constructor
+    directly. :meth:`parse` serves task ids, bare or prefixed, and pairs
+    them in the prefix namespace via
+    :func:`shared.branch_names.canonical_queued_branch_name`. :meth:`of_ref`
+    serves a name already known to be a full ref, inside or outside that
+    namespace. A raw external name, which could be either, is resolved
+    against the live refs by
+    ``orchestrator/src/orchestrator/merge_lane/branch_resolution.py::resolve_queued_branch``.
+    Git refs should always be built from ``.full_name``; task/branch
     bookkeeping keys should use ``.bare_id``.
 
     Frozen (immutable) so two independently-parsed values compare equal by
@@ -969,7 +974,7 @@ class QueuedBranch:
     (still load-bearing for raw-input and str-branch callers); only the
     orchestrator-internal journal strip/re-add and re-exports were removed. Do
     not add further ad hoc prefix-stripping/prepending call sites; route them
-    through :meth:`parse` instead.
+    through :meth:`parse` or :meth:`of_ref` instead.
     """
 
     bare_id: str
@@ -978,22 +983,21 @@ class QueuedBranch:
     def __post_init__(self) -> None:
         """Reject the grossest incoherent pairs: full_name must end with bare_id.
 
-        :meth:`parse` always produces this shape — ``full_name`` is always
-        ``branch_prefix + bare_id``, so ``full_name.endswith(bare_id)`` holds
-        for every prefix (including the empty-prefix case, where
-        ``full_name == bare_id``). This guard never rejects ``parse()``
-        output built from a non-empty raw id (the only kind any current
-        caller ever passes).
+        :meth:`parse` and :meth:`of_ref` always produce this shape —
+        ``full_name`` is ``branch_prefix + bare_id``, or equals ``bare_id``
+        for a ref outside the prefix namespace — so
+        ``full_name.endswith(bare_id)`` holds for every prefix. This guard
+        never rejects their output for a non-empty bare id.
 
         This is a partial, not complete, realization of "mixed shape
         unrepresentable" (PRD DD7): ``__post_init__`` has no ``branch_prefix``
         to check against, so it cannot enforce the stronger invariant
-        ``full_name == branch_prefix + bare_id`` — only the weaker
-        ``endswith`` consequence of it. A pathological hand-built pair can
+        (``full_name`` is ``branch_prefix + bare_id``, or ``bare_id`` itself)
+        — only the weaker ``endswith`` consequence of it. A pathological hand-built pair can
         still slip through, e.g. ``QueuedBranch(bare_id='778',
         full_name='task/4778')`` satisfies ``endswith`` even though
-        ``bare_id`` is a truncation of the real id. ``parse()`` is the sole
-        intended constructor and always satisfies the stronger invariant;
+        ``bare_id`` is a truncation of the real id. ``parse()`` and
+        ``of_ref()`` are the intended constructors and always satisfy it;
         this guard exists to catch gross incoherence (e.g. an unrelated or
         wrongly-prefixed ``full_name``) in pairs built by bypassing it.
 
@@ -1028,13 +1032,22 @@ class QueuedBranch:
         existing single source of truth for the prepend-unless-present rule
         — rather than reimplementing it here; ``bare_id`` is derived by
         :func:`shared.branch_names.bare_queued_branch_id`, the inverse
-        direction of that same rule. This is the ONLY place branch-prefix *pairing*
-        logic should live — callers should not reimplement prefix
-        stripping/prepending elsewhere.
+        direction of that same rule. This and :meth:`of_ref` are the ONLY
+        places branch-prefix *pairing* logic should live — callers should not
+        reimplement prefix stripping/prepending elsewhere.
         """
         full_name = canonical_queued_branch_name(raw, branch_prefix)
         bare_id = bare_queued_branch_id(raw, branch_prefix)
         return cls(bare_id=bare_id, full_name=full_name)
+
+    @classmethod
+    def of_ref(cls, ref: str, branch_prefix: str) -> QueuedBranch:
+        """Return the branch whose full git ref is exactly *ref*.
+
+        A task ref (``'task/4778'``) gives the same value as :meth:`parse`;
+        a ref outside the prefix namespace (``'docs/x'``) is its own bare id.
+        """
+        return cls(bare_id=ref.removeprefix(branch_prefix), full_name=ref)
 
 
 @dataclass(frozen=True)
