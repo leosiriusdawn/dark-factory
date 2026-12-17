@@ -257,6 +257,7 @@ async def run_sweep(
         withheld = WritesWithheld.PLAN_STOPPED
     applied = None if withheld is not None else await run_apply(
         store=store, ledger=ledger, limits=limits, filer=filer, source=RunSource.SWEEP,
+        projects=settings.projects,
     )
     acted = (plan.run_id,) if applied is None else (plan.run_id, applied.run_id)
     records = tuple(ledger.run_records(plan.run_id))

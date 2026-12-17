@@ -669,6 +669,10 @@ class RunCounts:
     calibration: a policy refusal, not a failure, so it leaves a run complete.
     ``superseded`` counts the pending heals a plan run retired because its own
     ruling on their link, at the texts they rest on, no longer plans them.
+    ``left_out_of_scope`` counts, by project, the pending heals of an apply run's
+    source in projects outside its scope: the scope at work, so a run stays complete.
+    ``left_dry_run_only`` counts, by project, the in-scope pending heals an
+    unattended apply left because only a ``--dry-run`` stands behind them; also policy.
     """
 
     links_total: int = 0
@@ -706,11 +710,12 @@ class RunCounts:
     caps_bit: tuple[str, ...] = ()
     stopped_by: str | None = None
     approved_plan_sha256: str | None = None
+    left_out_of_scope: Mapping[str, int] = field(default_factory=dict)
+    left_dry_run_only: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, 'planned_by_action', MappingProxyType(dict(self.planned_by_action)),
-        )
+        for name in ('planned_by_action', 'left_out_of_scope', 'left_dry_run_only'):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         object.__setattr__(self, 'would_escape', tuple(self.would_escape))
         object.__setattr__(
             self, 'escaped', tuple(MappingProxyType(dict(entry)) for entry in self.escaped),
@@ -732,6 +737,8 @@ class RunCounts:
     def as_json(self) -> dict[str, Any]:
         document: dict[str, Any] = {item.name: getattr(self, item.name) for item in fields(self)}
         document['planned_by_action'] = dict(self.planned_by_action)
+        document['left_out_of_scope'] = dict(self.left_out_of_scope)
+        document['left_dry_run_only'] = dict(self.left_dry_run_only)
         document['would_escape'] = list(self.would_escape)
         document['escaped'] = [dict(entry) for entry in self.escaped]
         document['caps_bit'] = list(self.caps_bit)

@@ -137,6 +137,7 @@ class Workspace:
                 'max_actions_per_run': max_actions_per_run,
                 'backlog_multiplier': 5,
                 'write_failure_streak': 3,
+                'projects': [DF, REIFY],
                 **(link_heal or {}),
             },
         }))
@@ -1376,6 +1377,7 @@ class TestSweep:
     async def test_with_no_project_configured_it_sweeps_the_home_project(
         self, harness, workspace, capsys,
     ):
+        workspace.write_config(link_heal={'projects': []})
         home = resolve_project_id(str(workspace.home_root))
         seed_sightings_created(harness, range(300, 301), project=home)
         seed_sightings_created(harness, range(100, 101))

@@ -279,6 +279,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="heal the scheduled sweep's pending plan, e.g. a backlog with --approved-plan-sha",
     )
     apply.set_defaults(source=RunSource.CORPUS)
+    apply.add_argument(
+        '--project', action='append', dest='projects', metavar='PROJECT',
+        help=(
+            'a project whose pending heals to drain (repeatable; default: '
+            'link_heal.projects, else the home project)'
+        ),
+    )
     apply.add_argument('--approved-plan-sha', metavar='SHA256')
     undo = commands.add_parser('undo', help="take back an apply run's heals")
     undo.add_argument('--run', required=True, metavar='RUN_ID')
@@ -568,13 +575,17 @@ async def _apply(args: argparse.Namespace, session: _Session) -> RunReport:
             'apply --sweep: sweep heals are written only while link_heal.writes is on; '
             'no run was started',
         )
-    await session.probe(_first_project(session.ledger.pending_actions(args.source)))
+    projects = scope_projects(args.projects, session.config, session.home_root)
+    await session.probe(
+        _first_project(session.ledger.pending_actions(args.source, projects)),
+    )
     return await run_apply(
         store=session.store,
         ledger=session.ledger,
         limits=session.limits,
         filer=FoldedEscapeFiler(session.home_root),
         source=args.source,
+        projects=projects,
         approved_plan_sha256=args.approved_plan_sha,
     )
 
@@ -604,10 +615,17 @@ def _since(text: str | None, now: datetime) -> datetime | None:
     return since
 
 
+def scope_projects(
+    named: Sequence[str] | None, config: FusedMemoryConfig, home_root: str,
+) -> list[str]:
+    """Each --project once, in order; else link_heal.projects; else the home project."""
+    chosen = named or config.link_heal.projects
+    return list(dict.fromkeys(chosen or [resolve_project_id(home_root)]))
+
+
 def _sweep_settings(args: argparse.Namespace, session: _Session) -> SweepSettings:
-    """The sweep's settings over each --project, else link_heal.projects, else the home project."""
-    named = args.projects or session.config.link_heal.projects
-    projects = list(dict.fromkeys(named or [resolve_project_id(session.home_root)]))
+    """The sweep's settings over the projects :func:`scope_projects` resolves."""
+    projects = scope_projects(args.projects, session.config, session.home_root)
     try:
         return SweepSettings.from_config(
             session.config.link_heal, projects=projects, dry_run=args.dry_run,
