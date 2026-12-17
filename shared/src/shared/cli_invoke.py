@@ -558,6 +558,20 @@ class FreshReason(StrEnum):
     RESUME_REJECTED = 'resume_rejected'
 
 
+class ReturnReason(StrEnum):
+    """Which row of ``decide`` returned the attempt; the executor's log note keys on it."""
+
+    MCP_CONNECT_FAILED = 'mcp_connect_failed'
+    FOREIGN_CREDENTIAL_REJECTED = 'foreign_credential_rejected'
+    MODEL_NOT_FOUND = 'model_not_found'
+    SERVER_ERROR = 'server_error'
+    TIMED_OUT_WITH_PROGRESS = 'timed_out_with_progress'
+    UNATTRIBUTED_CAP = 'unattributed_cap'
+    CLI_REJECTION_SPENT = 'cli_rejection_spent'
+    RESUME_FAILED = 'resume_failed'
+    FINISHED = 'finished'
+
+
 class Then(StrEnum):
     """What a cap wait re-dispatches once it is over."""
 
@@ -567,7 +581,9 @@ class Then(StrEnum):
 
 @dataclass(frozen=True)
 class Return:
-    """Return this attempt's result to the caller."""
+    """Return this attempt's result to the caller, for *reason*."""
+
+    reason: ReturnReason
 
 
 @dataclass(frozen=True)
@@ -632,16 +648,16 @@ def decide(decision: Decision, attempt: AttemptFacts, policy: RetryPolicy) -> St
     outcome, verdict, result = decision.outcome, decision.verdict, attempt.result
     # M: a required MCP server failed to connect; the caller owns resuming the session.
     if result.failed_mcp_servers:
-        return Return()
+        return Return(ReturnReason.MCP_CONNECT_FAILED)
     # 0: a 401/403 on a call that spent no pool account rejects another credential.
     if isinstance(outcome, AuthFailed) and not attempt.leases_account:
-        return Return()
+        return Return(ReturnReason.FOREIGN_CREDENTIAL_REJECTED)
     # 1: the leased account's credential was rejected; fail over.
     if verdict is AccountVerdict.AUTH_FAILED:
         return RetryFresh(FreshReason.AUTH_FAILOVER)
     # 2: a missing model fails the same way on every account.
     if isinstance(outcome, ModelNotFound):
-        return Return()
+        return Return(ReturnReason.MODEL_NOT_FOUND)
     # 3: the CLI rejected the call before any model turn; one free fresh retry.
     if (
         is_cli_invocation_rejected(result)
@@ -663,15 +679,21 @@ def decide(decision: Decision, attempt: AttemptFacts, policy: RetryPolicy) -> St
         return _wait_or_give_up(seconds, Then.RESUME_IF_ELIGIBLE, hits, attempt, policy)
     # 7: a provider 5xx is not account-scoped; failing over adds load.
     if isinstance(outcome, ServerError):
-        return Return()
+        return Return(ReturnReason.SERVER_ERROR)
     # 8: a resume that timed out having made progress; the caller re-resumes it.
     if attempt.armed and is_timed_out_with_progress(result):
-        return Return()
+        return Return(ReturnReason.TIMED_OUT_WITH_PROGRESS)
     # 9: the CLI refused the armed resume before any model turn; nothing to keep.
     if attempt.armed and is_resume_rejected(result):
         return RetryFresh(FreshReason.RESUME_REJECTED)
-    # 10: served, an unattributed cap, a near-cap failure, anything else.
-    return Return()
+    # 10: returned; the reason says which kind of ending it was.
+    if verdict is AccountVerdict.UNATTRIBUTED_CAP:
+        return Return(ReturnReason.UNATTRIBUTED_CAP)
+    if is_cli_invocation_rejected(result):
+        return Return(ReturnReason.CLI_REJECTION_SPENT)
+    if attempt.armed and not result.success:
+        return Return(ReturnReason.RESUME_FAILED)
+    return Return(ReturnReason.FINISHED)
 
 
 def _ungated_decision(result: AgentResult, backend: str) -> Decision:
@@ -737,38 +759,46 @@ def _cap_resume_plan(
     return True, 'resuming (transcript present)'
 
 
-def _return_note(decision: Decision, attempt: AttemptFacts) -> str | None:
-    """Why a returned failure was not retried, for the log; None when it needs no note."""
+def _return_note(reason: ReturnReason, decision: Decision, attempt: AttemptFacts) -> str | None:
+    """The log note for a returned attempt, worded from decide's *reason*; None when it needs none."""
     outcome, result = decision.outcome, attempt.result
-    if result.failed_mcp_servers:
-        names = ', '.join(s.name for s in result.failed_mcp_servers)
-        return f'required MCP server(s) failed to connect ({names}) — the caller owns the resume'
-    if isinstance(outcome, AuthFailed) and not attempt.leases_account:
-        return (
-            f'{attempt.backend} rejected a credential other than the leased account '
-            f'(HTTP {result.api_error_status}) — terminal, no account touched'
-        )
-    if isinstance(outcome, ModelNotFound):
-        return f'model not found/available ({outcome.reason}) — terminal, no failover'
-    if isinstance(outcome, ServerError):
-        return (
-            f'server-side API error (HTTP {outcome.status}) — not account-scoped, no '
-            f'failover; returned for transient requeue'
-        )
-    if decision.verdict is AccountVerdict.UNATTRIBUTED_CAP and isinstance(outcome, CapHit):
-        return f'cap hit attributable to no account ({outcome.reason}) — returned, not waited out'
-    if attempt.armed and is_timed_out_with_progress(result):
-        return (
-            f'resumed invocation timed out WITH progress (transcript_turns='
-            f'{result.transcript_turns}) — returned for the caller to re-resume'
-        )
-    if attempt.armed and not result.success:
-        return (
-            f'resumed session ended non-success without a resume rejection '
-            f'(turns={result.turns}, cost_usd={result.cost_usd}, subtype={result.subtype!r}) '
-            f'— returned to the caller; no fresh retry'
-        )
-    return None
+    match reason:
+        case ReturnReason.MCP_CONNECT_FAILED:
+            names = ', '.join(s.name for s in result.failed_mcp_servers)
+            return f'required MCP server(s) failed to connect ({names}) — the caller owns the resume'
+        case ReturnReason.FOREIGN_CREDENTIAL_REJECTED:
+            return (
+                f'{attempt.backend} rejected a credential other than the leased account '
+                f'(HTTP {result.api_error_status}) — terminal, no account touched'
+            )
+        case ReturnReason.MODEL_NOT_FOUND:
+            return f'model not found/available ({outcome!r}) — terminal, no failover'
+        case ReturnReason.SERVER_ERROR:
+            return (
+                f'server-side API error ({outcome!r}) — not account-scoped, no '
+                f'failover; returned for transient requeue'
+            )
+        case ReturnReason.TIMED_OUT_WITH_PROGRESS:
+            return (
+                f'resumed invocation timed out WITH progress (transcript_turns='
+                f'{result.transcript_turns}) — returned for the caller to re-resume'
+            )
+        case ReturnReason.UNATTRIBUTED_CAP:
+            return f'cap hit attributable to no account ({outcome!r}) — returned, not waited out'
+        case ReturnReason.CLI_REJECTION_SPENT:
+            return (
+                f'CLI rejected the invocation before any model turn again, its '
+                f'{_MAX_CLI_INPUT_REJECTED_RETRIES} fresh retry spent — returned. '
+                f'Cause: {cli_input_rejection_cause(result.stderr)}'
+            )
+        case ReturnReason.RESUME_FAILED:
+            return (
+                f'resumed session ended non-success without a resume rejection '
+                f'(turns={result.turns}, cost_usd={result.cost_usd}, subtype={result.subtype!r}) '
+                f'— returned to the caller; no fresh retry'
+            )
+        case ReturnReason.FINISHED:
+            return None
 
 
 async def _write_attempt_row(
@@ -1307,7 +1337,7 @@ async def invoke_with_cap_retry(
             )
 
         if isinstance(step, Return):
-            note = _return_note(decision, facts)
+            note = _return_note(step.reason, decision, facts)
             if note is not None:
                 logger.warning(f'{label}: on account {account_name!r}: {note}')
             break

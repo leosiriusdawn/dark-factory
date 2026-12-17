@@ -16,7 +16,12 @@ retry policy.  The first matching row wins:
 - 7: ServerError -> Return;
 - 8: an armed resume that timed out with progress -> Return;
 - 9: an armed resume the CLI rejected -> RetryFresh(RESUME_REJECTED);
-- 10: anything else -> Return.
+- 10: anything else -> Return, its reason naming the kind of ending: an
+  unattributed cap, a CLI rejection with its retry spent, a failed armed
+  resume, or FINISHED.
+
+Every Return carries the ReturnReason of the row that returned it, so the
+executor's log note never re-derives the row.
 
 Rows 5 and 6 give up (GiveUp) once the caller's patience is spent: the
 count bound first, then the wall-clock bound.
@@ -37,9 +42,9 @@ from shared.cli_invoke import (
     RetryFresh,
     RetryPolicy,
     Return,
+    ReturnReason,
     Then,
     Wait,
-    _backend_window_wait_secs,
     decide,
 )
 from shared.cli_result import AgentResult
@@ -145,7 +150,7 @@ class TestRowMcpConnectFailed:
             _cap(), failed_mcp_servers=(FailedMcpServer('plan-tools', 'CONNECT_TIMEOUT'),),
         )
         step = decide(_decision(result, verdict), _facts(result, armed=True), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.MCP_CONNECT_FAILED)
 
 
 # ── rows 0-2 ────────────────────────────────────────────────────────────────
@@ -155,7 +160,7 @@ class TestAuthAndModelRows:
     def test_row0_auth_on_a_call_that_spends_no_pool_account_is_returned(self) -> None:
         result = _auth()
         step = decide(_decision(result), _facts(result, leases_account=False), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.FOREIGN_CREDENTIAL_REJECTED)
 
     @pytest.mark.parametrize('status', [401, 403])
     def test_row1_an_auth_failed_account_fails_over(self, status: int) -> None:
@@ -166,7 +171,7 @@ class TestAuthAndModelRows:
     def test_row2_model_not_found_is_returned(self) -> None:
         result = _result(output='model not found', api_error_status=404)
         step = decide(_decision(result), _facts(result, armed=True), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.MODEL_NOT_FOUND)
 
 
 # ── row 3 ───────────────────────────────────────────────────────────────────
@@ -181,7 +186,7 @@ class TestRowCliRejection:
     def test_a_second_rejection_is_returned(self) -> None:
         result = _cli_rejected()
         step = decide(_decision(result), _facts(result, cli_rejections_used=1), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.CLI_REJECTION_SPENT)
 
     def test_the_synthetic_overlap_with_a_resume_rejection_takes_row3(self) -> None:
         result = _result(
@@ -203,7 +208,7 @@ class TestRowWedge:
     def test_an_unarmed_wedge_is_returned(self) -> None:
         result = _wedge()
         step = decide(_decision(result), _facts(result), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.FINISHED)
 
 
 # ── row 5 ───────────────────────────────────────────────────────────────────
@@ -211,18 +216,22 @@ class TestRowWedge:
 
 class TestRowBackendWindow:
     @pytest.mark.parametrize(
-        'resets_at', [NOW - timedelta(minutes=5), NOW + timedelta(minutes=30)],
-        ids=['reset-passed', 'reset-ahead'],
+        ('resets_at', 'seconds'),
+        [
+            # A passed reset keeps the doubling floor: 5s * 2**(3-1).
+            (NOW - timedelta(minutes=5), 20.0),
+            (NOW + timedelta(minutes=30), 1800.0),
+            (None, 20.0),
+        ],
+        ids=['reset-passed', 'reset-ahead', 'no-reset'],
     )
-    def test_a_backend_cap_waits_its_window_then_retries_fresh(self, resets_at) -> None:
+    def test_a_backend_cap_waits_its_window_then_retries_fresh(self, resets_at, seconds) -> None:
         result = _result(output='usage limit reached', cost_usd=0.0)
         decision = Decision(CapHit(resets_at=resets_at, reason='codex'), AccountVerdict.NOT_ACCOUNT, '', None)
         step = decide(
             decision, _facts(result, backend='codex', leases_account=False, cap_hits=2), _policy(),
         )
-        assert step == Wait(
-            seconds=_backend_window_wait_secs(resets_at, 3, NOW), then=Then.FRESH, cap_hits=3,
-        )
+        assert step == Wait(seconds=seconds, then=Then.FRESH, cap_hits=3)
 
     def test_the_count_bound_gives_up(self) -> None:
         result = _cap()
@@ -247,7 +256,7 @@ class TestRowBackendWindow:
     def test_an_ungated_cap_is_returned(self) -> None:
         result = _cap()
         step = decide(_decision(result), _facts(result, gated=False), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.FINISHED)
 
 
 # ── row 6 ───────────────────────────────────────────────────────────────────
@@ -328,12 +337,12 @@ class TestTerminalAndResumeRows:
     def test_row7_a_server_error_is_returned(self, armed: bool) -> None:
         result = _server_error()
         step = decide(_decision(result), _facts(result, armed=armed), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.SERVER_ERROR)
 
     def test_row8_an_armed_resume_that_progressed_is_returned(self) -> None:
         result = _timed_out_with_progress()
         step = decide(_decision(result), _facts(result, armed=True), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.TIMED_OUT_WITH_PROGRESS)
 
     def test_row9_an_armed_rejected_resume_retries_fresh(self) -> None:
         result = _resume_rejected()
@@ -343,23 +352,37 @@ class TestTerminalAndResumeRows:
     def test_row9_unarmed_is_returned(self) -> None:
         result = _resume_rejected()
         step = decide(_decision(result), _facts(result), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.FINISHED)
 
     @pytest.mark.parametrize(
-        ('result', 'verdict'),
+        ('result', 'verdict', 'armed', 'reason'),
         [
-            (_ok(), AccountVerdict.SERVED),
-            (_cap(), AccountVerdict.UNATTRIBUTED_CAP),
+            (_ok(), AccountVerdict.SERVED, True, ReturnReason.FINISHED),
+            (_cap(), AccountVerdict.UNATTRIBUTED_CAP, False, ReturnReason.UNATTRIBUTED_CAP),
             (
                 _result(output=REAL_CLI_NEAR_CAP_MESSAGES[0], cost_usd=0.0, turns=1),
-                AccountVerdict.NOT_ACCOUNT,
+                AccountVerdict.NOT_ACCOUNT, False, ReturnReason.FINISHED,
+            ),
+            (
+                _result(output='something broke', cost_usd=1.0, turns=3),
+                AccountVerdict.NOT_ACCOUNT, True, ReturnReason.RESUME_FAILED,
             ),
         ],
-        ids=['served', 'unattributed-cap', 'near-cap'],
+        ids=['served', 'unattributed-cap', 'near-cap', 'failed-resume'],
     )
-    def test_row10_everything_else_is_returned(self, result, verdict) -> None:
-        step = decide(_decision(result, verdict), _facts(result), _policy())
-        assert step == Return()
+    def test_row10_everything_else_is_returned(self, result, verdict, armed, reason) -> None:
+        step = decide(_decision(result, verdict), _facts(result, armed=armed), _policy())
+        assert step == Return(reason)
+
+    @pytest.mark.parametrize('armed', [False, True])
+    def test_row10_a_rejection_with_its_retry_spent_is_named_so_armed_or_not(
+        self, armed: bool,
+    ) -> None:
+        result = _cli_rejected()
+        step = decide(
+            _decision(result), _facts(result, armed=armed, cli_rejections_used=1), _policy(),
+        )
+        assert step == Return(ReturnReason.CLI_REJECTION_SPENT)
 
 
 # ── ungated ─────────────────────────────────────────────────────────────────
@@ -373,7 +396,7 @@ class TestUngated:
         )
         assert isinstance(decision.outcome, CapHit)
         step = decide(decision, _facts(result, gated=False), _policy())
-        assert step == Return()
+        assert step == Return(ReturnReason.FINISHED)
 
     def test_an_ungated_rejected_resume_retries_fresh(self) -> None:
         result = _resume_rejected()
@@ -393,7 +416,7 @@ class TestPurity:
     @pytest.mark.parametrize(
         'step',
         [
-            Return(),
+            Return(ReturnReason.FINISHED),
             RetryFresh(FreshReason.CLI_REJECTION),
             Wait(seconds=5.0, then=Then.FRESH, cap_hits=1),
             GiveUp(why='x', cap_hits=1, elapsed_secs=2.0),
