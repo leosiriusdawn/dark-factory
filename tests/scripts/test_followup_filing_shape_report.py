@@ -720,3 +720,77 @@ def test_holds_and_promotions_only_before_the_window_are_a_measured_zero(tmp_pat
     }
     assert series['promotions']['figures']['in_window'] == dict.fromkeys(CAUSES, 0)
     assert series['promotions']['figures']['all_time'] == {**dict.fromkeys(CAUSES, 0), 'dependent': 1}
+
+
+# --- the declared-scope confusion table (η) --------------------------------------------------
+
+ROWS = [
+    'narrow', 'moderate (3-5 files)', 'moderate (1-2 files, text >= 6000)', 'broad', 'undeclared', 'unstamped',
+]
+
+
+def _row(name: str, n: int = 0, le_20: int = 0, mid: int = 0, over: int = 0, unmeasured: int = 0,
+         median: int | None = None) -> dict[str, object]:
+    return {'row': name, 'n': n, 'le_20': le_20, 'from_21_to_300': mid, 'over_300': over,
+            'unmeasured': unmeasured, 'median_nontest_lines': median}
+
+
+OUTCOMES = [
+    _outcome(INSIDE, 'narrow', files_at_stamp=1, lines_nontest=5),
+    _outcome(INSIDE, 'narrow', files_at_stamp=2, lines_nontest=20),
+    _outcome(INSIDE, 'narrow', files_at_stamp=1, lines_nontest=21),
+    _outcome(INSIDE, 'narrow', files_at_stamp=2, lines_nontest=400),
+    _outcome(INSIDE, 'moderate', files_at_stamp=4, lines_nontest=150),
+    _outcome(INSIDE, 'moderate', files_at_stamp=2, lines_nontest=700),
+    _outcome(INSIDE, 'broad', files_at_stamp=8, lines_nontest=301),
+    _outcome(INSIDE, 'broad', files_at_stamp=9, lines_nontest=None),
+    _outcome(INSIDE, 'undeclared', files_at_stamp=0, lines_nontest=13),
+    _outcome(INSIDE, None, files_at_stamp=None, lines_nontest=50),
+    _outcome(BEFORE, 'narrow', files_at_stamp=1, lines_nontest=5),
+]
+
+
+def test_the_confusion_table_buckets_non_test_lines_per_declared_band(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)], events=OUTCOMES)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['confusion']
+
+    assert series['state'] == MEASURED
+    assert series['figures'] == {
+        'rows': [
+            _row('narrow', n=4, le_20=2, mid=1, over=1, median=20),
+            _row('moderate (3-5 files)', n=1, mid=1, median=150),
+            _row('moderate (1-2 files, text >= 6000)', n=1, over=1, median=700),
+            _row('broad', n=2, over=1, unmeasured=1, median=301),
+            _row('undeclared', n=1, le_20=1, median=13),
+            _row('unstamped', n=1, mid=1, median=50),
+        ],
+        'unrecognised_band': 0,
+    }
+
+
+def test_the_confusion_table_renders_one_markdown_row_per_population(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)], events=OUTCOMES)
+
+    section = _section(_text(capsys, [root], tmp_path / 'combine_audit.jsonl'), 'proj', 'Declared-scope')
+
+    (table,) = _tables(section)
+    assert [next(iter(row.values())) for row in table] == ROWS
+
+
+def test_outcomes_only_before_the_window_are_a_measured_zero(tmp_path, capsys):
+    root = _every_producer_wrote_before_the_window(tmp_path)
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['confusion']
+
+    assert series['state'] == MEASURED
+    assert series['figures'] == {'rows': [_row(name) for name in ROWS], 'unrecognised_band': 0}
+
+
+def test_a_runs_db_with_no_outcome_event_reads_the_table_not_written(tmp_path, capsys):
+    root = _make_root(tmp_path, tasks=[_task(1)], events=[_finalized('1', INSIDE)])
+
+    series = _project(_report(capsys, [root], tmp_path / 'combine_audit.jsonl'), root)['series']['confusion']
+
+    assert series['state'] == NOT_WRITTEN
+    assert series['figures'] is None
