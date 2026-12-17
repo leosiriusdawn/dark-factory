@@ -11163,6 +11163,12 @@ def create_mcp_server(
         )
         return reply
 
+    # Which commits the curator corpus indexes (the docstring's "never indexed"):
+    # fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks
+    # and its call site in commit_planning.
+    # The served docstring sits close to its budget in
+    # fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET:
+    # put new contract detail in plans/task-metadata-lookup-prd.md, not here.
     @mcp.tool()
     @mcp_tool_errors()
     async def find_tasks_by_metadata(
@@ -11181,9 +11187,7 @@ def create_mcp_server(
         Searches every status, including ``deferred`` and ``cancelled``. It reads
         the task store, so unlike ``search_tasks`` it also sees every planning-mode
         task the curator corpus never indexed: one not yet committed, and one whose
-        ``commit_planning`` did not target ``pending``. Which commits are indexed:
-        ``fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks``
-        and its call site in ``commit_planning``.
+        ``commit_planning`` did not target ``pending``.
         Semantics: plans/task-metadata-lookup-prd.md.
 
         Args:
