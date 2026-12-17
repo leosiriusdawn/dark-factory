@@ -6051,6 +6051,78 @@ def create_mcp_server(
             # this exception to the error dict.
             raise
 
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def get_episode_by_uuid(
+        episode_uuid: str,
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read-only lookup of ONE Graphiti episode by its uuid, whatever its age.
+
+        get_episodes returns only the most recent episodes; this reaches any.
+        The reply is the get_episodes record {uuid, name, content, created_at,
+        source, group_id} plus the same top-level 'task_facts' field.
+
+        Take this read before redact_episode_content: pass the same
+        episode_uuid and copy 'content' forward. It is scoped as that write
+        is, so an episode outside project_id replies with redaction's own
+        NodeNotFoundError.
+
+        Args:
+            episode_uuid: Full uuid of the episode
+            project_id: Project scope (required)
+            agent_id: Which agent is reading (optional, auto-derived from MCP context)
+            session_id: Session context (optional, auto-derived from MCP context)
+        """
+        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        project_id, err = _canonicalize_project_id_arg(project_id)
+        if err:
+            return err
+        if err := validate_project_id(project_id):
+            return err
+        if not episode_uuid or not episode_uuid.strip():
+            return {'error': 'episode_uuid is required', 'error_type': 'ValidationError'}
+        params = {'episode_uuid': episode_uuid}
+        try:
+            record = await memory_service.get_episode(episode_uuid, project_id)
+        except NodeNotFoundError as e:
+            await _log_read(
+                operation='get_episode_by_uuid',
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                params=params,
+                result_summary={'found': False},
+            )
+            return {'error': str(e), 'error_type': type(e).__name__}
+        except Exception as e:
+            await _log_read(
+                operation='get_episode_by_uuid',
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                params=params,
+                success=False,
+                error=str(e),
+            )
+            # A timeout is a failed read, never a miss: @mcp_tool_errors
+            # converts it to the error dict.
+            raise
+        await _log_read(
+            operation='get_episode_by_uuid',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params=params,
+            result_summary={'found': True},
+        )
+        return {**record, 'task_facts': await episode_task_facts(
+            [record], project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+        )}
+
     # ------------------------------------------------------------------
     # Delete tools
     # ------------------------------------------------------------------

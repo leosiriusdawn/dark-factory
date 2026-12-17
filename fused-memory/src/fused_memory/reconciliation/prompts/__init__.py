@@ -30,13 +30,15 @@ PROJECT_ID_GUIDELINE = (
 # ---------------------------------------------------------------------------
 # Shared memory-amend / episode-mutation tool listing (esc-3391-1)
 # ---------------------------------------------------------------------------
-# Stage 1 and Stage 2 can already call all three of these tools today — neither
+# Stage 1 and Stage 2 can already call every tool listed here — neither
 # STAGE1_DISALLOWED nor STAGE2_DISALLOWED folds DISALLOW_MEMORY_WRITES
 # (cli_stage_runner.py) — but until now neither stage's "## Available Tools"
 # block named them, so the agent never learned they exist. `--disallowed-tools`
 # OMITS a denied tool rather than rejecting a call (cli_stage_runner.py:96-104),
 # so an unadvertised-but-held tool is just as invisible to the agent by the
-# mirror-image failure: nothing in its prompt ever mentions it.
+# mirror-image failure: nothing in its prompt ever mentions it. It also lists
+# the read-only by-uuid episode read a redaction starts from (task 4119):
+# get_episodes is a recency read and cannot reach an aged episode.
 #
 # MUST NOT contain the literal '## Available Tools' — build_stage2_system_prompt
 # raises RuntimeError unless that sentinel appears exactly once in
@@ -52,6 +54,8 @@ new UUID and strands any task metadata citing the old one. Call with `store="mem
 whenever you pass `content`; the record payload goes in `metadata_patch` — `metadata` is \
 the causation envelope and is never stored on the record. """ + PARENT_CONTENT_FROZEN_NOTE + """ \
 Pass `redaction=true` only to cut a secret or a leaked fragment out of the stored text.
+- `mcp__fused-memory__get_episode_by_uuid` — read ONE episode by uuid, whatever its age; \
+the current text a redaction copies forward.
 - `mcp__fused-memory__redact_episode_content` — in-place replacement of ONE episode's raw \
 content. NON-destructive: the episode's extracted edges are deliberately left untouched.
 - `mcp__fused-memory__delete_episode` — IRREVERSIBLE. Removes only the episode node: \
@@ -386,10 +390,13 @@ correctly resolves it — in this order:
 `search` returns EDGES, not raw episode prose — a superseding edge is the annotation that \
 is actually RETRIEVABLE; an annotation buried in episode text is not.
 (b) **Episode text wrong ON ITS FACE**: use `mcp__fused-memory__redact_episode_content` \
-ONLY for this case. In BOTH sub-cases below, first call `get_episodes` and copy the \
-episode's CURRENT content verbatim — `new_content` REPLACES the stored text in full and \
-the original is not recoverable; if you cannot retrieve the full current text, do not \
-redact. Leave the surrounding narrative untouched. The two sub-cases need DIFFERENT \
+ONLY for this case. In BOTH sub-cases below, first call \
+`mcp__fused-memory__get_episode_by_uuid` with the same `episode_uuid` and copy its \
+CURRENT `content` verbatim — `new_content` REPLACES the stored text in full and the \
+original is not recoverable. `get_episodes` returns only the most recent episodes and \
+cannot reach an aged one. If you cannot retrieve the full current text (the read replies \
+with an error: a `NodeNotFoundError` miss or a backend failure), do not redact. Leave \
+the surrounding narrative untouched. The two sub-cases need DIFFERENT \
 edits, and confusing them gets your call refused:
   - **Wrong claim** (a premature past-tense completion claim, a superseded assertion): \
 keep the text as-is and prefix a dated `[SUPERSEDED: ...]` marker. The wrong prose stays \
