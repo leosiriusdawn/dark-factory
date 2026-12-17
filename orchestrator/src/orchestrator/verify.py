@@ -93,7 +93,8 @@ from orchestrator.cargo_scope import (
     files_to_crates,
     read_workspace_crates,
 )
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.command_resources_event import emit_command_resources_off_loop
+from orchestrator.config import LOCAL_VERIFY_HOST_NAME, ModuleConfig, OrchestratorConfig
 
 # The discriminator's VOCABULARY only (flake-ledger PRD task β). Deliberately
 # NOT record_flake_occurrence / open_debt: `confirm_isolated_rerun_verdict` is
@@ -210,6 +211,7 @@ from orchestrator.verify_command_resources import (
     CommandCapture,
     CommandResources,
     allocate_command_capture,
+    command_resources_from_wire,
     watch_relocations,
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
@@ -3578,9 +3580,15 @@ def _build_summary_payload(
 
     ``resources`` (task 6355) is the command's C4 record, which the budget
     census reads. ``None`` there means the leg was segmented (each executed
-    segment carries its own record), or the run was hand-built by the remote
-    path, which carries no record until PRD leaf 5 brings it back; ``.get``
-    serves those hand-built runs.
+    segment carries its own record), or the run is a remote synthetic stream
+    entry (``verify_runner.py::RemoteRunner._archive_failure_streams``). Such
+    an entry stands for every command of its leg, so it carries the leg's
+    records as the list ``leg_resources`` instead (task 10459): None when the
+    remote result carried no records. A remote leg with no output stream has
+    no entry, so a red remote summary holds records only for the legs that
+    printed; the ``verify_command_resources`` runs.db events are the complete
+    copy. ``leg_resources`` is None on every other entry. ``.get`` serves both
+    keys on runs that lack them.
 
     A NEGATIVE rc is not a quiet outcome — it is asyncio reporting that the
     process was terminated by signal ``-rc`` and never got to exit at all, so
@@ -3621,6 +3629,7 @@ def _build_summary_payload(
                 'slot_wait_secs': r.get('slot_wait_secs'),
                 'carried_over': r.get('carried_over'),
                 'resources': r.get('resources'),
+                'leg_resources': r.get('leg_resources'),
             }
             for r in active_runs
         ],
@@ -5683,6 +5692,22 @@ class CheckRun:
             'resources': None if self.resources is None else self.resources.to_dict(),
         }
 
+    def command_resources(self) -> tuple[CommandResources, ...]:
+        """The C4 record of each command this check ran in this pass: its own, or each
+        executed segment's; () when skipped or carried over.
+
+        A segment holds its record as the ``to_dict()`` this module built, so it
+        decodes strictly: a failure is a local construction bug, never wire damage.
+        """
+        if self.cmd is None or self.carried_over:
+            return ()
+        if self.segments is not None:
+            return tuple(
+                CommandResources.from_dict(seg['resources'])
+                for seg in self.segments if seg.get('resources') is not None
+            )
+        return () if self.resources is None else (self.resources,)
+
 
 @dataclass
 class VerifyAttempt:
@@ -5976,6 +6001,9 @@ class VerifyResult:
     # no gated leg ran. compare=False because the stamps are wall clock, as for
     # ``duration_secs``.
     admission_legs: tuple[AdmissionLeg, ...] | None = field(default=None, compare=False)
+    # Task 10459: the C4 record of each command this verify ran (verify_command_resources.py::CommandResources).
+    # None = not recorded (hand-built results, sentinels, a cache hit); () = nothing ran with a record.
+    command_resources: tuple[CommandResources, ...] | None = field(default=None, compare=False)
     # Task 5651: one unit per leg that ran (verify_evidence.py::VerifyUnit). None =
     # not recorded (an older remote, hand-built results, sentinels); () = nothing ran.
     units: tuple[verify_evidence.VerifyUnit, ...] | None = None
@@ -6026,6 +6054,8 @@ class VerifyResult:
             )
         if self.admission_legs is not None:
             self.admission_legs = legs_from_wire(self.admission_legs)
+        if self.command_resources is not None:
+            self.command_resources = command_resources_from_wire(self.command_resources)
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
         self.cache_mode = CacheMode(self.cache_mode)
@@ -9486,7 +9516,8 @@ async def run_verification(
             worktree, config, verify_env=verify_env, timeout=timeout,
         )
 
-    test_runs: list[CheckRun] = []
+    # Every check this call ran: each retry's three legs and the env-recovery rerun.
+    ran: list[CheckRun] = []
     retries = 0
     while True:
         # attempt_id is the persistence ID handed in by the caller (or None for
@@ -9529,7 +9560,7 @@ async def run_verification(
                 await _run_or_skip_timed(type_cmd, label=LegSlot.TYPE, current_attempt=current_attempt_id),
             ])
 
-        test_runs.append(attempt.test)
+        ran.extend(attempt.checks)
         if attempt.passed or not attempt.pure_timeout_failure or retries >= max_retries:
             break
 
@@ -9585,7 +9616,7 @@ async def run_verification(
         new_test = await _run_or_skip_timed(
             recovered_test_cmd, label=LegSlot.TEST, current_attempt=current_attempt_id,
         )
-        test_runs.append(new_test)
+        ran.append(new_test)
 
         # Only the test leg was re-run, so lint/type are carried over; the same
         # VerifyAttempt properties the loop above read recompute timed_out, so
@@ -9811,6 +9842,7 @@ async def run_verification(
         else None
     )
 
+    test_runs = [check for check in ran if check.label == LegSlot.TEST]
     result = VerifyResult(
         passed=attempt.passed,
         test_output=attempt.test.output,
@@ -9835,6 +9867,7 @@ async def run_verification(
         ),
         incomplete_causes=_incomplete_causes(attempt, leg_categories),
         admission_legs=tuple(run.admission for run in test_runs if run.admission is not None) or None,
+        command_resources=tuple(record for check in ran for record in check.command_resources()),
         units=tuple(
             verify_evidence.module_leg_unit(
                 module_prefix, check.label, check.rc, failure=_unit_failure(check, leg_categories),
@@ -9979,6 +10012,14 @@ def _module_build_cache(runs: Iterable[CheckRun], *, expect_canon: bool) -> Buil
     return None if folded is None else replace(folded, expect_canon=expect_canon)
 
 
+def _aggregate_command_resources(results: list[VerifyResult]) -> tuple[CommandResources, ...] | None:
+    """Every child's C4 records in result order; None when no child recorded any."""
+    recorded = [r.command_resources for r in results if r.command_resources is not None]
+    if not recorded:
+        return None
+    return tuple(record for records in recorded for record in records)
+
+
 def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
     """Merge per-subproject VerifyResults into one."""
     if len(results) == 1:
@@ -10111,6 +10152,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         incomplete_causes=_aggregate_incomplete_causes(results),
         test_leg_failed=any(r.test_leg_failed for r in results),
         admission_legs=tuple(leg for r in results for leg in (r.admission_legs or ())) or None,
+        command_resources=_aggregate_command_resources(results),
         attempt_summaries=tuple(s for r in results for s in (r.attempt_summaries or ())) or None,
         units=_aggregate_units(results),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
@@ -10152,8 +10194,9 @@ async def run_full_verification(
     ``run_main_tip_sweep`` passes ``0`` (task 5812).
 
     A gated *role* verifies its subprojects as ONE admission plan, recorded on
-    *event_store* as a ``verify_admission_plan`` event (task 5628; see
-    :func:`_recorded_admission_plan`).
+    *event_store* as a ``verify_admission_plan`` event (task 5628), and each
+    command run is recorded there as a ``verify_command_resources`` event with
+    no task (task 10459); see :func:`_recorded_verify`.
 
     Discovery reuse: ``config._module_configs`` uses a sentinel of ``None`` to
     mean "discovery never ran".  When it holds any dict (including ``{}``,
@@ -10210,7 +10253,25 @@ async def run_full_verification(
         )
         return _aggregate_results(list(results))
 
-    return await _recorded_admission_plan(config, event_store, admission_plan, verify_all())
+    return await _recorded_verify(config, event_store, admission_plan, verify_all(), task_id=None)
+
+
+async def _recorded_verify(
+    config: OrchestratorConfig,
+    event_store: 'EventStore | None',
+    plan: AdmissionPlan | None,
+    verify: Awaitable[VerifyResult],
+    *,
+    task_id: str | None,
+) -> VerifyResult:
+    """Await *verify* recorded as `_recorded_admission_plan` records it, then record each
+    command it ran as a verify_command_resources event (command_resources_event.py),
+    written off the event loop."""
+    result = await _recorded_admission_plan(config, event_store, plan, verify)
+    await emit_command_resources_off_loop(
+        event_store, result.command_resources or (), runner=LOCAL_VERIFY_HOST_NAME, task_id=task_id,
+    )
+    return result
 
 
 async def _recorded_admission_plan(
@@ -11035,8 +11096,10 @@ async def run_scoped_verification(
 
     A gated *role* verifies as ONE admission plan, stamped here so every leg
     and retry keeps the plan's place in the admission gate's order, and
-    recorded on *event_store* as a ``verify_admission_plan`` event (task 5628;
-    see :func:`_recorded_admission_plan`). The task-verify dispatcher passes
+    recorded on *event_store* as a ``verify_admission_plan`` event (task 5628).
+    Each command it runs, at any role, is recorded there as a
+    ``verify_command_resources`` event (task 10459); see
+    :func:`_recorded_verify`. The task-verify dispatcher passes
     the *admission_plan* it began, which carries the priority wiring; a verify
     it moves between hosts keeps that plan's arrival.
 
@@ -11117,7 +11180,7 @@ async def run_scoped_verification(
         only_units=only_units,
         outcome_run=outcome_run,
     )
-    result = await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
+    result = await _recorded_verify(config, event_store, admission_plan, scoped_verify, task_id=task_id)
     return replace(result, run_key=None if outcome_run is None else outcome_run.run_key)
 
 

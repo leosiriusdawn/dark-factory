@@ -10044,6 +10044,16 @@ class TestBuildSummaryPayload:
         assert payload['rc'] == 0
         assert payload['commands'] == []
 
+    def test_leg_resources_rides_through_and_reads_none_on_a_run_without_it(self):
+        """A remote stream's ``leg_resources`` list survives the whitelist; any other entry carries None (task 10459)."""
+        leg_records = [{'leg': 'test', 'capture': 'unavailable'}]
+        runs = _make_runs(include_lint=True)
+        runs[0] = {**runs[0], 'leg_resources': leg_records}
+
+        commands = self._build(runs)['commands']
+
+        assert [c['leg_resources'] for c in commands] == [leg_records, None]
+
 
 class TestArchiveVerifyLogs:
     """Tests for archive_verify_logs (introduced by task 1768)."""
