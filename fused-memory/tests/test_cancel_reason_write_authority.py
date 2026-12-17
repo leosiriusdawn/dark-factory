@@ -19,10 +19,12 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
+from _out_of_band_task_writes import write_task_out_of_band
 from shared.cancel_dispositions import (
     CancelReason,
     CancelReasonKind,
     legacy_reason,
+    parse_reason_record,
     reason_record_to_json,
     stamp_reason,
 )
@@ -235,3 +237,105 @@ async def test_submit_task_refuses_a_caller_cancel_reason(
     assert result['path'] == 'metadata.cancel_reason'
     assert 'ticket' not in result
     assert len((await stack.interceptor.get_tasks(stack.root))['tasks']) == before
+
+
+# --- the guarded migration seam: stamp_legacy_cancel_reason ---------------------------
+
+_MIGRATION = 'migrate-cancel-reasons'
+
+
+async def _stamp(stack: Stack, task_id: str) -> dict[str, Any]:
+    return await stack.call('stamp_legacy_cancel_reason', id=task_id, agent_id=_MIGRATION)
+
+
+async def _pre_gate_cancelled(stack: Stack) -> str:
+    return await stack.seed(
+        'cancelled', 'pre-gate',
+        {'cancel_reason': 'subsumed by #8949', 'x_subsumed_by': [8949], 'files': ['a']},
+    )
+
+
+def _assert_refused(result: dict[str, Any], task_id: str, reason_code: str) -> None:
+    assert result['success'] is False, result
+    assert result['error'] == 'legacy_cancel_reason_refused', result
+    assert result['reason_code'] == reason_code, result
+    assert result['task_id'] == task_id, result
+
+
+@pytest.mark.asyncio
+async def test_the_seam_stamps_a_legacy_record_and_moves_free_text_aside(stack: Stack) -> None:
+    task_id = await _pre_gate_cancelled(stack)
+
+    result = await _stamp(stack, task_id)
+
+    assert result['success'] is True, result
+    assert result['stamped'] is True, result
+    record = parse_reason_record(result['cancel_reason'])
+    assert record.kind == CancelReasonKind.LEGACY
+    assert record.legacy_keys == ('x_cancel_reason', 'x_subsumed_by')
+    assert record.stamped_by == _MIGRATION
+    metadata = await _metadata(stack, task_id)
+    assert metadata['x_cancel_reason'] == 'subsumed by #8949'
+    assert metadata['cancel_reason'] == result['cancel_reason']
+    assert metadata['files'] == ['a']
+    assert metadata['x_subsumed_by'] == [8949]
+
+
+@pytest.mark.asyncio
+async def test_the_seam_leaves_a_stamped_record_alone(stack: Stack) -> None:
+    task_id, metadata = await _cancelled_with_moot(stack, 'already stamped')
+
+    result = await _stamp(stack, task_id)
+
+    assert result['success'] is True, result
+    assert result['stamped'] is False, result
+    assert await _metadata(stack, task_id) == metadata
+
+
+@pytest.mark.asyncio
+async def test_the_seam_refuses_a_row_that_is_not_cancelled(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'live', {'cancel_reason': 'free text'})
+    before = await stack.read(task_id)
+
+    result = await _stamp(stack, task_id)
+
+    _assert_refused(result, task_id, 'not_cancelled')
+    assert await stack.read(task_id) == before
+
+
+@pytest.mark.asyncio
+async def test_the_seam_refuses_unreadable_metadata(stack: Stack) -> None:
+    task_id = await stack.seed('cancelled', 'corrupt')
+    write_task_out_of_band(stack.root, task_id, metadata='{not json')
+
+    result = await _stamp(stack, task_id)
+
+    _assert_refused(result, task_id, 'metadata_unreadable')
+
+
+@pytest.mark.asyncio
+async def test_a_second_stamp_is_a_no_op(stack: Stack) -> None:
+    task_id = await _pre_gate_cancelled(stack)
+    await _stamp(stack, task_id)
+    stamped = await _metadata(stack, task_id)
+
+    again = await _stamp(stack, task_id)
+
+    assert again['success'] is True, again
+    assert again['stamped'] is False, again
+    assert await _metadata(stack, task_id) == stamped
+
+
+@pytest.mark.asyncio
+async def test_a_reopen_clears_the_legacy_record_and_keeps_the_moved_text(stack: Stack) -> None:
+    task_id = await _pre_gate_cancelled(stack)
+    await _stamp(stack, task_id)
+
+    reopened = await stack.interceptor.set_task_status(
+        task_id, 'pending', stack.root, reopen_reason='still needed', agent_id=_CANCELLER,
+    )
+
+    assert reopened.get('error') is None, reopened
+    metadata = await _metadata(stack, task_id)
+    assert 'cancel_reason' not in metadata
+    assert metadata['x_cancel_reason'] == 'subsumed by #8949'
