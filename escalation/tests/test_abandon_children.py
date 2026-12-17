@@ -501,9 +501,11 @@ def _record(
     )
 
 
-def _stall(task: int, *, target: bool = True) -> Escalation:
+def _stall(task: int, seq: int = 1, *, target: bool = True) -> Escalation:
     """A progress-stall record under the sentinel for *task*, targeting it unless *target* is False."""
-    return _record(f'__progress_stall__{task}', target_task_id=str(task) if target else None)
+    return _record(
+        f'__progress_stall__{task}', seq, target_task_id=str(task) if target else None,
+    )
 
 
 class TestCascadeTaskIds:
@@ -551,7 +553,8 @@ class TestCascadeTaskIds:
         assert cascade_task_ids(_record(P), [_record(P, 2), _record(C1)]) == [str(P), str(C1)]
 
     def test_a_sentinel_l2_cancels_its_members_targets_and_never_the_sentinel(self) -> None:
-        head = _stall(P, target=False)
+        # A real L2 head carries its own seq, never a member's id.
+        head = _stall(P, 2, target=False)
 
         assert cascade_task_ids(head, [_stall(P), _stall(Q)]) == [str(P), str(Q)]
 

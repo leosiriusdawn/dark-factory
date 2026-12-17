@@ -1838,8 +1838,8 @@ record, the next pass files a fresh one.
 
 **Ruling on the record.** The record carries `target_task_id`, the real task
 (task 14098). A `restart` or `abandon` ruled on it, or on an L2 over it, acts
-on that task: it soft-cancels the live workflow, then re-pends or cancels the
-task. A `park` is refused with `park_on_sentinel_subject`, because a record
+on that task: it re-pends or cancels the task, then soft-cancels its live
+workflow. A `park` is refused with `park_on_sentinel_subject`, because a record
 under a sentinel cannot hold its task; defer the task instead. A record filed
 before task 14098 has no `target_task_id`, and `resolve_issue` refuses
 `restart` or `abandon` on it with `ruling_names_no_task`. Close it with
