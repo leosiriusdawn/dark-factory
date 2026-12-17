@@ -2548,7 +2548,7 @@ SIMPLE_TASK = AgentRole(
     default_max_turns=50,
     # Both families (reify esc-4943-54): simple_task's prompt embeds the
     # escalation/memory instructions AND requires a plan-tools-registered
-    # plan (_run_simple_task's success contract). Without 'plan_tools' here
+    # plan (_run_single_session's success contract). Without 'plan_tools' here
     # the Lever-C fast-path always fell through to the architect.
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
     sandboxed=True,

@@ -58,6 +58,7 @@ from shared.declared_checks import declared_checks
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
+from shared.execution_path import ExecutionPath
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
@@ -100,7 +101,6 @@ from orchestrator.agents.roles import (
     JUDGE,
     MERGER,
     ROLES,
-    SIMPLE_TASK,
     STEWARD,
     AgentRole,
     reviewers_for,
@@ -170,7 +170,6 @@ from orchestrator.defect_tests import (
     plan_reproduces_declared_defects,
     recorded_retirements,
     undelivered_plan_declarations,
-    vetoes_single_session_path,
 )
 from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.delivered_checks import (
@@ -198,6 +197,7 @@ from orchestrator.escalation_router import (
 )
 from orchestrator.escalation_rulings import Ruling, plan_confirmed_at, select_rulings
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
+from orchestrator.execution_path import PathSelection, select_execution_path, single_session_spec
 from orchestrator.exit_contract import (
     ExitStatusWriteFailure,
     judge_exit,
@@ -415,7 +415,6 @@ from orchestrator.session_mcp_registration import (
     session_mcp_loss,
 )
 from orchestrator.session_records import build_session_slug
-from orchestrator.simple_task_gate import is_declared_simple_task
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -3585,9 +3584,9 @@ class TaskWorkflow:
             # running the architect into the same outage (PRD decision 9).
             # metadata.force_full_path is the hard escape that always forces
             # the full path.
-            if self._should_run_simple_task():
+            if self._select_execution_path().path is ExecutionPath.SIMPLE_TASK:
                 self._enter_phase(WorkflowState.PLAN)
-                simple_outcome = await self._run_simple_task()
+                simple_outcome = await self._run_single_session(ExecutionPath.SIMPLE_TASK)
                 if simple_outcome is None:
                     # SIMPLE_TASK gave up — drop the plan so the architect
                     # path runs cleanly.
@@ -5828,7 +5827,7 @@ class TaskWorkflow:
         return expansion
 
     async def _reconcile_plan_scope(self, plan_files: list[str]) -> BlastRadiusResult:
-        """The plan boundary's scope reconcile, for ``_plan()``, ``_apply_revalidation_skip()`` and ``_run_simple_task()``.
+        """The plan boundary's scope reconcile, for ``_plan()``, ``_apply_revalidation_skip()`` and ``_run_single_session()``.
 
         :meth:`_reconcile_scope_locks`, then — when it left the module set as
         it was, so the scheduler persisted nothing — a repair of a diverged
@@ -6173,7 +6172,7 @@ class TaskWorkflow:
 
         Shared by the four sites that convert "the scheduler couldn't
         acquire an additional module lock for a widened file scope" into a
-        requeue: ``_plan()``'s blast-radius path, ``_run_simple_task()``'s
+        requeue: ``_plan()``'s blast-radius path, ``_run_single_session()``'s
         scope refinement, the escalation-resume scope-grant path, and
         ``_execute_verify_review_loop()``'s post-replan reconcile. *files*
         is the full target file set the caller wanted scope to cover (not
@@ -6236,7 +6235,7 @@ class TaskWorkflow:
         (``_verify_debugfix_loop``, after the debugger, so a debugger outage
         never spends the verify budget) gate on
         :func:`_is_server_error_zero_output`. Planning
-        (``_run_architect_for_plan``, after salvage) and ``_run_simple_task``
+        (``_run_architect_for_plan``, after salvage) and ``_run_single_session``
         gate on ``orchestrator/server_error_failure.py::is_server_error_failure``,
         the wider shape: those paths used to block, or fall through to the
         architect, on ANY 5xx-attributed failure, not only the zero-output
@@ -6376,7 +6375,7 @@ class TaskWorkflow:
           ``BlastRadiusResult.repend_error``, which
           ``_requeue_on_lock_conflict`` hands to the exit-write ledger.
           Routing it through here would be a duplicate write.
-        * ``_run_simple_task`` — its provider-5xx exit IS a member, through
+        * ``_run_single_session`` — its provider-5xx exit IS a member, through
           :meth:`_exit_requeued`. Its other REQUEUED returns are not: it no
           longer uses REQUEUED as a fall-through (its give-up sentinel is
           ``None``), so any other REQUEUED it returns is either
@@ -7462,98 +7461,77 @@ class TaskWorkflow:
         )
         return WorkflowOutcome.PLANNED
 
-    def _should_run_simple_task(self) -> bool:
-        """Whether this dispatch should take the Lever C SIMPLE_TASK path.
+    def _select_execution_path(self) -> PathSelection:
+        """This dispatch's path: the pipeline, the SIMPLE_TASK session or the LEAF_OWNER session.
 
-        Extracted verbatim from the inline gate in ``_drive`` — a
-        behaviour-preserving refactor that makes the gate unit-testable —
-        plus ONE new AND term for task ν: ``not
-        RoutingState.from_metadata(metadata).simple_saturated``.
-
-        The pre-existing conditions are unchanged: no ``initial_plan`` (not
-        eval mode), ``simple_task_enabled``, and the RUNTIME dispatch vetoes
-        ``auto_eval_redo`` / ``force_full_path``, plus the author-declaration
-        predicate ``is_declared_simple_task``. ``simple_saturated`` joins the
-        runtime vetoes here (NOT inside ``is_declared_simple_task``, which its
-        own docstring keeps a pure author-declaration predicate): once a
-        SIMPLE_TASK dispatch has demonstrably exhausted its turn cap
-        (``_stamp_simple_saturated``), the "simple" label is retired and every
-        subsequent dispatch takes the full architect path.
-
-        ``vetoes_single_session_path`` is the defect-test runtime veto (task 7052): in
-        enforce, a task with an open declared defect takes the architect path,
-        whose plan check can repair or block its plan.
+        A thin adapter from this workflow's state to
+        ``orchestrator/execution_path.py::select_execution_path``, which owns
+        the precedence and why each runtime veto exists.
         """
-        metadata = self.task.get('metadata') or {}
-        return (
-            not self.initial_plan
-            and self.config.simple_task_enabled
-            and not metadata.get('auto_eval_redo')
-            and not metadata.get('force_full_path')
-            and is_declared_simple_task(self.task)
-            and not RoutingState.from_metadata(metadata).simple_saturated
-            and not vetoes_single_session_path(self.config.defect_tests.mode, declared_defects(metadata))
+        return select_execution_path(
+            self.task,
+            has_initial_plan=bool(self.initial_plan),
+            simple_task_enabled=self.config.simple_task_enabled,
+            leaf_owner_path=self.config.leaf_owner_path,
+            defect_tests_mode=self.config.defect_tests.mode,
         )
 
-    async def _run_simple_task(self) -> WorkflowOutcome | None:
-        """Lever C — single-agent simple-task path.
+    async def _run_single_session(self, path: ExecutionPath) -> WorkflowOutcome | None:
+        """One agent explores, plans through plan-tools, implements and marks steps done.
 
-        Dispatches the SIMPLE_TASK role (sonnet) to explore, register a
-        plan via the plan-tools MCP server, edit the listed files, and
-        mark the step(s) done in one session.
+        *path* is SIMPLE_TASK (Lever C, sonnet) or LEAF_OWNER (task 5372,
+        opus); ``orchestrator/execution_path.py::single_session_spec`` names
+        its role and plan-check site and raises ValueError for the pipeline.
 
         Returns:
             ``PLANNED`` — plan.json was written and at least one step
                 marked done; the workflow continues to VERIFY without
                 invoking the implementer.
-            ``DONE`` — SIMPLE_TASK reported the work is already on main.
-            ``BLOCKED`` — SIMPLE_TASK reported the task is unactionable.
+            ``DONE`` — the session reported the work is already on main.
+            ``BLOCKED`` — the session reported the task is unactionable.
             ``REQUEUED`` — a provider 5xx ended the run; the row is re-pended
                 onto the scheduler's transient lane rather than handed to the
                 architect, which would dispatch straight back into the outage
                 (PRD decision 9). ``DONE`` if a done row dropped that requeue.
             An exit handler may also return ``REQUEUED`` or another verdict.
-            ``None`` — SIMPLE_TASK gave up partway; the caller drops the plan
+            ``None`` — the session gave up partway; the caller drops the plan
                 and falls through to the architect path.
         """
+        spec = single_session_spec(path)
+        role = spec.role
         assert self.worktree is not None and self.artifacts is not None
-
-        async def build_prompt() -> str:
-            return await self.briefing.build_simple_task_prompt(
-                self.task, worktree=self.worktree,
-                rulings=await self._escalation_rulings(SIMPLE_TASK.name, since=None),
-            )
+        build_prompt = self._single_session_prompt_builder(path, role)
 
         try:
-            result = await self._invoke(SIMPLE_TASK, build_prompt, self.worktree)
+            result = await self._invoke(role, build_prompt, self.worktree)
         except Exception as exc:  # fall through to architect
             logger.warning(
-                'Task %s: SIMPLE_TASK invocation failed (%s) — '
+                'Task %s: %s invocation failed (%s) — '
                 'falling through to architect path',
-                self.task_id, exc,
+                self.task_id, role.name, exc,
             )
             return None
 
         if not result.success:
             if is_server_error_failure(result):
                 outcome = await self._requeue_on_server_error(
-                    result, activity='SIMPLE_TASK', iteration=1,
+                    result, activity=role.name.upper(), iteration=1,
                 )
                 return WorkflowOutcome.DONE if outcome is None else outcome
             cls = classify_agent_failure(result)
-            if cls.kind == AgentFailureKind.MAX_TURNS:
-                # Task ν: the SIMPLE_TASK agent exhausted its turn cap without
-                # completing — the "simple" label was demonstrated wrong, so
-                # stamp metadata.routing.simple_saturated=True and let every
-                # SUBSEQUENT dispatch take the full architect path. Detection
-                # is on the error_max_turns subtype only (classify_agent_failure
-                # orders MAX_TURNS below TIMED_OUT, so a wall-clock SIGKILL is
-                # NOT treated as saturation).
-                await self._stamp_simple_saturated()
+            if cls.kind in (AgentFailureKind.MAX_TURNS, AgentFailureKind.BUDGET):
+                # Cap saturation (task ν, widened to the dollar cap by task
+                # 5372): the session exhausted its turn or budget cap without
+                # completing, so the declaration that sent it here was
+                # demonstrated wrong. Stamp the path's saturation flag and let
+                # every SUBSEQUENT dispatch take the full architect path.
+                # classify_agent_failure ranks TIMED_OUT above both, so a
+                # wall-clock kill, which can be a hang, is not saturation.
+                await self._stamp_single_session_saturated(path)
             logger.info(
-                'Task %s: SIMPLE_TASK did not succeed (%s) — '
+                'Task %s: %s did not succeed (%s) — '
                 'falling through to architect path',
-                self.task_id, cls.kind.value,
+                self.task_id, role.name, cls.kind.value,
             )
             return None
 
@@ -7575,12 +7553,12 @@ class TaskWorkflow:
         plan = self.artifacts.read_plan()
         if not plan or not plan.get('steps'):
             logger.info(
-                'Task %s: SIMPLE_TASK wrote no plan — falling through',
-                self.task_id,
+                'Task %s: %s wrote no plan — falling through',
+                self.task_id, role.name,
             )
             return None
 
-        # Verify at least one step is done — the SIMPLE_TASK contract is
+        # Verify at least one step is done — the single-session contract is
         # plan + implement + mark-done. Anything less and we let the
         # architect path take over to avoid handing a half-built plan to
         # _execute_iterations.
@@ -7591,9 +7569,9 @@ class TaskWorkflow:
         )
         if not any_done:
             logger.info(
-                'Task %s: SIMPLE_TASK plan has no steps marked done — '
+                'Task %s: %s plan has no steps marked done — '
                 'falling through to architect path',
-                self.task_id,
+                self.task_id, role.name,
             )
             return None
 
@@ -7602,9 +7580,9 @@ class TaskWorkflow:
             await self._stamp_authored_plan()
         except ValueError as exc:
             logger.warning(
-                'Task %s: SIMPLE_TASK provenance stamp failed (%s) — '
+                'Task %s: %s provenance stamp failed (%s) — '
                 'falling through',
-                self.task_id, exc,
+                self.task_id, role.name, exc,
             )
             return None
         self.artifacts.lock_plan(self.session_id)
@@ -7619,16 +7597,16 @@ class TaskWorkflow:
         ).applied:
             return await self._requeue_on_lock_conflict(
                 scope, plan_files, 'plan_blast_radius_lock_conflict',
-                'SIMPLE_TASK plan expansion',
+                f'{role.name.upper()} plan expansion',
             )
 
-        # The delivery is the only path by which SIMPLE_TASK's plan
+        # The delivery is the only path by which the session's plan
         # declarations reach the task. The check is recorded only: enforce
-        # keeps a task with an open defect off this path in
-        # _should_run_simple_task.
+        # keeps a task with an open defect off both single-session paths in
+        # orchestrator/execution_path.py::select_execution_path.
         await self._deliver_plan_declarations()
-        await self._check_plan(PlanCheckSite.SIMPLE_TASK, repaired=False)
-        await self._stamp_optimistic_path('simple_task')
+        await self._check_plan(spec.plan_check_site, repaired=False)
+        await self._stamp_optimistic_path(path.value)
 
         if self.event_store:
             self.event_store.emit(
@@ -7636,7 +7614,7 @@ class TaskWorkflow:
                 task_id=self.task_id,
                 phase='plan',
                 data={
-                    'reason': 'architect_skipped_simple_task',
+                    'reason': f'architect_skipped_{path.value}',
                     'classifier_signals': {
                         'title': str(self.task.get('title') or ''),
                         'files': list(
@@ -7649,10 +7627,42 @@ class TaskWorkflow:
             )
 
         logger.info(
-            'Task %s: Lever C — SIMPLE_TASK produced plan with %d step(s)',
-            self.task_id, len(self.plan.get('steps', [])),
+            'Task %s: %s produced plan with %d step(s)',
+            self.task_id, role.name, len(self.plan.get('steps', [])),
         )
         return WorkflowOutcome.PLANNED
+
+    def _single_session_prompt_builder(self, path: ExecutionPath, role: AgentRole) -> PromptBuilder:
+        """The briefing builder *role*'s session on *path* is invoked with."""
+        match path:
+            case ExecutionPath.SIMPLE_TASK:
+                async def build_simple_task_prompt() -> str:
+                    return await self.briefing.build_simple_task_prompt(
+                        self.task, worktree=self.worktree,
+                        rulings=await self._escalation_rulings(role.name, since=None),
+                    )
+                return build_simple_task_prompt
+            case ExecutionPath.LEAF_OWNER:
+                async def build_leaf_owner_prompt() -> str:
+                    # Best-effort, as at _plan's architect call site: a re-dispatch
+                    # pre-satisfies the steps an earlier session committed.
+                    try:
+                        committed_work = await self._detect_committed_branch_work()
+                    except Exception:
+                        logger.warning(
+                            'Task %s: committed-branch-work detection raised at the '
+                            'leaf-owner call site; briefing without it',
+                            self.task_id, exc_info=True,
+                        )
+                        committed_work = []
+                    return await self.briefing.build_leaf_owner_prompt(
+                        self.task, worktree=self.worktree,
+                        committed_work=committed_work,
+                        rulings=await self._escalation_rulings(role.name, since=None),
+                    )
+                return build_leaf_owner_prompt
+            case ExecutionPath.PIPELINE:
+                raise ValueError(f'execution path {path.value!r} has no single-session briefing')
 
     def _mutable_task_metadata(self) -> dict:
         """Return ``self.task['metadata']`` as a mutable dict, normalising a
@@ -7681,7 +7691,7 @@ class TaskWorkflow:
 
         Fire-and-forget — failure logs a warning and does not block.
 
-        A NARROW single-key merge write, mirroring ``_stamp_simple_saturated``
+        A NARROW single-key merge write, mirroring ``_stamp_single_session_saturated``
         below (task 3579).  Both call sites stamp immediately after
         ``_reconcile_plan_scope``, which can persist ``metadata.files`` by two
         routes.  A lock refinement (a module-set change) persists it inside the
@@ -7705,25 +7715,28 @@ class TaskWorkflow:
                 'Task %s: failed to stamp optimistic_path=%s: %s',
                 self.task_id, kind, exc,
             )
-        # Unconditional in-memory mirror (same as _stamp_simple_saturated):
+        # Unconditional in-memory mirror (same as _stamp_single_session_saturated):
         # the harness auto-eval hook reads optimistic_path in-process even if
         # persistence failed.  Routed through _mutable_task_metadata so a
         # None/non-dict metadata cannot turn this fire-and-forget stamp into a
         # TypeError that escapes into the caller.
         self._mutable_task_metadata()['optimistic_path'] = kind
 
-    async def _stamp_simple_saturated(self) -> None:
-        """Stamp ``metadata.routing.simple_saturated=True`` (task ν).
+    async def _stamp_single_session_saturated(self, path: ExecutionPath) -> None:
+        """Stamp *path*'s saturation flag in ``metadata.routing`` (task ν, task 5372).
 
-        Called when a SIMPLE_TASK invocation ends at its turn cap
-        (``AgentFailureKind.MAX_TURNS``) without completing: the author's
-        ``complexity='simple'`` declaration was demonstrated wrong, so the
-        runtime retires the label — every SUBSEQUENT dispatch of this task
-        fails the ``_should_run_simple_task`` gate and takes the full
-        architect path ("the label stops being re-trusted once demonstrated
-        wrong").
+        Called when a single-session invocation ends at its turn or budget cap
+        (``AgentFailureKind.MAX_TURNS`` or ``BUDGET``) without completing: the
+        author's declaration that sent it there (``complexity='simple'`` or
+        ``execution_path='leaf_owner'``) was demonstrated wrong, so the runtime
+        retires it — every SUBSEQUENT dispatch of this task is steered off the
+        path by ``orchestrator/execution_path.py::select_execution_path`` and
+        takes the full architect path ("the label stops being re-trusted once
+        demonstrated wrong"). SIMPLE_TASK stamps ``simple_saturated`` and
+        LEAF_OWNER ``leaf_owner_saturated``; separate flags keep the trial
+        telemetry unambiguous.
 
-        A read-modify-write that flips ONLY ``simple_saturated`` and merges
+        A read-modify-write that flips ONLY that flag and merges
         just the ``routing`` key, mirroring ``_record_routing_decision``:
         ``_invoke`` already wrote ``routing.latest``/``history``/
         ``routing_tier`` for this dispatch (in-memory and via merge), and a
@@ -7737,9 +7750,16 @@ class TaskWorkflow:
         best-effort stamp raise (task 3579).
         """
         state = RoutingState.from_metadata(self.task.get('metadata'))
-        if state.simple_saturated:
+        match path:
+            case ExecutionPath.SIMPLE_TASK:
+                flag, already = 'simple_saturated', state.simple_saturated
+            case ExecutionPath.LEAF_OWNER:
+                flag, already = 'leaf_owner_saturated', state.leaf_owner_saturated
+            case ExecutionPath.PIPELINE:
+                raise ValueError(f'execution path {path.value!r} has no saturation flag')
+        if already:
             return
-        new_state = state.model_copy(update={'simple_saturated': True})
+        new_state = state.model_copy(update={flag: True})
         if self.scheduler:
             try:
                 await self.scheduler.update_task(
@@ -7749,8 +7769,8 @@ class TaskWorkflow:
                 )
             except Exception:
                 logger.warning(
-                    'Task %s: failed to stamp routing.simple_saturated',
-                    self.task_id, exc_info=True,
+                    'Task %s: failed to stamp routing.%s',
+                    self.task_id, flag, exc_info=True,
                 )
         self._mutable_task_metadata()['routing'] = new_state.model_dump()
 
@@ -10660,7 +10680,7 @@ class TaskWorkflow:
             # addressing review feedback ("you may add new steps"), so route
             # the possibly-widened files through the same scope-
             # reconciliation choke point _plan()/_apply_revalidation_skip()/
-            # _run_simple_task() use — keeping plan.files ⊆ metadata.files
+            # _run_single_session() use — keeping plan.files ⊆ metadata.files
             # (and module locks covering every plan.files module)
             # CONTINUOUSLY, not just at plan-entry/merge-entry. Without this,
             # metadata.files/the new module lock would lag plan.files for the

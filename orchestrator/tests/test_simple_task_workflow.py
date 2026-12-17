@@ -949,7 +949,8 @@ async def test_committed_branch_work_reaches_the_leaf_owner_briefing(tmp_path: P
 
     await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
 
-    build = f.wf.briefing.build_leaf_owner_prompt  # type: ignore[attr-defined]
+    build: AsyncMock = f.wf.briefing.build_leaf_owner_prompt  # type: ignore[assignment]
+    assert build.await_args is not None
     assert build.await_args.kwargs['committed_work'] == committed
 
 
@@ -961,7 +962,8 @@ async def test_a_failing_committed_work_probe_degrades_to_none(tmp_path: Path):
     outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
 
     assert outcome == WorkflowOutcome.PLANNED
-    build = f.wf.briefing.build_leaf_owner_prompt  # type: ignore[attr-defined]
+    build: AsyncMock = f.wf.briefing.build_leaf_owner_prompt  # type: ignore[assignment]
+    assert build.await_args is not None
     assert build.await_args.kwargs['committed_work'] == []
 
 

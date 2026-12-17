@@ -328,15 +328,16 @@ routing:
       set:
         model: opus
         max_turns: 120
-    # Task nu (Phase 4, boundary test 8): simple-task turn-cap saturation.
-    # Once a SIMPLE_TASK dispatch exhausts its turn cap without completing,
-    # workflow._stamp_simple_saturated stamps
+    # Task nu (Phase 4, boundary test 8): simple-task cap saturation.
+    # Once a SIMPLE_TASK dispatch exhausts its turn or budget cap without
+    # completing, workflow._stamp_single_session_saturated stamps
     # metadata.routing.simple_saturated=true (nu's non-default flag). THIS rule
     # turns that flag into a policy-rule attribution on the architect -- always
     # the first agent on the full path -- so its routing_decision reliably
     # NAMES the saturation (boundary test 8's observable). The actual re-route
-    # to the full path is done by the SIMPLE_TASK gate
-    # (_should_run_simple_task skips a saturated task); this rule only makes the
+    # to the full path is done by the execution-path selector
+    # (orchestrator/execution_path.py::select_execution_path skips a saturated
+    # task); this rule only makes the
     # attribution legible.
     #
     # set.model=opus is byte-equivalent today (the architect's config model is

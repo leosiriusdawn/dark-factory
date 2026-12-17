@@ -4957,8 +4957,8 @@ automatically on main:
   the `retry-tier-up` rule, kept last in the rule list, moves the retry of an
   implementer, debugger or architect up the ladder.
 - **Simple-saturated stamp.** A `complexity=simple` task whose SIMPLE_TASK dispatch
-  exhausts its turn cap is stamped `simple_saturated` automatically
-  (`orchestrator/src/orchestrator/workflow.py::_stamp_simple_saturated`); its
+  exhausts its turn or budget cap is stamped `simple_saturated` automatically
+  (`orchestrator/src/orchestrator/workflow.py::_stamp_single_session_saturated`); its
   later dispatches take the full architect path, and the
   `simple-saturated-full-path` rule routes that architect to `opus`.
 - **Models beyond `haiku`/`sonnet`/`opus`.** dark-factory's `allowed_models`
