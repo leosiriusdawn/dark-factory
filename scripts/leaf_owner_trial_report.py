@@ -36,6 +36,7 @@ from audit_model_admission import (
     EventRow,
     connect_ro,
     default_runs_db,
+    iso,
     load_events,
     markdown_table,
     parse_moment,
@@ -73,8 +74,10 @@ CAP_KILL_SUBTYPES: Final = frozenset({
 
 REVIEW_ISSUES_CATEGORY: Final = 'review_issues'
 
-# Events load from here, not from --since: a task's FIRST selection may predate
-# --since, and that keeps it out of the population.
+# Selections load from here, not from --since: a task's FIRST selection may
+# predate --since, and that keeps it out of the population. Every other read is
+# bounded by --since, because each metric reads only rows at or after its task's
+# assignment, and no assignment in the population precedes --since.
 _ALL_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -172,13 +175,16 @@ def _touched_files(repo: Path, merge_sha: str) -> tuple[str, ...] | None:
     return tuple(sorted(line for line in completed.stdout.splitlines() if line))
 
 
-def _invocation_totals(conn: sqlite3.Connection) -> dict[str, list[tuple[str, float, bool]]]:
+def _invocation_totals(
+    conn: sqlite3.Connection, since: datetime,
+) -> dict[str, list[tuple[str, float, bool]]]:
     """Per task: (started_at, cost_usd, is the returned attempt) for every attempt."""
     returned = returned_attempt_sql_sync(conn)
     grouped: dict[str, list[tuple[str, float, bool]]] = {}
     for task_id, started_at, cost_usd, is_returned in conn.execute(
         f'SELECT task_id, started_at, cost_usd, {returned} FROM invocations '
-        'WHERE task_id IS NOT NULL ORDER BY started_at, id',
+        'WHERE task_id IS NOT NULL AND started_at >= ? ORDER BY started_at, id',
+        (iso(since),),
     ):
         grouped.setdefault(str(task_id), []).append(
             (started_at, float(cost_usd or 0.0), bool(is_returned)),
@@ -202,10 +208,10 @@ def _task_results(conn: sqlite3.Connection) -> dict[str, list[tuple[str, str, in
 def load_trial_records(conn: sqlite3.Connection, repo: Path, since: datetime) -> tuple[TaskTrialRecord, ...]:
     """Every trial task first assigned at or after *since*, in assignment order."""
     selections = _by_task(load_events(conn, EventType.execution_path_selected.value, _ALL_TIME))
-    merges = _by_task(load_events(conn, EventType.merge_finalized.value, _ALL_TIME))
-    escalations = _by_task(load_events(conn, EventType.escalation_created.value, _ALL_TIME))
-    ends = _by_task(load_events(conn, EventType.invocation_end.value, _ALL_TIME))
-    invocations = _invocation_totals(conn)
+    merges = _by_task(load_events(conn, EventType.merge_finalized.value, since))
+    escalations = _by_task(load_events(conn, EventType.escalation_created.value, since))
+    ends = _by_task(load_events(conn, EventType.invocation_end.value, since))
+    invocations = _invocation_totals(conn, since)
     results = _task_results(conn)
 
     records = []
