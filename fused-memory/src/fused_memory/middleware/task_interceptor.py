@@ -5348,6 +5348,10 @@ class TaskInterceptor:
         ``lookahead_ticket_id`` and processed first in the next cycle (where
         it is re-prepared so its corpus snapshot stays fresh).
 
+        A ticket id is curated at most once per batch: a dead worker's queue
+        can still hold the ids its recovery re-parks and the janitor requeues,
+        so the same id may be queued twice while its row is ``pending``.
+
         Failure handling: an exception escaping the batch is logged, every
         ticket in it is marked ``failed/curator_failed`` (best-effort) and its
         waiters are signalled so ``resolve_ticket`` callers are not blocked
@@ -5414,6 +5418,12 @@ class TaskInterceptor:
                             tid = queue.get_nowait()
                         except asyncio.QueueEmpty:
                             break
+                        if tid in batch_ticket_ids:
+                            # A second copy of an id this batch already
+                            # holds: judge it once.  Balance its get() here,
+                            # as for a skipped ticket below.
+                            queue.task_done()
+                            continue
                         prep = await self._prepare_ticket(tid)
                         if prep is None:
                             # Skipped (missing/terminal/bad-json) — queue
