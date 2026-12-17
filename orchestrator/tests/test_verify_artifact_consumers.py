@@ -1,8 +1,9 @@
 """Tests for orchestrator.verify_artifact_consumers — behavioural-artifact routing.
 
-A behavioural artifact is a non-.py/.rs file whose content is behaviour (a
-script tests execute, a SKILL.md loaded verbatim into an agent prompt, the
-operational yaml the suites bind to). ``consumer_demand`` maps a diff's
+A behavioural artifact is a file whose content is behaviour the classifiers do
+not see as code (a script tests execute, a SKILL.md loaded verbatim into an
+agent prompt, the operational yaml the suites bind to, a .py module whose
+docstrings an MCP server serves). ``consumer_demand`` maps a diff's
 touched artifacts to the registered modules whose tests consume them (task 5296).
 """
 

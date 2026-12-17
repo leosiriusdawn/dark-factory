@@ -265,7 +265,9 @@ class TestCommentsGate:
 
         run = _run(plan, 'fused-memory', 'pytest')
         assert (run.scope_kind, run.scoped_targets) == (ScopeKind.FILE_SCOPED, (budget_test,))
-        assert run.cmd == scope_prefix_to_keyword(FUSED_MEMORY.test_command, 'pytest', [budget_test])
+        assert run.cmd == scope_prefix_to_keyword(
+            'uv run --directory fused-memory pytest tests/', 'pytest', [budget_test],
+        )
         assert tools_py in run.reason
         lint = _run(plan, 'fused-memory', 'lint')
         assert (lint.scope_kind, lint.scoped_targets) == (ScopeKind.FILE_SCOPED, (tools_py,))
