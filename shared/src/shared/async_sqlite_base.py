@@ -342,7 +342,8 @@ class AsyncSqliteBase(abc.ABC):
     every subclass, applying
     ``shared/src/shared/sqlite_durability.py::active_triad``:
     ``DURABILITY_TRIAD`` unless a test session selected ``SCRATCH`` through
-    ``use_durability``, which is how a test store skips the per-commit fsync.
+    ``shared/src/shared/durability.py::use_durability``, which is how a test
+    store skips the per-commit fsync.
     A future subclass that needs WAL-only semantics in production must
     override ``open()`` and bypass ``apply_full_durability_pragmas``; no
     class-level opt-out toggle exists.

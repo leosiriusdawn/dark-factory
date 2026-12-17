@@ -24,6 +24,8 @@ from _scan_race_helpers import (
     relocating_read_text,
     unreadable_read_text,
 )
+from shared.durability import Durability, use_durability
+from shared.testing_fsync import record_fsyncs
 
 from escalation import archive
 from escalation.amendments import (
@@ -7176,6 +7178,30 @@ class TestSubmitDurability:
 
         by_task = fresh_queue.get_by_task('2842', status='pending')
         assert [e.id for e in by_task] == ['esc-2842-1']
+
+
+class TestSubmitFsyncFollowsTheDurabilitySelection:
+    """submit()'s durable write skips fsync under a test session's SCRATCH selection
+    (shared/src/shared/durability.py).
+
+    The other half, that it fsyncs the file and its directory under the production
+    FULL selection this suite runs with, is
+    TestSubmitDurability::test_submit_persists_born_at_l2_record_durably.
+    """
+
+    def test_submit_under_scratch_makes_no_fsync_and_the_record_reads_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        fsyncs = record_fsyncs(monkeypatch)
+
+        with use_durability(Durability.SCRATCH):
+            queue.submit(_make_escalation('esc-13893-1', task_id='13893'))
+
+        assert fsyncs.fds == []
+        record = queue.get('esc-13893-1')
+        assert record is not None
+        assert record.task_id == '13893'
 
 
 class TestResolveGrantedFiles:

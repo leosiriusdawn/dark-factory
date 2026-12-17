@@ -27,6 +27,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from shared.durability import durable_fsync
+
 logger = logging.getLogger(__name__)
 
 # Per-process dedup set for corrupt-path warnings.
@@ -234,7 +236,9 @@ def atomic_write_text(
         directory after it.  Default False, because plain tmp+rename already
         guarantees the rename is *atomic*; the fsyncs additionally make it
         *durable* across a crash immediately after this call returns, which
-        only ``landed_outbox`` requires.
+        only ``landed_outbox`` requires.  Both fsyncs are skipped while a test
+        session selects SCRATCH
+        (``shared/src/shared/durability.py::durable_fsync``).
     mkdir:
         When True, create ``path.parent`` (and any missing ancestors) before
         writing.  Default False, so a missing parent surfaces as
@@ -266,7 +270,7 @@ def atomic_write_text(
                 # it reachable — otherwise a crash could expose a renamed but
                 # empty file.
                 f.flush()
-                os.fsync(f.fileno())
+                durable_fsync(f.fileno())
         os.replace(tmp_str, str(p))
     except BaseException:
         # BaseException, not Exception: a KeyboardInterrupt landing mid-write
@@ -286,6 +290,6 @@ def atomic_write_text(
         # directory beforehand would not cover the rename at all.
         dir_fd = os.open(str(p.parent), os.O_RDONLY)
         try:
-            os.fsync(dir_fd)
+            durable_fsync(dir_fd)
         finally:
             os.close(dir_fd)

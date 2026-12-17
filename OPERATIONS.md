@@ -742,6 +742,58 @@ and the verdict stands unrecorded.
   leg's pytest session loses its `tmp_path` dirs. Only hosts that suspend,
   such as laptops, are exposed.
 
+### The orchestrator suite's tmpfs scratch temp root (task 13893)
+
+- **What it does.** The orchestrator test suite chooses its temp root before
+  anything else in `orchestrator/tests/conftest.py::pytest_configure`
+  (`df_pytest_scratch_temp.py::arm_scratch_temp_root`). A session given no
+  `--basetemp` puts its tree on tmpfs, at `/dev/shm/df<uid>/<4 hex chars>`
+  with a `.lock` file beside it, when every floor below clears. Its basetemp
+  is then `<root>/b`, and `TMPDIR`, `PYTEST_DEBUG_TEMPROOT` and
+  `DF_TEST_SCRATCH_ROOT` point at the root, so xdist workers and nested
+  sessions inherit it. In a verify leg that means the orchestrator session's
+  tree is on tmpfs, not under the leg's `<tmp>/dfpt-<uid>` root. No other
+  suite arms it.
+- **Floors.** Every reading must be at or above its floor, or the session
+  stays on disk. The values live only in the named constants of
+  `df_pytest_scratch_temp.py`, which are authoritative; read them there.
+  - tmpfs free space, `TMPFS_FREE_FLOOR_BYTES`, counted after reserving
+    `ROOT_FOOTPRINT_BYTES` (a full suite's measured root) for each other live
+    root, because their growth lands on the same mount;
+  - `MemAvailable`, `MEM_AVAILABLE_FLOOR_BYTES`;
+  - cgroup v2 memory headroom, `CGROUP_HEADROOM_FLOOR_BYTES`. That is the
+    least, over the process's cgroup and its ancestors, of the lower of
+    `memory.max` and `memory.high`, minus `memory.current`. tmpfs pages are
+    RAM charged to the leg's cgroup, so a small verify scope falls back rather
+    than risk an OOM-killed leg.
+- **Live roots.** The floors see only what live roots hold so far, not what
+  a session that has just started will grow to. So a session also stays on
+  disk once other sessions hold `LIVE_ROOTS_CAP` live roots (summary reason
+  `live roots at cap`). The cap is derived so that that many roots, each
+  grown to `ROOT_FOOTPRINT_BYTES`, take at most half of
+  `MEM_AVAILABLE_FLOOR_BYTES`. A burst of sessions that all clear the floors
+  at once therefore cannot together push the host far below them.
+- **Keeping a host on disk.** `DF_TEST_SCRATCH_TMPFS=0` in the environment the
+  leg's pytest inherits keeps the session on disk; `verify_env:` in a
+  project's config sets it for every leg of that project. Any value other
+  than `0` or `1` is a usage error.
+- **Reading a leg's log.** The controller writes one terminal-summary line
+  beginning `df-scratch-temp:`, after the failure and warning sections and
+  before pytest's short test summary and final counts line. On
+  tmpfs it names the root and the MiB the tree held at session end, which is
+  the session's peak, because nothing is deleted mid-session. On disk it
+  names the reason, for example
+  `df-scratch-temp: disk (MemAvailable below floor: ...)`.
+- **When it goes.** The root is removed when the session ends, pass or fail.
+  A killed session's root stays until the next orchestrator session on that
+  host starts without a `--basetemp` (every verify leg does), whatever that
+  session then chooses, tmpfs or disk. That session removes every root whose
+  lock no live process holds before it reads the floors, so the RAM a killed
+  root held counts again. A root its own session could not remove keeps its
+  lock file, so that reap retries it too. To keep a failed run's tmp dirs, run it with
+  `DF_TEST_SCRATCH_TMPFS=0`. Measure leftovers with
+  `du -sh /dev/shm/df$(id -u)`.
+
 ### Reading a task-verify admission wait
 
 Before a gated verify leg (role `task`, a task's own verify, or role

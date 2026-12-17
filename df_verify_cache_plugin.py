@@ -1198,17 +1198,19 @@ def _tracked_paths(repo_root: Path) -> frozenset[str]:
 
 def _place(target: str, scope: ObservationScope) -> _Place:
     """Where *target* lies. The repository is checked before the system tmp, so
-    a fixture repository under the system tmp keeps its classes."""
+    a fixture repository under the system tmp keeps its classes. Both are
+    checked before the kernel roots, because /dev/shm is a tmpfs of regular
+    files where a session's temp root may live (df_pytest_scratch_temp.py)."""
     if _under(target, scope.test_tmp):
         return _Place.TEST_TMP
     if any(_under(target, root) for root in scope.environment_roots):
         return _Place.ENVIRONMENT
-    if any(_under(target, root) for root in _KERNEL_ROOTS):
-        return _Place.KERNEL
     if _under(target, scope.repo_root):
         return _Place.REPO
     if _under(target, scope.system_tmp):
         return _Place.SYSTEM_TMP
+    if any(_under(target, root) for root in _KERNEL_ROOTS):
+        return _Place.KERNEL
     return _Place.ELSEWHERE
 
 
