@@ -1,6 +1,6 @@
 """Tests for shared/src/shared/runs_read/fixture.py::write_runs_db_fixture (S22 beta).
 
-The read model's fixture writer: a runs.db with the five tables the read
+The read model's fixture writer: a runs.db with the six tables the read
 model queries, rows given as column mappings, NOT NULL columns defaulted.
 Its DDL is held to the real producers by
 orchestrator/tests/test_runs_read_contract.py; here it is read back with raw
@@ -21,7 +21,7 @@ from shared.runs_read.fixture import write_runs_db_fixture
 
 pytestmark = pytest.mark.medium
 
-_TABLES = {"events", "task_results", "runs", "invocations", "account_events"}
+_TABLES = {"events", "task_results", "runs", "invocations", "account_events", "scheduler_state"}
 
 
 def _rows(path: Path, sql: str) -> list[sqlite3.Row]:
@@ -30,7 +30,7 @@ def _rows(path: Path, sql: str) -> list[sqlite3.Row]:
         return conn.execute(sql).fetchall()
 
 
-def test_an_empty_call_creates_the_five_tables_and_missing_parents(tmp_path):
+def test_an_empty_call_creates_the_six_tables_and_missing_parents(tmp_path):
     db = tmp_path / "a" / "b" / "runs.db"
 
     write_runs_db_fixture(db)
@@ -71,6 +71,23 @@ def test_rows_round_trip(tmp_path):
     assert tuple(invocation) == ("max-a", "m", "implementer", 0.25)
     (event,) = _rows(db, "SELECT account_name, event_type, details, created_at FROM account_events")
     assert tuple(event) == ("max-a", "cap_hit", "{}", "2026-01-01T00:00:00+00:00")
+
+
+def test_a_scheduler_state_row_round_trips_with_its_not_null_columns_defaulted(tmp_path):
+    db = tmp_path / "runs.db"
+
+    write_runs_db_fixture(db, scheduler_state=[{"project_id": "p", "pause_class": "operator"}])
+
+    (row,) = _rows(db, "SELECT * FROM scheduler_state")
+    stored = dict(row)
+    assert stored["project_id"] == "p"
+    assert stored["pause_class"] == "operator"
+    assert isinstance(stored["pause_reason"], str) and stored["pause_reason"]
+    assert isinstance(stored["pause_at"], str) and stored["pause_at"]
+    assert isinstance(stored["set_by_run_id"], str) and stored["set_by_run_id"]
+    assert stored["ewa_value"] is None
+    assert stored["hold_owner"] is None
+    assert stored["expires_at"] is None
 
 
 def test_event_timestamps_default_to_distinct_ascending_aware_utc(tmp_path):

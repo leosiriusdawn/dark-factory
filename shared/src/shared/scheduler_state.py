@@ -14,14 +14,15 @@ INV-13).
 
 ``read_scheduler_state_checked`` is the one cross-checked reader of the pause
 fact: it serves the snapshot as a cache over the runs.db ``scheduler_state``
-row, which is that fact's home.
+row, which is that fact's home. The row is read through the runs.db read
+model, shared/src/shared/runs_read/scheduler.py::scheduler_state_rows, so the
+reader blocks on sqlite and must run off the event loop.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,6 +41,8 @@ from pydantic import (
 
 from shared.built_on_edge import EdgeKind
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
+from shared.runs_read.query import Absent, Unreadable, read_runs_db
+from shared.runs_read.scheduler import MalformedSchedulerStateRow, scheduler_state_rows
 
 __all__ = [
     'BuiltOnRecord',
@@ -290,22 +293,20 @@ class _PauseRowRead:
     row: PauseRow | None = None
 
 
-_PAUSE_ROWS_LATEST_FIRST = (
-    'SELECT project_id, pause_reason, pause_at, pause_class FROM scheduler_state '
-    'ORDER BY pause_at DESC'
-)
-
-
 def read_scheduler_state_checked(root: StrPath, *, now: datetime) -> CheckedSchedulerState:
     """The scheduler state of the project at *root*, its pause verdict cross-checked.
 
     The snapshot is read from ``scheduler_state.json`` and the pause row from
-    runs.db, opened read-only so the reader never creates or writes it. When
-    the row is readable and the snapshot is unreadable or disagrees with it,
-    the row's verdict is served. Unreadable inputs are logged, never raised.
+    runs.db through shared/src/shared/runs_read/scheduler.py::scheduler_state_rows,
+    opened read-only so the reader never creates or writes it. When the row is
+    readable and the snapshot is unreadable or disagrees with it, the row's
+    verdict is served. Unreadable inputs are logged, never raised.
+
+    It blocks on sqlite: call it off the event loop (asyncio.to_thread).
 
     Raises:
         ValueError: *now* is naive.
+        RuntimeError: called on a thread running an event loop (INV-8).
     """
     if now.tzinfo is None:
         raise ValueError(f'now must be timezone-aware; got naive {now.isoformat()!r}')
@@ -348,28 +349,33 @@ def _read_snapshot(path: Path) -> CheckedSchedulerState | None:
 
 
 def _read_pause_row(path: Path) -> _PauseRowRead:
-    if not path.exists():
-        return _PauseRowRead(readable=False)
     try:
-        conn = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
-        try:
-            found = conn.execute(_PAUSE_ROWS_LATEST_FIRST).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        logger.warning('runs.db %s pause row is unreadable: %s', path, exc)
+        result = read_runs_db(path, scheduler_state_rows())
+    except MalformedSchedulerStateRow as exc:
+        logger.warning('runs.db %s pause row is malformed: %s', path, exc)
         return _PauseRowRead(readable=False)
+    if isinstance(result, Absent):
+        return _PauseRowRead(readable=False)
+    if isinstance(result, Unreadable):
+        logger.warning(
+            'runs.db %s pause row is unreadable (%s): %s',
+            result.path, result.error_type, result.reason,
+        )
+        return _PauseRowRead(readable=False)
+    found = result.value
     if not found:
         return _PauseRowRead(readable=True)
     if len(found) > 1:
         logger.warning(
             'runs.db %s holds pause rows for several project_ids %s; serving the latest, '
             'though the orchestrator restores and clears only the row keyed on its configured project_id',
-            path, [project_id for project_id, *_ in found],
+            path, [found_row.project_id for found_row in found],
         )
-    _, reason, pause_at, pause_class = found[0]
+    latest = found[0]
     try:
-        row = PauseRow(reason=reason, pause_at=pause_at, pause_class=pause_class)
+        row = PauseRow(
+            reason=latest.pause_reason, pause_at=latest.pause_at, pause_class=latest.pause_class,
+        )
     except ValidationError as exc:
         logger.warning('runs.db %s pause row is malformed: %s', path, exc)
         return _PauseRowRead(readable=False)

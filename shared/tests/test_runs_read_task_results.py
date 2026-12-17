@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from shared.runs_read.query import Read, RunsQuery, Unreadable, read_runs_db
 from shared.runs_read.task_results import (
     COUNTED_OUTCOMES,
     TaskResultRow,
+    review_cycle_totals,
     task_results_in_window,
 )
 from shared.task_transitions import WORKFLOW_OUTCOMES
@@ -207,3 +209,79 @@ def test_an_events_query_on_a_pre_charter_class_store_is_served(tmp_path):
     rows = _read(db, events_of_types([EventType.task_started]))
 
     assert len(rows) == 1
+
+
+# --- review_cycle_totals -------------------------------------------------------
+
+
+def _totals(db: Path, task_ids):
+    result = read_runs_db(db, review_cycle_totals(task_ids))
+    assert isinstance(result, Read), result
+    return result.value
+
+
+def test_review_cycle_totals_sum_every_run_of_a_task(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "7", "review_cycles": 1},
+        {"run_id": "r2", "task_id": "7", "review_cycles": 2},
+        {"run_id": "r1", "task_id": "8", "review_cycles": 5},
+    ])
+
+    assert dict(_totals(db, ["7"])) == {"7": 3}
+
+
+def test_review_cycle_totals_leave_out_a_requested_task_with_no_rows(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "7", "review_cycles": 1},
+    ])
+
+    assert dict(_totals(db, ["7", "9"])) == {"7": 1}
+
+
+def test_review_cycle_totals_of_only_null_cycles_are_none_not_zero(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "7", "review_cycles": None},
+        {"run_id": "r2", "task_id": "7", "review_cycles": None},
+    ])
+
+    totals = _totals(db, ["7"])
+
+    assert "7" in totals
+    assert totals["7"] is None
+
+
+def test_review_cycle_totals_of_no_tasks_are_empty(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "7", "review_cycles": 1},
+    ])
+
+    assert dict(_totals(db, [])) == {}
+
+
+def test_review_cycle_totals_are_read_only(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "7", "review_cycles": 1},
+    ])
+
+    totals = _totals(db, ["7"])
+
+    assert not isinstance(totals, MutableMapping)
+    with pytest.raises(TypeError):
+        _untyped_store(totals, "7", 2)
+
+
+def _untyped_store(mapping, key, value):
+    """A writer pyright does not check: the caller the read-only answer guards against."""
+    mapping[key] = value
+
+
+def _untyped_caller_totals(task_ids):
+    """A caller pyright cannot protect: a bare str type-checks as Collection[str]."""
+    return review_cycle_totals(task_ids)
+
+
+def test_review_cycle_totals_refuse_a_plain_string_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_caller_totals("7")
+
+    assert "'7'" in str(excinfo.value)

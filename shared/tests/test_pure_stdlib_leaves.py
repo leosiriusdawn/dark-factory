@@ -111,6 +111,7 @@ PURE_STDLIB_LEAVES = (
     'runs_read.markers',
     'runs_read.quality',
     'runs_read.query',
+    'runs_read.scheduler',
     'runs_read.task_results',
     'safe_io',
     'sandbox',

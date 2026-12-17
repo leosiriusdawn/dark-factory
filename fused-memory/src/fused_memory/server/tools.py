@@ -12437,23 +12437,24 @@ def create_mcp_server(
         limit: int = 200,
         event_types: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Return a tail of scheduler events from runs.db, newest-first.
+        """Return a tail of scheduler events from runs.db, newest first by id.
 
-        Reads ``<project_root>/data/orchestrator/runs.db`` in read-only mode
-        via aiosqlite.  Never mutates data.  Does NOT emit an audit add_memory
-        call.
+        Read-only; emits no audit memory.
 
         Args:
             project_root: Absolute path to project root.
-            since: Optional ISO8601 lower bound (inclusive) on event timestamp.
-            limit: Maximum number of events to return (default 200).
-            event_types: Optional list of EventType values to include; if
-                omitted all event types are returned.
+            since: Optional inclusive ISO-8601 lower bound on timestamp; no
+                offset means UTC.
+            limit: Maximum events (default 200, at least 1).
+            event_types: Optional EventType values; omitted or empty returns
+                every stored type, retired ones included.
 
         Returns:
-            ``{'events': [...], 'count': <int>}`` where each event is a dict
-            with keys: id, timestamp, run_id, task_id, event_type, data.
-            Returns ``{'events': [], 'count': 0}`` when runs.db is missing.
+            ``{'events': [...], 'count': n}``; each event has id, timestamp,
+            run_id, task_id, event_type, data. An empty list means only that
+            runs.db is absent. Errors: ``error_type='ValidationError'`` names
+            each bad event type, since or limit; ``'RunsDbUnreadable'`` carries
+            path, reason and cause.
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
