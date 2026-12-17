@@ -155,7 +155,7 @@ def _parse(record: object) -> BuildCacheFacts:
     )
 
 
-def from_event(record: Mapping[str, object]) -> BuildCacheFacts | None:
+def from_event(record: object) -> BuildCacheFacts | None:
     """The facts of one C6 ``build_cache`` event record, or None when it is
     malformed. Fields beyond C6's (``store_attempts``, ``subcommand``) are ignored."""
     try:
