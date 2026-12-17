@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import os
-import sys
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,18 +19,23 @@ from _usage_gate_seam import (
     SleepRecorder,
     TaskWatch,
     account,
+    break_probe_cli,
+    cap_result,
+    install_env_recording_probe_cli,
     install_probe_cli,
+    isolate_dotenv,
     pin_inert_probe_cli,
 )
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
+from shared.account_probe import ProbeFinding, ProbeVerdict, probe_argv, probe_verdict, run_probe
 from shared.account_state import (
     AccountPhase,
     AccountState,
     IllegalTransitionError,
     ProbeSpawnError,
 )
-from shared.cli_invoke import AgentResult, parse_claude_cli_output, resolve_claude_binary
+from shared.cli_invoke import AgentResult, parse_claude_cli_output
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
     CAP_HIT_PREFIXES,
@@ -59,6 +64,7 @@ def make_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    auth_reprobe_secs: int = 3600,
 ) -> UsageGate:
     acct_cfgs = []
     env_vars: dict[str, str] = {}
@@ -72,6 +78,7 @@ def make_gate(
         session_budget_usd=session_budget_usd,
         probe_interval_secs=probe_interval_secs,
         max_probe_interval_secs=max_probe_interval_secs,
+        auth_reprobe_secs=auth_reprobe_secs,
     )
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
@@ -95,7 +102,7 @@ def cap_until_now(gate: UsageGate, name: str = 'a') -> None:
     )
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def probe_cli(tmp_path, monkeypatch):
     """Pin the probe's CLI at a fake with no answers: a probe the gate starts is
     not served, and never reaches the real claude. A test that scripts answers
@@ -122,7 +129,6 @@ def _capped_account(gate: UsageGate) -> AccountState:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('probe_cli')
 class TestProbeLoopBackoff:
     """The resume loop's wait before each probe.
 
@@ -210,7 +216,6 @@ class TestProbeLoopBackoff:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('probe_cli')
 class TestProbeLoopLifecycle:
     """How the resume loop the gate starts on a cap ends: a served probe, the
     clock reaching the reset during the wait, or shutdown."""
@@ -336,7 +341,6 @@ class TestProbeLoopLifecycle:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('probe_cli')
 class TestProbeLoopCostEvents:
     """The rows the resume loop writes: one ``resumed``, labelled with the
     probe that confirmed, and nothing for a probe that was not served."""
@@ -391,7 +395,8 @@ class TestProbeLoopCostEvents:
 
 
 # ---------------------------------------------------------------------------
-# TestRunProbe — mock asyncio.create_subprocess_exec
+# TestRunProbe — shared.account_probe: the verdict, the spawn, and the gate's
+# probe environment
 # ---------------------------------------------------------------------------
 
 
@@ -407,12 +412,12 @@ def _make_mock_proc(
     return proc
 
 
-def _served_stdout(result_text: str = 'ok') -> bytes:
+def _served_stdout(result_text: str = 'ok') -> str:
     """CLI JSON result proving the call WAS served (exit 0 + subtype success).
 
     With this on stdout the cap-prefix check is the only thing that can make
-    ``_run_probe`` return False, so a test feeding cap text alongside it pins
-    that check rather than the served-result rule.
+    the verdict anything but SERVED, so a test feeding cap text alongside it
+    pins that check rather than the served-result rule.
     """
     return json.dumps({
         'type': 'result',
@@ -421,420 +426,198 @@ def _served_stdout(result_text: str = 'ok') -> bytes:
         'result': result_text,
         'num_turns': 1,
         'total_cost_usd': 0.002,
-    }).encode()
+    })
 
 
-def _budget_cap_stdout() -> bytes:
-    """CLI JSON result of the probe's own $0.01 cap: served, returns True alone."""
+def _budget_cap_stdout() -> str:
+    """CLI JSON result of the probe's own $0.01 cap: served on its own."""
     return json.dumps({
         'type': 'result',
         'subtype': 'error_max_budget_usd',
         'total_cost_usd': 0.053,
-    }).encode()
+    })
 
 
-def _strip_claude_from_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leave no `claude` on PATH, so a real spawn can never reach the real CLI."""
-    empty_bin = tmp_path / 'empty-bin'
-    empty_bin.mkdir()
-    monkeypatch.setenv('PATH', f'{empty_bin}{os.pathsep}/usr/bin')
-    assert resolve_claude_binary() is None, 'the premise: no claude is reachable'
-
-
-def _recording_fake_claude(tmp_path: Path) -> tuple[Path, Path]:
-    """An executable that records its argv and prints a served result.
-
-    Returns ``(fake, argv_record)``; each run appends one JSON argv line.
-    """
-    fake = tmp_path / 'fake-claude'
-    record = tmp_path / 'fake-claude-argv.jsonl'
-    fake.write_text(
-        f'#!{sys.executable}\n'
-        'import json, sys\n'
-        f'with open({str(record)!r}, "a") as fh:\n'
-        '    fh.write(json.dumps(sys.argv) + "\\n")\n'
-        f'sys.stdout.write({_served_stdout().decode()!r})\n'
+def _verdict(returncode: int, *, stdout: str = '', stderr: str = '') -> ProbeVerdict:
+    """The probe's verdict on a finished run that printed *stdout* / *stderr*."""
+    return probe_verdict(
+        returncode,
+        parse_claude_cli_output(stdout=stdout, stderr=stderr, returncode=returncode),
     )
-    fake.chmod(0o755)
-    return fake, record
 
 
-@pytest.mark.asyncio
+def _config_dir(tmp_path: Path) -> Path:
+    config_dir = tmp_path / 'probe-config'
+    config_dir.mkdir()
+    return config_dir
+
+
 class TestRunProbe:
-    """Tests for _run_probe — mostly a mocked create_subprocess_exec; the CLAUDE_BINARY tests spawn a real recording fake."""
+    """What a probe's run proves, and how it is spawned.
 
-    async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        return gate, acct
+    The verdict cases call ``probe_verdict`` on the parsed CLI result; the
+    spawn cases call ``run_probe`` against a fake CLI pinned through
+    ``CLAUDE_BINARY``; the gate's own probe environment (its token, its
+    per-account config dir) is read from an env-recording fake the gate's
+    resume loop spawns.
+    """
 
-    async def test_success_exit_0_no_cap_patterns(self):
-        """Exit 0 with a served success result -> True"""
-        gate, acct = await self._make_probing_gate()
-        served = json.dumps({
-            'type': 'result',
-            'subtype': 'success',
-            'is_error': False,
-            'result': 'ok',
-            'num_turns': 1,
-            'total_cost_usd': 0.002,
-        }).encode()
-        proc = _make_mock_proc(returncode=0, stdout=served)
+    # --- the verdict: cap text keeps the account blocked ---
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+    def test_cap_text_beside_a_served_result_is_capped(self):
+        verdict = _verdict(0, stdout=_served_stdout(), stderr="You've hit your usage limit")
 
-        assert result is True
+        assert verdict.finding is ProbeFinding.CAPPED
+        assert verdict.served is False
 
-    async def test_cap_hit_pattern_in_stderr(self):
-        """Cap pattern 'You've hit your' in stderr -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stdout=_served_stdout(),
-            stderr=b"You've hit your usage limit",
+    def test_near_cap_text_in_a_served_result_is_capped_without_a_reset(self):
+        verdict = _verdict(
+            0,
+            stdout=_served_stdout("You're close to your usage limit for this billing period"),
+            stderr='Some info',
         )
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+        assert verdict.finding is ProbeFinding.CAPPED
+        assert verdict.resets_at is None
 
-        assert result is False
+    def test_cap_text_outranks_the_budget_abort(self):
+        """Exit 1 with the probe's budget abort AND cap text: still capped."""
+        verdict = _verdict(1, stdout=_budget_cap_stdout(), stderr="You've hit your usage limit")
 
-    async def test_cap_pattern_in_stdout(self):
-        """Cap pattern 'You're close to' in stdout -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stdout=_served_stdout("You're close to your usage limit"),
-        )
+        assert verdict.finding is ProbeFinding.CAPPED
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+    @pytest.mark.parametrize('prefix', CAP_HIT_PREFIXES, ids=lambda p: p[:30])
+    def test_every_cap_hit_prefix_is_capped_beside_a_served_result(self, prefix):
+        assert _verdict(0, stdout=_served_stdout(), stderr=prefix).finding is ProbeFinding.CAPPED
 
-        assert result is False
+    @pytest.mark.parametrize('prefix', NEAR_CAP_PREFIXES, ids=lambda p: p[:30])
+    def test_every_near_cap_prefix_is_capped(self, prefix):
+        assert _verdict(0, stdout=_served_stdout(prefix)).finding is ProbeFinding.CAPPED
 
-    async def test_near_cap_pattern_in_combined(self):
-        """Near-cap pattern in combined output -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stderr=b'Some info',
-            stdout=_served_stdout(
-                "You're close to your usage limit for this billing period",
-            ),
-        )
+    def test_cap_text_matches_case_insensitively(self):
+        verdict = _verdict(0, stdout=_served_stdout(), stderr="YOU'VE HIT YOUR USAGE LIMIT")
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+        assert verdict.finding is ProbeFinding.CAPPED
 
-        assert result is False
-
-    async def test_nonzero_exit_code_no_cap_pattern(self):
-        """Non-zero exit code (no cap pattern) -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=1, stdout=b'error')
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
-    async def test_timeout_returns_false(self):
-        """Timeout (asyncio.wait_for raises TimeoutError) -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-
-        async def fake_wait_for(coro, *args, **kwargs):
-            coro.close()
-            raise TimeoutError()
-
-        with (
-            patch('asyncio.create_subprocess_exec', return_value=proc),
-            patch('shared.usage_gate.asyncio.wait_for', side_effect=fake_wait_for),
-        ):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_cancelled_error_propagates(self):
-        """CancelledError must propagate so shutdown() can drain the probe task.
-
-        Previously _run_probe swallowed the cancel and returned False, which
-        left ``_account_resume_probe_loop`` looping forever and made
-        ``UsageGate.shutdown()`` hang waiting for the task to finish.
-        """
-        gate, acct = await self._make_probing_gate()
-
-        async def cancel_exec(*args, **kwargs):
-            raise asyncio.CancelledError()
-
-        with (
-            patch('asyncio.create_subprocess_exec', side_effect=cancel_exec),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await gate._run_probe(acct)
-
-    async def test_general_exception_returns_false(self):
-        """A non-OSError exception from the spawn -> still returns False.
-
-        The generic ``except Exception`` arm is unchanged. Its EXAMPLE changed
-        (task 4512): this test used to raise ``FileNotFoundError`` here and
-        assert ``False``, which is precisely the defect — a missing binary is
-        an infrastructure fault, and it now raises ``ProbeSpawnError`` (see
-        ``TestRunProbeSpawnFault``). ``RuntimeError`` is not an ``OSError``, so
-        it still falls through to the generic arm and keeps the old verdict:
-        only the OSError-at-spawn case was reclassified, not everything.
-        """
-        gate, acct = await self._make_probing_gate()
-
-        with patch(
-            'asyncio.create_subprocess_exec',
-            side_effect=RuntimeError('something unexpected'),
-        ):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    @pytest.mark.filterwarnings('ignore::RuntimeWarning')
-    async def test_probe_spawns_with_no_credentials_file(self):
-        """No ``.credentials.json`` is in the probe's config dir when the CLI spawns."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        credentials_file_at_spawn: list[bool] = []
-
-        async def capture_exec(*args, **kwargs):
-            credentials_file = Path(kwargs['env']['CLAUDE_CONFIG_DIR']) / '.credentials.json'
-            credentials_file_at_spawn.append(credentials_file.exists())
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        assert credentials_file_at_spawn == [False]
-
-    @pytest.mark.filterwarnings('ignore::RuntimeWarning')
-    async def test_a_removed_probe_config_dir_is_back_before_the_spawn(self):
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        gate._config_dir_for(acct).cleanup()
-        dir_present_at_spawn: list[bool] = []
-
-        async def capture_exec(*args, **kwargs):
-            dir_present_at_spawn.append(Path(kwargs['env']['CLAUDE_CONFIG_DIR']).is_dir())
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        assert dir_present_at_spawn == [True]
-
-    async def test_env_oauth_token_set(self):
-        """Env var CLAUDE_CODE_OAUTH_TOKEN set to acct.token."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_env.append(kwargs.get('env', {}))
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        assert captured_env[0]['CLAUDE_CODE_OAUTH_TOKEN'] == acct.token
-
-    async def test_env_config_dir_set(self):
-        """Env var CLAUDE_CONFIG_DIR set to probe_config_dir.path."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_env.append(kwargs.get('env', {}))
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        assert captured_env[0]['CLAUDE_CONFIG_DIR'] == str(gate._probe_config_dirs[acct.name].path)
-
-    async def test_anthropic_api_key_stripped(self):
-        """ANTHROPIC_API_KEY stripped from env."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_env.append(kwargs.get('env', {}))
-            return proc
-
-        with (
-            patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'secret-key'}),
-            patch('asyncio.create_subprocess_exec', side_effect=capture_exec),
-        ):
-            await gate._run_probe(acct)
-
-        assert 'ANTHROPIC_API_KEY' not in captured_env[0]
-
-    async def test_command_includes_expected_args(self):
-        """Command includes 'haiku', '--max-turns', '1', etc."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_args: list[tuple] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_args.append(args)
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        cmd = captured_args[0]
-        assert cmd[0] == 'claude'
-        assert '--print' in cmd
-        assert '--output-format' in cmd
-        assert 'json' in cmd
-        assert '--model' in cmd
-        assert 'haiku' in cmd
-        assert '--max-turns' in cmd
-        assert '1' in cmd
-        assert '--max-budget-usd' in cmd
-        assert '0.01' in cmd
-        assert '--permission-mode' in cmd
-        assert 'bypassPermissions' in cmd
-        assert 'Say ok' in cmd
-
-    async def test_the_probe_spawns_the_claude_binary_override(self, tmp_path, monkeypatch):
-        """CLAUDE_BINARY names the probe's binary, through a real spawn."""
-        _strip_claude_from_path(tmp_path, monkeypatch)
-        fake, record = _recording_fake_claude(tmp_path)
-        monkeypatch.setenv('CLAUDE_BINARY', str(fake))
-        gate, acct = await self._make_probing_gate()
-
-        assert await gate._run_probe(acct) is True
-
-        argv = json.loads(record.read_text().splitlines()[0])
-        assert argv[0] == str(fake)
-
-    async def test_an_unspawnable_override_is_named_by_the_spawn_fault(
-        self, tmp_path, monkeypatch,
-    ):
-        """The spawn fault names the override the operator set, not a bare 'claude'."""
-        _strip_claude_from_path(tmp_path, monkeypatch)
-        missing = tmp_path / 'no-such-claude'
-        monkeypatch.setenv('CLAUDE_BINARY', str(missing))
-        gate, acct = await self._make_probing_gate()
-
-        with pytest.raises(ProbeSpawnError) as excinfo:
-            await gate._run_probe(acct)
-
-        assert excinfo.value.binary == str(missing)
-
-    async def test_empty_stdout_and_stderr_returns_false(self):
-        """Empty stdout and stderr -> False even on exit 0: nothing proves the
-        call was served."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'', stderr=b'')
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_nonzero_exit_with_cap_pattern_returns_false(self):
-        """Non-zero exit code WITH cap pattern -> returns False.
-
-        Cap patterns are checked before return code in the source, so this
-        should hit the cap pattern branch. Either way the result is False.
-        """
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=1,
-            stdout=_budget_cap_stdout(),
-            stderr=b"You've hit your usage limit",
-        )
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_all_cap_hit_prefixes_detected(self):
-        """Every prefix in CAP_HIT_PREFIXES triggers False even on a served result."""
-        gate, acct = await self._make_probing_gate()
-
-        for prefix in CAP_HIT_PREFIXES:
-            proc = _make_mock_proc(
-                returncode=0, stdout=_served_stdout(), stderr=prefix.encode(),
-            )
-            with patch('asyncio.create_subprocess_exec', return_value=proc):
-                result = await gate._run_probe(acct)
-            assert result is False, f'CAP_HIT prefix {prefix!r} not detected'
-
-    async def test_all_near_cap_prefixes_detected(self):
-        """Every prefix in NEAR_CAP_PREFIXES triggers False."""
-        gate, acct = await self._make_probing_gate()
-
-        for prefix in NEAR_CAP_PREFIXES:
-            proc = _make_mock_proc(
-                returncode=0, stdout=_served_stdout(prefix),
-            )
-            with patch('asyncio.create_subprocess_exec', return_value=proc):
-                result = await gate._run_probe(acct)
-            assert result is False, f'NEAR_CAP prefix {prefix!r} not detected'
-
-    async def test_case_insensitive_cap_pattern_match(self):
-        """Cap pattern matching is case-insensitive."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stdout=_served_stdout(),
-            stderr=b"YOU'VE HIT YOUR USAGE LIMIT",
-        )
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_probe_prefix_only_without_confirm_keyword_still_returns_false(self):
-        """Probe returns False on a bare CAP_HIT prefix with no CAP_CONFIRM_KEYWORDS keyword.
+    def test_probe_prefix_only_without_confirm_keyword_still_returns_false(self):
+        """The probe reads a bare CAP_HIT prefix with no CAP_CONFIRM_KEYWORDS keyword as capped.
 
         Deliberate asymmetry with detect_cap_hit:
         - detect_cap_hit requires BOTH a prefix AND a confirm keyword ('resets', 'usage
           limit', 'upgrade your plan') to avoid false positives on generic phrases.
-        - _run_probe intentionally does NOT apply the confirm-keyword guard.  The probe
-          runs only while an account is already capped; any whiff of a cap prefix in the
-          probe output means the account is still capped and we must NOT unpause it.
-          Being conservative here avoids the far worse outcome of unpausing a capped
-          account and burning quota.
+        - the probe's verdict (shared.account_probe.probe_verdict) intentionally does
+          NOT apply the confirm-keyword guard. The probe runs only while an account is
+          already capped; any whiff of a cap prefix in the probe output means the
+          account is still capped and we must NOT unpause it. Being conservative here
+          avoids the far worse outcome of unpausing a capped account and burning quota.
 
-        DO NOT 'fix' this asymmetry by adding the confirm-keyword guard to _run_probe.
-        If you think the asymmetry is a bug, read the inline comment above the prefix
-        loop in _run_probe and this docstring — then escalate rather than silently change
-        the behavior.
+        DO NOT 'fix' this asymmetry by adding the confirm-keyword guard to the probe.
+        If you think the asymmetry is a bug, read probe_verdict's docstring and this
+        one — then escalate rather than silently change the behavior.
         """
-        gate, acct = await self._make_probing_gate()
         prefix = CAP_HIT_PREFIXES[0]  # e.g. "You've hit your"
         # Deliberately no 'resets', 'usage limit', or 'upgrade your plan' in the string.
-        stderr_content = f'{prefix} quota'.encode()
-        proc = _make_mock_proc(
-            returncode=0, stdout=_served_stdout(), stderr=stderr_content,
-        )
+        verdict = _verdict(0, stdout=_served_stdout(), stderr=f'{prefix} quota')
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False, (
-            '_run_probe must return False on a bare cap prefix even without a confirm keyword; '
-            'see docstring for the deliberate asymmetry with detect_cap_hit'
+        assert verdict.served is False, (
+            'the probe must not read a bare cap prefix as served, even without a confirm '
+            'keyword; see docstring for the deliberate asymmetry with detect_cap_hit'
         )
+        assert verdict.finding is ProbeFinding.CAPPED
+
+    # --- the verdict: nothing proves the call was served ---
+
+    def test_a_nonzero_exit_without_cap_text_is_not_served(self):
+        assert _verdict(1, stdout='error').finding is ProbeFinding.NOT_SERVED
+
+    def test_an_empty_run_is_not_served_even_on_exit_0(self):
+        """Exit 0 with nothing on stdout or stderr: nothing proves the call was served."""
+        assert _verdict(0).finding is ProbeFinding.NOT_SERVED
+
+    # --- the spawn: argv and environment ---
+
+    @pytest.mark.asyncio
+    async def test_the_probe_argv_is_one_haiku_turn_on_a_one_cent_budget(
+        self, tmp_path, monkeypatch,
+    ):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+
+        verdict = await run_probe(token='tok', config_dir=_config_dir(tmp_path))
+
+        assert verdict.finding is ProbeFinding.SERVED
+        (run,) = fake.runs()
+        assert run.argv == [
+            '--print', '--output-format', 'json', '--model', 'haiku', '--max-turns', '1',
+            '--max-budget-usd', '0.01', '--permission-mode', 'bypassPermissions',
+            '--', 'Say ok',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_child_gets_the_token_and_config_dir_and_no_api_key(
+        self, tmp_path, monkeypatch,
+    ):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret-key')
+        config_dir = _config_dir(tmp_path)
+
+        await run_probe(token='tok', config_dir=config_dir)
+
+        (run,) = fake.runs()
+        assert run.token == 'tok'
+        assert run.config_dir == str(config_dir)
+        assert run.api_key_present is False
+
+    # --- the gate's probe: its token, its own config dir ---
+
+    @pytest.mark.asyncio
+    async def test_the_gate_probes_with_the_accounts_token_in_a_bare_config_dir(
+        self, tmp_path, monkeypatch,
+    ):
+        """The resume loop's probe carries the account's token and a config dir
+        of its own, which exists and holds no ``.credentials.json``."""
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            cap_until_now(gate)
+            await store.wait_for('resumed')
+
+            (run,) = fake.runs()
+            assert run.token == token_for('a')
+            assert run.config_dir is not None
+            assert run.config_dir_existed is True
+            assert run.credentials_file_existed is False
+        finally:
+            await gate.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_a_removed_probe_config_dir_is_back_before_the_next_spawn(
+        self, tmp_path, monkeypatch,
+    ):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch)
+
+        def remove_the_dir_before_the_second_probe(index: int) -> None:
+            if index == 1:
+                (first,) = fake.runs()
+                assert first.config_dir is not None
+                shutil.rmtree(first.config_dir)
+
+        recorder = SleepRecorder(returns=2, on_sleep=remove_the_dir_before_the_second_probe)
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        gate = make_gate(['a'], wait_for_reset=True)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await recorder.wait_parked()
+
+            first, second = fake.runs()
+            assert second.config_dir == first.config_dir
+            assert second.config_dir_existed is True
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
-# task 2129 (W4-beta) step-3: _run_probe's cap detection must route through
+# task 2129 (W4-beta) step-3: the probe's cap detection must route through
 # classify_invocation(strict_confirm=False) — the DD-2 probe regime — so
 # CliLocalError precedence (reify-3604) applies here too, not just at
 # detect_cap_hit/cli_invoke.
@@ -843,9 +626,9 @@ class TestRunProbe:
 
 @pytest.mark.asyncio
 class TestRunProbeSpawnFault:
-    """_run_probe must distinguish "could not spawn" from "ran, still capped".
+    """run_probe must distinguish "could not spawn" from "ran, still capped".
 
-    Task 4512. Both used to be ``return False``, which made a permanent host
+    Task 4512. Both used to be a ``False`` verdict, which made a permanent host
     fault (unresolvable ``claude`` binary) indistinguishable from a usage cap
     all the way up the stack. The spawn fault now raises ``ProbeSpawnError``.
 
@@ -860,36 +643,42 @@ class TestRunProbeSpawnFault:
     ever see the spawn; these tests pin that boundary from both sides.
     """
 
-    async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        return gate, acct
-
     # --- RAISES: every OSError from the spawn is an infrastructure fault ---
 
-    async def test_missing_binary_raises_probe_spawn_error(self, caplog):
-        """The observed incident: `claude` is not on PATH."""
-        gate, acct = await self._make_probing_gate()
+    async def test_missing_binary_raises_probe_spawn_error(self, tmp_path):
+        """The observed incident: the binary cannot be found."""
         cause = FileNotFoundError(2, 'No such file or directory', 'claude')
 
         with (
-            caplog.at_level(logging.ERROR, logger='shared.usage_gate'),
             patch('asyncio.create_subprocess_exec', side_effect=cause),
             pytest.raises(ProbeSpawnError) as excinfo,
         ):
-            await gate._run_probe(acct)
+            await run_probe(token='tok', config_dir=tmp_path)
 
-        assert excinfo.value.binary == 'claude'
+        assert excinfo.value.binary == probe_argv()[0]
         assert isinstance(excinfo.value.cause, FileNotFoundError)
 
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors, (
-            'a spawn fault must be logged at ERROR, not the WARNING an '
-            'ordinary probe failure gets — it is an operator action item'
-        )
-        rendered = ' '.join(r.getMessage() for r in errors)
-        assert acct.name in rendered, rendered
+    async def test_the_gate_logs_a_spawn_fault_at_error_naming_binary_and_cause(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """A spawn fault is logged at ERROR, not the WARNING an ordinary probe
+        failure gets — it is an operator action item."""
+        binary = break_probe_cli(tmp_path, monkeypatch)
+        recorder = SleepRecorder(returns=1)
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        gate = make_gate(['a'], wait_for_reset=True)
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await recorder.wait_parked()
+        finally:
+            await gate.shutdown()
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors, 'a spawn fault must be logged at ERROR'
+        rendered = ' '.join(errors)
+        assert 'Account a' in rendered, rendered
+        assert binary in rendered, rendered
         assert 'No such file or directory' in rendered, rendered
 
     @pytest.mark.parametrize(
@@ -900,7 +689,7 @@ class TestRunProbeSpawnFault:
         ],
         ids=['permission-denied', 'not-a-directory'],
     )
-    async def test_every_oserror_at_spawn_is_a_spawn_fault(self, cause):
+    async def test_every_oserror_at_spawn_is_a_spawn_fault(self, cause, tmp_path):
         """Not just ENOENT.
 
         A non-executable binary (chmod loss) and a broken self-update symlink
@@ -909,29 +698,26 @@ class TestRunProbeSpawnFault:
         about the account's capacity. Enumerating errnos would leave the next
         variant silently classified as a cap.
         """
-        gate, acct = await self._make_probing_gate()
-
         with (
             patch('asyncio.create_subprocess_exec', side_effect=cause),
             pytest.raises(ProbeSpawnError) as excinfo,
         ):
-            await gate._run_probe(acct)
+            await run_probe(token='tok', config_dir=tmp_path)
 
         assert excinfo.value.cause is cause
-        assert excinfo.value.binary == 'claude'
+        assert excinfo.value.binary == probe_argv()[0]
 
-    # --- DOES NOT RAISE: the probe ran, so its bool verdict stands ---
+    # --- DOES NOT RAISE: the probe ran, so its verdict stands ---
 
     @pytest.mark.filterwarnings('error::pytest.PytestUnraisableExceptionWarning')
-    async def test_timeout_is_not_a_spawn_fault(self):
-        """THE ORDERING TRAP. A 30s probe timeout still returns False.
+    async def test_timeout_is_not_a_spawn_fault(self, tmp_path):
+        """THE ORDERING TRAP. A 30s probe timeout is still NOT_SERVED.
 
         `TimeoutError` IS an `OSError` subclass, so this is the single test
         that distinguishes the split-try fix from the tempting one-line
         `except OSError` added to the combined try. If it ever goes red with a
         ProbeSpawnError, the OSError arm has drifted onto the read.
         """
-        gate, acct = await self._make_probing_gate()
         proc = _make_mock_proc(returncode=0, stdout=b'ok')
 
         async def fake_wait_for(coro, *args, **kwargs):
@@ -940,14 +726,15 @@ class TestRunProbeSpawnFault:
 
         with (
             patch('asyncio.create_subprocess_exec', return_value=proc),
-            patch('shared.usage_gate.asyncio.wait_for', side_effect=fake_wait_for),
+            patch('shared.account_probe.asyncio.wait_for', side_effect=fake_wait_for),
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token='tok', config_dir=tmp_path)
 
-        assert result is False
+        assert verdict.finding is ProbeFinding.NOT_SERVED
+        assert verdict.reason == 'probe timed out'
 
-    async def test_broken_pipe_during_read_is_not_a_spawn_fault(self):
-        """A mid-read BrokenPipeError (also an OSError) still returns False.
+    async def test_broken_pipe_during_read_is_not_a_spawn_fault(self, tmp_path):
+        """A mid-read BrokenPipeError (also an OSError) is still NOT_SERVED.
 
         The spawn SUCCEEDED here, so the probe ran; whatever broke afterwards
         is not evidence that the host cannot start `claude`. Latching the
@@ -957,10 +744,9 @@ class TestRunProbeSpawnFault:
         The verdict is only half of it: the spawn succeeded, so a live
         `claude` is sitting in its own session (`start_new_session=True`) and
         the generic read-side handler must reap it exactly as the timeout and
-        cancellation handlers do. Asserting only `result is False` would
-        bless a leaked process group (task 4512 review).
+        cancellation handlers do. Asserting only the verdict would bless a
+        leaked process group (task 4512 review).
         """
-        gate, acct = await self._make_probing_gate()
         proc = MagicMock()
         proc.returncode = None  # still running: the read failed, not the child
         proc.pid = 4512
@@ -975,9 +761,9 @@ class TestRunProbeSpawnFault:
                 new_callable=AsyncMock,
             ) as mock_terminate,
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token='tok', config_dir=tmp_path)
 
-        assert result is False
+        assert verdict.finding is ProbeFinding.NOT_SERVED
         mock_terminate.assert_awaited_once()
         call = mock_terminate.await_args
         assert call is not None
@@ -985,34 +771,30 @@ class TestRunProbeSpawnFault:
         assert call.args[1] == proc.pid, 'the pgid captured at spawn, not a re-read one'
         assert call.kwargs == {'grace_secs': 5.0}
 
-    async def test_non_oserror_at_spawn_is_not_a_spawn_fault(self):
-        """A RuntimeError from the spawn still returns False.
+    async def test_non_oserror_at_spawn_is_not_a_spawn_fault(self, tmp_path):
+        """A RuntimeError from the spawn is still NOT_SERVED.
 
         The reclassification is scoped to OSError specifically. A caller-side
         bug or a mocking accident must not masquerade as a host fault and
         latch the gate unhealthy.
         """
-        gate, acct = await self._make_probing_gate()
-
         with patch(
             'asyncio.create_subprocess_exec',
             side_effect=RuntimeError('not an OSError'),
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token='tok', config_dir=tmp_path)
 
-        assert result is False
+        assert verdict.finding is ProbeFinding.NOT_SERVED
 
-    async def test_cancelled_error_still_propagates(self):
-        """CancelledError must keep propagating past the new OSError arm.
+    async def test_cancelled_error_still_propagates(self, tmp_path):
+        """CancelledError must keep propagating past the OSError arm.
 
         `asyncio.CancelledError` derives from BaseException, so it cannot be
-        caught by `except OSError` — but the spawn's new arm sits ahead of
-        every existing handler, so the shutdown-drain contract
-        (`UsageGate.shutdown()` waits on this task) is re-pinned here rather
-        than assumed.
+        caught by `except OSError` — but the spawn's arm sits ahead of
+        every other handler, so the shutdown-drain contract
+        (`UsageGate.shutdown()` waits on the probe's task) is re-pinned here
+        rather than assumed.
         """
-        gate, acct = await self._make_probing_gate()
-
         async def cancel_exec(*args, **kwargs):
             raise asyncio.CancelledError()
 
@@ -1020,7 +802,7 @@ class TestRunProbeSpawnFault:
             patch('asyncio.create_subprocess_exec', side_effect=cancel_exec),
             pytest.raises(asyncio.CancelledError),
         ):
-            await gate._run_probe(acct)
+            await run_probe(token='tok', config_dir=tmp_path)
 
 
 async def _drive_loop(
@@ -1960,30 +1742,47 @@ class TestProbeLoopSpawnFault:
 
 @pytest.mark.asyncio
 class TestRunProbeClassifyInvocationConsistency:
-    """_run_probe's verdicts must agree with classify_invocation(strict_confirm=False).
+    """The probe's verdicts must agree with classify_invocation(strict_confirm=False).
 
     ``test_non_cap_marker_is_not_misread_as_still_capped`` pins CliLocalError
     precedence (reify-3604): a message containing both a cap-like prefix and a
     local-CLI-error marker is not read as "still capped". Since task 5944 such
-    a probe is also not SERVED, so both readings return False; the one place
-    they still differ is the AUTH_FAILED -> CAPPED demotion, which a "still
-    capped" reading would take and a CliLocalError reading must not. The other
-    test pins the prefix-only (no confirm keyword) behavior against the
-    classifier as a regression guard. A third pins AuthFailed precedence: a
-    401/403 result whose body carries a cap prefix is an auth failure, so an
-    AUTH_FAILED account is not demoted to CAPPED.
+    a probe is also not SERVED; the one place the two readings still differ
+    is the AUTH_FAILED -> CAPPED demotion, which a "still capped" reading
+    would take and a CliLocalError reading must not. Another test pins the
+    prefix-only (no confirm keyword) behavior against the classifier as a
+    regression guard. A third pins AuthFailed precedence: a 401/403 result
+    whose body carries a cap prefix is an auth failure, so an AUTH_FAILED
+    account is not demoted to CAPPED.
+
+    The demotion cases drive the gate's own auth re-probe loop: the account is
+    AUTH_FAILED with a 1 s re-probe interval and wait_for_reset=True, so a
+    demotion would start the resume loop and its first wait would be the
+    300 s backoff, while no demotion means the auth loop's next 1 s wait.
     """
 
-    async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        return gate, acct
+    async def _auth_reprobe_waits(self, tmp_path, monkeypatch, answer: str):
+        """Run one auth re-probe of AUTH_FAILED account 'a' answered *answer*.
+
+        Returns the recorded waits (the auth loop's first, then whichever
+        loop waits next) and the account's snapshot.
+        """
+        isolate_dotenv(monkeypatch)
+        install_probe_cli(tmp_path, monkeypatch, [answer])
+        recorder = SleepRecorder(returns=1)
+        monkeypatch.setattr(asyncio, 'sleep', recorder)
+        gate = make_gate(['a'], wait_for_reset=True, auth_reprobe_secs=1)
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+            await recorder.wait_parked()
+            snap = account(gate, 'a')
+        finally:
+            await gate.shutdown()
+        return recorder.slept, snap
 
     async def test_prefix_only_without_confirm_keyword_agrees_with_classifier(self):
         """DD-2: the probe regime (strict_confirm=False) accepts a bare prefix
-        with no CAP_CONFIRM_KEYWORDS keyword — still "capped", still False."""
-        gate, acct = await self._make_probing_gate()
+        with no CAP_CONFIRM_KEYWORDS keyword — still "capped", not served."""
         prefix = CAP_HIT_PREFIXES[0]  # e.g. "You've hit your"
         text = f'{prefix} quota'  # deliberately no confirm keyword
         outcome = classify_invocation(
@@ -1991,19 +1790,12 @@ class TestRunProbeClassifyInvocationConsistency:
         )
         assert isinstance(outcome, (CapHit, NearCap))
 
-        proc = _make_mock_proc(
-            returncode=0, stdout=_served_stdout(), stderr=text.encode(),
-        )
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-        assert result is False
+        verdict = _verdict(0, stdout=_served_stdout(), stderr=text)
+        assert verdict.finding is ProbeFinding.CAPPED
 
-    async def test_non_cap_marker_is_not_misread_as_still_capped(self):
-        """reify-3604 applied to _run_probe: a local CLI/usage error occurring
+    async def test_non_cap_marker_is_not_misread_as_still_capped(self, tmp_path, monkeypatch):
+        """reify-3604 applied to the probe: a local CLI/usage error occurring
         alongside cap-like text must not be treated as "still capped"."""
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         text = (
             f'{CAP_HIT_PREFIXES[0]} usage limit. Your plan resets in 3h. '
             'permission denied: /tmp/x'
@@ -2012,18 +1804,22 @@ class TestRunProbeClassifyInvocationConsistency:
             AgentResult(success=False, output=text), strict_confirm=False,
         )
         assert isinstance(outcome, CliLocalError)
+        assert _verdict(0, stdout=text).finding is ProbeFinding.NOT_SERVED, (
+            'a local CLI error is not evidence of a served call'
+        )
 
-        proc = _make_mock_proc(returncode=0, stderr=text.encode())
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-        assert result is False, 'a local CLI error is not evidence of a served call'
-        assert acct.phase == AccountPhase.AUTH_FAILED, (
-            '_run_probe must not misread a local CLI error co-occurring with '
+        slept, snap = await self._auth_reprobe_waits(tmp_path, monkeypatch, text)
+
+        assert snap.phase is AccountPhase.AUTH_FAILED, (
+            'the probe must not misread a local CLI error co-occurring with '
             'cap-like text as "still capped" and demote AUTH_FAILED -> CAPPED '
             '(CliLocalError precedence, reify-3604)'
         )
+        assert slept == [1, 1]
 
-    async def test_auth_failure_status_outranks_cap_text_like_the_classifier(self):
+    async def test_auth_failure_status_outranks_cap_text_like_the_classifier(
+        self, tmp_path, monkeypatch,
+    ):
         stdout = json.dumps({
             'type': 'result',
             'subtype': 'success',
@@ -2037,14 +1833,20 @@ class TestRunProbeClassifyInvocationConsistency:
         )
         assert isinstance(outcome, AuthFailed)
 
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        proc = _make_mock_proc(returncode=1, stdout=stdout.encode())
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-        assert result is False
-        assert acct.phase == AccountPhase.AUTH_FAILED
+        slept, snap = await self._auth_reprobe_waits(tmp_path, monkeypatch, stdout)
+
+        assert snap.phase is AccountPhase.AUTH_FAILED
+        assert slept == [1, 1]
+
+    async def test_cap_text_does_demote_auth_failed(self, tmp_path, monkeypatch):
+        """Positive control for the two above: a real cap banner on the re-probe
+        demotes the account, so the next wait is the resume loop's backoff."""
+        slept, snap = await self._auth_reprobe_waits(
+            tmp_path, monkeypatch, cap_result("You're out of extra usage · resets in 2h"),
+        )
+
+        assert snap.phase is AccountPhase.CAPPED
+        assert slept == [1, 300]
 
 
 # ---------------------------------------------------------------------------
@@ -2053,7 +1855,6 @@ class TestRunProbeClassifyInvocationConsistency:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('probe_cli')
 class TestProbeEdgeCases:
     """The resume loop when the cap changes under it: a reset moved during the
     wait, and a reset reached while the probe runs."""

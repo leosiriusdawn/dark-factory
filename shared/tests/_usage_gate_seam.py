@@ -268,6 +268,7 @@ class ProbeRun:
     token: str | None
     config_dir: str | None
     config_dir_existed: bool
+    credentials_file_existed: bool
     api_key_present: bool
 
 
@@ -283,6 +284,9 @@ with open({runs_log!r}, 'a') as log:
         'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'),
         'config_dir': config_dir,
         'config_dir_existed': bool(config_dir) and os.path.isdir(config_dir),
+        'credentials_file_existed': bool(config_dir) and os.path.exists(
+            os.path.join(config_dir, '.credentials.json')
+        ),
         'api_key_present': 'ANTHROPIC_API_KEY' in os.environ,
     }}) + '\\n')
 os.execv({answerer!r}, [{answerer!r}, *sys.argv[1:]])
@@ -313,8 +317,8 @@ def install_env_recording_probe_cli(
     """Pin ``CLAUDE_BINARY`` at a fake that records each run's env, then answers *responses*.
 
     Each run appends its argv, ``CLAUDE_CODE_OAUTH_TOKEN``,
-    ``CLAUDE_CONFIG_DIR``, whether that directory existed and whether
-    ``ANTHROPIC_API_KEY`` was set, then hands over to an
+    ``CLAUDE_CONFIG_DIR``, whether that directory and a ``.credentials.json``
+    in it existed, and whether ``ANTHROPIC_API_KEY`` was set, then hands over to an
     :func:`install_fake_claude_cli` fake answering *responses* in order.
     """
     root = _probe_cli_root(tmp_path)
