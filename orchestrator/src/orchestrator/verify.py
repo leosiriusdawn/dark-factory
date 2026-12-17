@@ -3580,9 +3580,12 @@ def _build_summary_payload(
 
     ``resources`` (task 6355) is the command's C4 record, which the budget
     census reads. ``None`` there means the leg was segmented (each executed
-    segment carries its own record), or the run was hand-built by the remote
-    path, which carries no record until PRD leaf 5 brings it back; ``.get``
-    serves those hand-built runs.
+    segment carries its own record), or the run is a remote synthetic stream
+    entry (``verify_runner.py::RemoteRunner._archive_failure_streams``). Such
+    an entry stands for every command of its leg, so it carries the leg's
+    records as the list ``leg_resources`` instead (task 10459): None when the
+    remote result carried no records. ``leg_resources`` is None on every
+    other entry. ``.get`` serves both keys on runs that lack them.
 
     A NEGATIVE rc is not a quiet outcome — it is asyncio reporting that the
     process was terminated by signal ``-rc`` and never got to exit at all, so
@@ -3623,6 +3626,7 @@ def _build_summary_payload(
                 'slot_wait_secs': r.get('slot_wait_secs'),
                 'carried_over': r.get('carried_over'),
                 'resources': r.get('resources'),
+                'leg_resources': r.get('leg_resources'),
             }
             for r in active_runs
         ],

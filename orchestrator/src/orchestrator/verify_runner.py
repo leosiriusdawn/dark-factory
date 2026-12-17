@@ -67,7 +67,7 @@ from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.build_cache_facts import build_cache_from_wire
 from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
-from orchestrator.command_resources_event import LOCAL_RUNNER
+from orchestrator.command_resources_event import LOCAL_RUNNER, emit_command_resources
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -1636,6 +1636,16 @@ def _no_verdict_record_payload(
     }
 
 
+def _command_resources_payload(result: VerifyResult) -> list[dict[str, object]] | None:
+    """*result*'s C4 records as a pass summary copies them; None when the runner reported none.
+
+    The same records ``RemoteRunner._dispatch`` stores as events (task 10459).
+    """
+    if result.command_resources is None:
+        return None
+    return [record.to_dict() for record in result.command_resources]
+
+
 def _merge_pass_summary_payload(
     runner_name: str,
     spec: MergeVerifySpec,
@@ -1644,13 +1654,15 @@ def _merge_pass_summary_payload(
     duration_ms: int,
 ) -> dict[str, Any]:
     """A remote merge GREEN's audit record: SCOPE (read from the spec, the single
-    source of truth after task 2822 fix a — not the host config), RESULT and TIMING."""
+    source of truth after task 2822 fix a — not the host config), RESULT, TIMING and
+    each command's C4 record."""
     return {
         'merge_sha': merge_sha,
         'runner': runner_name,
         'passed': result.passed,
         'category': result.category,
         'duration_ms': duration_ms,
+        'command_resources': _command_resources_payload(result),
         'scope': {
             'task_files': list(spec.task_files) if spec.task_files is not None else None,
             'merge_verify_workspace': spec.merge_verify_workspace,
@@ -1665,7 +1677,7 @@ def _task_pass_summary_payload(
     result: VerifyResult,
     duration_ms: int,
 ) -> dict[str, Any]:
-    """A remote task GREEN's audit record: identity, RESULT, TIMING and the spec's SCOPE."""
+    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE."""
     return {
         'tip_sha': spec.tip_sha,
         'task_id': spec.task_id,
@@ -1674,6 +1686,7 @@ def _task_pass_summary_payload(
         'passed': result.passed,
         'category': result.category,
         'duration_ms': duration_ms,
+        'command_resources': _command_resources_payload(result),
         'scope': {
             'task_files': list(spec.task_files),
             'force_workspace': spec.force_workspace,
@@ -2437,7 +2450,9 @@ class RemoteRunner:
         timings tables to *archive* (when given), before the callers stamp
         their pass-summary or no-verdict record.  It then records its per-test
         outcomes under *outcome_run* (when given) and is returned carrying that
-        run's key and never its outcomes (:meth:`_recorded`).
+        run's key and never its outcomes (:meth:`_recorded`).  Each command it
+        ran, a no-verdict's included, is then recorded as one
+        ``verify_command_resources`` event to *event_store* (task 10459).
 
         Otherwise raises RunnerUnavailable, whose ``kind`` says why, whenever
         the host produced no usable verdict — a parseable no-verdict result
@@ -2460,6 +2475,11 @@ class RemoteRunner:
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 outcome = await self._recorded(outcome, outcome_run)
+                emit_command_resources(
+                    event_store, outcome.result.command_resources or (),
+                    runner=self.name, task_id=task_id,
+                    merge_sha=sha if subcommand == 'verify-merge' else None, request_id=request_id,
+                )
                 if verify.is_no_verdict_summary(outcome.result.summary):
                     if self._cancelled_by_this_dispatcher(request_id):
                         raise VerifyCancelledByDispatcher(
@@ -2793,6 +2813,9 @@ class RemoteRunner:
         The load-bearing distinguishability fields — ``timed_out``, ``category``,
         ``cause_hint`` — are threaded from the real VerifyResult so summary.json can
         distinguish infra_timeout from test_failure without re-running (task 1921 goal).
+        ``leg_resources`` lists the C4 record of each command of that leg (task 10459),
+        or is None when the result carries no records: a stream stands for every
+        command of its leg, never for one.
 
         Returns the written paths; ``[]`` when all three streams are empty (no
         orphan summary.json emitted).
@@ -2802,6 +2825,7 @@ class RemoteRunner:
         archive_verify_logs already swallows OSError internally; this outer
         guard additionally swallows non-OSError failures as a backstop (task 1921 step-4).
         """
+        records = result.command_resources
         try:
             runs = [
                 {
@@ -2812,6 +2836,9 @@ class RemoteRunner:
                     'timed_out': result.timed_out,
                     'started_at': '',
                     'duration_secs': 0.0,
+                    'leg_resources': (
+                        None if records is None else [r.to_dict() for r in records if r.leg == label]
+                    ),
                 }
                 for label, output in (
                     ('test', result.test_output),

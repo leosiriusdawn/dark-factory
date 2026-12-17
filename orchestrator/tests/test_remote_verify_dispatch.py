@@ -55,6 +55,7 @@ from orchestrator.verify import (
     WORKER_DEATH_SUMMARY_MARKER,
     VerifyResult,
 )
+from orchestrator.verify_command_resources import Capture, CommandResources
 from orchestrator.verify_runner import (
     REMOTE_VERIFY_PROCESS_PATTERN,
     ConcurrentDispatchError,
@@ -69,7 +70,6 @@ from orchestrator.verify_runner import (
     result_from_json,
     result_to_json,
 )
-from orchestrator.verify_command_resources import Capture, CommandResources
 from orchestrator.verify_spec_shared import VerifyCommand
 
 pytestmark = pytest.mark.medium
