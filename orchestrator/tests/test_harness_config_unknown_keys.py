@@ -262,9 +262,11 @@ async def test_reload_config_files_and_self_heals_l2(tmp_path: Path, monkeypatch
 # =============================================================================
 
 
-# The measured reify shape: reify-owned knobs living in the SAME yaml blocks as
-# real OrchestratorConfig fields (cpu_governance.enabled,
-# starvation_watchdog.skip_threshold).
+# Modelled on reify's measured mixed-consumer shape (cpu_governance): reify-owned
+# knobs living in the SAME yaml blocks as real OrchestratorConfig fields
+# (cpu_governance.enabled). starvation_watchdog.reify_knob is a synthetic
+# sibling of a real field (starvation_watchdog.skip_threshold); reify has no
+# such key.
 _REIFY_HATCHED = {
     'cpu_governance': {
         'enabled': True,

@@ -409,12 +409,14 @@ def test_reserved_prefix_applies_at_nested_depth(tmp_path):
     assert 'git.remote' not in {ik.path for ik in census.ignored}
 
 
-# --- (b) operator allowlist (the real reify shape) ----------------------------
+# --- (b) operator allowlist (modelled on reify's shape) -----------------------
 
 
 def _reify_shape(extra: dict | None = None) -> dict:
-    """The measured reify mixed-consumer shape: reify-owned knobs living in the
-    SAME yaml blocks as real OrchestratorConfig fields."""
+    """Modelled on reify's measured mixed-consumer shape (cpu_governance):
+    reify-owned knobs living in the SAME yaml blocks as real OrchestratorConfig
+    fields. ``starvation_watchdog.reify_knob`` is a synthetic sibling of a real
+    field; reify has no such key."""
     data = {
         'config_key_census': {'ignore': ['cpu_governance.*', 'starvation_watchdog.reify_knob']},
         'cpu_governance': {
@@ -424,7 +426,7 @@ def _reify_shape(extra: dict | None = None) -> dict:
         },
         'starvation_watchdog': {
             'skip_threshold': 3,   # real StarvationWatchdogConfig field
-            'reify_knob': True,    # reify-owned
+            'reify_knob': True,    # synthetic, stands in for a reify-owned knob
         },
     }
     if extra:
