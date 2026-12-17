@@ -33,7 +33,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'claim_policy_class': 1500,
         'claim_warm_worktree': 1500,
         'clear_verify_host_quarantine': 750,
-        'declare_pin': 4750,
+        'declare_pin': 3500,
         'ensure_main_fix_task': 500,
         'escalate_blocker': 3000,
         'escalate_info': 2250,
