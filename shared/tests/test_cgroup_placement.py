@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
-from typing import Any, cast
+from types import MappingProxyType
 
 import pytest
 
@@ -64,20 +64,22 @@ def _child(tmp_path: Path, files: dict[str, str] | None = None) -> Path:
     return directory
 
 
+_BASE = AttemptResources(
+    cgroup_capture=CgroupCapture.EXIT,
+    cgroup_capture_reason='read after exit',
+    cpu_usec=1,
+    memory_peak_bytes=2,
+    swap_peak_bytes=3,
+    cpu_stall_some_usec=4,
+    memory_stall_some_usec=5,
+    memory_stall_full_usec=6,
+    io_stall_some_usec=7,
+)
+
+
 def _measured(**overrides: object) -> AttemptResources:
-    fields: dict[str, object] = {
-        'cgroup_capture': CgroupCapture.EXIT,
-        'cgroup_capture_reason': 'read after exit',
-        'cpu_usec': 1,
-        'memory_peak_bytes': 2,
-        'swap_peak_bytes': 3,
-        'cpu_stall_some_usec': 4,
-        'memory_stall_some_usec': 5,
-        'memory_stall_full_usec': 6,
-        'io_stall_some_usec': 7,
-    }
-    fields.update(overrides)
-    return AttemptResources(**cast(Any, fields))
+    # dataclasses.replace re-runs __post_init__, so every invariant is checked.
+    return dataclasses.replace(_BASE, **overrides)
 
 
 class TestCgroupCapture:
@@ -119,14 +121,8 @@ class TestAttemptResourcesInvariants:
 
     @pytest.mark.parametrize('field', _MEASUREMENTS)
     def test_an_unavailable_record_carries_no_measurement(self, field):
-        fields: dict[str, Any] = {name: None for name in _MEASUREMENTS}
-        fields[field] = 9
         with pytest.raises(ValueError, match=field):
-            AttemptResources(
-                cgroup_capture=CgroupCapture.UNAVAILABLE,
-                cgroup_capture_reason='no child',
-                **fields,
-            )
+            dataclasses.replace(AttemptResources.unavailable('no child'), **{field: 9})
 
     @pytest.mark.parametrize('capture', [CgroupCapture.EXIT, CgroupCapture.LINGERING])
     @pytest.mark.parametrize('cpu_usec', [0, None])
@@ -137,7 +133,7 @@ class TestAttemptResourcesInvariants:
     def test_the_record_is_frozen(self):
         record = _measured()
         with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, record).cpu_usec = 5
+            AttemptResources.__setattr__(record, 'cpu_usec', 5)
 
     def test_unavailable_builds_the_measurement_free_record(self):
         record = AttemptResources.unavailable('before_spawn raised OSError')
@@ -228,15 +224,16 @@ class TestSpawnPlacement:
         assert dict(SpawnPlacement(cgroup_dir=tmp_path).env) == {}
 
     def test_env_is_read_only(self, tmp_path):
-        placed = SpawnPlacement(cgroup_dir=tmp_path, env={'A': 'b'})
+        source = {'A': 'b'}
+        placed = SpawnPlacement(cgroup_dir=tmp_path, env=source)
+        source['A'] = 'c'
         assert placed.env['A'] == 'b'
-        with pytest.raises(TypeError):
-            cast(Any, placed.env)['A'] = 'c'
+        assert isinstance(placed.env, MappingProxyType)
 
     @pytest.mark.parametrize('env', [{1: 'b'}, {'A': 2}, {'A': None}])
     def test_env_refuses_non_str_keys_or_values(self, tmp_path, env):
         with pytest.raises(ValueError, match='env'):
-            SpawnPlacement(cgroup_dir=tmp_path, env=cast(Any, env))
+            SpawnPlacement(cgroup_dir=tmp_path, env=env)
 
 
 class TestResourceColumns:
@@ -265,4 +262,4 @@ class TestResourceColumns:
     @pytest.mark.parametrize('bad', ['exit', {'cgroup_capture': 'exit'}, 0])
     def test_a_non_record_raises_type_error(self, bad):
         with pytest.raises(TypeError):
-            resource_column_values(cast(Any, bad))
+            resource_column_values(bad)
