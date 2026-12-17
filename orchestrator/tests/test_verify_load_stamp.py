@@ -301,20 +301,21 @@ TESTS_SCRIPTS_TEST_COMMAND = (
 
 
 class TestXdistWorkers:
-    """``verify._xdist_workers(cmd, verify_env)`` — two facts, neither guessed.
+    """``verify._xdist_workers(cmd, env, invocation_dir=...)`` — four facts, none guessed.
 
-    D17 asks for "the xdist worker count actually in effect". Measured, the
-    dominant live case admits no single answer: the command above carries no
-    ``-n``, so the count comes from pyproject ``addopts``, which verify never
-    reads. Collapsing that to one integer would mean either guessing (report
-    the env value even when nothing says ``auto``) or fabricating (report a
-    default) — and a guessed worker count inside a measurement corpus is
-    indistinguishable from a measured one a month later, which is the exact
-    class of fabricated datum this deliverable exists to remove.
+    D17 asks for "the xdist worker count actually in effect". The dominant live
+    command carries no ``-n``, so argv alone cannot answer it: the count comes
+    from the governing pyproject ``addopts``. A guessed worker count inside a
+    measurement corpus is indistinguishable from a measured one a month later,
+    which is the class of fabricated datum this deliverable exists to remove.
 
-    So: two orthogonal, separately-sourced, independently-nullable facts. The
-    census derives the count where it is derivable and says "unknown" where it
-    is not.
+    So each key is separately sourced and independently nullable:
+    ``n_flag`` is the count argv applies, ``auto_num_workers`` is
+    ``PYTEST_XDIST_AUTO_NUM_WORKERS`` as the child sees it, and ``mode`` and
+    ``n_applied`` are what pytest resolves after merging the governing
+    ``addopts``, ``PYTEST_ADDOPTS`` and argv (``xdist_mode.py::resolve_xdist_mode``,
+    reading config under *invocation_dir*). ``mode`` and ``n_applied`` are null
+    wherever a source cannot be read or pytest would refuse the options.
     """
 
     @pytest.fixture(autouse=True)
@@ -492,7 +493,7 @@ class TestXdistWorkers:
         assert _XDIST_N_FLAGS <= _PYTEST_VALUE_FLAGS
 
     def test_the_live_command_carries_no_flag_and_says_so(self):
-        """The dominant case: addopts decides, and verify cannot see addopts."""
+        """The dominant case: addopts decides, which argv's ``n_flag`` cannot show."""
         from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers(LIVE_TEST_COMMAND, {})['n_flag'] is None
@@ -604,7 +605,7 @@ class TestXdistWorkers:
         )
 
     def test_the_two_facts_are_independent(self):
-        """Neither field is derived from the other — that is the whole point.
+        """Neither ``n_flag`` nor ``auto_num_workers`` is derived from the other — that is the whole point.
 
         The env value is reported even with no ``-n auto`` to consume it, and a
         literal ``-n`` is reported with no env value present. A reader that
@@ -638,6 +639,8 @@ class TestXdistWorkers:
         ``-n`` with no following token is the interesting one — the structured
         splitter falls back to bare-flag classification rather than indexing
         past the end, so there is no value to report and none is invented.
+        pytest refuses it as a usage error, so it records no mode either: a
+        ``'serial'`` there would describe a run that never happened.
         """
         from orchestrator.verify import _xdist_workers
 
@@ -645,6 +648,7 @@ class TestXdistWorkers:
 
         assert set(record) == {'n_flag', 'auto_num_workers', 'mode', 'n_applied'}
         assert record['n_flag'] is None
+        assert record['mode'] is None
         assert record['n_applied'] is None
 
     def test_the_record_is_json_native(self):

@@ -1880,8 +1880,11 @@ class TestEachSegmentRecordsItsOwnXdist:
     only xdist stamp was the check-level one, which reads ``None`` for an
     ``&&`` chain (the chain as a whole is not one invocation). So the flag
     every segment really ran with was recorded nowhere. Each segment dict now
-    carries ``xdist``, the same ``{n_flag, auto_num_workers}`` shape, read
-    off that segment's own rendered command.
+    carries ``xdist``, the same four keys as the check-level stamp
+    (``n_flag``, ``auto_num_workers``, ``mode``, ``n_applied``), read off that
+    segment's own rendered command. ``mode`` and ``n_applied`` come from the
+    merged ``addopts``, ``PYTEST_ADDOPTS`` and argv through
+    ``xdist_mode.py::resolve_xdist_mode`` (task 4609).
     """
 
     _CHAIN = (

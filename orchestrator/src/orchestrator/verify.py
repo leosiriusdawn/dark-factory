@@ -2933,14 +2933,18 @@ def _with_pytest_numprocesses_str(cmd: str | None, n: str) -> str | None:
 _XDIST_AUTO_WORKERS_ENV = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 
 
-def _effective_auto_num_workers(verify_env: 'Mapping[str, str] | None') -> str | None:
-    """``PYTEST_XDIST_AUTO_NUM_WORKERS`` as a leg's own subprocess sees it, raw.
+def _leg_child_env(verify_env: 'Mapping[str, str] | None') -> dict[str, str]:
+    """The env a leg's own subprocess is spawned with: *verify_env* over ``os.environ``.
 
-    Resolved through ``_target_subprocess_env``, so an ambient value counts.
+    Built by ``_target_subprocess_env``, the builder ``_run_cmd`` spawns with,
+    so an ambient value counts.
     """
-    return _target_subprocess_env(dict(verify_env) if verify_env else None).get(
-        _XDIST_AUTO_WORKERS_ENV,
-    )
+    return _target_subprocess_env(dict(verify_env) if verify_env else None)
+
+
+def _effective_auto_num_workers(child_env: 'Mapping[str, str]') -> str | None:
+    """``PYTEST_XDIST_AUTO_NUM_WORKERS`` in a leg's child env (``_leg_child_env``), raw."""
+    return child_env.get(_XDIST_AUTO_WORKERS_ENV)
 
 
 def _auto_worker_count(verify_env: 'Mapping[str, str] | None') -> str | None:
@@ -2949,7 +2953,7 @@ def _auto_worker_count(verify_env: 'Mapping[str, str] | None') -> str | None:
     An unset or non-numeric value is None: the leg then runs at whatever its
     own config names.
     """
-    return positive_worker_count(_effective_auto_num_workers(verify_env))
+    return positive_worker_count(_effective_auto_num_workers(_leg_child_env(verify_env)))
 
 
 def _with_ini_worker_override_str(
@@ -14404,10 +14408,11 @@ def _xdist_workers(
       pytest resolves after merging the governing ``addopts``,
       ``PYTEST_ADDOPTS`` and argv (``xdist_mode.py::resolve_xdist_mode``,
       reading config under *invocation_dir*). Both ``None`` wherever a source
-      cannot be read with certainty, never a fabricated ``'serial'``; so a
+      cannot be read with certainty or pytest would refuse the merged
+      options, never a fabricated ``'serial'``; so a
       null ``n_flag`` beside a non-null ``mode`` says the config decided.
 
-    Both env-derived facts read the child env from ``_target_subprocess_env``,
+    Both env-derived facts read one child env, ``_leg_child_env``, built by
     the builder ``_run_cmd`` spawns with: *env* is only the overlay, applied
     over ``os.environ``, so an AMBIENT value is in effect for the command.
 
@@ -14422,8 +14427,8 @@ def _xdist_workers(
     mode: str | None = None
     n_applied: str | None = None
     try:
-        child_env = _target_subprocess_env(dict(env) if env else None)
-        auto_num_workers = child_env.get(_XDIST_AUTO_WORKERS_ENV)
+        child_env = _leg_child_env(env)
+        auto_num_workers = _effective_auto_num_workers(child_env)
         parsed = parse_config_command(cmd)
         if parsed.tool is ToolKind.PYTEST and parsed.raw is None:
             n_flag = applied_worker_count(parsed.base_flags)

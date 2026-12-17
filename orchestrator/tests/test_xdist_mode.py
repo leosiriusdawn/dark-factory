@@ -141,6 +141,20 @@ class TestPytestAddopts:
 
         assert result == XdistResolution(XdistMode.DISTRIBUTED, '3')
 
+    def test_an_addopts_override_in_the_env_replaces_the_ini_addopts(self, tmp_path):
+        reader = _member(tmp_path, _SERIAL_ADDOPTS)
+
+        result = _resolve(_SHARED, reader, {'PYTEST_ADDOPTS': "-o 'addopts=-n 3'"})
+
+        assert result == XdistResolution(XdistMode.DISTRIBUTED, '3')
+
+    def test_an_argv_addopts_override_beats_one_in_the_env(self, tmp_path):
+        reader = _member(tmp_path, _SERIAL_ADDOPTS)
+
+        result = _resolve(f"{_SHARED} -o 'addopts='", reader, {'PYTEST_ADDOPTS': "-o 'addopts=-n 3'"})
+
+        assert result == _SERIAL
+
 
 class TestTheXdistPluginDisabled:
     def test_the_serial_recovery_form_runs_serial(self, tmp_path):
@@ -149,15 +163,27 @@ class TestTheXdistPluginDisabled:
 
         assert resolve_xdist_mode(recovery, reader, {}) == _SERIAL
 
-    def test_no_xdist_in_the_ini_addopts_runs_serial(self, tmp_path):
-        reader = _member(tmp_path, ('-p', 'no:xdist', '-n', '8'))
+    @pytest.mark.parametrize('spelling', ['-p no:xdist', '-pno:xdist'])
+    def test_disabling_it_on_argv_with_no_xdist_option_runs_serial(self, tmp_path, spelling):
+        assert _resolve(f'{_SHARED} {spelling}', _member(tmp_path, _SERIAL_ADDOPTS)) == _SERIAL
 
-        assert _resolve(_SHARED, reader) == _SERIAL
+    def test_no_xdist_in_the_ini_addopts_with_no_xdist_option_runs_serial(self, tmp_path):
+        assert _resolve(_SHARED, _member(tmp_path, ('-p', 'no:xdist', '-m', 'x'))) == _SERIAL
 
-    def test_no_xdist_in_pytest_addopts_runs_serial(self, tmp_path):
-        result = _resolve(_SHARED, _member(tmp_path, _LITERAL_ADDOPTS), {'PYTEST_ADDOPTS': '-p no:xdist'})
+    @pytest.mark.parametrize(('addopts', 'command', 'env'), [
+        (('-p', 'no:xdist', '-n', '8'), _SHARED, {}),
+        (_LITERAL_ADDOPTS, _SHARED, {'PYTEST_ADDOPTS': '-p no:xdist'}),
+        (_LITERAL_ADDOPTS, f'{_SHARED} -p no:xdist', {}),
+        (_LITERAL_ADDOPTS, f'{_SHARED} -pno:xdist', {}),
+    ], ids=['in-the-ini', 'in-pytest-addopts', 'on-argv', 'on-argv-attached'])
+    def test_disabling_it_beside_a_worker_count_is_refused(self, tmp_path, addopts, command, env):
+        """pytest exits 4, "unrecognized arguments: -n --dist" (measured, pytest 9.0.3, xdist 3.8.0).
 
-        assert result == _SERIAL
+        With the plugin unregistered nothing owns ``-n``, so the run is a usage
+        error, not a serial run. In every source the spelling is recognised:
+        were it not, the ini's ``-n 8`` would resolve to distributed.
+        """
+        assert _resolve(command, _member(tmp_path, addopts), env) is None
 
 
 class TestAnArgvAddoptsOverride:
@@ -222,3 +248,30 @@ class TestItRefusesToGuess:
         reader = _member(tmp_path, _SERIAL_ADDOPTS)
 
         assert _resolve(_SHARED, reader, {'PYTEST_ADDOPTS': "-m 'not large"}) is None
+
+    @pytest.mark.parametrize('flags', [
+        "--tx '2*popen' --dist load",
+        "--tx '2*popen' -d",
+        "--tx '2*popen'",
+        '--dist load',
+        '--dist=load',
+        '-d',
+    ])
+    def test_a_distribution_option_with_no_worker_count(self, tmp_path, flags):
+        """Without ``-n``, ``--tx`` and ``--dist`` decide by an xdist-version rule.
+
+        Measured on xdist 3.8.0: ``--tx 2*popen --dist load`` distributes over
+        two workers, and ``--dist load`` alone runs serial. Older releases
+        refused ``--dist`` without ``--tx`` as a usage error.
+        """
+        assert _resolve(f'{_SHARED} {flags}', _member(tmp_path, _SERIAL_ADDOPTS)) is None
+
+    def test_a_worker_count_settles_a_distribution_option(self, tmp_path):
+        result = _resolve(f"{_SHARED} --tx '2*popen' --dist load -n 0", _member(tmp_path, _SERIAL_ADDOPTS))
+
+        assert result == XdistResolution(XdistMode.SERIAL, '0')
+
+    @pytest.mark.parametrize('flags', ['-n', '--numprocesses', '--numprocesses=', '-n 2 --dist'])
+    def test_an_xdist_option_missing_its_value(self, tmp_path, flags):
+        """pytest exits 4: "argument -n/--numprocesses: expected one argument" (measured)."""
+        assert _resolve(f'{_SHARED} {flags}', _member(tmp_path, _SERIAL_ADDOPTS)) is None

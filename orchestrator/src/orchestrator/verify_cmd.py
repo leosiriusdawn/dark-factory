@@ -1955,10 +1955,10 @@ def _split_xdist_option(token: str) -> tuple[str, str | None] | None:
     """The xdist option *token* names and the value attached in it, or ``None``.
 
     THE one grammar of an xdist token's spellings, read by the structured
-    strip and the raw refusal screen (through ``_is_xdist_option``) and by the
-    worker-count decoder ``worker_count_values`` that ``verify.py``'s load
-    stamp reads through, so none of them can disagree about what a worker flag
-    looks like. The spellings:
+    strip and the raw refusal screen (through ``_is_xdist_option``) and by
+    ``xdist_option_values``, the walk under the worker-count decoder
+    ``worker_count_values`` and ``xdist_mode.py``, so none of them can disagree
+    about what a worker flag looks like. The spellings:
 
     - the bare form (``-n``/``-d``/``--dist``) -> ``(token, None)``: a value,
       if the option takes one, is the FOLLOWING token, which the parse has
@@ -2163,31 +2163,44 @@ def disables_xdist_plugin(cmd: VerifyCmd) -> bool:
     return 'no:xdist' in cmd.base_flags or 'no:xdist' in cmd.targets
 
 
-def worker_count_values(tokens: Sequence[str]) -> list[str]:
-    """Every xdist worker count argv *tokens* names, in argv order.
+def xdist_option_values(tokens: Sequence[str]) -> list[tuple[str, str | None]]:
+    """Every xdist option argv *tokens* names, with the value it takes, in argv order.
 
-    THE one decoder of the worker-count spellings: ``-n V``, ``-nV``,
-    ``-n=V``, ``--numprocesses V`` and ``--numprocesses=V`` (``_XDIST_N_FLAGS``).
-    argparse applies the LAST; read it through ``applied_worker_count``. The
-    walk pairs every ``_PYTEST_VALUE_FLAGS`` member with its value, as
-    ``_strip_xdist_options`` does, so the ``-n0`` in ``-k -n0`` is never read
-    as a count. An empty attached value (``--numprocesses=``) is a pytest usage
-    error, not a count.
+    The value is the adjacent token a bare value-taking option is bound to, or
+    the one an attached spelling carries (``_split_xdist_option``). It is
+    ``''`` for a value-taking option left without one, a trailing ``-n`` or an
+    empty ``--numprocesses=``, both of which pytest refuses as usage errors.
+    It is None for a boolean option such as ``-d``. The walk pairs every
+    ``_PYTEST_VALUE_FLAGS`` member with its value, as ``_strip_xdist_options``
+    does, so the ``-n0`` in ``-k -n0`` is never read as an option.
     """
-    values: list[str] = []
+    found: list[tuple[str, str | None]] = []
     i = 0
     while i < len(tokens):
         token = tokens[i]
         if token in _PYTEST_VALUE_FLAGS and i + 1 < len(tokens):
-            if token in _XDIST_N_FLAGS:
-                values.append(tokens[i + 1])
+            if token in _XDIST_OPTIONS:
+                found.append((token, tokens[i + 1]))
             i += 2
             continue
-        attached = _attached_worker_count(token)
-        if attached:
-            values.append(attached)
+        split = _split_xdist_option(token)
+        if split is not None:
+            option, value = split
+            found.append((option, '' if value is None and option in _XDIST_VALUE_OPTIONS else value))
         i += 1
-    return values
+    return found
+
+
+def worker_count_values(tokens: Sequence[str]) -> list[str]:
+    """Every xdist worker count argv *tokens* names, in argv order.
+
+    THE one decoder of the worker-count spellings: ``-n V``, ``-nV``,
+    ``-n=V``, ``--numprocesses V`` and ``--numprocesses=V`` (``_XDIST_N_FLAGS``),
+    read off ``xdist_option_values``. argparse applies the LAST; read it
+    through ``applied_worker_count``. An empty value (``--numprocesses=``, a
+    trailing ``-n``) is a pytest usage error, not a count.
+    """
+    return [value for option, value in xdist_option_values(tokens) if option in _XDIST_N_FLAGS and value]
 
 
 def applied_worker_count(tokens: Sequence[str]) -> str | None:
@@ -2201,14 +2214,6 @@ def positive_worker_count(value: str | None) -> str | None:
     if value is None or not value.isdecimal() or int(value) <= 0:
         return None
     return value
-
-
-def _attached_worker_count(token: str) -> str:
-    """The count a one-token spelling (``-nV``, ``-n=V``, ``--numprocesses=V``) attaches, else ``''``."""
-    match _split_xdist_option(token):
-        case (option, str(value)) if option in _XDIST_N_FLAGS:
-            return value
-    return ''
 
 
 def _pins_zero_workers(tokens: Sequence[str]) -> bool:
