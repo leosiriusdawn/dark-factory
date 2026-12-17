@@ -350,6 +350,7 @@ class TaskVerifyRedScene:
                 'status': 'done', 'commit': self.task_commit,
             }],
         })
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.artifacts = artifacts
 

@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -492,7 +492,7 @@ class TestRecoverCrashedTasks:
 
         await harness._recover_crashed_tasks()
 
-        harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
+        cast(MagicMock, harness.git_ops.cleanup_worktree).assert_not_called()
         assert wt.exists()
         assert '39' not in harness._recovered_plans
         assert '39' in harness._preserved_worktrees
@@ -508,7 +508,7 @@ class TestRecoverCrashedTasks:
 
         assert '40' not in harness._recovered_plans
         assert '40' not in harness._preserved_worktrees
-        harness.git_ops.cleanup_worktree.assert_called_once_with(wt, '40')  # type: ignore[attr-defined]
+        cast(MagicMock, harness.git_ops.cleanup_worktree).assert_called_once_with(wt, '40')
 
     async def test_recover_corrupt_plan_cleaned_up(self, harness: Harness):
         """Invalid JSON in plan.json -> cleaned up with warning."""
@@ -2734,7 +2734,7 @@ class TestRecordDrivenRecovery:
         assert '42' not in harness._recovered_plans
         assert '42' in harness._preserved_worktrees
         assert not lock_path.exists()
-        harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
+        cast(MagicMock, harness.git_ops.cleanup_worktree).assert_not_called()
 
 
 # ===========================================================================

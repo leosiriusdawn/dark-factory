@@ -26,8 +26,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec
 from _plan_model_helpers import read_model
-from shared.cli_invoke import AgentResult
-from shared.cli_result import CliSubtype
+from shared.cli_result import AgentResult, CliSubtype
 
 from orchestrator.artifacts import (
     PLAN_BASE_COMMIT_KEY,
@@ -192,12 +191,12 @@ def make_scene(tmp_path: Path, **workflow_kwargs: Any) -> Scene:
             action(artifacts)
         return result
 
-    wf._invoke = AsyncMock(side_effect=dispatch)  # type: ignore[method-assign]
-    wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
-    wf._reconcile_scope_locks = AsyncMock(  # type: ignore[method-assign]
+    wf._invoke = AsyncMock(side_effect=dispatch)
+    wf._mark_blocked = mark_blocked
+    wf._reconcile_scope_locks = AsyncMock(
         return_value=BlastRadiusResult(applied=True),
     )
-    wf._write_decisions_to_memory = AsyncMock()  # type: ignore[method-assign]
+    wf._write_decisions_to_memory = AsyncMock()
     return scene
 
 
@@ -342,7 +341,7 @@ class TestThePostReviewReplan:
             scene.artifacts, confirmed=True, session=_PRIOR_SESSION, base=_OLD_BASE, task_text_fp=_OLD_FP,
         )
         self.set_task_scope = AsyncMock(return_value=BlastRadiusResult(applied=True))
-        scene.wf._set_task_scope = self.set_task_scope  # type: ignore[method-assign]
+        scene.wf._set_task_scope = self.set_task_scope
 
     async def test_a_replan_cut_off_before_confirming_gets_one_completion_pass_then_stalls(self, scene: Scene):
         scene.script([add_step('step-3')], result=cut_off_at_max_turns)
