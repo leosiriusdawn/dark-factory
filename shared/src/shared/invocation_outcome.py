@@ -673,8 +673,8 @@ def classify_invocation(
     # test_probe_prefix_only_without_confirm_keyword_still_returns_false in
     # test_usage_gate_exhaustive.py for the historical rationale.
     has_confirm_keyword = any(kw in combined_lower for kw in CAP_CONFIRM_KEYWORDS)
-    usage_limit_field = result.api_error == USAGE_LIMIT_API_ERROR
-    if usage_limit_field or not strict_confirm or has_confirm_keyword:
+    has_usage_limit_field = result.api_error == USAGE_LIMIT_API_ERROR
+    if has_usage_limit_field or not strict_confirm or has_confirm_keyword:
         for prefix in CAP_HIT_PREFIXES:
             if prefix.lower() in combined_lower:
                 resets_at = _parse_resets_at(combined)
@@ -683,7 +683,7 @@ def classify_invocation(
 
         # Before the near-cap prefixes: the API said the limit was reached, so
         # a near-cap banner beside the field is still a cap.
-        if usage_limit_field:
+        if has_usage_limit_field:
             return CapHit(
                 resets_at=_parse_resets_at(combined),
                 reason=f'Cap detected: api_error {USAGE_LIMIT_API_ERROR}',
