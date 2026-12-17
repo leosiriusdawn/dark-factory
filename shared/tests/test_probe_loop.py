@@ -14,6 +14,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
+from shared.account_state import (
+    AccountPhase,
+    AccountState,
+    IllegalTransitionError,
+    ProbeSpawnError,
+)
 from shared.cli_invoke import AgentResult, parse_claude_cli_output, resolve_claude_binary
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
@@ -25,14 +31,7 @@ from shared.invocation_outcome import (
     NearCap,
     classify_invocation,
 )
-from shared.usage_gate import (
-    _SPAWN_FAULT_THRESHOLD,
-    AccountPhase,
-    AccountState,
-    IllegalTransitionError,
-    ProbeSpawnError,
-    UsageGate,
-)
+from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, UsageGate
 
 pytestmark = pytest.mark.medium
 

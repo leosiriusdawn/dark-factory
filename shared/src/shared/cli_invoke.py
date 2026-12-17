@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol
 
+from shared.account_state import ACCOUNT_POOL_BACKENDS, PoolFrozen, scope_for
 from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_result import (
@@ -54,6 +55,7 @@ from shared.secret_env import (
 )
 from shared.sysprompt_digest import sysprompt_sha
 from shared.transcript import SCHEMA_OUTPUT_TOOL, assistant_turn_count
+from shared.usage_gate import UsageGate
 from shared.vllm_bridge_route import bridge_upstream
 from shared.wait_ledger import SpanKind, waiting
 from shared.watchdog_bounds import (
@@ -76,7 +78,6 @@ if TYPE_CHECKING:
     from shared.account_reserve import WorkClassSource
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
-    from shared.usage_gate import PoolFrozen, UsageGate
     from shared.vllm_bridge import VllmBridge
 else:
     # Re-expose the runtime binding under the public name so callers (and test
@@ -136,16 +137,6 @@ logger = logging.getLogger(__name__)
 
 _CAP_HIT_COOLDOWN_SECS = 5.0
 _MAX_CAP_COOLDOWN_SECS = 300.0
-# The backends that spend the leased Claude OAuth token, so only their caps and
-# their auth rejections (401/403) are a Claude account's: claude via
-# CLAUDE_CODE_OAUTH_TOKEN, pi via ANTHROPIC_OAUTH_TOKEN
-# (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi). codex, gemini,
-# zcode and mimo bill their own credentials (the ChatGPT login, a Google
-# account, a Z.ai key, a MiMo key); a cap there is the backend's own window,
-# waited out without touching the account pool, and a 401/403 there is
-# returned terminally. The backend is necessary but not sufficient:
-# _spends_leased_account is the single attribution test.
-ACCOUNT_POOL_BACKENDS = frozenset({'claude', 'pi'})
 
 
 def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bool:
@@ -1070,14 +1061,10 @@ async def invoke_with_cap_retry(
             # (decision 7 "claude-backend scope only"): a non-claude backend
             # (codex/gemini) never touches the OAuth account pool's model-scoped
             # caps, satisfying B8 (account-level caps are scoped separately, by
-            # _spends_leased_account). Function-local because usage_gate imports
-            # cli_invoke at module top; ε (task 9804) hoists it once δ removes
-            # that import (shared/tests/test_cli_invoke_layering.py pins it).
+            # _spends_leased_account).
             # getattr(...,'_config',None) is None for a spec'd MagicMock gate and
             # scope_for(m, <no config>) is None, so every existing mock-based suite
             # derives scope None → byte-equivalent.
-            from shared.usage_gate import PoolFrozen, scope_for
-
             _cfg = getattr(usage_gate, '_config', None)
             scope = scope_for(model, _cfg) if (backend == 'claude' and _cfg is not None) else None
             spends_leased_account = _spends_leased_account(backend, invoke_kwargs)
