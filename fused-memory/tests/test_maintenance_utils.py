@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _fm_helpers import durable_queue_worker_tasks, seed_queue_store
 from _fm_polling import poll_until_stable
+from _served_queue import QueueServedAs, serve_queue_folder, served_queue
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.mem0_client import Mem0Backend
@@ -280,12 +281,17 @@ class TestMaintenanceService:
 # ---------------------------------------------------------------------------
 
 
-def _recording_service(calls: list[str], *, failing: str | None = None) -> AsyncMock:
+def _recording_service(
+    calls: list[str], *, failing: str | None = None, served: bool = True,
+) -> AsyncMock:
     """An AsyncMock service recording initialize / initialize_for_reads / close in *calls*.
 
     When *failing* names an opening method, that method records itself and raises.
+    Its ``durable_queue`` is one this process served, or, when *served* is False,
+    one no server has ever started.
     """
     service = AsyncMock()
+    service.durable_queue = served_queue() if served else QueueServedAs(None)
 
     def recorder(name: str):
         def record(*args, **kwargs):
@@ -406,6 +412,43 @@ class TestServiceOpen:
                 calls.append('body')
 
         assert calls == [opening, 'close']
+
+    @pytest.mark.asyncio
+    async def test_a_full_opening_over_an_unserved_queue_is_refused_and_closed(self, mock_config):
+        """PRD ζ row 18: a FULL opening over a queue folder no server has ever
+        started raises QueueNotServed naming that folder, before the body runs,
+        with the service already closed."""
+        from fused_memory.maintenance._utils import QueueNotServed, maintenance_service
+
+        calls: list[str] = []
+        service = _recording_service(calls, served=False)
+
+        with _service_class_patch(service), pytest.raises(QueueNotServed) as excinfo:
+            async with maintenance_service(config=mock_config):
+                pytest.fail('the body must not run')
+
+        assert calls == ['initialize', 'close']
+        folder = os.path.realpath(mock_config.queue.data_dir)
+        assert excinfo.value.data_dir == folder
+        assert folder in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('open_as', ['reads', 'none'])
+    async def test_reads_and_none_openings_over_an_unserved_queue_still_yield(
+        self, mock_config, open_as,
+    ):
+        """Only FULL refuses: a READS or NONE run queues no Graphiti leg."""
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+
+        calls: list[str] = []
+        service = _recording_service(calls, served=False)
+
+        with _service_class_patch(service):
+            async with maintenance_service(config=mock_config, open_as=ServiceOpen(open_as)):
+                calls.append('body')
+
+        assert 'body' in calls
+        service.close.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_a_given_config_is_used_untouched(self, mock_config, monkeypatch):
@@ -612,6 +655,9 @@ class TestEachOpeningOnARealService:
         in_flight rows nor drains anything, and runs no graph maintenance."""
         from fused_memory.maintenance._utils import maintenance_service
 
+        # Served BEFORE seeding: start() recovers in_flight rows, and a FULL
+        # opening requires a folder a server has served (PRD ζ).
+        await serve_queue_folder(mock_config.queue.data_dir)
         await seed_queue_store(mock_config.queue.data_dir, pending=2, in_flight=2)
 
         async with maintenance_service(config=mock_config) as (_, service):
@@ -622,6 +668,32 @@ class TestEachOpeningOnARealService:
             assert durable_queue_worker_tasks() == []
             graphiti.add_episode.assert_not_awaited()
             graphiti.run_startup_maintenance.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_full_over_a_folder_never_started_is_refused_before_yield_with_the_service_closed(
+        self, graphiti, mock_config,
+    ):
+        """PRD ζ row 18 on a real service: the folder was never started, so
+        nothing a FULL run queued there would ever be drained."""
+        from fused_memory.maintenance._utils import QueueNotServed, maintenance_service
+
+        with pytest.raises(QueueNotServed) as excinfo:
+            async with maintenance_service(config=mock_config):
+                pytest.fail('the body must not run')
+
+        assert excinfo.value.data_dir == os.path.realpath(mock_config.queue.data_dir)
+        graphiti.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_full_over_a_folder_started_once_yields(self, graphiti, mock_config):
+        """A folder a server has started yields; the factory itself still starts nothing."""
+        from fused_memory.maintenance._utils import maintenance_service
+
+        stamp = await serve_queue_folder(mock_config.queue.data_dir)
+
+        async with maintenance_service(config=mock_config) as (_, service):
+            assert await service.durable_queue.served() == stamp
+            assert durable_queue_worker_tasks() == []
 
     @pytest.mark.asyncio
     async def test_reads_opens_no_queue_store_and_cannot_start(self, graphiti, mock_config):

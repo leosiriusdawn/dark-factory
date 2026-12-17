@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _cli_boundary_assertions import closed_pipe_error_line
 from _fm_helpers import load_script_module
+from _served_queue import served_queue
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'repair_recon_citation.py'
 
@@ -283,6 +284,8 @@ def wiring(monkeypatch, tmp_path, stub_maintenance_backends):
     class FakeMemory:
         def __init__(self, config, **_collaborators):
             seen['memory_config'] = config
+            # A FULL opening requires a folder a server has served (PRD ζ).
+            self.durable_queue = served_queue()
 
         async def initialize(self):
             seen['memory_initialized'] = True
