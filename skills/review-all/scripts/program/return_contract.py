@@ -74,6 +74,7 @@ _EXAMPLES: Mapping[str, _Builder] = types.MappingProxyType({
     }],
     'notes': lambda i: f'<one paragraph for the lead, at most {state.NOTES_CAP} characters>',
     'touches': lambda i: ['<repo-relative path the PRD changes>'],
+    'carrier': lambda i: PLACEHOLDER_TASK_ID,
     'filed': lambda i: [{
         'label': 'α', 'task_id': PLACEHOLDER_TASK_ID, 'priority': str(state.Priority.HIGH),
         'keys': list(i.keys[:1]), 'gate_dep': True, 'adopted': False,
@@ -131,6 +132,9 @@ def _vocabulary_lines(carried: frozenset[str]) -> list[str]:
     if 'lead_actions' in carried:
         ops = ', '.join(f'`{op}` (target: {state.LEAD_ACTION_TARGETS[op]})' for op in state.LeadActionOp)
         lines.append(f'`lead_actions[].op`: {ops}')
+    if 'carrier' in carried:
+        lines.append("`carrier`: the id of your stream's carrier task, parked `merge-deferred` under "
+                     '`merge_carrier_hold`, which every root task of your batch depends on')
     if 'filed' in carried:
         lines.append(f'`filed[].priority`: {_spans(state.Priority)}')
     if 'notes' in carried:

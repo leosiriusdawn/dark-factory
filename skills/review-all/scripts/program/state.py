@@ -1583,6 +1583,7 @@ class PrdReturn:
     lead_actions: tuple[LeadAction, ...] = ()
     notes: str | None = None
     touches: tuple[str, ...] = ()
+    carrier: int | None = None
     filed: tuple[Filed, ...] = ()
     held: tuple[Held, ...] = ()
     released: tuple[Released, ...] = ()
@@ -1606,7 +1607,7 @@ _AUTHOR_OPTIONAL_KEYS = frozenset({
 RETURN_KEYS: Mapping[Pass, PassKeys] = types.MappingProxyType({
     Pass.AUTHOR: PassKeys(_COMMON_RETURN_KEYS | {'prd_path', 'touches'}, _AUTHOR_OPTIONAL_KEYS),
     Pass.DECOMPOSE: PassKeys(
-        _COMMON_RETURN_KEYS | {'prd_path', 'filed', 'moves'},
+        _COMMON_RETURN_KEYS | {'prd_path', 'carrier', 'filed', 'moves'},
         _AUTHOR_OPTIONAL_KEYS | {'held', 'released', 'commit_planning', 'other_filed'},
     ),
     Pass.INVESTIGATE: PassKeys(
@@ -1745,6 +1746,7 @@ def _return_checks(program: Program) -> Mapping[str, _FieldCheck]:
         'lead_actions': _list_of(_lead_action),
         'notes': _capped_notes,
         'touches': _list_of(_repo_path),
+        'carrier': _INT,
         'filed': _list_of(_record(
             lambda f: Filed(**f),
             {'label': _TEXT, 'task_id': _INT, 'priority': _vocabulary(Priority),
