@@ -1452,9 +1452,9 @@ class TestFormatTaskFieldSurface:
     absent one must render nothing, so a rewrite that quietly stopped
     rendering a field an agent is briefed from would not land undetected.
 
-    This does NOT guard ``memory_hints`` delivery: ``briefing.py`` delivers no
-    hints today, and task 3254, which owns that decision, has no protection
-    here.
+    This does NOT guard ``memory_hints`` delivery: hint queries are fired by
+    memory recall and render in the ``# Context`` block, not the ``# Task``
+    block, and ``test_briefing_hints.py`` guards them (task 3254).
 
     Pinned FIELD BY FIELD, not as one byte-for-byte equality: a whole-string
     equality would additionally freeze field ORDER and every label's exact

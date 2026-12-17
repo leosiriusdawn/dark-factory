@@ -575,6 +575,7 @@ class FakeBriefing:
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         return 'Implement the plan'
 
@@ -583,6 +584,7 @@ class FakeBriefing:
         task_id: str | None = None,
         *, attempt_context=None, scope_drift=None,
         rulings: Sequence[Ruling] = (),
+        hint_queries: Sequence[str] = (),
     ) -> str:
         return f'Fix: {failures[:100]}'
 

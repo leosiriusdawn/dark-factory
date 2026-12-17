@@ -16,6 +16,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from shared.memory_hints import executed_hint_queries
+
 from fused_memory.middleware.recall_annotation import bind_tasks, render_task_facts
 from fused_memory.middleware.task_facts import read_task_facts
 from fused_memory.models.reconciliation import (
@@ -25,7 +27,6 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.recon_state.audit_trail_rotation import HINT_QUERIES_EXECUTED
 from fused_memory.reconciliation.child_memory_link import render_parent_link
 from fused_memory.services.read_telemetry import (
     summarize_search_query,
@@ -314,15 +315,12 @@ class ContextAssembler:
                 formatted=_format_task(task, display_id=str(task_id)),
             ),
         ]
-        # If task has memory hints with queries, search for each
-        hints = (task.get('metadata') or {}).get('memory_hints', {})
-        queries = hints.get('queries', []) if isinstance(hints, dict) else []
         # Resolved once, not per query.
         journal = self.memory.write_journal
         _hint_exc_logged = False
         _hint_journal_exc_logged = False
         hint_results: list[MemoryResult] = []
-        for query in queries[:HINT_QUERIES_EXECUTED]:
+        for query in executed_hint_queries(task.get('metadata')):
             try:
                 results = await self.memory.search(
                     query=query,

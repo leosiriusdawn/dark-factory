@@ -7,15 +7,22 @@ and what survives is rendered as markdown and composed into the block.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from shared.briefing_queries import BriefingQuerySpec, BriefingScope, queries_for
+from shared.briefing_queries import (
+    TASK_HINT,
+    BriefingQuerySpec,
+    BriefingScope,
+    HintQuerySpec,
+    queries_for,
+)
 from shared.mcp_session import is_timeout_failure
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 from shared.project_id import normalize_project_id
@@ -347,32 +354,57 @@ def _contesting_bullet(
     return _memory_bullet(child, parent_store, indent='  ', label=label)
 
 
-def _result_bullets(entry: dict, hits_by_id: Mapping[str, dict]) -> list[str]:
-    """One result's bullet, then its contesting children, then its other children."""
+def _result_bullets(entry: dict, hits_by_id: Mapping[str, dict]) -> list[tuple[str, str | None]]:
+    """One result's bullet, then its contesting children, then its other children.
+
+    Each bullet comes with the id of the record it shows, None for a record
+    with no usable id.
+    """
     store = _entry_store(entry, UNKNOWN_STORE)
     bullet = _memory_bullet(entry, store)
     if bullet is None:
         return []
     children = _grouped_children(entry)
     contesting = [
-        child_bullet
+        (child_bullet, _entry_id(child))
         for child in children
         if _is_contesting(child)
         and (child_bullet := _contesting_bullet(child, hits_by_id, store)) is not None
     ]
     others = [
-        child_bullet
+        (child_bullet, _entry_id(child))
         for child in children
         if not _is_contesting(child)
         and (child_bullet := _memory_bullet(child, store, indent='  ')) is not None
     ]
-    return [bullet, *contesting, *others]
+    return [(bullet, _entry_id(entry)), *contesting, *others]
+
+
+@dataclass(frozen=True)
+class RenderedResults:
+    """Search results as markdown, and the ids of every record a bullet shows.
+
+    ``shown_ids`` counts what was actually rendered: a top-level hit with no
+    text renders nothing and is absent, and a grouped child rendered nested
+    under its parent is present.
+    """
+
+    text: str
+    shown_ids: tuple[str, ...]
 
 
 def render_memory_results(results: Sequence[Any]) -> str:
     """Render search results as markdown bullets, '' when nothing is renderable.
 
-    Each grouped child (:data:`GROUPED_CHILD_KEYS`) renders as a nested bullet
+    The text half of :func:`render_results`, which states the rendering rules.
+    """
+    return render_results(results).text
+
+
+def render_results(results: Sequence[Any]) -> RenderedResults:
+    """Render search results as markdown bullets and name the records they show.
+
+    The text is '' when nothing is renderable. Each grouped child (:data:`GROUPED_CHILD_KEYS`) renders as a nested bullet
     tagged with its parent's store, since a collapsed child has none of its own.
     A child marked :data:`CONTESTED_CHILD_KEY` renders first under its parent,
     tagged ``contests its parent``, in full: from its own top-level hit and
@@ -393,12 +425,15 @@ def render_memory_results(results: Sequence[Any]) -> str:
         for child in _grouped_children(entry)
         if _is_contesting(child) and (child_id := _entry_id(child)) is not None
     }
-    bullets: list[str] = []
+    shown: list[tuple[str, str | None]] = []
     for entry in entries:
         if _entry_id(entry) in rendered_under_parent:
             continue
-        bullets.extend(_result_bullets(entry, hits_by_id))
-    return '\n'.join(bullets)
+        shown.extend(_result_bullets(entry, hits_by_id))
+    return RenderedResults(
+        text='\n'.join(bullet for bullet, _id in shown),
+        shown_ids=tuple(dict.fromkeys(id_ for _bullet, id_ in shown if id_ is not None)),
+    )
 
 
 ENTITY_BLOCK_MAX_EDGES = 10
@@ -592,6 +627,18 @@ MEMORY_SECTION_FAILURE_NOTICE = (
 MEMORY_DEGRADED_STORES_NOTICE = (
     '_Partial recall for **{section}**: the {stores} store(s) failed._'
 )
+MEMORY_HINT_FAILURE_NOTICE = (
+    '_The **{section}** hint "{query}" is missing: the memory query failed ({reason})._'
+)
+MEMORY_HINT_DEGRADED_STORES_NOTICE = (
+    '_Partial recall for the **{section}** hint "{query}": the {stores} store(s) failed._'
+)
+"""A hint's own notices name the hint, not the section.
+
+One failed hint does not empty ``## Task Hints`` when another hint
+rendered, so a section-level "is missing" line would contradict the prompt
+it sits in, and several failed hints would repeat one identical line.
+"""
 
 
 @dataclass(frozen=True)
@@ -600,7 +647,9 @@ class MemoryQueryOutcome:
 
     ``rendered`` is markdown ready for the prompt. Neither it nor ``failure``
     being set is the honest empty answer: the query worked and the corpus had
-    nothing.
+    nothing. ``shown_ids`` are the ids of every record a bullet in
+    ``rendered`` shows (:attr:`RenderedResults.shown_ids`), so a later query
+    can skip what the block already shows.
     """
 
     rendered: str = ''
@@ -609,6 +658,31 @@ class MemoryQueryOutcome:
     nested_dropped: int = 0
     failed_stores: tuple[str, ...] = ()
     task_facts: LiveTaskFacts | FactsUnavailable | None = None
+    shown_ids: tuple[str, ...] = ()
+
+
+HINT_LABEL = '**Hint:** {query}'
+HINT_SECTION_NOTE = (
+    '_Queries reconciliation attached to this task as `metadata.memory_hints.queries`; '
+    'results already shown above are not repeated._'
+)
+
+
+def render_hint_section(pairs: Sequence[tuple[str, MemoryQueryOutcome]]) -> str:
+    """The ``## Task Hints`` section for a task's ``(hint query, outcome)`` pairs; '' when none rendered anything.
+
+    Each hint that recalled something new is labelled with its query, so a
+    reader can tell which recon question a fact answers. A hint with nothing
+    to show, or a failed one, gets no label: its failure is a section notice.
+    """
+    blocks = [
+        f'{HINT_LABEL.format(query=query)}\n\n{outcome.rendered}'
+        for query, outcome in pairs
+        if outcome.rendered
+    ]
+    if not blocks:
+        return ''
+    return '\n\n'.join([f'## {TASK_HINT.section_title}', HINT_SECTION_NOTE, *blocks])
 
 
 def _section_notices(section: str, outcome: MemoryQueryOutcome) -> list[str]:
@@ -617,15 +691,28 @@ def _section_notices(section: str, outcome: MemoryQueryOutcome) -> list[str]:
     Each names its *section*, so a reader can tell WHICH question went
     unanswered.
     """
+    return _health_notices(
+        outcome, MEMORY_SECTION_FAILURE_NOTICE, MEMORY_DEGRADED_STORES_NOTICE, section=section,
+    )
+
+
+def _hint_notices(query: str, outcome: MemoryQueryOutcome) -> list[str]:
+    """The lines owed about one hint's health, each naming the hint *query*."""
+    return _health_notices(
+        outcome, MEMORY_HINT_FAILURE_NOTICE, MEMORY_HINT_DEGRADED_STORES_NOTICE,
+        section=TASK_HINT.section_title, query=query,
+    )
+
+
+def _health_notices(
+    outcome: MemoryQueryOutcome, failure_notice: str, degraded_notice: str, **subject: str,
+) -> list[str]:
+    """A failed query's notice, then a degraded reply's, each formatted with *subject*."""
     notices = []
     if outcome.failure:
-        notices.append(MEMORY_SECTION_FAILURE_NOTICE.format(
-            section=section, reason=outcome.failure.value,
-        ))
+        notices.append(failure_notice.format(**subject, reason=outcome.failure.value))
     if outcome.failed_stores:
-        notices.append(MEMORY_DEGRADED_STORES_NOTICE.format(
-            section=section, stores=', '.join(outcome.failed_stores),
-        ))
+        notices.append(degraded_notice.format(**subject, stores=', '.join(outcome.failed_stores)))
     return notices
 
 
@@ -772,11 +859,20 @@ def _warn_if_malformed(facts: LiveTaskFacts | FactsUnavailable | None, subject: 
         logger.warning(f'{subject} answered with a malformed {TASK_FACTS_KEY} field: {facts.reason}')
 
 
-def _search_outcome(text: str, subject: str, project_id: str) -> MemoryQueryOutcome:
-    """Parse, filter and render one search reply's text.
+def _search_outcome(
+    text: str | MemoryFailure,
+    subject: str,
+    project_id: str,
+    *,
+    already_shown: frozenset[str] = frozenset(),
+) -> MemoryQueryOutcome:
+    """Parse, filter and render one search reply's text, or carry its failure.
 
     No text is an honest empty answer: the tool replied and recalled nothing.
+    A top-level result whose id is in *already_shown* is not rendered again.
     """
+    if isinstance(text, MemoryFailure):
+        return MemoryQueryOutcome(failure=text)
     if not text:
         return MemoryQueryOutcome()
     reply = parse_search_reply(text)
@@ -788,13 +884,25 @@ def _search_outcome(text: str, subject: str, project_id: str) -> MemoryQueryOutc
         return MemoryQueryOutcome(rendered=reply.text)
     filtered = filter_foreign_project_results(reply.results, project_id)
     _warn_if_malformed(reply.task_facts, subject)
+    fresh = [entry for entry in filtered.kept if _result_id(entry) not in already_shown]
+    rendered = render_results(fresh)
     return MemoryQueryOutcome(
-        rendered=render_memory_results(filtered.kept),
+        rendered=rendered.text,
         dropped=filtered.dropped,
         nested_dropped=filtered.nested_dropped,
         failed_stores=reply.failed_stores,
         task_facts=reply.task_facts,
+        shown_ids=rendered.shown_ids,
     )
+
+
+def _result_id(entry: Any) -> str | None:
+    return _entry_id(entry) if isinstance(entry, dict) else None
+
+
+def _search_subject(query: str) -> str:
+    """How a log line names one search."""
+    return f'Memory search for {query!r}'
 
 
 def _entity_outcome(text: str, expected_name: str) -> MemoryQueryOutcome:
@@ -856,7 +964,7 @@ class MemoryRecall:
         return render_context_block(tally, self._project_id, scope.task_id)
 
     async def _recall(self, scope: BriefingScope, caller_agent_id: str) -> RecallTally:
-        """Fire the query table for *scope* and tally what each query produced."""
+        """Fire the query table for *scope*, then its hint queries, and tally what each produced."""
         sections: list[str] = []
         notices: list[str] = []
         searches: list[MemoryQueryOutcome] = []
@@ -878,6 +986,15 @@ class MemoryRecall:
                 body = '\n\n'.join(block for block in blocks if block)
                 if body:
                     sections.append(f'## {spec.section_title}\n\n{body}')
+            hints = await self._search_hints(
+                scope, caller_agent_id, (i for search in searches for i in search.shown_ids),
+            )
+            for query, outcome in hints:
+                searches.append(outcome)
+                replies.append(outcome)
+                notices.extend(_hint_notices(query, outcome))
+            if hint_section := render_hint_section(hints):
+                sections.append(hint_section)
         except Exception as e:
             # The loop itself broke rather than one query, so no section can
             # name it; it still counts toward the outage verdict.
@@ -890,6 +1007,32 @@ class MemoryRecall:
             tuple(sections), tuple(notices), tuple(searches), task_facts=_carried_task_facts(replies),
         )
 
+    async def _search_hints(
+        self, scope: BriefingScope, caller_agent_id: str, shown: Iterable[str],
+    ) -> list[tuple[str, MemoryQueryOutcome]]:
+        """Fire the task's own hint queries together, then render them in order, each skipping what is already *shown*.
+
+        The fetches run concurrently, so hint latency is the slowest hint
+        rather than their sum. Dedup affects only rendering, so it runs after
+        every reply is in: *shown* starts as what the templated table rendered
+        and grows with each hint's own rendered records, so no record renders
+        twice at top level in one block. A record can still reappear nested
+        under a new parent, where it shows that parent's grouping.
+        """
+        texts = await asyncio.gather(*(
+            self._ask(TASK_HINT, query, caller_agent_id, scope.task_id)
+            for query in scope.hint_queries
+        ))
+        seen = set(shown)
+        pairs: list[tuple[str, MemoryQueryOutcome]] = []
+        for query, text in zip(scope.hint_queries, texts, strict=True):
+            outcome = _search_outcome(
+                text, _search_subject(query), self._project_id, already_shown=frozenset(seen),
+            )
+            seen.update(outcome.shown_ids)
+            pairs.append((query, outcome))
+        return pairs
+
     async def _search(
         self,
         spec: BriefingQuerySpec,
@@ -897,7 +1040,18 @@ class MemoryRecall:
         caller_agent_id: str,
         caller_task_id: str | None,
     ) -> MemoryQueryOutcome:
-        """Ask one query, scoped by its spec and declaring who asks (D8).
+        """Ask one query, scoped by its spec and declaring who asks (D8), and render its reply."""
+        text = await self._ask(spec, query, caller_agent_id, caller_task_id)
+        return _search_outcome(text, _search_subject(query), self._project_id)
+
+    async def _ask(
+        self,
+        spec: BriefingQuerySpec | HintQuerySpec,
+        query: str,
+        caller_agent_id: str,
+        caller_task_id: str | None,
+    ) -> str | MemoryFailure:
+        """Send one ``search``, scoped by *spec* and declaring who asks (D8): its reply text, or why there is none.
 
         An empty ``stores``/``categories`` tuple is omitted rather than sent
         empty, so the server applies its own routing instead of a filter that
@@ -915,11 +1069,7 @@ class MemoryRecall:
             arguments['categories'] = list(spec.categories)
         if caller_task_id:
             arguments['caller_task_id'] = caller_task_id
-        subject = f'Memory search for {query!r}'
-        text = await self.call_tool('search', arguments, subject)
-        if isinstance(text, MemoryFailure):
-            return MemoryQueryOutcome(failure=text)
-        return _search_outcome(text, subject, self._project_id)
+        return await self.call_tool('search', arguments, _search_subject(query))
 
     async def _task_entity(self, task_id: str) -> MemoryQueryOutcome:
         """What the knowledge graph records ABOUT this task: D3's second channel."""

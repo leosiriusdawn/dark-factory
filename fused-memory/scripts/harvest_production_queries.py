@@ -27,7 +27,7 @@ queries per dispatched agent. Each is one CLASS here, tagged with its era:
     instead: the next search from the same ``caller_agent_id`` after that
     caller's conventions-area query, within ``COMPANION_WINDOW`` of it. The
     caller is threaded by
-    ``orchestrator/src/orchestrator/agents/memory_recall.py::MemoryRecall._search``
+    ``orchestrator/src/orchestrator/agents/memory_recall.py::MemoryRecall._ask``
     (PRD D8). A spec with no literal text and no declared anchor is refused
     when the classes are built.
   * RETIRED classes are the four queries task 3659 retired, kept
@@ -35,7 +35,19 @@ queries per dispatched agent. Each is one CLASS here, tagged with its era:
     ``RETIRED_TASK_TEMPLATE`` for journal rows written before it: their
     source no longer exists.
 
-Every briefing query fires at ``limit=5``, not the E2 default of 10.
+The briefing also relays up to three of a task's recon-authored
+``memory_hints.queries`` (``shared/src/shared/briefing_queries.py::TASK_HINT``,
+task 3254); they fire after the task query and have no template. Within one
+dispatch they fall to the residual tail as the production query shapes they
+are, because the task query has already claimed that dispatch's anchor. That
+holds per dispatch, not under same-caller interleaving: parallel dispatches
+can share one caller id (several reviewers of one task), so when dispatch B's
+conventions-area anchor is still queued, a hint of dispatch A can claim it and
+count as a task-query companion, and B's real task query then falls to the
+tail. The companion count is still bounded by the anchors, but the class
+can then sample a hint's text in place of a task query.
+
+Every templated briefing query fires at ``limit=5``, not the E2 default of 10.
 
 Everything no class claims is the residual long tail, which is sampled —
 frequency-led head plus a seeded random remainder — so the committed

@@ -552,15 +552,18 @@ def _caller(scope: BriefingScope, role: str) -> Caller:
     return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
 
 
-def _plan_scope(plan: dict, task_id: str | None) -> BriefingScope:
+def _plan_scope(
+    plan: dict, task_id: str | None, hint_queries: Sequence[str] = (),
+) -> BriefingScope:
     """Scope a post-planning role from the plan it was handed.
 
     An explicitly-passed *task_id* wins over the plan's own copy, exactly as
     the ``task_id or plan.get('task_id')`` these call sites used to spell did:
     the workflow holds the authoritative id, and a plan written in an earlier
-    session can carry a stale one.
+    session can carry a stale one. A plan carries no memory hints, so
+    *hint_queries* are the ones the workflow relays from the task row.
     """
-    scope = BriefingScope.from_plan(plan)
+    scope = replace(BriefingScope.from_plan(plan), hint_queries=tuple(hint_queries))
     return replace(scope, task_id=str(task_id)) if task_id else scope
 
 
@@ -1245,6 +1248,7 @@ which also give the exits and say when to stop.
         *,
         rulings: Sequence[Ruling] = (),
         scope_drift: ScopeDriftReport | None = None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         """Build prompt for the implementer agent.
 
@@ -1257,9 +1261,11 @@ which also give the exits and say when to stop.
         orchestrator/tests/test_briefing_progress_spot.py. The Action paragraph
         follows config.implementer_brief_variant and, for the same reason, names
         no step id. *rulings* are rendered by ``orchestrator/escalation_rulings.py``
-        for the EXECUTE audience.
+        for the EXECUTE audience. *hint_queries* are the task's executed
+        memory-hint queries, relayed by the workflow because a plan-scoped
+        builder never sees the task row.
         """
-        scope = _plan_scope(plan, task_id)
+        scope = _plan_scope(plan, task_id, hint_queries)
         if context is None:
             context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
@@ -1498,6 +1504,7 @@ This task holds locks for the following modules:
         *, attempt_context: VerifyAttemptContext | None = None,
         rulings: Sequence[Ruling] = (),
         scope_drift: ScopeDriftReport | None = None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         """Build prompt for the debugger agent.
 
@@ -1505,9 +1512,11 @@ This task holds locks for the following modules:
         failed attempt and the causes of earlier ones in the same loop; with
         ``None`` the prompt is byte-identical to the attempt-less form.
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the
-        EXECUTE audience.
+        EXECUTE audience. *hint_queries* are the task's executed memory-hint
+        queries, relayed by the workflow because a plan-scoped builder never
+        sees the task row.
         """
-        scope = _plan_scope(plan, task_id)
+        scope = _plan_scope(plan, task_id, hint_queries)
         if context is None:
             context = await self._get_memory_context(scope, 'debugger', landed_paths=scope.files)
 

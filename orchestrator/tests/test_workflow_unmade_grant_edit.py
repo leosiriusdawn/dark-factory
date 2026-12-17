@@ -86,6 +86,7 @@ class _PlanRecordingBriefing(FakeBriefing):
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         self.implementer_plans.append(copy.deepcopy(plan))
         return await super().build_implementer_prompt(plan, context)

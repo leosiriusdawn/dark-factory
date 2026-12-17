@@ -308,13 +308,14 @@ the `--path` that expands it.
 - **Session start** — build the briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`): the conventions of the area you will work in, and the context of your task.
 - **Encountering unfamiliar entities** — `get_entity` to understand relationships
 - **Before architectural decisions** — search for prior decisions and rationale
-- **Tasks with memory_hints** — only if you can actually see them. `metadata.memory_hints`
-  is currently a **reconciliation-internal** channel: the sole consumer is recon Stage 1's
-  context assembler, and no orchestrator-dispatched task role holds `get_task`, so a
-  dispatched agent cannot read its own hints. An interactive session (which does hold
-  `get_task`) can read and execute them. Dispatched agents get their memory context from
-  the briefing's `# Context` block instead. Task **3254** decides whether to wire hints
-  through to agents or retire the channel; until it lands, don't plan around them.
+- **Tasks with memory_hints** — reconciliation attaches `metadata.memory_hints` to some
+  tasks. Most dispatched briefings run the first `HINT_QUERIES_EXECUTED` queries
+  (`shared/src/shared/memory_hints.py`) and show the results not already in the
+  `# Context` block under `## Task Hints`: every task-scoped role (architect, simple_task,
+  leaf_owner, reviewers, steward, resume) plus the implementer and debugger. The amender,
+  completion judge and scope-drift follow-up get none, so such a session that needs a
+  hint runs it with `search`. The `entities` half is never delivered. An interactive
+  session reads the hints with `get_task` and runs the queries with `search`.
 
 ### When to write memory
 - **Decisions made** — immediately, don't wait until session end
@@ -443,10 +444,10 @@ the task-author pin is in `docs/task-authoring.md`.
 ### Starting a session
 1. Build the context briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`). Its query phrasing has one home, `shared/src/shared/briefing_queries.py`; this file does not restate it. There is no project-overview search: for orientation read the documents that section's "Two queries are absent on purpose" paragraph names.
 2. Read task state narrowly, as item 3 of that section says. Never call `get_tasks` without `statuses` and `fields`.
-3. If working on a specific task, read it with `get_task` — and if it carries
-   `memory_hints`, execute the hint queries. This works in an **interactive** session;
-   an orchestrator-dispatched task agent holds no `get_task` and cannot do it (see
-   "When to read memory" above, and task 3254).
+3. If working on a specific task in an interactive session, read it with `get_task`,
+   and if it carries `memory_hints`, run its hint queries with `search`. Most dispatched
+   briefings have already done this; "When to read memory" above names the ones that
+   have not.
 
 ### During a session
 - Write decisions and discoveries immediately via `add_memory` — don't batch until the end

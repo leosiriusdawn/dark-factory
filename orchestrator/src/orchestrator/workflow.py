@@ -61,6 +61,7 @@ from shared.early_start_mark import has_early_start_mark
 from shared.execution_path import ExecutionPath, declared_execution_path
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
+from shared.memory_hints import executed_hint_queries
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
@@ -948,6 +949,7 @@ class _BriefingLike(Protocol):
         wip_notice: list[dict] | None = ...,
         *, rulings: Sequence[Ruling] = ...,
         scope_drift: ScopeDriftReport | None = ...,
+        hint_queries: Sequence[str] = ...,
     ) -> str: ...
     async def build_amender_prompt(
         self, plan: dict,
@@ -963,6 +965,7 @@ class _BriefingLike(Protocol):
         *, attempt_context: VerifyAttemptContext | None = ...,
         rulings: Sequence[Ruling] = ...,
         scope_drift: ScopeDriftReport | None = ...,
+        hint_queries: Sequence[str] = ...,
     ) -> str: ...
     async def build_reviewer_prompt(
         self, reviewer_type: str, diff: str, context: str | None = ...,
@@ -12012,6 +12015,7 @@ class TaskWorkflow:
                 IMPLEMENTER.name, since=plan_confirmed_at(plan),
             ),
             scope_drift=scope_drift,
+            hint_queries=executed_hint_queries(self.task.get('metadata')),
         )
 
     async def _detect_tip_wip_commits(self, plan: dict) -> list[dict]:
@@ -12896,6 +12900,7 @@ class TaskWorkflow:
                         DEBUGGER.name, since=plan_confirmed_at(plan),
                     ),
                     scope_drift=scope_drift,
+                    hint_queries=executed_hint_queries(self.task.get('metadata')),
                 )
 
             prior_causes.append(PriorAttemptCause(
