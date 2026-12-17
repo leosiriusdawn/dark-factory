@@ -31,6 +31,7 @@ from _git_fixtures import GitScene, seed_repo
 from _landing_git_scenarios import (
     BRANCH,
     DEGENERATE_BRANCH_SCENE,
+    EARLY_START_BRANCH_SCENE,
     INITIAL_COMMIT_SEED,
     LANDING_THEN_MAIN_MERGED_BACK_SCENE,
     MAIN_MERGED_ONLY_BRANCH_SCENE,
@@ -44,9 +45,12 @@ from _landing_git_scenarios import (
     WORK_PATH,
     LandingFacts,
     Scenario,
+    add_own_commit,
     advance_main_touching_same_paths,
+    land_by_rebase,
     landing_scene,
     numbered_lines,
+    rebase_branch_off_its_stack_base,
     revert_landing,
     rewind_landing,
     seed_branch,
@@ -54,6 +58,7 @@ from _landing_git_scenarios import (
 from _landing_git_scenarios import LandingRepo as _Repo
 from _orch_helpers import NonIsolatedGitRepoError
 
+from orchestrator.branch_stack import StackBaseLedger
 from orchestrator.config import GitConfig, RecoveryEmissionConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import landing_evidence, patch_content_contained
@@ -1496,6 +1501,69 @@ class TestGitErrorIsNeverNotLanded:
         )
         assert verdict.reason is LandingReason.git_error
         assert verdict.probe['git_error_stage'] == 'no_op_baseline'
+
+
+@pytest.mark.asyncio
+class TestStackBaseRecordScopesContainment:
+    """The containment arm judges the commits above the branch's recorded stack base (task 14387)."""
+
+    async def test_an_unreadable_stack_base_record_is_a_git_error_not_a_landing(
+        self, git_ops: GitOps, copy_landing: CopyLanding,
+    ) -> None:
+        """A failed read may hide a base, so the branch's own commits are unknown.
+
+        The branch did land, and the verdict still must not accept it: with
+        the base unknown, foreign commits could pass for the task's work.
+        """
+        sc = copy_landing(MERGED_LANDING_SCENE)
+        repo = sc.repo
+        blob = repo.git('hash-object', '-w', 'README.md')
+        repo.git('update-ref', StackBaseLedger(repo.root, repo.run).ref_for(sc.branch), blob)
+
+        verdict = await _landed_under_default_pattern(
+            git_ops, TASK_ID, sc.branch,
+            branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
+        )
+
+        assert verdict.reason is LandingReason.git_error, verdict.probe
+        assert verdict.probe['git_error_stage'] == 'stack_base_read'
+
+    async def test_a_stale_record_still_judges_the_commits_rebased_off_its_base(
+        self, git_ops: GitOps, copy_landing: CopyLanding,
+    ) -> None:
+        """The branch's own commit is rebased onto main; the record still names the old base.
+
+        The record's base is used as git cherry's limit with no ancestry check
+        against the tip.  That is safe because the limit drops only what the
+        base reaches, and no commit rebased off it is reachable from it.  So
+        the own commit is judged: not landed until its twin reaches main, then
+        landed on that twin.
+        """
+        sc = copy_landing(EARLY_START_BRANCH_SCENE)
+        repo = sc.repo
+        add_own_commit(sc)
+        rebase_branch_off_its_stack_base(sc)
+        assert sc.stack_base is not None
+        assert repo.git_rc('merge-base', '--is-ancestor', sc.stack_base, sc.branch_tip_sha)[0] != 0
+
+        before = await _landed_under_default_pattern(
+            git_ops, TASK_ID, sc.branch,
+            branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
+        )
+
+        assert before.reason is LandingReason.not_landed, before.probe
+        assert before.probe['stack_base'] == sc.stack_base
+
+        twin = land_by_rebase(sc, sc.branch_tip_sha)
+        after = await _landed_under_default_pattern(
+            git_ops, TASK_ID, sc.branch,
+            branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
+        )
+
+        assert after.accepted is True, after.probe
+        assert (after.reason, after.method, after.evidence_sha) == (
+            LandingReason.landed, LandingMethod.patch_id, twin,
+        )
 
 
 @pytest.mark.asyncio
