@@ -26,6 +26,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 )
 from fused_memory.server.boundary_guards import install_boundary_guards
 from fused_memory.server.tools import create_mcp_server, per_use_prefix_resolver
+from fused_memory.services.journaled_ops import EventSink
 from fused_memory.services.write_journal import WriteJournal
 
 X = 'uuid-x'
@@ -69,8 +70,13 @@ def journal() -> AsyncMock:
 
 
 @pytest.fixture
-def mutations(mock_config, graphiti, journal):
-    return build_graph_mutations(mock_config, graphiti, write_journal=journal)
+def events() -> EventSink:
+    return EventSink()
+
+
+@pytest.fixture
+def mutations(mock_config, graphiti, journal, events):
+    return build_graph_mutations(mock_config, graphiti, write_journal=journal, events=events)
 
 
 async def _split(mutations, edge_uuids, *, new_name: str = NEW_NAME, **kwargs):
@@ -248,7 +254,7 @@ class TestSplitEntityAfterTheLock:
     """The memory_updated events and the mint-storm count run once the lock is released."""
 
     @pytest.fixture
-    def pushes(self, mutations, graphiti) -> list[tuple[ReconciliationEvent, bool]]:
+    def pushes(self, events, graphiti) -> list[tuple[ReconciliationEvent, bool]]:
         seen: list[tuple[ReconciliationEvent, bool]] = []
         buffer = MagicMock()
 
@@ -256,7 +262,7 @@ class TestSplitEntityAfterTheLock:
             seen.append((event, graphiti.identity_lock_held(PROJECT)))
 
         buffer.push = AsyncMock(side_effect=push)
-        mutations._events.wire(buffer)
+        events.wire(buffer)
         return seen
 
     @pytest.mark.asyncio
