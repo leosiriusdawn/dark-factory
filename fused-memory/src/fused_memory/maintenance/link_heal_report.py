@@ -19,7 +19,7 @@ from typing import Any
 
 from fused_memory.maintenance.link_heal import RunCounts
 from fused_memory.maintenance.link_heal_executor import undo_command
-from fused_memory.maintenance.link_heal_ledger import ActionState, CandidateRecord
+from fused_memory.maintenance.link_heal_ledger import ActionRow, ActionState, CandidateRecord
 from fused_memory.maintenance.link_heal_store import CreatedWindow, parse_record_time
 
 SWEEP_REPORT_FORMAT = 'link-heal-sweep-report/1'
@@ -33,7 +33,7 @@ class WritesWithheld(StrEnum):
 
     #: ``link_heal.writes`` is false.
     WRITES_OFF = 'writes_off'
-    #: The run was asked for with ``--dry-run``.
+    #: The run was asked for with ``--dry-run``; outranks :attr:`WRITES_OFF`.
     DRY_RUN = 'dry_run'
     #: No calibration of the adjudicator's model and prompt version exists.
     UNCALIBRATED = 'uncalibrated'
@@ -90,6 +90,8 @@ class SweepRunView:
     run's plan or apply run acted on (applied, failed, skipped, withheld or
     superseded), so the counts cover every heal the run acted on, not only those
     of the links its own window examined.
+
+    *apply_actions* are the heal rows the apply run itself executed, in any state.
     """
 
     plan: LedgerRun
@@ -100,12 +102,30 @@ class SweepRunView:
     withheld: WritesWithheld | None
     ledger_path: Path
     carried: tuple[CandidateRecord, ...] = ()
+    apply_actions: tuple[ActionRow, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'records', tuple(self.records))
         object.__setattr__(self, 'carried', tuple(self.carried))
+        object.__setattr__(self, 'apply_actions', tuple(self.apply_actions))
         if (self.apply is None) == (self.withheld is None):
             raise ValueError('a sweep run has an apply run exactly when no write was withheld')
+        if self.apply is None:
+            if self.apply_actions:
+                raise ValueError(
+                    'only an apply run executes actions; sweep run '
+                    f'{self.plan.run_id} made none but was given apply actions',
+                )
+            return
+        strangers = sorted({
+            row.executed_run_id or 'none' for row in self.apply_actions
+            if row.executed_run_id != self.apply.run_id
+        })
+        if strangers:
+            raise ValueError(
+                f'apply actions are those apply run {self.apply.run_id} executed; '
+                f'some were executed by {", ".join(strangers)}',
+            )
 
     @property
     def undo_run_id(self) -> str | None:
@@ -187,6 +207,7 @@ def _document(view: SweepRunView) -> dict[str, Any]:
             'apply': None if view.apply is None else view.apply.as_json(),
         },
         'counts': _counts(view.records, view.carried),
+        'actions_taken': _actions_taken(view),
         'escapes': {
             'filed': [
                 {'run_id': run.run_id, **entry} for run in view.runs for entry in run.counts.escaped
@@ -202,6 +223,29 @@ def _document(view: SweepRunView) -> dict[str, Any]:
             'plan_run_id': view.plan.run_id,
             'apply_run_id': None if view.apply is None else view.apply.run_id,
         },
+    }
+
+
+_ACTION_KEYS = ('project', 'action', 'state')
+
+
+def _actions_taken(view: SweepRunView) -> dict[str, Any] | None:
+    """The apply run's own rows by project, action and state, and the heals it left."""
+    if view.apply is None:
+        return None
+    cells = Counter(
+        (row.planned.project_id, row.planned.action.value, row.state.value)
+        for row in view.apply_actions
+    )
+    counts = view.apply.counts
+    return {
+        'apply_run_id': view.apply.run_id,
+        'rows': [
+            {**dict(zip(_ACTION_KEYS, cell, strict=True)), 'count': cells[cell]}
+            for cell in sorted(cells)
+        ],
+        'left_out_of_scope': dict(counts.left_out_of_scope),
+        'left_dry_run_only': dict(counts.left_dry_run_only),
     }
 
 
@@ -268,6 +312,7 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
         '',
         *(_escape_lines(document['escapes']) or ['None.']),
         '',
+        *_actions_taken_lines(document['actions_taken']),
         *_project_tables(document['counts']['cross_tab']),
     ]
     return '\n'.join(lines)
@@ -296,6 +341,47 @@ def _writes_line(view: SweepRunView) -> str:
     if withheld is not None and withheld.is_dry_run:
         return f'dry-run ({withheld})'
     return f'withheld ({withheld})'
+
+
+_ACTIONS_TAKEN_NOTE = (
+    "The per-project tables count this window's examinations and the heals carried "
+    'from earlier plans, one row per examined link; this section counts the apply '
+    "run's own ledger rows."
+)
+_LEFT_LABELS = (
+    ('left_out_of_scope', "Left pending outside this run's projects"),
+    ('left_dry_run_only', 'Left pending, staged only by a dry run'),
+)
+
+
+def _actions_taken_lines(taken: Mapping[str, Any] | None) -> list[str]:
+    heading = ['## Actions this run took', '', _ACTIONS_TAKEN_NOTE, '']
+    if taken is None:
+        return [*heading, 'No apply run.', '']
+    return [*heading, *_actions_table(taken['rows']), *_left_lines(taken), '']
+
+
+def _actions_table(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not rows:
+        return ['None.']
+    return [
+        '| project | action | state | count |',
+        '|---|---|---|---|',
+        *(
+            f'| {row["project"]} | {row["action"]} | {row["state"]} | {row["count"]} |'
+            for row in rows
+        ),
+    ]
+
+
+def _left_lines(taken: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for key, label in _LEFT_LABELS:
+        left = taken[key]
+        if left:
+            named = ', '.join(f'{project} {count}' for project, count in sorted(left.items()))
+            lines.append(f'{label}: {named}')
+    return ['', *lines] if lines else []
 
 
 def _escape_lines(escapes: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[str]:

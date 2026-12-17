@@ -26,6 +26,7 @@ from _link_heal_harness import (
     DF,
     PARENT,
     PARENT_TEXT,
+    REIFY,
     WITHOUT_LINK_HEAL_PREFIX,
     LinkHealHarness,
     RecordingFiler,
@@ -46,8 +47,11 @@ from fused_memory.maintenance.link_heal_executor import (
     FoldedEscapeFiler,
     RunLimits,
     RunReport,
+    pending_plan_command,
+    pending_plan_sha256,
     plan_sha256,
     render_plan_document,
+    run_apply,
 )
 from fused_memory.maintenance.link_heal_ledger import (
     ActionRow,
@@ -685,3 +689,132 @@ class TestAnApprovedPlan:
         assert sha in str(excinfo.value)
         assert ledger.recent_runs(10) == runs_before
         assert harness.mem0.write_count == 0
+
+
+# The drain scope.
+# ---------------------------------------------------------------------------
+
+
+def seed_project_sightings(
+    harness: LinkHealHarness, project: str, count: int, *, first: int,
+) -> tuple[LinkBasis, ...]:
+    """*count* EXTENDS-rated sightings in *project*, numbered from *first*."""
+    bases = []
+    for index in range(first, first + count):
+        child, parent = _sighting_ids(index)
+        child_text, parent_text = f'sighting {index}', f'parent {index}'
+        harness.seed_link(
+            kind=SIGHTING_KIND, child=child, parent=parent,
+            child_text=child_text, parent_text=parent_text, project=project,
+        )
+        bases.append(corpus_basis(
+            'EXTENDS', child=child, parent=parent, child_text=child_text,
+            parent_text=parent_text, key=f'H{index:03d}', project=project,
+        ))
+    return tuple(bases)
+
+
+class TestTheDrainScope:
+    async def _plan(self, harness, ledger, tmp_path, *, df: int, reify: int) -> None:
+        bases = (
+            *seed_project_sightings(harness, DF, df, first=0),
+            *seed_project_sightings(harness, REIFY, reify, first=1000),
+        )
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', bases)
+
+    @pytest.mark.asyncio
+    async def test_an_apply_writes_only_its_projects_and_names_what_it_left(
+        self, harness, ledger, tmp_path,
+    ):
+        await self._plan(harness, ledger, tmp_path, df=3, reify=2)
+        reify_before = ledger.pending_actions(RunSource.CORPUS, (REIFY,))
+        payloads_before = [
+            dict(harness.mem0.payload(REIFY, row.planned.child_id)) for row in reify_before
+        ]
+
+        report = await run_corpus_apply(harness, ledger, projects=(DF,))
+
+        assert {row.planned.project_id for row in ledger.applied_actions(report.run_id)} == {DF}
+        assert report.counts.applied == 3
+        reify_after = ledger.pending_actions(RunSource.CORPUS, (REIFY,))
+        assert [row.action_id for row in reify_after] == [row.action_id for row in reify_before]
+        assert {row.state for row in reify_after} == {ActionState.PLANNED}
+        assert {row.executed_run_id for row in reify_after} == {None}
+        assert [
+            dict(harness.mem0.payload(REIFY, row.planned.child_id)) for row in reify_after
+        ] == payloads_before
+        assert report.counts.planned == 3
+        assert report.counts.left_out_of_scope == {REIFY: 2}
+        assert report.counts.as_json()['left_out_of_scope'] == {REIFY: 2}
+
+    @pytest.mark.asyncio
+    async def test_heals_outside_the_scope_do_not_trip_the_backlog(
+        self, harness, ledger, tmp_path,
+    ):
+        await self._plan(harness, ledger, tmp_path, df=20, reify=10)
+        filer = RecordingFiler()
+
+        report = await run_corpus_apply(
+            harness, ledger, limits=BACKLOG_LIMITS, filer=filer, projects=(DF,),
+        )
+
+        assert filer.escapes == []
+        assert report.counts.applied == 20
+
+    @pytest.mark.asyncio
+    async def test_a_backlog_escape_names_the_command_that_shows_the_pending_plan(
+        self, harness, ledger, tmp_path,
+    ):
+        await self._plan(harness, ledger, tmp_path, df=20, reify=10)
+        filer = RecordingFiler()
+
+        await run_corpus_apply(
+            harness, ledger, limits=BACKLOG_LIMITS, filer=filer, projects=(DF, REIFY),
+        )
+
+        (escape,) = filer.escapes
+        assert escape.anchor == BACKLOG_ANCHOR
+        assert escape.detail['pending_plan_command'] == pending_plan_command(
+            RunSource.CORPUS, (DF, REIFY),
+        )
+        assert escape.detail['projects'] == [DF, REIFY]
+
+    @pytest.mark.asyncio
+    async def test_an_approval_covers_exactly_the_scoped_pending_plan(
+        self, harness, ledger, tmp_path,
+    ):
+        await self._plan(harness, ledger, tmp_path, df=30, reify=2)
+        unscoped = pending_plan_sha256(ledger.pending_actions(RunSource.CORPUS))
+        runs_before = ledger.recent_runs(10)
+
+        with pytest.raises(ApprovalMismatch):
+            await run_corpus_apply(
+                harness, ledger, limits=BACKLOG_LIMITS, approved_plan_sha256=unscoped,
+                projects=(DF,),
+            )
+        assert ledger.recent_runs(10) == runs_before
+        assert harness.mem0.write_count == 0
+
+        scoped = pending_plan_sha256(ledger.pending_actions(RunSource.CORPUS, (DF,)))
+        report = await run_corpus_apply(
+            harness, ledger, limits=BACKLOG_LIMITS, approved_plan_sha256=scoped,
+            projects=(DF,),
+        )
+
+        assert (report.counts.applied, report.counts.skipped_cap) == (30, 0)
+        assert len(ledger.pending_actions(RunSource.CORPUS, (REIFY,))) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_apply_of_no_project_is_refused_before_any_run_row(
+        self, harness, ledger, tmp_path,
+    ):
+        await self._plan(harness, ledger, tmp_path, df=1, reify=1)
+        runs_before = ledger.recent_runs(10)
+
+        with pytest.raises(ValueError, match='at least one project'):
+            await run_apply(
+                store=harness.store(), ledger=ledger, limits=DEFAULT_LIMITS,
+                filer=RecordingFiler(), source=RunSource.CORPUS, projects=(),
+            )
+
+        assert ledger.recent_runs(10) == runs_before

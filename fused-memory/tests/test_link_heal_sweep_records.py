@@ -14,7 +14,9 @@ info escalation naming it, whether or not it wrote.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -607,7 +609,7 @@ STAGED_HEALS = {
 }
 
 
-class TestAWritingSweepAfterDryRunNights:
+class TestAWritingSweepAfterReportOnlyNights:
     @pytest.mark.asyncio
     async def test_its_report_counts_the_heals_earlier_plans_staged(
         self, harness, ledger, tmp_path,
@@ -814,8 +816,10 @@ class TestTheWriteTimeCalibrationGate:
 
         report = await run_apply(
             store=harness.store(), ledger=ledger, limits=LIMITS, filer=RecordingFiler(),
-            source=RunSource.SWEEP,
-            approved_plan_sha256=pending_plan_sha256(ledger.pending_actions(RunSource.SWEEP)),
+            source=RunSource.SWEEP, projects=PROJECTS,
+            approved_plan_sha256=pending_plan_sha256(
+                ledger.pending_actions(RunSource.SWEEP, PROJECTS),
+            ),
         )
 
         rows = ledger.run_actions(planned.plan_run_id)
@@ -1349,3 +1353,235 @@ class TestSweepSettings:
 
         for action in HealAction:
             assert action.value in str(raised.value)
+
+
+REIFY_MISFILED = (_id('cccccccc', 1), _id('cccccccc', 2))
+
+
+def _seed_reify(harness: LinkHealHarness) -> None:
+    """Two misfiled sightings in REIFY, created inside the window."""
+    for n, child in enumerate(REIFY_MISFILED):
+        harness.seed_link(
+            kind=SIGHTING_KIND, child=child, parent=_id('dddddddd', n),
+            child_text='misfiled sighting', parent_text=f'the reify parent {n}',
+            meta={'created_at': INSIDE}, project=REIFY,
+        )
+
+
+def _staged_by(ledger: LinkHealLedger, run_id: str) -> set[tuple[str, HealAction]]:
+    return {(row.planned.child_id, row.planned.action) for row in ledger.run_actions(run_id)}
+
+
+class TestADryRunSweepDoesNotFeedTheWriteQueue:
+    async def _dry_run(self, harness, ledger, tmp_path, projects: tuple[str, ...]) -> SweepReport:
+        return await _sweep(
+            harness, ledger, tmp_path,
+            settings=_settings(writes=True, dry_run=True, projects=projects),
+            filer=RecordingFiler(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_unlisted_project_is_left_alone(self, harness, ledger, tmp_path):
+        _seed(harness)
+        _seed_reify(harness)
+        dry = await self._dry_run(harness, ledger, tmp_path, (REIFY,))
+        staged = ledger.run_actions(dry.plan_run_id)
+        assert len(staged) == len(REIFY_MISFILED)
+        payloads = {child: dict(harness.mem0.payload(REIFY, child)) for child in REIFY_MISFILED}
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
+        )
+
+        pending = ledger.pending_actions(RunSource.SWEEP, (REIFY,))
+        assert [row.action_id for row in pending] == [row.action_id for row in staged]
+        assert {row.state for row in pending} == {ActionState.PLANNED}
+        assert {row.executed_run_id for row in pending} == {None}
+        assert {
+            child: dict(harness.mem0.payload(REIFY, child)) for child in REIFY_MISFILED
+        } == payloads
+        assert report.view.apply is not None
+        assert report.view.apply.counts.left_out_of_scope == {REIFY: len(staged)}
+        assert report.apply_run_id is not None
+        assert {
+            row.planned.project_id for row in ledger.applied_actions(report.apply_run_id)
+        } == {DF}
+
+    @pytest.mark.asyncio
+    async def test_a_window_that_misses_them_does_not_drain_them(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
+        assert _staged_by(ledger, dry.plan_run_id) == STAGED_HEALS
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY,
+        )
+
+        assert harness.mem0.write_count == 0
+        assert {row.state for row in ledger.run_actions(dry.plan_run_id)} == {ActionState.PLANNED}
+        assert report.view.apply is not None
+        assert report.view.apply.counts.planned == 0
+        assert report.view.apply.counts.left_dry_run_only == {DF: len(STAGED_HEALS)}
+
+    @pytest.mark.asyncio
+    async def test_a_writing_sweep_that_re_examines_them_releases_them(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
+        )
+
+        dry_ids = {row.action_id for row in ledger.run_actions(dry.plan_run_id)}
+        pending_again = {
+            record.action_id for record in ledger.run_records(report.plan_run_id)
+            if record.disposition is Disposition.ALREADY_PENDING
+        }
+        assert pending_again == dry_ids
+        assert report.apply_run_id is not None
+        applied = ledger.applied_actions(report.apply_run_id)
+        assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS
+
+    @pytest.mark.asyncio
+    async def test_the_next_nightly_re_examines_them_and_releases_them(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        await _sweep(
+            harness, ledger, tmp_path, settings=_settings(projects=(DF,)),
+            filer=RecordingFiler(), now=WINDOW.since,
+        )
+        dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
+        assert _staged_by(ledger, dry.plan_run_id) == STAGED_HEALS
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY,
+        )
+
+        assert report.view.window.since == WINDOW.since
+        assert report.apply_run_id is not None
+        applied = ledger.applied_actions(report.apply_run_id)
+        assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS
+
+    @pytest.mark.asyncio
+    async def test_an_attended_apply_drains_them(self, harness, ledger, tmp_path):
+        _seed(harness)
+        dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
+        record_calibration(ledger, passed=True)
+
+        report = await run_apply(
+            store=harness.store(), ledger=ledger, limits=LIMITS, filer=RecordingFiler(),
+            source=RunSource.SWEEP, projects=(DF,),
+            approved_plan_sha256=pending_plan_sha256(
+                ledger.pending_actions(RunSource.SWEEP, (DF,)),
+            ),
+        )
+
+        applied = ledger.applied_actions(report.run_id)
+        assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS
+        plan_path = ledger.resolve_run(dry.plan_run_id).plan_path
+        assert plan_path is not None
+        document = json.loads(plan_path.read_text())
+        assert {entry['dry_run_only'] for entry in document['actions']} == {True}
+        assert document['dry_run_only'] == len(STAGED_HEALS)
+
+    @pytest.mark.asyncio
+    async def test_a_sweep_run_records_whether_it_was_a_dry_run_and_its_projects(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
+        report_only = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY,
+        )
+
+        dry_run = ledger.resolve_run(dry.plan_run_id)
+        assert (dry_run.dry_run, dry_run.projects) == (True, (DF,))
+        assert ledger.resolve_run(report_only.plan_run_id).dry_run is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('writes', [True, False])
+    async def test_a_dry_run_reads_dry_run_whether_or_not_writes_are_on(
+        self, harness, ledger, tmp_path, writes,
+    ):
+        _seed(harness)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=writes, dry_run=True),
+            filer=RecordingFiler(),
+        )
+
+        assert _report_json(report)['writes'] == {
+            'mode': 'dry_run', 'withheld': WritesWithheld.DRY_RUN.value,
+        }
+        assert '- Writes: dry-run (dry_run)' in report.report_path.read_text()
+
+
+class TestTheActionsThisRunTook:
+    @pytest.mark.asyncio
+    async def test_the_section_counts_exactly_the_apply_runs_rows(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            limits=dataclasses.replace(LIMITS, max_actions_per_run=2),
+        )
+
+        taken = _report_json(report)['actions_taken']
+        assert report.apply_run_id is not None
+        assert taken['apply_run_id'] == report.apply_run_id
+        by_state: Counter[str] = Counter()
+        by_heal: Counter[tuple[str, str]] = Counter()
+        for row in taken['rows']:
+            by_state[row['state']] += row['count']
+            by_heal[(row['project'], row['action'])] += row['count']
+        assert report.view.apply is not None
+        counts = report.view.apply.counts
+        assert (counts.applied, counts.skipped_cap) == (2, 1)
+        assert dict(by_state) == {
+            ActionState.APPLIED.value: counts.applied,
+            ActionState.SKIPPED_CAP.value: counts.skipped_cap,
+        }
+        assert counts.skipped_stale == counts.failed == counts.withheld_uncalibrated == 0
+        assert by_heal == Counter(
+            (row.planned.project_id, row.planned.action.value)
+            for row in ledger.executed_actions(report.apply_run_id)
+        )
+
+    @pytest.mark.asyncio
+    async def test_heals_left_in_an_unlisted_project_are_named_not_counted(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        _seed_reify(harness)
+        await _sweep(
+            harness, ledger, tmp_path,
+            settings=_settings(writes=True, dry_run=True, projects=(REIFY,)),
+            filer=RecordingFiler(),
+        )
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
+        )
+
+        taken = _report_json(report)['actions_taken']
+        assert {row['project'] for row in taken['rows']} == {DF}
+        assert taken['left_out_of_scope'] == {REIFY: len(REIFY_MISFILED)}
