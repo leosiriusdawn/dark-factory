@@ -309,20 +309,23 @@ class Decision:
 
 
 class SlotAlreadySettled(RuntimeError):
-    """A second verdict was asked of a slot that already carries one."""
+    """A second verdict was asked of a slot that already carries one.
 
-    def __init__(self, account_name: str, first_verdict: str) -> None:
+    ``first_verdict`` is None when a pre-η method (report, confirm, settle or
+    detect_cap_hit; ο3, task 9898, deletes them) settled the slot first.
+    """
+
+    def __init__(self, account_name: str, first_verdict: AccountVerdict | None) -> None:
+        first = (
+            'from outside observe' if first_verdict is None
+            else f'with verdict {first_verdict.value!r}'
+        )
         super().__init__(
-            f'slot for account {account_name!r} is already settled with verdict '
-            f'{first_verdict!r}; one observe per slot',
+            f'slot for account {account_name!r} is already settled {first}; '
+            f'one observe per slot',
         )
         self.account_name = account_name
         self.first_verdict = first_verdict
-
-
-# The verdict recorded on a slot that report/confirm/settle/detect_cap_hit
-# settled before any observe (those four go in ο3, task 9898).
-_SETTLED_OUTSIDE_OBSERVE = 'settled-without-observe'
 
 
 class InvokeSlot:
@@ -374,10 +377,9 @@ class InvokeSlot:
         self.work_class = work_class
         self.backend = backend
         self.leases_account = leases_account
-        # The verdict this slot settled on: None until settled, an
-        # AccountVerdict after observe, _SETTLED_OUTSIDE_OBSERVE when one of the
-        # pre-η methods settled it first.
-        self.verdict: AccountVerdict | str | None = None
+        # The verdict observe settled this slot on; None until then, and None
+        # on a slot one of the pre-η methods settled first.
+        self.verdict: AccountVerdict | None = None
         # Cap scope for this invocation (PRD task β): the invoked model when it
         # is a scoped-cap model, else None (the general scope). `report` /
         # `detect_cap_hit` forward it to the gate's cap handlers so a scoped
@@ -477,8 +479,6 @@ class InvokeSlot:
         if self._settled:
             return
         self._settled = True
-        if self.verdict is None:
-            self.verdict = _SETTLED_OUTSIDE_OBSERVE
         if self.lease is not None:
             self._gate._note_reserve_served(self.lease, self.work_class, cost_usd)
 
@@ -512,7 +512,7 @@ class InvokeSlot:
         verdict.
         """
         if self._settled:
-            raise SlotAlreadySettled(self.account_name, str(self.verdict))
+            raise SlotAlreadySettled(self.account_name, self.verdict)
         outcome = classify_invocation(result, strict_confirm=True, backend=self.backend)
         verdict = AccountVerdict.NOT_ACCOUNT
         token = self.token

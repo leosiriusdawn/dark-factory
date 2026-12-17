@@ -190,7 +190,7 @@ def make_gate_mock(**overrides) -> MagicMock:
                 """The η bridge: production's one-verdict ``observe`` over the
                 double's pre-η per-arm calls (see the module docstring)."""
                 if slot._settled:
-                    raise SlotAlreadySettled(slot.account_name, str(slot.verdict))
+                    raise SlotAlreadySettled(slot.account_name, slot.verdict)
                 outcome = classify_invocation(result, strict_confirm=True, backend=_backend)
                 if _account_less:
                     verdict = AccountVerdict.NOT_ACCOUNT

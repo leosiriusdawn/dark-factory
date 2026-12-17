@@ -250,6 +250,73 @@ class TestNotAccount:
         assert _acct(gate, 'a').near_cap is False
 
 
+# ── (f2) the probe claim is released on every verdict (C2) ──────────────────
+
+
+def _probe_in_flight(gate: UsageGate, name: str):
+    acct = _acct(gate, name)
+    gate._transition(acct, AccountPhase.CAPPED, resets_at=None, reason='test')
+    gate._transition(acct, AccountPhase.PROBING)
+    return acct
+
+
+class TestProbeClaimReleased:
+    """B7 pins the release for SERVED and a scoped CAPPED; these pin the rest.
+
+    Phase setup and reads go through the gate's internals until the ι seam
+    (task 9857) gives them a public home.
+    """
+
+    @pytest.mark.parametrize(
+        'result',
+        [_near_cap(), _server_error(), _plain_failure()],
+        ids=['near-cap', 'server-error', 'plain-failure'],
+    )
+    async def test_a_not_account_verdict_hands_the_claim_back(self, result: AgentResult) -> None:
+        gate = make_gate(['a'])
+        acct = _probe_in_flight(gate, 'a')
+        async with gate.invoke_slot() as slot:
+            assert acct.phase is AccountPhase.PROBE_IN_FLIGHT
+            decision = slot.observe(result)
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
+        assert acct.phase is AccountPhase.AVAILABLE
+
+    async def test_an_unattributed_cap_still_releases_the_slots_token(self) -> None:
+        gate = make_gate(['a', 'b'])
+        lease = AccountLease(name='gone', token='fake-token-gone', generation=0)
+        with patch.object(gate, 'release_probe_slot') as release:
+            decision = InvokeSlot(gate, lease).observe(_cap())
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
+        release.assert_called_once_with('fake-token-gone')
+
+
+# ── (f3) the Q4 stale-lease fail-safe ───────────────────────────────────────
+
+
+class TestStaleLease:
+    """observe on a lease whose account generation drifted: log, record, proceed.
+
+    test_cap_retry.py::TestReportStaleLease pins the same through ``report``,
+    which ο3 (task 9898) deletes.
+    """
+
+    async def test_records_lease_stale_and_still_applies_the_transition(self) -> None:
+        store = make_mock_cost_store()
+        gate = make_gate(['a', 'b'], cost_store=store)
+        async with gate.invoke_slot() as slot:
+            _acct(gate, 'a').generation += 1
+            decision = slot.observe(_cap())
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert _acct(gate, 'a').phase is AccountPhase.CAPPED
+        assert 'lease_stale' in await _event_types(gate, store)
+
+    async def test_a_current_lease_records_no_lease_stale(self) -> None:
+        store = make_mock_cost_store()
+        gate = make_gate(['a', 'b'], cost_store=store)
+        await _observe_once(gate, _cap())
+        assert 'lease_stale' not in await _event_types(gate, store)
+
+
 # ── (h) cost for every verdict ──────────────────────────────────────────────
 
 
@@ -289,6 +356,16 @@ class TestOneObservePerSlot:
         assert "'a'" in message
         assert AccountVerdict.CAPPED.value in message
         assert gate.cumulative_cost == pytest.approx(0.25)
+
+    async def test_observe_after_a_pre_eta_settle_names_no_verdict(self) -> None:
+        gate = make_gate(['a'])
+        async with gate.invoke_slot() as slot:
+            slot.confirm(0.1)
+            with pytest.raises(SlotAlreadySettled) as excinfo:
+                slot.observe(_ok())
+        assert slot.verdict is None
+        assert excinfo.value.first_verdict is None
+        assert 'outside observe' in str(excinfo.value)
 
     async def test_decision_is_frozen(self) -> None:
         gate = make_gate(['a'])
