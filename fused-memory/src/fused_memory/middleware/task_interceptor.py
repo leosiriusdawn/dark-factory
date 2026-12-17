@@ -1481,9 +1481,10 @@ class TaskInterceptor:
 
         1. Sets the ``_closed`` flag so ``submit_task`` rejects new work.
         2. Cancels and awaits the curator worker task (if running).  Note:
-           queued tickets that have not yet been dequeued remain ``pending``
-           in the store; the next ``start()`` re-parks those that were ever
-           deferred and marks the rest ``failed/server_restart``.  Parked
+           queued and in-flight tickets remain ``pending`` in the store; the
+           next ``start()`` re-parks them ``awaiting_curation`` for the ticket
+           janitor's drain to replay, failing only a ticket past the replay
+           bound (``server_restart_retries_exhausted``).  Parked
            (``awaiting_curation``) rows are untouched.  In-flight callers
            waiting in ``resolve_ticket`` are woken immediately (step 3) so
            they do not hang indefinitely.
@@ -1531,14 +1532,15 @@ class TaskInterceptor:
         Call exactly once after constructing the interceptor and before
         accepting submit_task traffic.  Guarded by an ``_started`` flag so a
         second invocation is a true no-op — without the guard,
-        ``flush_pending_on_startup`` would flip any in-flight tickets (rows
-        submitted by the current run but not yet resolved by the worker) to
-        ``failed/server_restart`` and corrupt their waiters.
+        ``recover_pending_on_startup`` would re-park any in-flight tickets
+        (rows submitted by the current run but not yet resolved by the
+        worker) out from under the worker curating them.
 
-        Performs ``flush_pending_on_startup``: a ``pending`` ticket left from a
-        previous server run is re-parked ``awaiting_curation`` if it was ever
-        deferred and marked ``failed/server_restart`` otherwise, and every
-        parked ticket is made due now for the ticket janitor's next drain.
+        Performs :meth:`TicketStore.recover_pending_on_startup`: a ``pending``
+        ticket left from a previous server run is re-parked
+        ``awaiting_curation`` for replay (or, past the replay bound, failed
+        ``server_restart_retries_exhausted``), and every parked ticket is made
+        due now for the ticket janitor's next drain.
 
         If no ``ticket_store`` is wired in, this is a no-op.
         """
@@ -4619,11 +4621,11 @@ class TaskInterceptor:
         reads ``pending``.
 
         A cancellation between ``tm.add_task`` and the persist is
-        deliberately not shielded.  The restart sweep marks the ticket
-        ``failed/server_restart``, and a re-submit collides on the
+        deliberately not shielded.  The restart sweep re-parks the ticket
+        for replay, and the replay's create collides on the
         ``candidate_key`` partial UNIQUE index, which
-        :meth:`_dispatch_ticket_decision` resolves ``combined``.  The
-        rationale is decision 9 of
+        :meth:`_dispatch_ticket_decision` resolves ``combined``, as does a
+        re-submit.  The rationale is decision 9 of
         ``plans/review-all-s11-curator-pipeline-prd.md``.
         """
         lock = self._curator_locks.get(project_id)
@@ -4809,10 +4811,10 @@ class TaskInterceptor:
         If ``close()`` cancels the worker while ``tm.add_task`` is already
         mid-flight, the task may be written to ``tasks.json`` but the ticket
         row stays ``pending`` (the worker was interrupted before
-        ``mark_resolved``).  On the next ``start()``, that ticket is marked
-        ``failed/server_restart``.  A re-submit with the same title and files
-        then collides on the ``candidate_key`` index and resolves
-        ``combined`` (decision 9 of
+        ``mark_resolved``).  On the next ``start()``, that ticket is re-parked
+        and the ticket janitor replays it; the replay's create, like a
+        re-submit with the same title and files, collides on the
+        ``candidate_key`` index and resolves ``combined`` (decision 9 of
         ``plans/review-all-s11-curator-pipeline-prd.md``).  A retry that
         changes either is not caught there: supply ``escalation_id`` +
         ``suggestion_hash`` metadata so the R4 gate short-circuits it.
@@ -5308,8 +5310,8 @@ class TaskInterceptor:
         ``submit_task``) so a worker created in the window between
         ``submit_task``'s closed check and ``close()`` completing is never
         left running untracked.  When closed, we simply don't start a new
-        worker; the already-queued ticket will be marked
-        ``failed/server_restart`` by the next ``start()`` call.
+        worker; the next ``start()`` re-parks the already-queued ticket for
+        the ticket janitor to replay.
         """
         if self._ticket_store is None:
             return
