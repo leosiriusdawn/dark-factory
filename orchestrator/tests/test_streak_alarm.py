@@ -51,7 +51,7 @@ def queue(tmp_path: Path) -> EscalationQueue:
     return EscalationQueue(tmp_path / 'escalations')
 
 
-def bound(queue: Any) -> StreakAlarm:
+def bound(queue: EscalationQueue) -> StreakAlarm:
     alarm = StreakAlarm(KIND)
     alarm.bind_queue(queue, event_store=None, filing_claimant_run_id=None)
     return alarm
@@ -203,25 +203,25 @@ def test_an_unbound_alarm_only_counts(queue: EscalationQueue) -> None:
     assert l2.level == 2
 
 
-class _CountingQueue:
+class _CountingQueue(EscalationQueue):
     """A real queue that counts its get_by_task reads."""
 
-    def __init__(self, inner: EscalationQueue) -> None:
-        self._inner = inner
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
         self.get_by_task_calls = 0
 
-    def get_by_task(self, *args: Any, **kwargs: Any) -> list[Escalation]:
+    def get_by_task(
+        self, task_id: str, status: str | None = None, level: int | None = None,
+        agent_role: str | None = None,
+    ) -> list[Escalation]:
         self.get_by_task_calls += 1
-        return self._inner.get_by_task(*args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
 
 
 def test_a_restarted_alarm_clears_what_it_left_pending_once(queue: EscalationQueue) -> None:
     degrade(bound(queue), 2)
     [l1] = pending(queue)
-    counting = _CountingQueue(queue)
+    counting = _CountingQueue(queue.queue_dir)
     restarted = bound(counting)
 
     restarted.observe_healthy('laptop')
@@ -242,21 +242,21 @@ class _SubmitRaises(_CountingQueue):
 
 
 class _ResolveRaisesOnce(_CountingQueue):
-    def __init__(self, inner: EscalationQueue) -> None:
-        super().__init__(inner)
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
         self.raised = False
 
     def resolve(self, *args: Any, **kwargs: Any) -> Escalation | None:
         if not self.raised:
             self.raised = True
             raise OSError('resolve failed once')
-        return self._inner.resolve(*args, **kwargs)
+        return super().resolve(*args, **kwargs)
 
 
 def test_a_failing_submit_logs_and_never_raises(
     queue: EscalationQueue, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    alarm = bound(_SubmitRaises(queue))
+    alarm = bound(_SubmitRaises(queue.queue_dir))
 
     with caplog.at_level(logging.WARNING):
         degrade(alarm, L2_STREAK)
@@ -268,7 +268,7 @@ def test_a_failing_submit_logs_and_never_raises(
 def test_a_failed_clear_is_retried_at_the_next_healthy_result(
     queue: EscalationQueue, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    flaky = _ResolveRaisesOnce(queue)
+    flaky = _ResolveRaisesOnce(queue.queue_dir)
     alarm = bound(flaky)
     degrade(alarm, 2)
     [l1] = pending(queue)
