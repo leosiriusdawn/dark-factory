@@ -293,8 +293,9 @@ class TestOneObservePerSlot:
     async def test_decision_is_frozen(self) -> None:
         gate = make_gate(['a'])
         decision, _slot = await _observe_once(gate, _ok())
+        field = 'verdict'
         with pytest.raises(AttributeError):
-            decision.verdict = AccountVerdict.CAPPED  # type: ignore[misc]
+            setattr(decision, field, AccountVerdict.CAPPED)
 
 
 # ── (j) account-less slots ──────────────────────────────────────────────────

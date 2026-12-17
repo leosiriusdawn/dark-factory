@@ -405,7 +405,6 @@ class TestPurity:
             setattr(step, field, None)
 
     def test_facts_and_policy_are_frozen(self) -> None:
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            _facts(_ok()).cap_hits = 3  # type: ignore[misc]
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            _policy().num_accounts = 3  # type: ignore[misc]
+        for obj, field in ((_facts(_ok()), 'cap_hits'), (_policy(), 'num_accounts')):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(obj, field, 3)
