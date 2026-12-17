@@ -93,4 +93,5 @@ def test_iteration_and_classes_are_oldest_first_whatever_the_insertion_order():
 def test_active_holds_is_frozen():
     holds = ActiveHolds()
     with pytest.raises(FrozenInstanceError):
-        holds.holds = ()  # type: ignore[misc]
+        field_name = 'holds'
+        setattr(holds, field_name, ())
