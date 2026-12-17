@@ -151,6 +151,15 @@ RUFF_CONFIG_SUPPRESSIONS = governed_exceptions(
 )
 
 
+USAGE_GATE_PRIVATE_REACH_BASELINE = governed_exceptions(
+    'shared_tests.usage_gate_private_reach_baseline',
+    'A test file that reaches a UsageGate private name (gate._<name>) instead of its public '
+    'test seam; its count may only fall.',
+    ['shared/tests/usage_gate_private_reach_baseline.json'],
+    default=Debt(TaskRef(9863)),
+    default_covers=1,
+)
+
 def _write_tree(root: Path, files: Mapping[str, str]) -> None:
     for relpath, text in files.items():
         (root / relpath).parent.mkdir(parents=True, exist_ok=True)
