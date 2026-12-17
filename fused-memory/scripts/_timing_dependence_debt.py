@@ -347,7 +347,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_link_heal_theta_seam.py': 1,
     # shared/tests
     'shared/tests/test_concurrency.py': 46,
-    'shared/tests/test_probe_loop.py': 24,
     'shared/tests/test_asyncio_tasks.py': 15,
     'shared/tests/test_git_async.py': 14,
     'shared/tests/test_usage_gate_reserve.py': 14,
@@ -356,7 +355,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_usage_gate.py': 9,
     'shared/tests/test_proc_group.py': 8,
     'shared/tests/test_testing_virtual_clock.py': 4,
-    'shared/tests/test_usage_gate_exhaustive.py': 7,
     'shared/tests/test_usage_gate_park_visibility.py': 9,
     'shared/tests/test_verify_admission.py': 7,
     'shared/tests/test_systemd_listeners.py': 6,
@@ -365,7 +363,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_loop_stall.py': 5,
     'shared/tests/test_usage_gate_scope_selection.py': 5,
     'shared/tests/test_usage_gate_scope_attribution.py': 4,
-    'shared/tests/test_auth_failed.py': 3,
     'shared/tests/test_cli_runner.py': 4,
     'shared/tests/test_auth_reprobe_opt_out.py': 2,
     'shared/tests/test_cli_invoke.py': 2,
