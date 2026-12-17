@@ -8,10 +8,12 @@ created under the real tmpfs mount.
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import fcntl
 import fnmatch
 import os
+import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -21,8 +23,10 @@ import pytest
 from df_pytest_cost_class import CENSUS_ENV, MODE_ENV, VERIFY_ROLE_ENV
 from df_pytest_scratch_temp import (
     CGROUP_HEADROOM_FLOOR_BYTES,
+    LIVE_ROOTS_CAP,
     MEM_AVAILABLE_FLOOR_BYTES,
     ROOT_ENV,
+    ROOT_FOOTPRINT_BYTES,
     SWITCH_ENV,
     TMPFS_FREE_FLOOR_BYTES,
     TMPFS_MOUNT,
@@ -47,6 +51,11 @@ CLEAR = HostReadings(
     mem_available_bytes=MEM_AVAILABLE_FLOOR_BYTES,
     cgroup_headroom_bytes=CGROUP_HEADROOM_FLOOR_BYTES,
 )
+
+
+def _private_parent_of(mount: Path) -> Path:
+    """This uid's parent of every root under *mount*, as the module names it."""
+    return new_root_path(mount, uid=os.getuid()).parent
 
 
 class TestChoose:
@@ -91,6 +100,39 @@ class TestChoose:
     def test_unknown_memory_and_cgroup_readings_do_not_block(self) -> None:
         readings = HostReadings(True, TMPFS_FREE_FLOOR_BYTES, None, None)
         assert choose(readings, {}).fallback is None
+
+    def test_the_cap_admits_a_session_and_leaves_half_the_mem_available_floor_once_every_root_grows(self) -> None:
+        assert LIVE_ROOTS_CAP >= 1
+        assert LIVE_ROOTS_CAP * ROOT_FOOTPRINT_BYTES <= MEM_AVAILABLE_FLOOR_BYTES // 2
+
+    def test_one_live_root_short_of_the_cap_chooses_tmpfs(self) -> None:
+        live = LIVE_ROOTS_CAP - 1
+        readings = dataclasses.replace(
+            CLEAR, live_roots=live, tmpfs_free_bytes=TMPFS_FREE_FLOOR_BYTES + live * ROOT_FOOTPRINT_BYTES,
+        )
+        assert choose(readings, {}).fallback is None
+
+    def test_live_roots_at_or_over_the_cap_fall_back_naming_the_count_and_the_cap(self) -> None:
+        roomy = 4 * LIVE_ROOTS_CAP * ROOT_FOOTPRINT_BYTES + TMPFS_FREE_FLOOR_BYTES
+        at_cap = choose(dataclasses.replace(CLEAR, live_roots=LIVE_ROOTS_CAP, tmpfs_free_bytes=roomy), {})
+        over_cap = choose(dataclasses.replace(CLEAR, live_roots=LIVE_ROOTS_CAP + 1, tmpfs_free_bytes=roomy), {})
+        assert at_cap.fallback is Fallback.LIVE_ROOTS_AT_CAP
+        assert at_cap.root is None
+        assert over_cap.fallback is Fallback.LIVE_ROOTS_AT_CAP
+        assert str(LIVE_ROOTS_CAP + 1) in over_cap.detail
+        assert str(LIVE_ROOTS_CAP) in over_cap.detail
+
+    def test_tmpfs_free_space_is_read_net_of_a_footprint_per_live_root(self) -> None:
+        live = LIVE_ROOTS_CAP - 1
+        reserved = live * ROOT_FOOTPRINT_BYTES
+        at_floor = dataclasses.replace(CLEAR, live_roots=live, tmpfs_free_bytes=TMPFS_FREE_FLOOR_BYTES + reserved)
+        assert choose(at_floor, {}).fallback is None
+
+        choice = choose(dataclasses.replace(at_floor, tmpfs_free_bytes=at_floor.tmpfs_free_bytes - 1), {})
+
+        assert choice.fallback is Fallback.TMPFS_FREE_BELOW_FLOOR
+        assert str(TMPFS_FREE_FLOOR_BYTES - 1) in choice.detail
+        assert str(reserved) in choice.detail
 
 
 def _host(tmp_path: Path, *, mounts: str = '', meminfo: str = '', cgroup: str = '') -> Host:
@@ -176,6 +218,25 @@ class TestReadHost:
         host = _host(tmp_path, cgroup='12:memory:/user.slice\n')
         assert read_host(host).cgroup_headroom_bytes is None
 
+    def test_live_roots_count_the_roots_whose_lock_is_held_and_reap_nothing(self, tmp_path: Path) -> None:
+        host = _host(tmp_path)
+        held = [allocate_root(host.mount) for _ in range(2)]
+        dead = allocate_root(host.mount)
+        os.close(dead.lock_fd)
+        try:
+            assert read_host(host).live_roots == 2
+            assert dead.root.exists()
+            assert dead.lock.exists()
+            assert all(_lock_is_held(root.lock) for root in held)
+        finally:
+            for root in held:
+                release(root)
+
+    def test_no_private_parent_reads_as_no_live_roots_and_creates_none(self, tmp_path: Path) -> None:
+        host = _host(tmp_path)
+        assert read_host(host).live_roots == 0
+        assert not os.path.lexists(_private_parent_of(host.mount))
+
 
 def _lock_is_held(lock: Path) -> bool:
     fd = os.open(lock, os.O_RDWR)
@@ -245,7 +306,7 @@ class TestRootLifecycle:
 
     def test_reaping_with_no_private_parent_creates_nothing(self, mount: Path) -> None:
         assert reap_dead_roots(mount) is None
-        assert not os.path.lexists(mount / f'df{os.getuid()}')
+        assert not os.path.lexists(_private_parent_of(mount))
 
     def test_reaping_a_missing_mount_does_not_raise(self, tmp_path: Path) -> None:
         reap_dead_roots(tmp_path / 'absent')
@@ -277,6 +338,27 @@ class TestRootLifecycle:
         with pytest.raises(OSError) as closed:
             os.fstat(held.lock_fd)
         assert closed.value.errno == errno.EBADF
+
+    def test_a_root_that_survives_release_keeps_its_unheld_lock_for_the_next_reap(
+        self, mount: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        held = allocate_root(mount)
+        (held.root / 'kept').write_text('x', encoding='utf-8')
+        with monkeypatch.context() as patched:
+            patched.setattr(shutil, 'rmtree', lambda *args, **kwargs: None)  # a root no removal can take
+            release(held)
+
+        with pytest.raises(OSError) as closed:
+            os.fstat(held.lock_fd)
+        assert closed.value.errno == errno.EBADF
+        assert (held.root / 'kept').exists()
+        assert held.lock.exists()
+        assert not _lock_is_held(held.lock)
+
+        reap_dead_roots(mount)
+
+        assert not held.root.exists()
+        assert not held.lock.exists()
 
     def test_allocate_refuses_a_private_parent_open_to_other_users(self, mount: Path) -> None:
         probe = allocate_root(mount)
@@ -359,12 +441,8 @@ def _environment() -> dict[str, str | None]:
     return {name: os.environ.get(name) for name in _TEMP_ENV}
 
 
-def _private_parent_of(host: Host) -> Path:
-    return host.mount / f'df{os.getuid()}'
-
-
 def _allocated(host: Host) -> list[Path]:
-    parent = _private_parent_of(host)
+    parent = _private_parent_of(host.mount)
     return sorted(parent.iterdir()) if parent.exists() else []
 
 
@@ -382,7 +460,7 @@ class TestArming:
 
     def test_a_session_runs_under_its_tmpfs_root(self, inner: pytest.Pytester, tmp_path: Path) -> None:
         host = _clearing_host(tmp_path)
-        parent = _private_parent_of(host).resolve()
+        parent = _private_parent_of(host.mount).resolve()
         inner.makeconftest(_arming_conftest(host))
         inner.makepyfile(test_inner=(
             'import os\nimport tempfile\nfrom pathlib import Path\n\n'
@@ -428,7 +506,7 @@ class TestArming:
 
         inner.runpytest_inprocess(f'--basetemp={tmp_path / "given-basetemp"}').assert_outcomes(passed=1)
 
-        assert not _private_parent_of(host).exists()
+        assert not _private_parent_of(host.mount).exists()
         assert _environment() == environment
 
     def test_a_nested_session_keeps_the_root_it_inherits(
@@ -453,7 +531,7 @@ class TestArming:
 
         inner.runpytest_inprocess().assert_outcomes(passed=1)
 
-        assert not _private_parent_of(host).exists()
+        assert not _private_parent_of(host.mount).exists()
         assert inherited.is_dir()
 
     def test_a_mount_that_is_not_tmpfs_keeps_the_session_on_disk(self, inner: pytest.Pytester, tmp_path: Path) -> None:
@@ -473,7 +551,7 @@ class TestArming:
         result = inner.runpytest_inprocess()
 
         result.assert_outcomes(passed=1)
-        assert not _private_parent_of(host).exists()
+        assert not _private_parent_of(host.mount).exists()
         result.stdout.fnmatch_lines([f'*df-scratch-temp: disk ({Fallback.MOUNT_NOT_TMPFS.value}: *)*'])
 
     @pytest.mark.defect('review:13893:539ebfe3bf42')
@@ -510,6 +588,58 @@ class TestArming:
         assert dead.root.exists()
         assert dead.lock.exists()
 
+    def test_a_session_with_the_cap_of_roots_live_stays_on_disk_and_says_so(
+        self, inner: pytest.Pytester, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        live = [allocate_root(host.mount) for _ in range(LIVE_ROOTS_CAP)]
+        inner.makeconftest(_arming_conftest(host))
+        inner.makepyfile(test_inner=(
+            'from df_pytest_scratch_temp import Fallback, scratch_temp_choice\n\n\n'
+            'def test_on_disk(request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            '    assert choice.fallback is Fallback.LIVE_ROOTS_AT_CAP\n'
+            '    assert choice.root is None\n'
+        ))
+        try:
+            result = inner.runpytest_inprocess()
+            assert _allocated(host) == sorted([*(held.root for held in live), *(held.lock for held in live)])
+        finally:
+            for held in live:
+                release(held)
+
+        result.assert_outcomes(passed=1)
+        result.stdout.fnmatch_lines([f'*df-scratch-temp: disk ({Fallback.LIVE_ROOTS_AT_CAP.value}: *)*'])
+
+    def test_an_allocation_error_keeps_the_session_on_disk_and_names_it(
+        self, inner: pytest.Pytester, tmp_path: Path,
+    ) -> None:
+        host = _clearing_host(tmp_path)
+        probe = allocate_root(host.mount)
+        release(probe)
+        parent = _private_parent_of(host.mount)
+        inner.makeconftest(_arming_conftest(host))
+        environment = _environment()
+        inner.makepyfile(test_inner=(
+            'import os\n\n'
+            'from df_pytest_scratch_temp import Fallback, scratch_temp_choice\n\n\n'
+            'def test_on_disk(request):\n'
+            '    choice = scratch_temp_choice(request.config)\n'
+            '    assert choice.fallback is Fallback.ALLOCATION_FAILED\n'
+            '    assert choice.root is None\n'
+            f'    assert {{name: os.environ.get(name) for name in {_TEMP_ENV!r}}} == {environment!r}\n'
+        ))
+        parent.chmod(0o777)
+        try:
+            result = inner.runpytest_inprocess()
+        finally:
+            parent.chmod(0o700)
+
+        result.assert_outcomes(passed=1)
+        assert _allocated(host) == []
+        assert _environment() == environment
+        result.stdout.fnmatch_lines([f'*df-scratch-temp: disk ({Fallback.ALLOCATION_FAILED.value}: *)*'])
+
     def test_cost_class_enforcement_armed_after_it_treats_tmp_path_as_temp(
         self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     ) -> None:
@@ -539,7 +669,7 @@ class TestArming:
 
         inner.runpytest_inprocess().assert_outcomes(passed=1)
 
-        assert not _private_parent_of(host).exists()
+        assert not _private_parent_of(host.mount).exists()
         assert controller_root.is_dir()
 
     def test_an_xdist_worker_of_a_disk_session_allocates_nothing_and_says_so(
@@ -557,4 +687,4 @@ class TestArming:
 
         inner.runpytest_inprocess().assert_outcomes(passed=1)
 
-        assert not _private_parent_of(host).exists()
+        assert not _private_parent_of(host.mount).exists()

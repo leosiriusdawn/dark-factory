@@ -1,10 +1,12 @@
 """Where a test session's temp files go: a private root on tmpfs when the host can afford it, else disk.
 
 A session armed from its test root's ``pytest_configure`` puts its temp root on
-the tmpfs at ``TMPFS_MOUNT`` only when that mount is a tmpfs and every reading
-clears its floor: tmpfs free space, ``MemAvailable``, and the cgroup v2 memory
-headroom of this process's cgroup and its ancestors, because tmpfs pages are
-RAM charged to the writer's cgroup. Otherwise it stays on disk and says why.
+the tmpfs at ``TMPFS_MOUNT`` only when that mount is a tmpfs, fewer than
+``LIVE_ROOTS_CAP`` other sessions' roots are live there, and every reading
+clears its floor: tmpfs free space net of ``ROOT_FOOTPRINT_BYTES`` per live
+root, ``MemAvailable``, and the cgroup v2 memory headroom of this process's
+cgroup and its ancestors, because tmpfs pages are RAM charged to the writer's
+cgroup. Otherwise it stays on disk and says why.
 ``DF_TEST_SCRATCH_TMPFS=0`` keeps a session on disk. Each root is held by a
 flock, removed when its session ends, and reaped by the next controlling
 session once no live process holds its lock. STDLIB + PYTEST ONLY, like
@@ -28,8 +30,10 @@ import pytest
 
 __all__ = [
     'CGROUP_HEADROOM_FLOOR_BYTES',
+    'LIVE_ROOTS_CAP',
     'MEM_AVAILABLE_FLOOR_BYTES',
     'ROOT_ENV',
+    'ROOT_FOOTPRINT_BYTES',
     'SWITCH_ENV',
     'TMPFS_FREE_FLOOR_BYTES',
     'TMPFS_MOUNT',
@@ -57,6 +61,11 @@ _GIB = 1024 ** 3
 TMPFS_FREE_FLOOR_BYTES = 8 * _GIB
 MEM_AVAILABLE_FLOOR_BYTES = 32 * _GIB
 CGROUP_HEADROOM_FLOOR_BYTES = 16 * _GIB
+#: What one session's root may grow to: a full orchestrator suite's held 2,522 MiB on 2026-12-17, rounded up.
+ROOT_FOOTPRINT_BYTES = 5 * _GIB // 2
+#: The most roots live at once, this session's included. The floors see only what live roots hold so far,
+#: so this bounds what roots that have not grown yet can still take to half the MemAvailable floor.
+LIVE_ROOTS_CAP = MEM_AVAILABLE_FLOOR_BYTES // 2 // ROOT_FOOTPRINT_BYTES
 
 _SWITCH_VALUES = ('0', '1')
 _ROOT_NAME_BYTES = 2
@@ -67,12 +76,16 @@ _UNLIMITED = 'max'
 
 @dataclass(frozen=True)
 class HostReadings:
-    """What the choice reads off the host. None means unknown or unlimited, which never blocks."""
+    """What the choice reads off the host. None means unknown or unlimited, which never blocks.
+
+    *live_roots* counts other sessions' roots of this uid under the mount whose lock a live process holds.
+    """
 
     mount_is_tmpfs: bool
     tmpfs_free_bytes: int
     mem_available_bytes: int | None
     cgroup_headroom_bytes: int | None
+    live_roots: int = 0
 
 
 @dataclass(frozen=True)
@@ -94,6 +107,7 @@ class Fallback(enum.Enum):
 
     SWITCH_OFF = 'switch off'
     MOUNT_NOT_TMPFS = 'mount not tmpfs'
+    LIVE_ROOTS_AT_CAP = 'live roots at cap'
     TMPFS_FREE_BELOW_FLOOR = 'tmpfs free below floor'
     MEM_AVAILABLE_BELOW_FLOOR = 'MemAvailable below floor'
     CGROUP_HEADROOM_BELOW_FLOOR = 'cgroup headroom below floor'
@@ -129,13 +143,26 @@ def _switch_on(environ: Mapping[str, str]) -> bool:
 
 
 def choose(readings: HostReadings, environ: Mapping[str, str]) -> ScratchTempChoice:
-    """Tmpfs when the switch is on and every known reading is at or above its floor; else the first reason not."""
+    """Tmpfs when the switch is on, the live roots leave room under the cap and every known reading is at or above its floor.
+
+    Otherwise the first reason not. Tmpfs free space is read net of ``ROOT_FOOTPRINT_BYTES`` per live root, as
+    their growth is written to the same mount this session's is.
+    """
     if not _switch_on(environ):
         return ScratchTempChoice(None, Fallback.SWITCH_OFF, f'{SWITCH_ENV}=0')
     if not readings.mount_is_tmpfs:
         return ScratchTempChoice(None, Fallback.MOUNT_NOT_TMPFS, f'{TMPFS_MOUNT} is not a tmpfs mount')
-    if readings.tmpfs_free_bytes < TMPFS_FREE_FLOOR_BYTES:
-        return _below(Fallback.TMPFS_FREE_BELOW_FLOOR, 'tmpfs free space', readings.tmpfs_free_bytes,
+    if readings.live_roots >= LIVE_ROOTS_CAP:
+        return ScratchTempChoice(
+            None, Fallback.LIVE_ROOTS_AT_CAP,
+            f'{readings.live_roots} other sessions hold live roots; the cap is {LIVE_ROOTS_CAP} roots, this one included',
+        )
+    reserved = readings.live_roots * ROOT_FOOTPRINT_BYTES
+    if readings.tmpfs_free_bytes - reserved < TMPFS_FREE_FLOOR_BYTES:
+        what = 'tmpfs free space'
+        if reserved:
+            what += f' net of {reserved} bytes reserved for {readings.live_roots} live roots'
+        return _below(Fallback.TMPFS_FREE_BELOW_FLOOR, what, readings.tmpfs_free_bytes - reserved,
                       TMPFS_FREE_FLOOR_BYTES)
     if readings.mem_available_bytes is not None and readings.mem_available_bytes < MEM_AVAILABLE_FLOOR_BYTES:
         return _below(Fallback.MEM_AVAILABLE_BELOW_FLOOR, 'MemAvailable', readings.mem_available_bytes,
@@ -216,12 +243,38 @@ def _cgroup_headroom_bytes(host: Host) -> int | None:
     return min(headrooms) if headrooms else None
 
 
+def _held_by_a_live_process(lock: Path) -> bool:
+    """Whether some open file holds *lock*'s flock; a shared probe lock, dropped at once, never reaps or blocks."""
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
+def _live_roots(mount: Path) -> int:
+    try:
+        locks = list(_private_parent(mount, os.getuid()).glob(f'*{_LOCK_SUFFIX}'))
+    except OSError:
+        return 0
+    return sum(1 for lock in locks if _held_by_a_live_process(lock))
+
+
 def read_host(host: Host = REAL_HOST) -> HostReadings:
     return HostReadings(
         mount_is_tmpfs=_mount_is_tmpfs(host),
         tmpfs_free_bytes=_tmpfs_free_bytes(host.mount),
         mem_available_bytes=_mem_available_bytes(host.meminfo_file),
         cgroup_headroom_bytes=_cgroup_headroom_bytes(host),
+        live_roots=_live_roots(host.mount),
     )
 
 
@@ -351,13 +404,18 @@ def _make_dirs_user_writable(root: Path) -> None:
 
 
 def release(held: HeldRoot) -> None:
-    """Remove *held*'s root, retrying once with its directories made writable, then its lock; never raises."""
+    """Remove *held*'s root, retrying once with its directories made writable, then its lock; never raises.
+
+    A root that survives keeps its lock file, unheld once the fd closes, so the next controlling session's
+    reap retries it: the reap finds roots only through their locks.
+    """
     shutil.rmtree(held.root, ignore_errors=True)
     if os.path.lexists(held.root):
         _make_dirs_user_writable(held.root)
         shutil.rmtree(held.root, ignore_errors=True)
-    with contextlib.suppress(OSError):
-        held.lock.unlink()
+    if not os.path.lexists(held.root):
+        with contextlib.suppress(OSError):
+            held.lock.unlink()
     with contextlib.suppress(OSError):
         os.close(held.lock_fd)
 
