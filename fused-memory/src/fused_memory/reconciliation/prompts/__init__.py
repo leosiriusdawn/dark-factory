@@ -30,7 +30,7 @@ PROJECT_ID_GUIDELINE = (
 # ---------------------------------------------------------------------------
 # Shared memory-amend / episode-mutation tool listing (esc-3391-1)
 # ---------------------------------------------------------------------------
-# Stage 1 and Stage 2 can already call all three of these tools today — neither
+# Stage 1 and Stage 2 can already call every tool listed here — neither
 # STAGE1_DISALLOWED nor STAGE2_DISALLOWED folds DISALLOW_MEMORY_WRITES
 # (cli_stage_runner.py) — but until now neither stage's "## Available Tools"
 # block named them, so the agent never learned they exist. `--disallowed-tools`
