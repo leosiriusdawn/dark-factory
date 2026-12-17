@@ -173,7 +173,7 @@ search(query="how to run tests", project_id="dark_factory", categories=["procedu
 
 ### Working with memory_hints on tasks
 
-Tasks may carry `memory_hints` in their metadata — structured pointers for prefetching context:
+Reconciliation attaches `memory_hints` to some tasks' metadata: pointers for prefetching context.
 
 ```json
 {
@@ -184,9 +184,17 @@ Tasks may carry `memory_hints` in their metadata — structured pointers for pre
 }
 ```
 
-To execute hints:
-1. Run each query via `search(query=..., project_id="dark_factory")`
-2. Look up each entity via `get_entity(name=..., project_id="dark_factory")`
+Only the first three queries (`HINT_QUERIES_EXECUTED` in
+`shared/src/shared/memory_hints.py`) are ever executed, by reconciliation and by
+the dispatched-agent briefing alike. A dispatched agent receives their results,
+less anything already in its `# Context` block, under `## Task Hints`, so it
+need do nothing more.
+
+To execute hints in an interactive session:
+1. Run each of the first three queries via `search(query=..., project_id="dark_factory")`
+2. Optionally look up an entity via `get_entity(name=..., project_id="dark_factory")`.
+   `entities` are reconciliation-internal pointers, often free-form strings rather
+   than graph node names, and are not part of the dispatched briefing.
 3. Compile results into working context before starting the task
 
 ### Filtering
@@ -216,10 +224,10 @@ To execute hints:
 
 1. **Recall memory context and the task tree:** run the queries in [Context Briefing](#context-briefing) below.
 
-2. **If working on a specific task**, fetch it and execute its memory_hints:
+2. **If working on a specific task** in an interactive session, fetch it and execute its memory_hints queries (a dispatched agent's briefing already did, under `## Task Hints`):
    ```
    get_task(id="7", project_root="/home/leo/src/dark-factory")
-   # Then execute any memory_hints queries and entity lookups
+   # Then run its first three memory_hints queries with search
    ```
 
 ### During a session

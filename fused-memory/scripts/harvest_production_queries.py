@@ -35,7 +35,12 @@ queries per dispatched agent. Each is one CLASS here, tagged with its era:
     ``RETIRED_TASK_TEMPLATE`` for journal rows written before it: their
     source no longer exists.
 
-Every briefing query fires at ``limit=5``, not the E2 default of 10.
+The briefing also relays up to three of a task's recon-authored
+``memory_hints.queries`` (``shared/src/shared/briefing_queries.py::TASK_HINT``,
+task 3254); they fire after the task query and have no template, so they fall
+to the residual tail as the production query shapes they are.
+
+Every templated briefing query fires at ``limit=5``, not the E2 default of 10.
 
 Everything no class claims is the residual long tail, which is sampled —
 frequency-led head plus a seeded random remainder — so the committed
