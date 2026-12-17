@@ -19,7 +19,13 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
-from shared.cancel_dispositions import legacy_reason, reason_record_to_json
+from shared.cancel_dispositions import (
+    CancelReason,
+    CancelReasonKind,
+    legacy_reason,
+    reason_record_to_json,
+    stamp_reason,
+)
 
 from fused_memory.backends.task_backend_errors import CancelReasonWriteAuthorityError
 
@@ -196,3 +202,36 @@ async def test_rewrite_audit_trail_carries_the_record(stack: Stack) -> None:
     with pytest.raises(CancelReasonWriteAuthorityError):
         await stack.backend.rewrite_audit_trail(task_id, stack.root, description=None, metadata=altered)
     assert (await _metadata(stack, task_id))['cancel_reason'] == metadata['cancel_reason']
+
+
+# --- submit_task: a task is born without one ----------------------------------------
+
+
+def _moot_record() -> dict[str, Any]:
+    return reason_record_to_json(
+        stamp_reason(
+            CancelReason(kind=CancelReasonKind.MOOT),
+            stamped_at=datetime(2026, 12, 15, tzinfo=UTC),
+            stamped_by=_CANCELLER,
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('planning_mode', [True, False])
+@pytest.mark.parametrize('carried', ['record', 'free-text'])
+async def test_submit_task_refuses_a_caller_cancel_reason(
+    stack: Stack, planning_mode: bool, carried: str,
+) -> None:
+    value = _moot_record() if carried == 'record' else 'cancelled before birth'
+    before = len((await stack.interceptor.get_tasks(stack.root))['tasks'])
+
+    result = await stack.call(
+        'submit_task', title=f'born cancelled {carried}', description='forged reason',
+        planning_mode=planning_mode, metadata={'cancel_reason': value},
+    )
+
+    assert result.get('error') == 'cancel_reason_write_authority', result
+    assert result['path'] == 'metadata.cancel_reason'
+    assert 'ticket' not in result
+    assert len((await stack.interceptor.get_tasks(stack.root))['tasks']) == before
