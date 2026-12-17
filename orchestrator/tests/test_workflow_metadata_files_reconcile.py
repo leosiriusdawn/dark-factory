@@ -997,6 +997,7 @@ def _make_replan_workflow(
         'reuse': [],
     }
     artifacts.write_plan(plan)
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(wf.session_id)
     wf.plan = artifacts.read_plan()
 

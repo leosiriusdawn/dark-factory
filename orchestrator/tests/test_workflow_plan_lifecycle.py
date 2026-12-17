@@ -3,7 +3,10 @@
 PRD plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D2:
 a PARTIAL plan takes the completion pass, a STAMPED plan whose base is on
 main is revalidated, and anything else is planned afresh. A SHELL plan left
-behind a stale plan.lock is deleted before fresh planning.
+behind a stale plan.lock is deleted before fresh planning. The post-review
+replan (boundary row 4) is a step-set pass like any other: an unconfirmed
+replan gets one completion pass, and its stamp keeps the fingerprint and
+base the plan carried before it.
 
 The architect is scripted at the agent-dispatch seam (``_invoke``), and
 each scripted pass calls the REAL plan-tools functions against the same
@@ -24,7 +27,12 @@ from _plan_model_helpers import read_model
 from shared.cli_invoke import AgentResult
 from shared.cli_result import CliSubtype
 
-from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, PlanState, TaskArtifacts
+from orchestrator.artifacts import (
+    PLAN_BASE_COMMIT_KEY,
+    PLAN_TASK_TEXT_FP_KEY,
+    PlanState,
+    TaskArtifacts,
+)
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.mcp.plan_tools import _add_plan_step, _confirm_plan, _create_plan
 from orchestrator.scheduler import BlastRadiusResult
@@ -101,6 +109,7 @@ def _pending(step_id: str, step_type: str) -> dict[str, Any]:
 
 def seed_plan(
     artifacts: TaskArtifacts, *, confirmed: bool, session: str | None, base: str | None = _PLAN_BASE,
+    task_text_fp: str | None = None,
 ) -> None:
     plan: dict[str, Any] = {
         'task_id': _TASK_ID, 'title': 'T', 'analysis': 'analysis', 'files': list(_FILES),
@@ -113,6 +122,8 @@ def seed_plan(
         plan['_created_at'] = _CREATED_AT
     if base is not None:
         plan[PLAN_BASE_COMMIT_KEY] = base
+    if task_text_fp is not None:
+        plan[PLAN_TASK_TEXT_FP_KEY] = task_text_fp
     artifacts.write_plan(plan)
 
 
@@ -304,3 +315,89 @@ class TestAPartialPassGetsOneCompletionPass:
         assert scene.invocations == 1
         scene.briefing.build_plan_completion_prompt.assert_awaited_once()
         scene.assert_stalled()
+
+
+_OLD_FP = 'fp-old'
+_OLD_BASE = 'base-old'
+
+
+def review_feedback() -> MagicMock:
+    reviews = MagicMock()
+    reviews.format_for_replan = MagicMock(return_value='REVIEW FEEDBACK')
+    return reviews
+
+
+@pytest.mark.asyncio
+class TestThePostReviewReplan:
+    """Row 4: ``_apply_review_replan`` over a STAMPED plan stamped against an older text and base."""
+
+    @pytest.fixture(autouse=True)
+    def stamped_plan(self, scene: Scene) -> None:
+        seed_plan(
+            scene.artifacts, confirmed=True, session=_PRIOR_SESSION, base=_OLD_BASE, task_text_fp=_OLD_FP,
+        )
+        self.set_task_scope = AsyncMock(return_value=BlastRadiusResult(applied=True))
+        scene.wf._set_task_scope = self.set_task_scope  # type: ignore[method-assign]
+
+    async def test_a_replan_cut_off_before_confirming_gets_one_completion_pass_then_stalls(self, scene: Scene):
+        scene.script([add_step('step-3')], result=cut_off_at_max_turns)
+        scene.script([])
+
+        outcome = await scene.wf._apply_review_replan(review_feedback())
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        scene.briefing.build_replan_prompt.assert_awaited_once()
+        scene.briefing.build_plan_completion_prompt.assert_awaited_once()
+        assert scene.invocations == 2
+        scene.assert_stalled()
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.PARTIAL
+        assert (plan.lifecycle.session_id, plan.lifecycle.created_at) == (_PRIOR_SESSION, _CREATED_AT)
+        self.set_task_scope.assert_not_awaited()
+
+    @pytest.mark.parametrize('replan', [
+        pytest.param([add_step('step-3'), confirm], id='adds_a_step'),
+        pytest.param(
+            [create, add_step('step-1', 'test'), add_step('step-2'), add_step('step-3'), confirm],
+            id='rebuilds_from_create_plan',
+        ),
+    ])
+    async def test_a_confirmed_replan_is_stamped_keeping_the_prior_fingerprint_and_base(
+        self, scene: Scene, replan: list[Action],
+    ):
+        scene.script(replan)
+
+        outcome = await scene.wf._apply_review_replan(review_feedback())
+
+        assert outcome is None
+        assert scene.invocations == 1
+        scene.briefing.build_plan_completion_prompt.assert_not_awaited()
+        scene.mark_blocked.assert_not_awaited()
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.session_id == scene.wf.session_id
+        assert (plan.lifecycle.task_text_fp, plan.lifecycle.base_commit) == (_OLD_FP, _OLD_BASE)
+        assert [step['id'] for step in plan.steps] == ['step-1', 'step-2', 'step-3']
+        assert scene.wf.plan == scene.artifacts.read_plan()
+
+    async def test_a_replan_that_leaves_the_plan_untouched_keeps_it_stamped(self, scene: Scene):
+        scene.script([])
+
+        outcome = await scene.wf._apply_review_replan(review_feedback())
+
+        assert outcome is None
+        scene.briefing.build_plan_completion_prompt.assert_not_awaited()
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert (plan.lifecycle.task_text_fp, plan.lifecycle.base_commit) == (_OLD_FP, _OLD_BASE)
+
+    async def test_a_replan_that_empties_the_steps_blocks(self, scene: Scene):
+        scene.script([create])
+
+        outcome = await scene.wf._apply_review_replan(review_feedback())
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        scene.briefing.build_plan_completion_prompt.assert_not_awaited()
+        scene.mark_blocked.assert_awaited_once()
+        assert scene.mark_blocked.await_args.args[0] == 'Architect replan produced no valid steps'
+        assert read_model(scene.artifacts).state is PlanState.SHELL
