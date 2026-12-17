@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import shlex
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -6694,59 +6695,72 @@ class TestMergeArchivalIntoASubdirectory:
 
     The drift check's legs archive there, so their files sit with the task
     they sampled yet stay apart from that task's own post-merge verify, which
-    writes the same ``attempt-1`` stems.  Same fixtures as
-    ``TestRunVerificationMergeArchival``: a worktree with no ``.task/``.
+    writes the same ``attempt-1`` stems.  The worktree has no ``.task/``, as a
+    merge worktree has none.  Each verify runs real, cheap commands through
+    its public entry point: a failing test command that prints a pytest
+    ``FAILED`` line, and for the scoped verify a stand-in ``pytest`` on the
+    module's PATH that writes the junit report it is asked for.
     """
 
     _TASK_ID = '9827'
+    _FAILING_TEST_COMMAND = "sh -c 'echo FAILED tests/test_x.py::test_x; exit 1'"
+    # The stand-in answers every pytest call with exit 0 and writes an empty
+    # report wherever --junitxml points.
+    _JUNIT_WRITING_PYTEST = (
+        '#!/bin/sh\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --junitxml) report="$2" ;;\n'
+        '    --junitxml=*) report="${1#--junitxml=}" ;;\n'
+        '  esac\n'
+        '  shift\n'
+        'done\n'
+        'if [ -n "$report" ]; then\n'
+        '  mkdir -p "$(dirname "$report")"\n'
+        '  printf \'<testsuites><testsuite name="pytest"/></testsuites>\' > "$report"\n'
+        'fi\n'
+    )
 
     def _make_config(self, tmp_path: Path, **overrides) -> OrchestratorConfig:
         return OrchestratorConfig(
             project_root=tmp_path,
-            test_command='cargo test --workspace',
-            lint_command='echo ok',
-            type_check_command='echo ok',
+            test_command=self._FAILING_TEST_COMMAND,
+            lint_command='true',
+            type_check_command='true',
             **overrides,
         )
 
-    @staticmethod
-    async def _failing_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
-        if 'cargo test' in cmd:
-            return 1, 'test FAILED: x', False
-        return 0, 'ok', False
-
     async def _run_verification(self, tmp_path: Path, archive_root: Path, **subdir):
-        with patch('orchestrator.verify._run_cmd', side_effect=self._failing_cmd):
-            return await run_verification(
-                tmp_path, self._make_config(tmp_path),
-                max_retries=0,
-                role='merge',
-                archive_root=archive_root,
-                task_id=self._TASK_ID,
-                **subdir,
-            )
+        return await run_verification(
+            tmp_path, self._make_config(tmp_path),
+            max_retries=0,
+            role='merge',
+            archive_root=archive_root,
+            task_id=self._TASK_ID,
+            **subdir,
+        )
 
     async def _run_scoped(self, tmp_path: Path, archive_root: Path, **subdir):
         (tmp_path / 'pkg' / 'tests').mkdir(parents=True)
         (tmp_path / 'pkg' / 'tests' / 'test_changed.py').write_text('def test_x(): pass\n')
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        stand_in = bin_dir / 'pytest'
+        stand_in.write_text(self._JUNIT_WRITING_PYTEST)
+        stand_in.chmod(0o755)
+        module = ModuleConfig(
+            prefix='pkg', test_command='pytest tests/',
+            verify_env={'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'},
+        )
 
-        async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
-            if '--junitxml' in cmd:
-                parts = cmd.split()
-                report = Path(parts[parts.index('--junitxml') + 1])
-                report.parent.mkdir(parents=True, exist_ok=True)
-                report.write_text('<testsuites><testsuite name="pytest"/></testsuites>')
-            return 0, '', False
-
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
-            return await run_scoped_verification(
-                tmp_path, self._make_config(tmp_path, merge_verify_breadth='full'),
-                [ModuleConfig(prefix='pkg', test_command='pytest tests/')],
-                task_files=['pkg/tests/test_changed.py'],
-                role='merge', is_merge_verify=True, max_retries=0,
-                task_id=self._TASK_ID, archive_root=archive_root,
-                **subdir,
-            )
+        return await run_scoped_verification(
+            tmp_path, self._make_config(tmp_path, merge_verify_breadth='full'),
+            [module],
+            task_files=['pkg/tests/test_changed.py'],
+            role='merge', is_merge_verify=True, max_retries=0,
+            task_id=self._TASK_ID, archive_root=archive_root,
+            **subdir,
+        )
 
     async def test_a_failing_merge_verify_archives_its_logs_and_summary_in_the_subdirectory(
         self, tmp_path: Path,
