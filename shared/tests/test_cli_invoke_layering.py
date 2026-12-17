@@ -1,4 +1,4 @@
-"""The layering guard of the CLI result, transcript, argv and account leaves (S20 β-ε; PRD B3 and B17).
+"""The layering guard of the CLI result, transcript, argv, account and runner leaves (S20 β-θ; PRD B3 and B17).
 
 The result leaf (``shared.cli_result``), the invocation classifier
 (``shared.invocation_outcome``), the failure projection
@@ -6,8 +6,11 @@ The result leaf (``shared.cli_result``), the invocation classifier
 argv leaf (``shared.claude_argv``), the usage gate and its three leaves (the
 account vocabulary ``shared.account_state``, the probe
 ``shared.account_probe`` and the scope-cap overlay ``shared.scope_caps``,
-S20 ε) sit BELOW ``shared.cli_invoke``:
-importing any of them must not load it.  Nor may a module of that set hide an import of a
+S20 ε), and the runner leaf (``shared.claude_runner``, S20 θ) sit BELOW
+``shared.cli_invoke``: importing any of them must not load it.  The runner
+leaf loads no loop or gate module either: ``shared.cli_invoke`` keeps only
+the retry state machine and binds the runner's ``invoke_claude_agent`` as
+its default dispatcher.  Nor may a module of that set hide an import of a
 first-party module inside a function body, which is how the old
 cli_invoke <-> invocation_outcome cycle stayed out of sight.  The argv leaf
 also sits beside, not above, the result and transcript leaves (D7): it loads
@@ -77,6 +80,8 @@ LOWER_MODULES = (
     'shared.account_state',
     'shared.account_probe',
     'shared.scope_caps',
+    # S20 θ: the runner leaf.
+    'shared.claude_runner',
 )
 
 #: The modules whose function bodies may not import a first-party module.
@@ -92,6 +97,7 @@ NO_FUNCTION_LOCAL_IMPORT_MODULES = (
     'shared.account_state',
     'shared.account_probe',
     'shared.scope_caps',
+    'shared.claude_runner',
 )
 
 #: (file name, imported module) pairs still imported inside a function, each
@@ -129,6 +135,37 @@ def test_the_argv_leaf_loads_no_result_or_transcript_module() -> None:
         f'importing shared.claude_argv loads {completed.stdout.strip()}: '
         'the argv leaf imports neither the result nor the transcript leaf'
     )
+
+
+#: The loop and gate modules the runner leaf must not load (D7): of the S20
+#: set it imports the result, argv and transcript leaves only.
+RUNNER_LEAF_FORBIDDEN = (
+    'shared.cli_invoke',
+    'shared.usage_gate',
+    'shared.invocation_outcome',
+    'shared.agent_failure',
+    'shared.account_state',
+)
+
+
+def test_the_runner_leaf_loads_no_loop_or_gate_module() -> None:
+    probe = (
+        'import sys, shared.claude_runner; '
+        f'print(sorted(m for m in {RUNNER_LEAF_FORBIDDEN!r} if m in sys.modules))'
+    )
+    completed = run_on_own_time([sys.executable, '-c', probe], budget=_PROBE_OWN_TIME_BUDGET_SECS)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == '[]', (
+        f'importing shared.claude_runner loads {completed.stdout.strip()}: '
+        'the runner leaf imports no loop or gate module'
+    )
+
+
+def test_the_loop_default_dispatcher_is_the_runners() -> None:
+    import shared.claude_runner as claude_runner
+    import shared.cli_invoke as cli_invoke
+
+    assert cli_invoke.invoke_claude_agent is claude_runner.invoke_claude_agent
 
 
 def test_no_function_local_first_party_import() -> None:
@@ -199,11 +236,19 @@ MOVED: dict[str, str] = {
     'no_mcp_servers_config': 'shared.claude_argv.no_mcp_servers_config',
     'apply_spawn_env': 'shared.claude_argv.apply_spawn_env',
     'require_non_blank_prompt': 'shared.claude_argv.require_non_blank_prompt',
+    # S20 θ: the runner leaf's public names (invoke_claude_agent stays bound
+    # in cli_invoke as the loop's default dispatcher, so a patch of it there
+    # still takes effect and it is not a moved name).
+    'run_cli_subprocess': 'shared.claude_runner.run_cli_subprocess',
+    'CliRunner': 'shared.claude_runner.CliRunner',
+    'ArgvWrapper': 'shared.claude_runner.ArgvWrapper',
+    'TranscriptWatch': 'shared.claude_runner.TranscriptWatch',
 }
 
 #: The modules the block's redundant-alias imports come from.
 HOME_MODULES = frozenset({
     'shared.cli_result', 'shared.agent_failure', 'shared.transcript', 'shared.claude_argv',
+    'shared.claude_runner',
 })
 
 #: Files still importing a moved name through shared.cli_invoke (an import,
@@ -473,6 +518,29 @@ _EXCLUDED = frozenset({
 
 
 @functools.cache
+def _runner_only() -> dict[str, str]:
+    """Every name the runner leaf binds that cli_invoke does not, mapped to its home.
+
+    Derived from the two modules' namespaces, so it cannot drift when the
+    runner gains or loses a global (B17): a patch of
+    ``shared.cli_invoke.<name>`` for one of these would raise AttributeError
+    after θ, and re-exporting it would turn that into a silent no-op.
+    """
+    import shared.claude_runner as claude_runner
+    import shared.cli_invoke as cli_invoke
+
+    return {
+        name: f'shared.claude_runner.{name}'
+        for name in vars(claude_runner)
+        if not (name.startswith('__') and name.endswith('__')) and name not in vars(cli_invoke)
+    }
+
+
+def _scanned_names() -> dict[str, str]:
+    return {**MOVED, **_runner_only()}
+
+
+@functools.cache
 def _live_uses() -> tuple[MovedNameUse, ...]:
     """Every moved-name use in the tracked tree; computed once per session."""
     leaf = OLD_MODULE.rpartition('.')[2]
@@ -483,7 +551,7 @@ def _live_uses() -> tuple[MovedNameUse, ...]:
         source = (_REPO_ROOT / path).read_text(encoding='utf-8', errors='replace')
         if leaf not in source:
             continue
-        uses.extend(moved_name_uses(path, source, old_module=OLD_MODULE, moved=MOVED))
+        uses.extend(moved_name_uses(path, source, old_module=OLD_MODULE, moved=_scanned_names()))
     return tuple(uses)
 
 
@@ -521,3 +589,18 @@ def test_import_and_patch_owners_agree() -> None:
         if IMPORT_ALLOWLIST[path] != PATCH_ALLOWLIST[path]
     )
     assert not split, f'paths owned by one leaf for imports and another for patches: {split}'
+
+
+def test_a_runner_patch_through_cli_invoke_is_named_with_its_home() -> None:
+    """B17's own example: a runner global patched through cli_invoke is reported."""
+    uses = moved_name_uses(
+        'fixture.py', "patch('shared.cli_invoke.terminate_process_group')\n",
+        old_module=OLD_MODULE, moved=_scanned_names(),
+    )
+    assert [(u.kind, u.name, u.home) for u in uses] == [
+        ('patch', 'terminate_process_group', 'shared.claude_runner.terminate_process_group'),
+    ]
+    failures = allowlist_failures(uses, PATCH_ALLOWLIST, 'PATCH_ALLOWLIST', old_module=OLD_MODULE)
+    assert any(
+        'fixture.py' in f and 'shared.claude_runner.terminate_process_group' in f for f in failures
+    ), failures
