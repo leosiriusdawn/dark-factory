@@ -383,9 +383,7 @@ class TestCancellation:
 def test_subprocess_result_is_frozen() -> None:
     result = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        mutable: Any = result
-        mutable.returncode = 1
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, result, 'returncode', 1)
 
 
 @pytest.fixture
