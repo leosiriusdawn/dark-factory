@@ -145,6 +145,8 @@ _SRC_TREES = (
 _ALLOWED_RENAMERS = {
     ('shared/src/shared/safe_io.py', 'atomic_write_text'):
         'THE consolidated implementation — the one blessed home for this pattern.',
+    ('shared/src/shared/safe_io.py', 'write_staged_texts'):
+        'The consolidated multi-file staged writer: every body to a temp before any replace.',
     ('shared/src/shared/safe_io.py', 'load_json_or_warn'):
         'Quarantine rename of a corrupt file (<name>.corrupt); not a write path.',
     ('orchestrator/src/orchestrator/fleet_files.py', 'atomic_write_text'):

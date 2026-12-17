@@ -88,7 +88,7 @@ if TYPE_CHECKING:
         strip_directory_locks,
     )
     from shared.mcp_idempotency import MUTATING_TASK_TOOLS, maybe_inject_client_op_id
-    from shared.safe_io import atomic_write_text, load_json_or_warn
+    from shared.safe_io import atomic_write_text, load_json_or_warn, write_staged_texts
     from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
     from shared.transcript import (
         TranscriptEvidence,
@@ -199,6 +199,7 @@ _SYMBOL_MODULE: dict[str, str] = {
     # shared.safe_io
     'load_json_or_warn': 'safe_io',
     'atomic_write_text': 'safe_io',
+    'write_staged_texts': 'safe_io',
     # shared.sqlite_sync_base
     'apply_full_durability_pragmas_sync': 'sqlite_sync_base',
     # shared.transcript
@@ -355,4 +356,5 @@ __all__ = [
     'maybe_inject_client_op_id',
     'load_json_or_warn',
     'atomic_write_text',
+    'write_staged_texts',
 ]
