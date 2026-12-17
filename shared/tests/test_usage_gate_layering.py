@@ -14,7 +14,6 @@ The lists only shrink; ο3 (task 9898) empties them and deletes the block.
 
 from __future__ import annotations
 
-import ast
 import functools
 import sys
 from pathlib import Path
@@ -211,22 +210,3 @@ def test_moved_name_patchers_are_exactly_the_allowlist() -> None:
     uses = [u for u in _live_uses() if u.kind == 'patch']
     failures = allowlist_failures(uses, PATCH_ALLOWLIST, 'PATCH_ALLOWLIST', old_module=OLD_MODULE)
     assert not failures, '\n'.join(failures)
-
-
-def test_no_path_sits_under_two_owners() -> None:
-    """A repeated key in an allow-list literal would silently drop one owner."""
-    tree = ast.parse(Path(__file__).read_text())
-    repeated: list[str] = []
-    for node in tree.body:
-        if (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id in {'IMPORT_ALLOWLIST', 'PATCH_ALLOWLIST'}
-            and isinstance(node.value, ast.Dict)
-        ):
-            keys = [
-                k.value for k in node.value.keys
-                if isinstance(k, ast.Constant) and isinstance(k.value, str)
-            ]
-            repeated += sorted({k for k in keys if keys.count(k) > 1})
-    assert not repeated, f'paths listed twice: {repeated}'

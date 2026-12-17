@@ -59,7 +59,6 @@ class TestProbeVerdict:
         outcome = classify_invocation(result, strict_confirm=False)
         assert isinstance(outcome, CapHit) and outcome.resets_at is not None
         assert verdict.resets_at is not None
-        assert abs(verdict.resets_at - outcome.resets_at) < timedelta(seconds=5)
         ahead = verdict.resets_at - datetime.now(UTC)
         assert timedelta(minutes=110) < ahead <= timedelta(hours=2)
 

@@ -6,11 +6,8 @@ account-level phase machine (invariant S5).  This module holds the overlay's
 deadline math as pure functions, and :class:`ScopeCaps`, which owns only the
 per-scope wake events and the per-scope last-selected-account map.
 
-The account list and the backoff are handed in on every call, never captured:
-gates are built through ``UsageGate.__new__`` in some tests
-(``orchestrator/tests/_orch_helpers.py::build_usage_gate``), and tests
-reassign ``gate._accounts`` after construction.  The gate supplies the backoff
-as ``timedelta(seconds=config.max_probe_interval_secs)``.
+The account list and the backoff are passed per call, so the overlay holds no
+copy of gate state.
 """
 
 from __future__ import annotations

@@ -8,8 +8,9 @@ an already CAPPED account moves its reset without writing a second
 never moves the account.
 
 Rows are read from a real ``CostStore``.  The gate writes its events
-fire-and-forget, so each read first awaits the gate's pending write tasks
-BEFORE ``gate.shutdown()``, which cancels pending writes.
+fire-and-forget, so each read first awaits them through
+``UsageGate.flush_events`` BEFORE ``gate.shutdown()``, which cancels pending
+writes.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
@@ -40,15 +41,8 @@ def _window() -> tuple[str, str]:
 async def _rows_after_writes(
     gate: UsageGate, store: CostStore, window: tuple[str, str],
 ) -> list[dict]:
-    """Await every cost-event write the gate has scheduled, then read the rows.
-
-    ``_fire_cost_event`` keeps each write task in ``gate._background_tasks``
-    until it finishes, so an empty set is the signal that every row the gate
-    scheduled has landed.  The set is re-read after each gather because a
-    write scheduled meanwhile joins it.
-    """
-    while pending := list(gate._background_tasks):
-        await asyncio.gather(*pending)
+    """Await every cost-event write the gate has scheduled, then read the rows."""
+    await gate.flush_events()
     return await store.account_events_in_window(*window)
 
 
@@ -162,3 +156,39 @@ class TestOneCapEventWriterAndItsResumedDual:
 
         [resumed] = _of(rows, 'resumed', 'a')
         assert json.loads(resumed['details']) == {'label': 'probe #1 confirmed'}
+
+
+class TestFlushEvents:
+    async def test_waits_for_a_write_still_in_flight_and_one_it_schedules(self) -> None:
+        released = asyncio.Event()
+        saved: list[str] = []
+
+        async def save_account_event(**kwargs) -> None:
+            if kwargs['event_type'] == 'first':
+                await released.wait()
+                gate._fire_cost_event('a', 'second', '{}')
+            saved.append(kwargs['event_type'])
+
+        store = AsyncMock()
+        store.save_account_event = AsyncMock(side_effect=save_account_event)
+        gate = make_gate(['a'], cost_store=store)
+        try:
+            gate._fire_cost_event('a', 'first', '{}')
+            flush = asyncio.create_task(gate.flush_events())
+            await asyncio.sleep(0)
+            assert not flush.done()
+            assert saved == []
+
+            released.set()
+            await flush
+
+            assert saved == ['first', 'second']
+        finally:
+            await gate.shutdown()
+
+    async def test_returns_at_once_with_nothing_pending(self) -> None:
+        gate = make_gate(['a'], cost_store=None)
+        try:
+            await gate.flush_events()
+        finally:
+            await gate.shutdown()

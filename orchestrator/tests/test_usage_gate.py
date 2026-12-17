@@ -1066,11 +1066,9 @@ async def _drain_cost_events(gate) -> None:
     """Await the gate's fire-and-forget cost-event writes.
 
     Since task 9804 (D11) _transition writes the 'resumed' row through the
-    gate's fire-and-forget writer, so it lands one tick after the loop returns.
+    gate's fire-and-forget writer, so it lands after the loop returns.
     """
-    tasks = list(getattr(gate, '_background_tasks', ()))
-    if tasks:
-        await asyncio.gather(*tasks)
+    await gate.flush_events()
 
 
 class TestCostStoreResumedEvent:

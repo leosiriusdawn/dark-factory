@@ -32,7 +32,6 @@ class Owner(NamedTuple):
     task_id: int
 
 
-EPSILON = Owner('ε', 9804)
 XI1 = Owner('ξ1', 9870)
 XI2 = Owner('ξ2', 9872)
 XI3 = Owner('ξ3', 9875)

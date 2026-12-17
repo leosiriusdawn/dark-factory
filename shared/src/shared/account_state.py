@@ -61,8 +61,8 @@ class AccountPhase(StrEnum):
 
 
 class IllegalTransitionError(Exception):
-    """Raised by :meth:`UsageGate._transition` on a phase edge not present in
-    ``_LEGAL_TRANSITIONS``. Account state is left unchanged."""
+    """Raised by ``shared.usage_gate.UsageGate._transition`` on a phase edge
+    :func:`is_legal_edge` rejects. Account state is left unchanged."""
 
 
 class ProbeSpawnError(Exception):
@@ -71,17 +71,18 @@ class ProbeSpawnError(Exception):
     An INFRASTRUCTURE fault — a missing or non-executable ``claude`` binary, a
     broken self-update symlink, an unresolvable PATH — never a usage cap. The
     distinction matters because the two are indistinguishable downstream once
-    collapsed: the probe (today ``shared.account_probe.run_probe``, which
-    raises this from its spawn) used to swallow the spawn's ``FileNotFoundError`` and return the same
-    ``False`` it returns for "the probe ran and the account is still capped", so
+    collapsed: the probe used to swallow the spawn's ``FileNotFoundError``
+    and return the same ``False`` it returned for "the probe ran and the
+    account is still capped", so
     ``UsageGate._account_resume_probe_loop`` took the cap path, invented a
     reset time an hour out, and reported a synthetic countdown forever. A
     permanent host fault presented as a self-inflicted usage cap.
 
     INVARIANT: raised ONLY when the spawn itself failed. A non-zero exit, a
     probe timeout, a mid-read ``BrokenPipeError``, or a successfully parsed cap
-    message all mean the probe RAN, and all keep their existing ``bool``
-    verdict. Callers rely on that: a raised ProbeSpawnError is proof that
+    message all mean the probe RAN, and all return a verdict
+    (``shared.account_probe.run_probe`` raises this from its spawn alone).
+    Callers rely on that: a raised ProbeSpawnError is proof that
     nothing was learned about the account's capacity.
 
     Deliberately derives from ``Exception``, NOT from ``OSError``, even though
@@ -122,6 +123,11 @@ _LEGAL_TRANSITIONS: dict[AccountPhase, frozenset[AccountPhase]] = {
     AccountPhase.CAPPED: frozenset({AccountPhase.PROBING}),
     AccountPhase.AUTH_FAILED: frozenset({AccountPhase.AVAILABLE, AccountPhase.CAPPED}),
 }
+
+
+def is_legal_edge(old: AccountPhase, new: AccountPhase) -> bool:
+    """Whether ``old -> new`` is an edge of the account phase machine (PRD §7.3)."""
+    return new in _LEGAL_TRANSITIONS.get(old, frozenset())
 
 
 def scope_for(model: str, config: UsageCapConfig) -> str | None:
@@ -203,7 +209,7 @@ class AccountState:
     # --- Legacy-compat boolean shim -----------------------------------
     #
     # capped/probing/probe_in_flight/auth_failed used to be four independent
-    # dataclass fields, mutated directly across ~10 sites in this module and
+    # dataclass fields, mutated directly across ~10 sites in ``shared.usage_gate`` and
     # read/written by sibling test files outside this task's edit scope
     # (test_concurrency.py, test_usage_gate_exhaustive.py, test_auth_failed.py,
     # test_probe_loop.py, test_failover_integration.py, and

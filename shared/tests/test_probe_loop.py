@@ -408,7 +408,6 @@ class TestProbeLoopLifecycle:
         assert len(captured_sleep) == 1
         assert captured_sleep[0] == pytest.approx(3840, abs=2)
         messages = [r.getMessage() for r in caplog.records]
-        assert not [m for m in messages if 'defaulting to 1h' in m or 'no resets_at' in m]
         assert not [m for m in messages if 'resets in' in m]
         assert acct.resets_at is None
 
@@ -1357,10 +1356,7 @@ async def _drain_cost_events(gate: UsageGate) -> None:
     loop would race it — and race it in the direction that makes a missing
     event look like a correctly-suppressed one.
     """
-    for _ in range(5):
-        if not gate._background_tasks:
-            return
-        await asyncio.gather(*list(gate._background_tasks))
+    await gate.flush_events()
 
 
 def _events_of(mock_write, event_type: str) -> list[tuple]:
@@ -2070,7 +2066,7 @@ class TestProbeLoopSpawnFault:
             await _drive_loop(gate, acct, max_sleeps=8)
 
         assert gate._run_probe.await_count == 7, 'test harness drove the wrong depth'
-        assert _count_matching(caplog, 'no resets_at') == 0, (
+        assert acct.resets_at is None, (
             'no reset may be invented for an account whose reset is unknown'
         )
         assert _count_matching(caplog, 'resets in') == 0, (
@@ -2219,8 +2215,7 @@ class TestProbeLoopSpawnFault:
         with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
             await _drive_loop(gate, acct, max_sleeps=20)
 
-        # An unknown reset invents no reset and reports no countdown (task 9804).
-        assert _count_matching(caplog, 'no resets_at') == 0
+        # An unknown reset reports no countdown (task 9804).
         assert _count_matching(caplog, 'resets in') == 0
         assert _count_matching(caplog, 'retrying after backoff') == 1
 

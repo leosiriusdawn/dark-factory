@@ -1407,7 +1407,6 @@ class TestGateWrittenCapsClose:
     """
 
     async def test_clock_and_sighup_ended_caps_have_an_end(self, tmp_path, monkeypatch):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from shared.config_models import AccountConfig, UsageCapConfig
@@ -1445,11 +1444,9 @@ class TestGateWrittenCapsClose:
                 with patch('shared.usage_gate.load_dotenv'):
                     await gate._on_sighup_async()
 
-                # The gate writes its rows fire-and-forget, keeping each
-                # write task in _background_tasks until it lands; await them
-                # all before shutdown() cancels any still pending.
-                while pending := list(gate._background_tasks):
-                    await asyncio.gather(*pending)
+                # The gate writes its rows fire-and-forget; await them all
+                # before shutdown() cancels any still pending.
+                await gate.flush_events()
             finally:
                 await gate.shutdown()
 

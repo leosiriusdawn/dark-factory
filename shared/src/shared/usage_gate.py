@@ -58,6 +58,7 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
+from shared.account_state import is_legal_edge
 from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
@@ -753,11 +754,11 @@ class UsageGate:
         warning exactly as ``confirm_account_ok``/``detect_cap_hit`` left it.
 
         Raises :class:`IllegalTransitionError` — without mutating any state
-        — if ``new_phase`` is not a legal edge from ``acct.phase`` per
-        ``_LEGAL_TRANSITIONS``, unless ``force=True`` (reserved for
+        — if ``new_phase`` is not a legal edge from ``acct.phase``
+        (``shared.account_state.is_legal_edge``), unless ``force=True`` (reserved for
         ``_on_sighup_async``'s operator-driven hard reset to AVAILABLE).
         """
-        if not force and new_phase not in _LEGAL_TRANSITIONS.get(acct.phase, frozenset()):
+        if not force and not is_legal_edge(acct.phase, new_phase):
             logger.error(
                 'Illegal phase transition for account %r: %s -> %s (reason=%r)',
                 acct.name,
@@ -905,11 +906,12 @@ class UsageGate:
         (D11).  The overwrite is verbatim, as before: whether a repeat without
         a reset should erase a known one is not this method's question.
 
-        Raises :class:`IllegalTransitionError` unless *acct* is CAPPED (INV-2):
-        any other phase takes its reset only through a phase edge.
+        Raises :class:`ValueError` unless *acct* is CAPPED (INV-2): any other
+        phase takes its reset only through a phase edge.  Not
+        :class:`IllegalTransitionError`: no edge is attempted here.
         """
         if acct.phase != AccountPhase.CAPPED:
-            raise IllegalTransitionError(
+            raise ValueError(
                 f'resets_at of account {acct.name!r} refreshed in phase {acct.phase}: '
                 'only a CAPPED account takes a repeat reset'
             )
@@ -2812,6 +2814,22 @@ class UsageGate:
             resets_at=verdict.resets_at,
             reason=verdict.reason,
         )
+
+    async def flush_events(self) -> None:
+        """Wait until every fire-and-forget task the gate has spawned has finished.
+
+        These are the cost-event writes (``cap_hit``, ``resumed``,
+        ``auth_failed`` …) and a SIGHUP reset.  A task scheduled while waiting
+        is waited for too, so on return every row already owed has landed.
+        Unlike :meth:`shutdown` it cancels nothing.
+
+        Only unfinished tasks are awaited: a finished one stays in the set
+        until its discard callback runs, and a gather over finished tasks
+        returns without yielding to the loop, so waiting for an empty set
+        would spin.
+        """
+        while pending := [t for t in getattr(self, '_background_tasks', ()) if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def shutdown(self) -> None:
         """Cancel all resume probe tasks and drain in-flight background cost-event tasks."""

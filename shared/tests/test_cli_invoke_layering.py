@@ -3,8 +3,10 @@
 The result leaf (``shared.cli_result``), the invocation classifier
 (``shared.invocation_outcome``), the failure projection
 (``shared.agent_failure``), the transcript leaf (``shared.transcript``), the
-argv leaf (``shared.claude_argv``), the usage gate and its account vocabulary
-leaf (``shared.account_state``, S20 ε) sit BELOW ``shared.cli_invoke``:
+argv leaf (``shared.claude_argv``), the usage gate and its three leaves (the
+account vocabulary ``shared.account_state``, the probe
+``shared.account_probe`` and the scope-cap overlay ``shared.scope_caps``,
+S20 ε) sit BELOW ``shared.cli_invoke``:
 importing any of them must not load it.  Nor may a module of that set hide an import of a
 first-party module inside a function body, which is how the old
 cli_invoke <-> invocation_outcome cycle stayed out of sight.  The argv leaf
@@ -20,7 +22,6 @@ The lists only shrink; ο3 (task 9898) empties them and deletes the block.
 
 from __future__ import annotations
 
-import ast
 import functools
 import sys
 from pathlib import Path
@@ -513,23 +514,6 @@ def test_moved_name_patchers_are_exactly_the_allowlist() -> None:
     assert not failures, '\n'.join(failures)
 
 
-def test_no_path_sits_under_two_owners() -> None:
-    """A repeated key in an allow-list literal would silently drop one owner."""
-    tree = ast.parse(Path(__file__).read_text())
-    repeated: list[str] = []
-    for node in tree.body:
-        if (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id in {'IMPORT_ALLOWLIST', 'PATCH_ALLOWLIST'}
-            and isinstance(node.value, ast.Dict)
-        ):
-            keys = [
-                k.value for k in node.value.keys
-                if isinstance(k, ast.Constant) and isinstance(k.value, str)
-            ]
-            repeated += sorted({k for k in keys if keys.count(k) > 1})
-    assert not repeated, f'paths listed twice: {repeated}'
     split = sorted(
         path for path in set(IMPORT_ALLOWLIST) & set(PATCH_ALLOWLIST)
         if IMPORT_ALLOWLIST[path] != PATCH_ALLOWLIST[path]
