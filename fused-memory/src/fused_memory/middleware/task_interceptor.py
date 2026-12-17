@@ -6,7 +6,7 @@ import dataclasses
 import json
 import logging
 import uuid as uuid_mod
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -2855,12 +2855,54 @@ class TaskInterceptor:
         )
 
     def hold_emit(self, project_root: str) -> HoldEmit:
-        """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
+        """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes.
+
+        Each event goes through ``_journal``, so the queue keeps its SQLite commit off the request
+        path. A bulk promotion takes :meth:`hold_emit_batch` instead.
+        """
 
         async def emit(event_type: EventType, payload: Mapping[str, object]) -> None:
             await self._journal(self._make_event(event_type, project_root, dict(payload)))
 
         return emit
+
+    @contextlib.asynccontextmanager
+    async def hold_emit_batch(self, project_root: str) -> AsyncIterator[HoldEmit]:
+        """An emitter for a bulk promotion (the holder release): its events land in ONE buffer write.
+
+        The yielded emit only collects. On exit, even when the walk raised, so that promotions
+        which already landed are journaled, the batch is written with ``EventBuffer.push_many``.
+        It bypasses the queue, whose depth every project's backlog gate counts
+        (``fused_memory/recon_state/backlog_policy.py::BacklogPolicy.current_backlog``), so a
+        release of thousands of tasks neither bursts it nor pays one commit per event.
+        """
+        events: list[ReconciliationEvent] = []
+
+        async def emit(event_type: EventType, payload: Mapping[str, object]) -> None:
+            events.append(self._make_event(event_type, project_root, dict(payload)))
+
+        try:
+            yield emit
+        finally:
+            await self._journal_batch(project_root, events)
+
+    async def _journal_batch(self, project_root: str, events: Sequence[ReconciliationEvent]) -> None:
+        """Write *events* in one ``push_many``; if that fails, journal each one through ``_journal``.
+
+        The fallback loses none of them: the queued path retries and dead-letters.
+        """
+        if not events:
+            return
+        try:
+            await self.buffer.push_many(events)
+        except Exception:
+            logger.warning(
+                'hold_emit_batch: the one buffer write of %d hold events for %s failed; '
+                'journaling each through the queue instead',
+                len(events), project_root, exc_info=True,
+            )
+            for event in events:
+                await self._journal(event)
 
     async def _promote_on_transition(
         self,
@@ -2875,14 +2917,19 @@ class TaskInterceptor:
     ) -> None:
         """Decision 14 at the status chokepoint; the caller holds the write lock and the write landed.
 
-        An explicit release promotes every held follow-up; a landing that starts a task waiting
+        An explicit release promotes every held follow-up, journaled in one buffer write
+        (:meth:`hold_emit_batch`); a landing that starts a task waiting
         (:func:`followup_hold.starts_waiting`) promotes the held tasks it depends on.
         """
-        emit = self.hold_emit(project_root)
         if releases_holder(before, status, release_holder=release_holder):
-            await release_held(tm, project_root, int(task_id), emit=emit)
+            await self._release_held(tm, project_root, task_id)
         elif starts_waiting(old_status, status):
-            await promote_dependencies_of(tm, project_root, int(task_id), emit=emit)
+            await promote_dependencies_of(tm, project_root, int(task_id), emit=self.hold_emit(project_root))
+
+    async def _release_held(self, tm: TaskBackendProtocol, project_root: str, task_id: str) -> tuple[int, ...]:
+        """``followup_hold.release_held`` with its events journaled in one buffer write."""
+        async with self.hold_emit_batch(project_root) as emit:
+            return await release_held(tm, project_root, int(task_id), emit=emit)
 
     async def _repeat_release(
         self,
@@ -2902,7 +2949,7 @@ class TaskInterceptor:
         if interceptor_write_succeeded(result) and releases_holder(before, status, release_holder=release_holder):
             await self._run_promotion(
                 PromotionStage.RELEASE_HOLDER,
-                lambda: release_held(tm, project_root, int(task_id), emit=self.hold_emit(project_root)),
+                lambda: self._release_held(tm, project_root, task_id),
                 project_root=project_root, task_id=task_id, result=result,
             )
         return result
