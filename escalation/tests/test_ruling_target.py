@@ -9,6 +9,7 @@ ruling can reach no task.
 from __future__ import annotations
 
 import pytest
+
 from escalation.action_effects import (
     WORKFLOW_ABANDON,
     WORKFLOW_NONE,

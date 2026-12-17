@@ -688,6 +688,12 @@ RESOLUTION_CLASSES: frozenset[str] = frozenset({
 })
 
 
+def is_sentinel_subject(task_id: str) -> bool:
+    """True when *task_id* is a harness sentinel's dunder id, naming no store task; the shared predicate task 5501 adopts."""
+    # Eventual replacement: plans/review-all-s1-one-escalation-filing-entry-point-prd.md::Sentinel
+    return task_id.startswith('__')
+
+
 @dataclass
 class Escalation:
     id: str  # "esc-{task_id}-{seq}"
@@ -1025,6 +1031,12 @@ class Escalation:
     # skips it. Zero migration via the from_dict filter.
     halt_released_at: str | None = None
     halt_release_note: str = ''
+    # The store task a restart or abandon ruled on this sentinel-subject record
+    # acts on (task 14098). Written at filing by a sentinel filer whose alarm
+    # concerns one task. None on task-subject and legacy records. Reader:
+    # escalation/src/escalation/ruling_target.py::ruling_target. Zero migration
+    # via the from_dict filter.
+    target_task_id: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
