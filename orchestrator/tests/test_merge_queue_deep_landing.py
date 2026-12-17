@@ -1016,6 +1016,7 @@ class _WalkedPrefix:
     queued_normal_request_ids: tuple[str, ...]
     request_ids: Mapping[str, str]
     states: Mapping[str, str | None]
+    last_known_main_sha: str | None
     truncator_events: tuple[str, ...]
     permits_before_build: Mapping[str, Any]
     permits_after_build: Mapping[str, Any]
@@ -1057,6 +1058,7 @@ async def _walk_prefix(
     queued_in_all_lanes = tuple(queued_in_lane(worker, ALL_LANES))
     queued_normal_request_ids = tuple(queued_request_ids(worker, 'normal'))
     states = MappingProxyType({tid: _state_of(worker, req.request_id) for tid, req in reqs.items()})
+    last_known_main_sha = worker.last_known_main_sha
     permits_after_verify = frozen_record(s['permits_after_verify'])
     lane_releases = tuple(s['lane_releases'])
     hook_calls = tuple(seen)
@@ -1096,6 +1098,7 @@ async def _walk_prefix(
         queued_normal_request_ids=queued_normal_request_ids,
         request_ids=MappingProxyType({tid: req.request_id for tid, req in reqs.items()}),
         states=states,
+        last_known_main_sha=last_known_main_sha,
         truncator_events=truncator_events,
         permits_before_build=frozen_record(s['permits_before_build']),
         permits_after_build=frozen_record(s['permits_after_build']),
@@ -1252,6 +1255,20 @@ class TestInOrderCasWalk:
         )
         assert list(w.queued_normal_request_ids) == [w.request_ids[_DELTA_TRUNCATOR]], (
             'it stays queued for its ordinary sequential path'
+        )
+
+    @_WALKED_PREFIX
+    async def test_the_main_sha_cache_ends_at_the_last_landed_link(self, walked_prefix: _WalkedPrefix) -> None:
+        """(f) Each landed link refreshes the main-sha cache, so it ends at the tip.
+
+        The head path writes the head's merge commit just before the walk; a
+        dropped per-link write would leave the cache there, behind real main.
+        """
+        w = walked_prefix
+
+        assert w.last_known_main_sha == w.main_after, (
+            f'the main-sha cache holds {w.last_known_main_sha!r}; it must hold the landed '
+            f"tip {w.main_after!r}, not the head's merge commit {w.head_mc!r}"
         )
 
 
