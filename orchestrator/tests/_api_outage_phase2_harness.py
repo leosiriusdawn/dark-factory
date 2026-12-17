@@ -281,6 +281,7 @@ class _WorkflowFactory:
             **kwargs,
             'steward_factory': self._stewards.get(member.task_id),
             'initial_plan': one_step_plan(member.task_id) if member.starts_planned else None,
+            'initial_plan_origin': 'injected',
             'task_verify': self._verify,
         })
         self._sequence += 1
