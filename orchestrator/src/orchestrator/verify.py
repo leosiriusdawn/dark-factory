@@ -93,8 +93,8 @@ from orchestrator.cargo_scope import (
     files_to_crates,
     read_workspace_crates,
 )
-from orchestrator.command_resources_event import LOCAL_RUNNER, emit_command_resources
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.command_resources_event import emit_command_resources_off_loop
+from orchestrator.config import LOCAL_VERIFY_HOST_NAME, ModuleConfig, OrchestratorConfig
 
 # The discriminator's VOCABULARY only (flake-ledger PRD task β). Deliberately
 # NOT record_flake_occurrence / open_debt: `confirm_isolated_rerun_verdict` is
@@ -3584,8 +3584,11 @@ def _build_summary_payload(
     entry (``verify_runner.py::RemoteRunner._archive_failure_streams``). Such
     an entry stands for every command of its leg, so it carries the leg's
     records as the list ``leg_resources`` instead (task 10459): None when the
-    remote result carried no records. ``leg_resources`` is None on every
-    other entry. ``.get`` serves both keys on runs that lack them.
+    remote result carried no records. A remote leg with no output stream has
+    no entry, so a red remote summary holds records only for the legs that
+    printed; the ``verify_command_resources`` runs.db events are the complete
+    copy. ``leg_resources`` is None on every other entry. ``.get`` serves both
+    keys on runs that lack them.
 
     A NEGATIVE rc is not a quiet outcome — it is asyncio reporting that the
     process was terminated by signal ``-rc`` and never got to exit at all, so
@@ -5691,12 +5694,18 @@ class CheckRun:
 
     def command_resources(self) -> tuple[CommandResources, ...]:
         """The C4 record of each command this check ran in this pass: its own, or each
-        executed segment's; () when skipped or carried over."""
+        executed segment's; () when skipped or carried over.
+
+        A segment holds its record as the ``to_dict()`` this module built, so it
+        decodes strictly: a failure is a local construction bug, never wire damage.
+        """
         if self.cmd is None or self.carried_over:
             return ()
         if self.segments is not None:
-            executed = [seg['resources'] for seg in self.segments if seg.get('resources') is not None]
-            return command_resources_from_wire(executed) or ()
+            return tuple(
+                CommandResources.from_dict(seg['resources'])
+                for seg in self.segments if seg.get('resources') is not None
+            )
         return () if self.resources is None else (self.resources,)
 
 
@@ -10256,9 +10265,12 @@ async def _recorded_verify(
     task_id: str | None,
 ) -> VerifyResult:
     """Await *verify* recorded as `_recorded_admission_plan` records it, then record each
-    command it ran as a verify_command_resources event (command_resources_event.py)."""
+    command it ran as a verify_command_resources event (command_resources_event.py),
+    written off the event loop."""
     result = await _recorded_admission_plan(config, event_store, plan, verify)
-    emit_command_resources(event_store, result.command_resources or (), runner=LOCAL_RUNNER, task_id=task_id)
+    await emit_command_resources_off_loop(
+        event_store, result.command_resources or (), runner=LOCAL_VERIFY_HOST_NAME, task_id=task_id,
+    )
     return result
 
 

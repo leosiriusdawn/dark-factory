@@ -918,6 +918,8 @@ class TestRemoteCommandResources:
 
         summary = json.loads(_one(tmp_path / '6667', 'attempt-4.remote-laptop.summary-*.json').read_text())
         leg_resources = {entry['label']: entry['leg_resources'] for entry in summary['commands']}
+        # The green lint leg printed nothing, so it has no entry and _LINT_RECORD is
+        # in no copy here: the verify_command_resources events are the complete one.
         assert leg_resources == {'test': [_TEST_RECORD.to_dict()], 'type': []}
         assert all(entry['resources'] is None for entry in summary['commands'])
 

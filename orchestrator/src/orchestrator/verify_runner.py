@@ -67,8 +67,14 @@ from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.build_cache_facts import build_cache_from_wire
 from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
-from orchestrator.command_resources_event import LOCAL_RUNNER, emit_command_resources
-from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
+from orchestrator.command_resources_event import emit_command_resources_off_loop
+from orchestrator.config import (
+    LOCAL_VERIFY_HOST_NAME,
+    EnvProbeConfig,
+    ModuleConfig,
+    VerifyCacheConfig,
+    VerifyHostPolicy,
+)
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
     DRIFT_ESCALATION_TASK_ID,
@@ -957,7 +963,7 @@ class LocalRunner:
     A narrow verdict skips the unscoped gate: its command set already type-checked what changed.
     """
 
-    name: str = LOCAL_RUNNER
+    name: str = LOCAL_VERIFY_HOST_NAME
     is_local: ClassVar[bool] = True
 
     def __init__(
@@ -2475,7 +2481,7 @@ class RemoteRunner:
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 outcome = await self._recorded(outcome, outcome_run)
-                emit_command_resources(
+                await emit_command_resources_off_loop(
                     event_store, outcome.result.command_resources or (),
                     runner=self.name, task_id=task_id,
                     merge_sha=sha if subcommand == 'verify-merge' else None, request_id=request_id,
@@ -2815,7 +2821,10 @@ class RemoteRunner:
         distinguish infra_timeout from test_failure without re-running (task 1921 goal).
         ``leg_resources`` lists the C4 record of each command of that leg (task 10459),
         or is None when the result carries no records: a stream stands for every
-        command of its leg, never for one.
+        command of its leg, never for one. A leg with no output stream (a green
+        lint or type leg reports '') gets no run, so this archive holds NO record
+        of its commands; the ``verify_command_resources`` events ``_dispatch``
+        writes are the complete copy.
 
         Returns the written paths; ``[]`` when all three streams are empty (no
         orphan summary.json emitted).
@@ -5060,7 +5069,7 @@ class HostAllocator:
         remote_runners: list,
         *,
         quarantine: set[str] | None = None,
-        local_name: str = 'local',
+        local_name: str = LOCAL_VERIFY_HOST_NAME,
     ) -> None:
         self._local_name = local_name
         # Preserve insertion order: remote runners keyed by name

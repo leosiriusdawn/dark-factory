@@ -9,15 +9,13 @@ one home is the comment beside ``EventType.verify_command_resources`` in
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify_command_resources import CommandResources
 
-__all__ = ['LOCAL_RUNNER', 'emit_command_resources']
-
-#: The runner name of a verify run on the dispatcher's own host.
-LOCAL_RUNNER = 'local'
+__all__ = ['emit_command_resources', 'emit_command_resources_off_loop']
 
 
 def emit_command_resources(
@@ -46,3 +44,28 @@ def emit_command_resources(
                 'record': record.to_dict(),
             },
         )
+
+
+async def emit_command_resources_off_loop(
+    event_store: EventStore | None,
+    records: Iterable[CommandResources],
+    *,
+    runner: str,
+    task_id: str | None,
+    merge_sha: str | None = None,
+    request_id: str | None = None,
+) -> None:
+    """:func:`emit_command_resources` on a worker thread, for a caller on the event loop.
+
+    Each ``EventStore.emit`` opens its own connection and commits with an
+    fsync, and a multi-module verify writes a row per command, so the burst
+    would otherwise block the loop that also drives the merge lane. Returns
+    once every row is written; no thread is taken when there is nothing to write.
+    """
+    records = tuple(records)
+    if event_store is None or not records:
+        return
+    await asyncio.to_thread(
+        emit_command_resources, event_store, records,
+        runner=runner, task_id=task_id, merge_sha=merge_sha, request_id=request_id,
+    )

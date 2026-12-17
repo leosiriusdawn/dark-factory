@@ -638,3 +638,16 @@ class TestCheckRunCommandResources:
         run = dataclasses.replace(_run(LegSlot.LINT), resources=_c4('lint'), carried_over=True)
 
         assert run.command_resources() == ()
+
+    def test_a_segment_record_that_does_not_decode_raises(self):
+        """verify.py built that dict itself, so a bad one is a local bug, not wire damage."""
+        from orchestrator.verify import CheckRun, LegSlot
+
+        run = CheckRun(
+            label=LegSlot.TEST, cmd='a && b', rc=0, output='', timed_out=False,
+            started_at='ts', duration_secs=1.0,
+            segments=[{'label': 'shared', 'resources': {'capture': 'exit'}}],
+        )
+
+        with pytest.raises(ValueError, match='C4 record lacks'):
+            run.command_resources()
