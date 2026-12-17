@@ -840,6 +840,69 @@ class TestAtomicWriteRaceSafety:
         assert sorted(q.name for q in tmp_path.iterdir()) == ['state.json']
 
 
+def _temp_residue(root: Path) -> list[Path]:
+    # pathlib's glob matches dot-files, so this sees _create_temp's hidden temps.
+    return sorted(root.rglob('*.tmp'))
+
+
+class TestWriteStagedTexts:
+    """``write_staged_texts``: every body is written before any destination moves."""
+
+    def test_every_destination_holds_its_body(self, tmp_path):
+        from shared.safe_io import write_staged_texts
+
+        a, b = tmp_path / 'a.json', tmp_path / 'b.json'
+        a.write_text('OLD-A', encoding='utf-8')
+
+        write_staged_texts({a: 'NEW-A', b: 'NEW-B'})
+
+        assert a.read_text(encoding='utf-8') == 'NEW-A'
+        assert b.read_text(encoding='utf-8') == 'NEW-B'
+        assert _temp_residue(tmp_path) == []
+
+    def test_a_body_that_cannot_be_written_replaces_no_destination(self, tmp_path):
+        """The staged property: a.json is listed first, yet stays OLD."""
+        from shared.safe_io import write_staged_texts
+
+        a = tmp_path / 'a.json'
+        a.write_text('OLD-A', encoding='utf-8')
+        unwritable = tmp_path / 'missing' / 'b.json'
+
+        with pytest.raises(FileNotFoundError):
+            write_staged_texts({a: 'NEW-A', unwritable: 'NEW-B'})
+
+        assert a.read_text(encoding='utf-8') == 'OLD-A'
+        assert not unwritable.parent.exists()
+        assert _temp_residue(tmp_path) == []
+
+    def test_temps_are_unique_so_a_sibling_tmp_file_survives(self, tmp_path):
+        from shared.safe_io import write_staged_texts
+
+        a = tmp_path / 'a.json'
+        scratch = tmp_path / 'a.json.tmp'
+        scratch.write_text('scratch', encoding='utf-8')
+
+        write_staged_texts({a: 'NEW-A'})
+
+        assert a.read_text(encoding='utf-8') == 'NEW-A'
+        assert scratch.read_text(encoding='utf-8') == 'scratch'
+
+    def test_a_failed_later_replace_leaves_earlier_destinations_replaced(self, tmp_path):
+        """The honest residual: rename(2) is atomic per file, never per set."""
+        from shared.safe_io import write_staged_texts
+
+        a = tmp_path / 'a.json'
+        b = tmp_path / 'b'
+        b.mkdir()
+
+        with pytest.raises(OSError):
+            write_staged_texts({a: 'NEW-A', b: 'NEW-B'})
+
+        assert a.read_text(encoding='utf-8') == 'NEW-A'
+        assert b.is_dir()
+        assert _temp_residue(tmp_path) == []
+
+
 # ---------------------------------------------------------------------------
 # The anti-regrowth guard (task 3223) MOVED OUT of this file — task 3388.
 # ---------------------------------------------------------------------------
