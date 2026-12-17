@@ -1434,6 +1434,36 @@ class TestProbeLandingForeignRef:
         assert verdict.merge_sha == main_tip
         harness.scheduler.read_task.assert_not_awaited()
 
+    async def test_a_retained_foreign_ref_is_found_on_main_at_its_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        """No commit can cite a non-task branch, so its own merge marker attributes it."""
+        repo = tmp_path / 'repo'
+        merge_sha, _tip = _merged_foreign_branch(repo, 'prd/foo')
+
+        verdict, harness = await self._probe(repo, 'prd/foo')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+        harness.scheduler.read_task.assert_not_awaited()
+
+    async def test_a_foreign_tip_moved_past_its_marker_is_no_signal(
+        self, tmp_path: Path,
+    ) -> None:
+        """An old marker must not vouch for work it did not bring onto main."""
+        repo = tmp_path / 'repo'
+        _merged_foreign_branch(repo, 'prd/foo')
+        landing_git(repo, 'checkout', 'prd/foo')
+        landing_commit(repo, 'docs: more after the landing', 'more.md')
+        landing_git(repo, 'checkout', 'main')
+
+        verdict, _harness = await self._probe(repo, 'prd/foo')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+
 
 class TestGitAuthorityVerdict:
     def test_is_frozen(self) -> None:
