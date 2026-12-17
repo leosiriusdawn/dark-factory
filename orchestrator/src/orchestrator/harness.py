@@ -43,6 +43,7 @@ from escalation.pins import classify_pins
 from escalation.ruling_target import ruling_target
 from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
+from shared.api_health import ApiHealthGate
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 from shared.cli_invoke import (
     invoke_with_cap_retry,
@@ -114,6 +115,7 @@ from orchestrator.already_landed_tick_view import (
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
+from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
@@ -2006,6 +2008,24 @@ class Harness:
         # Usage cap gate
         self.usage_gate: UsageGate | None = (
             UsageGate(config.usage_cap) if config.usage_cap.enabled else None
+        )
+
+        # Provider-health gate (PRD plans/server-side-api-error-handling-prd.md
+        # C4, task 3327): every invocation reports to it, and the policy holds
+        # what dispatch, stewards and the watcher do while it is degraded.
+        # Always built: api_health.enabled is read at call time by the policy,
+        # as is every threshold (retuned onto the live gate at each report), so
+        # a hot reload reaches it.  Kept apart from the UsageGate, which can be
+        # absent and owns the account pool, not the provider's health.
+        api_health = config.api_health
+        self._api_health = ApiHealthPolicy(
+            ApiHealthGate(
+                window_secs=api_health.window_secs,
+                min_failures=api_health.min_failures,
+                min_distinct_tasks=api_health.min_distinct_tasks,
+                failure_rate_threshold=api_health.failure_rate_threshold,
+            ),
+            lambda: self.config.api_health,
         )
 
         # Review checkpoints
@@ -16500,6 +16520,37 @@ class Harness:
         )
         return True
 
+    def _watcher_rotation_deferred_by_api_outage(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> bool:
+        """Pre-boot check: would this rotation only re-handle the provider outage?
+
+        True while the provider is degraded and every actionable L1 is
+        API-attributed: a rotation then only burns invocations against the
+        degraded provider (PRD plans/server-side-api-error-handling-prd.md C4).
+        The rule is
+        ``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.defers_watcher_rotation``,
+        over the same actionable set :meth:`_watcher_has_actionable_l1` reads.
+
+        FAIL-OPEN, the same contract as that precheck: False (do not defer)
+        when the queue is unset or the check raises, so a bug here can never
+        silently stop L1 handling.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return False
+        try:
+            return self._api_health.defers_watcher_rotation(
+                actionable_l1s(queue.get_pending(), now=wall_clock())
+            )
+        except Exception:
+            logger.warning(
+                'Escalation-watcher-auto: api-outage deferral check failed — '
+                'failing open (not deferring the rotation)',
+                exc_info=True,
+            )
+            return False
+
     async def _watcher_supervisor_loop(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
 
@@ -16575,6 +16626,23 @@ class Harness:
                 # readable queue (it fails open otherwise); the helper decides
                 # whether that clears a stale watcher-outage L2.
                 self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_QUEUE)
+                try:
+                    await asyncio.sleep(poll)
+                except asyncio.CancelledError:
+                    raise  # clean shutdown
+                continue
+
+            # Task 3327: the same pure pre-boot bypass while the provider is
+            # degraded and every actionable L1 is the outage's own.  Touches no
+            # counter or guard, and unlike a drained queue offers no
+            # watcher-outage recovery evidence: a deferral proves nothing about
+            # the watcher.
+            if self._watcher_rotation_deferred_by_api_outage():
+                poll = self.config.watcher_empty_queue_poll_secs
+                logger.info(
+                    'Escalation-watcher-auto: rotation deferred: provider degraded and '
+                    'every actionable L1 is API-attributed (poll=%.1fs)', poll,
+                )
                 try:
                     await asyncio.sleep(poll)
                 except asyncio.CancelledError:

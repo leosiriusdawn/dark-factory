@@ -24,6 +24,7 @@ from _orch_helpers import (
 )
 from escalation.models import BORN_AT_L2_SEVERITIES
 
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
@@ -1955,6 +1956,8 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # so a MagicMock crashes construction (task 1918).
         config.no_landings_breaker_window_samples = 30
         config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+        # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+        config.api_health = ApiHealthConfig()
 
         with patch('orchestrator.harness.McpLifecycle'), \
              patch('orchestrator.harness.Scheduler'), \
@@ -2015,6 +2018,8 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # so a MagicMock crashes construction (task 1918).
         config.no_landings_breaker_window_samples = 30
         config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+        # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+        config.api_health = ApiHealthConfig()
 
         with patch('orchestrator.harness.McpLifecycle'), \
              patch('orchestrator.harness.Scheduler'), \

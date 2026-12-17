@@ -29,6 +29,7 @@ from _orch_helpers import (
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -2575,6 +2576,8 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     config.no_landings_breaker_enabled = False
     config.no_landings_breaker_window_samples = 30
     config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+    # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+    config.api_health = ApiHealthConfig()
     # Sweeps not under test here (task 2241, W10-η): disabled at the config
     # gate so _build_lifecycle_registry() never registers their
     # BackgroundService — this config is a bare spec_set MagicMock, so an
