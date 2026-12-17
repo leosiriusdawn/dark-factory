@@ -21,7 +21,6 @@ by ``derive_modules`` and fall back to the synthetic ``task-<id>`` lock).
 
 from __future__ import annotations
 
-from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -42,16 +41,22 @@ def _world(schedulers: Schedulers, tmp_path, *pinned: str) -> ParkWorld:
     return park_world(schedulers, tmp_path, pinned=pinned, pin_reservation_max_active=2)
 
 
-def _blocked_by_f(schedulers: Schedulers, tmp_path, f_files: list[str], t_files: list[str]) -> ParkWorld:
-    """F (pin 1) needs *f_files* plus HF's f.py; T (pin 2) needs *t_files*."""
+def _blocked_by_f(
+    schedulers: Schedulers, tmp_path, f_files: list[str], t_files: list[str],
+) -> tuple[ParkWorld, list[dict]]:
+    """F (pin 1) needs *f_files* plus HF's f.py; T (pin 2) needs *t_files*.
+
+    Returns the world and the task list it installed on ``get_tasks``.
+    """
     w = _world(schedulers, tmp_path, 'F', 'T')
     assert w.scheduler.lock_table.try_acquire('HF', [MF])
-    w.scheduler.get_tasks = AsyncMock(return_value=[
+    tasks = [
         make_task('F', 'high', [*f_files, MF]),
         make_task('T', 'high', t_files),
         make_task('HF', 'low', [MF], status='in-progress'),
-    ])
-    return w
+    ]
+    w.scheduler.get_tasks = AsyncMock(return_value=tasks)
+    return w, tasks
 
 
 def _owners(scheduler: Scheduler, module: str) -> list[str]:
@@ -59,23 +64,21 @@ def _owners(scheduler: Scheduler, module: str) -> list[str]:
     return [entry['owner'] for entry in stacks.get(module, [])]
 
 
-def _tasks(w: ParkWorld) -> list[dict]:
-    return cast(AsyncMock, w.scheduler.get_tasks).return_value
+def _replace(w: ParkWorld, current: list[dict], *tasks: dict) -> list[dict]:
+    """Install *current* with each of *tasks* swapped in for the task with its id.
 
-
-def _replace(w: ParkWorld, *tasks: dict) -> None:
-    """Put each of *tasks* in the task list in place of the task with its id."""
+    A task whose id is not in *current* is appended.  Returns the installed list.
+    """
     by_id = {t['id']: t for t in tasks}
-    current = _tasks(w)
-    w.scheduler.get_tasks = AsyncMock(return_value=[
-        *[by_id.pop(t['id'], t) for t in current], *by_id.values(),
-    ])
+    new = [*[by_id.pop(t['id'], t) for t in current], *by_id.values()]
+    w.scheduler.get_tasks = AsyncMock(return_value=new)
+    return new
 
 
 async def test_an_empty_install_emits_no_reservation_installed_and_one_blocked_event(
     schedulers: Schedulers, tmp_path,
 ):
-    w = _blocked_by_f(schedulers, tmp_path, [M1, M2], [M1, M2])
+    w, _ = _blocked_by_f(schedulers, tmp_path, [M1, M2], [M1, M2])
 
     assert await w.scheduler.acquire_next() is None, 'empty install: T must not dispatch'
 
@@ -99,7 +102,7 @@ async def test_an_empty_install_emits_no_reservation_installed_and_one_blocked_e
 async def test_a_blocked_install_is_retried_every_tick_but_reported_geometrically(
     schedulers: Schedulers, tmp_path,
 ):
-    w = _blocked_by_f(schedulers, tmp_path, [M1, M2], [M1, M2])
+    w, _ = _blocked_by_f(schedulers, tmp_path, [M1, M2], [M1, M2])
 
     for _ in range(12):
         assert await w.scheduler.acquire_next() is None, 'non-storming: T must not dispatch'
@@ -114,7 +117,7 @@ async def test_a_blocked_install_is_retried_every_tick_but_reported_geometricall
 async def test_a_partial_install_parks_what_it_can_and_reports_the_rest(
     schedulers: Schedulers, tmp_path,
 ):
-    w = _blocked_by_f(schedulers, tmp_path, [M2], [M1, M2])
+    w, tasks = _blocked_by_f(schedulers, tmp_path, [M2], [M1, M2])
 
     assert await w.scheduler.acquire_next() is None, 'partial install: T must not dispatch'
 
@@ -128,7 +131,7 @@ async def test_a_partial_install_parks_what_it_can_and_reports_the_rest(
     assert blocked[0]['blocked'] == [M2], 'partial install: blocked'
     assert blocked[0]['attempts'] == 1, 'partial install: attempts'
 
-    _replace(w, make_task('L', 'low', [M1]))
+    _replace(w, tasks, make_task('L', 'low', [M1]))
     result = await w.scheduler.acquire_next()
     assert result is None or result.task_id != 'L', (
         "partial install: T's park on m1 must refuse the lower-tier L"
@@ -138,7 +141,7 @@ async def test_a_partial_install_parks_what_it_can_and_reports_the_rest(
 async def test_a_partial_park_is_completed_once_the_foreign_reservation_clears(
     schedulers: Schedulers, tmp_path,
 ):
-    w = _blocked_by_f(schedulers, tmp_path, [M3], [M1, M2, M3])
+    w, tasks = _blocked_by_f(schedulers, tmp_path, [M3], [M1, M2, M3])
     assert w.scheduler.lock_table.try_acquire('seed', [M1])
 
     assert await w.scheduler.acquire_next() is None
@@ -165,7 +168,7 @@ async def test_a_partial_park_is_completed_once_the_foreign_reservation_clears(
         'completion: a fully parked remainder reports nothing blocked'
     )
 
-    _replace(w, make_task('L', 'low', [M3]))
+    tasks = _replace(w, tasks, make_task('L', 'low', [M3]))
     result = await w.scheduler.acquire_next()
     assert result is None or result.task_id != 'L', (
         "completion: T's completed park on m3 must refuse L"
@@ -174,6 +177,7 @@ async def test_a_partial_park_is_completed_once_the_foreign_reservation_clears(
     w.overrides.set_override(w.root, 'F', pinned=True, pin_order=0)
     _replace(
         w,
+        tasks,
         make_task('F', 'high', [M4, MF]),
         make_task('T', 'high', [M1, M2, M3, M4]),
     )
