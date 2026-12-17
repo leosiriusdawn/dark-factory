@@ -51,7 +51,7 @@ from _orch_helpers import (
 )
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
-from _scene_git import gitops_task_branch
+from _scene_git import gitops_task_branch, task_branch_worktree
 from _verify_result_doubles import fake_verify_result, real_verify_result
 from shared import project_layout
 from shared.project_layout import verify_logs_dir
@@ -67,6 +67,7 @@ from orchestrator.git_ops import (
     WorktreeMissing,
     _run,
 )
+from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
     DropGuardResult,
     _check_plan_files_touched_in_branch,
@@ -1021,9 +1022,8 @@ class TestResolveQueuedBranchRef:
         """Already-prefixed input 'task/X' resolves to 'task/X'.
 
         create_worktree('rqbr-pre') creates refs/heads/task/rqbr-pre.
-        When branch='task/rqbr-pre':
-          rule 1: try prefix+'task/rqbr-pre' = 'task/task/rqbr-pre' → absent.
-          rule 2: try 'task/rqbr-pre' as-is → present → return 'task/rqbr-pre'.
+        'task/rqbr-pre' is already canonical, so it is the one candidate
+        probed (no 'task/task/rqbr-pre' probe) → present → 'task/rqbr-pre'.
         """
         await git_ops.create_worktree('rqbr-pre')
         result = await git_ops.resolve_queued_branch_ref('task/rqbr-pre')
@@ -1046,6 +1046,18 @@ class TestResolveQueuedBranchRef:
         await _run(['git', 'branch', 'feature/rqbr-x', 'main'], cwd=git_repo)
         result2 = await git_ops.resolve_queued_branch_ref('feature/rqbr-x')
         assert result2 == 'feature/rqbr-x'
+
+    async def test_solo_branch_resolves_as_is(
+        self, git_ops: GitOps, git_repo: Path,
+    ):
+        """A bare '_solo-<id>' branch, outside the task namespace, names its own ref."""
+        await _run(['git', 'branch', '_solo-rqbr', 'main'], cwd=git_repo)
+        assert await git_ops.resolve_queued_branch_ref('_solo-rqbr') == '_solo-rqbr'
+
+        resolved = await resolve_queued_branch('_solo-rqbr', 'task/', git_ops)
+        _, solo_sha, _ = await _run(['git', 'rev-parse', '_solo-rqbr'], cwd=git_repo)
+        assert resolved.branch.full_name == '_solo-rqbr'
+        assert resolved.tip == solo_sha.strip()
 
     async def test_missing_branch_returns_none(self, git_ops: GitOps):
         """A branch that does not exist in any form returns None."""
@@ -1400,6 +1412,39 @@ class TestMergeLaneSingleRequest:
         # The main checkout's working tree is synced too, not just the ref.
         assert (git_ops.project_root / 'queued.py').exists()
 
+    async def test_non_task_branch_lands_under_its_real_name(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ):
+        """A docs/* branch merges through the lane, and its landing marker names docs/*.
+
+        The merge subject must name the real branch, not 'task/task/docs/...',
+        so find_merge_marker answers for the branch that was submitted.
+        """
+        branch = 'docs/lane-real-name'
+        worktree = await task_branch_worktree(
+            git_ops.project_root,
+            branch=branch,
+            worktree=git_ops.worktree_base / 'docs-lane-real-name',
+            files={'docs/real-name.md': '# real name\n'},
+            message='Add docs page',
+        )
+        resolved = await resolve_queued_branch(branch, config.git.branch_prefix, git_ops)
+        req = dataclasses.replace(
+            _make_request('docs-real-name', branch, worktree, config),
+            branch=resolved.branch,
+        )
+
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        result = await merge_through_lane(lane, queue, req)
+
+        assert result.status == 'done', result.reason
+        _, content, _ = await _run(
+            ['git', 'show', 'main:docs/real-name.md'], cwd=git_ops.project_root,
+        )
+        assert '# real name' in content
+        assert await git_ops.find_merge_marker(branch, gate_on_existing_ref=False) is not None
+
     async def test_blocks_when_merge_drops_plan_target(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
@@ -1738,6 +1783,12 @@ class TestMergeLaneSingleRequest:
         )
         assert rc == 0, f'orphan_landing.py not on main after merge: {err}'
         assert 'landed = True' in content
+        # The landing marker names the request's own ref, not a double-prefixed
+        # 'task/task/...' one, so a re-dispatch classifies as already_merged.
+        # Scan main directly: the lane's pre-merge already_merged probe built
+        # GitOps's marker index at the old main sha, and find_merge_marker may
+        # reuse that index for _MERGE_MARKER_INDEX_RECHECK_SECS after landing.
+        assert await git_ops.find_merge_marker_checked('task/orphan-merge-test') is not None
 
     async def test_misroute_worktree_head_on_main_still_unknown_branch(
         self, git_ops: GitOps, config: OrchestratorConfig,

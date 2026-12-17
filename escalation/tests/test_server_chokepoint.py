@@ -1053,9 +1053,10 @@ class TestMergeRequestFastPathFallThrough:
             assert mq.qsize() == 1, (
                 f"Expected one item enqueued (tip=None falls through), qsize={mq.qsize()}"
             )
-            # resolve_branch_sha still called with prefixed ref
-            assert resolve_calls == ['task/591'], (
-                f"Expected resolve_branch_sha('task/591'), got: {resolve_calls}"
+            # The prefixed ref is probed first, then the name as-is (a branch
+            # outside the task namespace); neither resolves here.
+            assert resolve_calls == ['task/591', '591'], (
+                f"Expected resolve_branch_sha('task/591') then ('591'), got: {resolve_calls}"
             )
             # is_ancestor must NOT be called when tip is None (short-circuit)
             assert ancestor_calls == [], (

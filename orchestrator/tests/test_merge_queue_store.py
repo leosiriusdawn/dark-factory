@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock
@@ -79,6 +80,13 @@ def _real_config(
             worktree_dir='.worktrees',
             push_after_advance=False,
         ),
+    )
+
+
+def _reconstruct(record: PersistedMergeRequest, config: OrchestratorConfig) -> MergeRequest:
+    """reconstruct_merge_request with the record's task branch paired by parse()."""
+    return reconstruct_merge_request(
+        record, config, branch=QueuedBranch.parse(record.branch, config.git.branch_prefix),
     )
 
 
@@ -390,7 +398,7 @@ class TestReconstructMergeRequest:
         store.record(original)
         [persisted] = store.load()
 
-        reconstructed = reconstruct_merge_request(persisted, config)
+        reconstructed = _reconstruct(persisted, config)
 
         # Must be a MergeRequest (not a GroupMergeRequest).
         assert type(reconstructed) is MergeRequest
@@ -1540,6 +1548,149 @@ class TestRecoverPendingMergesPrefixedBranch:
 
 
 # ---------------------------------------------------------------------------
+# task-4841 — recover_pending_merges recovers a branch outside the task namespace
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestRecoverPendingMergesNonTaskBranch:
+    """#3047: a journaled 'prd/foo' record must re-queue, not drop as 'branch gone'.
+
+    The journal persists the bare id, which for a non-task branch is the full
+    ref itself.  Re-pairing it as 'task/prd/foo' named a ref that does not
+    exist, so every restart silently dropped the request.
+    """
+
+    @staticmethod
+    def _git_ops(*, landed: bool = False) -> MagicMock:
+        """A fake git_ops whose only live ref is 'prd/foo'."""
+
+        async def fake_resolve(branch: str) -> str | None:
+            return 'sha-prd-foo' if branch == 'prd/foo' else None
+
+        async def fake_is_ancestor(ancestor: str, descendant: str) -> bool:
+            return landed and ancestor == 'prd/foo'
+
+        git_ops = MagicMock()
+        git_ops.resolve_branch_sha = fake_resolve
+        git_ops.is_ancestor = fake_is_ancestor
+        return git_ops
+
+    @staticmethod
+    def _journal(tmp_path: Path) -> MergeQueueStore:
+        """A journal holding one 'prd/foo' record, written verbatim."""
+        wt = tmp_path / 'wt-prd-foo'
+        wt.mkdir()
+        record = PersistedMergeRequest(
+            request_id='mr-a5876041',
+            task_id='prd-foo',
+            branch='prd/foo',
+            worktree=str(wt),
+            pre_rebased=False,
+            task_files=None,
+            snapshot_tip=None,
+            generation=1,
+            lane='normal',
+            enqueued_at=1000.0,
+        )
+        return _write_journal(tmp_path / 'merge_queue.json', asdict(record))
+
+    @staticmethod
+    async def _recover(
+        store: MergeQueueStore,
+        queue: asyncio.Queue[MergeRequest],
+        git_ops: MagicMock,
+        config: OrchestratorConfig,
+        registry: InFlightMergeRegistry | None = None,
+    ) -> dict:
+        return await recover_pending_merges(
+            store, queue, git_ops, config, event_store=None,
+            main_branch='main', branch_prefix='task/', registry=registry,
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+        )
+
+    async def test_journaled_prd_branch_is_requeued(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        store = self._journal(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+
+        report = await self._recover(store, queue, self._git_ops(), config)
+
+        assert report['recovered'] == 1, report
+        assert report['dropped'] == 0, report
+        recovered_req = queue.get_nowait()
+        assert recovered_req.request_id == 'mr-a5876041'
+        assert recovered_req.branch.full_name == 'prd/foo'
+        assert recovered_req.branch.bare_id == 'prd/foo'
+        assert {r.request_id for r in store.load()} == {'mr-a5876041'}
+
+    async def test_registry_path_holds_the_slot_under_the_real_branch(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _real_config(tmp_path)
+        store = self._journal(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        registry = InFlightMergeRegistry()
+
+        report = await self._recover(store, queue, self._git_ops(), config, registry)
+
+        assert report['recovered'] == 1, report
+        assert queue.qsize() == 1
+        entry = registry.entry('prd/foo')
+        assert entry is not None
+        assert entry.request_id == 'mr-a5876041'
+
+    async def test_recorded_non_task_request_round_trips(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        wt = tmp_path / 'wt-live'
+        wt.mkdir()
+        live = MergeRequest(
+            task_id='prd-foo',
+            branch=QueuedBranch.of_ref('prd/foo', 'task/'),
+            worktree=wt,
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=config,
+            result=make_placeholder_future(),
+        )
+        store = MergeQueueStore(tmp_path / 'merge_queue.json')
+        store.record(live)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+
+        report = await self._recover(store, queue, self._git_ops(), config)
+
+        assert report['recovered'] == 1, report
+        assert queue.get_nowait().branch.full_name == 'prd/foo'
+
+    async def test_landed_prd_branch_drops_as_landed(self, tmp_path: Path) -> None:
+        """The drop decision reads the real ref: landed, not gone.
+
+        'prd/foo' resolves and its worktree exists, so the only drop arm left
+        is the already-on-main one, and the fake answers is_ancestor True for
+        'prd/foo' alone.
+        """
+        config = _real_config(tmp_path)
+        store = self._journal(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+
+        report = await self._recover(store, queue, self._git_ops(landed=True), config)
+
+        assert report['dropped'] == 1, report
+        assert queue.qsize() == 0
+
+    async def test_reconstruct_carries_the_resolved_branch(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        [record] = self._journal(tmp_path).load()
+        branch = QueuedBranch.of_ref('prd/foo', 'task/')
+
+        req = reconstruct_merge_request(record, config, branch=branch)
+
+        assert req.branch == branch
+
+
+# ---------------------------------------------------------------------------
 # task-2798 (ν) — MergeRequest.branch is a typed QueuedBranch at the recovery /
 # reconstruct construction boundary.
 #
@@ -1582,7 +1733,7 @@ class TestReconstructMergeRequestTypedBranch:
             enqueued_at=0.0,
         )
 
-        req = reconstruct_merge_request(persisted, config)
+        req = _reconstruct(persisted, config)
 
         # Narrow FIRST (pyright-clean pre-flip; RED at runtime today).
         assert isinstance(req.branch, QueuedBranch), (
@@ -1920,7 +2071,7 @@ class TestLegacyJournalRecordRederivesModules:
         )
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator', 'tests/scripts'], (
             f'a legacy record must re-derive its modules from the preserved '
@@ -1945,7 +2096,7 @@ class TestLegacyJournalRecordRederivesModules:
         )
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert req.module_configs == [], (
             f'a docs-only legacy record must NOT be widened; got '
@@ -1971,7 +2122,7 @@ class TestLegacyJournalRecordRederivesModules:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert req.module_configs == []
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -1996,7 +2147,7 @@ class TestLegacyJournalRecordRederivesModules:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator'], (
             f'an unresolvable persisted prefix must fall back to the '
@@ -2044,7 +2195,7 @@ class TestPersistedPrefixesAreDedupedByResolvedConfig:
         store = _write_journal(tmp_path / 'merge_queue.json', entry)
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator'], (
             f'three prefixes resolving to one registered config must dedupe to '
@@ -2063,7 +2214,7 @@ class TestPersistedPrefixesAreDedupedByResolvedConfig:
         store = _write_journal(tmp_path / 'merge_queue.json', entry)
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['shared', 'orchestrator']
 
@@ -2094,7 +2245,7 @@ class TestMalformedModulePrefixesValueIsTreatedAsUnknown:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator'], (
             f'a malformed value must fall through to the task_files '
@@ -2124,7 +2275,7 @@ class TestMalformedModulePrefixesValueIsTreatedAsUnknown:
         [record] = store.load()
 
         with caplog.at_level(logging.WARNING):
-            req = reconstruct_merge_request(record, config)
+            req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator']
 
@@ -2147,7 +2298,7 @@ class TestMalformedModulePrefixesValueIsTreatedAsUnknown:
         store = _write_journal(tmp_path / 'merge_queue.json', entry)
         [record] = store.load()
 
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
 
         assert [mc.prefix for mc in req.module_configs] == ['orchestrator']
 
@@ -2176,7 +2327,7 @@ class TestUnrecoverableModuleSetStaysLoudAcrossRestarts:
         ``buffer_owned_request`` does."""
         store = MergeQueueStore(store_path)
         [record] = store.load()
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
         store.record(req)
         return req, store
 
@@ -2250,7 +2401,7 @@ class TestUnrecoverableModuleSetStaysLoudAcrossRestarts:
 
         [record] = store.load()
         assert record.module_prefixes == []
-        store.record(reconstruct_merge_request(record, config))
+        store.record(_reconstruct(record, config))
 
         [reloaded] = MergeQueueStore(store_path).load()
         assert reloaded.module_prefixes == [], (
@@ -2269,7 +2420,7 @@ class TestUnrecoverableModuleSetStaysLoudAcrossRestarts:
             store_path, _legacy_journal_entry('mr-regained', task_files=None),
         )
         [record] = store.load()
-        req = reconstruct_merge_request(record, config)
+        req = _reconstruct(record, config)
         req.module_configs = [config.for_module('orchestrator')]  # type: ignore[list-item]
 
         store.record(req)

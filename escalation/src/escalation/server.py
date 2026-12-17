@@ -4733,6 +4733,10 @@ def create_server(
             coalesce_or_enqueue_merge_request,
             patch_content_contained,
         )
+        from orchestrator.merge_lane.branch_resolution import (
+            ResolvedQueuedBranch,
+            resolve_queued_branch,
+        )
         from orchestrator.merge_lane.landing_evidence import (
             branch_is_degenerate,
         )
@@ -4748,19 +4752,27 @@ def create_server(
         # ancestor of main, the submission is guaranteed-redundant.  Return
         # {status:'already_merged', commit} immediately — NO enqueue, NO
         # merge_queued event, NO asyncio.Future created (avoids an orphan future).
-        # resolve_branch_sha uses the full ref 'task/<branch>' per the worker
-        # convention (merge_queue.py:3796, git_ops.py:1461).  A missing branch
-        # (tip=None) falls through to the normal enqueue so the worker still
-        # emits its unknown_branch outcome, preserving existing semantics.
+        # The tip is read from the branch's resolved ref (below).  A missing
+        # branch (tip=None) falls through to the normal enqueue so the worker
+        # still emits its unknown_branch outcome, preserving existing semantics.
         # git_ops=None (standalone) skips the fast-path entirely.
         # The resolved tip is also stored as merge_req.snapshot_tip (β1 D8).
         #
         # full_branch and the metadata memo are hoisted ABOVE the block because
         # the lane fallback (task 4888) needs both on the standalone path too,
-        # where git_ops is None and the fast path never runs.  Neither hoisted
-        # line does any work: canonical_queued_branch_name is pure, and
-        # _task_metadata_once() is only DEFINED here, never called.
-        full_branch = canonical_queued_branch_name(branch, orch_config.git.branch_prefix)
+        # where git_ops is None and the fast path never runs.  With git_ops the
+        # submitted name is resolved against the live refs (task 4841), so a
+        # branch outside the task namespace (docs/x) names its real ref rather
+        # than task/docs/x, and the same probe yields the tip.  Without it the
+        # branch is paired from the name alone.  _task_metadata_once() is only
+        # DEFINED here, never called.
+        resolved = (
+            await resolve_queued_branch(branch, orch_config.git.branch_prefix, git_ops_for_scan)
+            if git_ops_for_scan is not None
+            else ResolvedQueuedBranch(QueuedBranch.parse(branch, orch_config.git.branch_prefix), None)
+        )
+        queued, resolved_tip = resolved.branch, resolved.tip
+        full_branch = queued.full_name
 
         _task_metadata: git_authority.TaskMetadataResult | None = None
 
@@ -4789,9 +4801,7 @@ def create_server(
                 )
             return _task_metadata
 
-        resolved_tip: str | None = None
         if git_ops_for_scan is not None:
-            resolved_tip = await git_ops_for_scan.resolve_branch_sha(full_branch)
             # Shape converged with worker-path already_merged (suggestion 1).
             # request_id is absent: the fast-path short-circuits before any
             # MergeRequest entry is constructed (no entry → no id).  Built once
@@ -4986,7 +4996,7 @@ def create_server(
         future: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
         merge_req = MergeRequest(
             task_id=task_id,
-            branch=QueuedBranch.parse(branch, orch_config.git.branch_prefix),
+            branch=queued,
             worktree=Path(worktree),
             pre_rebased=False,
             task_files=None,

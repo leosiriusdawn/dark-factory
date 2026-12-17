@@ -56,6 +56,7 @@ from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.intake import normalize_lane
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -679,12 +680,17 @@ def _modules_from_task_files(
 def reconstruct_merge_request(
     persisted: PersistedMergeRequest,
     config: OrchestratorConfig,
+    *,
+    branch: QueuedBranch,
 ) -> MergeRequest:
     """Build a live ``MergeRequest`` from a persisted record.
 
     The returned request has:
     * A fresh unresolved ``asyncio.Future`` (the original died with the crash).
     * Preserved ``request_id`` and all identity fields.
+    * *branch*, the record's branch already resolved against the live refs:
+      the persisted bare id alone cannot say whether a name lives in the
+      prefix namespace (``'prd/foo'`` is its own ref, not ``'task/prd/foo'``).
     * ``module_configs`` re-resolved from the persisted prefixes against the
       LIVE config by :func:`_reconstruct_module_configs` (task 5063).
     * ``pre_rebased=False`` — ensures the worker rebases before merging.
@@ -712,7 +718,7 @@ def reconstruct_merge_request(
     # precedence, including why `None` and `[]` are not interchangeable.
     return MergeRequest(
         task_id=persisted.task_id,
-        branch=QueuedBranch.parse(persisted.branch, config.git.branch_prefix),
+        branch=branch,
         worktree=Path(persisted.worktree),
         pre_rebased=False,
         task_files=persisted.task_files,
@@ -823,13 +829,13 @@ async def recover_pending_merges(
     """Re-enqueue surviving merge requests from the durable journal.
 
     For each journaled record:
-    * Builds ``full_branch = QueuedBranch.parse(record.branch,
-      branch_prefix).full_name`` — shape-tolerant so a legacy journal entry that was
-      already persisted in the prefixed shape (e.g. ``'task/4959'``, from a
-      journal written before the step-4 enqueue normalization) is not
-      double-prefixed into an unresolvable ``'task/task/4959'``.
+    * Resolves ``record.branch`` against the live refs through
+      ``merge_lane/branch_resolution.py::resolve_queued_branch``, so
+      ``full_branch`` is the branch's real ref: ``'task/4959'`` for a bare or
+      legacy-prefixed task id, ``'prd/foo'`` for a branch outside the prefix
+      namespace (task 4841, #3047).
     * Drops the record (and removes it from the store) if:
-        - ``git_ops.resolve_branch_sha(full_branch)`` is ``None``
+        - no candidate ref resolves
           (branch was deleted after the crash), OR
         - ``git_ops.is_ancestor(full_branch, main_branch)`` is ``True``
           (branch already landed on main — idempotency guard; when the
@@ -900,16 +906,14 @@ async def recover_pending_merges(
     # entry never aborts the whole pass.
     survivors: list[tuple[PersistedMergeRequest, QueuedBranch]] = []
     for record in records:
-        # Shape-tolerant: QueuedBranch.parse prepends branch_prefix unless
-        # record.branch is already prefixed (legacy on-disk journals may
-        # predate the enqueue normalization).  .full_name is the exact git ref
-        # the existence checks resolve against (byte-identical to the old
-        # canonical_queued_branch_name result).
-        qb = QueuedBranch.parse(record.branch, branch_prefix)
-        full_branch = qb.full_name
         try:
-            sha = await git_ops.resolve_branch_sha(full_branch)
-            if sha is None:
+            # The journal holds the bare id, which for a branch outside the
+            # prefix namespace is the full ref itself; only the live refs can
+            # say which, and the same probe answers whether the branch exists.
+            resolved = await resolve_queued_branch(record.branch, branch_prefix, git_ops)
+            qb = resolved.branch
+            full_branch = qb.full_name
+            if resolved.tip is None:
                 # Branch gone — drop without re-enqueuing.
                 store.remove(record.request_id)
                 dropped += 1
@@ -971,7 +975,7 @@ async def recover_pending_merges(
     if registry is None:
         for record, qb in survivors:
             try:
-                req = reconstruct_merge_request(record, config)
+                req = reconstruct_merge_request(record, config, branch=qb)
                 await enqueue_merge_request(
                     queue, req, event_store, retention=retention,
                 )
@@ -1013,7 +1017,7 @@ async def recover_pending_merges(
                 [rec.snapshot_tip for rec, _ in group], git_ops,
             )
             winner_record, winner_qb = group[winner_idx]
-            winner_req = reconstruct_merge_request(winner_record, config)
+            winner_req = reconstruct_merge_request(winner_record, config, branch=winner_qb)
 
             # Acquire the winner's slot ONCE, then enqueue behind a slot-leak
             # release-on-fail guard (mirrors coalesce_or_enqueue_merge_request).
@@ -1086,10 +1090,10 @@ async def recover_pending_merges(
             # Attach every loser as a peer waiter so both requesters resolve via
             # the primary→peer future-mirror; register the durable alias when
             # retention is supplied, then drop the loser from the journal.
-            for j, (loser_record, _loser_qb) in enumerate(group):
+            for j, (loser_record, loser_qb) in enumerate(group):
                 if j == winner_idx:
                     continue
-                loser_req = reconstruct_merge_request(loser_record, config)
+                loser_req = reconstruct_merge_request(loser_record, config, branch=loser_qb)
                 registry.attach(bare_id, WaiterRecord(
                     request_id=loser_req.request_id,
                     future=loser_req.result,
