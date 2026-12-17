@@ -23,6 +23,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
+from fused_memory.recon_state.coalescing import COALESCED_COUNT_KEY
 from fused_memory.recon_state.event_buffer import EventBuffer
 
 PROJECT = 'ledger-project'
@@ -184,3 +185,82 @@ async def test_quarantining_a_project_leaves_a_recorded_row_recorded(buf: EventB
 
     assert [event.id for event in await buf.peek_recorded(PROJECT, limit=100)] == [promoted.id]
     assert await buf.count_buffered(PROJECT) == 0
+
+
+# ── push_many: one call, the same outcome as one push per event ────────
+
+_T0 = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+
+
+def _mixed_batch() -> list[ReconciliationEvent]:
+    """3 promotions, a creation and a folding status pair for task 5, the pair not adjacent."""
+    def at(minutes: int) -> datetime:
+        return _T0 + timedelta(minutes=minutes)
+
+    return [
+        _event(EventType.task_status_changed,
+               {'task_id': '5', 'old_status': 'pending', 'new_status': 'in-progress'}, timestamp=at(0)),
+        _event(EventType.followup_promoted, {'task_id': '11'}, timestamp=at(1)),
+        _event(EventType.task_created, {'task_id': '12'}, timestamp=at(2)),
+        _event(EventType.followup_promoted, {'task_id': '13'}, timestamp=at(3)),
+        _event(EventType.task_status_changed,
+               {'task_id': '5', 'old_status': 'in-progress', 'new_status': 'review'}, timestamp=at(4)),
+        _event(EventType.followup_promoted, {'task_id': '14'}, timestamp=at(5)),
+    ]
+
+
+async def _state(buffer: EventBuffer) -> tuple[list, list, int]:
+    return (
+        await buffer.peek_buffered(PROJECT, limit=100),
+        await buffer.peek_recorded(PROJECT, limit=100),
+        await buffer.count_buffered(PROJECT),
+    )
+
+
+@pytest.mark.asyncio
+async def test_push_many_leaves_the_state_one_push_per_event_would(buf: EventBuffer, tmp_path: Path):
+    batch = _mixed_batch()
+    one_by_one = EventBuffer(db_path=tmp_path / 'one_by_one.db', buffer_size_threshold=1)
+    await one_by_one.initialize()
+    try:
+        for event in batch:
+            await one_by_one.push(event)
+        await buf.push_many(batch)
+
+        assert await _state(buf) == await _state(one_by_one)
+    finally:
+        await one_by_one.close()
+
+    buffered, recorded, count = await _state(buf)
+    assert count == 2
+    assert [event.payload['task_id'] for event in recorded] == ['11', '13', '14']
+    folded = next(event for event in buffered if event.type == EventType.task_status_changed)
+    assert folded.payload[COALESCED_COUNT_KEY] == 2
+
+
+@pytest.mark.asyncio
+async def test_push_many_of_nothing_changes_nothing(buf: EventBuffer):
+    await buf.push_many([])
+
+    assert await _state(buf) == ([], [], 0)
+
+
+@pytest.mark.asyncio
+async def test_push_many_redelivered_changes_nothing(buf: EventBuffer):
+    batch = _mixed_batch()
+    await buf.push_many(batch)
+    before = await _state(buf)
+
+    await buf.push_many(batch)
+
+    assert await _state(buf) == before
+
+
+@pytest.mark.asyncio
+async def test_push_many_of_a_release_storm_adds_no_backlog(buf: EventBuffer):
+    await buf.push_many([
+        _event(EventType.followup_promoted, {'task_id': str(task_id)}) for task_id in range(3_000)
+    ])
+
+    assert await buf.count_buffered(PROJECT) == 0
+    assert len(await buf.peek_recorded(PROJECT, limit=10_000)) == 3_000
