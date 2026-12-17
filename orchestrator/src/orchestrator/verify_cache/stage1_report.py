@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -51,6 +51,7 @@ from orchestrator.verify_cache.observation_store import (
     usability,
 )
 from orchestrator.verify_cache.observed_pass import say
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.capstone_anchor import (
     AnchorAnswer,
@@ -142,7 +143,8 @@ DEFAULT_KEYING = KeyingLimits(KEY_UNITS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAUL
 class ReportInputs:
     """What one report run reads and where it files: the observed tree, its store and main checkout, the
     filer, the filing window, the time it runs at, the user's home for writing a child read's site, the runs.db
-    the merge verifies are read from, the ref of main the landings run up to, and the keying budgets."""
+    the merge verifies are read from, the ref of main the landings run up to, the keying budgets, and the time
+    budget after which the run starts no more work."""
 
     tree: Path
     store: ObservationStore | StoreMissing
@@ -154,6 +156,7 @@ class ReportInputs:
     runs_db: Path
     main_ref: str
     keying: KeyingLimits = DEFAULT_KEYING
+    budget: RunBudget = field(default_factory=RunBudget.unbounded)
 
 
 @dataclass(frozen=True)
@@ -271,7 +274,7 @@ def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
         defects.add(module)
         gaps.add(module)
 
-    read = read_store(inputs.store, each_module)
+    read = read_store(inputs.store, each_module, budget=inputs.budget)
     if not isinstance(read, ReadPasses):
         return read, Tables()
     return read, Tables(

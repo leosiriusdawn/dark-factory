@@ -84,6 +84,7 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.capstone_anchor import (
     ANCHOR_AFTER_LIVE,
@@ -444,13 +445,15 @@ class TestRows:
         added: list[weakref.ref[object]] = []
         released: list[bool] = []
 
-        def watching_read(store: ObservationStore, each_module: Callable[[ModuleObservations], None]) -> StoreRead:
+        def watching_read(
+            store: ObservationStore, each_module: Callable[[ModuleObservations], None], **options: Any,
+        ) -> StoreRead:
             def watched(module: ModuleObservations) -> None:
                 each_module(module)
                 added.append(weakref.ref(module))
                 added.extend(weakref.ref(observed) for observed in module.files)
 
-            read = read_store(store, watched)
+            read = read_store(store, watched, **options)
             gc.collect()
             released.append(all(ref() is None for ref in added))
             return read
@@ -945,7 +948,7 @@ class TestRunRecord:
             PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
         )
         inputs = _inputs(layout, 'http://127.0.0.1:1')
-        read = read_store(layout.store, lambda module: None)
+        read = read_store(layout.store, lambda module: None, budget=RunBudget.unbounded())
         assert isinstance(read, ReadPasses)
         figures = await asyncio.to_thread(
             measure_figures,
@@ -1012,7 +1015,7 @@ class TestRunRecord:
         incomplete = observed_pass(
             layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE})),
         )
-        summary = ReadSummary.of(read_store(layout.store, lambda module: None))
+        summary = ReadSummary.of(read_store(layout.store, lambda module: None, budget=RunBudget.unbounded()))
         assert summary.tables_pass is None
         assert summary.to_json() == {
             'passes': [{'directory': str(incomplete), 'head': HEAD, 'started_at': STARTED.isoformat(), 'usable': False}],

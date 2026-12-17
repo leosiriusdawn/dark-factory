@@ -33,6 +33,7 @@ from orchestrator.verify_cache.observation_store import (
     TestRef,
     observation_dir,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.stage1.gaps_table import (
     GapsTableBuilder,
     GapsTableRow,
@@ -64,7 +65,7 @@ def _table_of(store: ObservationStore, observations: Mapping[str, Sequence[Recor
 
 def _rows(store: ObservationStore) -> tuple[GapsTableRow, ...]:
     builder = GapsTableBuilder()
-    read = read_store(store, builder.add)
+    read = read_store(store, builder.add, budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses)
     return builder.rows(read.tables_seconds)
 

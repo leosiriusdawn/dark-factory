@@ -2,7 +2,8 @@
 
 The report's tables read the newest usable observed pass, first run only, one module at a time: each
 module is handed to the report as it is read and kept by nothing here afterwards. Its flags table reads
-every observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.4).
+every observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.4). Every module read is
+started only while the run's budget is not spent.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from orchestrator.verify_cache.observation_store import (
     observation_dir,
     usability,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
 
 
 @dataclass(frozen=True)
@@ -108,11 +110,16 @@ StoreRead = ReadPasses | NoProducer | ReadFailure
 
 
 def read_store(
-    store: ObservationStore | StoreMissing, each_module: Callable[[ModuleObservations], None],
+    store: ObservationStore | StoreMissing,
+    each_module: Callable[[ModuleObservations], None],
+    *,
+    budget: RunBudget,
 ) -> StoreRead:
     """Read *store*, calling *each_module* once per module of the tables pass, in name order, as it is read.
 
     Only the store's own reads become a :class:`ReadFailure`; whatever *each_module* raises propagates as itself.
+    A *budget* spent before a tables-pass module is a :class:`ReadFailure`, and before an older pass's flagged
+    module leaves its tests' seconds :class:`UnknownSeconds`.
     """
     if isinstance(store, StoreMissing):
         return ReadFailure((f'no observation store: {store.reason}',))
@@ -125,11 +132,11 @@ def read_store(
     if not observed:
         return NoProducer()
     tables_pass = _newest_usable(observed)
-    streamed = {} if tables_pass is None else _stream(tables_pass, each_module)
+    streamed = {} if tables_pass is None else _stream(tables_pass, each_module, budget)
     if isinstance(streamed, ReadFailure):
         return streamed
     tables_seconds = MappingProxyType(streamed)
-    flagged_seconds, unknown_seconds = _flagged_seconds(observed, tables_pass, tables_seconds)
+    flagged_seconds, unknown_seconds = _flagged_seconds(observed, tables_pass, tables_seconds, budget)
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
     return ReadPasses(observed, tables_pass, unusable, tables_seconds, flagged_seconds, unknown_seconds)
@@ -143,7 +150,9 @@ def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
     return next((stored for stored in reversed(observed) if not isinstance(usability(stored.record), Unusable)), None)
 
 
-def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None]) -> dict[TestRef, float] | ReadFailure:
+def _stream(
+    stored: StoredPass, each_module: Callable[[ModuleObservations], None], budget: RunBudget,
+) -> dict[TestRef, float] | ReadFailure:
     """Deliver each module of *stored*'s first run to *each_module* in name order; keep only its tests' seconds.
 
     Each module is read and delivered inside :func:`_deliver`, so no local here holds it while the next one is
@@ -151,6 +160,8 @@ def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None
     """
     seconds: dict[TestRef, float] = {}
     for module in sorted(_left_observations(stored)):
+        if budget.spent():
+            return ReadFailure((_out_of_time(budget, stored, module),))
         delivered = _deliver(stored, module, each_module)
         if isinstance(delivered, ReadFailure):
             return delivered
@@ -170,7 +181,10 @@ def _deliver(
 
 
 def _flagged_seconds(
-    observed: tuple[StoredPass, ...], tables_pass: StoredPass | None, tables_seconds: Mapping[TestRef, float],
+    observed: tuple[StoredPass, ...],
+    tables_pass: StoredPass | None,
+    tables_seconds: Mapping[TestRef, float],
+    budget: RunBudget,
 ) -> tuple[Mapping[TestRef, float], tuple[UnknownSeconds, ...]]:
     """Each flagged test's seconds in the newest pass that flagged it and observed it.
 
@@ -188,7 +202,7 @@ def _flagged_seconds(
         wanted = _flagged_in(stored) & unresolved
         for module in sorted({ref.module for ref in wanted} & _left_observations(stored)):
             tests = frozenset(ref for ref in wanted if ref.module == module)
-            figures = tables_seconds if stored is tables_pass else _read_seconds(stored, module, tests)
+            figures = tables_seconds if stored is tables_pass else _read_seconds(stored, module, tests, budget)
             if isinstance(figures, UnknownSeconds):
                 unknown.append(figures)
                 unresolved -= figures.tests
@@ -199,9 +213,17 @@ def _flagged_seconds(
     return MappingProxyType(found), tuple(unknown)
 
 
-def _read_seconds(stored: StoredPass, module: str, tests: frozenset[TestRef]) -> Mapping[TestRef, float] | UnknownSeconds:
+def _read_seconds(
+    stored: StoredPass, module: str, tests: frozenset[TestRef], budget: RunBudget,
+) -> Mapping[TestRef, float] | UnknownSeconds:
+    if budget.spent():
+        return UnknownSeconds(tests, _out_of_time(budget, stored, module))
     files = read_run(stored, PassRun.FIRST, module)
     return UnknownSeconds(tests, files) if isinstance(files, str) else _seconds(module, files)
+
+
+def _out_of_time(budget: RunBudget, stored: StoredPass, module: str) -> str:
+    return budget.ran_out(f'{module} of {stored.directory} was read')
 
 
 def read_run(stored: StoredPass, run: PassRun, module: str) -> tuple[ObservationFile, ...] | str:

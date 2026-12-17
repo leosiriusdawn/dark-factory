@@ -33,6 +33,7 @@ from df_observation_file import (
 
 from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, DefectTable
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableBuilder,
     DefectsTableRow,
@@ -86,7 +87,7 @@ def _table_of(
 ) -> tuple[DefectsTableRow, ...]:
     observed_pass(store, PassSpec(observations=observations))
     builder = DefectsTableBuilder(tree=tree, home=home, main_checkout=main_checkout or tree)
-    read = read_store(store, builder.add)
+    read = read_store(store, builder.add, budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses)
     return builder.rows(read.tables_seconds)
 
