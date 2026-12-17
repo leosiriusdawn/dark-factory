@@ -27,6 +27,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from shared.memory_hints import executed_hint_queries
+
 AREA_TERM_LIMIT = 8
 """Most area terms a query is phrased from.
 
@@ -122,10 +124,17 @@ class BriefingScope:
     task_id: str | None = None
     title: str = ''
     files: tuple[str, ...] = ()
+    hint_queries: tuple[str, ...] = ()
+    """The task's executed ``metadata.memory_hints.queries``, relayed verbatim.
+
+    Recon-authored text, not a template: memory recall fires each one as
+    :data:`TASK_HINT` after the templated table, and :func:`queries_for`
+    never reads it.
+    """
 
     @classmethod
     def from_task(cls, task: Mapping[str, Any] | None) -> BriefingScope:
-        """Read a queue-time task record (``id`` / ``title`` / ``metadata.files``)."""
+        """Read a queue-time task record (``id`` / ``title`` / ``metadata.files`` / hints)."""
         task = task or {}
         raw_id = task.get('id')
         metadata = task.get('metadata')
@@ -133,6 +142,7 @@ class BriefingScope:
             task_id=str(raw_id) if raw_id is not None and str(raw_id) else None,
             title=task.get('title') or '',
             files=_string_tuple(metadata.get('files') if isinstance(metadata, Mapping) else None),
+            hint_queries=executed_hint_queries(metadata),
         )
 
     @classmethod
@@ -142,7 +152,8 @@ class BriefingScope:
         ``plan.json`` carries the same three facts at the top level under
         ``task_id`` / ``title`` / ``files``, so the post-planning roles
         (implementer, amender, debugger, judge) scope from the plan they were
-        handed rather than re-reading the task record they do not hold.
+        handed rather than re-reading the task record they do not hold. A plan
+        carries no memory hints, so ``hint_queries`` stays empty here.
         """
         plan = plan or {}
         raw_id = plan.get('task_id')
@@ -245,6 +256,20 @@ task" and "what the graph records ABOUT this task" are two questions with
 two corpora, answered into one section.
 """
 
+TASK_HINT = BriefingQuerySpec(
+    slug='briefing-task-hint',
+    section_title='Task Hints',
+    text='{hint}',
+    limit=3,
+)
+"""One of the task's own ``memory_hints.queries``, fired verbatim (task 3254).
+
+Store-unscoped like :data:`TASK_SEMANTIC`: a hint is recon-authored free text
+about the task. ``text`` only documents the slot; the query is the hint itself
+(:attr:`BriefingScope.hint_queries`). The limit matches reconciliation's own
+per-hint budget. Deliberately absent from :data:`QUERY_SPECS`.
+"""
+
 QUERY_SPECS: tuple[BriefingQuerySpec, ...] = (
     CONVENTIONS_GENERIC,
     CONVENTIONS_AREA,
@@ -264,6 +289,14 @@ temporal predicate the search API cannot express, and the semantic residue
 returns meta-fragments about the word "decisions" (measured 5/5 noise). A
 recency-windowed Graphiti query is future work, to be added when a consumer
 names it — not a reworded version of either string.
+
+:data:`TASK_HINT` is absent too. It relays the task's own
+``memory_hints.queries`` verbatim rather than rendering a template, so there
+is no phrasing for the E1 registry to pin, and a template with no literal
+text is refused by
+``fused-memory/scripts/harvest_production_queries.py::build_current_classes``.
+Memory recall fires hints after this table, so in the harvest they fall to the
+residual tail.
 """
 
 
