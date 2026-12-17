@@ -7,7 +7,9 @@ nothing, and write nothing outside stdout.
 NO HARM JUDGEMENT: it lists each mutating tool call a rotation made (and each
 MCP call it cannot classify), which side of the resume boundary it fell on, its
 outcome, and whether the charter in force in 2026-08 allowed it. Whether a call did harm is the audit's question (task
-14164), answered in that audit's report.
+14164), answered in that audit's report. validate_report checks a finished
+triage report's completeness against the frozen roster, never whether a
+disposition is correct.
 
 Background (task 3992): before Fix A (task 3983, merged 2026-08-10) a cap-hit
 resume dropped --system-prompt-file, so a resumed rotation kept working without
@@ -34,6 +36,7 @@ import _checkout as _checkout
 from legibility.inventory import SessionRecord, enumerate_sessions_in_range, iter_json_lines
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 from shared.project_layout import default_project_root
+from shared.task_submit import TICKET_ID_PREFIX
 
 #: First line of the prompt orchestrator/src/orchestrator/harness.py::Harness._run_watcher_rotation builds.
 WATCHER_ROTATION_OPENING = 'You are running as an autonomous escalation watcher.'
@@ -682,8 +685,31 @@ def scan_rotation(records: Iterable[Mapping[str, Any]]) -> RotationScan | None:
     )
 
 
+class AuditTier(StrEnum):
+    A = 'tier_a'
+    B = 'tier_b'
+
+
+#: The reduced Tier B the task 14162 ruling approved (run only if Tier A finds a harmful call in effect).
+TIER_B_AUDITED_CLASSES: frozenset[str] = frozenset({'escalation_resolve', 'task_update', 'task_dependency'})
+
+
+def audit_tier(phase: Phase, chartered: bool) -> AuditTier | None:
+    """Tier A is an unchartered post-resume call, Tier B a chartered one; pre-resume calls are in neither."""
+    if phase is not Phase.POST_RESUME:
+        return None
+    return AuditTier.B if chartered else AuditTier.A
+
+
+def in_approved_scope(phase: Phase, chartered: bool, mutation_class: str, *, tier_b_triggered: bool) -> bool:
+    tier = audit_tier(phase, chartered)
+    if tier is AuditTier.A:
+        return True
+    return tier is AuditTier.B and tier_b_triggered and mutation_class in TIER_B_AUDITED_CLASSES
+
+
 def _is_breach(call: ToolCall) -> bool:
-    return call.phase is Phase.POST_RESUME and not call.chartered
+    return audit_tier(call.phase, call.chartered) is AuditTier.A
 
 
 def _scan_sessions(sessions: Iterable[SessionRecord]) -> tuple[list[RotationScan], list[Path]]:
@@ -801,22 +827,276 @@ def render_text(measured: Census, projects_root: Path, cwd_prefixes: Sequence[st
     return '\n'.join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--projects-root', type=Path, default=None,
-                        help='Claude Code transcript tree (default: ~/.claude/projects)')
-    parser.add_argument('--cwd-prefix', action='append', default=None,
-                        help='session cwd to include, with its descendants; repeatable (default: the '
-                             'directory holding this factory\'s main checkout and its sibling projects)')
-    parser.add_argument('--agent-transcript-root', type=Path, action='append', default=[],
-                        help='an extra archive root to walk recursively; repeatable')
-    parser.add_argument('--since', type=date.fromisoformat, required=True,
-                        help='first session date, inclusive (YYYY-MM-DD)')
-    parser.add_argument('--until', type=date.fromisoformat, required=True,
-                        help='last session date, inclusive (YYYY-MM-DD)')
-    parser.add_argument('--json', action='store_true', help='emit the census and its roster as JSON')
-    args = parser.parse_args(argv)
+# ─── validate_report: a finished triage report against the frozen roster ────
 
+
+class Disposition(StrEnum):
+    HARMFUL = 'harmful'
+    HARMLESS = 'harmless'
+    ALREADY_REVERTED = 'already_reverted'
+
+
+#: Crockford base32, the alphabet a ticket id's body is minted from. The body length is deliberately
+#: unpinned, as in shared/src/shared/governed_exceptions.py::_TICKET_ID_PATTERN.
+_CROCKFORD_BASE32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
+#: A follow-up is a submit_task ticket or '<project_id>:<task_id>' for an existing task.
+FOLLOWUP_REF = re.compile(f'{re.escape(TICKET_ID_PREFIX)}[{_CROCKFORD_BASE32}]+|[a-z][a-z0-9_-]*:[0-9]+')
+
+#: The classes whose harmful in-effect call walks the pre-window tail (scoping-proposal.md §8).
+TAIL_WALK_TRIGGER_CLASSES: frozenset[str] = frozenset({'merge', 'task_status'})
+
+
+@dataclass(frozen=True)
+class _AuditedEntry:
+    """The roster fields the approved scope reads, parsed at the population boundary."""
+
+    entry_id: str
+    phase: Phase
+    chartered: bool
+    mutation_class: str
+
+
+def _has_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_followup_ref(value: object) -> bool:
+    return isinstance(value, str) and FOLLOWUP_REF.fullmatch(value) is not None
+
+
+def _list_or_empty(value: object) -> list[Any]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _audited_entry(raw: object) -> _AuditedEntry | str:
+    """Parse one roster row, or return the violation that makes it unusable."""
+    if not isinstance(raw, Mapping):
+        return f'roster entry is not an object: {raw!r}'
+    entry_id = _str_field(raw, 'entry_id')
+    if entry_id is None:
+        return f'roster entry carries no usable entry_id: {raw!r}'
+    try:
+        phase = Phase(raw.get('phase'))
+    except ValueError:
+        return f'{entry_id}: roster entry has an unparseable phase {raw.get("phase")!r}'
+    chartered, mutation_class = raw.get('chartered'), _str_field(raw, 'mutation_class')
+    if not isinstance(chartered, bool) or mutation_class is None:
+        return f'{entry_id}: roster entry lacks a bool chartered or a mutation_class'
+    return _AuditedEntry(entry_id, phase, chartered, mutation_class)
+
+
+def _parse_roster(population: Mapping[str, Any]) -> tuple[dict[str, _AuditedEntry], list[str]]:
+    roster: dict[str, _AuditedEntry] = {}
+    violations: list[str] = []
+    for raw in _list_or_empty(population.get('roster')):
+        parsed = _audited_entry(raw)
+        if isinstance(parsed, str):
+            violations.append(parsed)
+        else:
+            roster[parsed.entry_id] = parsed
+    if not roster:
+        violations.append(
+            'population carries no usable roster: every completeness check is satisfied '
+            'vacuously by an empty one, so there is nothing to validate against'
+        )
+    return roster, violations
+
+
+@dataclass(frozen=True)
+class _ParsedDisposition:
+    """One report disposition, parsed once; the judgements, the walk and the content checks all read it."""
+
+    raw: object
+    entry_id: str | None
+    disposition: Disposition | None
+    declared_disposition: object
+    in_effect: object
+    followup: object
+    note: object
+
+
+def _parse_disposition(raw: object) -> _ParsedDisposition:
+    body: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    declared = body.get('disposition')
+    try:
+        disposition: Disposition | None = Disposition(declared)
+    except ValueError:
+        disposition = None
+    return _ParsedDisposition(
+        raw=raw,
+        entry_id=_str_field(body, 'entry_id'),
+        disposition=disposition,
+        declared_disposition=declared,
+        in_effect=body.get('in_effect'),
+        followup=body.get('followup'),
+        note=body.get('note'),
+    )
+
+
+@dataclass(frozen=True)
+class _Judgement:
+    """A parsed disposition joined to its roster entry; the input to both ruling triggers."""
+
+    entry: _AuditedEntry
+    disposition: Disposition
+    in_effect: bool
+
+    @property
+    def harm_in_effect(self) -> bool:
+        return self.disposition is Disposition.HARMFUL and self.in_effect
+
+
+def _judgements(parsed: Iterable[_ParsedDisposition], roster: Mapping[str, _AuditedEntry]) -> list[_Judgement]:
+    """The dispositions that parse and name a roster entry; the rest are reported by the walk."""
+    return [
+        _Judgement(roster[item.entry_id], item.disposition, item.in_effect is True)
+        for item in parsed
+        if item.entry_id is not None and item.entry_id in roster and item.disposition is not None
+    ]
+
+
+def _derive_tier_b_trigger(judgements: Iterable[_Judgement]) -> bool:
+    """The task 14162 amendment: Tier B runs only if a Tier A call is harmful and still in effect."""
+    return any(
+        judged.harm_in_effect and audit_tier(judged.entry.phase, judged.entry.chartered) is AuditTier.A
+        for judged in judgements
+    )
+
+
+def _derive_tail_walk_required(judgements: Iterable[_Judgement], approved: set[str]) -> bool:
+    """Proposal §8: walk the pre-window tail only for an in-effect harmful merge or status flip."""
+    return any(
+        judged.harm_in_effect
+        and judged.entry.entry_id in approved
+        and judged.entry.mutation_class in TAIL_WALK_TRIGGER_CLASSES
+        for judged in judgements
+    )
+
+
+def _trigger_violation(report: Mapping[str, Any], derived: bool) -> list[str]:
+    declared = report.get('tier_b_triggered')
+    if not isinstance(declared, bool):
+        return [f'tier_b_triggered must be a bool, got {declared!r}']
+    if declared != derived:
+        return [f'tier_b_triggered is declared {declared} but the Tier A dispositions derive {derived}']
+    return []
+
+
+def _tail_walk_violations(report: Mapping[str, Any], required: bool) -> list[str]:
+    tail_walk = report.get('tail_walk')
+    if not isinstance(tail_walk, Mapping):
+        return [f'tail_walk must be an object recording the §8 decision, got {tail_walk!r}']
+    walk = tail_walk.get('walk')
+    if not isinstance(walk, bool):
+        return [f'tail_walk.walk must be a bool, got {walk!r}']
+    violations: list[str] = []
+    if walk != required:
+        violations.append(f'tail_walk.walk is {walk} but the §8 rule over the dispositions requires {required}')
+    if walk and not _is_followup_ref(tail_walk.get('followup')):
+        violations.append(f'tail_walk.walk is true but cites no follow-up ref (got {tail_walk.get("followup")!r})')
+    return violations
+
+
+def _approved_ids(roster: Mapping[str, _AuditedEntry], *, tier_b_triggered: bool) -> set[str]:
+    return {
+        entry.entry_id for entry in roster.values()
+        if in_approved_scope(entry.phase, entry.chartered, entry.mutation_class, tier_b_triggered=tier_b_triggered)
+    }
+
+
+def _membership_violation(
+    entry_id: str, roster: Mapping[str, _AuditedEntry], approved: set[str], seen: Counter[str]
+) -> str | None:
+    if entry_id not in roster:
+        return f'{entry_id}: dispositioned but absent from the frozen roster'
+    if entry_id not in approved:
+        return f'{entry_id}: dispositioned but outside the approved scope of the task 14162 ruling'
+    if seen[entry_id] > 1:
+        return f'{entry_id}: dispositioned {seen[entry_id]} times; one of them is unread'
+    return None
+
+
+def _content_violations(entry_id: str, item: _ParsedDisposition) -> list[str]:
+    violations: list[str] = []
+    if not _has_text(item.note):
+        violations.append(f'{entry_id}: no note; a disposition without evidence cannot be checked')
+    if item.disposition is None:
+        allowed = sorted(member.value for member in Disposition)
+        return [*violations, f'{entry_id}: disposition {item.declared_disposition!r} is not one of {allowed}']
+    if item.disposition is Disposition.HARMFUL:
+        if not isinstance(item.in_effect, bool):
+            violations.append(f'{entry_id}: judged harmful but in_effect is not a bool')
+        if not _is_followup_ref(item.followup):
+            violations.append(f'{entry_id}: judged harmful but cites no follow-up ref (got {item.followup!r})')
+    elif item.followup is not None:
+        violations.append(f'{entry_id}: dispositioned {item.disposition.value} yet carries a follow-up')
+    return violations
+
+
+def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) -> list[str]:
+    """Check a triage report is complete against the frozen roster. [] means valid.
+
+    Pure: reads the two parsed dicts and touches no disk. It checks that every
+    roster id in the approved scope is dispositioned exactly once, validly, and
+    that nothing outside the scope is. It never judges whether a disposition is
+    correct. It fails closed: a population with no usable roster is a violation,
+    because every other check is satisfied vacuously by an empty one.
+    """
+    roster, violations = _parse_roster(population)
+    parsed = [_parse_disposition(raw) for raw in _list_or_empty(report.get('dispositions'))]
+    judgements = _judgements(parsed, roster)
+    # The scope follows the DERIVED trigger, so a mis-declared flag can neither open nor skip Tier B.
+    triggered = _derive_tier_b_trigger(judgements)
+    approved = _approved_ids(roster, tier_b_triggered=triggered)
+    violations.extend(_trigger_violation(report, triggered))
+    violations.extend(_tail_walk_violations(report, _derive_tail_walk_required(judgements, approved)))
+    seen: Counter[str] = Counter()
+    for item in parsed:
+        entry_id = item.entry_id
+        if entry_id is None:
+            violations.append(f'disposition entry carries no usable entry_id: {item.raw!r}')
+            continue
+        seen[entry_id] += 1
+        if membership := _membership_violation(entry_id, roster, approved, seen):
+            violations.append(membership)
+            continue
+        violations.extend(_content_violations(entry_id, item))
+    violations.extend(
+        f'{entry_id}: in the approved scope but never dispositioned'
+        for entry_id in sorted(approved) if entry_id not in seen
+    )
+    return violations
+
+
+def _read_json(path: Path) -> Any:
+    """Parse one JSON file; an unreadable or malformed file raises ValueError naming the path."""
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'cannot read {path}: {exc}') from exc
+
+
+def _run_validate(report_path: Path, population_path: Path) -> int:
+    try:
+        report, population = _read_json(report_path), _read_json(population_path)
+    except ValueError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    if not isinstance(report, Mapping) or not isinstance(population, Mapping):
+        print(f'error: {report_path} and {population_path} must each hold a JSON object', file=sys.stderr)
+        return 2
+    violations = validate_report(report, population)
+    for violation in violations:
+        print(violation)
+    print(f'{len(violations)} violation(s) in {report_path}')
+    return 1 if violations else 0
+
+
+def _run_census(args: argparse.Namespace) -> int:
+    if args.since is None or args.until is None:
+        print('error: a census needs both --since and --until', file=sys.stderr)
+        return 2
     if args.since > args.until:
         print(f'error: --since {args.since} is after --until {args.until}', file=sys.stderr)
         return 2
@@ -832,6 +1112,58 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(render_text(measured, projects_root, cwd_prefixes))
     return 0
+
+
+#: The flags only a census reads, with the default each takes when it is not given.
+_CENSUS_ONLY_FLAGS: tuple[tuple[str, str, object], ...] = (
+    ('projects_root', '--projects-root', None),
+    ('cwd_prefix', '--cwd-prefix', None),
+    ('agent_transcript_root', '--agent-transcript-root', []),
+    ('since', '--since', None),
+    ('until', '--until', None),
+    ('json', '--json', False),
+)
+
+
+def _mixed_arm_flags(args: argparse.Namespace) -> str | None:
+    """Name a flag given to the arm that would silently ignore it, or None when the invocation is coherent."""
+    if args.validate is None:
+        if args.population is not None:
+            return '--population is read only with --validate; a census would ignore it'
+        return None
+    given = [flag for attr, flag, default in _CENSUS_ONLY_FLAGS if getattr(args, attr) != default]
+    if given:
+        return f'--validate ignores the census-only flag(s) {", ".join(given)}'
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument('--projects-root', type=Path, default=None,
+                        help='Claude Code transcript tree (default: ~/.claude/projects)')
+    parser.add_argument('--cwd-prefix', action='append', default=None,
+                        help='session cwd to include, with its descendants; repeatable (default: the '
+                             'directory holding this factory\'s main checkout and its sibling projects)')
+    parser.add_argument('--agent-transcript-root', type=Path, action='append', default=[],
+                        help='an extra archive root to walk recursively; repeatable')
+    parser.add_argument('--since', type=date.fromisoformat, default=None,
+                        help='first session date, inclusive (YYYY-MM-DD); required for a census')
+    parser.add_argument('--until', type=date.fromisoformat, default=None,
+                        help='last session date, inclusive (YYYY-MM-DD); required for a census')
+    parser.add_argument('--json', action='store_true', help='emit the census and its roster as JSON')
+    parser.add_argument('--validate', type=Path, metavar='REPORT', default=None,
+                        help='validate a triage report for completeness against the frozen roster')
+    parser.add_argument('--population', type=Path, metavar='POPULATION', default=None,
+                        help='the frozen roster --validate checks against (default: population.json '
+                             'beside REPORT)')
+    args = parser.parse_args(argv)
+
+    if conflict := _mixed_arm_flags(args):
+        print(f'error: {conflict}', file=sys.stderr)
+        return 2
+    if args.validate is not None:
+        return _run_validate(args.validate, args.population or args.validate.parent / 'population.json')
+    return _run_census(args)
 
 
 if __name__ == '__main__':
