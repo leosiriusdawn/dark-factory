@@ -133,8 +133,19 @@ _CLEANUP_FETCH_CHUNK: int = 10_000
 _COALESCE_HOT_TASK_WARNING_INTERVAL: int = 100
 
 
+class _RowStatus(StrEnum):
+    """The ``event_buffer.status`` a push writes; its values are the SQL literals readers select on.
+
+    Persisted, so a value is part of the table's schema: renaming one strands every stored row.
+    ``drained`` is written by the drain paths, not by a push.
+    """
+
+    buffered = 'buffered'  # in the backlog: counted, triggered on, drained, folded
+    recorded = 'recorded'  # a ledger row outside the backlog (task 11406)
+
+
 class _PushOutcome(StrEnum):
-    """What one push did to the buffer."""
+    """What one push did to the buffer: the log vocabulary, never persisted."""
 
     buffered = 'buffered'  # a new row
     recorded = 'recorded'  # a new ledger row, outside the backlog
@@ -142,9 +153,17 @@ class _PushOutcome(StrEnum):
     redelivered = 'redelivered'  # already stored, so nothing changed
 
 
+# The outcome of a push that inserted a row of that status and folded nothing.
+_INSERTED_OUTCOME = {
+    _RowStatus.buffered: _PushOutcome.buffered,
+    _RowStatus.recorded: _PushOutcome.recorded,
+}
+
+
 class _PushResult(NamedTuple):
     outcome: _PushOutcome
     fold_count: int = 1
+    key: str | None = None  # the event's coalesce key, computed once per push
 
 
 class DrainedRun(NamedTuple):
@@ -162,9 +181,9 @@ _UNFOLDED_PUSH_LOG_LINE = {
 }
 
 
-def _row_status(event: ReconciliationEvent) -> _PushOutcome:
+def _row_status(event: ReconciliationEvent) -> _RowStatus:
     """``recorded`` for a ``LEDGER_EVENT_TYPES`` event, ``buffered`` for any other."""
-    return _PushOutcome.recorded if event.type in LEDGER_EVENT_TYPES else _PushOutcome.buffered
+    return _RowStatus.recorded if event.type in LEDGER_EVENT_TYPES else _RowStatus.buffered
 
 
 def _row_to_event(row: aiosqlite.Row) -> ReconciliationEvent:
@@ -180,7 +199,7 @@ def _row_to_event(row: aiosqlite.Row) -> ReconciliationEvent:
     )
 
 
-def _log_push(event: ReconciliationEvent, key: str | None, result: _PushResult) -> None:
+def _log_push(event: ReconciliationEvent, result: _PushResult) -> None:
     """One structured line per push; a WARNING when a folded row turns hot."""
     if result.outcome is not _PushOutcome.coalesced:
         logger.info(
@@ -195,7 +214,7 @@ def _log_push(event: ReconciliationEvent, key: str | None, result: _PushResult) 
     fold_extra = {
         'project_id': event.project_id,
         'event_type': event.type.value,
-        'coalesce_key': key,
+        'coalesce_key': result.key,
         'coalesced_count': result.fold_count,
     }
     logger.info('reconciliation.event_coalesced', extra=fold_extra)
@@ -407,16 +426,18 @@ class EventBuffer:
             ),
         )
         if cursor.rowcount == 0:
-            return _PushResult(_PushOutcome.redelivered)
-        if self.coalesce_task_events and key is not None:
-            return await self._fold_into_oldest(db, event, key)
-        return _PushResult(status)
+            result = _PushResult(_PushOutcome.redelivered)
+        elif self.coalesce_task_events and key is not None:
+            result = await self._fold_into_oldest(db, event, key)
+        else:
+            result = _PushResult(_INSERTED_OUTCOME[status])
+        return result._replace(key=key)
 
     async def _after_push(self, event: ReconciliationEvent, result: _PushResult) -> None:
         """The committed push's burst-state update and log line."""
         if event.agent_id is not None:
             await self._update_burst_state(event.agent_id, event.timestamp)
-        _log_push(event, coalesce_key(event), result)
+        _log_push(event, result)
 
     async def _fold_into_oldest(
         self, db: aiosqlite.Connection, event: ReconciliationEvent, key: str,
@@ -771,10 +792,10 @@ class EventBuffer:
         """
         rows = await self._require_access().read_all(
             """SELECT * FROM event_buffer
-               WHERE project_id = ? AND status = 'recorded'
+               WHERE project_id = ? AND status = ?
                ORDER BY timestamp ASC
                LIMIT ?""",
-            (project_id, limit),
+            (project_id, _RowStatus.recorded.value, limit),
         )
         return [_row_to_event(row) for row in rows]
 
@@ -1359,13 +1380,13 @@ class EventBuffer:
         async with self._require_access().write() as db:
             async with db.execute(
                 """DELETE FROM event_buffer
-                   WHERE status IN ('drained', 'recorded')
+                   WHERE status IN ('drained', ?)
                      AND timestamp < ?
                      AND project_id NOT IN (
                          SELECT project_id FROM reconciliation_locks
                      )
                    RETURNING project_id, timestamp, event_type""",
-                (cutoff,),
+                (_RowStatus.recorded.value, cutoff),
             ) as cursor:
                 while True:
                     # list() bounds at _CLEANUP_FETCH_CHUNK: fetchmany() is
