@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar
 
+from shared.durability import durable_fsync
 from shared.timestamps import parse_timestamp_or_warn
 
 from escalation import archive
@@ -2608,7 +2609,7 @@ class EscalationQueue:
                 f.write(json_text)
                 if durable:
                     f.flush()
-                    os.fsync(f.fileno())
+                    durable_fsync(f.fileno())
             os.rename(tmp_path_str, str(path))
         except Exception:
             with contextlib.suppress(OSError):
@@ -2617,7 +2618,7 @@ class EscalationQueue:
         if durable:
             dir_fd = os.open(str(path.parent), os.O_RDONLY)
             try:
-                os.fsync(dir_fd)
+                durable_fsync(dir_fd)
             finally:
                 os.close(dir_fd)
 
