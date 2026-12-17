@@ -26,6 +26,8 @@ from orchestrator.build_cache_facts import (
     fold,
     from_event,
 )
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_runner import result_from_dict, result_to_dict
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'reify_verify_event_channel' / 'build_cache.events.jsonl'
 
@@ -312,3 +314,54 @@ class TestWire:
         with caplog.at_level(logging.WARNING, logger='orchestrator.build_cache_facts'):
             assert build_cache_from_wire(payload) is None
         assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+class TestVerifyResultCodec:
+    """VerifyResult.build_cache through verify_runner's wire codec (PRD C9)."""
+
+    @staticmethod
+    def _result(build_cache: BuildCacheFacts | None) -> VerifyResult:
+        return VerifyResult(
+            passed=True, test_output='ok', lint_output='', type_output='', summary='All checks passed',
+            duration_secs=3.5, build_cache=build_cache,
+        )
+
+    @staticmethod
+    def _over_the_wire(payload: dict[str, object]) -> VerifyResult:
+        return result_from_dict(json.loads(json.dumps(payload)))
+
+    def test_round_trips_typed(self) -> None:
+        original = facts(
+            reason=CacheReason.STORE_UNREACHABLE, backend=CacheBackend.LOCAL_FALLBACK,
+            hits=7, cpu_secs=1.25, expect_canon=True,
+        )
+        sent = self._result(original)
+
+        received = self._over_the_wire(result_to_dict(sent))
+
+        assert received.build_cache == original
+        assert isinstance(received.build_cache, BuildCacheFacts)
+        assert type(received.build_cache.backend) is CacheBackend
+        assert received == sent
+        assert received.summary == 'All checks passed'
+        assert received.duration_secs == 3.5
+
+    def test_malformed_build_cache_decodes_to_none_with_a_warning(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        payload = result_to_dict(self._result(facts()))
+        payload['build_cache'] = {**facts().to_wire(), 'backend': 'bogus'}
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.build_cache_facts'):
+            received = self._over_the_wire(payload)
+
+        assert received.build_cache is None
+        assert received.passed is True
+        assert received.test_output == 'ok'
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    def test_a_payload_without_build_cache_decodes_to_none(self) -> None:
+        payload = result_to_dict(self._result(facts()))
+        del payload['build_cache']
+
+        assert self._over_the_wire(payload).build_cache is None
