@@ -58,11 +58,7 @@ emergency hotfix) it's fine to edit directly:
    worker resolves the prefixed form (`task/<what-you-submitted>`) first
    and falls back to the literal name — but prefer **`task/<short-slug>`
    with a non-numeric slug** (e.g. `task/docs-user-docs`), the same
-   convention `/do` and `/warm` produce: a couple of ancillary paths (the
-   submit-time already-merged fast path, and `merge_status`'s
-   git-authority recovery tier after an orchestrator restart) derive the
-   ref by blindly prepending `task/`, so only prefixed branches get their
-   full benefit. Never use a bare number as the slug: numeric `task/<id>`
+   convention `/do` and `/warm` produce. Never use a bare number as the slug: numeric `task/<id>`
    branches are orchestrator task ids, and reusing a real task's id can
    corrupt that task's merge bookkeeping.
 3. Make your change, run the quality gates (§4), then merge via
