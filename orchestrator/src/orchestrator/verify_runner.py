@@ -65,6 +65,8 @@ from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
+from orchestrator.build_cache_facts import build_cache_from_wire
+from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -548,8 +550,8 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report``, ``case_timings``, ``leg_outcomes`` and
-    ``attempt_summaries``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings``, ``leg_outcomes``,
+    ``attempt_summaries`` and ``build_cache``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -560,7 +562,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the five rebuilds raises: a malformed sub-payload degrades to
+    None of the six rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -593,6 +595,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_summaries = d.get('attempt_summaries')
         if raw_summaries is not None:
             d = {**d, 'attempt_summaries': attempt_summaries_from_wire(raw_summaries)}
+        raw_build_cache = d.get('build_cache')
+        if raw_build_cache is not None:
+            d = {**d, 'build_cache': build_cache_from_wire(raw_build_cache)}
     return VerifyResult(**d)
 
 
@@ -1143,6 +1148,7 @@ class LocalRunner:
                 cache_mode=scoped.cache_mode,
                 junit_reports=scoped.junit_reports,
                 run_key=scoped.run_key,
+                build_cache=scoped.build_cache,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
@@ -3359,6 +3365,10 @@ class VerifyRunnerPool:
             else:
                 raise
         duration_ms = round((time.monotonic() - t0) * 1000)
+        await observe_verify(getattr(result, 'build_cache', None), VerifyOrigin(
+            host=None if actual_runner.is_local else actual_runner.name,
+            role='merge', task_id=self._task_id, merge_commit=merge_sha,
+        ))
 
         # Task 3789 (ε): re-stamp the carried observation's `runner`.
         #

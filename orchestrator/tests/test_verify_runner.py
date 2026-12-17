@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
 from _drift_probes import ReplayProbe, UncalledProbe
 from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
@@ -37,6 +38,7 @@ from _verify_cache_fixtures import (
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_virtual_clock import virtual_clock_test
 
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
@@ -56,6 +58,7 @@ from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
     RemoteRunner,
+    RunnerUnavailable,
     SshHealthProbe,
     UnscopedTypecheckSpec,
     VerifyCommand,
@@ -3777,6 +3780,28 @@ class TestRunMergeVerifyOnWorktree:
         assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
         assert 'src/a' in result.summary
 
+    async def test_gate_broken_keeps_the_scoped_runs_build_cache(self):
+        """The unscoped gate's red still carries the facts of the scoped run that built (task 10786, PRD C10)."""
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+        run_scoped = AsyncMock(return_value=_make_pass_result(build_cache=SHARED_OK))
+        run_unscoped = AsyncMock(
+            return_value=MagicMock(
+                broken=True,
+                timed_out=False,
+                timed_out_subprojects=[],
+                failing_subprojects=['src/a'],
+                detail='type err',
+            )
+        )
+
+        result = await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), self._make_two_command_spec(),
+            run_scoped=run_scoped, run_unscoped=run_unscoped,
+        )
+
+        assert result.passed is False
+        assert result.build_cache == SHARED_OK
+
     async def test_type_check_command_survives_into_unscoped_module_configs(self):
         """type_check_command on verify_commands survives into module_configs passed to run_unscoped.
 
@@ -4428,6 +4453,59 @@ class TestRemoteRunnerRefCleanup:
         )
         with pytest.raises(RunnerUnavailable):
             await runner.run_merge_verify('abc123', _make_spec())
+
+
+# ---------------------------------------------------------------------------
+# Task 10786 (PRD canonical-build-path C10): VerifyRunnerPool.dispatch reports
+# each merge verify's build_cache facts to the process observer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestVerifyRunnerPoolObservesBuildCache:
+    """Task 10786 (PRD canonical-build-path C10): every merge verify dispatch returns
+    through the process observer, keyed by the runner that actually ran it."""
+
+    @staticmethod
+    def _runner(name: str, *, result: VerifyResult | None = None, raises: Exception | None = None) -> Any:
+        fake = MagicMock(spec=VerifyRunner)
+        fake.name = name
+        fake.is_local = name == 'local'
+        fake.run_merge_verify = AsyncMock(return_value=result, side_effect=raises)
+        return fake
+
+    async def _dispatch(self, tmp_path: Path, runners: list[Any]) -> list[dict[str, Any]]:
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await VerifyRunnerPool(runners, task_id='T').dispatch('sha-merge', _make_spec())
+        return observation_rows(tmp_path / 'obs')
+
+    async def test_a_local_merge_verify_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        rows = await self._dispatch(
+            tmp_path, [self._runner('local', result=_make_pass_result(build_cache=SHARED_OK))],
+        )
+
+        [row] = rows
+        assert (row['host'], row['role'], row['task_id'], row['merge_commit']) == ('ws', 'merge', 'T', 'sha-merge')
+        assert row['build_cache'] == SHARED_OK.to_wire()
+
+    async def test_a_remote_merge_verify_is_observed_on_its_runner(self, tmp_path: Path) -> None:
+        rows = await self._dispatch(tmp_path, [
+            self._runner('local', result=_make_pass_result()),
+            self._runner('laptop', result=_make_pass_result(build_cache=SHARED_OK)),
+        ])
+
+        assert [row['host'] for row in rows] == ['laptop']
+
+    async def test_the_local_fallback_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        rows = await self._dispatch(tmp_path, [
+            self._runner('local', result=_make_pass_result(build_cache=SHARED_OK)),
+            self._runner('laptop', raises=RunnerUnavailable('host down')),
+        ])
+
+        assert [row['host'] for row in rows] == ['ws']
+
+    async def test_a_result_without_facts_writes_no_row(self, tmp_path: Path) -> None:
+        assert await self._dispatch(tmp_path, [self._runner('local', result=_make_pass_result())]) == []
 
 
 # ---------------------------------------------------------------------------

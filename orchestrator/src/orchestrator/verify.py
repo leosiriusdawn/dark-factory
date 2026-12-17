@@ -85,6 +85,8 @@ from orchestrator import (
     verify_tests_only_selection,
 )
 from orchestrator.attempt_summary import AttemptSummary
+from orchestrator.build_cache_facts import BuildCacheFacts
+from orchestrator.build_cache_facts import fold as fold_build_cache
 from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
@@ -6006,6 +6008,8 @@ class VerifyResult:
     host_lane: str = ''
     host_lane_kept: bool = False
     host_lane_note: str = ''
+    # Task 10786, PRD C9 (plans/canonical-build-path-shared-cache-prd.md): home build_cache_facts.py.
+    build_cache: BuildCacheFacts | None = field(default=None, compare=False)
     # Task 10998: the tree the merge verify's fail-closed unscoped type gate PASSED
     # on; None when the gate failed, did not run (narrow or trivial verdict) or did
     # not report. Plain JSON-native, so the generic codec round-trips it.
@@ -9844,6 +9848,9 @@ async def run_verification(
         junit_reports=tuple(
             JunitReportRef(report, module_prefix, segment_label) for report, segment_label in owned_reports
         ),
+        build_cache=_module_build_cache(
+            [*test_runs, attempt.lint, attempt.type], expect_canon=config.build_canon.expect_canon,
+        ),
     )
 
     # Mark the worktree warm whenever the build completed (no pure timeout),
@@ -9961,6 +9968,15 @@ def _aggregate_units(results: list[VerifyResult]) -> tuple[verify_evidence.Verif
     if any(r.units is None for r in results):
         return None
     return tuple(unit for r in results for unit in r.units or ())
+
+
+def _module_build_cache(runs: Iterable[CheckRun], *, expect_canon: bool) -> BuildCacheFacts | None:
+    """One module's build_cache (PRD C9): the fold of every event its legs' channels
+    carried, stamped with this executing host's ``build_canon.expect_canon``."""
+    folded = fold_build_cache(
+        facts for run in runs if run.event_channel is not None for facts in run.event_channel.build_cache
+    )
+    return None if folded is None else replace(folded, expect_canon=expect_canon)
 
 
 def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
@@ -10099,6 +10115,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         units=_aggregate_units(results),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
         junit_reports=tuple(report for r in results for report in r.junit_reports),
+        build_cache=fold_build_cache(r.build_cache for r in results if r.build_cache is not None),
     )
 
 

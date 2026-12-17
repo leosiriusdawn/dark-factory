@@ -45,7 +45,7 @@ from shared.invocation_outcome import (
     NearCap,
     ZeroOutputWedge,
 )
-from shared.testing import make_gate_mock
+from shared.testing import claim_probe, drive_to, make_gate_mock
 from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import (
@@ -2356,7 +2356,7 @@ class TestProbeSlotLifecycleIntegration:
         gate = make_gate(['a'])
         acct = gate._accounts[0]
         # Simulate account just recovered from a cap hit (probe loop succeeded)
-        acct.probing = True
+        drive_to(gate, acct.name, AccountPhase.PROBING)
 
         with (
             patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=RuntimeError('subprocess failed')),
@@ -3534,7 +3534,7 @@ class TestProbeSlotLeakOnExceptionRegression:
     async def test_probe_in_flight_released_when_invoke_raises(self):
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.probing = True  # before_invoke() claims PROBING -> PROBE_IN_FLIGHT
+        drive_to(gate, acct.name, AccountPhase.PROBING)  # before_invoke() claims PROBING -> PROBE_IN_FLIGHT
 
         with (
             patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=RuntimeError('boom')),
@@ -3560,16 +3560,15 @@ class TestProbeSlotLeakOnExceptionRegression:
 def _make_probe_in_flight_slot(gate: UsageGate) -> tuple[AccountState, InvokeSlot]:
     """Put gate's sole account into PROBE_IN_FLIGHT and wrap it in a real InvokeSlot.
 
-    Mirrors the state before_invoke() leaves an account in after claiming a
-    probe slot (PROBING -> PROBE_IN_FLIGHT) — the precondition InvokeSlot.report()
-    runs under in production. Every report() outcome maps to a legal edge from
+    The state before_invoke() leaves an account in after claiming a probe slot
+    (PROBING -> PROBE_IN_FLIGHT), taken through claim_probe, whose lease is the
+    claim's own — the precondition InvokeSlot.report() runs under in
+    production. Every report() outcome maps to a legal edge from
     PROBE_IN_FLIGHT (_LEGAL_TRANSITIONS[PROBE_IN_FLIGHT] == {AVAILABLE, CAPPED,
     AUTH_FAILED}), so a single starting phase exercises every variant.
     """
     acct = gate._accounts[0]
-    acct.probe_in_flight = True
-    lease = AccountLease(name=acct.name, token=acct.token, generation=acct.generation)
-    return acct, InvokeSlot(gate, lease)
+    return acct, InvokeSlot(gate, claim_probe(gate, acct.name))
 
 
 class TestInvokeSlotReport:

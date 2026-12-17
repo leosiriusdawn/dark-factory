@@ -138,6 +138,11 @@ from orchestrator.background_service import (
     ManagedService,
 )
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
+from orchestrator.build_cache_observer import (
+    BuildCacheObserver,
+    bind_process_observer,
+    unbind_process_observer,
+)
 from orchestrator.carrier_landing import CarrierLandingCloser
 from orchestrator.chain_telemetry import ChainTelemetry
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
@@ -1714,6 +1719,7 @@ class Harness:
         # One reporter for every warm-lane fallback site, bound once in
         # _start_escalation_server (cold_fallback.py).
         self._cold_fallbacks = ColdFallbackReporter(project_id=config.fused_memory.project_id)
+        self._build_cache_observer = BuildCacheObserver(project_root=config.project_root)
         self.git_ops = GitOps(
             config.git,
             config.project_root,
@@ -13922,6 +13928,14 @@ class Harness:
             event_store=self.event_store,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
+        # Late-bound like the cold-fallback reporter, process-wide for
+        # VerifyRunnerPool.dispatch (PRD OQ9, build_cache_observer.py).
+        self._build_cache_observer.bind_queue(
+            escalation_queue=self._escalation_queue,
+            event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
+        bind_process_observer(self._build_cache_observer)
 
         # Wire escalation queue into review checkpoint so it can triage
         # escalations the deep reviewer emits against the synthetic review
@@ -15280,6 +15294,7 @@ class Harness:
 
     async def _stop_escalation_server(self) -> None:
         """Stop the escalation server."""
+        unbind_process_observer(self._build_cache_observer)
         if self._escalation_task is not None:
             self._escalation_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

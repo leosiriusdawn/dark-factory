@@ -33,6 +33,7 @@ from shared.invocation_outcome import (
     auth_failure_reason,
     classify_invocation,
 )
+from shared.testing import drive_to
 from shared.testing_fake_claude import install_fake_claude_cli
 from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, InvokeSlot, UsageGate
 
@@ -95,7 +96,7 @@ class TestHandleAuthFailure:
     def test_clears_probe_state(self):
         """_handle_auth_failure clears probe_in_flight so _open event doesn't deadlock."""
         gate = _make_gate(['a'])
-        gate._accounts[0].probe_in_flight = True
+        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
         marked = gate._handle_auth_failure('reason', oauth_token='fake-token-a')
         assert marked is True
         assert gate._accounts[0].probe_in_flight is False
@@ -289,7 +290,7 @@ class TestBeforeInvokeSkipsAuthFailed:
 
     async def test_before_invoke_skips_auth_failed(self):
         gate = _make_gate(['a', 'b'])
-        gate._accounts[0].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         gate._accounts[0].auth_failed_at = datetime.now(UTC)
 
         lease = await gate.before_invoke()
@@ -298,7 +299,7 @@ class TestBeforeInvokeSkipsAuthFailed:
 
     async def test_before_invoke_blocks_when_all_auth_failed(self):
         gate = _make_gate(['a'])
-        gate._accounts[0].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         gate._accounts[0].auth_failed_at = datetime.now(UTC)
 
         with pytest.raises(asyncio.TimeoutError):
@@ -309,20 +310,20 @@ class TestIsPausedIncludesAuthFailed:
 
     def test_is_paused_true_when_all_auth_failed(self):
         gate = _make_gate(['a', 'b'])
-        gate._accounts[0].auth_failed = True
-        gate._accounts[1].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+        drive_to(gate, 'b', AccountPhase.AUTH_FAILED)
         assert gate.is_paused is True
 
     def test_is_paused_false_when_one_account_healthy(self):
         gate = _make_gate(['a', 'b'])
-        gate._accounts[0].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         # b is healthy
         assert gate.is_paused is False
 
     def test_is_paused_true_when_mixed_cap_and_auth_failed(self):
         gate = _make_gate(['a', 'b'])
-        gate._accounts[0].capped = True
-        gate._accounts[1].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+        drive_to(gate, 'b', AccountPhase.AUTH_FAILED)
         assert gate.is_paused is True
 
 
@@ -407,7 +408,7 @@ class TestAuthReprobeReReadsEnv:
             gate = UsageGate(config)
 
         gate._run_probe = AsyncMock(return_value=True)
-        gate._accounts[0].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         gate._accounts[0].auth_failed_at = datetime.now(UTC)
 
         with (
@@ -428,7 +429,7 @@ class TestAuthReprobeReReadsEnv:
     async def test_reprobe_failure_keeps_auth_failed(self):
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         gate._run_probe = AsyncMock(return_value=False)
-        gate._accounts[0].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         gate._accounts[0].auth_failed_at = datetime.now(UTC)
 
         with patch('shared.usage_gate.load_dotenv'):
@@ -456,7 +457,7 @@ class TestAuthReprobeSpawnFault:
     async def test_spawn_fault_does_not_propagate_and_is_recorded(self, caplog):
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(side_effect=_spawn_fault())
 
@@ -488,7 +489,7 @@ class TestAuthReprobeSpawnFault:
         """
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(side_effect=_spawn_fault())
 
@@ -521,7 +522,7 @@ class TestAuthReprobeSpawnFault:
         """
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(side_effect=_spawn_fault())
 
@@ -552,32 +553,35 @@ class TestAuthReprobeSpawnFault:
         """
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        caplog.clear()  # the drive's own 401 WARNING; only the loop's records are under test
 
         original_sleep = asyncio.sleep
         sleeps = 0
 
         async def capture_sleep(duration: float) -> None:
-            # Clear on the THIRD sleep, not the first: the loop checks
-            # auth_failed immediately after sleeping, so clearing on the first
+            # End the loop on the THIRD sleep, not the first: the loop returns
+            # as soon as its sleep is cancelled, so ending it on the first
             # would return before _reprobe_account ever runs and make this
             # test vacuously green. Two full iterations (not one) are what
             # make "once per call" an assertion about the per-call handler
             # rather than about a single increment.
             nonlocal sleeps
             sleeps += 1
-            if sleeps >= 3:
-                acct.auth_failed = False
             await original_sleep(0)
+            if sleeps >= 3:
+                raise asyncio.CancelledError
 
         with (
             caplog.at_level(logging.DEBUG, logger='shared.usage_gate'),
             patch('shared.usage_gate.load_dotenv'),
             patch('asyncio.sleep', side_effect=capture_sleep),
         ):
-            await asyncio.wait_for(gate._auth_reprobe_loop(acct), timeout=5)
+            # The AUTH_FAILED edge started the re-probe loop; await that one.
+            assert acct.auth_reprobe_task is not None
+            await asyncio.wait_for(acct.auth_reprobe_task, timeout=5)
 
         assert gate._run_probe.await_count == 2
         assert acct.probe_spawn_failures == 2, (
@@ -598,7 +602,7 @@ class TestAuthReprobeSpawnFault:
     async def test_auth_path_latches_the_same_gate_level_fault(self):
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(side_effect=_spawn_fault())
 
@@ -613,7 +617,7 @@ class TestAuthReprobeSpawnFault:
     async def test_probe_that_ran_and_failed_still_says_staying_auth_failed(self, caplog):
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(return_value=False)
 
@@ -631,7 +635,7 @@ class TestAuthReprobeSpawnFault:
     async def test_probe_that_ran_and_succeeded_still_resumes(self):
         gate = _make_gate(['a'], auth_reprobe_secs=0)
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         acct.auth_failed_at = datetime.now(UTC)
         gate._cost_store = AsyncMock()
         gate._run_probe = AsyncMock(return_value=True)
@@ -652,7 +656,7 @@ class TestSighupTriggersReprobe:
 
     async def test_sighup_handler_reprobes_every_account(self):
         gate = _make_gate(['a', 'b'])
-        gate._accounts[0].auth_failed = True
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         gate._accounts[0].auth_failed_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(return_value=True)
 
@@ -840,7 +844,7 @@ class TestSighupClearsAllBlockedState:
 
     async def test_sighup_clears_capped_state(self):
         gate = _make_gate(['a'])
-        gate._accounts[0].capped = True
+        drive_to(gate, 'a', AccountPhase.CAPPED)
         gate._accounts[0].resets_at = datetime.now(UTC)
         gate._accounts[0].pause_started_at = datetime.now(UTC)
         gate._run_probe = AsyncMock(return_value=True)
@@ -876,8 +880,8 @@ class TestSighupClearsAllBlockedState:
     async def test_sighup_reopens_global_gate(self):
         gate = _make_gate(['a', 'b'])
         gate._open.clear()
-        gate._accounts[0].capped = True
-        gate._accounts[1].capped = True
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+        drive_to(gate, 'b', AccountPhase.CAPPED)
         gate._run_probe = AsyncMock(return_value=True)
 
         with patch('shared.usage_gate.load_dotenv'):
@@ -889,8 +893,7 @@ class TestSighupClearsAllBlockedState:
 
     async def test_sighup_clears_probe_lifecycle_state(self):
         gate = _make_gate(['a'])
-        gate._accounts[0].probing = True
-        gate._accounts[0].probe_in_flight = True
+        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
         gate._accounts[0].probe_count = 5
         gate._accounts[0].near_cap = True
         gate._run_probe = AsyncMock(return_value=True)

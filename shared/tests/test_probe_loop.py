@@ -31,6 +31,7 @@ from shared.invocation_outcome import (
     NearCap,
     classify_invocation,
 )
+from shared.testing import drive_to
 from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, UsageGate
 
 pytestmark = pytest.mark.medium
@@ -82,7 +83,7 @@ def _capped_account(
 ) -> AccountState:
     """Return the first account on *gate*, marked as capped with the given fields."""
     acct = gate._accounts[0]
-    acct.capped = True
+    drive_to(gate, acct.name, AccountPhase.CAPPED)
     acct.probe_count = probe_count
     acct.resets_at = resets_at
     acct.pause_started_at = pause_started_at
@@ -105,8 +106,8 @@ class TestProbeLoopBackoff:
     ) -> float:
         """Run exactly one iteration of the probe loop, capturing sleep_for.
 
-        Mocks asyncio.sleep to capture the argument, then uncaps the account
-        so the loop exits on the capped check after sleep.
+        Mocks asyncio.sleep to capture the argument, then ends the loop: the
+        sleep raises CancelledError, on which the loop returns.
         """
         captured_sleep: list[float] = []
 
@@ -114,11 +115,11 @@ class TestProbeLoopBackoff:
 
         async def capture_sleep(duration: float) -> None:
             captured_sleep.append(duration)
-            # Uncap after capturing so the loop exits
-            acct.capped = False
+            # End the loop after capturing
             await original_sleep(0)
+            raise asyncio.CancelledError
 
-        # _run_probe should not be reached because we uncap during sleep
+        # _run_probe should not be reached because the sleep ends the loop
         gate._run_probe = AsyncMock(return_value=False)
 
         with patch('asyncio.sleep', side_effect=capture_sleep):
@@ -332,7 +333,8 @@ class TestProbeLoopLifecycle:
         )
 
         async def uncap_during_sleep(duration: float) -> None:
-            acct.capped = False  # simulate external uncap
+            # External uncap: the clock passes the reset while the loop sleeps
+            drive_to(gate, acct.name, AccountPhase.PROBING)
 
         gate._run_probe = AsyncMock(return_value=True)
 
@@ -393,7 +395,7 @@ class TestProbeLoopLifecycle:
 
         async def capture_and_uncap(duration: float) -> None:
             captured_sleep.append(duration)
-            acct.capped = False  # exit the loop
+            raise asyncio.CancelledError  # exit the loop
 
         gate._run_probe = AsyncMock(return_value=True)
 
@@ -428,9 +430,9 @@ class TestProbeLoopLifecycle:
 
         gate._run_probe = AsyncMock(return_value=True)
         gate._total_pause_secs = 0.0
-        # step-29/30: _total_pause_secs is gate-level-only. _capped_account
-        # builds CAPPED state without calling _transition, so the gate clock
-        # is never stamped — do it here to match the per-account backdate.
+        # step-29/30: _total_pause_secs is gate-level-only. The cap stamped
+        # the gate clock at the drive; backdate it to match the per-account
+        # backdate.
         gate._pause_started_at = start_time
 
         await asyncio.wait_for(
@@ -455,6 +457,8 @@ class TestProbeLoopLifecycle:
         )
 
         gate._run_probe = AsyncMock(return_value=True)
+        # No pause clock running at either level: the cap stamped the gate's.
+        gate._pause_started_at = None
         gate._total_pause_secs = 0.0
 
         await asyncio.wait_for(
@@ -756,7 +760,7 @@ class TestRunProbe:
     async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         return gate, acct
 
     async def test_success_exit_0_no_cap_patterns(self):
@@ -948,7 +952,7 @@ class TestRunProbe:
         with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
             await gate._run_probe(acct)
 
-        assert captured_env[0]['CLAUDE_CONFIG_DIR'] == str(gate._probe_config_dir.path)
+        assert captured_env[0]['CLAUDE_CONFIG_DIR'] == str(gate._probe_config_dirs[acct.name].path)
 
     async def test_anthropic_api_key_stripped(self):
         """ANTHROPIC_API_KEY stripped from env."""
@@ -1153,7 +1157,7 @@ class TestRunProbeSpawnFault:
     async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         return gate, acct
 
     # --- RAISES: every OSError from the spawn is an infrastructure fault ---
@@ -1323,21 +1327,21 @@ async def _drive_loop(
 
     Same fake-clock shape as `TestProbeLoopBackoff._run_single_iteration`:
     `asyncio.sleep` is replaced by a capture that never really waits, and the
-    account is uncapped on the last one so the loop's own `if not acct.capped:
-    return` terminates it. A persistently spawn-faulting probe would otherwise
-    loop forever — which is precisely the production symptom under test.
+    last one raises CancelledError, on which the loop returns. A persistently
+    spawn-faulting probe would otherwise loop forever — which is precisely the
+    production symptom under test.
 
-    Note the off-by-one this shape implies: the uncapping sleep is followed by
-    the capped-check and a return, so N sleeps drive N-1 probes.
+    Note the off-by-one this shape implies: the cancelled sleep ends the loop
+    before its probe, so N sleeps drive N-1 probes.
     """
     captured: list[float] = []
     original_sleep = asyncio.sleep
 
     async def capture_sleep(duration: float) -> None:
         captured.append(duration)
-        if len(captured) >= max_sleeps:
-            acct.capped = False
         await original_sleep(0)
+        if len(captured) >= max_sleeps:
+            raise asyncio.CancelledError  # ends the loop
 
     with patch('asyncio.sleep', side_effect=capture_sleep):
         await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
@@ -1479,8 +1483,8 @@ class TestProbeInfraFaultLatch:
         """
         gate = make_gate(['a', 'b'])
         acct_a, acct_b = gate._accounts
-        acct_a.capped = True
-        acct_b.capped = True
+        drive_to(gate, acct_a.name, AccountPhase.CAPPED)
+        drive_to(gate, acct_b.name, AccountPhase.CAPPED)
 
         gate._note_probe_spawn_failure(acct_a, _spawn_fault())
         gate._note_probe_spawn_failure(acct_a, _spawn_fault())
@@ -1624,7 +1628,7 @@ class TestStaleSpawnFailureCounter:
         """
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
 
         for _ in range(_SPAWN_FAULT_THRESHOLD - 1):
             gate._note_probe_spawn_failure(acct, _spawn_fault())
@@ -1661,7 +1665,7 @@ class TestStaleSpawnFailureCounter:
         """
         gate, acct_a = self._capped_gate(['a', 'b'])
         acct_b = gate._accounts[1]
-        acct_b.capped = True
+        drive_to(gate, acct_b.name, AccountPhase.CAPPED)
 
         for _ in range(_SPAWN_FAULT_THRESHOLD):
             gate._note_probe_spawn_failure(acct_a, _spawn_fault())
@@ -1686,7 +1690,7 @@ class TestStaleSpawnFailureCounter:
         """
         gate = make_gate(['a', 'b'])
         acct_a, acct_b = gate._accounts
-        acct_a.capped = True  # exits the blocked set on the SIGHUP edge
+        drive_to(gate, acct_a.name, AccountPhase.CAPPED)  # exits the blocked set on the SIGHUP edge
         # acct_b stays AVAILABLE: a force=True self-loop, which the
         # edge-specific bookkeeping does not cover.
 
@@ -1719,7 +1723,7 @@ class TestStaleSpawnFailureCounter:
         """
         gate = make_gate(['a', 'b'])
         acct_a, acct_b = gate._accounts
-        acct_a.capped = True
+        drive_to(gate, acct_a.name, AccountPhase.CAPPED)
 
         for _ in range(_SPAWN_FAULT_THRESHOLD):
             gate._note_probe_spawn_failure(acct_a, _spawn_fault())
@@ -1773,7 +1777,7 @@ class TestStaleSpawnFailureCounter:
         acct_a.phase = orphan_phase
         acct_a.probe_spawn_failures = _SPAWN_FAULT_THRESHOLD - 1
 
-        acct_b.capped = True
+        drive_to(gate, acct_b.name, AccountPhase.CAPPED)
         for _ in range(_SPAWN_FAULT_THRESHOLD):
             gate._note_probe_spawn_failure(acct_b, _spawn_fault())
         assert gate.probe_infra_fault is not None
@@ -2137,9 +2141,9 @@ class TestProbeLoopSpawnFault:
 
         async def capture_sleep(duration: float) -> None:
             captured.append(acct.capped)
-            if len(captured) >= 5:
-                acct.capped = False
             await original_sleep(0)
+            if len(captured) >= 5:
+                raise asyncio.CancelledError  # ends the loop
 
         with patch('asyncio.sleep', side_effect=capture_sleep):
             await asyncio.wait_for(
@@ -2267,7 +2271,7 @@ class TestRunProbeClassifyInvocationConsistency:
     async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         return gate, acct
 
     async def test_prefix_only_without_confirm_keyword_agrees_with_classifier(self):
@@ -2293,7 +2297,7 @@ class TestRunProbeClassifyInvocationConsistency:
         alongside cap-like text must not be treated as "still capped"."""
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         text = (
             f'{CAP_HIT_PREFIXES[0]} usage limit. Your plan resets in 3h. '
             'permission denied: /tmp/x'
@@ -2329,7 +2333,7 @@ class TestRunProbeClassifyInvocationConsistency:
 
         gate = make_gate(['a'])
         acct = gate._accounts[0]
-        acct.auth_failed = True
+        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
         proc = _make_mock_proc(returncode=1, stdout=stdout.encode())
         with patch('asyncio.create_subprocess_exec', return_value=proc):
             result = await gate._run_probe(acct)
@@ -2359,7 +2363,7 @@ class TestProbeEdgeCases:
 
         async def capture_and_uncap(duration: float) -> None:
             captured_sleep.append(duration)
-            acct.capped = False
+            raise asyncio.CancelledError  # ends the loop
 
         gate._run_probe = AsyncMock(return_value=False)
 
@@ -2415,7 +2419,7 @@ class TestProbeEdgeCases:
                 # Simulate external code changing resets_at to something very close
                 acct.resets_at = datetime.now(UTC) + timedelta(seconds=0.2)
             elif call_count >= 2:
-                acct.capped = False
+                raise asyncio.CancelledError  # ends the loop
 
         gate._run_probe = AsyncMock(return_value=False)
 
@@ -2437,8 +2441,7 @@ class TestProbeEdgeCases:
             probe_interval_secs=0,
             max_probe_interval_secs=0,
         )
-        acct = gate._accounts[0]
-        acct.capped = False  # NOT capped
+        acct = gate._accounts[0]  # NOT capped
 
         gate._run_probe = AsyncMock(return_value=True)
 
@@ -2469,9 +2472,9 @@ class TestProbeEdgeCases:
         )
 
         async def probe_that_uncaps(a: AccountState) -> bool:
-            # Simulate external uncap during probe execution
-            # The probe still returns False, but acct is uncapped
-            a.capped = False
+            # External uncap during probe execution: the clock passes the
+            # reset. The probe still returns False, but acct is uncapped
+            drive_to(gate, a.name, AccountPhase.PROBING)
             return False
 
         gate._run_probe = AsyncMock(side_effect=probe_that_uncaps)

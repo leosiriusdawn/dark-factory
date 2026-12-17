@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     # such as `shared.locking` and `shared.task_claimant`.
     from shared.account_state import (
         AccountPhase,
+        AccountSnapshot,
         AccountState,
         IllegalTransitionError,
         ProbeSpawnError,
@@ -118,6 +119,7 @@ __version__ = '0.1.0'
 _SYMBOL_MODULE: dict[str, str] = {
     # shared.account_state
     'AccountPhase': 'account_state',
+    'AccountSnapshot': 'account_state',
     'AccountState': 'account_state',
     'IllegalTransitionError': 'account_state',
     'ProbeSpawnError': 'account_state',
@@ -321,6 +323,7 @@ __all__ = [
     'UsageGate',
     'AccountState',
     'AccountPhase',
+    'AccountSnapshot',
     'InvokeSlot',
     'SessionBudgetExhausted',
     'IllegalTransitionError',
