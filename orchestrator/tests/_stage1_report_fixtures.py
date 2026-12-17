@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -53,11 +54,13 @@ from orchestrator.verify_cache.observation_store import (
     Writer,
     observation_dir,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 
 STARTED = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 HEAD = 'a' * 40
 WORKER = 'gw0'
+BUDGET_DEADLINE = datetime(2026, 12, 9, 11, 0, tzinfo=UTC)
 
 
 def header(
@@ -226,3 +229,13 @@ def commit_home_switch_guard(repo: Path) -> str:
     git(repo, 'add', HOME_SWITCH_GUARD)
     git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'the home switch')
     return git(repo, 'rev-parse', 'HEAD')
+
+
+def budget_spent_after(checks: int) -> RunBudget:
+    """A budget whose first *checks* clock readings fall one second before its deadline and every later one on it."""
+    readings = count()
+
+    def clock() -> datetime:
+        return BUDGET_DEADLINE - timedelta(seconds=1) if next(readings) < checks else BUDGET_DEADLINE
+
+    return RunBudget(BUDGET_DEADLINE, clock)
