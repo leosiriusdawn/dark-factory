@@ -210,6 +210,7 @@ from orchestrator.verify_command_resources import (
     CommandCapture,
     CommandResources,
     allocate_command_capture,
+    command_resources_from_wire,
     watch_relocations,
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
@@ -5976,6 +5977,9 @@ class VerifyResult:
     # no gated leg ran. compare=False because the stamps are wall clock, as for
     # ``duration_secs``.
     admission_legs: tuple[AdmissionLeg, ...] | None = field(default=None, compare=False)
+    # Task 10459: the C4 record of each command this verify ran (verify_command_resources.py::CommandResources).
+    # None = not recorded (hand-built results, sentinels, a cache hit); () = nothing ran with a record.
+    command_resources: tuple[CommandResources, ...] | None = field(default=None, compare=False)
     # Task 5651: one unit per leg that ran (verify_evidence.py::VerifyUnit). None =
     # not recorded (an older remote, hand-built results, sentinels); () = nothing ran.
     units: tuple[verify_evidence.VerifyUnit, ...] | None = None
@@ -6026,6 +6030,8 @@ class VerifyResult:
             )
         if self.admission_legs is not None:
             self.admission_legs = legs_from_wire(self.admission_legs)
+        if self.command_resources is not None:
+            self.command_resources = command_resources_from_wire(self.command_resources)
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
         self.cache_mode = CacheMode(self.cache_mode)

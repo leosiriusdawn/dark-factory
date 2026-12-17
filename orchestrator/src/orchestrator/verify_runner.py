@@ -568,6 +568,9 @@ def result_from_dict(d: dict) -> VerifyResult:
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
     costs a whole local re-verify.
 
+    ``admission_legs``, ``units`` and ``command_resources`` are nested wire fields
+    too, rebuilt typed by ``VerifyResult.__post_init__`` instead of here.
+
     The codec's strictness is otherwise UNCHANGED — an unknown top-level key is still a
     ``TypeError`` (pinned by test_verify_runner's characterization tests), the
     pre-existing behaviour shared by every optional field added before this one.

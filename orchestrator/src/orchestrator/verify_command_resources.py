@@ -63,6 +63,7 @@ __all__ = [
     'CommandCapture',
     'CommandResources',
     'allocate_command_capture',
+    'command_resources_from_wire',
     'resources_from_reading',
     'watch_relocations',
     'wrapped_command',
@@ -176,6 +177,46 @@ class CommandResources:
         values = {name: record[name] for name in names}
         return cls(**{**values, 'capture': capture, 'relocated_scopes': tuple(scopes)})
 
+
+def command_resources_from_wire(raw: object) -> tuple[CommandResources, ...] | None:
+    """The records *raw* encodes, as records or as their dicts; never raises.
+
+    A record that does not decode reads ``unavailable`` and names why, since a
+    failed capture is a record saying so, never a missing one (PRD C4). A *raw*
+    that is not a list or tuple is None. Either costs one warning. A raise out
+    of ``verify_runner.result_from_dict`` would cost a whole local re-verify
+    (``attempt_summary.py::attempt_summaries_from_wire``'s rule).
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list | tuple):
+        logger.warning('dropped command_resources from the wire: not a list of records: %r', raw)
+        return None
+    records: list[CommandResources] = []
+    errors: list[str] = []
+    for item in raw:
+        try:
+            records.append(item if isinstance(item, CommandResources) else _record_from_wire(item))
+        except (TypeError, ValueError) as exc:
+            errors.append(f'{type(exc).__name__}: {exc}')
+            records.append(
+                CommandResources(
+                    capture=Capture.UNAVAILABLE,
+                    capture_reason=f'the record did not decode from the wire: {exc}',
+                )
+            )
+    if errors:
+        logger.warning(
+            '%d of %d command_resources records did not decode from the wire: %s',
+            len(errors), len(records), '; '.join(errors),
+        )
+    return tuple(records)
+
+
+def _record_from_wire(item: object) -> CommandResources:
+    if not isinstance(item, Mapping):
+        raise TypeError(f'not a record: {item!r}')
+    return CommandResources.from_dict(item)
 
 def _scope_names(scopes: Iterable[str]) -> tuple[str, ...]:
     """*scopes* as the record holds them: sorted and distinct, so equal sets compare equal."""
