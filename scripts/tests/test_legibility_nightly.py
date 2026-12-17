@@ -2430,6 +2430,26 @@ def _fake_invoke_capped(prompt: str, model: str):
     )
 
 
+def _reserve_refusal(clears_at: datetime) -> session_runner.NoHeadroom:
+    """The refusal ``session_runner._exhaustion_error`` raises while the
+    allowance reserve is the pool's only open account: worded as the live
+    trickle journals it, with the pool's release carried typed."""
+    return session_runner.NoHeadroom(
+        f"trickle[coder]: Usage pool refused the reserve 'max-h' until "
+        f"{clears_at.isoformat()}: capped: max-b, max-c; auth-failed: none -- "
+        f"background work waits for the reserve until its release",
+        clears_at=clears_at,
+    )
+
+
+def _fake_invoke_reserve_refused(clears_at: datetime):
+    """Every digest is refused the reserve until *clears_at*: a deferral the
+    pool promised lifts by itself (task 14287)."""
+    def invoke(prompt: str, model: str):
+        raise _reserve_refusal(clears_at)
+    return invoke
+
+
 def _fake_invoke_unparseable(prompt: str, model: str) -> str:
     return 'not valid json at all'
 
@@ -5306,6 +5326,175 @@ class TestADeferredNightIsRecordedAsDeferred:
             f'stdout={probe.stdout!r} stderr={probe.stderr!r}'
         )
         assert 'deferred' in probe.stdout
+
+
+# ---------------------------------------------------------------------------
+# task 14287: a pool-refusal deferral is the trickle's own expected state
+# ---------------------------------------------------------------------------
+
+_RESERVE_RELEASE = datetime(2026, 7, 15, 9, 0, 0, tzinfo=UTC)
+"""Between night 14's clock (07-15 03:00) and night 15's (07-16 03:00)."""
+
+_NEXT_RESERVE_RELEASE = datetime(2026, 7, 22, 9, 0, 0, tzinfo=UTC)
+
+
+class TestAPoolRefusalDeferral:
+    """A deferral the pool promised to lift at a known instant files nothing:
+    no escalate_info is posted, so the info-L0 router has nothing to convert
+    into a project task (tasks 9315, 11686, 13726, 14173). It is journaled
+    and recorded instead. A deferral naming no release, or one that has
+    outlived the release promised to its streak, still posts."""
+
+    @staticmethod
+    def _deferral_warnings(caplog) -> list[str]:
+        return [
+            record.getMessage() for record in caplog.records
+            if record.name == 'legibility.nightly'
+            and record.levelno == logging.WARNING
+            and 'legibility trickle coder DEFERRED' in record.getMessage()
+        ]
+
+    def test_a_pool_refusal_deferral_files_no_task(self, tmp_path, caplog):
+        runner = _NightRunner(tmp_path)
+
+        with caplog.at_level(logging.INFO, logger='legibility.nightly'):
+            result = runner.night(
+                13, 'capped', invoke=_fake_invoke_reserve_refused(_RESERVE_RELEASE),
+            )
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        assert runner.escalations == [], (
+            'a self-clearing deferral must post no escalate_info, or the info-L0 '
+            'router files it as a project task'
+        )
+        assert result.alarms == ()
+        doc = runner.recorded()
+        assert doc['deferral_release_at'] == _RESERVE_RELEASE.isoformat()
+        assert doc['consecutive_deferred_runs'] == 1
+        [warning] = self._deferral_warnings(caplog)
+        assert _RESERVE_RELEASE.isoformat() in warning, warning
+        nightly_messages = [
+            record.getMessage() for record in caplog.records
+            if record.name == 'legibility.nightly'
+        ]
+        assert nightly_messages[-1] == result.journal_line()
+
+    def test_a_deferral_still_inside_its_release_posts_nothing(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        refused = _fake_invoke_reserve_refused(_RESERVE_RELEASE)
+        runner.night(13, 'capped', invoke=refused)
+
+        second = runner.night(14, 'capped', invoke=refused)
+
+        assert second.outcome is _Outcome.DEFERRED
+        assert second.alarms == ()
+        assert runner.escalations == []
+        doc = runner.recorded()
+        assert doc['consecutive_deferred_runs'] == 2
+        assert doc['deferral_release_at'] == _RESERVE_RELEASE.isoformat()
+
+    def test_a_deferral_past_its_release_still_surfaces(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        refused = _fake_invoke_reserve_refused(_RESERVE_RELEASE)
+        runner.night(13, 'capped', invoke=refused)
+        runner.night(14, 'capped', invoke=refused)
+
+        third = runner.night(
+            15, 'capped', invoke=_fake_invoke_reserve_refused(_NEXT_RESERVE_RELEASE),
+        )
+
+        assert third.outcome is _Outcome.DEFERRED
+        assert third.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert _RESERVE_RELEASE.isoformat() in arguments['summary'], (
+            f'the post must name the release the streak outlived; got '
+            f'{arguments["summary"]!r}'
+        )
+        assert [alarm.kind for alarm in third.alarms] == [_Kind.CODER_DEFERRED]
+        assert runner.recorded()['deferral_release_at'] == _RESERVE_RELEASE.isoformat(), (
+            'a fresh release must not reset the clock on a stuck streak'
+        )
+
+    def test_a_deferral_naming_no_release_still_surfaces(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+        assert runner.recorded()['deferral_release_at'] is None
+
+    @staticmethod
+    def _raising_recorder(night, *, barren_escalated, completion_alarm_landed):
+        raise OSError('synthetic state-write failure')
+
+    @pytest.mark.parametrize('broken', ['recorder-raises', 'state-file-garbage'])
+    def test_a_deferral_naming_no_release_posts_even_when_its_state_is_broken(
+        self, tmp_path, broken,
+    ):
+        """The alarm is decided inside the pass's best-effort recording, which
+        swallows a state failure. A deferral naming no release must still post
+        exactly once when the record cannot be written or the prior cannot be
+        read."""
+        if broken == 'recorder-raises':
+            runner = _NightRunner(tmp_path, recorder=self._raising_recorder)
+        else:
+            runner = _NightRunner(tmp_path)
+            path = trickle_state.trickle_state_path('testproj')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{not json')
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+
+    @pytest.mark.parametrize(('invoke', 'posts'), [
+        pytest.param(_fake_invoke_reserve_refused(_RESERVE_RELEASE), 0, id='promised'),
+        pytest.param(_fake_invoke_capped, 1, id='no-release'),
+    ])
+    def test_a_retry_pass_posts_only_a_deferral_naming_no_release(
+        self, tmp_path, invoke, posts,
+    ):
+        runner, _before = _owed_after_storm_then_productive(tmp_path)
+        posted_before = len(runner.escalations)
+
+        result = runner.retry(13, on_night=14, invoke=invoke)
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert len(runner.escalations) - posted_before == posts
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED] * posts
+
+    def test_one_digest_refused_without_a_release_keeps_the_night_loud(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        _write_transcript(
+            runner.projects_root / _encode_cwd(runner.work_cwd) / 'session-13-b.jsonl',
+            cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
+            session_id='session-13-b',
+            user_text='why does the deploy keep failing on the second host',
+        )
+
+        def invoke(prompt: str, model: str):
+            if 'session-13-b' in prompt:
+                raise session_runner.NoHeadroom('trickle[coder]: all 2 pool accounts capped')
+            raise _reserve_refusal(_RESERVE_RELEASE)
+
+        result = runner.night(13, 'capped', invoke=invoke)
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert '2/2 digests' in (result.reason or ''), (
+            f'the premise: both digests were coded; got {result.reason!r}'
+        )
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
 
 
 # ---------------------------------------------------------------------------

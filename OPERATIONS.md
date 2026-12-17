@@ -8335,16 +8335,28 @@ legibility-trickle@<project>`). The runner's own lines carry its label:
   `shared.invocation_outcome.classify_invocation`. No wording table is
   involved, so a new rejection text fails over like any other.
 
-When no account is left, every remaining digest fails with one of six typed
+When no account is left, every remaining digest fails with one of seven typed
 exhaustions, each prefixed with the label:
 
 - `legibility trickle coder DEFERRED: N/M digests found no pool account with
   headroom`, where each per-digest reason reads `<label>: all 7 pool accounts
   capped`. The run exits **0**: a deferral rather than an incident (task
-  4736), with a WARNING-level escalation. It self-clears at the weekly reset,
-  and the deferred date is retried automatically once a night finishes (see
-  "Retried nights" under "Legibility trickle health probe (04:30)"), so there
-  is nothing to do.
+  4736). It self-clears at the weekly reset, and the deferred date is retried
+  automatically once a night finishes (see "Retried nights" under "Legibility
+  trickle health probe (04:30)"), so there is nothing to do. A DEFERRED night
+  posts its WARNING-level info escalation only in two cases. The first is
+  when any failed digest carries no promised release: a refusal that named
+  none (this all-capped row, the mixed, scope, no-accounts and
+  still-live-account rows below, and a reserve refusal that also names
+  rejected credentials), or a failure that is not a refusal at all, such as
+  an unparseable reply riding inside the deferral. The
+  second is when the deferral streak has outlived the release the pool
+  promised it, and then the summary ends `, past the pool's promised release
+  <iso>`. Otherwise the night is journaled at WARNING as `... ; not
+  escalated: the pool promised this deferral clears by itself at <iso>`,
+  files nothing, and records the promise as `deferral_release_at` in
+  `trickle-state.json` (task 14287;
+  `scripts/legibility/trickle_state.py::deferral_escalation_due`).
 - `<label>: no pool accounts resolved — check that the unit's EnvironmentFile
   supplies the CLAUDE_OAUTH_TOKEN_* vars named in config/usage-accounts.yaml`.
   This is a config fault and will never clear on its own. It is paired with a
@@ -8378,6 +8390,18 @@ exhaustions, each prefixed with the label:
   it, and only when a stage passes that full id; the shipped stages pass
   aliases such as `fable`. It is weather, and the night is DEFERRED. Any
   auth-failed accounts are named as in the mixed case.
+- `<label>: Usage pool refused the reserve 'max-h' until <iso>: no other
+  account is admissible among all 7 account(s) — capped: ...; auth-failed:
+  ... — background work waits for the reserve until its release`. The reserve
+  is the only open account and the trickle is background work, so it may not
+  use it yet; see [The allowance reserve](#the-allowance-reserve-reserve-in-configusage-accountsyaml).
+  The night is DEFERRED and clears at the reserve's release. It is the only
+  exhaustion that names its release as an instant
+  (`scripts/legibility/session_runner.py::NoHeadroom`), so it files no
+  escalation unless the deferral outlives that release. The exception is a
+  refusal whose `auth-failed:` list is not `none`: those accounts will not
+  come back at the release, so it promises no release and posts like the
+  mixed row above, naming them.
 
 One failure is not an exhaustion. `<label>: claude CLI could not be started
 (model='haiku', cwd=...): [Errno 2] ...` means `claude` is missing from the
@@ -8706,14 +8730,16 @@ is how an operator ends up tuning the sampler for a crashed coder:
   is weather; a week has outlasted a
   weekly cap reset, and each further night that does not finish loses one more
   date. The verdict reports `consecutive_deferred_runs`,
-  `consecutive_failed_runs` and the last recorded outcome and exit code. Read
+  `consecutive_failed_runs`, `deferral_release_at` and the last recorded
+  outcome and exit code. Read
   the DEFERRED reason in `journalctl --user -u legibility-trickle@<project>`
   (the verdict prints the `--since` window), and for a failed run its error.
   `no pool accounts resolved` is a config fault that never clears on its own
   (task 5635), and accounts named with credentials rejected need operator
   action; see the pool exhaustions under "Legibility trickle accounts
-  (03:00)". Only an all-capped pool is weather, and then there is nothing to
-  do. The abandoned dates' sessions stay minable by the census within
+  (03:00)". Only an all-capped pool, or a reserve refusal with its release
+  (`deferral_release_at`) still ahead, is weather, and then there is nothing
+  to do. The abandoned dates' sessions stay minable by the census within
   `census.ledger_retention_days`. A failed streak takes precedence over this
   verdict, and this verdict takes precedence over the barren ones; it names no
   door and reports the carried `consecutive_barren_runs`.
@@ -8745,7 +8771,10 @@ is how an operator ends up tuning the sampler for a crashed coder:
   failed streak unchanged, adds one to `consecutive_deferred_runs`, and owes
   its date a retry (see "Retried nights"). A finished night resets
   `consecutive_deferred_runs` and a failed one carries it. No verdict reads
-  that count; the OK line reports it.
+  that count; the OK line reports it. `deferral_release_at` follows the same
+  streak: the earliest release the pool promised it, kept by a failed night
+  and cleared by a finished one. The nightly escalates a deferral that has
+  outlived it.
 - **census fired without advancing** — the census trigger FIREd on at least N
   (default 3) consecutive recorded trickle nights while `last_census_at`
   stayed put, and every such night launches a paid census. A census deferred
@@ -8796,10 +8825,11 @@ running at the catch-up has grown by 03:00, which can change its stratum,
 its dedupe representative or the budget cut, so the pass may code a session
 the catch-up did not select. A manual `--date` pass still re-codes
 everything.
-The progress probe's OK line prints `consecutive_deferred_runs=<n>` and
+The progress probe's OK line prints `consecutive_deferred_runs=<n>`,
+`deferral_release_at=<iso>` (`None` when no promised release stands) and
 `retry_backlog=<n> owed (oldest <date>, window 7 days)` (`retry_backlog=0 owed`
-when nothing is owed), so a growing deferral or backlog is visible before any
-verdict fires.
+when nothing is owed), so a growing deferral or backlog, and when a deferral
+should clear, is visible before any verdict fires.
 
 **The escalation it files.** `task_id=legibility-trickle-health-<project_id>`
 (deliberately distinct from the nightly's own
