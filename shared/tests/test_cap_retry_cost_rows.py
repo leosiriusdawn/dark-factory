@@ -33,18 +33,11 @@ def _rows(cost_store: AsyncMock) -> list[dict]:
 
 
 # Each arm ends its first attempt with a usage cap and retries after a
-# cooldown: a pattern-detected cap on the leased account, the zero-cost
-# instant-exit heuristic net, and a cap banner from an explicit endpoint.
+# cooldown: a pattern-detected cap on the leased account, and a cap banner
+# from an explicit endpoint.  (The zero-cost instant-exit heuristic net arm
+# went with the net, S20 η D3.)
 _CAP_ARMS = [
     pytest.param(([True, False], _capped(0.5), {}), id='leased-account-cap'),
-    pytest.param(
-        (
-            [False, False],
-            AgentResult(success=False, output='?', cost_usd=0.0, turns=0, duration_ms=300),
-            {},
-        ),
-        id='heuristic-net-cap',
-    ),
     pytest.param(
         (
             [False, False],

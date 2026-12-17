@@ -91,7 +91,6 @@ class _Trigger:
     detect_cap_hit: list[bool] = field(default_factory=lambda: [False, False])
     invoke_kwargs: dict[str, Any] = field(default_factory=dict)
     gated: bool = True
-    lease_is_current: bool = False
     transcript_session: str = ''
     expect_resume: str = ''
 
@@ -111,13 +110,6 @@ _FRESH_TRIGGERS = {
             turns=0, session_id='sess-caller', timed_out=True,
         ),
         invoke_kwargs={'resume_session_id': 'sess-caller'},
-    ),
-    'heuristic-instant-cap': _Trigger(
-        first=AgentResult(
-            success=False, output='weird-unrecognised', cost_usd=0.0,
-            turns=0, duration_ms=100,
-        ),
-        lease_is_current=True,
     ),
     'cli-input-rejected-gated': _Trigger(first=_cli_rejected()),
     'cli-input-rejected-no-gate': _Trigger(first=_cli_rejected(), gated=False),
@@ -141,7 +133,6 @@ async def _drive(
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
             detect_cap_hit=MagicMock(side_effect=trigger.detect_cap_hit),
         )
-        gate.lease_is_current = MagicMock(return_value=trigger.lease_is_current)
     config_dir = None
     if trigger.transcript_session:
         config_dir = TaskConfigDir('5730-builder-resume', base_dir=tmp_path)

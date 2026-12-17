@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
     AgentResult,
     AllAccountsCappedException,
@@ -517,13 +518,21 @@ class TestScopedCapHitReleasesProbeSlot:
 
 
 async def _fake_cap_invoke(**kwargs) -> AgentResult:
-    """A heuristic-cap invoke_fn: zero-cost / instant / ≤1-turn / not-success.
+    """An exact-cap invoke_fn: the CLI's real cap banner on a failed turn.
 
     Accepts arbitrary kwargs (oauth_token / config_dir / backend / model /
-    prompt) so it drops into invoke_with_cap_retry's dispatch. The empty
-    output+stderr classify as a non-cap Failure, so the heuristic safety net
-    fires ``slot.report(synthetic CapHit)`` — the deterministic β signal.
+    prompt) so it drops into invoke_with_cap_retry's dispatch. The slot's one
+    classification reads it as a CapHit and, for a scoped model, attributes it
+    to that account's model-scope.  It used to be a zero-cost empty failure
+    that only the heuristic net (deleted in S20 η, D3) turned into a cap.
     """
+    return AgentResult(
+        success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.1, turns=1,
+    )
+
+
+async def _fake_failure_invoke(**kwargs) -> AgentResult:
+    """A plain zero-cost failure with no cap text: no backend's cap."""
     return AgentResult(success=False, output='', stderr='')
 
 
@@ -553,7 +562,7 @@ class TestCliThreadsScope:
 
     async def test_non_claude_failure_caps_neither_scope_nor_account(self):
         gate = make_gate(['a'])
-        invoke_fn = AsyncMock(side_effect=_fake_cap_invoke)
+        invoke_fn = AsyncMock(side_effect=_fake_failure_invoke)
 
         got = await invoke_with_cap_retry(
             gate,
@@ -565,9 +574,9 @@ class TestCliThreadsScope:
             prompt='hi',
         )
 
-        # B8: codex never derives a scope, and the heuristic cap net serves
-        # only ACCOUNT_POOL_BACKENDS, so the failure is returned as-is after
-        # one dispatch: neither the scope nor the Claude account is capped.
+        # B8: codex never derives a scope and spends no pool account, so its
+        # failure is returned as-is after one dispatch: neither the scope nor
+        # the Claude account is capped.
         assert got.success is False
         assert invoke_fn.await_count == 1
         assert gate.scope_status() == {}
