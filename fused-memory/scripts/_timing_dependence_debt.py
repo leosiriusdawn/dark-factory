@@ -347,7 +347,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_link_heal_theta_seam.py': 1,
     # shared/tests
     'shared/tests/test_concurrency.py': 46,
-    'shared/tests/test_probe_loop.py': 2,
     'shared/tests/test_asyncio_tasks.py': 15,
     'shared/tests/test_git_async.py': 14,
     'shared/tests/test_usage_gate_reserve.py': 14,

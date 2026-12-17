@@ -30,7 +30,7 @@
     "shared/tests/test_liveness_boundary_gate.py": 1,
     "shared/tests/test_make_gate_mock_scope.py": 4,
     "shared/tests/test_model_not_found.py": 4,
-    "shared/tests/test_probe_loop.py": 92,
+    "shared/tests/test_probe_loop.py": 6,
     "shared/tests/test_server_error.py": 8,
     "shared/tests/test_slot_observe.py": 10,
     "shared/tests/test_usage_gate.py": 365,
