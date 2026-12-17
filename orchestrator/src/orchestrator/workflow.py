@@ -16127,7 +16127,11 @@ class TaskWorkflow:
     ) -> dict[str, str] | None:
         """Build the env_overrides dict for this agent invocation.
 
-        Implementer and debugger inherit env_overrides and REIFY_DEBUG_PORT.
+        Implementer and debugger inherit env_overrides. Every role gets
+        REIFY_DEBUG_PORT when the lane has a port (self._reify_debug_port):
+        any session in the lane may load its .mcp.json, whose reify-debug URL
+        reify templates on that variable (reify task 12230), and an unset
+        variable falls back to the shared :3939.
         Architect, implementer, and debugger also get:
         - CARGO_MAKEFLAGS (jobserver task-pool env) so their cargo build/test/metadata
           calls participate in the FIFO jobserver instead of running uncoordinated.
@@ -16170,13 +16174,13 @@ class TaskWorkflow:
         if role.name in ('architect', 'implementer', 'debugger'):
             if role.name in ENV_OVERRIDE_ROLES:
                 merged.update(self.config.env_overrides or {})
-                if self._reify_debug_port is not None:
-                    merged['REIFY_DEBUG_PORT'] = str(self._reify_debug_port)
             merged.update(self.config.jobserver.agent_env())
             merged.update(self.config.cpu_priority.agent_env())
             merged.update(
                 self.config.cpu_governance.agent_env(self.worktree, os.environ.get('PATH', ''))
             )
+        if self._reify_debug_port is not None:
+            merged['REIFY_DEBUG_PORT'] = str(self._reify_debug_port)
         role_overrides = self.config.role_env_overrides.get(role.name, {})
         clobbered = sorted(set(role_overrides) & set(merged))
         if clobbered:
@@ -16206,7 +16210,7 @@ class TaskWorkflow:
         record carries an accurate role/project/task and a non-null parent
         (task 2512). Built for EVERY role — unlike _build_agent_env, which
         returns None by default for merger/judge/reviewer (i.e. absent a
-        role_env_overrides entry).
+        role_env_overrides entry and a lane debug port).
 
         CLAUDE_SPAWN_PARENT_ID defaults to the workflow-root self.session_id
         (used for the architect itself, and as the fallback for any role
