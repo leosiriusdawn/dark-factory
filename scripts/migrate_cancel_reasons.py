@@ -10,7 +10,10 @@ Each row is stamped through the fused-memory stamp_legacy_cancel_reason seam, ne
 whose write-authority floor refuses any change to cancel_reason (task 14074). The server computes
 the record and re-checks the row in the write, so this needs a fused-memory server that serves
 that tool. The dry-run report comes from the same planner the server writes with,
-shared.legacy_cancel_reason::plan_legacy_stamp. Dry run by default; ``--apply`` writes.
+shared.legacy_cancel_reason::plan_legacy_stamp. An apply reports as stamped only the rows the
+seam answered ``stamped: true``; a row that gained a record between the read and the write (a
+reopen then a reasoned re-cancel) is answered ``stamped: false`` and reported on its own line.
+Dry run by default; ``--apply`` writes.
 
     uv run --project shared python scripts/migrate_cancel_reasons.py [--project-root ROOT] [--apply]
 """
@@ -63,6 +66,13 @@ def _rows(reply: Mapping[str, Any]) -> tuple[CancelledRow, ...]:
     return tuple(CancelledRow(str(task['id']), coerce_task_metadata(task.get('metadata'))) for task in tasks)
 
 
+def _stamped(reply: Mapping[str, Any]) -> bool:
+    stamped = reply.get('stamped')
+    if not isinstance(stamped, bool):
+        raise ValueError(f'stamped is {type(stamped).__name__}')
+    return stamped
+
+
 @dataclass(frozen=True)
 class CancelReasonStore:
     """The two calls the migration makes, over post(url, tool, arguments, *, timeout)."""
@@ -82,12 +92,13 @@ class CancelReasonStore:
         }
         return self._call('get_tasks', arguments, _rows)
 
-    def stamp(self, root: Path, task_id: str) -> None:
-        self._call('stamp_legacy_cancel_reason', {
+    def stamp(self, root: Path, task_id: str) -> bool:
+        """Whether the seam wrote a record; False when the row already held one at write time."""
+        return self._call('stamp_legacy_cancel_reason', {
             'project_root': str(root),
             'id': task_id,
             'agent_id': MIGRATION_AGENT_ID,
-        }, lambda reply: None)
+        }, _stamped)
 
 
 @dataclass(frozen=True)
@@ -98,6 +109,7 @@ class ProjectReport:
     unreadable_metadata: tuple[str, ...] = ()
     failed: str | None = None
     stamped: tuple[str, ...] = field(default=())
+    already_stamped: tuple[str, ...] = field(default=())
 
 
 def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], list[str]]:
@@ -122,16 +134,19 @@ def migrate_project(
         return UnreadableProject(target, str(exc))
     to_stamp, unreadable = _classify(rows)
     stamped: list[str] = []
+    already_stamped: list[str] = []
     failed: str | None = None
     if apply:
         for task_id in to_stamp:
             try:
-                store.stamp(target.root, task_id)
+                wrote = store.stamp(target.root, task_id)
             except StoreUnreachable as exc:
                 failed = str(exc)
                 break
-            stamped.append(task_id)
-    return ProjectReport(target, apply, to_stamp, tuple(unreadable), failed, tuple(stamped))
+            (stamped if wrote else already_stamped).append(task_id)
+    return ProjectReport(
+        target, apply, to_stamp, tuple(unreadable), failed, tuple(stamped), tuple(already_stamped),
+    )
 
 
 def _ids(task_ids: Iterable[str]) -> str:
@@ -142,11 +157,17 @@ def _report_lines(report: ProjectReport) -> list[str]:
     verb = 'stamped' if report.applied else 'would stamp'
     done = report.stamped if report.applied else tuple(report.to_stamp)
     lines = [f'{verb} legacy ({len(done)}): {_ids(done)}']
-    counts = Counter(key for legacy_stamp in report.to_stamp.values() for key in legacy_stamp.legacy_keys)
+    planned = [report.to_stamp[task_id] for task_id in done]
+    counts = Counter(key for legacy_stamp in planned for key in legacy_stamp.legacy_keys)
     lines += [f'  {key}: {count}' for key, count in sorted(counts.items())]
-    moved = [task_id for task_id, legacy_stamp in report.to_stamp.items() if legacy_stamp.moved]
+    moved = [task_id for task_id in done if report.to_stamp[task_id].moved]
     if moved:
         lines.append(f'  pre-gate cancel_reason moved aside to {PRESERVED_TEXT_KEY}[_<n>]: {_ids(moved)}')
+    if report.already_stamped:
+        lines.append(
+            f'already stamped at write time, not written ({len(report.already_stamped)}): '
+            f'{_ids(report.already_stamped)}'
+        )
     if report.unreadable_metadata:
         lines.append(f'unreadable metadata, not written: {_ids(report.unreadable_metadata)}')
     if report.failed is not None:

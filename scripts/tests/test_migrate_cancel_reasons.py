@@ -20,7 +20,6 @@ import pytest
 from shared.cancel_dispositions import (
     CancelReason,
     CancelReasonKind,
-    parse_reason_record,
     reason_record_to_json,
     stamp_reason,
 )
@@ -166,16 +165,36 @@ def test_a_valid_reason_is_skipped(root: Path, store: FakeStore) -> None:
     assert store.projects[str(root)]['4']['metadata']['cancel_reason'] == _VALID
 
 
-def test_a_free_text_cancel_reason_ends_moved_aside_under_a_legacy_record(
-    root: Path, store: FakeStore,
+def test_an_apply_reports_what_it_stamped_and_moved_aside(
+    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _run(store, '--project-root', str(root), '--apply')
 
-    metadata = store.projects[str(root)]['7']['metadata']
-    assert metadata['x_cancel_reason'] == 'subsumed by #8949'
-    record = parse_reason_record(metadata['cancel_reason'])
-    assert record.kind == CancelReasonKind.LEGACY
-    assert record.stamped_by == 'migrate-cancel-reasons'
+    out = capsys.readouterr().out
+    assert 'stamped legacy (6): 1, 2, 3, 5, 7, 8' in out
+    assert 'pre-gate cancel_reason moved aside to x_cancel_reason[_<n>]: 5, 7, 8' in out
+    assert 'already stamped' not in out
+
+
+def test_a_row_stamped_between_the_read_and_the_write_is_not_reported_as_stamped(
+    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A reopen then a reasoned re-cancel lands on row 7 after get_tasks: the seam answers
+    # stamped False and writes nothing, so the report must not count it as stamped.
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+        if tool == 'stamp_legacy_cancel_reason' and arguments['id'] == '7':
+            store.projects[arguments['project_root']]['7']['metadata']['cancel_reason'] = _VALID
+        return store(url, tool, arguments, timeout=timeout)
+
+    code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply'], post=post)
+
+    out = capsys.readouterr().out
+    assert code == migrate_cancel_reasons.MigrationExit.OK
+    assert 'stamped legacy (5): 1, 2, 3, 5, 8' in out
+    assert 'pre-gate cancel_reason moved aside to x_cancel_reason[_<n>]: 5, 8' in out
+    assert 'x_subsumed_by' not in out
+    assert 'already stamped at write time, not written (1): 7' in out
+    assert store.projects[str(root)]['7']['metadata']['cancel_reason'] == _VALID
 
 
 def test_a_write_that_fails_mid_apply_stops_the_run_and_fails_it(
