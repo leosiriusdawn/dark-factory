@@ -18,10 +18,15 @@ A resolved row's ``model_verdict`` records that a model verdict put it where it
 landed; a ``created`` row's ``fail_open_mode`` records the :class:`FailOpenMode`
 of a create that no curator verdict stands behind.
 
-A ``pending`` row whose worker is gone (a restart, or a dead worker) is
-recovered by one rule: one already deferred (``attempts > 0``) is re-parked,
-due now; one never deferred is failed. A restart also makes every parked row
-due now.
+A ``pending`` row whose worker is gone (a restart, or a dead worker; the
+:class:`OrphanCause`) is recovered by one rule, :func:`_recover_orphaned_pending`:
+it is re-parked, due now, and the ticket janitor's drain replays it from its
+``candidate_json``. ``orphan_replays`` counts those replays; a row already
+replayed :data:`ORPHAN_REPLAY_LIMIT` times is failed with the cause's
+``exhausted_reason`` instead, so a candidate that keeps killing its worker
+stops looping. A re-parked row never deferred carries the cause's
+``replay_reason`` and no ``defer_reason``, so it is not a curation backlog. A
+restart also makes every parked row due now.
 
 A second table, ``dedup_outage_filings``, holds the ticket janitor's last
 dedup-outage filing per project (:class:`DedupOutageFiling`), so a restart
@@ -89,6 +94,33 @@ class FailOpenMode(StrEnum):
     DEGRADED_DECISION = 'degraded-decision'
     NO_CURATOR_DECISION = 'no-curator-decision'
     CURATOR_UNAVAILABLE = 'curator-unavailable'
+
+
+class OrphanCause(StrEnum):
+    """Why a ``pending`` ticket lost its curator worker before a verdict."""
+
+    SERVER_RESTART = 'server_restart'
+    WORKER_DEAD = 'worker_dead'
+
+    @property
+    def replay_reason(self) -> str:
+        """The ``reason`` of a never-deferred row re-parked for replay."""
+        return f'curation-replay: {self.value}'
+
+    @property
+    def exhausted_reason(self) -> str:
+        """The ``reason`` of a row failed because its replays are used up."""
+        return f'{self.value}_retries_exhausted'
+
+
+ORPHAN_REPLAY_LIMIT: Final = 3
+"""How many times recovery replays one orphaned ticket before failing it, so it fails at the 4th orphaning.
+
+An orphaning counts every ``pending`` row of the scope, including one only
+queued behind the in-flight batch whose curation never started, so an
+exhausted ticket is not proof its own candidate kills the worker: a restart
+storm with an unrelated cause exhausts innocent queued tickets the same way.
+"""
 
 
 class ResolveReason(StrEnum):
@@ -159,7 +191,11 @@ class CurationBacklog:
 
 @dataclass(frozen=True)
 class OrphanedPendingRecovery:
-    """What recovering a gone worker's ``pending`` rows did to each of them."""
+    """What recovering a gone worker's ``pending`` rows did to each of them.
+
+    ``reparked_ids`` were parked for replay; ``failed_ids`` had used up their
+    replays and failed with the cause's ``exhausted_reason``.
+    """
 
     failed_ids: tuple[str, ...]
     reparked_ids: tuple[str, ...]
@@ -218,7 +254,8 @@ CREATE TABLE IF NOT EXISTS tickets (
     last_deferred_at TEXT,
     first_deferred_at TEXT,
     model_verdict INTEGER NOT NULL DEFAULT 0,
-    fail_open_mode TEXT
+    fail_open_mode TEXT,
+    orphan_replays INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS dedup_outage_filings (
@@ -271,15 +308,16 @@ _CURATED_WHILE_FAILING_SQL = f"""
     AND other.resolved_at < parked.last_deferred_at
 """
 
-# Every parked ticket with its ``curated_meanwhile`` count and the
-# :class:`BacklogKind` it implies. Its subquery walks
+# Every parked ticket the curator deferred, with its ``curated_meanwhile`` count
+# and the :class:`BacklogKind` it implies. A row parked only for an orphan
+# replay has no ``defer_reason`` and is no curation backlog. Its subquery walks
 # ``ix_tickets_project_status_resolved``.
 _CLASSIFIED_PARKED_SQL = f"""
 WITH counted AS (
     SELECT parked.*,
            (SELECT COUNT(*) FROM tickets AS other WHERE {_CURATED_WHILE_FAILING_SQL})
                AS curated_meanwhile
-    FROM tickets AS parked WHERE parked.status = :parked
+    FROM tickets AS parked WHERE parked.status = :parked AND parked.defer_reason IS NOT NULL
 ),
 classified AS (
     SELECT counted.*,
@@ -311,6 +349,7 @@ _CURATION_COLUMNS: Final = {
     'first_deferred_at': 'TEXT',
     'model_verdict': 'INTEGER NOT NULL DEFAULT 0',
     'fail_open_mode': 'TEXT',
+    'orphan_replays': 'INTEGER NOT NULL DEFAULT 0',
 }
 
 
@@ -325,35 +364,45 @@ def _utc_iso(moment: datetime) -> str:
 
 
 async def _recover_orphaned_pending(
-    db: aiosqlite.Connection, *, reason: str, project_id: str | None = None,
+    db: aiosqlite.Connection, *, cause: OrphanCause, replay_limit: int, project_id: str | None = None,
 ) -> OrphanedPendingRecovery:
-    """Re-park every deferred ``pending`` row, due now; fail the rest with *reason*.
+    """Re-park every ``pending`` row for replay, due now, unless its replays are used up.
 
-    Runs inside the caller's write unit. *project_id* None covers every project.
+    A row already replayed *replay_limit* times fails with *cause*'s
+    ``exhausted_reason``. Every other row is parked ``awaiting_curation`` with
+    ``next_attempt_at`` NULL and one more ``orphan_replays``; one the curator
+    never deferred takes *cause*'s ``replay_reason``, and one it did keeps its
+    deferral reason. Runs inside the caller's write unit, so the returned ids
+    are exactly the rows changed. *project_id* None covers every project.
     """
     scope_sql, scope_params = ('', ()) if project_id is None else (' AND project_id = ?', (project_id,))
     rows = await db.execute_fetchall(
-        f'SELECT ticket_id, attempts FROM tickets WHERE status = ?{scope_sql} '
+        f'SELECT ticket_id, orphan_replays FROM tickets WHERE status = ?{scope_sql} '
         'ORDER BY created_at, ticket_id',
         (TicketStatus.PENDING, *scope_params),
     )
-    reparked_ids = tuple(row['ticket_id'] for row in rows if row['attempts'] > 0)
-    failed_ids = tuple(row['ticket_id'] for row in rows if row['attempts'] == 0)
+    failed_ids = tuple(row['ticket_id'] for row in rows if row['orphan_replays'] >= replay_limit)
+    reparked_ids = tuple(row['ticket_id'] for row in rows if row['orphan_replays'] < replay_limit)
     await db.execute(
         f"""
-        UPDATE tickets SET status = ?, next_attempt_at = NULL
-        WHERE status = ? AND attempts > 0{scope_sql}
+        UPDATE tickets
+        SET status = ?, next_attempt_at = NULL, orphan_replays = orphan_replays + 1,
+            reason = CASE WHEN defer_reason IS NULL THEN ? ELSE reason END
+        WHERE status = ? AND orphan_replays < ?{scope_sql}
         """,
-        (TicketStatus.AWAITING_CURATION, TicketStatus.PENDING, *scope_params),
+        (
+            TicketStatus.AWAITING_CURATION, cause.replay_reason,
+            TicketStatus.PENDING, replay_limit, *scope_params,
+        ),
     )
     await db.execute(
         f"""
-        UPDATE tickets SET status = ?, reason = ?, resolved_at = ?
-        WHERE status = ? AND attempts = 0{scope_sql}
+        UPDATE tickets SET status = ?, reason = ?, resolved_at = ?, next_attempt_at = NULL
+        WHERE status = ? AND orphan_replays >= ?{scope_sql}
         """,
         (
-            TicketStatus.FAILED, reason, datetime.now(UTC).isoformat(),
-            TicketStatus.PENDING, *scope_params,
+            TicketStatus.FAILED, cause.exhausted_reason, datetime.now(UTC).isoformat(),
+            TicketStatus.PENDING, replay_limit, *scope_params,
         ),
     )
     return OrphanedPendingRecovery(failed_ids=failed_ids, reparked_ids=reparked_ids)
@@ -362,8 +411,15 @@ async def _recover_orphaned_pending(
 class TicketStore:
     """SQLite-backed store for two-phase add_task tickets."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, orphan_replay_limit: int = ORPHAN_REPLAY_LIMIT) -> None:
+        """*orphan_replay_limit* bounds the replays of one orphaned ticket; 0 fails every orphan at once."""
+        if orphan_replay_limit < 0:
+            raise ValueError(
+                f'TicketStore orphan_replay_limit must be >= 0 (0 replays no orphan), '
+                f'got {orphan_replay_limit}'
+            )
         self._db_path = Path(db_path)
+        self._orphan_replay_limit = orphan_replay_limit
         self._access: AtomicConnection | None = None
 
     async def initialize(self) -> None:
@@ -674,24 +730,28 @@ class TicketStore:
         )
         return [dict(r) for r in rows]
 
-    async def flush_pending_on_startup(self) -> int:
+    async def recover_pending_on_startup(self) -> OrphanedPendingRecovery:
         """Recover the tickets a previous server run left non-terminal.
 
         Called once at startup. Every parked row becomes due now, and every
-        ``pending`` row is recovered by the module's one rule, failing as
-        ``server_restart``. Returns the number of rows failed.
+        ``pending`` row is recovered by the module's one rule for
+        :attr:`OrphanCause.SERVER_RESTART`: re-parked for replay, or failed
+        once its replays are used up.
         """
         async with self._require_access().write() as db:
             await db.execute(
                 'UPDATE tickets SET next_attempt_at = NULL WHERE status = ?',
                 (TicketStatus.AWAITING_CURATION,),
             )
-            recovery = await _recover_orphaned_pending(db, reason='server_restart')
+            recovery = await _recover_orphaned_pending(
+                db, cause=OrphanCause.SERVER_RESTART, replay_limit=self._orphan_replay_limit,
+            )
         logger.info(
-            'flush_pending_on_startup: failed %d pending ticket(s), re-parked %d',
-            len(recovery.failed_ids), len(recovery.reparked_ids),
+            'recover_pending_on_startup: re-parked %d pending ticket(s) for replay, '
+            'failed %d as replays exhausted',
+            len(recovery.reparked_ids), len(recovery.failed_ids),
         )
-        return len(recovery.failed_ids)
+        return recovery
 
     async def get(self, ticket_id: str) -> dict | None:
         """Return the ticket row as a plain dict, or None if not found."""
@@ -707,25 +767,28 @@ class TicketStore:
 
         Used by :class:`TicketJanitor` to drive the worker-liveness reaper —
         for each project with pending rows, the janitor asks an injected
-        liveness probe whether the per-project worker is still alive; dead
-        workers' rows get terminalised as ``failed/worker_dead``.
+        liveness probe whether the per-project worker is still alive; a dead
+        worker's rows are recovered by
+        :meth:`recover_pending_for_dead_worker`.
         """
         rows = await self._require_access().read_all(
             'SELECT DISTINCT project_id FROM tickets WHERE status = ?', (TicketStatus.PENDING,),
         )
         return [row['project_id'] for row in rows]
 
-    async def recover_pending_for_dead_worker(
-        self, project_id: str, *, reason: str,
-    ) -> OrphanedPendingRecovery:
+    async def recover_pending_for_dead_worker(self, project_id: str) -> OrphanedPendingRecovery:
         """Recover every ``pending`` ticket of a project whose curator worker is gone.
 
-        The module's one rule: a deferred row is re-parked due now, the rest
-        fail with *reason*. The read and the writes run in ONE write unit, so
-        the returned ids exactly match the rows this call changed.
+        The module's one rule for :attr:`OrphanCause.WORKER_DEAD`: each row is
+        re-parked for replay, due now, or failed once its replays are used up.
+        The read and the writes run in ONE write unit, so the returned ids
+        exactly match the rows this call changed.
         """
         async with self._require_access().write() as db:
-            return await _recover_orphaned_pending(db, reason=reason, project_id=project_id)
+            return await _recover_orphaned_pending(
+                db, cause=OrphanCause.WORKER_DEAD, replay_limit=self._orphan_replay_limit,
+                project_id=project_id,
+            )
 
     async def list_tickets(
         self,

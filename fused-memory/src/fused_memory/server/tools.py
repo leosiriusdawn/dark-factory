@@ -10904,8 +10904,8 @@ def create_mcp_server(
           retry it and never record a task id for it.
         - ``cancelled`` — withdrawn by ``cancel_ticket``; no ``task_id`` key.
         - ``failed`` — no task was created; no ``task_id`` key; ``reason`` says
-          why (e.g. ``server_restart``, ``worker_dead``). With no ticket row to
-          read it is ``unknown_ticket`` or ``ticket_store not configured``.
+          why (e.g. ``curator_failed``, ``worker_dead_retries_exhausted``);
+          with no row, ``unknown_ticket`` or ``ticket_store not configured``.
 
         The caller rule is ``skills/_shared/ticket-failure-handling.md``.
 
@@ -10967,9 +10967,11 @@ def create_mcp_server(
         Note on ``expires_at``: this field is a non-load-bearing advisory
         far-future placeholder (now + 365 days at submit time). The retired
         wall-clock TTL janitor no longer runs. Stuck or abandoned pending
-        tickets are reaped by the worker-liveness reaper (TicketJanitor.tick),
-        which marks pending tickets failed with reason='worker_dead' when the
-        project's curator worker has died — NOT by a wall-clock TTL sweep.
+        tickets are recovered by the worker-liveness reaper (TicketJanitor.tick)
+        when the project's curator worker has died — NOT by a wall-clock TTL
+        sweep. It re-parks them ``awaiting_curation`` for replay, and fails one
+        with reason='worker_dead_retries_exhausted' only once it is past the
+        replay bound.
 
         Args:
             project_root: Absolute path to project root.
@@ -11016,8 +11018,9 @@ def create_mcp_server(
 
         A pure read, window-free and project-agnostic, unlike ``list_tickets``:
         the row names its own ``project_id``. The row is durable, so a ticket a
-        restart marked ``failed``/``server_restart`` still carries its whole
-        submitted payload in ``candidate_json`` (stored JSON text).
+        restart re-parked for replay, or failed past the replay bound, still
+        carries its whole submitted payload in ``candidate_json`` (stored JSON
+        text).
         That payload is stored after submit_task's stamping: its metadata
         carries ``declared_scope``, which a new submit_task refuses, so drop
         the stamped keys before resubmitting it.
