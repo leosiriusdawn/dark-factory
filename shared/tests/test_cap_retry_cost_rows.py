@@ -12,7 +12,8 @@ from _usage_gate_test_helpers import make_gate, make_mock_cost_store
 
 from shared.account_state import IllegalTransitionError
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.cost_store import CapReason, CostStore
 from shared.testing import make_gate_mock
 from shared.usage_gate import PoolFrozen

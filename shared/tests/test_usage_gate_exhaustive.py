@@ -46,7 +46,8 @@ from _usage_gate_seam import (
     token_for,
 )
 
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
     CAP_HIT_PREFIXES,

@@ -22,12 +22,8 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import (
-    CAP_HIT_RESUME_PROMPT,
-    AgentResult,
-    invoke_with_cap_retry,
-    is_cli_invocation_rejected,
-)
+from shared.cli_invoke import CAP_HIT_RESUME_PROMPT, invoke_with_cap_retry
+from shared.cli_result import AgentResult, is_cli_invocation_rejected
 from shared.config_dir import TaskConfigDir
 from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection

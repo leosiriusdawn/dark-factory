@@ -14,8 +14,7 @@ from shared import cli_invoke as cli_invoke_module
 from shared import cli_result as cli_result_module
 from shared import invocation_outcome as invocation_outcome_module
 from shared import usage_gate as usage_gate_module
-from shared.cli_invoke import AgentResult
-from shared.cli_result import parse_claude_output
+from shared.cli_result import AgentResult, parse_claude_output
 from shared.invocation_outcome import (
     OK,
     AuthFailed,

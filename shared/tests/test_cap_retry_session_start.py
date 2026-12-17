@@ -21,12 +21,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentResult,
-    SubprocessResult,
-    invoke_with_cap_retry,
-    parse_claude_output,
-)
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CLI_INPUT_REQUIRED_MARKERS
 from shared.testing import make_gate_mock

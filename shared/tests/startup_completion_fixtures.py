@@ -54,7 +54,7 @@ for _p in (str(_TESTS_DIR), str(_SRC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from shared.cli_invoke import read_transcript_records  # noqa: E402  (after src bootstrap)
+from shared.transcript import read_transcript_records  # noqa: E402  (after src bootstrap)
 
 _FIXTURES_DIR = _TESTS_DIR / 'fixtures' / 'startup_completion'
 

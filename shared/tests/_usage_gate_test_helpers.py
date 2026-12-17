@@ -20,7 +20,7 @@ import os
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.usage_gate import ProbeSpawnError, ScopeCap, UsageGate
 

@@ -26,13 +26,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    BUDGET_EXHAUSTED_SUBTYPE,
-    AgentFailureKind,
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import (
     AgentResult,
-    AllAccountsCappedException,
-    classify_agent_failure,
-    invoke_with_cap_retry,
+    CliSubtype,
     is_server_error_status,
     is_zero_output_timeout,
 )
@@ -412,7 +410,7 @@ class TestClassifyAgentFailureServerErrorPrecedence:
         result = AgentResult(
             success=False,
             output='',
-            subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            subtype=CliSubtype.ERROR_MAX_BUDGET_USD,
             turns=40,
             cost_usd=5.01,
             api_error_status=503,

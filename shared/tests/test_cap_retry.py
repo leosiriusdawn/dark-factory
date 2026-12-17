@@ -29,11 +29,11 @@ from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     CRASH_RECOVERY_RESUME_PROMPT,
     PROGRESS_TIMEOUT_RESUME_PROMPT,
-    AgentResult,
     AllAccountsCappedException,
     RetryClock,
     invoke_with_cap_retry,
 )
+from shared.cli_result import AgentResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import (
     OK,

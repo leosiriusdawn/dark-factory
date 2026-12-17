@@ -21,7 +21,7 @@ from _usage_gate_test_helpers import (
     set_scope_cap,
 )
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.usage_gate import ScopeCap
 
 

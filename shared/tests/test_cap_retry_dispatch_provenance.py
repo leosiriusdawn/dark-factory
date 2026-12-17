@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _usage_gate_test_helpers import make_mock_cost_store
 
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.sysprompt_digest import sysprompt_sha
 from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection

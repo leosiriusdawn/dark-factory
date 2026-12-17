@@ -54,7 +54,7 @@ from shared.account_state import (
     ProbeSpawnError,
     is_legal_edge,
 )
-from shared.cli_invoke import AgentResult, parse_claude_cli_output
+from shared.cli_result import AgentResult, parse_claude_cli_output
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
     CAP_HIT_PREFIXES,

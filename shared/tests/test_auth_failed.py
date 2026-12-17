@@ -40,7 +40,7 @@ from _usage_gate_seam import (
 
 from shared import usage_gate
 from shared.account_state import AccountLease, AccountPhase, AccountState, PoolFrozen
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import AuthFailed, classify_invocation
 from shared.testing import claim_probe, drive_to

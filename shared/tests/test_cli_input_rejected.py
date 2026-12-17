@@ -25,14 +25,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentFailureKind,
+from shared.agent_failure import AgentFailureKind, build_failure_message, classify_agent_failure
+from shared.cli_invoke import invoke_claude_agent, invoke_with_cap_retry
+from shared.cli_result import (
     AgentResult,
     SubprocessResult,
-    build_failure_message,
-    classify_agent_failure,
-    invoke_claude_agent,
-    invoke_with_cap_retry,
     is_cli_invocation_rejected,
     is_zero_output_timeout,
     parse_claude_output,

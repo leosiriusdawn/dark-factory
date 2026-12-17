@@ -20,11 +20,11 @@ import pytest
 from shared.account_state import AccountPhase
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
-    AgentResult,
     AllAccountsCappedException,
     RetryClock,
     invoke_with_cap_retry,
 )
+from shared.cli_result import AgentResult
 from shared.config_dir import TaskConfigDir
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore

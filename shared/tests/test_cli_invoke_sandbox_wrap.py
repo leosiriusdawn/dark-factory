@@ -11,11 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentResult,
-    invoke_claude_agent,
-    invoke_with_cap_retry,
-)
+from shared.cli_invoke import invoke_claude_agent, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
 
 
