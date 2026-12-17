@@ -49,7 +49,7 @@ from orchestrator.event_store import EventType
 from orchestrator.mcp.escalation_recorder import RecorderNeverServed
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import StewardShapeDeps
-from orchestrator.shadow_run_contract import runner_raised_reason
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, runner_raised_reason
 from orchestrator.shadow_steward import load_steward_result, steward_arm_config
 from orchestrator.shadow_types import (
     ReferenceKind,
@@ -172,12 +172,24 @@ class _StewardRig:
 
 
 class _LineageSpy:
-    """The steward deps' lineage lifecycle, delegated to the real runner; ``ended`` is set once
-    an ``end_lineage`` has returned."""
+    """The real steward runner at both of the coordinator's seams: its ShadowRunner and the steward
+    deps' lineage lifecycle. ``joined`` lists the escalation of each cell whose drive has called
+    ``prepare``, so that cell is on its lineage; ``ended`` is set once an ``end_lineage`` has returned."""
 
     def __init__(self, runner: StewardShadowRunner) -> None:
         self._runner = runner
+        self.joined: list[str | None] = []
         self.ended = asyncio.Event()
+
+    async def prepare(self, request: CellRequest) -> Path:
+        self.joined.append(request.cell.escalation_id)
+        return await self._runner.prepare(request)
+
+    async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+        return await self._runner.run(request, worktree)
+
+    async def release(self, request: CellRequest, worktree: Path) -> None:
+        await self._runner.release(request, worktree)
 
     async def end_lineage(self, lineage_id: str) -> None:
         await self._runner.end_lineage(lineage_id)
@@ -239,7 +251,7 @@ def _build(
         tmp_path,
         costs,
         config=shadow_config(shapes=shapes or [ShadowShape.STEWARD], sample_rate=1.0, **config),
-        runner=runner,
+        runner=lineages,
         isolation_probe=isolation,
         steward=deps if with_steward else None,
     )
