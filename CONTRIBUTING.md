@@ -535,14 +535,9 @@ above and still be correctly rejected against it.
 
 ## 5. Git workflow
 
-- Branch from `main`. The merge queue merges **any** branch name (the
-  worker tries `task/<submitted>` first, then the literal name), but
-  prefer a `task/<short-slug>` branch with a **non-numeric** slug
-  (`task/docs-user-docs`, `task/fix-merge-liveness`, …) so the
-  already-merged fast path and post-restart status recovery — which
-  derive the ref by prepending `task/` — work for your branch too.
-  Numeric `task/<id>` names are orchestrator task ids — treat those as
-  reserved.
+- Branch from `main`. Any branch name merges; prefer a non-numeric
+  `task/<short-slug>` and never a bare-number slug, which is reserved for
+  orchestrator task ids. §1(b) item 2 is the naming rule's home.
 - **Never `git stash` in the main checkout** (`/home/leo/src/dark-factory`
   or wherever `project_root` points). The merge worker's advance path
   consumes the stash stack as part of its own bookkeeping — a stash you
