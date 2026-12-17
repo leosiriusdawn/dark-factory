@@ -26,6 +26,7 @@ from escalation.amendments import (
     MAX_LATE_RESOLUTIONS,
     RepeatScope,
     append_amendment_capped,
+    append_late_resolution_capped,
     build_late_resolution,
     elide,
     has_framing,
@@ -1400,17 +1401,12 @@ class EscalationQueue:
                 ruled_by_human=ruled_by_human,
                 timestamp=datetime.now(UTC).isoformat(),
             )
-            esc.late_resolutions.append(entry)
-            esc.late_resolutions_chars_elided += chars_elided
-            # Trimmed in the SAME write as the append, so no over-cap list is
-            # ever durable.  OLDEST-shed: these entries are strictly additional
-            # to the record's own immutable terminal state, and a reader
-            # triaging NOW wants the most recent finding.
-            dropped_entries = 0
-            if len(esc.late_resolutions) > MAX_LATE_RESOLUTIONS:
-                dropped_entries = len(esc.late_resolutions) - MAX_LATE_RESOLUTIONS
-                esc.late_resolutions = esc.late_resolutions[dropped_entries:]
-                esc.late_resolutions_truncated += dropped_entries
+            # OLDEST-shed: these entries are strictly additional to the
+            # record's own immutable terminal state, and a reader triaging NOW
+            # wants the most recent finding.
+            dropped_entries = append_late_resolution_capped(
+                esc, entry, chars_elided=chars_elided,
+            )
             if corrected is not None:
                 esc.resolution_class = corrected
             captured = _LateCapture(

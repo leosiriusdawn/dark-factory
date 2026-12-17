@@ -64,8 +64,9 @@ MAX_AMENDMENT_LINE_CHARS = 300
 MAX_AMENDMENT_DETAIL_CHARS = 1200
 MAX_AMENDMENT_OPTIONS = 6
 
-# Hard cap on the NUMBER of Escalation.late_resolutions entries; past it the
-# OLDEST are shed and each drop is counted in `late_resolutions_truncated`.
+# Hard cap on the NUMBER of Escalation.late_resolutions entries, enforced by
+# append_late_resolution_capped; past it the OLDEST are shed and each drop is
+# counted in `late_resolutions_truncated`.
 MAX_LATE_RESOLUTIONS = 8
 
 # Per-ENTRY character cap on a captured late `resolution`, elided in-band; the
@@ -426,3 +427,27 @@ def build_late_resolution(
         'ruled_by_human': ruled_by_human,
     }
     return entry, lost
+
+
+def append_late_resolution_capped(
+    esc: Escalation, entry: LateResolution, *, chars_elided: int,
+) -> int:
+    """Append one late resolution to *esc*, capped; return how many oldest it shed.
+
+    THE single home of the ``late_resolutions`` append-and-trim policy: count
+    *chars_elided* (what :func:`build_late_resolution` cut from *entry*) in
+    ``late_resolutions_chars_elided``, and shed the OLDEST entries past
+    ``MAX_LATE_RESOLUTIONS`` into ``late_resolutions_truncated``.  The trim is
+    applied with the append, so no over-cap list is ever durable.
+
+    Mutates *esc* in memory only: the caller runs it inside the mutate of
+    ``escalation/src/escalation/queue.py::EscalationQueue._mutate_terminal``,
+    whose locked write carries it, and logs the losses once that write lands.
+    """
+    esc.late_resolutions.append(entry)
+    esc.late_resolutions_chars_elided += chars_elided
+    dropped = max(0, len(esc.late_resolutions) - MAX_LATE_RESOLUTIONS)
+    if dropped:
+        del esc.late_resolutions[:dropped]
+        esc.late_resolutions_truncated += dropped
+    return dropped
