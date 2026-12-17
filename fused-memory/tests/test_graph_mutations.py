@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _edge_detail_builder import EDGE_UUID, SOURCE_UUID
 from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from _journal_rows import comparable_journal_rows
 
@@ -49,6 +50,11 @@ _PARITY_CALLS = [
     pytest.param(
         'remove_edges', {'uuids': ['e-1', 'e-2'], 'project_id': _PROJECT, 'reason': 'parity'},
         id='remove_edges',
+    ),
+    pytest.param(
+        'split_entity',
+        {'entity_uuid': SOURCE_UUID, 'new_name': 'Task 1', 'edge_uuids': [EDGE_UUID], 'project_id': _PROJECT},
+        id='split_entity',
     ),
 ]
 

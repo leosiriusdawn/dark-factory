@@ -16,6 +16,7 @@ from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from graphiti_core.errors import EdgeNotFoundError
 
 from fused_memory.backends.edge_detail import EdgeDetail, EdgeEndpoint, EdgeUuidNotUniqueError
+from fused_memory.models.reconciliation import EventType, ReconciliationEvent
 from fused_memory.services.write_journal import WriteJournal
 
 X = 'uuid-x'
@@ -232,3 +233,59 @@ class TestSplitEntityPartial:
         row = _journal_row(journal)
         assert row['success'] is False
         assert row['error'] == 'SplitEntityPartial'
+
+
+class TestSplitEntityAfterTheLock:
+    """The memory_updated events and the mint-storm count run once the lock is released."""
+
+    @pytest.fixture
+    def pushes(self, mutations, graphiti) -> list[tuple[ReconciliationEvent, bool]]:
+        seen: list[tuple[ReconciliationEvent, bool]] = []
+        buffer = MagicMock()
+
+        async def push(event):
+            seen.append((event, graphiti.identity_lock_held(PROJECT)))
+
+        buffer.push = AsyncMock(side_effect=push)
+        mutations._events.wire(buffer)
+        return seen
+
+    @pytest.mark.asyncio
+    async def test_one_memory_updated_event_per_moved_edge_after_release(
+        self, mutations, graphiti, pushes,
+    ):
+        async def move(edge_uuid, new_endpoint_uuid, **kwargs):
+            if edge_uuid == 'e1':
+                raise RuntimeError('FalkorDB went away')
+            return {'uuid': edge_uuid, 'moved': True}
+
+        graphiti.reassign_edge.side_effect = move
+
+        await _split(mutations, ['e1', 'e2'])
+
+        assert [(event.type, event.payload) for event, _ in pushes] == [
+            (EventType.memory_updated, {'edge_uuid': 'e2', 'store': 'graphiti'}),
+        ]
+        assert [held for _, held in pushes] == [False]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_split_pushes_nothing(self, mutations, graphiti, pushes):
+        graphiti.get_nodes_by_exact_name.return_value = [{'uuid': 'uuid-existing', 'name': NEW_NAME}]
+
+        await _split(mutations, ['e1'])
+
+        assert pushes == []
+
+    @pytest.mark.asyncio
+    async def test_a_split_counts_its_mint_toward_the_storm_alarm(self, mutations):
+        await _split(mutations, ['e1'], agent_id='curator-split')
+
+        assert mutations.entity_mint_storm_tracked_agents == {'curator-split'}
+
+    @pytest.mark.asyncio
+    async def test_a_refused_split_counts_no_mint(self, mutations, graphiti):
+        graphiti.get_nodes_by_exact_name.return_value = [{'uuid': 'uuid-existing', 'name': NEW_NAME}]
+
+        await _split(mutations, ['e1'], agent_id='curator-split')
+
+        assert mutations.entity_mint_storm_tracked_agents == frozenset()
