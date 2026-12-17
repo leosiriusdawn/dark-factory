@@ -1516,6 +1516,12 @@ in enforce mode. The order is defined once, in
 stamps `metadata.routing.leaf_owner_saturated`, and every later dispatch of
 the task takes the full architect path.
 
+**A finished plan is resumed, not redone:** a re-dispatch whose worktree
+already holds an accepted plan with every step done (after a lock-conflict
+requeue, a resumed escalation or a timeout) runs no new session. It resumes
+that plan through the pipeline's revalidation. The same holds for
+`complexity="simple"`.
+
 **The trial:** while `leaf_owner_path.trial_arms` is `"task_id_parity"`, a
 declaring task with an even id takes the path and one with an odd id runs the
 full pipeline as the control arm. The pre-registration is

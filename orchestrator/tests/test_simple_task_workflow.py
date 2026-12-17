@@ -20,6 +20,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.defect_tests import PlanCheckSite
 from orchestrator.event_store import EventType
+from orchestrator.execution_path import SelectionReason
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, TerminalExitRejection, files_to_modules
@@ -640,6 +641,30 @@ async def test_does_not_select_simple_task_when_saturated(tmp_path: Path):
     f.wf.initial_plan = None
 
     assert f.wf._select_execution_path().path is not ExecutionPath.SIMPLE_TASK
+
+
+@pytest.mark.parametrize(('last_step_status', 'path', 'reason'), [
+    ('done', ExecutionPath.PIPELINE, SelectionReason.PLAN_FINISHED),
+    ('pending', ExecutionPath.SIMPLE_TASK, SelectionReason.DECLARED),
+], ids=['finished', 'unfinished'])
+def test_a_redispatch_over_a_finished_plan_resumes_it_instead_of_rerunning_the_session(
+    tmp_path: Path, last_step_status: str, path: ExecutionPath, reason: SelectionReason,
+):
+    """A stamped plan with every step done, left by an earlier dispatch, is resumed through the
+    pipeline's revalidation; a fresh session's create_plan would overwrite it."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        task_metadata={'complexity': 'simple'},
+    )
+    f.wf.initial_plan = None
+    plan = _good_plan()
+    plan['steps'].append({'id': 'step-2', 'type': 'impl', 'description': 'more', 'status': last_step_status})
+    f.artifacts.write_plan(plan)
+    f.artifacts.stamp_plan_provenance('earlier-session')
+
+    selection = f.wf._select_execution_path()
+
+    assert (selection.path, selection.reason) == (path, reason)
 
 
 @pytest.mark.asyncio

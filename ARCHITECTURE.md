@@ -468,7 +468,10 @@ For a normal task, `TaskWorkflow._drive()`
    another task holds. Only a give-up (no plan, no step marked done, agent
    failure) discards the plan and runs the full architect path instead. A
    give-up at the turn or budget cap also stamps the path's
-   `metadata.routing` saturation flag, so later dispatches skip it.
+   `metadata.routing` saturation flag, so later dispatches skip it. A
+   re-dispatch whose worktree already holds an accepted plan with every step
+   done runs no new session: it resumes that plan through PLAN's
+   revalidation.
 3. **PLAN.** `architect` explores the codebase, verifies its premises, and
    builds a step-by-step TDD plan (alternating test-step, implementation-
    step) via plan-tools (`create_plan`/`add_plan_step`/`confirm_plan`).

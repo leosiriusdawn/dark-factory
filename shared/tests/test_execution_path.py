@@ -5,7 +5,12 @@ from enum import StrEnum
 
 import pytest
 
-from shared.execution_path import EXECUTION_PATH_KEY, ExecutionPath, declares_leaf_owner
+from shared.execution_path import (
+    EXECUTION_PATH_KEY,
+    ExecutionPath,
+    declared_execution_path,
+    declares_leaf_owner,
+)
 from shared.run_events import EventType
 
 
@@ -58,6 +63,34 @@ def test_other_keys_beside_the_declaration_do_not_matter():
 )
 def test_everything_else_does_not_declare_the_path(metadata):
     assert declares_leaf_owner(metadata) is False
+
+
+@pytest.mark.parametrize(
+    ('metadata', 'declared'),
+    [
+        ({EXECUTION_PATH_KEY: ' Leaf_Owner '}, 'leaf_owner'),
+        ({EXECUTION_PATH_KEY: 'PIPELINE'}, 'pipeline'),
+        ({EXECUTION_PATH_KEY: ' leaf-owner '}, 'leaf-owner'),
+        ({EXECUTION_PATH_KEY: ''}, ''),
+        ({EXECUTION_PATH_KEY: 1}, None),
+        ({}, None),
+        (None, None),
+        ('leaf_owner', None),
+    ],
+    ids=['padded-mixed-case', 'upper-non-declarable', 'misspelt', 'empty', 'non-str', 'missing-key',
+         'none-metadata', 'non-mapping'],
+)
+def test_declared_execution_path_is_the_normalised_value_whatever_it_names(metadata, declared):
+    assert declared_execution_path(metadata) == declared
+
+
+@pytest.mark.parametrize(
+    'metadata',
+    [{EXECUTION_PATH_KEY: ' LEAF_OWNER '}, {EXECUTION_PATH_KEY: 'leaf-owner'}, {EXECUTION_PATH_KEY: 'pipeline'}, {}],
+    ids=['declares', 'misspelt', 'other-path', 'absent'],
+)
+def test_declares_leaf_owner_reads_the_declared_value(metadata):
+    assert declares_leaf_owner(metadata) is (declared_execution_path(metadata) == ExecutionPath.LEAF_OWNER)
 
 
 def test_execution_path_key_is_the_wire_spelling():

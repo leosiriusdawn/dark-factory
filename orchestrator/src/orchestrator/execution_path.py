@@ -6,19 +6,32 @@ the task dict and three config values; ``workflow.py`` only adapts its
 
 Precedence, first match wins:
 
-1. Runtime vetoes send every dispatch to the pipeline whatever its task
-   declares: an initial plan (eval mode), ``metadata.force_full_path``,
+1. A task with no single-session declaration in force runs the pipeline.
+   The declarations are the leaf-owner one
+   (``shared.execution_path.declares_leaf_owner``) while
+   ``leaf_owner_path.enabled``, which outranks the simple one
+   (``orchestrator.simple_task_gate.is_declared_simple_task``) while
+   ``simple_task_enabled``.
+2. Runtime vetoes send a declarant to the pipeline whatever it declares: an
+   initial plan (eval mode), ``metadata.force_full_path``,
    ``metadata.auto_eval_redo``, and the enforce-mode open-defect veto
    (:func:`orchestrator.defect_tests.vetoes_single_session_path`), because a
-   single-session plan check cannot repair a plan and the architect's can.
-2. The leaf-owner declaration (``shared.execution_path.declares_leaf_owner``)
-   while ``leaf_owner_path.enabled``. Under ``trial_arms='task_id_parity'``
-   an odd integer id is the control arm and runs the pipeline, even when the
-   task also declares ``complexity='simple'``. A saturated leaf owner runs the
-   pipeline but keeps its arm, so the trial analyses by intention to treat.
-3. The simple declaration (``orchestrator.simple_task_gate.is_declared_simple_task``)
-   while ``simple_task_enabled``.
-4. Otherwise the pipeline.
+   single-session plan check cannot repair a plan and the architect's can. A
+   vetoed declarant has no trial arm.
+3. Under ``trial_arms='task_id_parity'`` a leaf-owner declarant with an odd
+   integer id is the control arm and runs the pipeline, even when the task
+   also declares ``complexity='simple'``.
+4. A saturated declarant runs the pipeline (see below).
+5. A declarant whose worktree already holds a finished plan
+   (:func:`is_finished_session_plan`) runs the pipeline: an earlier dispatch
+   planned and implemented the task, and a re-dispatch (a lock-conflict
+   requeue, a resumed escalation, a timeout) resumes that plan through
+   ``_plan()``'s revalidation rather than paying for a fresh session, whose
+   ``create_plan`` would overwrite the plan.
+6. Otherwise the declared path.
+
+A leaf-owner declarant keeps its arm on every path after rule 2, so the trial
+analyses by intention to treat.
 
 Saturation is a runtime veto read from ``metadata.routing``
 (``RoutingState.simple_saturated`` / ``leaf_owner_saturated``), not part of
@@ -30,6 +43,7 @@ later dispatch takes the full architect path.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
@@ -43,12 +57,14 @@ from orchestrator.agents.roles import AgentRole
 from orchestrator.defect_tests import PlanCheckSite, declared_defects, vetoes_single_session_path
 from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig, TrialArms
+from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.simple_task_gate import is_declared_simple_task
 
 __all__ = [
     'PathSelection',
     'SelectionReason',
     'SingleSessionSpec',
+    'is_finished_session_plan',
     'select_execution_path',
     'single_session_spec',
 ]
@@ -57,11 +73,18 @@ __all__ = [
 class SelectionReason(StrEnum):
     """Why a dispatch took its path; each member IS the ``execution_path_selected`` event value."""
 
-    RUNTIME_VETO = 'runtime_veto'
-    DECLARED = 'declared'
-    SATURATED = 'saturated'
-    TRIAL_CONTROL = 'trial_control'
+    # No single-session declaration is in force, whatever else holds.
     UNDECLARED = 'undeclared'
+    # A runtime veto overrode a single-session declaration.
+    RUNTIME_VETO = 'runtime_veto'
+    # A leaf-owner declarant in the trial's control arm.
+    TRIAL_CONTROL = 'trial_control'
+    # An earlier dispatch on the declared path exhausted its cap.
+    SATURATED = 'saturated'
+    # An earlier dispatch left a finished plan, which this one resumes.
+    PLAN_FINISHED = 'plan_finished'
+    # The declared single-session path runs.
+    DECLARED = 'declared'
 
 
 @dataclass(frozen=True)
@@ -115,6 +138,37 @@ def _trial_arm(task_id: object, trial_arms: TrialArms) -> ExecutionPath | None:
     return ExecutionPath.LEAF_OWNER if number % 2 == 0 else ExecutionPath.PIPELINE
 
 
+def is_finished_session_plan(plan: Mapping[str, object]) -> bool:
+    """True iff *plan* is an accepted plan from an earlier dispatch with every step done.
+
+    Accepted means provenance-stamped (``_session_id``): the workflow stamps a
+    plan only after its authoring session succeeded, on either single-session
+    path or the architect's. ``_finalized_at`` is not required, because the
+    SIMPLE_TASK session never calls ``confirm_plan``.
+    """
+    if not plan.get('_session_id'):
+        return False
+    steps = [
+        step
+        for column in ('prerequisites', 'steps')
+        if isinstance(items := plan.get(column), list)
+        for step in items
+        if isinstance(step, Mapping)
+    ]
+    return bool(steps) and all(step.get('status') == StepStatus.DONE for step in steps)
+
+
+def _declared_single_session_path(
+    task: dict[str, Any], metadata: dict[str, Any], *,
+    simple_task_enabled: bool, leaf_owner_path: LeafOwnerPathConfig,
+) -> ExecutionPath | None:
+    if leaf_owner_path.enabled and declares_leaf_owner(metadata):
+        return ExecutionPath.LEAF_OWNER
+    if simple_task_enabled and is_declared_simple_task({**task, 'metadata': metadata}):
+        return ExecutionPath.SIMPLE_TASK
+    return None
+
+
 def _has_runtime_veto(
     metadata: dict[str, Any], *, has_initial_plan: bool, defect_tests_mode: DefectTestsMode,
 ) -> bool:
@@ -129,29 +183,40 @@ def _has_runtime_veto(
 def select_execution_path(
     task: dict[str, Any],
     *,
+    task_id: str | int,
     has_initial_plan: bool,
+    has_finished_plan: bool,
     simple_task_enabled: bool,
     leaf_owner_path: LeafOwnerPathConfig,
     defect_tests_mode: DefectTestsMode,
 ) -> PathSelection:
-    """The path this dispatch of *task* takes; see the module docstring for the precedence."""
+    """The path this dispatch of *task* takes; see the module docstring for the precedence.
+
+    *task_id* is the dispatched task's id, the one the trial arm is computed
+    from; the task dict's own ``id`` is not read. *has_finished_plan* is
+    :func:`is_finished_session_plan` of the worktree's plan.
+    """
     raw_metadata = task.get('metadata')
     metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
+    declared = _declared_single_session_path(
+        task, metadata, simple_task_enabled=simple_task_enabled, leaf_owner_path=leaf_owner_path,
+    )
+    if declared is None:
+        return PathSelection(ExecutionPath.PIPELINE, SelectionReason.UNDECLARED)
     if _has_runtime_veto(metadata, has_initial_plan=has_initial_plan, defect_tests_mode=defect_tests_mode):
         return PathSelection(ExecutionPath.PIPELINE, SelectionReason.RUNTIME_VETO)
 
     routing = RoutingState.from_metadata(metadata)
-    if leaf_owner_path.enabled and declares_leaf_owner(metadata):
-        arm = _trial_arm(task.get('id'), leaf_owner_path.trial_arms)
+    arm: ExecutionPath | None = None
+    if declared is ExecutionPath.LEAF_OWNER:
+        arm = _trial_arm(task_id, leaf_owner_path.trial_arms)
         if arm is ExecutionPath.PIPELINE:
             return PathSelection(ExecutionPath.PIPELINE, SelectionReason.TRIAL_CONTROL, arm)
-        if routing.leaf_owner_saturated:
-            return PathSelection(ExecutionPath.PIPELINE, SelectionReason.SATURATED, arm)
-        return PathSelection(ExecutionPath.LEAF_OWNER, SelectionReason.DECLARED, arm)
-
-    if simple_task_enabled and is_declared_simple_task({**task, 'metadata': metadata}):
-        if routing.simple_saturated:
-            return PathSelection(ExecutionPath.PIPELINE, SelectionReason.SATURATED)
-        return PathSelection(ExecutionPath.SIMPLE_TASK, SelectionReason.DECLARED)
-
-    return PathSelection(ExecutionPath.PIPELINE, SelectionReason.UNDECLARED)
+        saturated = routing.leaf_owner_saturated
+    else:
+        saturated = routing.simple_saturated
+    if saturated:
+        return PathSelection(ExecutionPath.PIPELINE, SelectionReason.SATURATED, arm)
+    if has_finished_plan:
+        return PathSelection(ExecutionPath.PIPELINE, SelectionReason.PLAN_FINISHED, arm)
+    return PathSelection(declared, SelectionReason.DECLARED, arm)

@@ -58,7 +58,7 @@ from shared.declared_checks import declared_checks
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
-from shared.execution_path import EXECUTION_PATH_KEY, ExecutionPath
+from shared.execution_path import ExecutionPath, declared_execution_path
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
@@ -197,7 +197,12 @@ from orchestrator.escalation_router import (
 )
 from orchestrator.escalation_rulings import Ruling, plan_confirmed_at, select_rulings
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
-from orchestrator.execution_path import PathSelection, select_execution_path, single_session_spec
+from orchestrator.execution_path import (
+    PathSelection,
+    is_finished_session_plan,
+    select_execution_path,
+    single_session_spec,
+)
 from orchestrator.exit_contract import (
     ExitStatusWriteFailure,
     judge_exit,
@@ -7458,11 +7463,16 @@ class TaskWorkflow:
 
         A thin adapter from this workflow's state to
         ``orchestrator/execution_path.py::select_execution_path``, which owns
-        the precedence and why each runtime veto exists.
+        the precedence and why each runtime veto exists. The trial arm is
+        computed from this workflow's own ``task_id``.
         """
         return select_execution_path(
             self.task,
+            task_id=self.task_id,
             has_initial_plan=bool(self.initial_plan),
+            has_finished_plan=(
+                self.artifacts is not None and is_finished_session_plan(self.artifacts.read_plan())
+            ),
             simple_task_enabled=self.config.simple_task_enabled,
             leaf_owner_path=self.config.leaf_owner_path,
             defect_tests_mode=self.config.defect_tests.mode,
@@ -7481,7 +7491,6 @@ class TaskWorkflow:
         metadata = self.task.get('metadata')
         if not isinstance(metadata, dict):
             metadata = {}
-        declared = metadata.get(EXECUTION_PATH_KEY)
         self.event_store.emit(
             EventType.execution_path_selected,
             task_id=self.task_id,
@@ -7489,7 +7498,7 @@ class TaskWorkflow:
                 'path': selection.path.value,
                 'reason': selection.reason.value,
                 'trial_arm': selection.trial_arm.value if selection.trial_arm is not None else None,
-                'declared_execution_path': declared.strip().lower() if isinstance(declared, str) else None,
+                'declared_execution_path': declared_execution_path(metadata),
                 'declared_files': list(metadata.get('files') or []),
             },
         )
