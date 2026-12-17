@@ -22,7 +22,7 @@ Precedence, first match wins:
    integer id is the control arm and runs the pipeline, even when the task
    also declares ``complexity='simple'``.
 4. A saturated declarant runs the pipeline (see below).
-5. A declarant whose worktree already holds a finished plan
+5. A declarant whose worktree already holds a finished STAMPED plan
    (:func:`is_finished_session_plan`) runs the pipeline: an earlier dispatch
    planned and implemented the task, and a re-dispatch (a lock-conflict
    requeue, a resumed escalation, a timeout) resumes that plan through
@@ -54,6 +54,7 @@ from shared.task_metadata import RoutingState
 
 from orchestrator.agents import roles
 from orchestrator.agents.roles import AgentRole
+from orchestrator.artifacts import Plan, PlanState
 from orchestrator.defect_tests import PlanCheckSite, declared_defects, vetoes_single_session_path
 from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig, TrialArms
@@ -141,12 +142,13 @@ def _trial_arm(task_id: object, trial_arms: TrialArms) -> ExecutionPath | None:
 def is_finished_session_plan(plan: Mapping[str, object]) -> bool:
     """True iff *plan* is an accepted plan from an earlier dispatch with every step done.
 
-    Accepted means provenance-stamped (``_session_id``): the workflow stamps a
-    plan only after its authoring session succeeded, on either single-session
-    path or the architect's. ``_finalized_at`` is not required, because the
-    SIMPLE_TASK session never calls ``confirm_plan``.
+    Accepted means STAMPED: confirmed and stamped by the session that ran
+    it. Every plan a dispatch went on to execute is STAMPED, the
+    single-session ones included once ``_run_single_session`` confirms them
+    INJECTED and stamps them, so it is exactly the state ``_plan()``
+    revalidates.
     """
-    if not plan.get('_session_id'):
+    if Plan.from_json(plan).state is not PlanState.STAMPED:
         return False
     steps = [
         step

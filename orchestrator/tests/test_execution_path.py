@@ -276,7 +276,7 @@ _STAMPED = {'_finalized_at': '2026-12-01T00:00:00+00:00', '_session_id': 's1'}
 @pytest.mark.parametrize(('plan', 'finished'), [
     ({**_STAMPED, 'steps': [_step('done'), _step('done')]}, True),
     ({**_STAMPED, 'prerequisites': [_step('done')], 'steps': [_step('done')]}, True),
-    ({**_STAMPED, 'steps': [_step('done'), 'not-a-step']}, True),
+    ({**_STAMPED, 'steps': [_step('done'), 'not-a-step']}, False),
     ({**_STAMPED, 'steps': [_step('done'), _step('pending')]}, False),
     ({**_STAMPED, 'prerequisites': [_step('pending')], 'steps': [_step('done')]}, False),
     ({**_STAMPED, 'steps': []}, False),
@@ -285,7 +285,7 @@ _STAMPED = {'_finalized_at': '2026-12-01T00:00:00+00:00', '_session_id': 's1'}
     ({'steps': [_step('done')]}, False),
     ({}, False),
 ], ids=[
-    'stamped-all-done', 'prerequisites-count', 'non-step-entries-ignored', 'a-pending-step',
+    'stamped-all-done', 'prerequisites-count', 'a-non-step-entry-is-no-step-list', 'a-pending-step',
     'a-pending-prerequisite', 'no-steps', 'owned-but-unconfirmed', 'confirmed-but-unowned',
     'unstamped', 'no-plan',
 ])
