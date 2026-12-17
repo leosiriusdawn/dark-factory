@@ -10478,9 +10478,9 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Phase-1 of two-phase task creation: persist a ticket and return its id immediately.
 
-        Returns ``{"ticket": "tkt_<id>"}`` so the caller can either poll or
-        block via ``resolve_ticket``.  Does NOT call the Taskmaster backend
-        directly — that happens asynchronously in the curator worker.
+        Returns ``{"ticket": "tkt_<id>"}``; no task exists yet.  The curator
+        worker creates the task, or folds it into an existing one,
+        asynchronously.
 
         Off ``planning_mode``, ``metadata.delivered_checks`` passes the
         delivered_check polarity gate first (``DeliveredCheckPolarityViolation``,
@@ -10536,7 +10536,13 @@ def create_mcp_server(
 
         Args:
             project_root: Absolute path to project root
-            prompt: Task description for AI generation (forwarded to Taskmaster)
+            prompt: Free text used only when ``title`` is omitted: its first
+                non-blank line (shortened to 200 characters) becomes the title
+                and the whole text the description, unless ``description`` is
+                given, in which case the rest of the prompt is not stored.
+                Ignored when ``title`` is given.  A submission without
+                ``title`` is not judged by the curator (no combine or drop);
+                send ``title`` and ``description`` for a curated filing.
             title: Task title
             description: Task description
             details: Task details / implementation notes

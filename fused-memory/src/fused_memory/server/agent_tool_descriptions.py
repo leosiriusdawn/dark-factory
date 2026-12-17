@@ -103,7 +103,7 @@ planning_mode=True skips the ticket: the task is created at once in deferred, an
 
 Args:
 - project_root: absolute path of the project the task belongs to.
-- title, description, details: the task text. Give title and description, or prompt: legacy free text whose first line becomes the title and whose whole text becomes the description.
+- title, description, details: the task text. Send title and description: a ticket without a title is created without curation, never combined or dropped. prompt (legacy) is read only when title is omitted: its first non-blank line, shortened if long, becomes the title, and the whole text the description unless description is given.
 - dependencies: comma-separated task ids, e.g. "12,15".
 - priority: critical, high, medium (default), low or polish.
 - metadata: an object or a JSON string. docs/task-authoring.md is the full reference for its keys.

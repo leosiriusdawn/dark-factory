@@ -98,8 +98,8 @@ class TestPremiseLintErrorInvariantMatrix:
         assert result is None
 
     def test_recon_stage_false_premise_in_prompt_only_rejects(self):
-        """A false premise stated in `prompt` (submit_task's own docstring
-        names this its primary "Task description for AI generation" field)
+        """A false premise stated in `prompt` (submit_task's free-text
+        argument, used for the title and description when title is omitted)
         is caught even when `description` is entirely clean — description
         and prompt are both linted, so a false premise cannot dodge the
         guard by choosing the other channel."""
