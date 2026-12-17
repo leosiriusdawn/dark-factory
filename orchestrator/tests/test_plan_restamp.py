@@ -84,6 +84,7 @@ def _restamp(artifacts: TaskArtifacts, pre: Plan | None) -> PlanRestamp:
     return restamp_after_agent_edit(artifacts, pre, session_id=_IMPLEMENTER_SESSION)
 
 
+@pytest.mark.medium  # _mark_step_done probes the branch with git
 def test_a_plan_tools_edit_keeps_the_lifecycle_and_is_restamped(artifacts: TaskArtifacts, pre: Plan):
     _ok(_mark_step_done(artifacts, 'step-1', 'a' * 40))
 

@@ -26,6 +26,7 @@ from test_workflow_truthful_commit_stamp import _make_mock_workflow
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.plan_restamp import restamp_after_agent_edit
 from orchestrator.scheduler import files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -52,9 +53,9 @@ async def test_iteration_stamp_keeps_the_authored_fingerprint(
     artifacts.write_plan(_plan('2759'))
     artifacts.stamp_plan_provenance(wf.session_id, task_text_fp=_AUTHORED_FP)
     wf.task['description'] = 'd, amended mid-execute'
-    stamp = MagicMock(wraps=artifacts.stamp_plan_provenance)
+    restamp = MagicMock(wraps=restamp_after_agent_edit)
+    monkeypatch.setattr('orchestrator.workflow.restamp_after_agent_edit', restamp)
     for target, name, value in (
-        (artifacts, 'stamp_plan_provenance', stamp),
         (artifacts, 'get_pending_steps', MagicMock(return_value=[{'id': 'step-1'}])),
         (artifacts, 'validate_plan_owner', MagicMock(return_value=True)),
         (wf, '_invoke', AsyncMock(return_value=AgentResult(
@@ -69,7 +70,7 @@ async def test_iteration_stamp_keeps_the_authored_fingerprint(
 
     await wf._execute_iterations()
 
-    stamp.assert_called()
+    restamp.assert_called()
     assert artifacts.read_plan()[PLAN_TASK_TEXT_FP_KEY] == _AUTHORED_FP
 
 

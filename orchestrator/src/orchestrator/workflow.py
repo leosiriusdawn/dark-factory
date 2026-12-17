@@ -295,6 +295,7 @@ from orchestrator.plan_descope import (
     done_step_items,
     done_step_records,
 )
+from orchestrator.plan_restamp import PlanRestamp, restamp_after_agent_edit
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
     Blocked,
@@ -10758,6 +10759,39 @@ class TaskWorkflow:
         self.plan = self.artifacts.read_plan()
         return None
 
+    def _restamp_after_implementer(self, pre: Plan | None) -> None:
+        """Re-stamp the plan an implementer iteration left, *pre* being the plan before it (PRD S9 D3).
+
+        A stripped lifecycle put back is logged and emitted as
+        ``plan_lifecycle_restored``. A plan a raw edit left unconfirmed is
+        logged and left as it is: the next plan-phase state check sends it
+        to the architect's completion pass.
+        """
+        assert self.artifacts is not None
+        match restamp_after_agent_edit(self.artifacts, pre, session_id=self.session_id):
+            case PlanRestamp.RESTORED:
+                assert pre is not None  # RESTORED puts back pre's lifecycle
+                restored = list(pre.lifecycle.markers_present())
+                logger.warning(
+                    'Task %s: the implementer left plan.json without its lifecycle; '
+                    'restored the markers captured before the iteration: %s',
+                    self.task_id, restored,
+                )
+                if self.event_store:
+                    self.event_store.emit(
+                        EventType.plan_lifecycle_restored,
+                        task_id=self.task_id, phase='execute',
+                        data={'restored_markers': restored},
+                    )
+            case PlanRestamp.UNCONFIRMED:
+                logger.warning(
+                    'Task %s: the implementer left plan.json unconfirmed (a raw edit dropped '
+                    '_finalized_at); not stamping it',
+                    self.task_id,
+                )
+            case PlanRestamp.STAMPED | PlanRestamp.NOT_STAMPED:
+                pass
+
     def _execute_iteration_cap(self) -> int:
         """The EXECUTE loop's bound under ``config.implementer_brief_variant``."""
         assert self.artifacts is not None
@@ -11079,6 +11113,9 @@ class TaskWorkflow:
                 if isinstance(s, dict) and s.get('status') == 'done'
             }
 
+            # The lifecycle the per-iteration re-stamp puts back if the
+            # implementer strips it by editing plan.json itself (PRD S9 D3).
+            pre = self.artifacts.read_plan_model()
             pre_head = await self._get_head_commit()
             result = await self._invoke_writer(
                 IMPLEMENTER,
@@ -11134,16 +11171,10 @@ class TaskWorkflow:
                 'source': 'orchestrator',
             })
 
-            # Defense-in-depth: re-stamp _session_id after each implementer
-            # iteration.  The plan-tools MCP server preserves it, but if the
-            # model also edited plan.json directly (dropping _session_id),
-            # this recovers gracefully instead of blocking.
-            if not self.artifacts.validate_plan_owner(self.session_id):
-                logger.warning(
-                    'Task %s: _session_id mismatch after implementer — re-stamping',
-                    self.task_id,
-                )
-            self.artifacts.stamp_plan_provenance(self.session_id)
+            # Defense-in-depth: re-stamp after each implementer iteration.
+            # The plan-tools MCP server preserves the lifecycle, but a model
+            # that also edited plan.json directly may have stripped it.
+            self._restamp_after_implementer(pre)
             # The boundary kept any request off the unowned plan; it is ours now.
             await self._apply_scope_requests(
                 role=IMPLEMENTER.name, boundary=ScopeBoundary.EXECUTE,

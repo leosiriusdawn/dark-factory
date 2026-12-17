@@ -965,6 +965,14 @@ class EventType(StrEnum):
     # workflow uses that plan instead of discarding it and re-planning.
     plan_salvaged = 'plan_salvaged'
 
+    # Plan lifecycle restored (PRD S9 D3, boundary row 5c) — emitted by
+    # TaskWorkflow._restamp_after_implementer when an implementer iteration
+    # left plan.json with its lifecycle stripped (a raw edit, not plan-tools)
+    # and orchestrator/plan_restamp.py::restamp_after_agent_edit put back the
+    # lifecycle captured before the iteration. Data payload =
+    # {restored_markers: [<on-disk lifecycle keys put back>]}.
+    plan_lifecycle_restored = 'plan_lifecycle_restored'
+
     # Architect merge-landing-desync exit (plans/architect-already-complete-
     # exits.md §β) — emitted once per `.task/ready_to_merge.json` report by
     # TaskWorkflow._handle_ready_to_merge_report, on BOTH dispositions, so the
