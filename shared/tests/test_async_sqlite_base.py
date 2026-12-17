@@ -28,7 +28,7 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
-from shared.sqlite_durability import Durability, use_durability
+from shared.durability import Durability, use_durability
 
 pytestmark = pytest.mark.medium
 

@@ -71,6 +71,7 @@ PURE_STDLIB_LEAVES = (
     'claude_executable',
     'cli_boundary',
     'config_dir',
+    'durability',
     'escalation_layout',
     'eval_lane',
     'git_async',
