@@ -616,8 +616,8 @@ class TestLifetime:
         give_up = rig.file_l0()
         rig.coord.coordinator.notify_steward_l0(rig.l0(give_up, production_mode='fresh_per_l0'))
         await poll_responsive(
-            lambda: any(cell.escalation_id == give_up.id for cell in rig.cells()),
-            label='the give-up cell to open',
+            lambda: give_up.id in rig.lineages.joined,
+            label='the give-up cell to join the lineage',
         )
 
         rig.queue.resolve(
@@ -635,6 +635,7 @@ class TestLifetime:
         assert cell.state is _S.SETTLED
         assert cell.reference_kind is ReferenceKind.L0_ESCALATED
         assert len(rig.agent.invocations) == 2
+        assert rig.agent.invocations[1]['resume_session_id'] == 's1'
         assert len(rig.workspace.removed) == 1
 
     async def test_aclose_removes_lingering_lineage_worktrees(self, rig):
