@@ -129,7 +129,8 @@ async def _open(
             if await service.durable_queue.served() is None:
                 # The folder is read from the config only here, to name it in
                 # the refusal; the other openings never touch config.queue.
-                raise QueueNotServed(os.path.realpath(config.queue.data_dir))
+                raise QueueNotServed(
+                    await asyncio.to_thread(os.path.realpath, config.queue.data_dir))
         case ServiceOpen.READS:
             await journal.initialize()
             await service.initialize_for_reads()
