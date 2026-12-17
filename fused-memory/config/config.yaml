@@ -418,6 +418,13 @@ write_journal_growth_alarm:
 task_metadata:
   enforce: true
 
+# memory_metadata.enforce — RESTART-ONLY (task 14414). true rejects a memory write
+# whose reserved metadata is malformed. Leo's 2026-12-17 ruling on gate 6326 turned
+# it on, on a ~1.5-day census sample of 555 warnings, all unknown_key (never fatal),
+# and 0 fatal violations. See fused-memory/src/fused_memory/memory_metadata.py.
+memory_metadata:
+  enforce: true
+
 # task_status.enforce_transitions — RED-TIER / restart-only (Γ gate; tasks 2214/2215/2216 +
 # τ2 table task 2614). Default false = LOG-MODE: an illegal (from,to,actor) transition logs an
 # 'illegal_transition would-reject' WARNING and the write proceeds. true = a typed
@@ -1101,14 +1108,6 @@ write_triage:
   #   the dark_factory corpus) live in write_triage_project_calibrations
   #   below; a run whose --project-id matches reads them before this map.
   #   The reify statements above are unchanged.
-
-# MEMORY METADATA ENFORCEMENT (2026-12-17, task 14414, gate 6326). Leo's
-# 2026-12-17 ruling on gate 6326 turns enforcement on: a malformed reserved-
-# metadata memory write is rejected. Evidence: a ~1.5-day census sample showed
-# 555 warnings, all unknown_key (never fatal), and 0 fatal violations.
-# Restart-tier for fused-memory: takes effect at the next restart.
-memory_metadata:
-  enforce: true
 
 write_triage_project_calibrations:
   # CALIBRATION OUTPUT — machine-owned; do not hand-edit.
