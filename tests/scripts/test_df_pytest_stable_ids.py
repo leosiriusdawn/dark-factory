@@ -12,6 +12,7 @@ here would trip the very guard this module tests once the outer session arms it.
 from __future__ import annotations
 
 import pytest
+
 from df_pytest_stable_ids import process_varying_fragment
 
 pytestmark = pytest.mark.medium
@@ -56,7 +57,8 @@ class TestAnAddressBearingIdFailsItsItem:
 
         result = inner.runpytest_inprocess()
 
-        result.assert_outcomes(passed=1, errors=0, failed=1)
+        # A failure at setup reports as an error, as the cost-class gate refusal does.
+        result.assert_outcomes(passed=1, errors=1)
         out = result.stdout.str()
         assert f'test_inner.py::{node_prefix}' in out, out
         assert fragment in out, out
@@ -79,7 +81,8 @@ class TestAStableIdPasses:
         result = inner.runpytest_inprocess()
 
         assert result.ret == pytest.ExitCode.OK, result.stdout.str()
-        assert result.parseoutcomes().get('failed', 0) == 0
+        outcomes = result.parseoutcomes()
+        assert outcomes.get('failed', 0) == outcomes.get('errors', 0) == 0
 
 
 class TestArming:
