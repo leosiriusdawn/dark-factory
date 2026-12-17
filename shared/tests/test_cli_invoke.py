@@ -2532,232 +2532,15 @@ class TestInvokeClaudeAgentForwardsProgressExtensionParams:
         )
 
 
-def _make_gate(
-    *,
-    account_count: int = 2,
-    before_invoke_tokens: str | list[str] = 'token-a',
-    handle_cap_detected: bool = False,
-    active_account_name: str = 'acct-a',
-) -> MagicMock:
-    """Factory for a gate mock used in TestHeuristicCapGating.
-
-    Layers the heuristic-specific ``_handle_cap_detected`` attribute onto the
-    canonical ``make_gate_mock()`` so the heuristic cap path can be exercised.
-    """
-    if isinstance(before_invoke_tokens, list):
-        before_invoke = AsyncMock(side_effect=before_invoke_tokens)
-    else:
-        before_invoke = AsyncMock(return_value=before_invoke_tokens)
-    gate = make_gate_mock(
-        account_count=account_count,
-        before_invoke=before_invoke,
-        active_account_name=active_account_name,
-    )
-    gate._handle_cap_detected = MagicMock(return_value=handle_cap_detected)
-    # Post-W4-ε, cli_invoke derives heuristic-cap attribution from
-    # usage_gate.lease_is_current(slot.lease) (captured before slot.report()
-    # runs), not from _handle_cap_detected's return value. Mirror the two so
-    # the ``handle_cap_detected`` knob drives retry-gating either way — and so
-    # _handle_cap_detected stays meaningful against the pre-rewrite path.
-    gate.lease_is_current = MagicMock(return_value=handle_cap_detected)
-    return gate
-
-
-@pytest.mark.asyncio
-class TestHeuristicCapGating:
-    """Tests that the heuristic cap-detection path gates retry on
-    _handle_cap_detected's return value."""
-
-    async def test_heuristic_cap_no_retry_when_handle_returns_false(self):
-        """Heuristic fires but _handle_cap_detected returns False → no retry."""
-        gate = _make_gate()
-
-        # Craft a result that triggers the heuristic: error, zero cost, instant
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=heuristic_result,
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            # Previously tested with max_cap_retries=1; param removed in task-1401.
-            # The fix should return without raising.
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='hi',
-            )
-
-        assert got.success is False
-        mock_invoke.assert_called_once()
-        mock_asyncio.sleep.assert_not_called()
-        # confirm_account_ok is skipped when cap_marked=False (token unresolvable)
-        gate.confirm_account_ok.assert_not_called()
-        # on_agent_complete is also skipped — unattributed cap hits must not be
-        # miscounted as legitimate zero-cost completions by downstream consumers.
-        gate.on_agent_complete.assert_not_called()
-
-    async def test_heuristic_cap_retries_when_handle_returns_true(self):
-        """Heuristic fires and _handle_cap_detected returns True → retry happens."""
-        gate = _make_gate(
-            before_invoke_tokens=['token-a', 'token-b'],
-            handle_cap_detected=True,
-            active_account_name='acct-b',
-        )
-
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-        ok_result = _make_result(success=True, cost_usd=0.5)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[heuristic_result, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
-
-        assert got.success is True
-        assert mock_invoke.call_count == 2
-        mock_asyncio.sleep.assert_called_once_with(_CAP_HIT_COOLDOWN_SECS)
-
-    async def test_heuristic_cap_unresolved_token_logs_warning(self, caplog):
-        """When _handle_cap_detected returns False, warning is logged."""
-        gate = _make_gate()
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=heuristic_result,
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-            caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
-
-        assert 'suspicious zero-cost instant exit' in caplog.text
-        assert 'heuristic cap suspected but no account could be marked' in caplog.text
-        assert 'token unresolved' in caplog.text
-
-    async def test_heuristic_cap_false_does_not_increment_consecutive_hits(self):
-        """_handle_cap_detected returning False never increments consecutive_cap_hits."""
-        gate = _make_gate()
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[heuristic_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            # Unlimited retries: if consecutive_cap_hits were incremented the loop
-            # would never terminate (or exhaust side_effect).  The fix must exit
-            # immediately without incrementing the counter.  Using side_effect
-            # (finite list) means a spurious retry raises StopIteration instantly
-            # rather than hanging — faster and more descriptive failure.
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='hi',
-            )
-
-        # invoke_claude_agent called exactly once — no retry loop entered
-        mock_invoke.assert_called_once()
-        mock_asyncio.sleep.assert_not_called()
-        assert got.success is False
-
-    async def test_unattributed_heuristic_cap_on_a_resume_is_returned(self):
-        """cap_marked=False + resume_session_id → the attempt is returned, no retry, no sleep.
-
-        The heuristic fires but _handle_cap_detected returns False (token
-        unresolvable), so the attempt is treated as a normal failure.  It took
-        a turn and carries no rejection marker, so it is not a resume rejection
-        (task 5579): it is the terminal attempt, exactly as for a fresh call.
-        """
-        gate = _make_gate(before_invoke_tokens=['token-a', 'token-b'])
-
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=heuristic_result,
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(
-                gate, 'test-label',
-                prompt='hi', resume_session_id='sess-123',
-            )
-
-        mock_invoke.assert_called_once()
-        mock_asyncio.sleep.assert_not_called()
-        assert got.success is False
-        assert got.resume_fallbacks == 0
-
-    async def test_heuristic_cap_exponential_backoff_on_consecutive_hits(self):
-        """Two consecutive heuristic-True hits produce exponentially increasing cooldowns.
-
-        With account_count=1, each hit increments full_cycles:
-          hit 1 → full_cycles=0 → cooldown = _CAP_HIT_COOLDOWN_SECS * 2^0
-          hit 2 → full_cycles=1 → cooldown = _CAP_HIT_COOLDOWN_SECS * 2^1
-        This pins the counter-increment and backoff formula for the heuristic path.
-        """
-        gate = _make_gate(account_count=1, handle_cap_detected=True)
-
-        heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-        ok_result = _make_result(success=True, cost_usd=0.5)
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                side_effect=[heuristic_result, heuristic_result, ok_result],
-            ) as mock_invoke,
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            got = await invoke_with_cap_retry(gate, 'test-label', prompt='hi')
-
-        assert got.success is True
-        assert mock_invoke.call_count == 3
-        assert mock_asyncio.sleep.call_count == 2
-
-        # Cooldown should double on the second hit
-        first_cooldown = mock_asyncio.sleep.call_args_list[0][0][0]
-        second_cooldown = mock_asyncio.sleep.call_args_list[1][0][0]
-        assert first_cooldown == _CAP_HIT_COOLDOWN_SECS
-        assert second_cooldown == _CAP_HIT_COOLDOWN_SECS * 2
-
-
 @pytest.mark.asyncio
 class TestInvokeWithCapRetryOutcomeRouting:
-    """Pin invoke_with_cap_retry's auth/wedge/heuristic routing to a single
-    classify_invocation call (task beta consumer-rewire, reify-3604 at the
-    cli layer).
+    """Pin invoke_with_cap_retry's caller-visible routing of a local CLI
+    error, an unresolvable resume, an auth failure and a zero-output wedge
+    (task beta consumer-rewire, reify-3604 at the cli layer).
 
-    Each test asserts both (1) the caller-visible routing behaviour is
-    unchanged, and (2) the routing decision is actually driven by
-    ``classify_invocation`` via a ``wraps=`` spy on
-    ``shared.cli_invoke.classify_invocation``, the module-level binding
-    invoke_with_cap_retry reads. Assertion (2) was RED
-    today — invoke_with_cap_retry does not call classify_invocation at all
-    yet (auth/wedge/heuristic routing reads AgentResult fields directly, and
-    the cap path delegates to ``slot.detect_cap_hit`` on a *mocked* gate here,
-    which never touches the real classifier) — and turns GREEN once the
-    consumer-rewire lands.
+    That routing is derived from one ``classify_invocation`` per attempt;
+    test_cap_retry_attempt_verdict.py (B6) pins that single classification on
+    a real gate, so these tests assert routing only.
     """
 
     async def test_reify_3604_cli_local_error_not_treated_as_cap(self):
@@ -2776,8 +2559,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   return_value=result) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.cli_invoke.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
 
@@ -2786,10 +2567,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         mock_sleep.assert_not_awaited()
         assert got is result
         assert got.success is False
-        assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
-            'classify_invocation so CliLocalError precedence applies'
-        )
 
     async def test_unresolvable_resume_session_not_treated_as_cap(self):
         """An unresolvable ``--resume`` must not mark a HEALTHY account CAPPED.
@@ -2798,12 +2575,11 @@ class TestInvokeWithCapRetryOutcomeRouting:
         escape of 2026-07-29): a zero-cost, <=1-turn, sub-5s failure the CLI
         produced entirely LOCALLY — it resolves the session id against the
         on-disk transcript store and exits before contacting the API, so a usage
-        cap can never be the cause.  Without a positive non-cap attribution the
-        heuristic net takes its ``else`` branch and reports a SYNTHETIC cap hit,
-        churning the account pool through compounding cooldowns for an error the
-        API never saw.
+        cap can never be the cause.  Before S20 η the zero-cost heuristic net
+        reported such a failure as a SYNTHETIC cap hit, churning the account pool
+        through compounding cooldowns for an error the API never saw.
 
-        A genuine rejection exits in about 1s, inside the net's 5000 ms window
+        A genuine rejection exits in about 1s, inside the old net's 5000 ms window
         (re-measured on CLI 2.1.314, task 5579).  The stderr string and its
         placement were first measured against Claude Code CLI 2.1.236 on
         2026-08-19.
@@ -2847,8 +2623,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[auth_failed, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.cli_invoke.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
 
@@ -2856,10 +2630,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         assert mock_invoke.await_count == 2
         gate._handle_auth_failure.assert_called_once()
         mock_sleep.assert_not_awaited()
-        assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
-            'classify_invocation so AuthFailed is derived from it'
-        )
 
     async def test_zero_output_wedge_on_resume_clears_session(self):
         """A zero-output timed-out result on a caller-initiated resume clears
@@ -2877,8 +2647,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[wedge, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            patch('shared.cli_invoke.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(
                 gate, 'lbl', prompt='real-prompt', resume_session_id='wedged-Y',
@@ -2889,10 +2657,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         second = mock_invoke.call_args_list[1]
         assert second.kwargs.get('resume_session_id') is None
         assert second.kwargs.get('prompt') == 'real-prompt'
-        assert spy_classify.called, (
-            'invoke_with_cap_retry must classify the result via '
-            'classify_invocation so ZeroOutputWedge is derived from it'
-        )
 
 
 # ── run_cli_subprocess process-group fix ────────────────────────────────────────

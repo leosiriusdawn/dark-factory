@@ -12,7 +12,6 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
@@ -22,6 +21,7 @@ from _usage_gate_test_helpers import make_gate as _shared_make_gate
 from _usage_gate_test_helpers import scripted_invoke
 
 import shared.cli_invoke as cli_invoke_module
+import shared.usage_gate as usage_gate_module
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import (
@@ -32,7 +32,7 @@ from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentResult,
     AllAccountsCappedException,
-    _UnleasedSlot,
+    RetryClock,
     invoke_with_cap_retry,
 )
 from shared.config_dir import TaskConfigDir
@@ -52,8 +52,10 @@ from shared.usage_gate import (
     AccountLease,
     AccountPhase,
     AccountState,
+    AccountVerdict,
     InvokeSlot,
     SessionBudgetExhausted,
+    SlotAlreadySettled,
     UsageGate,
 )
 from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
@@ -1856,40 +1858,6 @@ class TestCapRetryEdgeCases:
         assert got is result
         assert got.success is False
 
-    async def test_zero_cost_unknown_message_still_cap(self):
-        """A zero-cost instant exit with a cap-hit-style stderr is still a cap.
-
-        Guards against over-narrowing the new CLI-error carve-out: a realistic
-        cap-hit message that contains NO substring from NON_CAP_CLI_ERROR_MARKERS
-        must still route through the heuristic cap path (sleep + retry).  Using a
-        realistic phrase (rather than empty stderr) also guards against future
-        over-broadening: if a new marker like 'limit reached' were added to
-        NON_CAP_CLI_ERROR_MARKERS, this test would catch the accidental
-        reclassification of a genuine cap message as a CLI error.
-        """
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok', 'tok']),
-            detect_cap_hit=MagicMock(side_effect=[False, False]),
-            active_account_name='acct',
-        )
-        gate._handle_cap_detected = MagicMock(return_value=True)
-        capped = make_result(
-            success=False, cost_usd=0, turns=0, duration_ms=300,
-            stderr='Claude usage limit reached - resets at 2026-01-01T00:00:00Z',
-        )
-        ok = make_result()
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[capped, ok]) as mock_inv,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep,
-        ):
-            got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
-        assert mock_inv.await_count == 2
-        gate._handle_cap_detected.assert_called_once()
-        mock_sleep.assert_awaited_once()
-        assert got.success is True
-
-
 # ===================================================================
 # TestCapRetryTimingAndSequence
 # ===================================================================
@@ -1940,6 +1908,29 @@ class TestCapRetryTimingAndSequence:
         ):
             await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
         mock_sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+class TestRetryClock:
+    """``clock=`` replaces the asyncio and time patches (S20 η, D13)."""
+
+    async def test_an_injected_clock_records_the_cooldown(self):
+        fake = FakeClock()
+        gate = _mock_gate(
+            account_count=1,
+            before_invoke=AsyncMock(side_effect=['tok', 'tok']),
+            detect_cap_hit=MagicMock(side_effect=[True, False]),
+        )
+        invoke_fn = AsyncMock(side_effect=[make_cap_result(), make_result()])
+
+        got = await invoke_with_cap_retry(
+            gate, 'clocked', invoke_fn=invoke_fn, prompt='hi',
+            clock=RetryClock(monotonic=fake.monotonic, sleep=fake.async_sleep),
+        )
+
+        assert got.success is True
+        assert fake.sleeps == (_CAP_HIT_COOLDOWN_SECS,)
+        assert _CAP_HIT_COOLDOWN_SECS == 5.0
 
 
 # ===================================================================
@@ -2167,119 +2158,50 @@ class TestCapWaitSanitySecs:
         assert exc.label == 'sanity-task'
         assert exc.retries == 1
 
-    async def test_heuristic_raises_when_sanity_exceeded(self):
-        """Heuristic branch raises AllAccountsCappedException when elapsed > cap_wait_sanity_secs."""
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok'] * 5),
-            detect_cap_hit=MagicMock(return_value=False),
-            active_account_name='acct',
-        )
-        gate._handle_cap_detected = MagicMock(return_value=True)
-        heuristic_result = AgentResult(
-            success=False, output='Usage limit reached',
-            cost_usd=0.0, turns=1, duration_ms=100,
-        )
-        monotonic_values = itertools.chain([0.0], itertools.repeat(15.0))
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=heuristic_result),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', side_effect=monotonic_values),
-            pytest.raises(AllAccountsCappedException) as exc_info,
-        ):
-            await invoke_with_cap_retry(
-                gate, 'heuristic-sanity-task',
-                cap_wait_sanity_secs=10.0,
-                prompt='hi',
-            )
-        exc = exc_info.value
-        assert exc.elapsed_secs > 10.0
-        assert exc.label == 'heuristic-sanity-task'
-        assert exc.retries == 1
-
-
 # ===================================================================
-# TestCapRetryHeuristicBranch
+# TestNoHeuristicCapNet  (S20 η, D3, B10)
 # ===================================================================
 
 
 @pytest.mark.asyncio
-class TestCapRetryHeuristicBranch:
-    """Heuristic cap-hit branch (zero-cost instant exit).
+class TestNoHeuristicCapNet:
+    """A zero-cost, one-turn, sub-second failure with no cap text is NOT a cap.
 
-    The only raising bound is cap_wait_sanity_secs.
+    S20 η deleted the zero-cost instant-exit heuristic net (D3): a cap is what
+    the classifier recognises, nothing else.  Such a failure is returned after
+    its one dispatch, emits no cap_hit event, leaves the account in service,
+    and never sleeps.  This class replaces the heuristic-net pins that lived in
+    TestCapRetryHeuristicBranch, TestCapRetryEdgeCases, TestCapWaitSanitySecs,
+    TestCapRetryMaxCapRetries, TestCapRetryRebuildPrompt and
+    TestNonPoolBackendFailureSkipsHeuristicNet.
     """
 
-    def _make_heuristic_result(self) -> AgentResult:
-        """Zero-cost instant exit result that triggers the heuristic branch."""
-        return AgentResult(
-            success=False,
-            output='Usage limit reached',
-            cost_usd=0.0,
-            turns=1,
-            duration_ms=100,
+    @staticmethod
+    def _instant_failure() -> AgentResult:
+        return make_result(
+            success=False, output='?', cost_usd=0.0, turns=1, duration_ms=300,
         )
 
-    async def test_heuristic_succeeds_count_independent(self):
-        """1 heuristic hit then success does not raise."""
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok'] * 2),
-            detect_cap_hit=MagicMock(return_value=False),
-            active_account_name='acct',
-        )
-        # Post-W4-ε, cli_invoke derives cap-hit attribution from
-        # usage_gate.lease_is_current(slot.lease) (captured before
-        # slot.report() runs), not from _handle_cap_detected's return value.
-        # _handle_cap_detected is still mirrored here (via the report()
-        # proxy) so this test stays meaningful against the pre-rewrite code
-        # path too, which still reads _handle_cap_detected's return directly.
-        gate._handle_cap_detected = MagicMock(return_value=True)
-        gate.lease_is_current = MagicMock(return_value=True)
-        heuristic_result = self._make_heuristic_result()
-        ok_result = make_result()
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[heuristic_result, ok_result]) as mock_inv,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', prompt='hi',
-            )
-        assert got.success is True
-        assert mock_inv.await_count == 2
+    async def test_an_instant_zero_cost_failure_is_returned_after_one_dispatch(self):
+        store = MagicMock()
+        store.save_account_event = AsyncMock(return_value=None)
+        gate = make_gate(['a', 'b'], wait_for_reset=False, cost_store=store)
+        cli = scripted_invoke(self._instant_failure(), make_result(output='complete'))
+        try:
+            with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+                got = await invoke_with_cap_retry(gate, 'lbl', invoke_fn=cli, prompt='hi')
+            await gate.flush_events()
+        finally:
+            await gate.shutdown()
 
-    async def test_heuristic_sanity_exceeded(self):
-        """Heuristic branch raises when elapsed > cap_wait_sanity_secs."""
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok'] * 10),
-            detect_cap_hit=MagicMock(return_value=False),  # pattern branch skipped
-            active_account_name='acct',
-        )
-        gate._handle_cap_detected = MagicMock(return_value=True)
-        gate.lease_is_current = MagicMock(return_value=True)
-        heuristic_result = self._make_heuristic_result()
-        # First call → 0.0 (retry_start), subsequent calls → 4000.0
-        # elapsed = 4000.0 > cap_wait_sanity_secs=3600.0 → raise
-        monotonic_values = itertools.chain([0.0], itertools.repeat(4000.0))
-
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=heuristic_result),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-            patch('shared.cli_invoke.time.monotonic', side_effect=monotonic_values),
-            pytest.raises(AllAccountsCappedException) as exc_info,
-        ):
-            await invoke_with_cap_retry(
-                gate, 'heuristic-deadline-task',
-                cap_wait_sanity_secs=3600.0,
-                prompt='hi',
-            )
-        exc = exc_info.value
-        assert exc.retries == 1, f'Expected 1 retry (sanity bound), got {exc.retries}'
-        assert exc.elapsed_secs > 3600.0, (
-            f'elapsed_secs should exceed 3600.0 sanity_secs, got {exc.elapsed_secs}'
-        )
-        assert exc.label == 'heuristic-deadline-task'
+        assert got.success is False
+        assert got.output == '?'
+        assert len(cli.calls) == 1
+        mock_sleep.assert_not_awaited()
+        account_a = next(a for a in gate._accounts if a.name == 'a')
+        assert account_a.phase is AccountPhase.AVAILABLE
+        events = [c.kwargs['event_type'] for c in store.save_account_event.await_args_list]
+        assert 'cap_hit' not in events
 
 
 # ===================================================================
@@ -2498,142 +2420,67 @@ class TestCancelledErrorReleaseProbeSlot:
 
 @pytest.mark.asyncio
 class TestCapRetryUnattributedCapHit:
-    """Heuristic cap fires but _handle_cap_detected returns False (token unresolvable).
+    """D4: an exact cap whose token resolves to no account is returned, not retried.
 
-    In this scenario, report() settles the slot with the synthetic CapHit, so the
-    slot's one-verdict rule turns the completion confirm into a no-op.
-    on_agent_complete must NOT be called and cost_store.save_invocation must
-    record capped=True for this returned attempt.
+    Rewritten for S20 η.  These tests drove the deleted heuristic net with
+    ``lease_is_current`` forced False.  The slot now classifies the attempt
+    once; an exact cap it cannot attribute is UNATTRIBUTED_CAP, decide's row
+    10 returns it after one dispatch with no sleep, and its row still records
+    the account cap.  Its cost joins the session tally like every verdict's.
     """
 
-    def _make_heuristic_result(self) -> AgentResult:
-        """Zero-cost instant-exit result that triggers the heuristic branch."""
-        return AgentResult(
-            success=False,
-            output='Usage limit reached',
-            cost_usd=0.0,
-            turns=1,
-            duration_ms=100,
-        )
+    @staticmethod
+    def _gate_with_unresolvable_lease() -> tuple[UsageGate, AsyncMock]:
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        lease = AccountLease(name='gone', token='fake-token-gone', generation=0)
+        return gate, AsyncMock(return_value=lease)
 
-    async def test_on_agent_complete_not_called_when_unattributed(self):
-        """on_agent_complete is NOT called when heuristic cap fires but
-        _handle_cap_detected returns False (unattributed cap hit).
-
-        Rationale: cost_usd=0 means the call is a no-op for budget math, but
-        any invocation-counting logic built on on_agent_complete would miscount
-        this as a legitimate zero-cost completion.
-        """
-        gate = _mock_gate(
-            account_count=1,
-            detect_cap_hit=MagicMock(return_value=False),
-        )
-        # Post-W4-ε, attribution comes from lease_is_current(slot.lease),
-        # captured before slot.report() runs — not from _handle_cap_detected's
-        # return.  _handle_cap_detected is kept mirrored to False too so this
-        # test is equally meaningful against the pre-rewrite code path, which
-        # still reads _handle_cap_detected's return directly.
-        gate._handle_cap_detected = MagicMock(return_value=False)
-        gate.lease_is_current = MagicMock(return_value=False)
-        heuristic_result = self._make_heuristic_result()
-
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=heuristic_result),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(gate, 'unattributed-task', prompt='hi')
-
-        gate.on_agent_complete.assert_not_called()
-        gate.confirm_account_ok.assert_not_called()
-
-    async def test_on_agent_complete_called_after_retry_succeeds(self):
-        """on_agent_complete IS called once after a heuristic cap-hit retry succeeds.
-
-        Guards against over-gating: we must not suppress on_agent_complete for
-        legitimate completions that follow a retry.
-        """
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok'] * 2),
-            detect_cap_hit=MagicMock(return_value=False),
-            active_account_name='acct',
-        )
-        gate._handle_cap_detected = MagicMock(return_value=True)  # cap marked → retry
-        gate.lease_is_current = MagicMock(return_value=True)  # post-W4-ε attribution driver
-
-        heuristic_result = self._make_heuristic_result()
-        ok_result = make_result(cost_usd=1.23)
-
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock,
-                  side_effect=[heuristic_result, ok_result]),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(gate, 'retry-task', prompt='hi')
-
-        gate.on_agent_complete.assert_called_once_with(1.23)
-
-    async def test_save_invocation_capped_true_when_unattributed(self):
-        """cost_store.save_invocation is called with capped=True when heuristic
-        fires and _handle_cap_detected returns False.
-
-        The capped column was previously hardcoded to False. Unattributed cap
-        hits are the one case where a cap-hit result reaches save_invocation —
-        they should be recorded accurately for dashboard queries.
-        """
-        gate = _mock_gate(
-            account_count=1,
-            detect_cap_hit=MagicMock(return_value=False),
-        )
-        gate._handle_cap_detected = MagicMock(return_value=False)
-        gate.lease_is_current = MagicMock(return_value=False)  # post-W4-ε attribution driver
-        heuristic_result = self._make_heuristic_result()
-
+    async def test_an_unattributed_cap_is_returned_after_one_dispatch(self):
+        gate, forged = self._gate_with_unresolvable_lease()
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
+        cli = scripted_invoke(make_cap_result(cost_usd=0.25), make_result(output='complete'))
+        try:
+            with (
+                patch.object(gate, 'before_invoke', forged),
+                patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep,
+            ):
+                got = await invoke_with_cap_retry(
+                    gate, 'unattributed', invoke_fn=cli, cost_store=cost_store, prompt='hi',
+                )
+        finally:
+            await gate.shutdown()
 
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=heuristic_result),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'unattributed-capped',
-                cost_store=cost_store, prompt='hi',
-            )
-
+        assert got.success is False
+        assert len(cli.calls) == 1
+        mock_sleep.assert_not_awaited()
+        assert gate.cumulative_cost == pytest.approx(0.25)
+        assert {a.name: a.phase for a in gate._accounts} == {
+            'a': AccountPhase.AVAILABLE, 'b': AccountPhase.AVAILABLE,
+        }
         cost_store.save_invocation.assert_awaited_once()
         kw = cost_store.save_invocation.call_args.kwargs
-        assert kw['capped'] is True, (
-            f'Expected capped=True for unattributed cap hit, got capped={kw["capped"]!r}'
-        )
-        assert kw['capped_reason'] == 'account', (
-            'Widening capped to ceiling kills must preserve its original meaning: an '
-            f'unattributed account cap records capped_reason=account, got {kw["capped_reason"]!r}'
-        )
+        assert (kw['capped'], kw['capped_reason'], kw['returned']) == (True, 'account', True)
 
     async def test_account_reason_outranks_a_ceiling_reason(self):
         """An unattributed usage cap ends the run before any ceiling could be
         reached, so 'account' wins even when the numeric turn fallback would
         also fire (agentic_turns=1 >= max_turns=1 on a failed result)."""
-        gate = _mock_gate(
-            account_count=1,
-            detect_cap_hit=MagicMock(return_value=False),
-        )
-        gate._handle_cap_detected = MagicMock(return_value=False)
-        gate.lease_is_current = MagicMock(return_value=False)
-        heuristic_result = replace(self._make_heuristic_result(), agentic_turns=1)
-
+        gate, forged = self._gate_with_unresolvable_lease()
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
-
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=heuristic_result),
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'unattributed-capped-at-turns',
-                cost_store=cost_store, prompt='hi', max_turns=1, max_budget_usd=5.0,
-            )
+        cli = scripted_invoke(make_cap_result(cost_usd=0.25, agentic_turns=1))
+        try:
+            with (
+                patch.object(gate, 'before_invoke', forged),
+                patch(_SLEEP_PATCH, new_callable=AsyncMock),
+            ):
+                await invoke_with_cap_retry(
+                    gate, 'unattributed-capped-at-turns', invoke_fn=cli,
+                    cost_store=cost_store, prompt='hi', max_turns=1, max_budget_usd=5.0,
+                )
+        finally:
+            await gate.shutdown()
 
         kw = cost_store.save_invocation.call_args.kwargs
         assert kw['capped'] is True
@@ -2992,40 +2839,40 @@ class TestInvokeFnParameter:
         assert kw['model'] == 'sonnet'
 
     @pytest.mark.parametrize(
-        ('backend', 'expected_detect_calls'),
+        ('backend', 'expected_token'),
         [
-            ('claude', ['claude']),
-            ('pi', ['pi']),
-            ('codex', []),
-            ('gemini', []),
+            ('claude', 'fake-token-a'),
+            ('pi', 'fake-token-a'),
+            ('codex', None),
+            ('gemini', None),
         ],
     )
-    async def test_only_pool_backends_reach_detect_cap_hit(
-        self, backend, expected_detect_calls,
+    async def test_only_pool_backends_lease_and_the_slot_classifies_once(
+        self, backend, expected_token,
     ):
-        """A backend that spends the leased Claude token forwards itself to
-        slot.detect_cap_hit; codex and gemini never ask the Claude pool's
-        detector, because their caps are not that account's."""
+        """A backend that spends the leased Claude token runs on a leased
+        slot; codex and gemini run account-less, because their caps are not
+        that account's. Either way the slot classifies the attempt once, for
+        its own backend.
+
+        Rewritten for S20 η: it spied on gate.detect_cap_hit, which the loop
+        no longer calls (the slot's observe replaced it)."""
         gate = make_gate(['a'])
-        detect_calls: list[str] = []
-        orig_detect = gate.detect_cap_hit
-
-        def spy(stderr, result_text, backend='claude', oauth_token=None, scope=None):
-            detect_calls.append(backend)
-            return orig_detect(
-                stderr, result_text, backend, oauth_token=oauth_token, scope=scope,
-            )
-
-        gate.detect_cap_hit = spy  # type: ignore[assignment]
-
         result = make_result(
             success=False, cost_usd=0.1, duration_ms=6000, turns=2,
         )
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result):
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as inv,
+            patch(
+                'shared.usage_gate.classify_invocation',
+                wraps=usage_gate_module.classify_invocation,
+            ) as classify,
+        ):
             await invoke_with_cap_retry(
                 gate, 'lbl', backend=backend, prompt='hi',
             )
-        assert detect_calls == expected_detect_calls
+        assert [c.kwargs['backend'] for c in classify.call_args_list] == [backend]
+        assert inv.call_args.kwargs['oauth_token'] == expected_token
 
     async def test_default_invoke_fn_is_claude(self):
         """When invoke_fn is omitted, invoke_claude_agent is used."""
@@ -3208,9 +3055,10 @@ class TestNonPoolBackendCapWait:
 
 @pytest.mark.asyncio
 class TestNonPoolBackendFailureSkipsHeuristicNet:
-    """The zero-cost instant-exit heuristic net guesses at an unrecognised
-    Claude cap. A non-pool backend's failure is never a Claude account's cap,
-    so the net is backend-scoped, not disabled."""
+    """A non-pool backend's instant failure is never a Claude account's cap.
+
+    The heuristic net this class was named for is gone (S20 η, D3); its claude
+    counterpart is TestNoHeuristicCapNet."""
 
     @staticmethod
     def _instant_generic_failure() -> AgentResult:
@@ -3233,19 +3081,6 @@ class TestNonPoolBackendFailureSkipsHeuristicNet:
         assert gate.active_account_name == 'a'
         assert gate.is_paused is False
         mock_sleep.assert_not_awaited()
-
-    async def test_claude_failure_still_trips_the_net_and_fails_over(self):
-        gate = make_gate(['a', 'b'], wait_for_reset=False)
-        cli = scripted_invoke(self._instant_generic_failure(), make_result(output='complete'))
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', invoke_fn=cli, backend='claude', prompt='hi',
-            )
-
-        assert got.success is True
-        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
-        assert gate.active_account_name == 'b'
-
 
 @pytest.mark.asyncio
 class TestNonPoolBackendAuthRejectionIsTerminal:
@@ -3573,21 +3408,26 @@ class TestNonPoolSpendCountsTowardTheSessionBudget:
         assert len(cli.calls) == 1
         lease.assert_not_called()
 
-    async def test_a_second_confirm_adds_no_cost(self):
+    async def test_an_accountless_slot_adds_its_cost_once(self):
+        """The account-less slot (``invoke_slot(leases_account=False)``) replaced
+        ``_UnleasedSlot`` in S20 η; its one verdict adds the cost once."""
         gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
-        with _UnleasedSlot.within_session_budget(gate) as slot:
-            slot.confirm(0.5)
-            slot.confirm(0.5)
+        async with gate.invoke_slot(leases_account=False) as slot:
+            slot.observe(make_result(cost_usd=0.5))
+            with pytest.raises(SlotAlreadySettled):
+                slot.observe(make_result(cost_usd=0.5))
 
         assert gate.cumulative_cost == pytest.approx(0.5)
 
-    async def test_a_confirm_after_report_adds_no_cost(self):
+    async def test_an_accountless_slots_cap_is_not_the_pools(self):
         gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
-        with _UnleasedSlot.within_session_budget(gate) as slot:
-            slot.report(MagicMock())
-            slot.confirm(0.5)
+        async with gate.invoke_slot(leases_account=False) as slot:
+            decision = slot.observe(make_cap_result(cost_usd=0.5))
 
-        assert gate.cumulative_cost == pytest.approx(0.0)
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
+        assert (slot.token, decision.account_name) == (None, '')
+        assert gate.active_account_name == 'a'
+        assert gate.cumulative_cost == pytest.approx(0.5)
 
 
 # ===================================================================
@@ -3965,48 +3805,6 @@ class TestCapRetryMaxCapRetries:
             )
         assert got.success is True
 
-    async def test_max_cap_retries_raises_after_n_on_heuristic_branch(self):
-        """The count bound is also enforced on the heuristic (zero-cost
-        instant-exit) cap path, not just the exact-detect path.
-
-        Mirrors test_max_cap_retries_raises_after_n but drives detect_cap_hit
-        to False so every cap hit routes through the second _check_cap_wait
-        call site (the heuristic branch) instead of the exact-detect one —
-        guarding against a regression that drops or alters that call site.
-        """
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok'] * 5),
-            detect_cap_hit=MagicMock(side_effect=[False, False, False, False]),
-            active_account_name='acct',
-        )
-        gate.lease_is_current = MagicMock(return_value=True)  # attributed
-        heuristic = AgentResult(
-            success=False,
-            output='weird-unrecognised',
-            cost_usd=0.0,
-            turns=0,
-            duration_ms=100,
-            session_id='',
-        )
-        ok = make_result()
-        with (
-            patch(
-                _INVOKE_PATCH, new_callable=AsyncMock,
-                side_effect=[heuristic, heuristic, heuristic, ok],
-            ) as mock_inv,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep,
-            pytest.raises(AllAccountsCappedException) as exc_info,
-        ):
-            await invoke_with_cap_retry(
-                gate, 'bounded-heuristic', prompt='hi', max_cap_retries=3,
-            )
-        assert mock_inv.await_count == 3
-        assert mock_sleep.await_count == 2
-        assert exc_info.value.retries == 3
-        assert exc_info.value.label == 'bounded-heuristic'
-
-
 # ===================================================================
 # TestCapRetryRebuildPrompt  (task W4-zeta step-3)
 # ===================================================================
@@ -4068,42 +3866,6 @@ class TestCapRetryRebuildPrompt:
         second = mock_inv.call_args_list[1]
         assert second.kwargs.get('resume_session_id') == 'sess-1'
         assert second.kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
-
-    async def test_rebuild_prompt_invoked_on_heuristic_cap(self):
-        """On the heuristic (zero-cost instant-exit) unresumable cap path,
-        rebuild_prompt() also replaces the prompt.
-
-        Covers the second FRESH cap-retry site — the exact-detect branch
-        (test_rebuild_prompt_invoked_on_unresumable_cap) and this heuristic
-        branch are the two places _reset_for_fresh_retry runs on a cap hit.
-        """
-        gate = _mock_gate(
-            account_count=1,
-            before_invoke=AsyncMock(side_effect=['tok', 'tok']),
-            detect_cap_hit=MagicMock(side_effect=[False, False]),
-            active_account_name='acct',
-        )
-        gate.lease_is_current = MagicMock(return_value=True)  # attributed
-        heuristic = AgentResult(
-            success=False,
-            output='weird-unrecognised',
-            cost_usd=0.0,
-            turns=0,
-            duration_ms=100,
-            session_id='',
-        )
-        ok = make_result()
-        rebuild = AsyncMock(return_value='HEUR REBUILD')
-        with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[heuristic, ok]) as mock_inv,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
-            await invoke_with_cap_retry(
-                gate, 'lbl', prompt='original', rebuild_prompt=rebuild,
-            )
-        rebuild.assert_awaited_once_with()
-        second = mock_inv.call_args_list[1]
-        assert second.kwargs.get('prompt') == 'HEUR REBUILD'
 
     async def test_rebuild_prompt_failure_falls_back_to_original_prompt(self):
         """A rebuild_prompt hook that raises degrades gracefully.

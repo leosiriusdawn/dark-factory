@@ -28,6 +28,7 @@ import signal
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -58,7 +59,7 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.account_state import is_legal_edge
+from shared.account_state import ACCOUNT_POOL_BACKENDS, is_legal_edge
 from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
@@ -269,6 +270,64 @@ def _park_time_left(deadline: float | None) -> float | None:
     return None if deadline is None else deadline - time.monotonic()
 
 
+class AccountVerdict(StrEnum):
+    """What one attempt meant for the account that served it (S20 C2).
+
+    ``InvokeSlot.observe`` returns exactly one per attempt:
+
+    - ``SERVED`` — the attempt succeeded on its account.
+    - ``CAPPED`` — a usage cap, attributed to the slot's account (or, for a
+      scoped model, to that account's model-scope).
+    - ``UNATTRIBUTED_CAP`` — a usage cap whose token resolved to no account;
+      no account state changed.
+    - ``AUTH_FAILED`` — the provider rejected the credential (HTTP 401/403).
+    - ``NOT_ACCOUNT`` — nothing the account pool acts on: a near-cap warning
+      (annotated only, D5), a server error, a missing model, a local CLI
+      error, a wedge or a plain failure, and every verdict of an account-less
+      slot.
+    """
+
+    SERVED = 'served'
+    CAPPED = 'capped'
+    UNATTRIBUTED_CAP = 'unattributed_cap'
+    AUTH_FAILED = 'auth_failed'
+    NOT_ACCOUNT = 'not_account'
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One attempt, classified once: its outcome and the account verdict (S20 C2).
+
+    ``account_name`` is ``''`` for an account-less slot or a slot with no
+    lease; ``scope`` is the slot's cap scope.
+    """
+
+    outcome: InvocationOutcome
+    verdict: AccountVerdict
+    account_name: str
+    scope: str | None
+
+
+class SlotAlreadySettled(RuntimeError):
+    """A second verdict was asked of a slot that already carries one.
+
+    ``first_verdict`` is None when a pre-η method (report, confirm, settle or
+    detect_cap_hit; ο3, task 9898, deletes them) settled the slot first.
+    """
+
+    def __init__(self, account_name: str, first_verdict: AccountVerdict | None) -> None:
+        first = (
+            'from outside observe' if first_verdict is None
+            else f'with verdict {first_verdict.value!r}'
+        )
+        super().__init__(
+            f'slot for account {account_name!r} is already settled {first}; '
+            f'one observe per slot',
+        )
+        self.account_name = account_name
+        self.first_verdict = first_verdict
+
+
 class InvokeSlot:
     """Probe-slot guard for one iteration of a cap-retry loop.
 
@@ -280,18 +339,27 @@ class InvokeSlot:
     call on the allowance reserve in its protected window is recorded as
     ``reserve_served``, with the cost only :meth:`confirm` carries.
 
+    :meth:`observe` is the one production verdict path (S20 η): it classifies
+    the attempt once, applies at most one account transition, adds the cost
+    to the session tally for every verdict, and returns a :class:`Decision`.
+    :meth:`detect_cap_hit`, :meth:`report`, :meth:`confirm` and :meth:`settle`
+    have no production caller after η; ο3 (task 9898) deletes them.
+
+    A slot built with ``leases_account=False`` is account-less: it holds no
+    lease and every verdict it returns is ``NOT_ACCOUNT``.
+
     Use via :meth:`UsageGate.invoke_slot`::
 
-        async with gate.invoke_slot() as slot:
+        async with gate.invoke_slot(model=model) as slot:
             result = await run_agent(oauth_token=slot.token)
-            if not result.success and slot.detect_cap_hit(result.stderr, result.output):
-                continue  # probe slot released by detect_cap_hit
-            slot.confirm(result.cost_usd)
-            break  # probe slot released by confirm
-        # any other exit: __aexit__ calls release_probe_slot
+            decision = slot.observe(result)  # one classification, one verdict
+        # an un-observed exit: __aexit__ calls release_probe_slot
     """
 
-    __slots__ = ('_gate', 'lease', '_settled', 'scope', 'work_class')
+    __slots__ = (
+        '_gate', 'lease', '_settled', 'scope', 'work_class', 'backend',
+        'leases_account', 'verdict',
+    )
 
     def __init__(
         self,
@@ -300,11 +368,18 @@ class InvokeSlot:
         scope: str | None = None,
         *,
         work_class: WorkClassSource | None = None,
+        backend: str = 'claude',
+        leases_account: bool = True,
     ) -> None:
         self._gate = gate
         self.lease = lease
         self._settled = False
         self.work_class = work_class
+        self.backend = backend
+        self.leases_account = leases_account
+        # The verdict observe settled this slot on; None until then, and None
+        # on a slot one of the pre-η methods settled first.
+        self.verdict: AccountVerdict | None = None
         # Cap scope for this invocation (PRD task β): the invoked model when it
         # is a scoped-cap model, else None (the general scope). `report` /
         # `detect_cap_hit` forward it to the gate's cap handlers so a scoped
@@ -342,6 +417,9 @@ class InvokeSlot:
         Settling suppresses ``invoke_slot()``'s ``__aexit__`` safety net, so
         settling here also releases the PROBE_IN_FLIGHT claim explicitly
         (task 4096) — see the comment below for why it is unconditional.
+
+        No production caller after S20 η (:meth:`observe` replaced it); ο3
+        (task 9898) deletes it.
         """
         hit = self._gate.detect_cap_hit(
             stderr,
@@ -370,6 +448,9 @@ class InvokeSlot:
         :meth:`detect_cap_hit` already settled, this is a no-op that touches
         neither the account nor the session cost, so a completion arm may
         confirm unconditionally. The dropped cost is logged at DEBUG.
+
+        No production caller after S20 η (:meth:`observe` replaced it); ο3
+        (task 9898) deletes it.
         """
         if self._settled:
             logger.debug(
@@ -387,6 +468,9 @@ class InvokeSlot:
         Call this after manually invoking gate methods that clear
         ``probe_in_flight`` (e.g. ``_handle_cap_detected`` in heuristic
         cap detection).
+
+        No production caller after S20 η (:meth:`observe` replaced it); ο3
+        (task 9898) deletes it.
         """
         self._settle_with_verdict(None)
 
@@ -397,6 +481,85 @@ class InvokeSlot:
         self._settled = True
         if self.lease is not None:
             self._gate._note_reserve_served(self.lease, self.work_class, cost_usd)
+
+    def observe(self, result: AgentResult) -> Decision:
+        """Classify *result* once, apply its account verdict, and settle the slot.
+
+        The one production verdict path (S20 C2). Classifies with
+        ``classify_invocation(strict_confirm=True)`` for the slot's backend,
+        then applies at most one transition through the gate's existing
+        handlers, owning no transition logic of its own:
+
+        - OK -> ``confirm_account_ok`` -> ``SERVED``.
+        - CapHit -> ``_handle_cap_detected`` with ``self.scope`` -> ``CAPPED``;
+          ``UNATTRIBUTED_CAP`` when the slot has no lease or its token resolves
+          to no account, with no state change (D4).
+        - AuthFailed -> ``_handle_auth_failure`` -> ``AUTH_FAILED``, whether or
+          not the token resolved: the caller fails over either way.
+        - NearCap -> ``_handle_near_cap_warning`` annotation -> ``NOT_ACCOUNT``
+          (D5): a near-cap failure is the attempt's own failure, not a cap.
+        - Anything else -> ``NOT_ACCOUNT``.
+
+        An account-less slot skips the dispatch: every verdict is
+        ``NOT_ACCOUNT``. The Q4 stale-lease warning and ``lease_stale`` event
+        run as in :meth:`report`.
+
+        Whatever the verdict, the attempt's cost is added to the session tally
+        (``on_agent_complete``), the probe claim is released (a guarded no-op
+        after a transition), and the slot settles with the cost, so
+        ``reserve_served`` carries it. Never raises for any ``AgentResult``,
+        except :class:`SlotAlreadySettled` on a slot that already carries a
+        verdict.
+        """
+        if self._settled:
+            raise SlotAlreadySettled(self.account_name, self.verdict)
+        outcome = classify_invocation(result, strict_confirm=True, backend=self.backend)
+        verdict = AccountVerdict.NOT_ACCOUNT
+        token = self.token
+        try:
+            if self.leases_account:
+                verdict = self._apply(outcome, token)
+        finally:
+            self.verdict = verdict
+            self._gate.on_agent_complete(result.cost_usd)
+            self._gate.release_probe_slot(token)
+            self._settle_with_verdict(result.cost_usd)
+        return Decision(outcome, verdict, self.account_name, self.scope)
+
+    def _apply(self, outcome: InvocationOutcome, token: str | None) -> AccountVerdict:
+        """Dispatch *outcome* to the gate's handler; the verdict it amounts to."""
+        self._warn_if_stale(outcome)
+        if isinstance(outcome, OK):
+            self._gate.confirm_account_ok(token)
+            return AccountVerdict.SERVED
+        if isinstance(outcome, CapHit):
+            if self.lease is None:
+                logger.warning(f'Cap detected on a slot with no lease: {outcome.reason}')
+                return AccountVerdict.UNATTRIBUTED_CAP
+            hit = self._gate._handle_cap_detected(
+                outcome.reason, outcome.resets_at, token, scope=self.scope,
+            )
+            return AccountVerdict.CAPPED if hit else AccountVerdict.UNATTRIBUTED_CAP
+        if isinstance(outcome, AuthFailed):
+            self._gate._handle_auth_failure(auth_failure_reason(outcome), token)
+            return AccountVerdict.AUTH_FAILED
+        if isinstance(outcome, NearCap):
+            self._gate._handle_near_cap_warning(outcome.reason, token, scope=self.scope)
+        return AccountVerdict.NOT_ACCOUNT
+
+    def _warn_if_stale(self, outcome: InvocationOutcome) -> None:
+        """The Q4 stale-lease fail-safe: log, record ``lease_stale``, then proceed."""
+        if self.lease is not None and not self._gate.lease_is_current(self.lease):
+            logger.warning(
+                f'Account {self.account_name}: stale lease (generation '
+                f'drifted since claimed) — reporting {type(outcome).__name__} '
+                f'anyway (Q4 log-and-proceed fail-safe)',
+            )
+            self._gate._fire_cost_event(
+                self.account_name,
+                'lease_stale',
+                json.dumps({'outcome': type(outcome).__name__}),
+            )
 
     def report(self, outcome: InvocationOutcome) -> None:
         """Apply *outcome*'s gate transition and settle the slot, atomically.
@@ -451,18 +614,11 @@ class InvokeSlot:
         underlying ``_handle_*``/``confirm_account_ok`` handlers are
         already idempotent and guarded against illegal transitions on a
         raced account.
+
+        No production caller after S20 η (:meth:`observe` replaced it); ο3
+        (task 9898) deletes it.
         """
-        if self.lease is not None and not self._gate.lease_is_current(self.lease):
-            logger.warning(
-                f'Account {self.account_name}: stale lease (generation '
-                f'drifted since claimed) — reporting {type(outcome).__name__} '
-                f'anyway (Q4 log-and-proceed fail-safe)',
-            )
-            self._gate._fire_cost_event(
-                self.account_name,
-                'lease_stale',
-                json.dumps({'outcome': type(outcome).__name__}),
-            )
+        self._warn_if_stale(outcome)
         token = self.token
         try:
             if isinstance(outcome, OK):
@@ -1695,53 +1851,64 @@ class UsageGate:
     @contextlib.asynccontextmanager
     async def invoke_slot(
         self,
-        scope: str | None = None,
         *,
+        model: str | None = None,
+        backend: str = 'claude',
+        leases_account: bool = True,
         park: bool = True,
         max_wait_secs: float | None = None,
         work_class: WorkClassSource | None = None,
     ):
         """Acquire an account slot, releasing the probe lock on any exit path.
 
-        *park* and *max_wait_secs* are forwarded to :meth:`before_invoke`: a
-        spent park allowance raises :class:`PoolFrozen` out of the
-        ``async with``, before any account is claimed.
+        The slot's cap scope is derived here (S20 D12): ``scope_for(model)``
+        against this gate's config for a ``claude`` invocation, else ``None``.
+        A scoped model's slot leases an account with headroom for that scope
+        (``before_invoke(scope=...)``, PRD task γ) and attributes a scoped cap
+        to only that account's model-scope.
 
-        *work_class*, the caller's class for the allowance reserve, is forwarded
-        to :meth:`before_invoke` when given, so a refused caller takes the
-        reserve wait there and a spent allowance raises a :class:`PoolFrozen`
-        naming the reserve.
+        The slot is ACCOUNT-LESS when *leases_account* is False (the caller's
+        route spends no pool account; ``cli_invoke._spends_leased_account``
+        owns that rule) or *backend* is outside ``ACCOUNT_POOL_BACKENDS``. An
+        account-less slot checks the session budget only: it takes no lease,
+        never parks, carries ``token`` None and ``account_name`` ``''``, and
+        every verdict its :meth:`~InvokeSlot.observe` returns is
+        ``NOT_ACCOUNT``.
 
-        Yields an :class:`InvokeSlot` whose ``token`` and ``account_name``
-        are ready to use.  On exit, if neither :meth:`~InvokeSlot.detect_cap_hit`
-        (returning True) nor :meth:`~InvokeSlot.confirm` was called,
-        ``release_probe_slot`` runs as a safety net.
+        Otherwise *park* and *max_wait_secs* are forwarded to
+        :meth:`before_invoke`: a spent park allowance raises
+        :class:`PoolFrozen` out of the ``async with``, before any account is
+        claimed. *work_class*, the caller's class for the allowance reserve, is
+        forwarded when given, so a refused caller takes the reserve wait there
+        and a spent allowance raises a :class:`PoolFrozen` naming the reserve.
 
-        *scope* (PRD task β) is stored on the yielded slot (``slot.scope``) and
-        forwarded by ``report`` / ``detect_cap_hit`` into the cap handlers so a
-        scoped cap attributes to only this account's model-scope. It is now
-        ALSO threaded into ``before_invoke(scope=scope)`` for scope-aware
-        account *selection* (PRD task γ, task 2857): the yielded slot leases an
-        account with headroom for this scope, skipping scope-capped ones.
+        On exit from a slot that was never settled (no
+        :meth:`~InvokeSlot.observe`), ``release_probe_slot`` runs as a safety
+        net.
 
         Usage::
 
-            while True:
-                async with gate.invoke_slot() as slot:
-                    result = await run_agent(oauth_token=slot.token)
-                    if not result.success and slot.detect_cap_hit(
-                        result.stderr, result.output,
-                    ):
-                        continue   # probe settled by cap detection
-                    slot.confirm(result.cost_usd)
-                    break          # probe settled by confirm
-                # any other exit path (continue, exception): auto-released
+            async with gate.invoke_slot(model=model) as slot:
+                result = await run_agent(oauth_token=slot.token)
+                decision = slot.observe(result)
+            # an un-observed exit (exception, declined retry): auto-released
         """
+        scope = (
+            scope_for(model, self._config)
+            if backend == 'claude' and model is not None else None
+        )
+        if not leases_account or backend not in ACCOUNT_POOL_BACKENDS:
+            self.check_session_budget()
+            yield InvokeSlot(
+                self, None, scope=scope, work_class=work_class,
+                backend=backend, leases_account=False,
+            )
+            return
         reserve_kwargs = {} if work_class is None else {'work_class': work_class}
         lease = await self.before_invoke(
             scope=scope, park=park, max_wait_secs=max_wait_secs, **reserve_kwargs,
         )
-        slot = InvokeSlot(self, lease, scope=scope, work_class=work_class)
+        slot = InvokeSlot(self, lease, scope=scope, work_class=work_class, backend=backend)
         try:
             yield slot
         finally:
@@ -1786,6 +1953,9 @@ class UsageGate:
         when non-None it attributes the hit to only that account's model-scope
         (``acct.scope_caps``), leaving the account phase machine untouched; the
         cap-like-prefix breadcrumb path and the Failure return are scope-blind.
+
+        No production caller after S20 η (``InvokeSlot.observe`` replaced it); ο3
+        (task 9898) deletes it.
         """
         result = AgentResult(success=False, output=result_text, stderr=stderr)
         outcome = classify_invocation(result, strict_confirm=True, backend=backend)

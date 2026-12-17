@@ -1219,15 +1219,22 @@ def double_slot() -> MagicMock:
 
 @contextlib.asynccontextmanager
 async def todays_invoke_slot(
-    scope: str | None = None, *, park: bool = True, max_wait_secs: float | None = None
+    *,
+    model: str | None = None,
+    backend: str = 'claude',
+    leases_account: bool = True,
+    park: bool = True,
+    max_wait_secs: float | None = None,
 ) -> AsyncIterator[MagicMock]:
     yield double_slot()
 
 
 @contextlib.asynccontextmanager
 async def reserve_aware_invoke_slot(
-    scope: str | None = None,
     *,
+    model: str | None = None,
+    backend: str = 'claude',
+    leases_account: bool = True,
     park: bool = True,
     max_wait_secs: float | None = None,
     work_class: WorkClassSource | None = None,
@@ -1263,7 +1270,9 @@ class TestTheKeywordIsForwardedOnlyWhenGiven:
         assert result.success
         double.invoke_slot.assert_called_once()
         assert double.invoke_slot.call_args.args == ()
-        assert set(double.invoke_slot.call_args.kwargs) == {'scope', 'park', 'max_wait_secs'}
+        assert set(double.invoke_slot.call_args.kwargs) == {
+            'model', 'backend', 'leases_account', 'park', 'max_wait_secs',
+        }
 
     async def test_a_given_class_reaches_invoke_slot_as_the_same_object(self) -> None:
         double = gate_double(reserve_aware_invoke_slot)

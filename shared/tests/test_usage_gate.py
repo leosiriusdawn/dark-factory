@@ -3035,7 +3035,7 @@ class TestParksAreLimitWaits:
         clock = FakeClock()
         ledger = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
-        async with gate.invoke_slot(scope=SCOPE) as slot:
+        async with gate.invoke_slot(model=SCOPE) as slot:
             slot.report(CapHit(
                 resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
             ))

@@ -328,6 +328,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         PoolFrozen,
         ProbeSpawnError,
         SessionBudgetExhausted,
+        SlotAlreadySettled,
     )
 
     from orchestrator.branch_stack import RestackBlocked, RestackConflict
@@ -866,6 +867,16 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Illegal usage-gate transition',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # A second verdict asked of one attempt's slot (S20 η): a caller bug
+        # in the cap-retry executor, so it mirrors IllegalTransitionError.
+        SlotAlreadySettled: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Usage-gate slot observed twice',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # advance_main's WIP-parking safety mechanism (task 2556) — both are

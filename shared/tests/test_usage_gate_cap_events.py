@@ -88,7 +88,7 @@ class TestOneCapEventWriterAndItsResumedDual:
                 assert r2 is not None and r2 - r1 > timedelta(hours=3)
 
                 # 3. a scoped cap on b leaves b's phase alone.
-                async with gate.invoke_slot(scope=MODEL) as slot:
+                async with gate.invoke_slot(model=MODEL) as slot:
                     assert slot.account_name == 'b'
                     slot.report(CapHit(resets_at=None, reason='scoped limit'))
                 assert _account(gate, 'b').phase is AccountPhase.AVAILABLE
