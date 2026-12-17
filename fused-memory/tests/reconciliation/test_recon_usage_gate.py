@@ -1,13 +1,12 @@
 """The reconciliation subsystem's single usage gate, built from its config (task 11783)."""
 
-import asyncio
 import contextlib
 import json
 import sqlite3
 
 import pytest
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.cost_store import CostStore
+from shared.testing_cost_store import SignallingCostStore
 from shared.testing_reserve import DEFAULT_RESERVE_BLOCK, fake_tokens, write_reserve_accounts_file
 from shared.usage_gate import UsageGate
 
@@ -63,32 +62,26 @@ def _account_events(db_path) -> list[tuple[str, str | None, dict]]:
     return [(event_type, run_id, json.loads(details)) for event_type, run_id, details in rows]
 
 
-async def _landed_account_events(db_path) -> list[tuple[str, str | None, dict]]:
-    """The account events once the gate's fire-and-forget write has landed: gate shutdown
-    cancels a pending write, so a test must wait for it first. The per-test timeout is the only
-    hang backstop."""
-    while not (events := _account_events(db_path)):
-        await asyncio.sleep(0)
-    return events
-
-
 @pytest.mark.asyncio
 async def test_given_a_store_the_gate_records_its_reserve_config_under_its_own_run(
     tmp_path, monkeypatch,
 ):
     config = _reserve_config(tmp_path, monkeypatch)
     db_path = tmp_path / 'curator_events.db'
-    store = CostStore(db_path)
+    store = SignallingCostStore(db_path)
     await store.open()
     try:
         gate = build_reconciliation_usage_gate(config, cost_store=store)
         assert gate is not None
         try:
-            [(event_type, run_id, details)] = await _landed_account_events(db_path)
+            # Gate shutdown cancels a pending fire-and-forget write, so wait for it first.
+            await store.written('reserve_config')
         finally:
             await gate.shutdown()
     finally:
         await store.close()
+
+    [(event_type, run_id, details)] = _account_events(db_path)
 
     assert event_type == 'reserve_config'
     assert details['state'] == 'active'

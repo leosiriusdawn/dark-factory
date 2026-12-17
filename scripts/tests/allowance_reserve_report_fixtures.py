@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import uuid
-from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_
 from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkClassSource, WorkKind
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
+from shared.testing_cost_store import WRITE_TIMEOUT_SECS, SignallingCostStore
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     RESERVE_ACCOUNT,
@@ -33,20 +33,15 @@ from shared.testing_reserve import (
 from shared.usage_gate import UsageGate
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'allowance_reserve_report.py'
-WRITE_TIMEOUT_SECS = 5.0
 
 
-class RecordingCostStore(CostStore):
-    """A CostStore that signals each account event it has finished writing.
-
-    Each row is stamped *backdate* earlier than its producer stamped it; nothing else in it changes.
-    """
+class RecordingCostStore(SignallingCostStore):
+    """A store that signals each account event it has written, each row stamped *backdate* earlier
+    than its producer stamped it; nothing else in it changes."""
 
     def __init__(self, db_path: Path, *, backdate: timedelta = timedelta(0)) -> None:
         super().__init__(db_path)
         self.backdate = backdate
-        self._written: Counter[str] = Counter()
-        self._changed = asyncio.Condition()
 
     async def save_account_event(
         self,
@@ -66,20 +61,6 @@ class RecordingCostStore(CostStore):
             details=details,
             created_at=(datetime.fromisoformat(created_at) - self.backdate).isoformat(),
         )
-        async with self._changed:
-            self._written[event_type] += 1
-            self._changed.notify_all()
-
-    def recorded(self, event_type: str) -> int:
-        """How many rows of *event_type* this store has written so far."""
-        return self._written[event_type]
-
-    async def written(self, event_type: str, count: int = 1, timeout: float = WRITE_TIMEOUT_SECS) -> None:
-        """Return once *count* rows of *event_type* have been written."""
-        async with self._changed:
-            await asyncio.wait_for(
-                self._changed.wait_for(lambda: self._written[event_type] >= count), timeout
-            )
 
 
 def current_reset(now: datetime) -> datetime:
