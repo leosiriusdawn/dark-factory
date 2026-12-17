@@ -7889,7 +7889,7 @@ check.
   heals wait for the first writing run. The write cap,
   `link_heal.max_actions_per_run`, drains a large backlog over several nights.
   To drain it at once, run
-  `link_heal.py status --pending-plan --sweep [--project P ...] [PATH]`. It
+  `link_heal.py status --pending-plan [PATH] --sweep [--project P ...]`. It
   prints the plan pending now and its sha, read-only, and writes the plan
   document to PATH when given, plus the exact
   `link_heal.py apply --sweep --project … --approved-plan-sha <sha>` to run
