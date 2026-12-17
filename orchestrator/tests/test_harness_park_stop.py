@@ -866,8 +866,8 @@ class TestSchedulerPauseEscalation:
         harness._file_restored_pause_escalation()
 
         [sentinel] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
-        assert 'watcher_guard' in sentinel.detail
-        assert 'operator' in sentinel.detail
+        assert 'watcher_guard: watcher_crashloop: prior' in sentinel.detail
+        assert 'operator: quiesce' in sentinel.detail
 
     @staticmethod
     def _restart_over_a_park_stop_hold(
