@@ -6,9 +6,8 @@ form a streak. At L1_STREAK an L1 is filed under the key's sentinel, and it is
 filed again every REFILE_EVERY further results once closed by hand. At
 L2_STREAK a born-at-L2 replaces it, superseding the L1. A healthy observation
 ends the streak and resolves everything the alarm filed under that sentinel,
-together with any watcher wrapper of it. It is rebuilt from the task-verify lane
-alarm as it stood before task 11488, which took that alarm to first-occurrence
-reporting; the build-cache alarm (``build_cache_observer.py``) is its user.
+together with any watcher wrapper of it. The build-cache alarm
+(``build_cache_observer.py``) is its user.
 
 The calls are synchronous queue I/O, so a caller on an event loop runs them in
 a worker thread. The queue is bound late, an unbound alarm only counts, and a
