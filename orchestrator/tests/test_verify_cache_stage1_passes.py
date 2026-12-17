@@ -613,6 +613,24 @@ class TestMemo:
         assert second.flagged_seconds == {MEMOISED: 4.0}
         assert second.unknown_seconds == ()
 
+    def test_a_memo_that_cannot_be_kept_still_gives_the_figure_and_says_why_it_was_not_kept(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        memo.directory.parent.mkdir(parents=True, exist_ok=True)
+        memo.directory.write_text('a regular file where the memo directory belongs\n')
+        read, _ = _read(store)
+        assert read.flagged_seconds == {MEMOISED: 4.0}
+        [reason] = read.memo_unkept
+        assert str(memo.directory) in reason
+
+    def test_a_memo_kept_without_failure_reports_nothing_unkept(self, store: ObservationStore) -> None:
+        _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        read, _ = _read(store)
+        assert read.memo_unkept == ()
+
     def test_a_newer_flagging_pass_added_after_an_older_figure_is_kept_gives_the_seconds(
         self, store: ObservationStore, memo: FlaggedSecondsMemo,
     ) -> None:

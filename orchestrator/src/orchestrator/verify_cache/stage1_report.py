@@ -383,6 +383,7 @@ def render(report: Report) -> Iterator[str]:
     yield from _section('Table 3: fails only under observation', _flags_state(read), read, _from_every_pass)
     if isinstance(read, ReadPasses):
         yield from (_unknown_seconds_line(unknown) for unknown in read.unknown_seconds)
+        yield from (f'  flagged-seconds memo not kept: {reason}' for reason in read.memo_unkept)
     yield from (_flags_line(row) for row in report.tables.flags)
     yield from _section(
         'Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read, _from_newest_pass,

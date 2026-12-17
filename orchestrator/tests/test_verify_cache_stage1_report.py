@@ -73,7 +73,7 @@ from orchestrator.verify_cache.defect_filing import (
     run_record_path,
 )
 from orchestrator.verify_cache.graph_parts import graph_parts_db_path
-from orchestrator.verify_cache.keyed_pairs import keyed_directory
+from orchestrator.verify_cache.keyed_pairs import keyed_directory, report_directory
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.landing_places import landings_path
 from orchestrator.verify_cache.observation_store import (
@@ -93,6 +93,7 @@ from orchestrator.verify_cache.stage1.capstone_anchor import (
     CONFIG_FILE,
     NoAnchor,
 )
+from orchestrator.verify_cache.stage1.flagged_seconds import FLAGGED_SECONDS_DIRNAME
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
 from orchestrator.verify_cache.stage1.observing_cost import LOWER_BOUND, OBSERVING_COST_HEADING
@@ -393,6 +394,21 @@ class TestStates:
         [unknown] = read['unknown_seconds']
         assert unknown['tests'] == [f'{MODULE}: {T2}']
         assert str(path) in unknown['reason']
+
+    async def test_a_flagged_seconds_memo_that_cannot_be_kept_is_named_under_table_3_and_exits_0(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T2),)}, flags=flags))
+        newer = PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: (observed_test(T),)})
+        observed_pass(layout.store, newer)
+        blocked = report_directory(layout.checkout) / FLAGGED_SECONDS_DIRNAME
+        blocked.parent.mkdir(parents=True, exist_ok=True)
+        blocked.write_text('a regular file where the memo directory belongs\n')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        table_3 = _section(lines, 'Table 3')
+        assert any('flagged-seconds memo not kept' in line and str(blocked) in line for line in table_3), lines
 
 
 def _write_test_file(layout: Layout) -> None:
