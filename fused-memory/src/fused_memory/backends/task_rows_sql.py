@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from fused_memory.backends.task_projection import TaskProjection
@@ -65,6 +66,47 @@ class TaskWindow:
                 raise ValueError(error)
 
 
+class TaskOrder(StrEnum):
+    """The order get_tasks returns rows in; each value is its wire spelling."""
+
+    ID = 'id'
+    UPDATED_AT_DESC = 'updated_at_desc'
+
+
+# The id tiebreak makes every order total, so consecutive windows tile with
+# no gap and no duplicate even where updated_at values are shared.
+_ORDER_TERMS: dict[TaskOrder, tuple[str, ...]] = {
+    TaskOrder.ID: ('id',),
+    TaskOrder.UPDATED_AT_DESC: ('updated_at DESC', 'id DESC'),
+}
+
+
+class InvalidTaskOrder(ValueError):
+    """An ``order_by`` value that names no ``TaskOrder``."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+        self.allowed: tuple[str, ...] = tuple(member.value for member in TaskOrder)
+        super().__init__(
+            f'cannot order by {value!r}: order_by must be one of {list(self.allowed)}',
+        )
+
+
+def parse_task_order(value: object) -> TaskOrder:
+    """The ``TaskOrder`` a wire ``order_by`` names; ``None`` is ``TaskOrder.ID``."""
+    if value is None:
+        return TaskOrder.ID
+    if isinstance(value, str):
+        for member in TaskOrder:
+            if member.value == value:
+                return member
+    raise InvalidTaskOrder(value)
+
+
+def _order_by(order: TaskOrder, prefix: str = '') -> str:
+    return 'ORDER BY ' + ', '.join(f'{prefix}{term}' for term in _ORDER_TERMS[order])
+
+
 @dataclass(frozen=True)
 class TaskRowsQuery:
     sql: str
@@ -113,8 +155,9 @@ def task_rows_query(
     projection: TaskProjection | None,
     window: TaskWindow | None,
     columns: Sequence[str] = TASK_COLUMNS,
+    order: TaskOrder = TaskOrder.ID,
 ) -> TaskRowsQuery:
-    """The id-ordered task rows of ``tag``, each with ``metadata`` already narrowed to ``projection``.
+    """The task rows, ordered by ``order``, of ``tag``, each with ``metadata`` already narrowed to ``projection``.
 
     ``statuses`` is ``None`` for every status, else non-empty. A ``window``
     keeps only its slice and adds a ``total`` column holding the filtered
@@ -131,15 +174,15 @@ def task_rows_query(
     WHERE tag = :tag {status_clause}
 )"""
     if window is None:
-        sql = f'{scoped}\nSELECT {selected}, {metadata} AS metadata FROM scoped ORDER BY id'
+        sql = f'{scoped}\nSELECT {selected}, {metadata} AS metadata FROM scoped {_order_by(order)}'
         return TaskRowsQuery(sql=sql, params=params)
     params['limit'] = window.limit
     params['offset'] = window.offset
     page_columns = ', '.join(f'page.{column}' for column in columns)
     sql = f"""{scoped},
 stats AS (SELECT count(*) AS total FROM scoped),
-page AS (SELECT * FROM scoped ORDER BY id LIMIT :limit OFFSET :offset)
+page AS (SELECT * FROM scoped {_order_by(order)} LIMIT :limit OFFSET :offset)
 SELECT stats.total, {page_columns}, {metadata} AS metadata
 FROM stats LEFT JOIN page ON 1
-ORDER BY page.id"""
+{_order_by(order, 'page.')}"""
     return TaskRowsQuery(sql=sql, params=params)
