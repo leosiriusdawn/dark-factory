@@ -13,8 +13,8 @@ Every gate here is real (``_usage_gate_test_helpers.make_gate``: reset-wait off,
 from __future__ import annotations
 
 import dataclasses
+import operator
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
 
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate
@@ -84,8 +84,7 @@ class TestAccountSnapshot:
     def test_a_snapshot_field_cannot_be_reassigned(self) -> None:
         snap = make_gate(['a']).account_snapshot()[0]
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, snap).phase = AccountPhase.CAPPED
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, snap, 'phase', AccountPhase.CAPPED)
 
     async def test_scope_caps_are_read_only_copies(self) -> None:
         gate = make_gate(['a', 'b'], scoped_cap_models=[SCOPE])
@@ -96,8 +95,9 @@ class TestAccountSnapshot:
         snap = gate.account_snapshot()[0]
         assert snap.phase is AccountPhase.AVAILABLE
         assert snap.scope_caps[SCOPE].capped is True
-        with pytest.raises(TypeError):
-            cast(Any, snap.scope_caps)[SCOPE] = dataclasses.replace(snap.scope_caps[SCOPE])
+        pytest.raises(
+            TypeError, operator.setitem, snap.scope_caps, SCOPE, dataclasses.replace(snap.scope_caps[SCOPE])
+        )
 
         copy = snap.scope_caps[SCOPE]
         copy.near_cap = True
