@@ -463,6 +463,10 @@ CAP_HIT_PREFIXES = [
     "You're out of extra",
     "You're now using extra",
 ]
+# The claude CLI result JSON's ``api_error`` on an account usage cap (task 9890,
+# plans/review-all-s20-cli-invocation-and-usage-gate-prd.md row B20). It names
+# the cap but no reset time or scope, which still come from the banner text.
+USAGE_LIMIT_API_ERROR = 'usage_limit_reached'
 # Secondary confirmation — at least one of these keywords must also appear in
 # the same text for a CAP_HIT or NEAR_CAP prefix match to be accepted
 # (defense-in-depth against ambiguous prefix false positives).
@@ -554,6 +558,9 @@ def classify_invocation(
     precedence order AuthFailed > ModelNotFound (404) > OK > ModelNotFound
     (marker) > CliLocalError > CapHit/NearCap > ServerError > ZeroOutputWedge
     > Failure.
+    A result whose ``api_error`` is ``USAGE_LIMIT_API_ERROR`` is a CapHit in
+    the cap tier whatever its banner text or ``strict_confirm``; the
+    precedence order is otherwise unchanged.
     Reads only ``result`` (and ``backend`` / ``strict_confirm``) — no I/O,
     no gate mutation.
     """
@@ -648,6 +655,10 @@ def classify_invocation(
     # generic prefixes like "You've used" or "You're close to") — UNLESS
     # strict_confirm=False, which skips the confirm-keyword guard entirely.
     #
+    # The CLI's structured usage-limit field (task 9890) is stronger evidence
+    # than a confirm keyword, so it satisfies the guard in both regimes and
+    # names a cap even when no banner prefix matches.
+    #
     # NOTE — intentional asymmetry, DO NOT 'fix' by unifying the two regimes:
     # strict_confirm=True is the detect_cap_hit regime (retry-loop / gate
     # mutation path): a false-positive cap detection here would wrongly pause
@@ -662,12 +673,21 @@ def classify_invocation(
     # test_probe_prefix_only_without_confirm_keyword_still_returns_false in
     # test_usage_gate_exhaustive.py for the historical rationale.
     has_confirm_keyword = any(kw in combined_lower for kw in CAP_CONFIRM_KEYWORDS)
-    if not strict_confirm or has_confirm_keyword:
+    usage_limit_field = result.api_error == USAGE_LIMIT_API_ERROR
+    if usage_limit_field or not strict_confirm or has_confirm_keyword:
         for prefix in CAP_HIT_PREFIXES:
             if prefix.lower() in combined_lower:
                 resets_at = _parse_resets_at(combined)
                 reason = _extract_cap_message(combined, prefix) or f'Cap detected: {prefix}'
                 return CapHit(resets_at=resets_at, reason=reason)
+
+        # Before the near-cap prefixes: the API said the limit was reached, so
+        # a near-cap banner beside the field is still a cap.
+        if usage_limit_field:
+            return CapHit(
+                resets_at=_parse_resets_at(combined),
+                reason=f'Cap detected: api_error {USAGE_LIMIT_API_ERROR}',
+            )
 
         for prefix in NEAR_CAP_PREFIXES:
             if prefix.lower() in combined_lower:
