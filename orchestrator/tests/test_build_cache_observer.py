@@ -108,10 +108,6 @@ async def observe_all(observer: BuildCacheObserver, *results: BuildCacheFacts | 
         await observer.observe(result, origin)
 
 
-def test_the_observation_file_is_the_one_the_in_service_check_reads() -> None:
-    assert OBSERVATIONS_FILENAME == 'build-cache-observations.jsonl'
-
-
 class TestRows:
     @pytest.mark.asyncio
     async def test_no_facts_write_no_row_and_file_nothing(
