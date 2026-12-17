@@ -15,6 +15,7 @@ import inspect
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -197,7 +198,9 @@ async def _call(h: Harness, name: str, **kwargs) -> dict:
 
 
 def _status_task_ids(h: Harness) -> list[str]:
-    calls = [*h.scheduler.get_status.await_args_list, *h.scheduler.set_task_status.await_args_list]
+    get_status = cast(AsyncMock, h.scheduler.get_status)
+    set_task_status = cast(AsyncMock, h.scheduler.set_task_status)
+    calls = [*get_status.await_args_list, *set_task_status.await_args_list]
     return [call.args[0] for call in calls]
 
 
