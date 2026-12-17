@@ -837,7 +837,10 @@ class _CoderDeferral:
     """A capped coding batch that deferred the night, and the CODER_DEFERRED
     alarm its pass may owe. ``clears_at`` is the instant the pool promised
     the refusal lifts (``coder.RunResult.clears_at``), ``None`` when it named
-    none; :func:`_report_deferral` decides from it whether the alarm posts."""
+    none; :func:`_report_deferral` decides from it whether the alarm posts.
+    ``summary`` is the one copy of the night's reason: :func:`_code_stage`
+    sets ``_NightEnd.reason`` from it, so the journal line and the alarm
+    cannot drift apart."""
 
     summary: str
     detail: str
@@ -847,7 +850,8 @@ class _CoderDeferral:
 @dataclass(frozen=True, kw_only=True)
 class _NightEnd:
     """What a pass's stages established by the time the night ended.
-    ``deferral`` is set iff the night was DEFERRED."""
+    ``deferral`` is set iff the night was DEFERRED, and then ``reason`` is
+    its summary."""
 
     outcome: trickle_state.RunOutcome
     reason: str | None = None
@@ -864,6 +868,11 @@ class _NightEnd:
             raise ValueError(
                 f'_NightEnd invariant deferral-iff-deferred violated: '
                 f'outcome={self.outcome.value} deferral={self.deferral!r}'
+            )
+        if self.deferral is not None and self.reason != self.deferral.summary:
+            raise ValueError(
+                f'_NightEnd invariant reason-is-deferral-summary violated: '
+                f'reason={self.reason!r} deferral.summary={self.deferral.summary!r}'
             )
 
 
@@ -1750,13 +1759,17 @@ def _code_stage(
             invariant_slugs=invariant_slugs, invoke=coding_invoke,
         )
     if coder.is_cap_deferral(run):
-        summary = (
-            f'legibility trickle coder DEFERRED: {run.capped}/{run.total} '
-            f'digests found no pool account with headroom'
+        deferral = _CoderDeferral(
+            summary=(
+                f'legibility trickle coder DEFERRED: {run.capped}/{run.total} '
+                f'digests found no pool account with headroom'
+            ),
+            detail=_joined_failures(run.failures),
+            clears_at=run.clears_at,
         )
         return _NightEnd(
-            outcome=trickle_state.RunOutcome.DEFERRED, reason=summary, coder_status=run.status,
-            deferral=_CoderDeferral(summary, _joined_failures(run.failures), run.clears_at),
+            outcome=trickle_state.RunOutcome.DEFERRED, reason=deferral.summary,
+            coder_status=run.status, deferral=deferral,
         )
     if run.status == coder.CodingStatus.FAILURE:
         summary = f'legibility trickle coder storm: {run.failed}/{run.total} digests failed'
