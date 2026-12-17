@@ -636,7 +636,7 @@ class TestSighupTriggersReprobe:
             await sighup(gate)
 
             # Both accounts probed; auth_failed cleared on the failing one.
-            assert sorted(run.token for run in fake.runs()) == ['fake-token-a', 'fake-token-b']
+            assert sorted(run.token or '' for run in fake.runs()) == ['fake-token-a', 'fake-token-b']
             assert gate.auth_failed_account_names == ()
             assert [snap.phase for snap in gate.account_snapshot()] == [AccountPhase.AVAILABLE] * 2
         finally:

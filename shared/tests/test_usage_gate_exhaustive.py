@@ -842,6 +842,7 @@ class TestCapAttribution:
         await gate.flush_events()
         (row,) = store.of_type('cap_hit')
         assert row.account_name == 'a'
+        assert row.details is not None
         assert 'usage limit' in row.details['reason']
         assert row.details['resets_at'] == target.isoformat()
 
@@ -854,7 +855,7 @@ class TestCapAttribution:
         gate = make_gate(['a'], cost_store=store)
         gate.detect_cap_hit('', self._CAP, oauth_token=token_for('a'))
         await gate.flush_events()
-        assert [(row.event_type, set(row.details)) for row in store.rows] == [('cap_hit', {'reason'})]
+        assert [(row.event_type, set(row.details or ())) for row in store.rows] == [('cap_hit', {'reason'})]
 
     @pytest.mark.asyncio
     async def test_repeat_cap_writes_no_second_row(self):
@@ -2160,6 +2161,7 @@ class TestLeaseIsCurrent:
         async with gate.invoke_slot() as slot:
             lease = slot.lease
 
+        assert isinstance(lease, AccountLease)
         assert gate.lease_is_current(lease) is True
         ghost = AccountLease(name='ghost', token='fake-token-ghost', generation=lease.generation)
         assert gate.lease_is_current(ghost) is False
