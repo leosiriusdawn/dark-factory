@@ -11,11 +11,19 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
+import aiosqlite
 import pytest
-from _submit_stack import CuratorScript, Stack, TwoProjects, pending_promotion_escalations
+from _submit_stack import (
+    CuratorScript,
+    Stack,
+    TwoProjects,
+    built_stack,
+    pending_promotion_escalations,
+)
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
@@ -29,7 +37,10 @@ from fused_memory.middleware.followup_hold import (
     register_promotion_guard,
     unregister_promotion_guard,
 )
-from fused_memory.models.reconciliation import EventType
+from fused_memory.models.reconciliation import EventType, ReconciliationEvent
+from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
+from fused_memory.recon_state.event_queue import EventQueue
 
 _FILE = 'src/app/a.py'
 _DEFERRAL = {'kind': 'until_condition', 'condition': 'x'}
@@ -741,3 +752,79 @@ async def test_a_filing_in_another_project_citing_a_held_task_promotes_it(
     )
 
     await _assert_promoted_from(two_projects, held, dependent)
+
+
+# ── A release's journal write (task 11406) ─────────────────────────────
+
+_RELEASED = 6
+
+
+def _queue(stack: Stack) -> EventQueue:
+    assert stack.event_queue is not None
+    return stack.event_queue
+
+
+def _queue_depth(stack: Stack) -> int:
+    return _queue(stack).stats()['queue_depth']
+
+
+def _no_orchestrator(_project_root: str) -> bool:
+    return False
+
+
+async def _file_released(stack: Stack) -> tuple[list[str], str]:
+    held = [await _file_held(stack, f'The retry loop swallows timeout {n}') for n in range(_RELEASED)]
+    return held, await _holder(stack)
+
+
+@pytest.mark.asyncio
+async def test_a_release_journals_its_promotions_outside_the_queue_and_the_backlog(
+    tmp_path: Path, curator_creates: list[PreparedCandidate],
+) -> None:
+    async with built_stack(tmp_path, queued=True) as stack:
+        held, holder = await _file_released(stack)
+        project_id = resolve_project_id(stack.root)
+        policy = BacklogPolicy(stack.event_buffer, _queue(stack), orchestrator_detector=_no_orchestrator)
+        backlog_before, depth_before = await policy.current_backlog(project_id), _queue_depth(stack)
+
+        _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
+
+        for task_id in held:
+            await _assert_promoted(stack, task_id, by='human', ref='release_holder')
+        recorded = await stack.event_buffer.peek_recorded(project_id, 10_000)
+        assert sorted(
+            event.payload['task_id'] for event in recorded if event.type == EventType.followup_promoted
+        ) == sorted(held)
+        assert _queue_depth(stack) - depth_before < _RELEASED
+        assert await policy.current_backlog(project_id) - backlog_before < _RELEASED
+        bounded = BacklogPolicy(
+            stack.event_buffer, _queue(stack), orchestrator_detector=_no_orchestrator,
+            hard_limit=backlog_before + _RELEASED - 1,
+        )
+        assert (await bounded.check(project_id, stack.root)).outcome == 'ok'
+
+
+@pytest.mark.asyncio
+async def test_a_release_whose_buffer_write_fails_journals_each_event_through_the_queue(
+    tmp_path: Path, curator_creates: list[PreparedCandidate],
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with built_stack(tmp_path, queued=True) as stack:
+        held, holder = await _file_released(stack)
+
+        async def unwritable(events: Sequence[ReconciliationEvent]) -> None:
+            raise aiosqlite.OperationalError('database is locked')
+
+        monkeypatch.setattr(stack.event_buffer, 'push_many', unwritable)
+        caplog.set_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor')
+        depth_before = _queue_depth(stack)
+
+        _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
+
+        for task_id in held:
+            await _assert_promoted(stack, task_id, by='human', ref='release_holder')
+        assert _queue_depth(stack) - depth_before >= _RELEASED
+        assert any(
+            record.levelno == logging.WARNING and 'through the queue' in record.getMessage()
+            for record in caplog.records
+        ), caplog.text
