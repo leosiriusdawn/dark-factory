@@ -20,33 +20,26 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _merge_tool_calls import call_merge_request
+from orchestrator.config import OrchestratorConfig
+from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from shared.task_read import TaskFound
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-try:
-    from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
-    from orchestrator.merge_lane.types import MergeOutcome
-    from orchestrator.merge_lane.worker import InFlightMergeRegistry
-    _ORCHESTRATOR_AVAILABLE = True
-except ImportError:
-    _ORCHESTRATOR_AVAILABLE = False
-    OrchestratorConfig: Any = None  # type: ignore[assignment,misc]
-    InFlightMergeRegistry: Any = None  # type: ignore[assignment,misc]
-    MergeOutcome: Any = None  # type: ignore[assignment,misc]
-
-
 pytestmark = [
     pytest.mark.asyncio,
-    pytest.mark.skipif(
-        not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed'
-    ),
     pytest.mark.medium,
 ]
 
 _DOCS_BRANCH = 'docs/fallback-soundness-evidence'
 _TIP = 'd' * 40
+
+#: Hang guard around one intake call, not a deadline under test: the stub
+#: worker answers at once, so only a wedged intake gets near it.  Generous so a
+#: loaded host never expires it while the code under test is still correct.
+_SUBMIT_HANG_GUARD_SECS = 60.0
 
 
 def _git_ops(tmp_path: Path, refs: dict[str, str], *, on_main: bool) -> types.SimpleNamespace:
@@ -98,7 +91,7 @@ async def _submit(
                 worktree=str(tmp_path / 'wt'),
                 wait_secs=5,
             ),
-            timeout=5.0,
+            timeout=_SUBMIT_HANG_GUARD_SECS,
         )
     finally:
         if not captured:

@@ -67,5 +67,4 @@ class TestResolveQueuedBranch:
 class TestResolvedQueuedBranch:
     def test_is_frozen(self) -> None:
         resolved = ResolvedQueuedBranch(QueuedBranch.parse('4778', 'task/'), None)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            resolved.tip = 'x'  # type: ignore[misc]
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, resolved, 'tip', 'x')
