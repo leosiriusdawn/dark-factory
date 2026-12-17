@@ -7884,7 +7884,9 @@ check.
   offset. A `--dry-run` writes nothing to the store. It still ledgers its
   examinations and stages its heals, marked dry-run only, and no unattended
   run writes those: they are released only by an approved `apply --sweep`, or
-  by a later sweep without `--dry-run` that re-examines their link. A
+  by a later sweep without `--dry-run` that re-examines their link. A dry
+  run's window does not move a project's sweep watermark, so the next nightly
+  starts where the last sweep without `--dry-run` ended and re-examines them. A
   writes-off run (`link_heal.writes: false`, no `--dry-run`) is different: its
   heals wait for the first writing run. The write cap,
   `link_heal.max_actions_per_run`, drains a large backlog over several nights.

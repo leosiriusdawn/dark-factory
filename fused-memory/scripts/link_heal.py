@@ -80,6 +80,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import sys
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -345,7 +346,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             'record and report; never write, and stage nothing an unattended run writes: '
             'its new heals wait for an approved `apply --sweep` or a later sweep without '
-            '--dry-run that re-examines their link'
+            '--dry-run that re-examines their link; its window moves no watermark, so the '
+            'next such sweep does'
         ),
     )
     calibrate = commands.add_parser(
@@ -487,15 +489,23 @@ def _latest_plan_lines(ledger: LinkHealLedger) -> list[str]:
 
 
 def _plan_line(run: RunRow, pending: Sequence[ActionRow]) -> str:
-    """The latest plan of *run*'s source, and how it stands against the heals pending now."""
+    """The latest plan of *run*'s source, and how it stands against the heals pending now.
+    A plan that recorded its projects names them and the apply that accepts its sha, the
+    same command the plan run's own report carries."""
     heading = f'latest {run.source.value} plan {run.run_id[:8]}'
     if run.plan_sha256 is None:
         return f'{heading}  no plan document'
     dry_run_only = sum(row.dry_run_only for row in pending)
-    return (
+    line = (
         f'{heading}  plan {run.plan_path or "unrecorded"}  '
         f'plan_sha256 {run.plan_sha256}  {_plan_standing(run.plan_sha256, pending)}  '
         f'dry_run_only {dry_run_only}'
+    )
+    if run.projects is None:
+        return line
+    return (
+        f'{line}  projects {", ".join(run.projects)}  '
+        f'approve: {approve_command(run.source, run.projects, run.plan_sha256)}'
     )
 
 
@@ -548,7 +558,8 @@ def _status(
     args: argparse.Namespace, config: FusedMemoryConfig, env: LinkHealEnv, ledger_dir: Path,
 ) -> int:
     """Print the status, and with --pending-plan the pending plan; refuse a scope
-    given without --pending-plan, an unwritable PATH, or an unmigrated ledger."""
+    given without --pending-plan, an unwritable PATH, an unmigrated ledger, or a file
+    that cannot be read as one."""
     ledger_path = ledger_dir / LEDGER_FILENAME
     try:
         out = _pending_plan_out(args)
@@ -556,7 +567,7 @@ def _status(
         if args.pending_plan is not None:
             projects = scope_projects(args.projects, config, env.home_root_for(config))
             printed.append(render_pending_plan(ledger_path, args.source, projects, out))
-    except (Refused, LedgerOutdated) as refusal:
+    except (Refused, LedgerOutdated, OSError, sqlite3.DatabaseError) as refusal:
         print(f'link-heal status refused: {refusal}', file=sys.stderr)
         return EXIT_REFUSED
     print('\n'.join(printed))

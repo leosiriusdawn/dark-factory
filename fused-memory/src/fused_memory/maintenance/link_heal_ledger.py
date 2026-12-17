@@ -10,9 +10,9 @@ committed with its planned rows; :meth:`LinkHealLedger.run_records` joins them
 into the run's :class:`CandidateRecord` view. A calibration of the adjudicator
 is kept per model and prompt version, so the gate on writes asks for exactly the
 adjudicator it would write with. A run row records whether the run was a dry run
-and which projects a plan run covered. Each sweep run records the creation window it
+and the project scope it covered. Each sweep run records the creation window it
 examined for each project it covered; a project's next sweep starts where its
-unbroken run of complete windows ends. Nothing here is ever pruned.
+unbroken run of complete windows ends, a dry run's windows left out. Nothing here is ever pruned.
 
 :class:`RunLock` keeps runs one at a time: an exclusive ``flock`` plus a JSON
 record of its holder. The kernel drops a crashed holder's ``flock``, which is
@@ -321,7 +321,8 @@ class RunRow:
     under (``models/invocation_ledger.py::invocations_ledger_path``), which can hold no rows,
     as when every verdict was reused; None for a run with no adjudicator, or one whose calls
     are written nowhere. ``dry_run`` is whether the run was a ``--dry-run``; ``projects`` the
-    projects a plan run covered, None on a run that recorded none."""
+    project scope the run covered (a plan run's projects, an apply run's drain scope), None
+    on a run that recorded none."""
 
     run_id: str
     source: RunSource
@@ -1149,9 +1150,13 @@ class LinkHealLedger:
     def sweep_watermark(self, project_id: str) -> datetime | None:
         """Where *project_id*'s next sweep starts: the end of the unbroken run of
         complete sweep windows from its first sweep, or that first window's start
-        when it was incomplete; ``None`` before any sweep."""
+        when it was incomplete; ``None`` before any sweep. A ``--dry-run`` sweep's window
+        is left out: its heals are released only when a sweep without ``--dry-run``
+        re-examines their links, so the next such sweep must start no later than it."""
         rows = self._conn.execute(
-            'SELECT since, until, complete FROM sweep_windows WHERE project_id = ? ORDER BY id',
+            'SELECT w.since, w.until, w.complete FROM sweep_windows w '
+            'JOIN runs r ON r.run_id = w.run_id '
+            'WHERE w.project_id = ? AND r.dry_run = 0 ORDER BY w.id',
             (project_id,),
         )
         return _contiguous_end(

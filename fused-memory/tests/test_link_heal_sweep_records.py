@@ -1453,6 +1453,29 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
         assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS
 
     @pytest.mark.asyncio
+    async def test_the_next_nightly_re_examines_them_and_releases_them(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        await _sweep(
+            harness, ledger, tmp_path, settings=_settings(projects=(DF,)),
+            filer=RecordingFiler(), now=WINDOW.since,
+        )
+        dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
+        assert _staged_by(ledger, dry.plan_run_id) == STAGED_HEALS
+        record_calibration(ledger, passed=True)
+
+        report = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+            filer=RecordingFiler(), now=NOW + DAY,
+        )
+
+        assert report.view.window.since == WINDOW.since
+        assert report.apply_run_id is not None
+        applied = ledger.applied_actions(report.apply_run_id)
+        assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS
+
+    @pytest.mark.asyncio
     async def test_an_attended_apply_drains_them(self, harness, ledger, tmp_path):
         _seed(harness)
         dry = await self._dry_run(harness, ledger, tmp_path, (DF,))

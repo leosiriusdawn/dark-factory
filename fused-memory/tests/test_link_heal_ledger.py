@@ -1124,8 +1124,9 @@ class TestPerProjectSweepWindows:
         *,
         projects: tuple[str, ...] = (PROJECT,),
         complete: bool = True,
+        dry_run: bool = False,
     ) -> None:
-        run_id = ledger.start_run(RunSource.SWEEP, writes=False)
+        run_id = ledger.start_run(RunSource.SWEEP, writes=False, dry_run=dry_run)
         ledger.record_sweep_window(
             run_id, CreatedWindow(since=since, until=until), projects=projects, complete=complete,
         )
@@ -1183,6 +1184,17 @@ class TestPerProjectSweepWindows:
 
         assert ledger.sweep_watermark(PROJECT) == T1
         assert ledger.sweep_watermark('reify') == T1
+
+    def test_a_dry_run_window_never_moves_it(self, ledger):
+        self._swept(ledger, T0, T1)
+        self._swept(ledger, T1, T2, dry_run=True)
+
+        assert ledger.sweep_watermark(PROJECT) == T1
+
+    def test_a_dry_run_alone_sets_none(self, ledger):
+        self._swept(ledger, T0, T1, dry_run=True)
+
+        assert ledger.sweep_watermark(PROJECT) is None
 
 
 class TestRunLock:

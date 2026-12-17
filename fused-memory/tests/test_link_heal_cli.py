@@ -375,6 +375,36 @@ class TestStatus:
         assert workspace.ledger_path.read_bytes() == before
 
     @pytest.mark.asyncio
+    async def test_a_file_that_is_not_a_ledger_is_refused(self, harness, workspace, capsys):
+        workspace.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        workspace.ledger_path.write_bytes(b'not a sqlite database, just bytes' * 4)
+
+        code = await run_cli(env_for(harness, workspace), workspace, 'status')
+
+        assert code == 2
+        assert 'link-heal status refused:' in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_an_unwritable_pending_plan_path_is_refused(
+        self, harness, workspace, capsys, tmp_path,
+    ):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 1), capsys)
+        locked = tmp_path / 'locked'
+        locked.mkdir()
+        locked.chmod(0o500)
+        try:
+            code = await run_cli(
+                env, workspace, 'status', '--pending-plan', str(locked / 'plan.json'),
+            )
+        finally:
+            locked.chmod(0o700)
+
+        assert code == 2
+        assert 'link-heal status refused:' in capsys.readouterr().err
+        assert not (locked / 'plan.json').exists()
+
+    @pytest.mark.asyncio
     async def test_a_scoped_plan_is_pending_now_while_another_project_holds_heals(
         self, harness, workspace, capsys,
     ):
@@ -1787,6 +1817,7 @@ class TestTheScopedApply:
         assert workspace.pending(RunSource.SWEEP, [REIFY]) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:9606:e4fe63fcb26b')
     async def test_a_plans_own_approve_command_approves_it_when_the_scopes_differ(
         self, harness, workspace, capsys,
     ):
@@ -1816,6 +1847,22 @@ class TestTheScopedApply:
         assert applied['counts']['applied'] == 1
         assert workspace.pending(RunSource.ADJUDICATOR, [REIFY]) == 0
         assert workspace.pending(RunSource.ADJUDICATOR, [DF]) == 1
+
+    @pytest.mark.asyncio
+    async def test_status_names_the_latest_plan_s_projects_and_the_apply_that_approves_it(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'projects': [DF, REIFY]})
+        seed_unrated_sightings(harness, 1, project=REIFY, first=200)
+        env = env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        _code, planned = await plan_adjudicated(env, workspace, capsys, '--project', REIFY)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        line = latest_plan_line(status_lines(capsys), RunSource.ADJUDICATOR)
+        assert PENDING_NOW in line
+        assert f'projects {REIFY}' in line
+        assert line.endswith(f'approve: {planned["approve_command"]}')
 
 
 def scoped_pending(workspace: Workspace, source: RunSource, projects: list[str]):
