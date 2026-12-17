@@ -15,6 +15,8 @@ TaskArtifacts, so every plan.json write is the one production makes.
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +36,7 @@ from orchestrator.artifacts import (
     TaskArtifacts,
 )
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.mcp.plan_tools import _add_plan_step, _confirm_plan, _create_plan
 from orchestrator.scheduler import BlastRadiusResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -401,3 +404,56 @@ class TestThePostReviewReplan:
         scene.mark_blocked.assert_awaited_once()
         assert scene.mark_blocked.await_args.args[0] == 'Architect replan produced no valid steps'
         assert read_model(scene.artifacts).state is PlanState.SHELL
+
+
+def raw_rewrite_without(artifacts: TaskArtifacts, keys: set[str]) -> None:
+    """Rewrite plan.json directly without *keys*, as a model editing the file itself would."""
+    path = artifacts.artifact_path('plan.json')
+    document = json.loads(path.read_text())
+    path.write_text(json.dumps({key: value for key, value in document.items() if key not in keys}))
+
+
+class TestTheImplementerRestamp:
+    """Rows 5c/5d at the workflow seam: what the per-iteration re-stamp reports."""
+
+    @pytest.fixture(autouse=True)
+    def stamped_plan(self, scene: Scene) -> None:
+        seed_plan(scene.artifacts, confirmed=True, session=_PRIOR_SESSION, task_text_fp=_OLD_FP)
+        self.event_store = MagicMock()
+        scene.wf.event_store = self.event_store
+
+    def test_a_stripped_lifecycle_is_restored_with_a_warning_and_an_event(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture,
+    ):
+        pre = read_model(scene.artifacts)
+        raw_rewrite_without(scene.artifacts, set(pre.lifecycle.markers_present()))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            scene.wf._restamp_after_implementer(pre)
+
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert _TASK_ID in warning.getMessage()
+        self.event_store.emit.assert_called_once_with(
+            EventType.plan_lifecycle_restored, task_id=_TASK_ID, phase='execute',
+            data={'restored_markers': list(pre.lifecycle.markers_present())},
+        )
+        assert {'_finalized_at', PLAN_TASK_TEXT_FP_KEY, PLAN_BASE_COMMIT_KEY} <= set(
+            pre.lifecycle.markers_present(),
+        )
+        plan = read_model(scene.artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.session_id == scene.wf.session_id
+
+    def test_an_unconfirmed_plan_is_left_with_a_warning_and_no_event(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture,
+    ):
+        pre = read_model(scene.artifacts)
+        raw_rewrite_without(scene.artifacts, {'_finalized_at'})
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            scene.wf._restamp_after_implementer(pre)
+
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert _TASK_ID in warning.getMessage()
+        self.event_store.emit.assert_not_called()
+        assert read_model(scene.artifacts).state is PlanState.PARTIAL
