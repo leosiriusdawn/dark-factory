@@ -582,8 +582,8 @@ allowlist test greps real imports.
    of N queued pushes, so it never bursts the global queue depth that every project's backlog
    counts (`fused-memory/src/fused_memory/recon_state/backlog_policy.py::BacklogPolicy.current_backlog`).
    The second option was taken too: promotion writes one
-   `TaskBackendProtocol.drop_edges_with_metadata` batch per closure level, so a release, which
-   seeds every held task in the first level, is one backend write. Measured on a test SQLite
+   `TaskBackendProtocol.drop_edges_with_metadata` batch per closure level, so a release's directly
+   held tasks land in one backend write, and each further closure level in one more. Measured on a test SQLite
    store on a heavily loaded host, a `set_task_status` releasing 3,000 took 8.8 s and 10.5 s and
    grew the backlog by 1, against 109.4 s and 3,001 (refused at the default limit of 500) for the
    code before it.
