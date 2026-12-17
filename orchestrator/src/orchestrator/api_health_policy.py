@@ -1,0 +1,195 @@
+"""ApiHealthPolicy: what each consumer does while the provider is degraded.
+
+Source contract: ``plans/server-side-api-error-handling-prd.md`` C4, decisions
+10 (throttle, not halt) and 12 (steward suppression with an escape), task 3327.
+
+``shared/src/shared/api_health.py::ApiHealthGate`` answers "is the provider
+degraded?".  This module is the one home of the answers to "and what does each
+consumer do about it?":
+
+* the scheduler throttles dispatch to one in-flight probe
+  (:meth:`ApiHealthPolicy.throttles_dispatch`);
+* a workflow blocked on a 5xx defers its steward
+  (:meth:`ApiHealthPolicy.suppresses_steward`,
+  :meth:`ApiHealthPolicy.wait_until_steward_allowed`), until the gate closes or
+  the escape clock ``api_health.max_open_before_l2_hours`` runs out;
+* the harness defers a watcher rotation whose every actionable L1 is
+  API-attributed (:meth:`ApiHealthPolicy.defers_watcher_rotation`).
+
+The ``enabled`` switch, the 5xx attribution and the escape clock each live
+here once.  Config is read at call time through a provider, and the four trip
+thresholds are pushed onto the live gate with ``ApiHealthGate.retune`` at each
+report, so every ``api_health.*`` leaf is hot-reloadable for real.
+
+Staleness is deliberately not consulted: ending a suppression on stale evidence
+is the self-healing direction, because the next invocation re-feeds the gate.
+
+Import note: ``orchestrator/src/orchestrator/digest.py`` imports
+``orchestrator.workflow`` at module level, so ``workflow.py`` names this class
+only under ``TYPE_CHECKING``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from escalation.models import Escalation
+from shared.api_health import ApiHealthGate, GateState, Open, Probing
+from shared.cli_result import is_server_error_status
+from shared.invocation_outcome import InvocationOutcome
+
+from orchestrator.api_health_config import ApiHealthConfig
+from orchestrator.digest import escalation_cause
+from orchestrator.requeue_cause import RequeueCause
+
+if TYPE_CHECKING:
+    from shared.cost_store import CostStore
+
+__all__ = ['STEWARD_DEFERRAL_RECHECK_SECS', 'ApiHealthPolicy', 'is_api_attributed']
+
+logger = logging.getLogger(__name__)
+
+STEWARD_DEFERRAL_RECHECK_SECS = 60.0
+"""Longest a deferred steward waits between checks when no report arrives.
+
+Waiters wake on every report, but a degraded gate throttles traffic, so a
+hot-reloaded ``enabled`` or ``max_open_before_l2_hours`` edit must also be seen
+without one.
+"""
+
+
+def is_api_attributed(esc: Escalation) -> bool:
+    """True when *esc* is an L1 the provider outage caused.
+
+    Reads the record's structured cause
+    (``orchestrator/src/orchestrator/digest.py::escalation_cause``), never its
+    prose (INV-1).  Today that is a ``retry_cap_exhausted`` record whose
+    tripping requeue was a provider 5xx.  Task 3328 extends this function when
+    it adds the ``api_degraded`` category.
+    """
+    return escalation_cause(esc) == RequeueCause.PROVIDER_SERVER_ERROR
+
+
+class ApiHealthPolicy:
+    """The C4 open-state consumer rules over one live :class:`ApiHealthGate`.
+
+    Satisfies ``shared.api_health.ApiHealthReporter``, so the invocation choke
+    point reports through it and enablement and retuning apply to every report.
+    """
+
+    def __init__(
+        self,
+        gate: ApiHealthGate,
+        config: Callable[[], ApiHealthConfig],
+        *,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._gate = gate
+        self._config = config
+        # Must read the same clock as the gate's ``since`` stamps: the escape
+        # compares the two.
+        self._wall_clock = wall_clock
+        # Set (and replaced) on every report, so a deferred steward re-checks
+        # when evidence arrives rather than on a timer alone.
+        self._reported = asyncio.Event()
+        self.recheck_secs = STEWARD_DEFERRAL_RECHECK_SECS
+
+    @property
+    def gate(self) -> ApiHealthGate:
+        """The live gate this policy reads and feeds."""
+        return self._gate
+
+    def attach_cost_store(
+        self, cost_store: CostStore, *, project_id: str | None, run_id: str | None
+    ) -> None:
+        """Give the gate its ``api_error`` forensics store once the run's store opens."""
+        self._gate.attach_cost_store(cost_store, project_id=project_id, run_id=run_id)
+
+    async def report(
+        self,
+        outcome: InvocationOutcome,
+        *,
+        task_id: str | None,
+        account: str,
+        role: str,
+    ) -> GateState | None:
+        """Feed one invocation outcome to the gate, under the call-time config.
+
+        A no-op returning None when ``api_health.enabled`` is False: a disabled
+        breaker gathers no evidence.  Otherwise the config's thresholds are
+        pushed onto the live gate first, then the outcome is reported and every
+        deferred steward is woken to re-check.
+        """
+        config = self._config()
+        if not config.enabled:
+            return None
+        try:
+            self._gate.retune(
+                window_secs=config.window_secs,
+                min_failures=config.min_failures,
+                min_distinct_tasks=config.min_distinct_tasks,
+                failure_rate_threshold=config.failure_rate_threshold,
+            )
+        except ValueError as exc:
+            # Only a config that bypassed validation can land here; the gate
+            # keeps its previous thresholds and this outcome still counts.
+            logger.warning('api_health thresholds not applied to the live gate: %s', exc)
+        state = await self._gate.report(outcome, task_id=task_id, account=account, role=role)
+        reported, self._reported = self._reported, asyncio.Event()
+        reported.set()
+        return state
+
+    def throttles_dispatch(self) -> bool:
+        """True while dispatch is held to one in-flight probe (decision 10)."""
+        return self._config().enabled and self._gate.is_degraded
+
+    def suppresses_steward(self, api_error_status: int | None) -> bool:
+        """True while a block attributed to *api_error_status* should not start a steward.
+
+        Only a 5xx block is suppressed, only while the gate is degraded, and
+        only until the escape: wall-clock time reaching the ORIGINAL trip
+        instant plus ``api_health.max_open_before_l2_hours`` (decision 12,
+        INV-4).  Task 3328's ``api_degraded`` L2 promotion reads the same clock.
+        """
+        if not is_server_error_status(api_error_status):
+            return False
+        remaining = self._seconds_to_escape()
+        return remaining is not None and remaining > 0
+
+    async def wait_until_steward_allowed(self, api_error_status: int | None) -> None:
+        """Return once :meth:`suppresses_steward` no longer holds for *api_error_status*.
+
+        Wakes on every report and at the latest every :attr:`recheck_secs`,
+        never sleeping past the escape.
+        """
+        while self.suppresses_steward(api_error_status):
+            reported = self._reported
+            remaining = self._seconds_to_escape() or 0.0
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(reported.wait(), timeout=min(remaining, self.recheck_secs))
+
+    def defers_watcher_rotation(self, actionable_l1s: Iterable[Escalation]) -> bool:
+        """True while a watcher rotation would only re-handle the outage's own L1s.
+
+        Deferred while the gate is degraded and EVERY actionable L1 is
+        API-attributed (:func:`is_api_attributed`); one non-API L1 lets the
+        rotation run.  No actionable L1 is nothing to defer.
+        """
+        if not self.throttles_dispatch():
+            return False
+        l1s = list(actionable_l1s)
+        return bool(l1s) and all(is_api_attributed(esc) for esc in l1s)
+
+    def _seconds_to_escape(self) -> float | None:
+        """Seconds until the escape, or None when nothing is suppressed at all."""
+        config = self._config()
+        state = self._gate.state()
+        if not config.enabled or not isinstance(state, Open | Probing):
+            return None
+        escape_at = state.since + timedelta(hours=config.max_open_before_l2_hours)
+        return (escape_at - self._wall_clock()).total_seconds()

@@ -99,6 +99,7 @@ class TestReportFeedsTheGate:
         policy, gate, _config, _wall = _policy()
         assert policy.gate is gate
 
+    @pytest.mark.asyncio
     async def test_throttle_follows_the_gate_through_trip_probe_and_close(self) -> None:
         policy, gate, _config, _wall = _policy()
         assert policy.throttles_dispatch() is False
@@ -115,6 +116,7 @@ class TestReportFeedsTheGate:
         assert isinstance(gate.state(), Closed)
         assert policy.throttles_dispatch() is False
 
+    @pytest.mark.asyncio
     async def test_report_applies_the_call_time_thresholds(self) -> None:
         """A hot-reloaded threshold reaches the LIVE gate (the 'reloadable in name only' trap)."""
         policy, gate, config, _wall = _policy()
@@ -127,6 +129,7 @@ class TestReportFeedsTheGate:
         assert gate.min_failures == 4
         assert isinstance(gate.state(), Open)
 
+    @pytest.mark.asyncio
     async def test_an_unretunable_config_still_reports(self) -> None:
         """A config the gate refuses keeps the old thresholds; the outcome still counts."""
         policy, gate, config, _wall = _policy()
@@ -138,6 +141,7 @@ class TestReportFeedsTheGate:
         assert isinstance(gate.state(), Open)
 
 
+@pytest.mark.asyncio
 class TestDisabled:
     async def test_report_is_a_no_op(self) -> None:
         policy, gate, _config, _wall = _policy(enabled=False)
@@ -157,6 +161,7 @@ class TestDisabled:
         assert policy.defers_watcher_rotation([_l1(cause=RequeueCause.PROVIDER_SERVER_ERROR)]) is False
 
 
+@pytest.mark.asyncio
 class TestStewardSuppression:
     @pytest.mark.parametrize('status', [500, 502, 503, 529])
     async def test_a_5xx_block_is_suppressed_while_degraded(self, status: int) -> None:
@@ -209,6 +214,7 @@ async def _yield(times: int = 20) -> None:
         await asyncio.sleep(0)
 
 
+@pytest.mark.asyncio
 class TestWaitUntilStewardAllowed:
     async def test_returns_when_two_probes_close_the_gate(self) -> None:
         policy, _gate, _config, _wall = _policy()
@@ -269,6 +275,7 @@ class TestWatcherRotationDeferral:
         assert is_api_attributed(_l1(cause=RequeueCause.REVIEWER_TRANSIENT)) is False
         assert is_api_attributed(_l1(category='design_concern', cause=None)) is False
 
+    @pytest.mark.asyncio
     async def test_deferred_while_degraded_and_every_l1_is_api_attributed(self) -> None:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
@@ -278,6 +285,7 @@ class TestWatcherRotationDeferral:
         ]
         assert policy.defers_watcher_rotation(l1s) is True
 
+    @pytest.mark.asyncio
     async def test_a_non_api_l1_lets_the_rotation_run(self) -> None:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
@@ -287,12 +295,14 @@ class TestWatcherRotationDeferral:
         ]
         assert policy.defers_watcher_rotation(l1s) is False
 
+    @pytest.mark.asyncio
     async def test_a_closed_gate_never_defers(self) -> None:
         policy, _gate, _config, _wall = _policy()
         assert policy.defers_watcher_rotation(
             [_l1(cause=RequeueCause.PROVIDER_SERVER_ERROR)]
         ) is False
 
+    @pytest.mark.asyncio
     async def test_no_actionable_l1s_is_nothing_to_defer(self) -> None:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
