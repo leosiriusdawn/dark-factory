@@ -601,6 +601,18 @@ class TestMemo:
         assert memo.held(gone, 'alpha') is None
         assert memo.held(older.name, 'alpha') == {MEMOISED: 4.0}
 
+    def test_the_tables_pass_s_flagged_seconds_are_kept_so_none_is_decoded_once_a_newer_pass_takes_the_tables(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        former = _flagging_pass(store, 0, 4.0)
+        first, _ = _read(store)
+        assert first.tables_pass is not None and first.tables_pass.directory == former
+        _alpha_file(former).write_text('not json\n')
+        _tables_pass(store, 1)
+        second, _ = _read(store)
+        assert second.flagged_seconds == {MEMOISED: 4.0}
+        assert second.unknown_seconds == ()
+
     def test_a_newer_flagging_pass_added_after_an_older_figure_is_kept_gives_the_seconds(
         self, store: ObservationStore, memo: FlaggedSecondsMemo,
     ) -> None:

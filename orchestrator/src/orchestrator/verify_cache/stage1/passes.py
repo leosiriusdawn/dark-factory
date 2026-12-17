@@ -72,9 +72,10 @@ class ModuleObservations:
 @dataclass(frozen=True)
 class UnknownSeconds:
     """Flagged tests whose seconds could not be read, because their module's observation file in the newest
-    pass that flagged them, not the tables pass, was unreadable; *reason* names the file. They count 0: A7.4
-    makes the report red only when it could not read, and a flagged test's seconds are only a size figure, so
-    the rule applied here is that an unreadable file outside the tables pass does not end the run."""
+    pass that flagged them, not the tables pass, was unreadable, and *reason* names the file; or because the
+    run's time budget ran out before that module was read, and *reason* says so. They count 0: A7.4 makes the
+    report red only when it could not read, and a flagged test's seconds are only a size figure, so the rule
+    applied here is that an unreadable file outside the tables pass does not end the run."""
 
     tests: frozenset[TestRef]
     reason: str
@@ -121,9 +122,10 @@ def read_store(
     """Read *store*, calling *each_module* once per module of the tables pass, in name order, as it is read.
 
     Only the store's own reads become a :class:`ReadFailure`; whatever *each_module* raises propagates as itself.
-    A *budget* spent before a tables-pass module is a :class:`ReadFailure`, and before an older pass's flagged
-    module leaves its tests' seconds :class:`UnknownSeconds`. Older passes' flagged seconds are taken from and
-    kept in *memo*, which is pruned to the observed passes the store still holds.
+    A *budget* spent before a tables-pass module is a :class:`ReadFailure`, and before another pass's flagged
+    module leaves its tests' seconds :class:`UnknownSeconds`. Every pass's flagged seconds are kept in *memo*
+    once found, the tables pass's from its own stream at no further decode, and other passes' are taken from
+    there; *memo* is pruned to the observed passes the store still holds.
     """
     if isinstance(store, StoreMissing):
         return ReadFailure((f'no observation store: {store.reason}',))
@@ -141,6 +143,8 @@ def read_store(
     if isinstance(streamed, ReadFailure):
         return streamed
     tables_seconds = MappingProxyType(streamed)
+    if tables_pass is not None:
+        _keep_tables_flagged(tables_pass, tables_seconds, memo)
     flagged_seconds, unknown_seconds = _flagged_seconds(observed, tables_pass, tables_seconds, budget, memo)
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
@@ -209,7 +213,7 @@ def _flagged_seconds(
         wanted = _flagged_in(stored) & unresolved
         for module in sorted({ref.module for ref in wanted} & _left_observations(stored)):
             tests = frozenset(ref for ref in wanted if ref.module == module)
-            figures = tables_seconds if stored is tables_pass else _older_seconds(stored, module, tests, budget, memo)
+            figures = tables_seconds if stored is tables_pass else _other_pass_seconds(stored, module, tests, budget, memo)
             if isinstance(figures, UnknownSeconds):
                 unknown.append(figures)
                 unresolved -= figures.tests
@@ -220,7 +224,19 @@ def _flagged_seconds(
     return MappingProxyType(found), tuple(unknown)
 
 
-def _older_seconds(
+def _keep_tables_flagged(
+    tables_pass: StoredPass, tables_seconds: Mapping[TestRef, float], memo: FlaggedSecondsMemo,
+) -> None:
+    """Keep in *memo* each module's seconds of the tests *tables_pass* flagged, from *tables_seconds*, unless held:
+    once a newer usable pass takes the tables, this pass's flagged modules are then never decoded again."""
+    name = tables_pass.directory.name
+    for module in sorted({ref.module for ref in _flagged_in(tables_pass)} & _left_observations(tables_pass)):
+        if memo.held(name, module) is None:
+            with suppress(OSError):
+                memo.keep(name, module, _flagged_figures(tables_pass, module, tables_seconds))
+
+
+def _other_pass_seconds(
     stored: StoredPass, module: str, tests: frozenset[TestRef], budget: RunBudget, memo: FlaggedSecondsMemo,
 ) -> Mapping[TestRef, float] | UnknownSeconds:
     """The seconds of every test *stored* flagged in *module* and observed there: held in *memo*, or else read while
@@ -233,16 +249,20 @@ def _older_seconds(
     files = read_run(stored, PassRun.FIRST, module)
     if isinstance(files, str):
         return UnknownSeconds(tests, files)
-    seconds = _seconds(module, files)
-    flagged = {ref: seconds[ref] for ref in _flagged_in(stored) if ref.module == module and ref in seconds}
+    flagged = _flagged_figures(stored, module, _seconds(module, files))
     with suppress(OSError):
         memo.keep(stored.directory.name, module, flagged)
     return MappingProxyType(flagged)
 
 
+def _flagged_figures(stored: StoredPass, module: str, seconds: Mapping[TestRef, float]) -> dict[TestRef, float]:
+    """The *seconds* of each test *stored* flagged in *module*, of those *seconds* holds."""
+    return {ref: seconds[ref] for ref in _flagged_in(stored) if ref.module == module and ref in seconds}
+
+
 def _prune(memo: FlaggedSecondsMemo, pass_names: Collection[str]) -> None:
-    """Prune *memo* to *pass_names*. Here and at :func:`_older_seconds`'s keep an OSError is dropped: the memo is a
-    cache, so its failure costs only a later re-read, never a wrong figure."""
+    """Prune *memo* to *pass_names*. Here and at each keep an OSError is dropped: the memo is a cache, so its
+    failure costs only a later re-read, never a wrong figure."""
     with suppress(OSError):
         memo.prune(pass_names)
 

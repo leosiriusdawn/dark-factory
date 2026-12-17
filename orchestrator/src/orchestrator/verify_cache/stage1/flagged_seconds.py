@@ -1,4 +1,4 @@
-"""Older observed passes' flagged tests' seconds, kept one file per pass. Keeping them is sound because an observed
+"""Observed passes' flagged tests' seconds, kept one file per pass. Keeping them is sound because an observed
 pass's observation files never change once its record is written, so each module's seconds are read once in the
 pass's lifetime instead of on every report run."""
 
