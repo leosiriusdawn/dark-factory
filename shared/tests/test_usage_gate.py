@@ -23,6 +23,7 @@ from _usage_gate_seam import (
     RecordingCostStore,
     SleepRecorder,
     TaskWatch,
+    capture_sighup,
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
@@ -34,12 +35,13 @@ from _usage_gate_test_helpers import SCOPE
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
 from shared.account_probe import ProbeVerdict, probe_verdict, run_probe
+from shared.account_state import is_legal_edge
 from shared.cli_invoke import AgentResult
 from shared.cli_result import parse_claude_cli_output
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
-from shared.testing import drive_to, snapshot_of
+from shared.testing import claim_probe, drive_to, snapshot_of
 from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
@@ -944,6 +946,19 @@ class TestProbeConfigDirLeakSweep:
 # ---------------------------------------------------------------------------
 
 
+async def _let_tasks_run() -> None:
+    """Yield to the event loop until every runnable task has reached its next wait."""
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _observe(gate: UsageGate, name: str, stderr: str) -> None:
+    """Lease account *name* alone and observe a failed turn whose stderr is *stderr*."""
+    lease = gate.try_lease(exclude=[other for other in gate.account_names if other != name])
+    assert lease is not None and lease.name == name
+    InvokeSlot(gate, lease).observe(AgentResult(success=False, output='', stderr=stderr))
+
+
 @pytest.mark.asyncio
 class TestWaitForOpen:
     """Used by :meth:`fused_memory.middleware.task_interceptor.TaskInterceptor._curator_worker`
@@ -952,64 +967,49 @@ class TestWaitForOpen:
     account becomes available; False on timeout."""
 
     async def test_returns_true_immediately_when_open(self):
-        """Fast path: not currently paused → returns True without sleeping."""
+        """Fast path: not currently paused → returns True without waiting."""
         gate = make_gate(['A'])
         # Default: account is not capped → gate is open.
         assert gate.is_paused is False
-        assert await gate.wait_for_open(timeout=0.5) is True
+        assert await gate.wait_for_open(timeout=0) is True
 
-    async def test_returns_true_after_account_uncaps_via_event(self):
-        """Cap → other coroutine clears cap and sets _open → wait_for_open
-        returns True."""
+    async def test_returns_true_after_account_uncaps(self):
+        """Every account capped: the call parks until one reopens, then returns True."""
         gate = make_gate(['A'])
-        reset = (datetime.now(UTC) + timedelta(hours=1)).replace(second=0, microsecond=0)
-        drive_to(gate, 'A', AccountPhase.CAPPED, resets_at=reset)
-        gate._open.clear()
+        drive_to(gate, 'A', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
         assert gate.is_paused is True
 
-        async def uncap_after_delay():
-            await asyncio.sleep(0.05)
-            drive_to(gate, 'A', AccountPhase.AVAILABLE)
-            gate._open.set()
+        waiter = asyncio.create_task(gate.wait_for_open())
+        await _let_tasks_run()
+        assert not waiter.done(), 'wait_for_open returned while every account was capped'
 
-        task = asyncio.create_task(uncap_after_delay())
-        try:
-            ok = await gate.wait_for_open(timeout=1.0)
-        finally:
-            await task
-        assert ok is True
+        drive_to(gate, 'A', AccountPhase.AVAILABLE)
+
+        assert await waiter is True
 
     async def test_returns_false_on_timeout_when_still_capped(self):
-        """All-capped + no reset → wait_for_open returns False after timeout."""
+        """All-capped with a reset still ahead → wait_for_open returns False at its timeout."""
         gate = make_gate(['A'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        # Push reset far into the future so _refresh_capped_accounts won't
-        # flip it during the wait.
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
-        gate._open.clear()
+        # A reset an hour out, so the call's own clock sweep does not reopen it.
+        drive_to(gate, 'A', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
 
-        ok = await gate.wait_for_open(timeout=0.05)
-        assert ok is False
+        assert await gate.wait_for_open(timeout=0) is False
 
     async def test_returns_true_when_reset_already_passed(self):
-        """If an account's ``resets_at`` is in the past at call time,
-        ``_refresh_capped_accounts`` flips it to probing and we open up."""
+        """If an account's reset has passed at call time, the call's own clock
+        sweep reopens it (PROBING) and returns True without waiting."""
         gate = make_gate(['A'])
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.CAPPED)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-        gate._open.clear()
+        _observe(gate, 'A', "You've hit your usage limit · resets in 0m")
+        assert gate.is_paused is True
 
-        ok = await gate.wait_for_open(timeout=0.5)
-        assert ok is True
-        assert acct.capped is False  # refreshed → uncapped (probing)
+        assert await gate.wait_for_open(timeout=0) is True
+        assert snapshot_of(gate, 'A').phase is AccountPhase.PROBING
 
     async def test_no_accounts_configured_is_treated_as_open(self):
         """No-account mode (e.g. tests) returns True immediately; the gate
         cannot be paused if it has no accounts."""
         gate = make_gate([])  # no accounts configured
-        assert await gate.wait_for_open(timeout=0.05) is True
+        assert await gate.wait_for_open(timeout=0) is True
 
 
 # ---------------------------------------------------------------------------
@@ -1030,13 +1030,11 @@ class TestSoonestResetsAt:
     def test_returns_earliest_resets_at_across_capped_accounts(self):
         """With two capped accounts, returns the minimum resets_at."""
         gate = make_gate(['A', 'B'])
-        earlier = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
-        later = datetime(2025, 1, 1, 14, 0, 0, tzinfo=UTC)
+        earlier = reset_ahead(timedelta(hours=1))
+        later = earlier + timedelta(hours=2)
 
-        drive_to(gate, 'A', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = later
-        drive_to(gate, 'B', AccountPhase.CAPPED)
-        gate._accounts[1].resets_at = earlier
+        drive_to(gate, 'A', AccountPhase.CAPPED, resets_at=later)
+        drive_to(gate, 'B', AccountPhase.CAPPED, resets_at=earlier)
 
         assert gate.soonest_resets_at == earlier
 
@@ -1044,16 +1042,17 @@ class TestSoonestResetsAt:
         """Non-capped accounts and capped accounts with resets_at=None are ignored;
         only capped accounts with a known resets_at contribute."""
         gate = make_gate(['A', 'B', 'C'])
-        known = datetime(2025, 6, 15, 8, 0, 0, tzinfo=UTC)
+        stale = reset_ahead(timedelta(hours=1))
+        known = stale + timedelta(hours=1)
 
+        # C: capped until `stale`, then reopened by the clock: not capped
+        drive_to(gate, 'C', AccountPhase.CAPPED, resets_at=stale)
+        drive_to(gate, 'C', AccountPhase.AVAILABLE)
         # A: capped, resets_at known
-        drive_to(gate, 'A', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = known
-        # B: capped, resets_at unknown (None)
+        drive_to(gate, 'A', AccountPhase.CAPPED, resets_at=known)
+        # B: capped, resets_at unknown (a banner with no reset)
         drive_to(gate, 'B', AccountPhase.CAPPED)
-        gate._accounts[1].resets_at = None
-        # C: not capped, has a resets_at (should be ignored)
-        gate._accounts[2].resets_at = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
+        assert snapshot_of(gate, 'B').resets_at is None
 
         assert gate.soonest_resets_at == known
 
@@ -1061,9 +1060,7 @@ class TestSoonestResetsAt:
         """If every capped account has resets_at=None the property returns None."""
         gate = make_gate(['A', 'B'])
         drive_to(gate, 'A', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = None
         drive_to(gate, 'B', AccountPhase.CAPPED)
-        gate._accounts[1].resets_at = None
 
         assert gate.soonest_resets_at is None
 
@@ -1071,12 +1068,8 @@ class TestSoonestResetsAt:
 # ---------------------------------------------------------------------------
 # step-01/02: AccountPhase scaffolding — explicit `phase` field on
 # AccountState, read through the capped/probing/probe_in_flight/auth_failed
-# views, plus the UsageGate `_shutting_down` guard field.  The views'
-# read-only contract is pinned in test_usage_gate_test_seam.py (task 9857).
-# AccountPhase / IllegalTransitionError are
-# imported *inside* each test (not at module scope) since they do not exist
-# yet on the base branch — this keeps the rest of the file collectible while
-# these specific tests fail red.
+# views.  The views' read-only contract is pinned in
+# test_usage_gate_test_seam.py (task 9857).
 # ---------------------------------------------------------------------------
 
 
@@ -1084,20 +1077,14 @@ class TestAccountPhaseScaffolding:
     """step-01: AccountPhase(StrEnum) + IllegalTransitionError; a fresh account is AVAILABLE."""
 
     def test_account_phase_importable_with_exact_members(self):
-        from shared.usage_gate import AccountPhase
-
         assert {m.name for m in AccountPhase} == {
             'AVAILABLE', 'PROBING', 'PROBE_IN_FLIGHT', 'CAPPED', 'AUTH_FAILED',
         }
 
     def test_illegal_transition_error_importable(self):
-        from shared.usage_gate import IllegalTransitionError
-
         assert issubclass(IllegalTransitionError, Exception)
 
     def test_fresh_account_defaults_to_available_phase(self):
-        from shared.usage_gate import AccountPhase
-
         acct = AccountState(name='acct-A', token='tok')
         assert acct.phase == AccountPhase.AVAILABLE
         assert acct.capped is False
@@ -1106,66 +1093,83 @@ class TestAccountPhaseScaffolding:
         assert acct.auth_failed is False
         assert acct.near_cap is False
 
-    def test_usage_gate_has_shutting_down_flag_defaulting_false(self):
-        gate = make_gate(['acct-A'])
-        assert gate._shutting_down is False
+    @pytest.mark.asyncio
+    async def test_a_fresh_gate_starts_a_resume_loop_on_a_cap(self, monkeypatch):
+        """The shutdown guard is not armed on a fresh gate: a cap starts its loop."""
+        recorder = SleepRecorder().install(monkeypatch)
+        watch = TaskWatch()
+        gate = make_gate(['acct-A'], wait_for_reset=True)
+        try:
+            drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            await recorder.wait_parked()
+
+            assert len(watch.live()) == 1
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
-# step-03/04: UsageGate._transition — sole-writer phase mutation + centralized
-# _open recompute (DD-5: gate._open.is_set() <=> any account in
-# {AVAILABLE, PROBING}). No legality checking yet (added step-05/06); every
-# edge exercised here is legal per the eventual _LEGAL_TRANSITIONS table so
-# these assertions keep holding once legality lands.
+# step-03/04: the phase edges, and the gate's open state recomputed from every
+# account on each one (DD-5: the gate serves a caller <=> some account is
+# AVAILABLE or PROBING). Every edge is taken through a public call and the open
+# state read publicly: is_paused while no claim is held, a parked before_invoke
+# while one is.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestTransitionCore:
-    """step-03: _transition phase-write + centralized _open recompute (DD-5)."""
+    """step-03: each public edge writes the phase and recomputes the open state (DD-5)."""
 
-    async def test_transition_to_capped_clears_open_and_near_cap(self):
+    async def test_a_cap_closes_the_gate_and_clears_near_cap(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.near_cap = True  # AVAILABLE -> CAPPED is a legal edge
+        _observe(gate, 'acct-A', "You're close to your usage limit. resets in 2h")
+        assert snapshot_of(gate, 'acct-A').near_cap is True
 
-        gate._transition(acct, AccountPhase.CAPPED)
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)  # AVAILABLE -> CAPPED
 
-        assert acct.phase == AccountPhase.CAPPED
-        assert acct.near_cap is False
-        assert gate._open.is_set() is False
+        snap = snapshot_of(gate, 'acct-A')
+        assert snap.phase == AccountPhase.CAPPED
+        assert snap.near_cap is False
+        assert gate.is_paused is True
 
-    async def test_transition_to_probing_opens_gate(self):
+    async def test_the_clock_reopening_a_cap_opens_the_gate(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        gate._open.clear()
+        resets_at = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=resets_at)
 
-        gate._transition(acct, AccountPhase.PROBING)  # CAPPED -> PROBING
+        assert gate.reopen_expired_caps(now=resets_at) is True  # CAPPED -> PROBING
 
-        assert acct.phase == AccountPhase.PROBING
-        assert gate._open.is_set() is True
+        assert snapshot_of(gate, 'acct-A').phase == AccountPhase.PROBING
+        assert gate.is_paused is False
 
-    async def test_transition_to_probe_in_flight_closes_gate(self):
+    async def test_a_probe_claim_closes_the_gate(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBING
 
-        gate._transition(acct, AccountPhase.PROBE_IN_FLIGHT)  # PROBING -> PROBE_IN_FLIGHT
+        claim_probe(gate, 'acct-A')  # PROBING -> PROBE_IN_FLIGHT
 
-        assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
-        assert gate._open.is_set() is False
+        assert snapshot_of(gate, 'acct-A').phase == AccountPhase.PROBE_IN_FLIGHT
+        waiter = asyncio.create_task(gate.before_invoke())
+        try:
+            await _let_tasks_run()
+            assert not waiter.done(), 'a caller got past the held probe claim'
+        finally:
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
 
-    async def test_transition_to_available_opens_gate(self):
+    async def test_a_served_claim_opens_the_gate(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.PROBE_IN_FLIGHT
-        gate._open.clear()
+        claim = claim_probe(gate, 'acct-A')
+        waiter = asyncio.create_task(gate.before_invoke())
+        await _let_tasks_run()
+        assert not waiter.done()
 
-        gate._transition(acct, AccountPhase.AVAILABLE)  # PROBE_IN_FLIGHT -> AVAILABLE
+        InvokeSlot(gate, claim).observe(AgentResult(success=True, output=''))  # -> AVAILABLE
 
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert gate._open.is_set() is True
+        assert snapshot_of(gate, 'acct-A').phase == AccountPhase.AVAILABLE
+        lease = await waiter
+        assert lease is not None and lease.name == 'acct-A'
 
     async def test_multi_account_open_stays_set_when_sibling_available(self):
         """Capping account A must not close the gate while B is still
@@ -1173,75 +1177,56 @@ class TestTransitionCore:
         just the one just mutated (unlike the old unconditional _open.clear()
         sprinkled across ~10 call sites)."""
         gate = make_gate(['acct-A', 'acct-B'], wait_for_reset=False, cost_store=None)
-        a, b = gate._accounts
 
-        gate._transition(a, AccountPhase.CAPPED)  # AVAILABLE -> CAPPED
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)  # AVAILABLE -> CAPPED
 
-        assert a.phase == AccountPhase.CAPPED
-        assert b.phase == AccountPhase.AVAILABLE
-        assert gate._open.is_set() is True
+        assert snapshot_of(gate, 'acct-A').phase == AccountPhase.CAPPED
+        assert snapshot_of(gate, 'acct-B').phase == AccountPhase.AVAILABLE
+        assert gate.is_paused is False
+        lease = await gate.before_invoke()
+        assert lease is not None and lease.name == 'acct-B'
 
 
 # ---------------------------------------------------------------------------
-# step-05/06: _transition legality — _LEGAL_TRANSITIONS table (PRD §7.3),
-# raise-before-mutate on illegal edges (B1), and the force=True escape hatch
-# reserved for _on_sighup_async's operator-driven hard reset.
+# step-05/06: transition legality — the edge table (PRD §7.3), pinned through
+# the public is_legal_edge; the gate's raise-before-mutate on an illegal edge
+# (B1); and the operator-driven SIGHUP hard reset, the one bypass.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestTransitionLegality:
-    """step-05: illegal edges raise IllegalTransitionError; state unchanged."""
+    """step-05: the edge table, the gate's guard on an illegal edge, and the SIGHUP bypass."""
 
-    async def test_illegal_edge_raises_and_state_unchanged(self):
-        """AUTH_FAILED -> PROBE_IN_FLIGHT is not in the legal-transitions table."""
+    @pytest.mark.parametrize(
+        ('old', 'new', 'legal'),
+        [
+            (AccountPhase.AUTH_FAILED, AccountPhase.PROBE_IN_FLIGHT, False),
+            (AccountPhase.CAPPED, AccountPhase.AVAILABLE, False),
+            (AccountPhase.CAPPED, AccountPhase.CAPPED, False),
+            # AVAILABLE may only go to CAPPED or AUTH_FAILED — PROBING is only
+            # reachable from CAPPED (post-reset) or PROBE_IN_FLIGHT (demotion).
+            (AccountPhase.AVAILABLE, AccountPhase.PROBING, False),
+            (AccountPhase.AVAILABLE, AccountPhase.CAPPED, True),
+            (AccountPhase.CAPPED, AccountPhase.PROBING, True),
+            (AccountPhase.PROBING, AccountPhase.PROBE_IN_FLIGHT, True),
+            (AccountPhase.PROBE_IN_FLIGHT, AccountPhase.AVAILABLE, True),
+        ],
+    )
+    async def test_the_edge_table(self, old, new, legal):
+        assert is_legal_edge(old, new) is legal
+
+    async def test_illegal_edge_raises_logs_and_leaves_state_unchanged(self, caplog):
+        """The gate's own guard: raise before mutating, and log the edge.
+
+        KEPT private reach (``gate._accounts``, ``gate._transition``): every
+        public call takes only legal edges, so no public call reaches this
+        guard. The table itself is pinned through is_legal_edge above.
+        """
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        drive_to(gate, acct.name, AccountPhase.AUTH_FAILED)
-        open_before = gate._open.is_set()
-
-        with pytest.raises(IllegalTransitionError):
-            gate._transition(acct, AccountPhase.PROBE_IN_FLIGHT)
-
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        assert gate._open.is_set() == open_before
-
-    async def test_capped_to_available_without_force_raises(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-
-        with pytest.raises(IllegalTransitionError):
-            gate._transition(acct, AccountPhase.AVAILABLE)
-
-        assert acct.phase == AccountPhase.CAPPED
-
-    async def test_capped_self_loop_raises(self):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-
-        with pytest.raises(IllegalTransitionError):
-            gate._transition(acct, AccountPhase.CAPPED)
-
-        assert acct.phase == AccountPhase.CAPPED
-
-    async def test_available_to_probing_raises(self):
-        """AVAILABLE may only go to CAPPED or AUTH_FAILED — PROBING is only
-        reachable from CAPPED (post-reset) or PROBE_IN_FLIGHT (demotion)."""
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        assert acct.phase == AccountPhase.AVAILABLE
-
-        with pytest.raises(IllegalTransitionError):
-            gate._transition(acct, AccountPhase.PROBING)
-
-        assert acct.phase == AccountPhase.AVAILABLE
-
-    async def test_illegal_edge_logs_error(self, caplog):
-        gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+        before = snapshot_of(gate, 'acct-A')
+        (acct,) = gate._accounts
 
         with (
             caplog.at_level(logging.ERROR, logger='shared.usage_gate'),
@@ -1249,40 +1234,43 @@ class TestTransitionLegality:
         ):
             gate._transition(acct, AccountPhase.AVAILABLE)
 
+        assert snapshot_of(gate, 'acct-A') == before
+        assert gate.is_paused is True
         assert any(
             'capped' in record.message.lower()
             and 'available' in record.message.lower()
-            and acct.name in record.message
+            and 'acct-A' in record.message
             for record in caplog.records
         ), (
             f'Expected a logger.error naming the illegal edge, '
             f'got: {[r.message for r in caplog.records]}'
         )
 
-    async def test_force_bypasses_legality_check(self):
+    async def test_sighup_hard_reset_bypasses_legality(self, monkeypatch):
+        """CAPPED -> AVAILABLE is no legal edge, but the operator's SIGHUP takes it."""
+        isolate_dotenv(monkeypatch)
+        sighup = capture_sighup(monkeypatch)
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
-        acct.phase = AccountPhase.CAPPED
-        gate._open.clear()
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
 
-        gate._transition(acct, AccountPhase.AVAILABLE, force=True)  # must not raise
+        await sighup(gate)  # must not raise
 
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert gate._open.is_set() is True
+        assert snapshot_of(gate, 'acct-A').phase == AccountPhase.AVAILABLE
+        assert gate.is_paused is False
 
     async def test_legal_edges_from_transition_core_still_do_not_raise(self):
         """Regression guard: the full legal chain from TestTransitionCore
-        (AVAILABLE -> CAPPED -> PROBING -> PROBE_IN_FLIGHT -> AVAILABLE)
-        must not raise now that legality is enforced."""
+        (AVAILABLE -> CAPPED -> PROBING -> PROBE_IN_FLIGHT -> AVAILABLE),
+        walked through public calls."""
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        acct = gate._accounts[0]
+        resets_at = reset_ahead(timedelta(hours=1))
 
-        gate._transition(acct, AccountPhase.CAPPED)
-        gate._transition(acct, AccountPhase.PROBING)
-        gate._transition(acct, AccountPhase.PROBE_IN_FLIGHT)
-        gate._transition(acct, AccountPhase.AVAILABLE)
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED, resets_at=resets_at)
+        gate.reopen_expired_caps(now=resets_at)
+        claim = claim_probe(gate, 'acct-A')
+        InvokeSlot(gate, claim).observe(AgentResult(success=True, output=''))
 
-        assert acct.phase == AccountPhase.AVAILABLE
+        assert snapshot_of(gate, 'acct-A').phase == AccountPhase.AVAILABLE
 
 
 # ---------------------------------------------------------------------------

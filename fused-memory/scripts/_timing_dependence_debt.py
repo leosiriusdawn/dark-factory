@@ -356,7 +356,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_usage_gate_reserve.py': 14,
     'shared/tests/test_async_sqlite_base.py': 12,
     'shared/tests/test_failover_integration.py': 11,
-    'shared/tests/test_usage_gate.py': 9,
+    'shared/tests/test_usage_gate.py': 3,
     'shared/tests/test_proc_group.py': 8,
     'shared/tests/test_testing_virtual_clock.py': 4,
     'shared/tests/test_usage_gate_park_visibility.py': 9,
