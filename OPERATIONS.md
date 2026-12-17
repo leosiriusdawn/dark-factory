@@ -2192,7 +2192,7 @@ Each project has its own queue, so for the fleet:
 
 ### A task waiting on a peer's park (`park_refused`, task 6328)
 
-Only the scored scan's top candidate earns skips and fairness parks. A task
+Only the scored scan's top candidate earns skips. A task
 below it that is refused its locks by a same-tier (or lower-tier) park earns
 nothing and waits as long as that park's owner does, which can be days when
 the owner itself waits on a holder. The scheduler reports that wait as
@@ -2239,10 +2239,9 @@ The automatic backstop is the starvation watchdog's `lock_refused` gate (knobs
 task, but only while an auto-pin slot (`starvation_watchdog.auto_pin_max_concurrent`)
 is free.
 
-While the `fairness.skip_threshold` TRIAL block in
-`dark-factory-orchestrator.yaml` is in force (review: gate task 10128),
-skip-earned fairness parks are effectively off, but `reserve_now` still
-installs tier-ranked parks, and those can produce this event.
+No skip earns a park (task 12326, Leo's ruling on gate task 10128): tier-ranked
+parks now come only from `reserve_now`, including a main-health fix's
+`reserve_now` pin, and those can produce this event.
 
 ### Merging: the submit → poll protocol
 
@@ -4761,8 +4760,7 @@ keys under `verify_env:` with no census entries and no noise.
 model fields — `cpu_governance.enabled` is an `OrchestratorConfig` field,
 while its siblings `cpu_governance.weights` / `agent_admit` /
 `DF_AGENT_CPU_GOVERN` / `fleet_load_detector` are read verbatim by
-`scripts/cpu-governed-exec.sh` and friends. Same for
-`fairness.skip_threshold` (model) vs `fairness.scheduler_v2` (reify).
+`scripts/cpu-governed-exec.sh` and friends.
 
 Its top-level `warm_lane_pool:` is the cautionary case: the census hints at
 `git.warm_lane_pool`, but that field is a **`bool`** and reify already sets

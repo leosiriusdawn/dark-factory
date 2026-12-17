@@ -496,24 +496,6 @@ review:
   # d2 fleet-wide: Leo 2026-10-31 (task 7972), first adopted for dark_factory by commit 6bd91df23d.
   reviewer_briefing: "d2"
 
-# Scheduler fairness — anti-starvation for broad-footprint tasks.
-#
-# Parks are coupled to the owner's live state: they evaporate the moment the
-# owner completes, is cancelled, or has its dependencies un-satisfied — no
-# wall-clock lease needed.  Eager parks cover the full module set at once
-# (cross-tier preemption + owner-state GC sweep are always active).
-#
-# Per-tier skip_threshold: tiers below the threshold park quickly; thresholds
-# >= 1000 effectively disable parking for that tier and auto-enable
-# rate-limited task_skipped emission.
-fairness:
-  skip_threshold:
-    critical: 0
-    high: 1
-    medium: 2
-    low: 4
-    polish: 9999
-
 # Unknown-config-key census escape hatch (task 2989).
 #
 # Pydantic's extra='ignore' DISCARDS unknown keys before validation, so a
@@ -556,7 +538,7 @@ config_key_census:
 # Files exactly ONE INFO-level escalation for a dispatch-eligible pending task
 # (all deps satisfied, no live claimant) when EITHER gate fires (OR, not AND):
 #   - dual gate — skipped as the TOP-scored candidate past BOTH:
-#       - skip_threshold: consecutive top-skips (reuses the fairness _skip_count)
+#       - skip_threshold: consecutive top-skips (the scheduler's top-skip count)
 #       - idle_secs: continuous wall-clock eligibility in seconds
 #   - idle-only backstop — idle_only_secs of continuous eligibility ALONE,
 #     regardless of skip_count (see idle_only_secs below).

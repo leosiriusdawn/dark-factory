@@ -178,9 +178,6 @@ def _rig(
         ),
         psi_admission=psi if psi is not None else PsiAdmissionConfig(),
     )
-    # Fairness parks would turn a top-skipped task into a parked one; these
-    # scenes exercise the count gates, so parks stay out of the way.
-    config.fairness.skip_threshold = 9999
     wall = wall if wall is not None else [T0]
     mono = [0.0]
     read_lag = [0.0]

@@ -125,7 +125,6 @@ def _rig(
         psi_admission=PsiAdmissionConfig(enabled=False),
         starvation_watchdog=StarvationWatchdogConfig(enabled=False),
     )
-    config.fairness.skip_threshold = 9999
     wall = wall if wall is not None else [T0]
     mono = [0.0]
     session = _RecordingSession()

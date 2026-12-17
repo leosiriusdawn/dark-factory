@@ -178,9 +178,6 @@ class TestConstructorInjectedHooksFire:
                 enabled=True, skip_threshold=3, idle_secs=100.0,
             ),
         )
-        # Keep fairness parks from installing before the watchdog threshold
-        # (mirrors the isolation trick in TestStarvationWatchdog).
-        config.fairness.skip_threshold = 9999
         scheduler = Scheduler(
             config,
             wall_time_source=lambda: wall[0],

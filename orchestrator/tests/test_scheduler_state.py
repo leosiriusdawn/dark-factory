@@ -744,26 +744,26 @@ class TestGetStateSnapshotPopulated:
         Setup:
         - T1 (medium): boost_tier='high' override → effective priority 'high'
         - T2 (medium): pinned=True → pin_queue entry with order 1
-        - T3 (critical): pre-hold T3's modules → accumulates skip then park
+        - T3 (critical): reserve_now=True, modules pre-held → parks its
+          modules through reserve_now and accumulates a skip
 
         Tick 1: T2 dispatches (pinned, bypasses scored loop).
         Tick 2: T3 is top scored (critical > high), can't acquire (modules
                 pre-held by 'holder').  T1 (high) dispatches instead.
-                T3 skip counter bumped; skip_threshold(critical)=0 so parks
-                installed after 1 skip.
+                T3 skip counter bumped.  No skip installs a park (task
+                12326), so T3's park comes from its reserve_now override.
 
         Assertions mirror the step-13 spec exactly.
         """
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        config.fairness.skip_threshold = {
-            'critical': 0, 'high': 1, 'medium': 2, 'low': 4, 'polish': 9999,
-        }
         store = OverrideStore(tmp_path / 'o.db')
 
         # T1 gets a boost override (medium → high).
         store.set_override('/proj', 'T1', boost_tier='high')
         # T2 gets pinned (auto-assigns pin_order=1).
         store.set_override('/proj', 'T2', pinned=True)
+        # T3 is armed to park its modules (reserve_now).
+        store.set_override('/proj', 'T3', reserve_now=True)
 
         event_store = _RecordingEventStore()
         scheduler = schedulers.own(Scheduler(
@@ -793,7 +793,8 @@ class TestGetStateSnapshotPopulated:
         # Tick 1: T2 dispatches (pinned — bypasses the scored candidate loop).
         await scheduler.acquire_next()
 
-        # Tick 2: T3 is top scored (critical), modules pre-held → skip+park.
+        # Tick 2: T3 is top scored (critical), modules pre-held → skip (and
+        #          its reserve_now park).
         #          T1 (high boosted) acquires its free modules.
         await scheduler.acquire_next()
 
