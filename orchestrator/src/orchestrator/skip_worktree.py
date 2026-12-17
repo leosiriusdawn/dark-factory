@@ -6,8 +6,12 @@ wrote a per-lane port into a lane's ``.mcp.json`` and flagged the file with
 landed in a commit.  From 12230 on, the committed ``.mcp.json`` templates the
 port on ``REIFY_DEBUG_PORT`` and the script sets no flag, lifting any flag an
 older run left; so once 12230 is on reify main, the flags this module meets
-are legacy ones.  The module can retire once no lane carries a flag (census:
-``git -C <lane> ls-files -v .mcp.json``).
+are legacy ones.  The module is not reify-specific, though: it lifts EVERY
+flagged regular file, in every orchestrated project's lanes.  It can retire
+only once 12230 is on reify main and no lane of any orchestrated project
+carries a flag on any path (census, per lane:
+``git -C <lane> ls-files -v | grep '^[Ss] '``); follow-up
+tkt_0RY7P6RP9V8EFHRZCSB5BRDV5T holds that condition.
 
 While a flagged file is present, git refuses every checkout, reset, rebase and
 merge whose target changes that file's committed content ("Entry '.mcp.json'

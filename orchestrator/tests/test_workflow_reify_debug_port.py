@@ -57,10 +57,13 @@ async def _workflow(tmp_path: Path, **overrides) -> TaskWorkflow:
     return workflow
 
 
-def _agent_env(workflow: TaskWorkflow, role: AgentRole, *, lane_port: int | None = None) -> dict[str, str]:
-    """The env *role*'s session gets, with the lane's port set to *lane_port*.
+def _env_with_lane_port(
+    workflow: TaskWorkflow, role: AgentRole, lane_port: int | None = None,
+) -> dict[str, str]:
+    """Set *workflow*'s lane port to *lane_port* (unless None), then return *role*'s env.
 
-    The one place this file touches the workflow's internals.
+    The one place this file touches the workflow's internals: TaskWorkflow has
+    no public name for either the lane port or a role's session env.
     """
     if lane_port is not None:
         workflow._reify_debug_port = lane_port
@@ -74,7 +77,7 @@ class TestLaneDebugPortExport:
     async def test_every_role_receives_the_lane_port(self, tmp_path, role: AgentRole):
         workflow = await _workflow(tmp_path)
 
-        env = _agent_env(workflow, role, lane_port=_LANE_PORT)
+        env = _env_with_lane_port(workflow, role, _LANE_PORT)
 
         assert env.get('REIFY_DEBUG_PORT') == str(_LANE_PORT)
 
@@ -85,7 +88,7 @@ class TestLaneDebugPortExport:
         # to an unset variable.
         workflow = await _workflow(tmp_path)
 
-        env = _agent_env(workflow, role)
+        env = _env_with_lane_port(workflow, role)
 
         assert 'REIFY_DEBUG_PORT' not in env
 
@@ -93,6 +96,6 @@ class TestLaneDebugPortExport:
     async def test_lane_port_outranks_env_overrides(self, tmp_path):
         workflow = await _workflow(tmp_path, env_overrides={'REIFY_DEBUG_PORT': '1'})
 
-        env = _agent_env(workflow, IMPLEMENTER, lane_port=_LANE_PORT)
+        env = _env_with_lane_port(workflow, IMPLEMENTER, _LANE_PORT)
 
         assert env.get('REIFY_DEBUG_PORT') == str(_LANE_PORT)
