@@ -948,6 +948,7 @@ class _BriefingLike(Protocol):
         wip_notice: list[dict] | None = ...,
         *, rulings: Sequence[Ruling] = ...,
         scope_drift: ScopeDriftReport | None = ...,
+        hint_queries: Sequence[str] = ...,
     ) -> str: ...
     async def build_amender_prompt(
         self, plan: dict,
@@ -963,6 +964,7 @@ class _BriefingLike(Protocol):
         *, attempt_context: VerifyAttemptContext | None = ...,
         rulings: Sequence[Ruling] = ...,
         scope_drift: ScopeDriftReport | None = ...,
+        hint_queries: Sequence[str] = ...,
     ) -> str: ...
     async def build_reviewer_prompt(
         self, reviewer_type: str, diff: str, context: str | None = ...,
