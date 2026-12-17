@@ -24,6 +24,9 @@ Two builders are not boundary rows.  :func:`build_squashed_landing` is a
 residual the producer accepts: a multi-commit branch squash-merged onto main.
 :func:`build_reseeded_ancestor_tip` is a false positive it must refuse: a
 reseeded tip that one later, unrelated main commit matches by subject alone.
+:func:`build_early_start_branch` builds a branch on an early-start base with
+the production base builder and a real stack-base record: the base brings
+other tasks' commits in, and they are not this task's work (task 14387).
 
 Each builder also has a run-shared scene template (``*_SCENE``): a fresh
 repository with the ``chore: initial commit`` README commit, then the builder.
@@ -46,6 +49,9 @@ from pathlib import Path
 
 from _git_fixtures import GitScene, RepoSeed, copy_scene
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+
+from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger
+from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 TASK_ID = '4647'
 BRANCH = f'task/{TASK_ID}'
@@ -132,6 +138,18 @@ class LandingRepo:
         )
         return proc.returncode, proc.stdout.strip()
 
+    async def run(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        """The ``GitRunner`` handed to production code that takes one.
+
+        *cmd* runs at this repository's root under its ceiling environment,
+        whatever *cwd* the caller names: every caller here names that root.
+        """
+        proc = subprocess.run(
+            cmd, cwd=str(self.root), capture_output=True,
+            env=self.env, text=True, check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
     def write(self, rel: str, content: str) -> None:
         target = self.root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -174,6 +192,8 @@ class Scenario:
     #: The paths the task's work touched, for B1's same-path churn.
     work_paths: tuple[str, ...] = (WORK_PATH, OTHER_PATH)
     metadata: dict[str, object] = field(default_factory=dict)
+    #: The base the stack-base ledger records under the branch, when it has one.
+    stack_base: str | None = None
 
     def refresh(self) -> None:
         self.branch_tip_sha = self.repo.sha(self.branch)
@@ -438,6 +458,109 @@ def build_landing_then_main_merged_back(repo: LandingRepo, *, branch: str = BRAN
     assert repo.git('cherry', 'main', sc.branch_tip_sha) == ''
     assert repo.git_rc('merge-base', '--is-ancestor', sc.branch_tip_sha, 'main')[0] != 0
     return sc
+
+
+#: The queued tasks whose tips an early-start base merges, in merge order.
+EARLY_START_QUEUED_TASKS = ('9846', '14098')
+
+
+def _replay_onto_main(repo: LandingRepo, commits: list[str], *, subject: str | None = None) -> str:
+    """Cherry-pick *commits* onto main, one replay each, and return main's new tip.
+
+    With *subject*, each replay is re-worded to it, which strips any citation
+    without perturbing its patch-id.
+    """
+    repo.git('checkout', '-b', '_replay', 'main')
+    for sha in commits:
+        repo.git('cherry-pick', sha)
+        if subject is not None:
+            repo.git('commit', '--amend', '-m', subject)
+    repo.git('checkout', 'main')
+    repo.git('merge', '--ff-only', '_replay')
+    repo.git('branch', '-D', '_replay')
+    return repo.sha('main')
+
+
+async def build_early_start_branch(
+    repo: LandingRepo, *, landed_tasks: tuple[str, ...] = EARLY_START_QUEUED_TASKS,
+    branch: str = BRANCH,
+) -> Scenario:
+    """A branch created on an early-start base, holding no commit of its own (the 13343 shape).
+
+    Each queued task's branch carries two commits that cite that task.  The
+    real ``build_base`` merges their tips onto main, the branch is created at
+    the base, and the stack-base ledger records the base under the branch.
+    Each task in *landed_tasks* then lands BY REBASE, so its commits reach
+    main under new shas and the base's merges never do.  The metadata's
+    ``branch_base_sha`` is main before all of this, as an earlier
+    incarnation's workflow stamped it.
+    """
+    stale = repo.sha('main')
+    commits: dict[str, list[str]] = {}
+    for task in EARLY_START_QUEUED_TASKS:
+        repo.git('checkout', '-b', f'task/{task}', 'main')
+        commits[task] = [
+            repo.commit(f'feat({task}): add the queued module', {f'pkg/queued_{task}.py': numbered_lines(f'q{task}', 20)}),
+            repo.commit(f'test({task}): cover the queued module', {f'tests/test_queued_{task}.py': numbered_lines(f't{task}', 15)}),
+        ]
+        repo.git('checkout', 'main')
+
+    built = await build_base(
+        repo.run, repo.root, main='main',
+        tips=[
+            BaseTip(BaseEdge(task, commits[task][-1], EdgeKind.LOCK), first_enqueued_at=float(i))
+            for i, task in enumerate(EARLY_START_QUEUED_TASKS)
+        ],
+    )
+    assert isinstance(built, BuiltBase), built
+    repo.git('branch', branch, built.commit)
+    await StackBaseLedger(repo.root, repo.run).record(branch, built.commit)
+
+    for task in landed_tasks:
+        repo.commit(f'chore: unrelated main advance before task {task} lands', {f'notes/{task}.md': numbered_lines(f'n{task}', 5)})
+        _replay_onto_main(repo, commits[task])
+
+    sc = Scenario(
+        repo=repo, branch=branch, branch_base_sha=stale, landed_sha=None,
+        metadata={'branch_base_sha': stale}, stack_base=built.commit,
+    )
+    sc.refresh()
+    assert sc.branch_tip_sha == built.commit != stale
+    assert repo.git_rc('merge-base', '--is-ancestor', sc.branch_tip_sha, 'main')[0] != 0
+    if set(landed_tasks) == set(EARLY_START_QUEUED_TASKS):
+        cherry = repo.git('cherry', 'main', sc.branch_tip_sha).splitlines()
+        assert cherry and all(line.startswith('-') for line in cherry), cherry
+    return sc
+
+
+def add_own_commit_landed_by_rebase(sc: Scenario) -> str:
+    """Commit the task's own work on the branch, then land it on main BY REBASE.
+
+    Main advances first, so the replay gets a new sha, and the replay is
+    re-worded uncited, so only its patch-id can attribute it.  Returns the
+    replay, which is also ``sc.landed_sha``.
+    """
+    repo = sc.repo
+    repo.git('checkout', sc.branch)
+    own = repo.commit(f'feat({TASK_ID}): add the feature module', {WORK_PATH: numbered_lines('feature', 40)})
+    repo.git('checkout', 'main')
+    repo.commit('chore: unrelated main advance before the task lands', {'CHANGELOG.md': numbered_lines('log', 5)})
+    sc.landed_sha = _replay_onto_main(repo, [own], subject='chore: unattributed replay')
+    sc.refresh()
+    return sc.landed_sha
+
+
+def merge_main_into_branch(sc: Scenario, *, at: str = 'main') -> None:
+    """Merge main, as it stood *at*, into the branch with ``--no-ff``: the tip is a merge off main.
+
+    Merging main's current tip makes every main commit the branch's too, so
+    ``git cherry`` has nothing left on main to match the branch's commits to.
+    """
+    repo = sc.repo
+    repo.git('checkout', sc.branch)
+    repo.git('merge', '--no-ff', at, '-m', f'Merge main into {sc.branch}')
+    repo.git('checkout', 'main')
+    sc.refresh()
 
 
 def advance_main_touching_same_paths(

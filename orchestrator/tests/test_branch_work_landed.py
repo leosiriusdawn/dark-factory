@@ -54,6 +54,7 @@ from _landing_git_scenarios import (
 from _landing_git_scenarios import LandingRepo as _Repo
 from _orch_helpers import NonIsolatedGitRepoError
 
+from orchestrator.branch_stack import StackBaseLedger
 from orchestrator.config import GitConfig, RecoveryEmissionConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import landing_evidence, patch_content_contained
@@ -1496,6 +1497,32 @@ class TestGitErrorIsNeverNotLanded:
         )
         assert verdict.reason is LandingReason.git_error
         assert verdict.probe['git_error_stage'] == 'no_op_baseline'
+
+
+@pytest.mark.asyncio
+class TestStackBaseRecordScopesContainment:
+    """The containment arm judges the commits above the branch's recorded stack base (task 14387)."""
+
+    async def test_an_unreadable_stack_base_record_is_a_git_error_not_a_landing(
+        self, git_ops: GitOps, copy_landing: CopyLanding,
+    ) -> None:
+        """A failed read may hide a base, so the branch's own commits are unknown.
+
+        The branch did land, and the verdict still must not accept it: with
+        the base unknown, foreign commits could pass for the task's work.
+        """
+        sc = copy_landing(MERGED_LANDING_SCENE)
+        repo = sc.repo
+        blob = repo.git('hash-object', '-w', 'README.md')
+        repo.git('update-ref', StackBaseLedger(repo.root, repo.run).ref_for(sc.branch), blob)
+
+        verdict = await _landed_under_default_pattern(
+            git_ops, TASK_ID, sc.branch,
+            branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
+        )
+
+        assert verdict.reason is LandingReason.git_error, verdict.probe
+        assert verdict.probe['git_error_stage'] == 'stack_base_read'
 
 
 @pytest.mark.asyncio
