@@ -7806,12 +7806,13 @@ def _make_ssh_seam(rc_by_probe=None, *, default=None):
     return recording
 
 
-def _make_real_remote_pool(ssh_run):
+def _make_real_remote_pool(ssh_run, *, project_roots=None):
     """Pool of (local stand-in, REAL RemoteRunner) driven by *ssh_run*.
 
     A real RemoteRunner — not a fake with an env_probe_run attribute — because
     the defect this class pins lives in the adapter RemoteRunner.env_probe_run
     returns, between ``self._run`` and capture_env_fingerprint.
+    *project_roots* is forwarded to the RemoteRunner.
     """
     from orchestrator.verify_runner import VerifyRunnerPool
 
@@ -7824,8 +7825,91 @@ def _make_real_remote_pool(ssh_run):
         git_remote='origin',
         cwd='/repo',
         run=ssh_run,
+        project_roots=project_roots,
     )
     return VerifyRunnerPool([local_fake, remote]), remote
+
+
+_SCP_LOCAL_ROOT = '/home/leo/src/scp'
+_SCP_REMOTE_ROOT = '/home/verify/src/scp'
+_UV_PYTHON_SCRIPT = (
+    'cd "$1" && py=$(uv python find --directory "$1") && '
+    '"$py" -c \'import sys, sqlite3; '
+    'print(sys.executable, sys.version.split()[0], sqlite3.sqlite_version)\''
+)
+_UV_PYTHON_SPECS = [
+    ('uv-python', ['sh', '-c', _UV_PYTHON_SCRIPT, 'sh', _SCP_LOCAL_ROOT]),
+]
+_UV_PYTHON_TAIL = '/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu/bin/python3.11 3.11.15 3.50.4'
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorCheckEnvAcrossHomes:
+    """A remote verify host running as another user (verify-trial's `verify`).
+
+    The probe names the LOCAL project root as its own argv element, and its
+    output embeds each host's $HOME.  Through a REAL RemoteRunner, the remote
+    must be asked about ITS checkout, and the same interpreter under
+    /home/leo and /home/verify must compare equal, while a missing or
+    genuinely different interpreter still diverges.
+    """
+
+    def _check(self, monkeypatch, remote_reply):
+        from orchestrator.env_probe_seam import ProjectRoots
+        from orchestrator.verify_runner import DriftDetector
+
+        monkeypatch.setenv('HOME', '/home/leo')
+        local_argv = _UV_PYTHON_SPECS[0][1]
+        rebased_argv = [*local_argv[:-1], _SCP_REMOTE_ROOT]
+        ssh_run = _make_ssh_seam({
+            _ENV_PROBE_OPEN: (0, '/home/verify', ''),
+            shlex.join(rebased_argv): remote_reply,
+            shlex.join(local_argv): (2, '', 'error: directory not found'),
+        })
+        pool, _ = _make_real_remote_pool(
+            ssh_run, project_roots=ProjectRoots(_SCP_LOCAL_ROOT, _SCP_REMOTE_ROOT),
+        )
+        queue = _FakeEscQueue()
+        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=queue)
+        local_run = _make_probe_run({' '.join(local_argv): f'/home/leo{_UV_PYTHON_TAIL}\n'})
+        return detector.check_env(_UV_PYTHON_SPECS, local_run=local_run), queue
+
+    async def test_the_same_interpreter_under_two_homes_agrees(self, monkeypatch):
+        from orchestrator.verify_runner import DriftVerdict
+
+        pending, queue = self._check(
+            monkeypatch, (0, f'/home/verify{_UV_PYTHON_TAIL}\n', ''),
+        )
+        result = await pending
+
+        assert result.verdict == DriftVerdict.AGREE, result
+        assert result.local_probes['uv-python'] == f'~{_UV_PYTHON_TAIL}'
+        assert result.remote_probes['uv-python'] == f'~{_UV_PYTHON_TAIL}'
+        assert queue.submitted == []
+
+    @pytest.mark.parametrize('rc', [2, 127])
+    async def test_an_interpreter_missing_on_the_remote_still_diverges(self, monkeypatch, rc):
+        from orchestrator.verify_runner import DriftVerdict
+
+        pending, _ = self._check(monkeypatch, (rc, '', 'uv: no python found'))
+        result = await pending
+
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.remote_probes['uv-python'] == f'<unavailable rc={rc}>'
+        assert result.local_probes['uv-python'] == f'~{_UV_PYTHON_TAIL}'
+
+    async def test_a_different_interpreter_build_still_diverges(self, monkeypatch):
+        from orchestrator.verify_runner import DriftVerdict
+
+        other = (
+            '/home/verify/.local/share/uv/python/cpython-3.11.14-linux-x86_64-gnu/'
+            'bin/python3.11 3.11.14 3.50.4'
+        )
+        pending, _ = self._check(monkeypatch, (0, other + '\n', ''))
+        result = await pending
+
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.remote_probes['uv-python'] == '~' + other.removeprefix('/home/verify')
 
 
 @pytest.mark.asyncio
