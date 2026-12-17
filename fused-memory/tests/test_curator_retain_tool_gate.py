@@ -3,23 +3,24 @@
 ``delete_memory`` and ``consolidate_memories`` ask the service's
 ``refuse_if_curator_retained`` before any gate that can mutate task metadata
 and before anything is written, so a refused call leaves the corpus and the
-task store as it found them.
+task store as it found them. ``consolidate_memories`` reports each retained
+supersede as a ``blocked[]`` entry beside its other blockers.
 
 Harness per ``tests/test_delete_memory_citation_guard.py``:
-``create_mcp_server`` + ``_tool_manager.call_tool`` + ``_parse_result``
-unwrapping FastMCP ``TextContent``. Every awaited service child is declared
-explicitly (``tests/test_check_bare_magicmock_config.py``).
+``create_mcp_server`` + ``_tool_manager.call_tool``, read through
+``_fastmcp_tool_result.tool_result_dict``. Every awaited service child is
+declared explicitly (``tests/test_check_bare_magicmock_config.py``).
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from _citation_gate_harness import make_delete_service, make_task_interceptor, task_record
+from _fastmcp_tool_result import tool_result_dict
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.curator_retain import CuratorRetainedError
@@ -45,14 +46,6 @@ CONTENT = 'Consolidation folds a duplicate cluster into one canonical claim.'
 RUN_ID = 'run-4521'
 
 
-def _parse_result(result):
-    """Parse a FastMCP call_tool result (list of TextContent) into a dict."""
-    if isinstance(result, list):
-        content = result[0].text if hasattr(result[0], 'text') else str(result[0])
-        return json.loads(content)
-    return result
-
-
 def _preflight(retained: Sequence[str]) -> AsyncMock:
     """``refuse_if_curator_retained``: raises naming the *retained* ids it is asked about."""
 
@@ -65,7 +58,7 @@ def _preflight(retained: Sequence[str]) -> AsyncMock:
 
 
 async def _call(server, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    return _parse_result(await server._tool_manager.call_tool(tool, args))
+    return tool_result_dict(await server._tool_manager.call_tool(tool, args))
 
 
 def _delete_server(svc, interceptor=None):
@@ -219,8 +212,10 @@ class TestConsolidateMemoriesRefusesARetainedSupersede:
 
         result = await _call_consolidate(svc, interceptor)
 
-        assert result['error_type'] == 'CuratorRetainedError'
-        assert RETAINED in result['error']
+        assert result['error_type'] == 'ConsolidationCitationGateRejected'
+        assert [(b['memory_id'], b['error_type'], b['curator_retain']) for b in result['blocked']] == [
+            (RETAINED, 'CuratorRetainedError', True),
+        ]
         svc.add_memory.assert_not_awaited()
         svc.delete_memory.assert_not_awaited()
         svc.update_memory.assert_not_awaited()
@@ -228,6 +223,23 @@ class TestConsolidateMemoriesRefusesARetainedSupersede:
         svc.refuse_if_curator_retained.assert_awaited_once_with(
             [PLAIN, RETAINED], project_id=PROJECT_ID,
         )
+
+    @pytest.mark.asyncio
+    async def test_every_blocker_arrives_in_one_refusal(self):
+        svc = _consolidate_service([RETAINED])
+        interceptor = make_task_interceptor([])
+        interceptor.get_tasks = AsyncMock(side_effect=RuntimeError('task db down'))
+
+        result = await _call_consolidate(svc, interceptor)
+
+        assert result['error_type'] == 'ConsolidationCitationGateRejected'
+        assert [(b['memory_id'], b['error_type']) for b in result['blocked']] == [
+            (PLAIN, 'CitationScanFailed'),
+            (RETAINED, 'CuratorRetainedError'),
+            (RETAINED, 'CitationScanFailed'),
+        ]
+        svc.add_memory.assert_not_awaited()
+        svc.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_retain_only_call_is_not_refused_for_the_marker(self):
