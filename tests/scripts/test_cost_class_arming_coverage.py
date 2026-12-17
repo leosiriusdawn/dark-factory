@@ -2,8 +2,9 @@
 
 The test roots are DISCOVERED, and "armed" is read, by
 ``tests/scripts/root_conftest_arming.py``, so a new member cannot silently opt
-out. Each marker registration is a pointer to
-``df_pytest_cost_class.py``, where the definition lives once.
+out; that helper's own tests are in ``test_root_conftest_arming.py``. Each
+marker registration is a pointer to ``df_pytest_cost_class.py``, where the
+definition lives once.
 """
 
 from __future__ import annotations
@@ -12,12 +13,11 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from root_conftest_arming import arming_defects, conftests_of_every_test_root
+from root_conftest_arming import REPO_ROOT, arming_defects, conftests_of_every_test_root
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_cost_class import COST_CLASS_MARKERS
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _ARMING = 'arm_cost_class_enforcement'
@@ -25,36 +25,9 @@ _PLUGIN_MODULE = 'df_pytest_cost_class'
 _DEFINITION_POINTER = f'{_PLUGIN_MODULE}.py'
 
 
-def test_the_test_root_discovery_is_not_vacuous() -> None:
-    roots = {path.relative_to(REPO_ROOT).as_posix() for path in conftests_of_every_test_root()}
-    assert {'conftest.py', 'orchestrator/tests/conftest.py', 'scripts/tests/conftest.py'} <= roots
-    assert len(roots) >= 10
-
-
 @pytest.mark.parametrize('conftest', conftests_of_every_test_root(), ids=lambda path: path.relative_to(REPO_ROOT).as_posix())
 def test_every_test_root_arms_cost_class_enforcement(conftest: Path) -> None:
     assert arming_defects(conftest.read_text(encoding='utf-8'), module=_PLUGIN_MODULE, function=_ARMING) == []
-
-
-def test_a_mention_in_a_comment_does_not_count_as_arming() -> None:
-    source = (
-        f'# from {_PLUGIN_MODULE} import {_ARMING}\n'
-        'def pytest_configure(config):\n'
-        f'    pass  # {_ARMING}(config)\n'
-    )
-    assert arming_defects(source, module=_PLUGIN_MODULE, function=_ARMING) == [
-        f'does not import {_ARMING} from {_PLUGIN_MODULE}',
-        f'pytest_configure does not call {_ARMING}(config)',
-    ]
-
-
-def test_a_correctly_armed_conftest_has_no_defects() -> None:
-    source = (
-        f'from {_PLUGIN_MODULE} import {_ARMING}\n\n\n'
-        'def pytest_configure(config):\n'
-        f'    {_ARMING}(config)\n'
-    )
-    assert arming_defects(source, module=_PLUGIN_MODULE, function=_ARMING) == []
 
 
 def _toml_list(path: Path, *keys: str) -> list[str]:

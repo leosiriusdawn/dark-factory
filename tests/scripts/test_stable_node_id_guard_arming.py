@@ -3,7 +3,8 @@
 A test root that does not arm ``df_pytest_stable_ids`` lets an address-bearing
 parametrize id through, and that id aborts every xdist session of its suite.
 The test roots are discovered, and "armed" is read, by
-``tests/scripts/root_conftest_arming.py``, as for the cost-class plugin.
+``tests/scripts/root_conftest_arming.py``, as for the cost-class plugin; that
+helper's own tests are in ``test_root_conftest_arming.py``.
 """
 
 from __future__ import annotations
@@ -18,12 +19,6 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium, pytest.mark.time
 
 _PLUGIN_MODULE = 'df_pytest_stable_ids'
 _ARMING = 'arm_stable_node_id_guard'
-
-
-def test_the_test_root_discovery_is_not_vacuous() -> None:
-    roots = {path.relative_to(REPO_ROOT).as_posix() for path in conftests_of_every_test_root()}
-    assert {'conftest.py', 'orchestrator/tests/conftest.py', 'scripts/tests/conftest.py'} <= roots
-    assert len(roots) >= 10
 
 
 @pytest.mark.parametrize(
