@@ -253,6 +253,7 @@ def test_a_pool_whose_every_account_is_capped_defers(
 
     assert isinstance(exc, session_runner.NoHeadroom), exc
     assert 'all 2 pool accounts capped' in str(exc)
+    assert exc.clears_at is None, 'the pool named no instant this lifts at'
 
 
 def test_a_partly_auth_failed_pool_defers_without_claiming_every_account_is_capped(
@@ -267,6 +268,7 @@ def test_a_partly_auth_failed_pool_defers_without_claiming_every_account_is_capp
     assert 'will not clear' in message, (
         f'the auth-failed account must not be promised back at the reset; got {message!r}'
     )
+    assert exc.clears_at is None, 'the pool named no instant this lifts at'
 
 
 def test_a_model_scope_exhausted_everywhere_defers_until_the_scope_resets(
@@ -441,6 +443,9 @@ def test_a_reserve_refused_call_defers_naming_the_reserve_and_its_release(
     assert RESERVE_ACCOUNT in message, message
     assert RELEASE_AT.isoformat() in message, message
     assert 'pool accounts capped' not in message, message
+    assert excinfo.value.clears_at == RELEASE_AT, (
+        'the release must cross the boundary typed, never only as prose'
+    )
     assert fake_claude_cli.calls() == []
 
 
