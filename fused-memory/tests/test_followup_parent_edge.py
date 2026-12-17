@@ -18,6 +18,7 @@ from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.pure_gate_provenance import is_pure_gate_shape
 from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
@@ -327,8 +328,8 @@ async def test_a_planned_followup_of_a_done_parent_is_born_with_no_dependencies(
 
 
 def _memory_curation_followup(parent: object) -> dict[str, Any]:
-    """The curator-sitting filing orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE prescribes."""
-    return _followup(parent, files=[], execution_class='decision', **{HUMAN_CURATOR_GATE_KEY: True})
+    """The curator-sitting filing orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE renders."""
+    return _followup(parent, files=[], **CURATION_GATE_METADATA)
 
 
 _CURATION_TITLE = 'Curator sitting: amend memory 6403e96b, no repository file changes'

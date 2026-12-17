@@ -1,5 +1,6 @@
 """Agent role definitions — system prompts and tool configurations per stage."""
 
+import json
 import textwrap
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal, TypeVar
 
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 from shared.defects import DefectOrigin, IssueKind, RulingSubject
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_items import (
@@ -601,6 +603,16 @@ single normative source for all of this; consult it rather than guessing.
 """
 
 
+def _curation_gate_pair(key: str) -> str:
+    """*key*'s entry of CURATION_GATE_METADATA as a JSON metadata object spells it."""
+    return f'{json.dumps(key)}: {json.dumps(CURATION_GATE_METADATA[key])}'
+
+
+# The curation-gate filing pairs, rendered by both _ROUTING_RUBRIC and MEMORY_AMEND_ROUTING_RULE.
+_DECISION_CLASS_PAIR = _curation_gate_pair('execution_class')
+_CURATOR_GATE_PAIR = _curation_gate_pair(HUMAN_CURATOR_GATE_KEY)
+
+
 # The routing rule for IN-PLACE memory amendment, spliced into
 # _MEMORY_INSTRUCTIONS below so all five roles that carry that block inherit
 # it with no per-role edits (task 4548).
@@ -676,7 +688,7 @@ Instead, write a NEW memory with `add_memory` recording the correction, and
 — if you hold a task-filing tool — file a follow-up task for a curator
 sitting (`skills/curate-fused-memories`) to perform the amendment. File it as
 human-only curation, never as a normal task: its metadata carries
-`"execution_class": "decision"` and `""" + '"' + HUMAN_CURATOR_GATE_KEY + '": true`' + """, with
+`""" + _DECISION_CLASS_PAIR + '` and `' + _CURATOR_GATE_PAIR + """`, with
 `"files": []` and no follow-up items (an item must name a file). The submit
 boundary turns it into a gate the L2 watcher curates once its trigger has
 landed, so its description says it is curator-sitting work, says it edits no
@@ -1809,8 +1821,8 @@ are agent work: file them normally and never mark them operational.
   script after X lands, edit a gitignored or uncommittable store such as a
   task database): add "execution_class": "operational" to `metadata`.
 - HUMAN-ONLY work, whose deliverable requires a human (an operator ruling, a
-  curator adjudication sitting): add "execution_class": "decision", plus
-  "{HUMAN_CURATOR_GATE_KEY}": true when a curation is the deliverable. Never
+  curator adjudication sitting): add {_DECISION_CLASS_PAIR}, plus
+  {_CURATOR_GATE_PAIR} when a curation is the deliverable. Never
   file it as an ordinary task: that dispatches an agent that cannot deliver it.
 The submit boundary turns these into a deterministic gate that escalates to a
 human (docs/task-authoring.md §4-5). It converts a filing whose `files` are all

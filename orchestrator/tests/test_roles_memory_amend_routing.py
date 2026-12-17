@@ -54,9 +54,11 @@ section, and with the docs half untested nothing would catch the drift.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from _roles_helpers import tool_is_granted
-from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 
 from orchestrator.agents.roles import (
     _MEMORY_INSTRUCTIONS,
@@ -79,15 +81,11 @@ _IN_PLACE_UPDATE_TOOL = 'mcp__fused-memory__update_memory'
 # that a future PLAN-AUTHORING role cannot escape.
 _MEMORY_INSTRUCTION_ROLES = (ARCHITECT, IMPLEMENTER, DEBUGGER, DEEP_REVIEWER, SIMPLE_TASK)
 
-# Wire tokens of the curator-sitting filing shape (task 7942): the two metadata
-# pairs the submit boundary converts into a human-curation gate -- the same
-# spellings tests/test_task_creation_migration.py::_ROUTING_RUBRIC_TOKENS checks
-# in the routing rubric -- plus submit_task's `dependencies` parameter, which
-# names a trigger other than the follow-up's `spawned_from` task.
-_CURATION_GATE_FILING_TOKENS = (
-    '"execution_class": "decision"',
-    f'"{HUMAN_CURATOR_GATE_KEY}": true',
-    '`dependencies`',
+# The curator-sitting filing shape (task 7942): each metadata pair the submit
+# boundary converts into a human-curation gate, spelled as in a JSON metadata
+# object. fused-memory/tests/test_followup_parent_edge.py files the same pairs.
+_CURATION_GATE_FILING_PAIRS = tuple(
+    f'{json.dumps(key)}: {json.dumps(value)}' for key, value in CURATION_GATE_METADATA.items()
 )
 
 
@@ -156,11 +154,11 @@ def test_plan_authoring_roles_carry_the_rule() -> None:
     )
 
 
-@pytest.mark.parametrize('token', _CURATION_GATE_FILING_TOKENS)
-def test_rule_names_the_curation_gate_filing_shape(token: str) -> None:
+@pytest.mark.parametrize('pair', _CURATION_GATE_FILING_PAIRS)
+def test_rule_names_the_curation_gate_filing_shape(pair: str) -> None:
     """The rule names the shape a curator-sitting follow-up is filed in."""
-    assert token in MEMORY_AMEND_ROUTING_RULE, (
-        f'MEMORY_AMEND_ROUTING_RULE does not name {token!r}. The rule tells '
+    assert pair in MEMORY_AMEND_ROUTING_RULE, (
+        f'MEMORY_AMEND_ROUTING_RULE does not name {pair!r}. The rule tells '
         'agents to file a follow-up task for a curator sitting, so it must '
         'name the shape the submit boundary turns into a gate the L2 watcher '
         'curates. Without it the follow-up lands task_kind=\'normal\' and '
