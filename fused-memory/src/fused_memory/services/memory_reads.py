@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
+from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.memory_metadata import declaration
 from fused_memory.models.enums import GRAPHITI_PRIMARY, MemoryCategory, SourceStore
@@ -44,6 +45,7 @@ from fused_memory.services.store_records import (
 from fused_memory.services.topic_anchor import apply_topic_anchor, resolve_topic_anchor_enabled
 from fused_memory.utils.async_utils import gather_or_raise
 from fused_memory.utils.referent_resolution import DeclaredLink, union_links
+from fused_memory.utils.validation import canonicalize_project_id
 
 if TYPE_CHECKING:
     from fused_memory.backends.edge_detail import EdgeDetail
@@ -851,17 +853,24 @@ class MemoryReads:
     # Read: get_episode (one episode by uuid)
     # ------------------------------------------------------------------
 
-    async def get_episode(self, episode_uuid: str, project_id: str) -> dict | None:
-        """Episode *episode_uuid* as a get_episodes record, or None when it is not in *project_id*.
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict:
+        """Episode *episode_uuid* as a get_episodes record.
 
-        Scoped as redact_episode_content's write is (uuid AND group_id): a
-        node whose own group_id names another project is a miss, so the read
-        never offers text the redaction cannot reach. A Graphiti read
-        timeout raises TimeoutError rather than reading as a miss.
+        Scoped as redact_episode_content's write is (uuid AND the canonical
+        group_id the backend stores): a node whose own group_id names another
+        project is a miss, so the read never offers text the redaction cannot
+        reach, and a non-canonical *project_id* reaches what the redaction
+        reaches.
+
+        Raises:
+            NodeNotFoundError: no such episode in *project_id*, carrying the
+                message redaction's own miss carries.
+            TimeoutError: the Graphiti read overran, never read as a miss.
         """
-        node = await self._graphiti.get_episode_by_uuid(episode_uuid, group_id=project_id)
-        if node is None or getattr(node, 'group_id', None) != project_id:
-            return None
+        group_id = canonicalize_project_id(project_id)
+        node = await self._graphiti.get_episode_by_uuid(episode_uuid, group_id=group_id)
+        if node is None or getattr(node, 'group_id', None) != group_id:
+            raise NodeNotFoundError(f'Episodic node not found in group {group_id}: {episode_uuid}')
         return _episode_record(node)
 
     # ------------------------------------------------------------------

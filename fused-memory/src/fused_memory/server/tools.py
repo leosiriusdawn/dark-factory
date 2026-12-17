@@ -6088,6 +6088,16 @@ def create_mcp_server(
         params = {'episode_uuid': episode_uuid}
         try:
             record = await memory_service.get_episode(episode_uuid, project_id)
+        except NodeNotFoundError as e:
+            await _log_read(
+                operation='get_episode_by_uuid',
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                params=params,
+                result_summary={'found': False},
+            )
+            return {'error': str(e), 'error_type': type(e).__name__}
         except Exception as e:
             await _log_read(
                 operation='get_episode_by_uuid',
@@ -6107,13 +6117,8 @@ def create_mcp_server(
             agent_id=agent_id,
             session_id=session_id,
             params=params,
-            result_summary={'found': record is not None},
+            result_summary={'found': True},
         )
-        if record is None:
-            return {
-                'error': f'Episodic node not found in group {project_id}: {episode_uuid}',
-                'error_type': 'NodeNotFoundError',
-            }
         return {**record, 'task_facts': await episode_task_facts(
             [record], project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
         )}

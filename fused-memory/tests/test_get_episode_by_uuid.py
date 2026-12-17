@@ -13,10 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _graph_access_fake import FakeGraphAccess
 from _injected_backends import injected_backends
 
+from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
+from fused_memory.utils.validation import canonicalize_project_id
 
 EPISODE_UUID = '3f2b8c1e-5d4a-4e7b-9c06-1a2b3c4d5e6f'
 PROJECT = 'dark_factory'
@@ -37,7 +40,11 @@ def _node(*, group_id: str = PROJECT) -> SimpleNamespace:
 def service(mock_config, build_memory_service):
     svc = build_memory_service(mock_config, graphiti=MagicMock())
     backend = injected_backends(svc).graphiti
-    backend.get_episode_by_uuid = AsyncMock(side_effect=lambda uuid, *, group_id: _node(group_id=group_id))
+    # As the real read answers: its decorator canonicalizes group_id, and a
+    # stored node carries the canonical one.
+    backend.get_episode_by_uuid = AsyncMock(
+        side_effect=lambda uuid, *, group_id: _node(group_id=canonicalize_project_id(group_id)),
+    )
     backend.retrieve_episodes = AsyncMock(return_value=[])
     return svc
 
@@ -54,11 +61,23 @@ async def _call(
     )
 
 
-def _miss(project_id: str = PROJECT) -> dict:
-    return {
-        'error': f'Episodic node not found in group {project_id}: {EPISODE_UUID}',
-        'error_type': 'NodeNotFoundError',
-    }
+async def _redaction_miss(make_backend, config, project_id: str = PROJECT) -> NodeNotFoundError:
+    """What redact_episode_content raises for EPISODE_UUID absent from *project_id*'s graph."""
+    graph = MagicMock()
+    graph.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
+    graph.query = AsyncMock()
+    backend = make_backend(
+        config, graph_access=FakeGraphAccess({canonicalize_project_id(project_id): graph}),
+    )
+    with pytest.raises(NodeNotFoundError) as caught:
+        await backend.redact_episode_content(EPISODE_UUID, group_id=project_id, new_content='clean')
+    return caught.value
+
+
+async def _miss(make_backend, config, project_id: str = PROJECT) -> dict:
+    """The tool's miss reply: redaction's own miss, as get_edge_by_uuid replies with its miss."""
+    miss = await _redaction_miss(make_backend, config, project_id)
+    return {'error': str(miss), 'error_type': type(miss).__name__}
 
 
 class TestGetEpisodeByUuid:
@@ -86,23 +105,23 @@ class TestGetEpisodeByUuid:
         assert result['group_id'] == 'solar_challenge'
 
     @pytest.mark.asyncio
-    async def test_a_miss_replies_with_the_redaction_miss(self, service):
+    async def test_a_miss_replies_with_the_redaction_miss(self, service, make_backend, mock_config):
         _backend_read(service).side_effect = None
         _backend_read(service).return_value = None
 
         result = await _call(service, EPISODE_UUID)
 
-        assert result == _miss()
+        assert result == await _miss(make_backend, mock_config)
 
     @pytest.mark.asyncio
-    async def test_an_episode_of_another_project_is_a_miss(self, service):
+    async def test_an_episode_of_another_project_is_a_miss(self, service, make_backend, mock_config):
         """redact_episode_content matches uuid AND group_id: the read must not offer what the write cannot reach."""
         _backend_read(service).side_effect = None
         _backend_read(service).return_value = _node(group_id='autopilot_video')
 
         result = await _call(service, EPISODE_UUID)
 
-        assert result == _miss()
+        assert result == await _miss(make_backend, mock_config)
 
     @pytest.mark.asyncio
     async def test_a_backend_timeout_is_an_error_never_a_miss(self, service):
@@ -136,3 +155,25 @@ class TestGetEpisodeByUuid:
         (row,) = [row for row in rows if row['operation'] == 'get_episode_by_uuid']
         assert row['success'] == 0
         assert row['error'] == str(failure)
+
+
+class TestServiceSeam:
+    """MemoryService.get_episode: the scope the tool relies on, without the tool's own canonicalization."""
+
+    @pytest.mark.asyncio
+    async def test_a_non_canonical_project_id_reaches_the_canonical_graphs_episode(self, service):
+        """The backend canonicalizes its group_id, so the scope check must too, or redact reaches what the read misses."""
+        record = await service.get_episode(EPISODE_UUID, 'dark-factory')
+
+        assert (record['uuid'], record['group_id']) == (EPISODE_UUID, 'dark_factory')
+        _backend_read(service).assert_awaited_once_with(EPISODE_UUID, group_id='dark_factory')
+
+    @pytest.mark.asyncio
+    async def test_a_miss_raises_what_redaction_raises(self, service, make_backend, mock_config):
+        _backend_read(service).side_effect = None
+        _backend_read(service).return_value = None
+
+        with pytest.raises(NodeNotFoundError) as caught:
+            await service.get_episode(EPISODE_UUID, 'dark-factory')
+
+        assert str(caught.value) == str(await _redaction_miss(make_backend, mock_config, 'dark-factory'))
