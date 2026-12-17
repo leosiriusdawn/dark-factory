@@ -512,6 +512,7 @@ class TestProbeModelsBudgetForwarding:
         assert cli.calls, 'expected at least one probe invocation'
         assert all(call['max_budget_usd'] == 0.25 for call in cli.calls)
 
+    @pytest.mark.defect('review:9793:517175e8da12')
     def test_a_sub_floor_budget_is_refused_before_any_probe(self):
         """A budget below the invocation cost floor would make every pair's
         argv build raise InvocationBudgetBelowFloor inside the per-pair
@@ -721,6 +722,7 @@ class TestProbeModelsCliBudgetOption:
         assert 'Invalid value' in result.output
         assert probe_calls == [], 'a rejected ceiling must never reach probe_models'
 
+    @pytest.mark.defect('review:9793:517175e8da12')
     def test_a_sub_floor_budget_is_rejected_before_probing(self, monkeypatch, tmp_path):
         """A positive ceiling below the invocation cost floor is refused at
         parse time: past it, every pair would raise InvocationBudgetBelowFloor
