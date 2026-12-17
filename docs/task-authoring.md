@@ -3769,8 +3769,9 @@ is self-authorization for a silent-rewrite primitive.
 
 **Filing the curator-sitting follow-up.** File it as human-only curation
 (§4, "Human-only work is a `decision`, never a normal task"): metadata
-`execution_class='decision'` plus `human_curator_gate=true`, `files` empty,
-and no `followup_items`, since a follow-up item must name a file
+`execution_class='decision'` plus `human_curator_gate=true`
+(`shared/src/shared/curation_gate_filing.py::CURATION_GATE_METADATA`),
+`files` empty, and no `followup_items`, since a follow-up item must name a file
 (`shared/src/shared/followup_items.py::FollowupItem`). `submit_task` converts
 it into a deterministic pure gate, so no architect ever runs it (§4, and §8
 "The human-curator-gate contract"). A low one is not held behind the
@@ -3779,17 +3780,13 @@ follow-up is born depending on its unfinished `spawned_from` task (§3.5), so
 the gate fires only after that task closes. A filing that carries no
 `spawned_from` gets no such edge: name the task the amendment waits on in
 `dependencies` then, and whenever it waits on a different task. Its
-description says it is
-curator-sitting work, says it edits no repository file, and names every
-memory to amend. Those are the three things the curator-sitting exception in
+description says it is curator-sitting work, says it edits no repository
+file, and names every memory to amend. Those are the three things the curator-sitting exception in
 `skills/escalation-watcher/SKILL.md` checks before the L2 watcher curates it
 under self-execute line 14. The prompt half of this rule, which every role
 carrying the `## Memory` block reads, is
-`orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE`.
-Measured both ways (task 7942): dark_factory task 13527 was filed in this
-shape and closed by the watcher; reify task 11258 was filed as a normal
-task, so it was held behind the follow-up holder and, once promoted, goes to
-an architect.
+`orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE`
+(the incident: reify task 11258, filed as a normal task).
 
 **Widening the allowlist is not the remedy.** The narrow bar on
 `mem0_update.content_amend_allowed_agent_prefixes` is ratified as
