@@ -312,9 +312,13 @@ class EventType(StrEnum):
     # deliberately DIFFERENT data shapes — read the producer before the payload:
     #   - verify_runner.DriftDetector.check (the off-lane drift detective) emits
     #     {merge_sha, local_runner, remote_runner, passed, local_category,
-    #     remote_category}.  The two *_category keys are ALWAYS present, carrying
-    #     '' for a clean arm, so a consumer never has to tell an absent key apart
-    #     from a clean result.  A non-empty value such as 'merge_flake_suppressed'
+    #     remote_category, local_failing_names, remote_failing_names,
+    #     local_archive_paths, remote_archive_paths}.  Every per-arm key is
+    #     ALWAYS present, so a consumer never has to tell an absent key apart
+    #     from a clean result: the two *_category keys carry '' for a clean arm,
+    #     *_failing_names a list ([] for a green arm, null for a red arm that
+    #     named no test) and *_archive_paths a list of the archived logs that
+    #     arm reported (task 8927).  A non-empty category such as 'merge_flake_suppressed'
     #     marks an arm whose green came from a flake-suppression rerun
     #     (verify.apply_merge_flake_suppression) rather than a clean first pass —
     #     i.e. the two hosts agreed, but one of them only agreed on a retry.
@@ -335,6 +339,8 @@ class EventType(StrEnum):
     # A drift check's other outcomes (task 11000).  Producer:
     # verify_runner.py::DriftDetector.check; payload
     # drift_conclusion.py::DriftFinding.event_data, diverged adding `escalated`.
+    # Each run entry (drift_conclusion.py::DriftLegRun.to_wire) also carries
+    # failing_names, archive_paths and cause_hint (task 8927).
     drift_check_diverged = 'drift_check_diverged'
     drift_check_flaked = 'drift_check_flaked'
     drift_check_fixed_since = 'drift_check_fixed_since'

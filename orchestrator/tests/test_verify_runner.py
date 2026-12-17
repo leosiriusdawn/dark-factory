@@ -1379,6 +1379,33 @@ class TestLocalRunnerBundle:
         assert run_scoped.await_args is not None
         assert run_scoped.await_args.kwargs['task_files'] == ()
 
+    async def test_an_archive_subdirectory_reaches_run_scoped_with_its_archive_and_reason(self, tmp_path):
+        """A drift leg's LocalRunner hands run_scoped where to archive and why it ran (task 8927)."""
+        run_scoped = AsyncMock(return_value=_make_pass_result())
+        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+        config.merge_verify_workspace = False
+        runner = LocalRunner(
+            merge_wt=MagicMock(),
+            config=config,
+            module_configs=[],
+            task_files=None,
+            run_scoped=run_scoped,
+            run_unscoped=AsyncMock(return_value=MagicMock(broken=False, timed_out=False)),
+            task_id='9827',
+            archive_root=tmp_path,
+            archive_subdir='drift',
+            dispatch_reason='drift_check',
+        )
+
+        await runner.run_merge_verify('abc123', _make_spec())
+
+        assert run_scoped.await_args is not None
+        kwargs = run_scoped.await_args.kwargs
+        assert kwargs['archive_subdir'] == 'drift'
+        assert kwargs['archive_root'] == tmp_path
+        assert kwargs['task_id'] == '9827'
+        assert kwargs['dispatch_reason'] == 'drift_check'
+
 
 @pytest.mark.asyncio
 class TestLocalRunnerHandsTheUnscopedGateWhatRan:
@@ -6347,6 +6374,125 @@ class TestDriftDetectorConclusion:
 
 
 # ---------------------------------------------------------------------------
+# task 8927: the drift check's result and parity payload name each first run's
+# failing tests and archived logs
+# ---------------------------------------------------------------------------
+
+_LOCAL_BOOM = 'tests/test_local.py::test_boom'
+_REMOTE_BOOM = 'tests/test_remote.py::test_bang'
+_LOCAL_LOG = '/srv/verify-logs/9827/drift/attempt-1.test-local.log'
+_REMOTE_LOG = '/srv/verify-logs/9827/drift/attempt-1.remote-laptop.stderr.log'
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorFailingNames:
+    """DriftCheckResult and verdict_parity_ok carry each first run's failing names and archive paths."""
+
+    async def test_an_agreement_on_red_names_both_sides_failing_tests_and_logs(self):
+        from orchestrator.verify_runner import DriftDetector
+        pool, _, _ = _make_drift_pool(
+            local_result=_make_fail_result(
+                category='test_failure', failing_test_ids=[_LOCAL_BOOM], archive_log_paths=[_LOCAL_LOG],
+            ),
+            remote_result=_make_fail_result(
+                category='test_failure', failing_test_ids=[_REMOTE_BOOM], archive_log_paths=[_REMOTE_LOG],
+            ),
+        )
+        event_store = MagicMock()
+
+        result = await DriftDetector(pool, event_store=event_store).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.verdict_parity_ok
+        data = kwargs['data']
+        assert data['local_failing_names'] == [_LOCAL_BOOM]
+        assert data['remote_failing_names'] == [_REMOTE_BOOM]
+        assert data['local_archive_paths'] == [_LOCAL_LOG]
+        assert data['remote_archive_paths'] == [_REMOTE_LOG]
+        assert (result.local_failing_names, result.remote_failing_names) == ((_LOCAL_BOOM,), (_REMOTE_BOOM,))
+        assert (result.local_archive_paths, result.remote_archive_paths) == ((_LOCAL_LOG,), (_REMOTE_LOG,))
+
+    async def test_an_agreement_on_green_carries_the_four_keys_empty(self):
+        from orchestrator.verify_runner import DriftDetector
+        pool, _, _ = _make_drift_pool()
+        event_store = MagicMock()
+
+        await DriftDetector(pool, event_store=event_store).check('sha1', _make_spec(), probe=UncalledProbe())
+
+        [(_, kwargs)] = _emitted(event_store)
+        data = kwargs['data']
+        for key in (
+            'local_failing_names', 'remote_failing_names', 'local_archive_paths', 'remote_archive_paths',
+        ):
+            assert data[key] == []
+
+    @pytest.mark.parametrize('failing_leg', list(DriftLeg))
+    async def test_a_divergence_carries_the_first_runs_names_and_paths(self, failing_leg):
+        from orchestrator.verify_runner import DriftDetector
+        pool, local_fake, remote_fake = _make_drift_pool(local_name='workstation')
+        first_red = _make_fail_result(
+            category='test_failure', failing_test_ids=[_LOCAL_BOOM], archive_log_paths=[_LOCAL_LOG],
+        )
+        rerun_red = _make_fail_result(
+            category='test_failure', failing_test_ids=[_REMOTE_BOOM], archive_log_paths=['/rerun.log'],
+        )
+        green = _make_pass_result(archive_log_paths=[_REMOTE_LOG])
+        failing_fake, passing_fake = (
+            (local_fake, remote_fake) if failing_leg is DriftLeg.LOCAL else (remote_fake, local_fake)
+        )
+        failing_fake.run_merge_verify = AsyncMock(side_effect=[first_red, rerun_red])
+        passing_fake.run_merge_verify = AsyncMock(return_value=green)
+
+        result = await DriftDetector(pool, escalation_queue=_drift_queue()).check(
+            'sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()),
+        )
+
+        assert result.outcome is DriftOutcome.DIVERGED
+        failing_side = ((_LOCAL_BOOM,), (_LOCAL_LOG,))
+        passing_side = ((), (_REMOTE_LOG,))
+        local_side, remote_side = (
+            (failing_side, passing_side) if failing_leg is DriftLeg.LOCAL else (passing_side, failing_side)
+        )
+        assert (result.local_failing_names, result.local_archive_paths) == local_side
+        assert (result.remote_failing_names, result.remote_archive_paths) == remote_side
+
+    @pytest.mark.parametrize('failing_leg', list(DriftLeg))
+    async def test_a_failing_first_run_that_names_nothing_has_no_failing_names(self, failing_leg):
+        from orchestrator.verify_runner import DriftDetector
+        pool, local_fake, remote_fake = _make_drift_pool()
+        failing_fake = local_fake if failing_leg is DriftLeg.LOCAL else remote_fake
+        failing_fake.run_merge_verify = AsyncMock(side_effect=[
+            _make_fail_result(category='lint_error', test_output=''), _make_pass_result(),
+        ])
+
+        result = await DriftDetector(pool, escalation_queue=_drift_queue()).check(
+            'sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()),
+        )
+
+        assert result.outcome is DriftOutcome.FLAKED
+        names = {DriftLeg.LOCAL: result.local_failing_names, DriftLeg.REMOTE: result.remote_failing_names}
+        assert names[failing_leg] is None
+        assert names[DriftLeg.REMOTE if failing_leg is DriftLeg.LOCAL else DriftLeg.LOCAL] == ()
+
+    async def test_a_check_with_no_eligible_remote_leaves_the_four_fields_empty(self):
+        from orchestrator.verify_runner import DriftDetector
+        local_fake = MagicMock(spec=VerifyRunner)
+        local_fake.name = 'local'
+        local_fake.is_local = True
+        local_fake.run_merge_verify = AsyncMock(return_value=_make_fail_result(failing_test_ids=[_LOCAL_BOOM]))
+
+        result = await DriftDetector(VerifyRunnerPool([local_fake])).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+
+        assert result.outcome is DriftOutcome.NO_RESULT
+        assert (result.local_failing_names, result.remote_failing_names) == ((), ())
+        assert (result.local_archive_paths, result.remote_archive_paths) == ((), ())
+
+
+# ---------------------------------------------------------------------------
 # ι step-9: DriftDetector INCONCLUSIVE — Invariant 5 (transport ≠ divergence)
 # ---------------------------------------------------------------------------
 
@@ -6548,6 +6694,8 @@ class TestDriftDetectorConcurrentLegs:
         assert set(kwargs['data']) == {
             'merge_sha', 'local_runner', 'remote_runner', 'passed',
             'local_category', 'remote_category',
+            'local_failing_names', 'remote_failing_names',
+            'local_archive_paths', 'remote_archive_paths',
         }
 
     async def test_unavailable_remote_is_benched_while_the_local_leg_still_runs(self):
@@ -9104,6 +9252,16 @@ class TestLocalRunnerArchiveRoot:
         )
 
 
+def _verdict_apart_from_archive(result: VerifyResult) -> VerifyResult:
+    """*result* with its archive_log_paths cleared: the verdict archival must never alter (task 8927)."""
+    return dataclasses.replace(result, archive_log_paths=[])
+
+
+def _files_under(directory: Path) -> list[str]:
+    """Every file written under *directory*, as sorted path strings."""
+    return sorted(str(path) for path in directory.rglob('*') if path.is_file()) if directory.exists() else []
+
+
 # ---------------------------------------------------------------------------
 # task-1920 step-7/9: TestVerifyRunnerPoolArchivalThreading
 # ---------------------------------------------------------------------------
@@ -9153,11 +9311,12 @@ class TestVerifyRunnerPoolArchivalThreading:
 
         result = await pool.dispatch('abc123', _make_spec())
 
-        # Result must be returned UNCHANGED
-        assert result == fail_result
+        # The verdict is returned UNCHANGED; archive_log_paths names what was archived (task 8927)
+        task_dir = tmp_path / '1920'
+        assert _verdict_apart_from_archive(result) == fail_result
+        assert sorted(result.archive_log_paths) == _files_under(task_dir)
 
         # Exactly one .stderr.log file under tmp_path / '1920'
-        task_dir = tmp_path / '1920'
         assert task_dir.is_dir(), f'Expected {task_dir} to exist'
         files = list(task_dir.glob('attempt-1.remote-*-*.stderr.log'))
         assert len(files) == 1, f'Expected 1 stderr log file, got {[f.name for f in files]}'
@@ -9256,11 +9415,13 @@ class TestRemoteRunnerStderrArchival:
             'abc123', _make_spec(), task_id='1920', archive_root=tmp_path,
         )
 
-        # VerifyResult must be returned UNCHANGED (PRD §A Invariant 5)
-        assert result == fail_result
+        # The verdict is returned UNCHANGED (PRD §A Invariant 5); archive_log_paths
+        # names exactly the files archived (task 8927)
+        task_dir = tmp_path / '1920'
+        assert _verdict_apart_from_archive(result) == fail_result
+        assert sorted(result.archive_log_paths) == _files_under(task_dir)
 
         # task_id directory must exist
-        task_dir = tmp_path / '1920'
         assert task_dir.is_dir(), f'Expected {task_dir} to be a directory'
 
         # Exactly one .stderr.log file with the correct filename shape and content
@@ -9343,8 +9504,9 @@ class TestRemoteRunnerStderrArchival:
             'abc123', _make_spec(), task_id='1920', archive_root=blocker,
         )
 
-        # VerifyResult is returned unchanged
+        # The verdict is returned unchanged, naming no archived file
         assert result == fail_result
+        assert result.archive_log_paths == []
 
 
 # ---------------------------------------------------------------------------
@@ -9398,10 +9560,12 @@ class TestRemoteRunnerStreamArchival:
             'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
         )
 
-        # VerifyResult must be returned UNCHANGED (PRD §A Invariant 5)
-        assert result == fail_result
-
+        # The verdict is returned UNCHANGED (PRD §A Invariant 5); archive_log_paths
+        # names exactly the files archived (task 8927)
         task_dir = tmp_path / '1921'
+        assert _verdict_apart_from_archive(result) == fail_result
+        assert sorted(result.archive_log_paths) == _files_under(task_dir)
+
         assert task_dir.is_dir(), f'Expected {task_dir} to exist'
 
         # Exactly one .test-*.log file
@@ -9431,10 +9595,12 @@ class TestRemoteRunnerStreamArchival:
             'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
         )
 
-        # VerifyResult must be returned UNCHANGED (PRD §A Invariant 5)
-        assert result == fail_result
-
+        # The verdict is returned UNCHANGED (PRD §A Invariant 5); archive_log_paths
+        # names exactly the files archived (task 8927)
         task_dir = tmp_path / '1921'
+        assert _verdict_apart_from_archive(result) == fail_result
+        assert sorted(result.archive_log_paths) == _files_under(task_dir)
+
         assert task_dir.is_dir(), f'Expected {task_dir} to exist'
 
         # Exactly one .lint-*.log file
@@ -9461,9 +9627,9 @@ class TestRemoteRunnerStreamArchival:
             'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
         )
 
-        assert result == fail_result
-
         task_dir = tmp_path / '1921'
+        assert _verdict_apart_from_archive(result) == fail_result
+        assert sorted(result.archive_log_paths) == _files_under(task_dir)
         assert task_dir.is_dir()
 
         # Two stream files
@@ -9606,6 +9772,7 @@ class TestRemoteRunnerStreamArchival:
         )
 
         assert result == fail_result
+        assert result.archive_log_paths == []
 
     # (g) local-only pool regression: no remote stream files written
     async def test_local_only_pool_writes_no_remote_stream_logs(self, tmp_path):
@@ -9740,14 +9907,15 @@ class TestRemoteRunnerPassSummaryArchival:
             'abc123', self._spec_with_scope(), task_id='2822', archive_root=tmp_path,
         )
 
-        # VerifyResult is returned UNCHANGED (PRD §A Invariant 5)
-        assert result == pass_result
-
         task_dir = tmp_path / '2822'
         assert task_dir.is_dir(), f'Expected {task_dir} to be a directory'
 
         summaries = list(task_dir.glob('attempt-1.remote-leo-laptop.pass-summary-*.json'))
         assert len(summaries) == 1, f'Expected 1 pass-summary, got {[f.name for f in summaries]}'
+
+        # The verdict is returned UNCHANGED (PRD §A Invariant 5), naming its pass-summary (task 8927)
+        assert _verdict_apart_from_archive(result) == pass_result
+        assert result.archive_log_paths == [str(summaries[0])]
 
         data = json.loads(summaries[0].read_text(encoding='utf-8'))
         # identity
@@ -9776,9 +9944,10 @@ class TestRemoteRunnerPassSummaryArchival:
         result = await runner.run_merge_verify(
             'abc123', self._spec_with_scope(), task_id='2822', archive_root=tmp_path,
         )
-        assert result == fail_result
-
         task_dir = tmp_path / '2822'
+        assert _verdict_apart_from_archive(result) == fail_result
+        assert sorted(result.archive_log_paths) == _files_under(task_dir)
+
         pass_files = list(task_dir.glob('*.pass-summary-*.json')) if task_dir.exists() else []
         assert pass_files == [], f'Expected no pass-summary on failure, got {pass_files}'
 
@@ -9802,6 +9971,107 @@ class TestRemoteRunnerPassSummaryArchival:
         result = await runner.run_merge_verify('abc123', self._spec_with_scope(), archive_root=tmp_path)
         assert result == pass_result
         assert list(tmp_path.rglob('*.pass-summary-*.json')) == []
+
+
+# ---------------------------------------------------------------------------
+# task 8927: a remote merge verify archives into an archive subdirectory and
+# names what it archived; run_merge_verify_on is the per-runner archive dispatch
+# ---------------------------------------------------------------------------
+
+_SUBDIR_RED = VerifyResult(
+    passed=False, test_output='FAILED tests/test_x.py::test_boom', lint_output='', type_output='',
+    summary='test fail', category='test_failure',
+)
+_SUBDIR_GREEN = VerifyResult(passed=True, test_output='all green', lint_output='', type_output='', summary='ok')
+
+
+def _remote_answering(verdict: VerifyResult, *, ssh_stderr: str = '', name: str = 'leo-laptop') -> RemoteRunner:
+    """A real gated RemoteRunner whose transport answers every git call and the ssh verify with *verdict*."""
+
+    async def fake_run(argv, *, cwd=None):
+        if argv[0] == 'git':
+            return (0, '', '')
+        return (0, result_to_json(verdict), ssh_stderr)
+
+    return gated_remote_runner(
+        name=name, ssh_host=f'{name}.local', git_remote='origin', cwd='/repo',
+        run=fake_run, id_factory=lambda: 'test-id',
+    )
+
+
+@pytest.mark.asyncio
+class TestRemoteRunnerArchiveSubdirectory:
+    """RemoteRunner.run_merge_verify writes under <root>/<task_id>/<subdir>/ and returns the paths (task 8927)."""
+
+    async def test_a_red_archives_its_stderr_streams_and_summary_in_the_subdirectory(self, tmp_path):
+        runner = _remote_answering(_SUBDIR_RED, ssh_stderr='remote stderr: FAILED')
+
+        result = await runner.run_merge_verify(
+            'abc123', _make_spec(), task_id='9827', archive_root=tmp_path, archive_subdir='drift',
+        )
+
+        drift_dir = tmp_path / '9827' / 'drift'
+        names = sorted(path.name for path in drift_dir.iterdir())
+        assert any(n.startswith('attempt-1.remote-leo-laptop-') and n.endswith('.stderr.log') for n in names)
+        assert any(n.startswith('attempt-1.remote-leo-laptop.test-') and n.endswith('.log') for n in names)
+        assert any(n.startswith('attempt-1.remote-leo-laptop.summary-') for n in names)
+        assert [entry for entry in (tmp_path / '9827').iterdir() if entry.is_file()] == []
+        assert sorted(result.archive_log_paths) == _files_under(drift_dir)
+        assert all(Path(path).is_file() for path in result.archive_log_paths)
+        assert _verdict_apart_from_archive(result) == _SUBDIR_RED
+
+    async def test_a_green_archives_its_pass_summary_in_the_subdirectory(self, tmp_path):
+        runner = _remote_answering(_SUBDIR_GREEN)
+
+        result = await runner.run_merge_verify(
+            'abc123', _make_spec(), task_id='9827', archive_root=tmp_path, archive_subdir='drift',
+        )
+
+        drift_dir = tmp_path / '9827' / 'drift'
+        [summary] = drift_dir.glob('attempt-1.remote-leo-laptop.pass-summary-*.json')
+        assert result.archive_log_paths == [str(summary)]
+        assert _verdict_apart_from_archive(result) == _SUBDIR_GREEN
+
+    async def test_without_an_archive_root_the_parsed_verdict_is_returned_unchanged(self, tmp_path):
+        runner = _remote_answering(_SUBDIR_RED, ssh_stderr='remote stderr')
+
+        result = await runner.run_merge_verify('abc123', _make_spec(), task_id='9827', archive_subdir='drift')
+
+        assert result == _SUBDIR_RED
+        assert result.archive_log_paths == []
+
+
+@pytest.mark.asyncio
+class TestRunMergeVerifyOn:
+    """run_merge_verify_on hands a RemoteRunner the archive context and any other runner (sha, spec) (task 8927)."""
+
+    async def test_a_remote_runner_archives_with_the_given_context(self, tmp_path):
+        from orchestrator.verify_runner import run_merge_verify_on
+        runner = _remote_answering(_SUBDIR_RED, ssh_stderr='remote stderr')
+
+        result = await run_merge_verify_on(
+            runner, 'abc123', _make_spec(),
+            task_id='9827', archive_root=tmp_path, archive_subdir='drift', dispatch_reason='drift_check',
+        )
+
+        drift_dir = tmp_path / '9827' / 'drift'
+        assert _files_under(drift_dir), f'nothing archived under {drift_dir}'
+        assert sorted(result.archive_log_paths) == _files_under(drift_dir)
+
+    async def test_any_other_runner_gets_the_two_argument_protocol_call(self, tmp_path):
+        from orchestrator.verify_runner import run_merge_verify_on
+        runner = MagicMock(spec=VerifyRunner)
+        runner.run_merge_verify = AsyncMock(return_value=_SUBDIR_GREEN)
+        spec = _make_spec()
+
+        result = await run_merge_verify_on(
+            runner, 'abc123', spec,
+            task_id='9827', archive_root=tmp_path, archive_subdir='drift', dispatch_reason='drift_check',
+        )
+
+        assert result is _SUBDIR_GREEN
+        runner.run_merge_verify.assert_awaited_once_with('abc123', spec)
+        assert _files_under(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------
