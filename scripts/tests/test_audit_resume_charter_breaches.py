@@ -21,6 +21,9 @@ import pytest
 from legibility.inventory import encode_cwd
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 
+# The committed-report guard reads docs/ beyond this module's imports.
+pytestmark = pytest.mark.whole_tree_guard
+
 MERGE_REQUEST = 'mcp__escalation__merge_request'
 SET_TASK_STATUS = 'mcp__fused-memory__set_task_status'
 
