@@ -17,7 +17,7 @@ import pytest
 from _gate_fixtures import TEST_CODE_CHECKOUT, TEST_DEPLOYED_SHA, gated_remote_runner
 
 from orchestrator import verify_hosts
-from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig, apply_reload
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import (
@@ -288,6 +288,46 @@ class TestReadmission:
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
+
+
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+class TestRedispatchAll:
+    @pytest.mark.defect('explore:20261202T072310:1')
+    async def test_a_raised_slot_count_grants_queued_waiters_and_a_benched_host_none(
+        self, tmp_path,
+    ):
+        config = _config(tmp_path)
+        pool = _pool(('laptop', 'desk'), quarantine={'desk'})
+        laptop, desk = pool.gate('laptop'), pool.gate('desk')
+        release = asyncio.Event()
+
+        async def wait_turn(host: str, task_id: str) -> None:
+            request = AdmissionPlan.begin(role='task', task_id=task_id).request(
+                module=None, scope_kind=None,
+            )
+            async with pool.gate(host).admit(request, lambda: pool.policy(host, config)):
+                await release.wait()
+
+        legs = [asyncio.create_task(wait_turn('laptop', 'H'))]
+        await _until(lambda: len(laptop.snapshot().holders) == 1)
+        legs.append(asyncio.create_task(wait_turn('laptop', 'W')))
+        await _until(lambda: laptop.snapshot().depth == 1)
+        benched = asyncio.create_task(wait_turn('desk', 'D'))
+        await _until(lambda: desk.snapshot().depth == 1)
+
+        apply_reload(config, _config(tmp_path, verify_admission_task_slots=2))
+        pool.redispatch_all(config)
+
+        assert [h.request.task_id for h in laptop.snapshot().holders] == ['H', 'W']
+        assert laptop.snapshot().depth == 0
+        assert desk.snapshot().holders == ()
+        release.set()
+        async with asyncio.timeout(5):
+            await asyncio.gather(*legs)
+        benched.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await benched
 
 
 class TestMarkUnavailable:
