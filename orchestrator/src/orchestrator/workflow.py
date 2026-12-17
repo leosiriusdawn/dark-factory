@@ -854,6 +854,9 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
     from shared.usage_gate import UsageGate
 
+    # TYPE_CHECKING only: api_health_policy imports orchestrator.digest, which
+    # imports this module at load time.
+    from orchestrator.api_health_policy import ApiHealthPolicy
     from orchestrator.merge_lane.types import OperatorMergeCancel
     from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, SoloVerifyResult
     from orchestrator.scheduler import SchedulerFacade
@@ -1782,6 +1785,7 @@ class TaskWorkflow:
         stack_target: StackTarget | None = None,
         shadow_coordinator: ShadowPhaseSink | None = None,
         queued_work_launch: QueuedWorkLaunch | None = None,
+        api_health: ApiHealthPolicy | None = None,
     ):
         if queued_work_launch is not None and stack_target is not None:
             raise ValueError('a start on queued work makes its own stack target; pass one or the other')
@@ -1824,6 +1828,10 @@ class TaskWorkflow:
         # Task 12589: the launch of a start on queued work, which makes the
         # worktree on a base it builds; None for an ordinary start.
         self.queued_work_launch = queued_work_launch
+        # The provider-health policy (PRD C4): every invocation reports to it,
+        # and a 5xx-attributed block defers its steward while it says so.
+        # None (evals, older callers) reports nothing and defers nothing.
+        self._api_health = api_health
         # Task 5388: hears every machine move (_enter_phase); None hears nothing.
         self.shadow_coordinator = shadow_coordinator
 
@@ -17046,6 +17054,11 @@ class TaskWorkflow:
                     usage_gate=None if billing is BillingMode.API else self.usage_gate,
                     label=f'Task {self.task_id} [{role.name}]',
                     config_dir=self._config_dir,
+                    # No cost_store here, so task_id and role only label the
+                    # provider-health reports (their failure breadth, PRD C4).
+                    api_health=self._api_health,
+                    task_id=str(self.task_id),
+                    role=role.name,
                     invoke_fn=invoke_agent,
                     prompt=prompt,
                     rebuild_prompt=build_prompt,
@@ -19960,6 +19973,7 @@ class TaskWorkflow:
                         )
 
             # Give the steward a chance to resolve the escalation
+            await self._defer_steward_during_api_outage(api_error_status)
             await self._ensure_steward_started()
             if self._steward:
                 # Scoped to the filed record (task 5563); see _await_steward_completion.
@@ -21173,6 +21187,31 @@ class TaskWorkflow:
             return False
         return await self.git_ops.worktree_has_unsaved_work(self.worktree, self.task_id)
 
+    async def _defer_steward_during_api_outage(self, api_error_status: int | None) -> None:
+        """Hold a 5xx-attributed block's steward while the provider is degraded.
+
+        PRD plans/server-side-api-error-handling-prd.md decision 12: a steward
+        started mid-outage only burns invocations against the degraded
+        provider.  The L0 is already filed, so the block stays visible; this
+        waits until the gate closes or the escape clock runs out
+        (``ApiHealthPolicy.suppresses_steward``), then the steward starts as
+        before.  A soft cancel propagates as from any other wait.  The
+        workflow stays a live incarnation meanwhile, so the orphan-L0 reaper
+        leaves its L0 alone.
+        """
+        policy = self._api_health
+        if policy is None or not policy.suppresses_steward(api_error_status):
+            return
+        logger.warning(
+            'Task %s: steward spawn deferred: provider degraded (HTTP %s)',
+            self.task_id, api_error_status,
+        )
+        await self._await_cancellable(policy.wait_until_steward_allowed(api_error_status))
+        logger.info(
+            'Task %s: steward spawn deferral ended (provider recovered or escape reached)',
+            self.task_id,
+        )
+
     async def _ensure_steward_started(self) -> None:
         """Start the steward lazily on first call, if factory was provided.
 
@@ -22117,6 +22156,7 @@ def build_workflow(
     stack_target: StackTarget | None = None,
     shadow_coordinator: ShadowPhaseSink | None = None,
     queued_work_launch: QueuedWorkLaunch | None = None,
+    api_health: ApiHealthPolicy | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -22158,4 +22198,5 @@ def build_workflow(
         stack_target=stack_target,
         shadow_coordinator=shadow_coordinator,
         queued_work_launch=queued_work_launch,
+        api_health=api_health,
     )
