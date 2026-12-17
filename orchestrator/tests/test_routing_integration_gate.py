@@ -115,6 +115,7 @@ from _workflow_helpers import (
 from escalation.models import Escalation
 from pydantic import ValidationError
 from shared.cost_store import CostStore
+from shared.execution_path import ExecutionPath
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, SIMPLE_TASK
@@ -1173,7 +1174,7 @@ class TestCeilingFallbackDoesNotBlockDispatch:
 @pytest.mark.asyncio
 class TestSaturationStampRoutesNextDispatchFullPath:
     """PRD boundary scenario 8: once a SIMPLE_TASK dispatch demonstrably
-    exhausts its turn cap, ``_stamp_simple_saturated`` (task nu,
+    exhausts its turn cap, ``_stamp_single_session_saturated`` (task nu,
     workflow.py:5157) retires the 'simple' label, and the NEXT dispatch --
     seeded from that ACTUAL persisted metadata, never a hand-written
     ``{'simple_saturated': True}`` literal -- takes the full architect path,
@@ -1182,10 +1183,10 @@ class TestSaturationStampRoutesNextDispatchFullPath:
     byte-equivalent (the architect's config model is already opus), so the
     discriminating assertion below is ``rule_id``, not the model.
 
-    Half 1 drives ``_run_simple_task()`` directly against a real
+    Half 1 drives ``_run_single_session(ExecutionPath.SIMPLE_TASK)`` directly against a real
     ``TaskWorkflow`` -- this method's OWN internal gating (``if not
     result.success: ...``) is what is under test, not the outer
-    ``_should_run_simple_task()`` dispatch gate -- with
+    ``_select_execution_path()`` dispatch selector -- with
     ``orchestrator.workflow.invoke_agent`` faked to return the exact
     ``AgentResult`` shape (``subtype='error_max_turns'``) that
     ``classify_agent_failure`` maps to ``AgentFailureKind.MAX_TURNS``,
@@ -1234,12 +1235,12 @@ class TestSaturationStampRoutesNextDispatchFullPath:
 
         # Premise: a clean, un-saturated, author-declared simple task takes
         # the SIMPLE_TASK path.
-        assert workflow._should_run_simple_task() is True
+        assert workflow._select_execution_path().path is ExecutionPath.SIMPLE_TASK
 
         # -- Half 1 (WRITE side): a demonstrated turn-cap exhaustion stamps
         # simple_saturated=True through a genuine scheduler merge write AND
         # the in-memory task dict.
-        outcome_1 = await workflow._run_simple_task()
+        outcome_1 = await workflow._run_single_session(ExecutionPath.SIMPLE_TASK)
         assert outcome_1 is None
         assert backend.blob['routing']['simple_saturated'] is True
         assert workflow.task['metadata']['routing']['simple_saturated'] is True
@@ -1247,7 +1248,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
         # Two writes landed in round 1: _invoke's routing-decision mirror
         # (fires first, so it still reads simple_saturated=False -- nothing
         # has stamped yet) then the stamp write itself (flips False->True;
-        # _stamp_simple_saturated carries `latest`/`history` forward
+        # _stamp_single_session_saturated carries `latest`/`history` forward
         # unchanged, unlike the mirror's own with_decision -- task_metadata.
         # RoutingState). Asserted on each write's OWN identity (its
         # simple_saturated value), not a bare count: a count-only assertion
@@ -1270,7 +1271,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
 
         # Idempotence: driving a second demonstrated exhaustion sees ONE
         # effective state (simple_saturated stays True, not re-toggled).
-        # _stamp_simple_saturated's own early return (already True) skips
+        # _stamp_single_session_saturated's own early return (already True) skips
         # its write this time, so exactly one NEW write lands -- _invoke's
         # routing-decision mirror -- and it must still carry
         # simple_saturated=True forward. This is the assertion that
@@ -1279,7 +1280,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
         # writes just as readily as one, provided round 1 had also
         # regressed to one write -- 0 == 1 - 1 is a false positive for the
         # same regression the round-1 checks above already guard against.
-        outcome_2 = await workflow._run_simple_task()
+        outcome_2 = await workflow._run_single_session(ExecutionPath.SIMPLE_TASK)
         assert outcome_2 is None
         assert backend.blob['routing']['simple_saturated'] is True
         assert workflow.task['metadata']['routing']['simple_saturated'] is True
@@ -1318,7 +1319,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
 
         # (a) the saturated label is retired -- the full PLAN path runs, not
         # SIMPLE_TASK.
-        assert workflow2._should_run_simple_task() is False
+        assert workflow2._select_execution_path().path is not ExecutionPath.SIMPLE_TASK
 
         outcome = (await workflow2.run()).outcome
         assert outcome == WorkflowOutcome.DONE
