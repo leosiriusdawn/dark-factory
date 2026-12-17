@@ -123,6 +123,7 @@ from escalation.models import (
     Escalation,
     EvidenceEntry,
     MainFixTaskRefusal,
+    ResolutionClassRequired,
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
@@ -140,7 +141,6 @@ from escalation.project_root_guard import ProjectRootGuard
 from escalation.queue import (
     AmendmentOutcome,
     EscalationQueue,
-    ResolutionClassRequired,
     blank_resolve_outcome,
 )
 from escalation.queue import observed_submit_response as _observed_submit_response

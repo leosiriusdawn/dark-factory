@@ -21,12 +21,16 @@ from shared.timestamps import parse_timestamp_or_warn
 
 from escalation import archive
 from escalation.amendments import (
-    MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
+    MAX_LATE_RESOLUTION_CHARS,
+    MAX_LATE_RESOLUTIONS,
     RepeatScope,
     append_amendment_capped,
+    build_late_resolution,
     elide,
     has_framing,
+    is_late_resolution_worth_capturing,
+    stamped_resolution_class,
 )
 from escalation.callback_delivery import Subscription, deliver
 
@@ -35,7 +39,7 @@ from escalation.callback_delivery import Subscription, deliver
 # so queue.py can never import dedupe.py, where the transform used to live.
 from escalation.canonical import canonical_root_cause
 from escalation.categories import require_registered_category
-from escalation.classify import classify_resolver_tier, default_resolution_class_for_resolver
+from escalation.classify import classify_resolver_tier
 
 # The declared-pin field's normalisation (strip / drop blanks / order-preserving
 # de-dup) is ONE contract with two sides — this writer and the read-side
@@ -53,16 +57,13 @@ from escalation.declared_pins import normalise_declarers
 from escalation.models import (
     PERSIST_CHECK_ABSENT,
     PERSIST_CHECK_UNREADABLE,
-    RESOLUTION_CLASS_REQUIRED_CODE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     LateResolution,
     cascade_resolved_by,
     max_severity,
-    note_to_file_class_conflict,
     recut_action_conflict,
-    resolution_class_missing,
 )
 from escalation.scan import read_escalation_for_scan
 
@@ -164,41 +165,6 @@ _ARCHIVE_NEGATIVE_CACHE_MAX_SIZE = 10_000
 # ``sweep.reap_orphan_locks`` uses it as its never-reap guard (a counter has no
 # ``.json`` record, so it would otherwise look permanently orphaned).
 SEQ_COUNTER_SUFFIX = '.seq'
-
-# Hard cap on the NUMBER of Escalation.late_resolutions entries — the
-# substantive resolutions that arrived after an automated sweep had already
-# closed the record (task 4495; see `_is_late_resolution_worth_capturing` for
-# why that is rare).  Same sole-writer/sole-trimmer, oldest-shed,
-# count-every-drop policy as
-# `escalation/src/escalation/amendments.py::MAX_AMENDMENTS`: `resolve()`'s
-# already-terminal branch owns both, and each shed entry increments the
-# record's `late_resolutions_truncated` so the TRUE total
-# (`len(list) + truncated`) never plateaus.
-#
-# OLDEST-shed is right here for the same reason it is right for `amendments`:
-# these entries are strictly ADDITIONAL to the record's own immutable
-# status/resolution/resolved_by, so nothing anchoring is stored only in this
-# list, and a reader triaging NOW wants the most recent finding.
-#
-# SIZED SMALLER THAN `escalation/src/escalation/amendments.py::MAX_AMENDMENTS`
-# (20) on purpose: an L2 folds repeatedly by design, but a SECOND late
-# resolution on one already-swept record means the
-# race recurred on the same escalation — a shape that should be exceptional, so
-# a low cap costs nothing real and keeps the envelope tight.
-#   whole list <= 8 * (1200 kept + ~70 marker + ~180 timestamp/keys) ~= 11 KB
-# — the same order as `root_cause_variants` (~7 KB), far under `amendments`.
-_MAX_LATE_RESOLUTIONS = 8
-
-# Per-ENTRY character cap on a captured `resolution`.  An entry count alone is
-# NOT a size bound: `resolution` is unbounded caller free text (an agent's full
-# finding), so 8 uncapped entries could add hundreds of KB to a record every
-# reader of a full record then parses.  Shares `MAX_AMENDMENT_DETAIL_CHARS`'s
-# sizing — both are the "prose" field of their entry — and the same in-band
-# marked elision, with the dropped characters counted on the record in
-# `late_resolutions_chars_elided` exactly as shed ENTRIES are counted in
-# `late_resolutions_truncated`.  The loss is a durable structured fact either
-# way, never log-only (INV-8).
-_MAX_LATE_RESOLUTION_CHARS = MAX_AMENDMENT_DETAIL_CHARS
 
 # Hard cap on the NUMBER of Escalation.root_cause_variants entries — the DISTINCT
 # pre-canonical root_cause spellings one L2 has been addressed by (task 3998).
@@ -438,137 +404,6 @@ def blank_resolve_outcome() -> ResolveOutcome:
         'late_resolution_captured': False,
         'resolution_class_corrected': None,
     }
-
-
-class ResolutionClassRequired(ValueError):
-    """A close of a record whose level requires a resolution_class stated none.
-
-    Raised before anything is written; :attr:`code` is the wire code
-    ``escalation/src/escalation/server.py::resolve_issue`` answers with, and the
-    message names the record, its level and the resolver.
-    """
-
-    code = RESOLUTION_CLASS_REQUIRED_CODE
-
-    def __init__(self, reason: str, *, resolved_by: str | None) -> None:
-        super().__init__(f'{reason} (resolved_by={resolved_by!r})')
-
-
-def _stamped_resolution_class(
-    escalation: Escalation, resolution_class: str | None, resolved_by: str | None,
-) -> str | None:
-    """The class a terminal write stamps: *resolution_class*, else the resolver default.
-
-    ``ResolutionClassRequired`` when *escalation*'s level requires a class and
-    neither supplies one (``models.resolution_class_missing``); ``ValueError``
-    with ``models.note_to_file_class_conflict``'s message when *escalation*
-    cannot carry that class.
-    """
-    stamped = (
-        resolution_class if resolution_class is not None
-        else default_resolution_class_for_resolver(resolved_by)
-    )
-    missing = resolution_class_missing(escalation, stamped)
-    if missing is not None:
-        raise ResolutionClassRequired(missing, resolved_by=resolved_by)
-    conflict = note_to_file_class_conflict(escalation, stamped)
-    if conflict is not None:
-        raise ValueError(conflict)
-    return stamped
-
-
-def _is_late_resolution_worth_capturing(
-    esc: Escalation, resolution: str, resolved_by: str | None,
-) -> bool:
-    """Should this already-terminal ``resolve()`` PRESERVE its incoming text?
-
-    The capture exists for one shape — the W9-δ auto-dismiss race (task 4495,
-    esc-3902-1) — and is deliberately narrow, because a forensic field is only
-    high-signal while it stays rare.  Every conjunct below suppresses a shape
-    that already happens routinely in this system:
-
-    - ``esc.status == 'dismissed'`` — a stored *resolve* already carries a
-      substantive finding of its own, so a second one displaces nothing.  Only a
-      DISMISSAL closed the record without one.
-
-    - stored tier is ``'reaper-sweep'`` — the close was AUTOMATED (a sweep that
-      never read the record), so the incoming text is strictly more informative
-      than what it lost the race to.  Without this, every ordinary idempotent
-      double-resolve of a human- or steward-closed record would append an entry.
-
-    - incoming tier is NOT ``'reaper-sweep'`` — an auto-dismisser re-closing an
-      already-auto-dismissed record is routine bookkeeping, not a lost finding.
-      This is what keeps ``orchestrator.workflow``'s idempotent auto-dismiss
-      backstops (five call sites) and ``test_workflow_escalated_steward_stall``'s
-      deliberate re-dismissals silent.
-
-    - the incoming ``resolution`` is non-empty and DIFFERENT from the stored one
-      — an empty or byte-identical retry preserves nothing the record lacks.
-
-    The ``'cascade'`` tier is deliberately NOT excluded on the incoming side
-    alongside ``'reaper-sweep'``, even though it is equally automated.  ``resolve()``'s L2 member cascade forwards
-    the L2's OWN resolution text to every member, so what reaches an
-    already-swept member can be a human's substantive finding about the whole
-    cluster — exactly the loss this capture exists to prevent, arriving through
-    a different door.  A cascade is not a RACE, though, so
-    ``_capture_late_resolution`` logs it at INFO as a cascade forward rather
-    than at WARNING as a late arrival: the rarity the field's signal depends on
-    is defended in the LOG, where the noise would otherwise be, not by dropping
-    a finding on the floor.
-
-    BOTH resolver-tier tests go through ``escalation.classify.classify_resolver_tier``
-    rather than re-deriving an ``'auto-dismissed'`` literal here, so the
-    reaper-sweep membership stays single-sited in classify.py (INV-5) and a
-    future member added to ``_REAPER_SWEEP_RESOLVERS`` is covered by construction
-    rather than silently starting to generate noise.
-
-    Pure — no I/O, no mutation.  The caller holds ``escalation_id_lock``, so
-    *esc* is the record as it is inside the critical section.
-    """
-    if esc.status != 'dismissed':
-        return False
-    if classify_resolver_tier(esc.resolved_by) != 'reaper-sweep':
-        return False
-    if classify_resolver_tier(resolved_by) == 'reaper-sweep':
-        return False
-    return bool(resolution) and resolution != esc.resolution
-
-
-def _build_late_resolution(
-    *, resolution: str, resolved_by: str | None, dismiss: bool,
-    prior_resolution_class: str | None, ruled_by_human: bool | None, timestamp: str,
-) -> tuple[LateResolution, int]:
-    """Build one :class:`~escalation.models.LateResolution`, size-bounded.
-
-    Modelled on ``escalation/src/escalation/amendments.py::_build_amendment``:
-    the single site that maps a ``resolve()`` argument set onto the entry's key
-    names, and the single site
-    that applies the per-entry character cap (``_MAX_LATE_RESOLUTION_CHARS``)
-    that turns ``_MAX_LATE_RESOLUTIONS`` from an entry count into an actual size
-    bound.  Elision is marked in-band and the dropped total is returned so the
-    caller can make it durable on the record rather than log-only.
-
-    *timestamp* is passed in rather than read here so the queue's write
-    chokepoint owns the clock — a caller can never backdate a capture.
-
-    The arguments are exactly the facts ``resolve()`` receives.  The finer C1
-    action is NOT among them and the entry carries no key for it: the action is
-    stamped onto the record by ``server.resolve_issue`` before the call, on a
-    path an already-terminal record never takes (see the ``LateResolution``
-    docstring).
-
-    Returns ``(entry, chars_elided)``.
-    """
-    kept, lost = elide(resolution, _MAX_LATE_RESOLUTION_CHARS, 'late-resolution')
-    entry: LateResolution = {
-        'timestamp': timestamp,
-        'resolution': kept,
-        'resolved_by': resolved_by,
-        'dismiss': dismiss,
-        'prior_resolution_class': prior_resolution_class,
-        'ruled_by_human': ruled_by_human,
-    }
-    return entry, lost
 
 
 def _warn_cross_tier_duplicates(root_paths: list[Path], archive_paths: list[Path]) -> None:
@@ -1372,7 +1207,7 @@ class EscalationQueue:
         inside the critical section before anything is written. A record whose
         level requires a class (``models.CLASS_REQUIRED_LEVELS``, level 2) closed
         with neither an explicit class nor a non-null resolver default raises
-        ``ResolutionClassRequired`` there too, so the refusal writes nothing
+        ``models.ResolutionClassRequired`` there too, so the refusal writes nothing
         (INV-1; plans/instruments-honesty-prd.md decision 8).
 
         ``ruled_by_human`` (plans/instruments-honesty-prd.md decision 9): the
@@ -1400,7 +1235,7 @@ class EscalationQueue:
         but when the stored close was an AUTOMATED sweep and the incoming call
         is a substantive human/agent resolution, the incoming text is appended to
         ``late_resolutions`` and persisted IN PLACE, root or archive, by a second,
-        terminal-tier mutation.  ``_is_late_resolution_worth_capturing`` is the
+        terminal-tier mutation.  ``amendments.py::is_late_resolution_worth_capturing`` is the
         predicate, ``_capture_late_resolution`` the capture itself.  A record
         that vanishes between the two answers ``None``.
 
@@ -1473,7 +1308,7 @@ class EscalationQueue:
             outcome.update(blank_resolve_outcome())
 
         def apply(esc: Escalation) -> bool:
-            stamped_class = _stamped_resolution_class(esc, resolution_class, resolved_by)
+            stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
                 outcome['applied'] = True
                 outcome['prior_status'] = esc.status
@@ -1567,7 +1402,7 @@ class EscalationQueue:
         record not pending, or found no file in the queue root.  Terminal is absorbing, so that stays true; the
         capture is its own terminal-tier mutation (:meth:`_mutate_terminal`),
         which re-reads the record under the lock, so the predicate
-        (:func:`_is_late_resolution_worth_capturing`), the outcome fields and
+        (:func:`escalation.amendments.is_late_resolution_worth_capturing`), the outcome fields and
         the write all concern the same record.
 
         Fails closed and loud, never crashing the ``resolve()`` it rode in on:
@@ -1594,7 +1429,7 @@ class EscalationQueue:
                 outcome['prior_status'] = esc.status
                 outcome['prior_resolved_by'] = esc.resolved_by
             logger.info(f'Escalation {escalation_id} already {esc.status}; resolve() is a no-op')
-            if not _is_late_resolution_worth_capturing(esc, resolution, resolved_by):
+            if not is_late_resolution_worth_capturing(esc, resolution, resolved_by):
                 return False
 
             prior_class = esc.resolution_class
@@ -1619,14 +1454,14 @@ class EscalationQueue:
             corrected: str | None = None
             if esc.resolution_class == 'benign':
                 # `resolution_class` was validated against RESOLUTION_CLASSES at
-                # the top of `resolve` and paired through _stamped_resolution_class,
+                # the top of `resolve` and paired through stamped_resolution_class,
                 # so the incoming value is known-legal here.
-                candidate = _stamped_resolution_class(
+                candidate = stamped_resolution_class(
                     esc, resolution_class or 'actionable', resolved_by,
                 )
                 corrected = candidate if candidate != esc.resolution_class else None
 
-            entry, chars_elided = _build_late_resolution(
+            entry, chars_elided = build_late_resolution(
                 resolution=resolution,
                 resolved_by=resolved_by,
                 dismiss=dismiss,
@@ -1643,8 +1478,8 @@ class EscalationQueue:
             # to the record's own immutable terminal state, and a reader
             # triaging NOW wants the most recent finding.
             dropped_entries = 0
-            if len(esc.late_resolutions) > _MAX_LATE_RESOLUTIONS:
-                dropped_entries = len(esc.late_resolutions) - _MAX_LATE_RESOLUTIONS
+            if len(esc.late_resolutions) > MAX_LATE_RESOLUTIONS:
+                dropped_entries = len(esc.late_resolutions) - MAX_LATE_RESOLUTIONS
                 esc.late_resolutions = esc.late_resolutions[dropped_entries:]
                 esc.late_resolutions_truncated += dropped_entries
             if corrected is not None:
@@ -1686,7 +1521,7 @@ class EscalationQueue:
         # an L2 re-resolves every member under `l2-cascade:<id>`, and a member a
         # sweep had already auto-dismissed captures that forwarded text.  The
         # capture itself is still wanted (the L2's resolution can be a human's
-        # substantive finding — see _is_late_resolution_worth_capturing), but
+        # substantive finding — see is_late_resolution_worth_capturing), but
         # calling it a late arrival "after that automated dismissal" would
         # describe a race that did not happen, and at WARNING it would dilute
         # the signal the real thing is supposed to carry.  Same facts, honest
@@ -1714,19 +1549,19 @@ class EscalationQueue:
         if captured.dropped:
             logger.warning(
                 'resolve: %s shed %d oldest late resolution(s) at '
-                'the _MAX_LATE_RESOLUTIONS=%d cap (running total '
+                'the MAX_LATE_RESOLUTIONS=%d cap (running total '
                 "truncated=%d); the record's own terminal state is "
                 'unaffected',
-                escalation_id, captured.dropped, _MAX_LATE_RESOLUTIONS,
+                escalation_id, captured.dropped, MAX_LATE_RESOLUTIONS,
                 esc.late_resolutions_truncated,
             )
         if captured.chars_elided:
             logger.warning(
                 'resolve: %s elided %d char(s) from a captured late '
-                'resolution at the _MAX_LATE_RESOLUTION_CHARS=%d cap '
+                'resolution at the MAX_LATE_RESOLUTION_CHARS=%d cap '
                 '(running total elided=%d); the kept text is the HEAD '
                 'of what was submitted and says so in-band',
-                escalation_id, captured.chars_elided, _MAX_LATE_RESOLUTION_CHARS,
+                escalation_id, captured.chars_elided, MAX_LATE_RESOLUTION_CHARS,
                 esc.late_resolutions_chars_elided,
             )
         return esc
@@ -1851,7 +1686,7 @@ class EscalationQueue:
         mutated at all — an invalid value raises ``ValueError`` naming the
         legal values and leaves the passed-in object untouched (INV-1).  When
         ``None``, the stamp defaults per *resolved_by* via
-        ``_stamped_resolution_class``, the stamp site ``resolve()``,
+        ``amendments.py::stamped_resolution_class``, the stamp site ``resolve()``,
         ``submit_resolved`` and ``_capture_late_resolution`` share (INV-5).
         An unregistered ``escalation.category`` likewise raises
         ``UnregisteredEscalationCategory`` before any mutation (see
@@ -1878,7 +1713,7 @@ class EscalationQueue:
                 f'invalid resolution_class {resolution_class!r}; '
                 f'expected one of {sorted(RESOLUTION_CLASSES)} or None'
             )
-        stamped_class = _stamped_resolution_class(escalation, resolution_class, resolved_by)
+        stamped_class = stamped_resolution_class(escalation, resolution_class, resolved_by)
 
         # Step 1: mutate in memory
         escalation.status = 'resolved'

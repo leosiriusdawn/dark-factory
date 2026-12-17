@@ -31,6 +31,8 @@ from escalation.amendments import (
     MAX_AMENDMENT_LINE_CHARS,
     MAX_AMENDMENT_OPTIONS,
     MAX_AMENDMENTS,
+    MAX_LATE_RESOLUTION_CHARS,
+    MAX_LATE_RESOLUTIONS,
     amendment_room,
 )
 from escalation.classify import (
@@ -38,14 +40,11 @@ from escalation.classify import (
     effective_benign,
     resolver_tier,
 )
-from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation
+from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation, ResolutionClassRequired
 from escalation.queue import (
-    _MAX_LATE_RESOLUTION_CHARS,
-    _MAX_LATE_RESOLUTIONS,
     _MAX_ROOT_CAUSE_VARIANTS,
     AmendmentOutcome,
     EscalationQueue,
-    ResolutionClassRequired,
     ResolveOutcome,
 )
 
@@ -8559,7 +8558,7 @@ class TestLateResolutionCaptureFailsClosed:
             'esc-3902-1', 'Auto-dismissed: steward interrupted (attempt cap)',
             dismiss=True, resolved_by='auto-dismissed',
         )
-        for i in range(_MAX_LATE_RESOLUTIONS):
+        for i in range(MAX_LATE_RESOLUTIONS):
             queue.resolve(
                 'esc-3902-1', f'earlier finding {i}',
                 resolved_by='claude-task-3902-steward', resolution_class='benign',
@@ -8572,7 +8571,7 @@ class TestLateResolutionCaptureFailsClosed:
         queue = self._at_the_cap(tmp_path)
         before = queue.get('esc-3902-1')
         assert before is not None
-        assert len(before.late_resolutions) == _MAX_LATE_RESOLUTIONS, 'setup: at the cap'
+        assert len(before.late_resolutions) == MAX_LATE_RESOLUTIONS, 'setup: at the cap'
         assert before.resolution_class == 'benign', f'setup: {before.resolution_class!r}'
         self._fail_the_write(monkeypatch)
 
@@ -9285,22 +9284,22 @@ class TestLateResolutionBounds:
         overshoot = 3
 
         with caplog.at_level(logging.WARNING, logger='escalation.queue'):
-            for i in range(_MAX_LATE_RESOLUTIONS + overshoot):
+            for i in range(MAX_LATE_RESOLUTIONS + overshoot):
                 queue.resolve(
                     'esc-3902-1', f'finding number {i}',
                     resolved_by='claude-task-3902-steward',
                 )
                 on_disk = queue.get('esc-3902-1')
                 assert on_disk is not None
-                assert len(on_disk.late_resolutions) <= _MAX_LATE_RESOLUTIONS, (
+                assert len(on_disk.late_resolutions) <= MAX_LATE_RESOLUTIONS, (
                     f'an over-cap list existed on disk after call {i}: '
-                    f'{len(on_disk.late_resolutions)} > {_MAX_LATE_RESOLUTIONS} — '
+                    f'{len(on_disk.late_resolutions)} > {MAX_LATE_RESOLUTIONS} — '
                     'the trim must share the append\'s single write'
                 )
 
         record = queue.get('esc-3902-1')
         assert record is not None
-        assert len(record.late_resolutions) == _MAX_LATE_RESOLUTIONS
+        assert len(record.late_resolutions) == MAX_LATE_RESOLUTIONS
         assert record.late_resolutions_truncated == overshoot, (
             f'every drop must be counted on the record: '
             f'{record.late_resolutions_truncated!r} != {overshoot}'
@@ -9310,10 +9309,10 @@ class TestLateResolutionBounds:
         kept = [e['resolution'] for e in record.late_resolutions]
         assert kept == [
             f'finding number {i}'
-            for i in range(overshoot, _MAX_LATE_RESOLUTIONS + overshoot)
+            for i in range(overshoot, MAX_LATE_RESOLUTIONS + overshoot)
         ], f'expected the most-recent window, got {kept}'
         assert len(record.late_resolutions) + record.late_resolutions_truncated == (
-            _MAX_LATE_RESOLUTIONS + overshoot
+            MAX_LATE_RESOLUTIONS + overshoot
         ), 'the TRUE total must keep climbing past the cap'
 
         warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -9331,7 +9330,7 @@ class TestLateResolutionBounds:
         """
         queue = self._auto_dismissed(tmp_path)
         overshoot = 250
-        long_text = 'x' * (_MAX_LATE_RESOLUTION_CHARS + overshoot)
+        long_text = 'x' * (MAX_LATE_RESOLUTION_CHARS + overshoot)
 
         with caplog.at_level(logging.WARNING, logger='escalation.queue'):
             queue.resolve(
@@ -9342,7 +9341,7 @@ class TestLateResolutionBounds:
         assert record is not None
         stored = record.late_resolutions[0]['resolution']
         assert stored != long_text, 'an over-long resolution must be elided'
-        assert stored.startswith('x' * _MAX_LATE_RESOLUTION_CHARS), (
+        assert stored.startswith('x' * MAX_LATE_RESOLUTION_CHARS), (
             'the HEAD of the finding must be what is kept'
         )
         assert 'elided' in stored, (
@@ -9366,7 +9365,7 @@ class TestLateResolutionBounds:
 
         for i in range(3):
             queue.resolve(
-                'esc-3902-1', f'{i}' + 'y' * (_MAX_LATE_RESOLUTION_CHARS + overshoot - 1),
+                'esc-3902-1', f'{i}' + 'y' * (MAX_LATE_RESOLUTION_CHARS + overshoot - 1),
                 resolved_by='claude-task-3902-steward',
             )
 
