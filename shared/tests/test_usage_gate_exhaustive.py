@@ -40,7 +40,7 @@ from shared.invocation_outcome import (
     GEMINI_CAP_PATTERNS,
     NEAR_CAP_PREFIXES,
 )
-from shared.testing import drive_to
+from shared.testing import claim_probe, drive_to
 from shared.usage_gate import (
     AccountLease,
     AccountPhase,
@@ -982,131 +982,122 @@ class TestTokenResolution:
 
 
 # =========================================================================
-# TestRefreshCappedAccounts
+# TestReopenExpiredCaps
 # =========================================================================
 
 
-@pytest.mark.asyncio
-class TestRefreshCappedAccounts:
-    """_refresh_capped_accounts: uncapping logic based on resets_at."""
+def reset_ahead(delta: timedelta) -> datetime:
+    """An aware, whole-minute instant at least *delta* from now: a reset a cap banner can carry."""
+    return (datetime.now(UTC) + delta).replace(second=0, microsecond=0) + timedelta(minutes=1)
 
-    async def test_past_resets_at_uncaps(self):
+
+class TestReopenExpiredCaps:
+    """reopen_expired_caps: the clock's edge out of CAPPED, by each account's reset."""
+
+    def test_past_resets_at_uncaps(self):
+        gate = make_gate(['a'])
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        assert gate.reopen_expired_caps(now=reset + timedelta(minutes=5)) is True
+        assert account(gate, 'a').phase is AccountPhase.PROBING
+
+    def test_future_resets_at_stays_capped(self):
+        gate = make_gate(['a'])
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=2)))
+        assert gate.reopen_expired_caps() is False
+        assert gate.capped_account_names == ('a',)
+
+    def test_none_resets_at_stays_capped(self):
         gate = make_gate(['a'])
         drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=5)
-        gate._accounts[0].pause_started_at = datetime.now(UTC) - timedelta(minutes=10)
-        result = await gate._refresh_capped_accounts()
-        assert result is True
-        assert gate._accounts[0].capped is False
+        assert gate.reopen_expired_caps(now=datetime.now(UTC) + timedelta(days=30)) is False
+        assert gate.capped_account_names == ('a',)
 
-    async def test_future_resets_at_stays_capped(self):
-        gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=2)
-        result = await gate._refresh_capped_accounts()
-        assert result is False
-        assert gate._accounts[0].capped is True
-
-    async def test_none_resets_at_stays_capped(self):
-        gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = None
-        result = await gate._refresh_capped_accounts()
-        assert result is False
-        assert gate._accounts[0].capped is True
-
-    async def test_mixed_past_future_none(self):
+    def test_mixed_past_future_none(self):
         gate = make_gate(['a', 'b', 'c'])
-        for acct in gate._accounts:
-            drive_to(gate, acct.name, AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        gate._accounts[0].pause_started_at = datetime.now(UTC) - timedelta(minutes=5)
-        gate._accounts[1].resets_at = datetime.now(UTC) + timedelta(hours=2)
-        gate._accounts[2].resets_at = None
-        result = await gate._refresh_capped_accounts()
-        assert result is True
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is True
-        assert gate._accounts[2].capped is True
+        soon = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=soon)
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=soon + timedelta(hours=2))
+        drive_to(gate, 'c', AccountPhase.CAPPED)
+        assert gate.reopen_expired_caps(now=soon + timedelta(minutes=1)) is True
+        assert account(gate, 'a').phase is AccountPhase.PROBING
+        assert gate.capped_account_names == ('b', 'c')
 
-    async def test_already_uncapped_no_change(self):
+    def test_already_uncapped_no_change(self):
         gate = make_gate(['a'])
-        # Not capped, no changes expected
-        result = await gate._refresh_capped_accounts()
-        assert result is False
-        assert gate._accounts[0].capped is False
+        assert gate.reopen_expired_caps() is False
+        assert account(gate, 'a').phase is AccountPhase.AVAILABLE
 
-    async def test_gate_reopens_when_any_uncapped(self):
+    def test_gate_reopens_when_any_uncapped(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        gate._accounts[0].pause_started_at = datetime.now(UTC) - timedelta(minutes=5)
-        gate._open.clear()
-        await gate._refresh_capped_accounts()
-        assert gate._open.is_set() is True
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        assert gate.is_paused is True
+        gate.reopen_expired_caps(now=reset)
+        assert gate.is_paused is False
 
-    async def test_gate_stays_closed_when_none_uncapped(self):
+    def test_gate_stays_closed_when_none_uncapped(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=2)
-        gate._open.clear()
-        await gate._refresh_capped_accounts()
-        assert gate._open.is_set() is False
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=2)))
+        gate.reopen_expired_caps()
+        assert gate.is_paused is True
 
-    async def test_pause_duration_tracked(self):
+    def test_pause_duration_tracked(self):
+        """Reopening consumes the pause into a fixed total, which stops growing once open."""
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        gate._accounts[0].pause_started_at = datetime.now(UTC) - timedelta(seconds=60)
-        # step-29/30: _total_pause_secs is gate-level-only, so backdate the
-        # gate clock the cap stamped to match the per-account backdate.
-        gate._pause_started_at = datetime.now(UTC) - timedelta(seconds=60)
-        await gate._refresh_capped_accounts()
-        assert gate._total_pause_secs == pytest.approx(60, abs=2)
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        gate.reopen_expired_caps(now=reset)
+        total = gate.total_pause_secs
+        assert total > 0
+        assert gate.total_pause_secs == total
 
-    async def test_pause_started_at_cleared_on_uncap(self):
-        gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        gate._accounts[0].pause_started_at = datetime.now(UTC) - timedelta(minutes=5)
-        await gate._refresh_capped_accounts()
-        assert gate._accounts[0].pause_started_at is None
+    @pytest.mark.asyncio
+    async def test_uncap_writes_resumed_row(self):
+        """Leaving CAPPED on the clock answers the cap_hit with a resumed row."""
+        store = RecordingCostStore()
+        gate = make_gate(['a'], cost_store=store)
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        gate.reopen_expired_caps(now=reset)
+        await gate.flush_events()
+        assert [(row.event_type, row.details) for row in store.rows] == [
+            ('cap_hit', store.rows[0].details),
+            ('resumed', {'label': 'reset time passed'}),
+        ]
 
-    async def test_multiple_accounts_uncap_simultaneously(self):
+    def test_multiple_accounts_uncap_simultaneously(self):
         gate = make_gate(['a', 'b'])
-        for acct in gate._accounts:
-            drive_to(gate, acct.name, AccountPhase.CAPPED)
-            acct.resets_at = datetime.now(UTC) - timedelta(minutes=1)
-            acct.pause_started_at = datetime.now(UTC) - timedelta(minutes=5)
-        result = await gate._refresh_capped_accounts()
-        assert result is True
-        assert all(not a.capped for a in gate._accounts)
-        assert gate._open.is_set() is True
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        drive_to(gate, 'b', AccountPhase.CAPPED, resets_at=reset)
+        assert gate.reopen_expired_caps(now=reset) is True
+        assert gate.capped_account_names == ()
+        assert gate.is_paused is False
 
     # --- near_cap clearing on uncap ---
 
-    async def test_clears_near_cap_on_uncap(self):
+    def test_clears_near_cap_on_uncap(self):
         # near_cap AND capped: when reset time passes, uncap should also clear near_cap.
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].near_cap = True
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
-        gate._accounts[0].pause_started_at = datetime.now(UTC) - timedelta(minutes=5)
-        result = await gate._refresh_capped_accounts()
-        assert result is True
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[0].near_cap is False
+        reset = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
+        gate.detect_cap_hit('', "You're close to your usage limit", oauth_token=token_for('a'))
+        assert account(gate, 'a').near_cap is True
+        assert gate.reopen_expired_caps(now=reset) is True
+        snap = account(gate, 'a')
+        assert snap.phase is AccountPhase.PROBING
+        assert snap.near_cap is False
 
-    async def test_does_not_clear_near_cap_when_still_capped(self):
+    def test_does_not_clear_near_cap_when_still_capped(self):
         # Regression guard: near_cap must NOT be touched when account stays capped.
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].near_cap = True
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=2)
-        result = await gate._refresh_capped_accounts()
-        assert result is False
-        assert gate._accounts[0].capped is True
-        assert gate._accounts[0].near_cap is True
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=2)))
+        gate.detect_cap_hit('', "You're close to your usage limit", oauth_token=token_for('a'))
+        assert gate.reopen_expired_caps() is False
+        snap = account(gate, 'a')
+        assert snap.phase is AccountPhase.CAPPED
+        assert snap.near_cap is True
 
 
 # =========================================================================
@@ -1144,110 +1135,101 @@ class TestBeforeInvokeCore:
         lease = await gate.before_invoke()
         assert lease is not None
         assert lease.token == 'fake-token-a'
-        assert gate._accounts[0].probing is False
-        assert gate._accounts[0].probe_in_flight is True
-        # Gate should be cleared (not set) to block other tasks
-        assert gate._open.is_set() is False
+        assert account(gate, 'a').phase is AccountPhase.PROBE_IN_FLIGHT
+        # The claim closes the gate to every other task until it settles.
+        assert gate.try_lease() is None
 
     async def test_session_budget_below_limit(self):
         gate = make_gate(['a'], session_budget_usd=10.0)
-        gate._cumulative_cost = 5.0
+        gate.on_agent_complete(5.0)
         lease = await gate.before_invoke()
         assert lease is not None
         assert lease.token == 'fake-token-a'
 
     async def test_session_budget_at_exact_limit_raises(self):
         gate = make_gate(['a'], session_budget_usd=10.0)
-        gate._cumulative_cost = 10.0
+        gate.on_agent_complete(10.0)
         with pytest.raises(SessionBudgetExhausted):
             await gate.before_invoke()
 
     async def test_session_budget_above_limit_raises(self):
         gate = make_gate(['a'], session_budget_usd=10.0)
-        gate._cumulative_cost = 15.0
+        gate.on_agent_complete(15.0)
         with pytest.raises(SessionBudgetExhausted) as exc_info:
             await gate.before_invoke()
         assert exc_info.value.cumulative_cost == 15.0
 
     async def test_session_budget_not_configured(self):
         gate = make_gate(['a'], session_budget_usd=None)
-        gate._cumulative_cost = 999999.0
+        gate.on_agent_complete(999999.0)
         lease = await gate.before_invoke()
         assert lease is not None
         assert lease.token == 'fake-token-a'
 
     async def test_session_budget_float_edge(self):
         gate = make_gate(['a'], session_budget_usd=10.0)
-        gate._cumulative_cost = 9.999999999
+        gate.on_agent_complete(9.999999999)
         # 9.999999999 < 10.0, so should not raise
         lease = await gate.before_invoke()
         assert lease is not None
         assert lease.token == 'fake-token-a'
 
     async def test_no_accounts_raises_runtime_error(self):
-        gate = make_gate(['a'])
-        gate._accounts.clear()
+        gate = make_gate([])
         with pytest.raises(RuntimeError, match='No OAuth accounts'):
             await gate.before_invoke()
 
     async def test_blocks_when_all_capped(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=5)
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(gate.before_invoke(), timeout=0.1)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+        waiter = asyncio.create_task(gate.before_invoke())
+        try:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not waiter.done()
+        finally:
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
 
     async def test_unblocks_when_gate_opened(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=5)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+        waiter = asyncio.create_task(gate.before_invoke())
+        await asyncio.sleep(0)
+        assert not waiter.done()
 
-        async def open_gate_soon():
-            await asyncio.sleep(0.05)
-            drive_to(gate, 'a', AccountPhase.AVAILABLE)
-            gate._open.set()
+        drive_to(gate, 'a', AccountPhase.AVAILABLE)
 
-        task = asyncio.create_task(open_gate_soon())
-        lease = await asyncio.wait_for(gate.before_invoke(), timeout=1.0)
+        lease = await waiter
         assert lease is not None
         assert lease.token == 'fake-token-a'
-        await task
 
     async def test_failover_event_on_account_change(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a', 'b'], cost_store=cost_store)
+        store = RecordingCostStore()
+        gate = make_gate(['a', 'b'], cost_store=store)
+        await gate.before_invoke()  # served by 'a'
         drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._last_account_name = 'a'
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            await gate.before_invoke()
-        mock_fire.assert_called_once()
-        args = mock_fire.call_args[0]
-        assert args[0] == 'b'
-        assert args[1] == 'failover'
+        await gate.before_invoke()  # served by 'b'
+        await gate.flush_events()
+        assert [(row.account_name, row.details) for row in store.of_type('failover')] == [
+            ('b', {'from': 'a', 'to': 'b'}),
+        ]
 
     async def test_no_failover_event_on_first_invoke(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a'], cost_store=cost_store)
-        assert gate._last_account_name is None
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            await gate.before_invoke()
-        mock_fire.assert_not_called()
+        store = RecordingCostStore()
+        gate = make_gate(['a'], cost_store=store)
+        await gate.before_invoke()
+        await gate.flush_events()
+        assert store.rows == []
 
     async def test_no_failover_event_when_same_account(self):
-        cost_store = make_mock_cost_store()
-        gate = make_gate(['a'], cost_store=cost_store)
-        gate._last_account_name = 'a'
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            await gate.before_invoke()
-        mock_fire.assert_not_called()
-
-    async def test_no_cost_event_when_no_cost_store(self):
-        gate = make_gate(['a', 'b'], cost_store=None)
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._last_account_name = 'a'
-        with patch.object(gate, '_fire_cost_event') as mock_fire:
-            await gate.before_invoke()
-        mock_fire.assert_not_called()
+        store = RecordingCostStore()
+        gate = make_gate(['a'], cost_store=store)
+        await gate.before_invoke()
+        await gate.before_invoke()
+        await gate.flush_events()
+        assert store.rows == []
 
 
 # =========================================================================
@@ -1256,78 +1238,80 @@ class TestBeforeInvokeCore:
 
 
 class TestConfirmAccountOk:
-    """confirm_account_ok: clearing probing state."""
+    """confirm_account_ok: settling a probe claim, and clearing near_cap."""
+
+    _NEAR = "You're close to reaching your usage limit. Your plan resets in 4h."
 
     def test_clears_probe_in_flight(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._accounts[0].probe_in_flight is False
-
-    def test_resets_probe_count(self):
-        gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
-        gate._accounts[0].probe_count = 5
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._accounts[0].probe_count == 0
+        lease = claim_probe(gate, 'a')
+        gate.confirm_account_ok(lease.token)
+        assert account(gate, 'a').phase is AccountPhase.AVAILABLE
+        assert gate.probe_in_flight_account_names == ()
 
     def test_opens_gate(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
-        gate._open.clear()
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._open.is_set() is True
+        lease = claim_probe(gate, 'a')
+        assert gate.try_lease() is None  # the claim holds the gate for its holder
+        gate.confirm_account_ok(lease.token)
+        reopened = gate.try_lease()
+        assert reopened is not None
+        assert reopened.name == 'a'
 
-    def test_noop_when_probe_in_flight_false(self):
-        gate = make_gate(['a'])
-        gate._accounts[0].probe_count = 3
-        gate.confirm_account_ok(gate._accounts[0].token)
-        # probe_count should NOT be reset when probe_in_flight was already False
-        assert gate._accounts[0].probe_count == 3
+    def test_noop_when_no_probe_claim(self):
+        gate = make_gate(['a', 'b'])
+        drive_to(gate, 'b', AccountPhase.CAPPED)
+        before = gate.account_snapshot()
+        gate.confirm_account_ok(token_for('a'))
+        gate.confirm_account_ok(token_for('b'))
+        # No claim to settle: no edge is taken on either account.
+        assert gate.account_snapshot() == before
 
     def test_noop_with_none_token(self):
         gate = make_gate(['a'])
+        lease = claim_probe(gate, 'a')
         gate.confirm_account_ok(None)
-        # Just verifying no exception
+        assert gate.probe_in_flight_account_names == (lease.name,)
 
     def test_noop_with_unknown_token(self):
         gate = make_gate(['a'])
+        lease = claim_probe(gate, 'a')
         gate.confirm_account_ok('completely-unknown-token')
-        # Just verifying no exception
+        assert gate.probe_in_flight_account_names == (lease.name,)
 
     def test_no_crash_with_empty_accounts(self):
-        gate = make_gate(['a'])
-        gate._accounts.clear()
+        gate = make_gate([])
         gate.confirm_account_ok('any-token')
-        # No crash
+        assert gate.account_snapshot() == ()
 
     # --- near_cap clearing ---
 
     def test_clears_near_cap_with_probe_in_flight(self):
         gate = make_gate(['a'])
-        gate._accounts[0].near_cap = True
-        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._accounts[0].near_cap is False
+        lease = claim_probe(gate, 'a')
+        gate.detect_cap_hit('', self._NEAR, oauth_token=lease.token)
+        assert account(gate, 'a').near_cap is True
+        gate.confirm_account_ok(lease.token)
+        assert account(gate, 'a').near_cap is False
 
     def test_clears_near_cap_without_probe_in_flight(self):
         # Happy-path bug guard: near_cap clears when billing resets and the probe never ran.
         gate = make_gate(['a'])
-        gate._accounts[0].near_cap = True
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._accounts[0].near_cap is False
+        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+        gate.confirm_account_ok(token_for('a'))
+        assert account(gate, 'a').near_cap is False
 
     def test_does_not_clear_near_cap_with_none_token(self):
         gate = make_gate(['a'])
-        gate._accounts[0].near_cap = True
+        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
         gate.confirm_account_ok(None)
-        assert gate._accounts[0].near_cap is True
+        assert account(gate, 'a').near_cap is True
 
     def test_does_not_clear_near_cap_with_unknown_token(self):
         gate = make_gate(['a'])
-        gate._accounts[0].near_cap = True
+        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
         gate.confirm_account_ok('completely-unknown-token')
-        assert gate._accounts[0].near_cap is True
+        assert account(gate, 'a').near_cap is True
 
     def test_near_cap_resets_after_confirm_then_warning(self):
         """Locks in the clear/re-detect contract for near_cap.
@@ -1340,20 +1324,16 @@ class TestConfirmAccountOk:
         """
         gate = make_gate(['a'])
         # Step 1: trigger a NEAR_CAP warning — near_cap should become True
-        gate.detect_cap_hit(
-            '', "You're close to reaching your usage limit. Your plan resets in 4h."
-        )
-        assert gate._accounts[0].near_cap is True
+        gate.detect_cap_hit('', self._NEAR)
+        assert account(gate, 'a').near_cap is True
 
         # Step 2: a successful invocation clears near_cap
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._accounts[0].near_cap is False
+        gate.confirm_account_ok(token_for('a'))
+        assert account(gate, 'a').near_cap is False
 
         # Step 3: the same NEAR_CAP warning fires again — near_cap must be re-set to True
-        gate.detect_cap_hit(
-            '', "You're close to reaching your usage limit. Your plan resets in 4h."
-        )
-        assert gate._accounts[0].near_cap is True
+        gate.detect_cap_hit('', self._NEAR)
+        assert account(gate, 'a').near_cap is True
 
     def test_confirm_account_ok_on_capped_account_behavior(self):
         """confirm_account_ok clears near_cap even when the account is capped.
@@ -1364,10 +1344,12 @@ class TestConfirmAccountOk:
         """
         gate = make_gate(['a'])
         drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate._accounts[0].near_cap = True
-        gate.confirm_account_ok(gate._accounts[0].token)
-        assert gate._accounts[0].near_cap is False  # cleared unconditionally
-        assert gate._accounts[0].capped is True  # capped state is untouched
+        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+        assert account(gate, 'a').near_cap is True
+        gate.confirm_account_ok(token_for('a'))
+        snap = account(gate, 'a')
+        assert snap.near_cap is False  # cleared unconditionally
+        assert snap.phase is AccountPhase.CAPPED  # capped state is untouched
 
 
 # =========================================================================
@@ -1396,16 +1378,16 @@ class TestProperties:
         assert gate.is_paused is False
 
     def test_is_paused_no_accounts(self):
-        gate = make_gate(['a'])
-        gate._accounts.clear()
+        gate = make_gate([])
         assert gate.is_paused is False
 
     # --- paused_reason ---
 
-    def test_paused_reason_returns_last_set(self):
+    def test_paused_reason_names_the_cap_that_paused_the_gate(self):
         gate = make_gate(['a'])
-        gate._paused_reason = 'All accounts capped'
-        assert gate.paused_reason == 'All accounts capped'
+        assert gate.paused_reason == ''
+        gate.detect_cap_hit('', "You've hit your usage limit for Claude Pro", oauth_token=token_for('a'))
+        assert 'usage limit for Claude Pro' in gate.paused_reason
 
     # --- cumulative_cost ---
 
@@ -1427,13 +1409,24 @@ class TestProperties:
 
     def test_total_pause_secs_includes_current_active_pause(self):
         gate = make_gate(['a'])
-        gate._pause_started_at = datetime.now(UTC) - timedelta(seconds=30)
-        assert gate.total_pause_secs == pytest.approx(30, abs=2)
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+        assert gate.is_paused is True
+        assert gate.total_pause_secs > 0
 
     def test_total_pause_secs_sum_of_completed_pauses(self):
         gate = make_gate(['a'])
-        gate._total_pause_secs = 120.0
-        assert gate.total_pause_secs == pytest.approx(120.0)
+        first = reset_ahead(timedelta(hours=1))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=first)
+        gate.reopen_expired_caps(now=first)
+        after_first = gate.total_pause_secs
+
+        second = reset_ahead(timedelta(hours=2))
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=second)
+        gate.reopen_expired_caps(now=second)
+        after_second = gate.total_pause_secs
+
+        assert 0 < after_first < after_second
+        assert gate.total_pause_secs == after_second  # open again: the total holds
 
     # --- account_count ---
 
