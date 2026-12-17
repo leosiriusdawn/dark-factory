@@ -1072,7 +1072,7 @@ def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) ->
 def _read_json(path: Path) -> Any:
     """Parse one JSON file; an unreadable or malformed file raises ValueError naming the path."""
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
         raise ValueError(f'cannot read {path}: {exc}') from exc
 
@@ -1114,6 +1114,29 @@ def _run_census(args: argparse.Namespace) -> int:
     return 0
 
 
+#: The flags only a census reads, with the default each takes when it is not given.
+_CENSUS_ONLY_FLAGS: tuple[tuple[str, str, object], ...] = (
+    ('projects_root', '--projects-root', None),
+    ('cwd_prefix', '--cwd-prefix', None),
+    ('agent_transcript_root', '--agent-transcript-root', []),
+    ('since', '--since', None),
+    ('until', '--until', None),
+    ('json', '--json', False),
+)
+
+
+def _mixed_arm_flags(args: argparse.Namespace) -> str | None:
+    """Name a flag given to the arm that would silently ignore it, or None when the invocation is coherent."""
+    if args.validate is None:
+        if args.population is not None:
+            return '--population is read only with --validate; a census would ignore it'
+        return None
+    given = [flag for attr, flag, default in _CENSUS_ONLY_FLAGS if getattr(args, attr) != default]
+    if given:
+        return f'--validate ignores the census-only flag(s) {", ".join(given)}'
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument('--projects-root', type=Path, default=None,
@@ -1135,6 +1158,9 @@ def main(argv: list[str] | None = None) -> int:
                              'beside REPORT)')
     args = parser.parse_args(argv)
 
+    if conflict := _mixed_arm_flags(args):
+        print(f'error: {conflict}', file=sys.stderr)
+        return 2
     if args.validate is not None:
         return _run_validate(args.validate, args.population or args.validate.parent / 'population.json')
     return _run_census(args)

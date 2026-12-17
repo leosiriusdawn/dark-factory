@@ -1203,3 +1203,40 @@ class TestMainValidate:
         code, out, err = _run(['--validate', str(report)], capsys)
         assert (code, out) == (2, '')
         assert str(report if missing == 'report' else population) in err
+
+    @pytest.mark.parametrize('content', ['[1, 2]', '{"not": "json"', ''])
+    def test_a_report_that_is_not_a_json_object_exits_2_naming_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = tmp_path / 'report.json'
+        report.write_text(content, encoding='utf-8')
+        code, out, err = _run(['--validate', str(report)], capsys)
+        assert (code, out) == (2, '')
+        assert str(report) in err
+
+    @pytest.mark.parametrize(
+        ('extra', 'flag'),
+        [
+            (['--json'], '--json'),
+            (WINDOW_ARGS, '--since'),
+            (['--projects-root', '/x'], '--projects-root'),
+            (['--cwd-prefix', '/x'], '--cwd-prefix'),
+            (['--agent-transcript-root', '/x'], '--agent-transcript-root'),
+        ],
+    )
+    def test_validate_refuses_a_census_only_flag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str], flag: str
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = _write_json(tmp_path / 'report.json', _report(_disposition(A_MERGE), _disposition(A_MEMORY)))
+        code, out, err = _run(['--validate', str(report), *extra], capsys)
+        assert (code, out) == (2, '')
+        assert flag in err
+
+    def test_population_without_validate_is_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, out, err = _run([*WINDOW_ARGS, '--population', str(tmp_path / 'p.json')], capsys)
+        assert (code, out) == (2, '')
+        assert '--population' in err
