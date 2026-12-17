@@ -212,6 +212,7 @@ CREATE TABLE IF NOT EXISTS examinations (
     at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS examinations_by_run ON examinations (run_id);
+CREATE INDEX IF NOT EXISTS examinations_by_action ON examinations (action_id);
 CREATE TABLE IF NOT EXISTS calibrations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
