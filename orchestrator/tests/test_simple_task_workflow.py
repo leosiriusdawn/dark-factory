@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -38,6 +37,9 @@ class _Fixture:
     set_task_status: AsyncMock
     invoked_roles: list[AgentRole]
     detect_committed_work: AsyncMock
+    build_simple_task_prompt: AsyncMock
+    build_leaf_owner_prompt: AsyncMock
+    handle_unactionable: AsyncMock
     # Opt-in merge-faithful backend (task 3579); None unless the test passed one.
     metadata_backend: FakeMetadataBackend | None = None
 
@@ -138,9 +140,11 @@ def _make(
     git_ops.is_ancestor = AsyncMock(return_value=True)
     git_ops.get_main_sha = AsyncMock(return_value='mainsha')
 
+    build_simple_task_prompt = AsyncMock(return_value='simple-task-prompt')
+    build_leaf_owner_prompt = AsyncMock(return_value='leaf-owner-prompt')
     briefing = MagicMock()
-    briefing.build_simple_task_prompt = AsyncMock(return_value='simple-task-prompt')
-    briefing.build_leaf_owner_prompt = AsyncMock(return_value='leaf-owner-prompt')
+    briefing.build_simple_task_prompt = build_simple_task_prompt
+    briefing.build_leaf_owner_prompt = build_leaf_owner_prompt
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -170,9 +174,8 @@ def _make(
         return _make_result()
 
     wf._invoke = _fake_invoke  # type: ignore[assignment]
-    wf._handle_unactionable_task_report = AsyncMock(  # type: ignore[assignment]
-        return_value=WorkflowOutcome.BLOCKED,
-    )
+    handle_unactionable = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._handle_unactionable_task_report = handle_unactionable
     wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)  # type: ignore[assignment]
     detect_committed_work = AsyncMock(return_value=[])
     wf._detect_committed_branch_work = detect_committed_work
@@ -192,6 +195,9 @@ def _make(
         set_task_status=scheduler.set_task_status,
         invoked_roles=invoked_roles,
         detect_committed_work=detect_committed_work,
+        build_simple_task_prompt=build_simple_task_prompt,
+        build_leaf_owner_prompt=build_leaf_owner_prompt,
+        handle_unactionable=handle_unactionable,
         metadata_backend=metadata_backend,
     )
 
@@ -284,7 +290,7 @@ async def test_simple_task_unactionable_returns_blocked(tmp_path: Path):
 
     outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
     assert outcome == WorkflowOutcome.BLOCKED
-    f.wf._handle_unactionable_task_report.assert_awaited_once()  # type: ignore[attr-defined]
+    f.handle_unactionable.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -806,8 +812,8 @@ async def test_leaf_owner_success_returns_planned(tmp_path: Path):
 
     assert outcome == WorkflowOutcome.PLANNED
     assert f.invoked_roles == [ROLES['leaf_owner']]
-    cast(AsyncMock, f.wf.briefing.build_leaf_owner_prompt).assert_awaited_once()
-    cast(AsyncMock, f.wf.briefing.build_simple_task_prompt).assert_not_awaited()
+    f.build_leaf_owner_prompt.assert_awaited_once()
+    f.build_simple_task_prompt.assert_not_awaited()
     check_plan.assert_awaited_once_with(PlanCheckSite.LEAF_OWNER, repaired=False)
     assert [
         c for c in f.update_task.call_args_list
@@ -829,7 +835,7 @@ async def test_the_simple_path_runs_the_simple_task_role(tmp_path: Path):
     assert await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK) == WorkflowOutcome.PLANNED
 
     assert f.invoked_roles == [SIMPLE_TASK]
-    cast(AsyncMock, f.wf.briefing.build_leaf_owner_prompt).assert_not_awaited()
+    f.build_leaf_owner_prompt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -890,7 +896,7 @@ async def test_leaf_owner_unactionable_returns_blocked(tmp_path: Path):
     outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
 
     assert outcome == WorkflowOutcome.BLOCKED
-    cast(AsyncMock, f.wf._handle_unactionable_task_report).assert_awaited_once()
+    f.handle_unactionable.assert_awaited_once()
 
 
 @pytest.mark.parametrize('path', [ExecutionPath.SIMPLE_TASK, ExecutionPath.LEAF_OWNER], ids=str)
@@ -950,7 +956,7 @@ async def test_committed_branch_work_reaches_the_leaf_owner_briefing(tmp_path: P
 
     await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
 
-    build = cast(AsyncMock, f.wf.briefing.build_leaf_owner_prompt)
+    build = f.build_leaf_owner_prompt
     assert build.await_args is not None
     assert build.await_args.kwargs['committed_work'] == committed
 
@@ -963,7 +969,7 @@ async def test_a_failing_committed_work_probe_degrades_to_none(tmp_path: Path):
     outcome = await f.wf._run_single_session(ExecutionPath.LEAF_OWNER)
 
     assert outcome == WorkflowOutcome.PLANNED
-    build = cast(AsyncMock, f.wf.briefing.build_leaf_owner_prompt)
+    build = f.build_leaf_owner_prompt
     assert build.await_args is not None
     assert build.await_args.kwargs['committed_work'] == []
 
