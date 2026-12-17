@@ -151,9 +151,10 @@ executing anything.
 - **Meaning.** `metadata.curator_retain: true` records a human curator ruling
   that a record must survive automated consolidation. `delete_memory` (its
   cascade set included) and the `supersedes` arm of `consolidate_memories`
-  REFUSE such a record with `CuratorRetainedError`, before anything is written.
+  REFUSE such a record with `CuratorRetainedError` (for `consolidate_memories`,
+  a `blocked[]` entry with that `error_type`), before anything is written.
   This is enforced in code (`fused-memory/src/fused_memory/curator_retain.py`).
-  Nothing else protects a record. A `topic` stamp, an `x_curator_*`
+  No other stamp protects a record: a `topic` stamp, an `x_curator_*`
   provenance stamp and an in-content accretion warning are all ignored by
   every delete path, and prose never protected anything.
 - **When to stamp.** On a CONSOLIDATE disposition, stamp every member the
@@ -545,8 +546,9 @@ For each gate with real work, in this order:
    `citation_verifier.py`) or change disposition to retain-and-tag for that
    member. **Never** answer a refusal loop with
    `allow_dangling_citations: True` (see the trap section).
-5. **If a delete or a `consolidate_memories` supersede refuses with
-   `CuratorRetainedError`**, the gate is working: an earlier ruling chose to
+5. **If a delete refuses with `CuratorRetainedError`, or a
+   `consolidate_memories` refusal lists a supersede in `blocked[]` with that
+   `error_type`**, the gate is working: an earlier ruling chose to
    keep that record. Either re-adjudicate it and release the marker as
    described in "The curator-retain marker", recording why on the gate, or
    change that member's disposition to retain-and-tag.
