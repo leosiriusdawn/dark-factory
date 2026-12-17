@@ -7,9 +7,7 @@ real stack _fm_cancel_children_stack builds; nothing private is patched.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,10 +15,11 @@ import pytest_asyncio
 from _fm_cancel_children_stack import (
     Stack,
     StackBuilder,
-    StackFactory,
     assert_nothing_written,
     store_snapshot,
 )
+from _fm_cancel_reason_stack import build_stack as build_stack
+from _fm_cancel_reason_stack import stored_metadata
 from shared.cancel_dispositions import (
     CALLER_REASON_KINDS,
     CancelReasonKind,
@@ -37,16 +36,6 @@ _ACCEPTED_KINDS = sorted(kind.value for kind in CALLER_REASON_KINDS)
 
 
 @pytest_asyncio.fixture
-async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
-    """StackFactory.build; every stack built is closed at teardown."""
-    factory = StackFactory(tmp_path)
-    try:
-        yield factory.build
-    finally:
-        await factory.close()
-
-
-@pytest_asyncio.fixture
 async def stack(build_stack: StackBuilder) -> Stack:
     return await build_stack(reason_enforce=True)
 
@@ -55,10 +44,6 @@ async def _cancel(stack: Stack, task_id: str, **args: Any) -> dict[str, Any]:
     return await stack.interceptor.set_task_status(
         task_id, 'cancelled', stack.root, agent_id=_CANCELLER, **args,
     )
-
-
-async def _metadata(stack: Stack, task_id: str) -> dict[str, Any]:
-    return (await stack.read(task_id)).get('metadata') or {}
 
 
 async def _assert_untouched(stack: Stack, task_id: str, status: str = 'pending') -> None:
@@ -106,7 +91,7 @@ async def test_a_duplicate_of_reason_is_stamped_and_echoed(stack: Stack) -> None
     )
 
     assert 'error' not in result, result
-    stored = (await _metadata(stack, task_id))['cancel_reason']
+    stored = (await stored_metadata(stack, task_id))['cancel_reason']
     assert result['cancel_reason'] == stored
     assert (stored['kind'], stored['target'], stored['stamped_by']) == (
         'duplicate_of', int(original), _CANCELLER,
@@ -125,7 +110,7 @@ async def test_a_superseded_by_reason_reads_its_superseders_from_the_call(stack:
     )
 
     assert 'error' not in result, result
-    metadata = await _metadata(stack, task_id)
+    metadata = await stored_metadata(stack, task_id)
     assert metadata['superseded_by'] == [int(superseder)]
     assert metadata['cancel_reason']['kind'] == 'superseded_by'
     assert 'target' not in metadata['cancel_reason']
@@ -138,7 +123,7 @@ async def test_a_wont_fix_note_is_stored(stack: Stack) -> None:
     result = await _cancel(stack, task_id, cancel_reason={'kind': 'wont_fix', 'note': 'by design'})
 
     assert 'error' not in result, result
-    assert (await _metadata(stack, task_id))['cancel_reason']['note'] == 'by design'
+    assert (await stored_metadata(stack, task_id))['cancel_reason']['note'] == 'by design'
 
 
 @pytest.mark.asyncio
@@ -188,13 +173,13 @@ async def test_a_reason_on_a_non_cancel_is_refused(stack: Stack) -> None:
 async def test_a_repeat_bare_cancel_of_a_cancelled_task_is_a_no_op(stack: Stack) -> None:
     task_id = await stack.seed('pending', 'T')
     await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
-    stored = (await _metadata(stack, task_id))['cancel_reason']
+    stored = (await stored_metadata(stack, task_id))['cancel_reason']
 
     repeat = await _cancel(stack, task_id)
 
     assert repeat.get('error') is None, repeat
     assert 'cancel_reason' not in repeat
-    assert (await _metadata(stack, task_id))['cancel_reason'] == stored
+    assert (await stored_metadata(stack, task_id))['cancel_reason'] == stored
 
 
 @pytest.mark.asyncio
@@ -275,7 +260,7 @@ async def test_with_enforcement_off_a_supplied_reason_is_still_checked_and_stamp
     _assert_invalid(invalid, 'server_only_kind')
     await _assert_untouched(stack, refused)
     assert valid['cancel_reason']['kind'] == 'false_positive'
-    assert (await _metadata(stack, stamped))['cancel_reason'] == valid['cancel_reason']
+    assert (await stored_metadata(stack, stamped))['cancel_reason'] == valid['cancel_reason']
 
 
 @pytest.mark.asyncio
@@ -338,12 +323,12 @@ async def test_fold_and_moot_children_carry_the_reason_their_disposition_gives(
     )
 
     assert result.get('error') is None, result
-    assert (await _metadata(stack, parent))['cancel_reason']['kind'] == 'superseded_by'
-    fold_reason = (await _metadata(stack, folded))['cancel_reason']
+    assert (await stored_metadata(stack, parent))['cancel_reason']['kind'] == 'superseded_by'
+    fold_reason = (await stored_metadata(stack, folded))['cancel_reason']
     assert (fold_reason['kind'], fold_reason['target'], fold_reason['note']) == (
         'folded_into', int(superseder), 'r1',
     )
-    moot_reason = (await _metadata(stack, mooted))['cancel_reason']
+    moot_reason = (await stored_metadata(stack, mooted))['cancel_reason']
     assert (moot_reason['kind'], moot_reason['note']) == ('moot', 'r2')
 
 
@@ -360,7 +345,7 @@ async def test_a_late_call_needs_no_reason_and_its_moot_child_gets_one(stack: St
     child_task = await stack.read(child)
     assert child_task['status'] == 'cancelled'
     assert child_task['metadata']['cancel_reason']['kind'] == 'moot'
-    assert 'cancel_reason' not in (await _metadata(stack, parent))
+    assert 'cancel_reason' not in (await stored_metadata(stack, parent))
 
 
 # --- comma-separated calls -----------------------------------------------------------
@@ -379,7 +364,7 @@ async def test_one_reason_stamps_every_id_of_a_batch(stack: Stack) -> None:
 
     assert result['success'] is True, result
     for task_id in (first, second):
-        assert (await _metadata(stack, task_id))['cancel_reason']['kind'] == 'wont_fix'
+        assert (await stored_metadata(stack, task_id))['cancel_reason']['kind'] == 'wont_fix'
         assert _per_id(result)[task_id]['cancel_reason']['kind'] == 'wont_fix'
 
 
@@ -455,7 +440,7 @@ async def test_a_reasoned_cancel_of_a_reopened_row_moves_its_free_text_aside(sta
     result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
 
     assert result.get('error') is None, result
-    metadata = await _metadata(stack, task_id)
+    metadata = await stored_metadata(stack, task_id)
     assert metadata['x_cancel_reason'] == text
     assert metadata['cancel_reason'] == result['cancel_reason']
     assert parse_reason_record(metadata['cancel_reason']).kind is CancelReasonKind.MOOT
@@ -470,7 +455,7 @@ async def test_free_text_beside_a_differing_x_cancel_reason_moves_to_the_next_fr
     result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
 
     assert result.get('error') is None, result
-    metadata = await _metadata(stack, task_id)
+    metadata = await stored_metadata(stack, task_id)
     assert (metadata['x_cancel_reason'], metadata['x_cancel_reason_2']) == ('other text', 'free text')
     assert parse_reason_record(metadata['cancel_reason']).kind is CancelReasonKind.MOOT
 
@@ -513,7 +498,7 @@ async def test_a_children_map_cancel_over_a_parent_with_colliding_free_text_canc
     assert result.get('error') is None, result
     assert (await stack.read(parent))['status'] == 'cancelled'
     assert (await stack.read(child))['status'] == 'cancelled'
-    assert (await _metadata(stack, parent))['x_cancel_reason_2'] == 'free text'
+    assert (await stored_metadata(stack, parent))['x_cancel_reason_2'] == 'free text'
 
 # --- the MCP surface ----------------------------------------------------------------------
 
@@ -528,7 +513,7 @@ async def test_the_set_task_status_tool_forwards_the_reason(stack: Stack) -> Non
     )
 
     assert result['cancel_reason']['kind'] == 'moot', result
-    assert (await _metadata(stack, task_id))['cancel_reason'] == result['cancel_reason']
+    assert (await stored_metadata(stack, task_id))['cancel_reason'] == result['cancel_reason']
 
 
 async def _planned(stack: Stack, *titles: str) -> list[str]:
@@ -554,7 +539,7 @@ async def test_commit_planning_forwards_the_reason_to_every_id(stack: Stack) -> 
 
     assert result['success'] is True, result
     for task_id in planned:
-        assert (await _metadata(stack, task_id))['cancel_reason']['kind'] == 'moot'
+        assert (await stored_metadata(stack, task_id))['cancel_reason']['kind'] == 'moot'
 
 
 @pytest.mark.asyncio
