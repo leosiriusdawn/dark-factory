@@ -686,7 +686,7 @@ async def _publish_plan(
         escaped=tuple(escaped), withheld_uncalibrated=withheld,
     )
     try:
-        with ledger.publishing_planned(run_id, examinations, source) as pending:
+        with ledger.publishing_planned(run_id, examinations, source, projects) as pending:
             document = render_plan_document(pending)
             await asyncio.to_thread(atomic_write_text, plan_path, document.decode('utf-8'))
     except OSError as failure:
