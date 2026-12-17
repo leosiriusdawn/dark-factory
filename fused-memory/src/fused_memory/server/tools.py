@@ -2152,6 +2152,58 @@ def create_mcp_server(
             )
         return None
 
+    async def _entity_mint_gate(
+        agent_id: str | None, project_id: str, name: str,
+    ) -> tuple[str, dict | None]:
+        """The mint gate of every tool that mints a node: the canonical project_id and the first refusal, or None.
+
+        Shared by ensure_entity_node and split_entity, in this order:
+
+        (1) Authorization first, before project canonicalization and before
+        the name is parsed. Minting CREATES an identity node, so an
+        unauthorized caller is turned away before any work is done on its
+        behalf and learns nothing about its other arguments (the ordering
+        update_memory and add_system_record record for their own gates).
+        ``entity_mint.enabled=false`` refuses here too.
+
+        (2) reassign_edge's project prologue, INCLUDING ``_known_project_gate``,
+        which is load-bearing: ``_graph_for(group_id)`` creates a graph ON
+        DEMAND, so a typo'd project_id would mint into a brand-new graph nobody
+        watches. rename_entity, merge_entities and delete_entity stop at
+        validate_project_id because they act only on uuids that exist; a mint
+        creates. There is no ``_backlog_gate``: a mint touches the identity
+        graph and creates no task-backlog pressure.
+
+        (3) The name must be canonical and task-shaped (validate_mint_name).
+
+        (4) The referent must be a task the live registry has, when the
+        registry can be consulted: see ``_verify_mint_referent``.
+        """
+        decision = resolve_entity_mint_authorization(memory_service, agent_id=agent_id)
+        if not decision.allowed:
+            return project_id, {
+                'status': 'refused',
+                'error': decision.error,
+                'error_type': decision.error_type,
+                'agent_id': agent_id,
+            }
+        project_id, err = _canonicalize_project_id_arg(project_id)
+        if err:
+            return project_id, err
+        if err := validate_project_id(project_id):
+            return project_id, err
+        if err := _known_project_gate(project_id):
+            return project_id, err
+        name_decision = validate_mint_name(name)
+        if not name_decision.allowed:
+            return project_id, {
+                'status': 'refused',
+                'error': name_decision.error,
+                'error_type': name_decision.error_type,
+                'name': name,
+            }
+        return project_id, await _verify_mint_referent(name_decision.referent, project_id)
+
     async def _live_topic_gate(cluster: ProceduralTopicCluster) -> LiveGate | None:
         """The cluster's gate iff the live registry reports it open; one read, only for a gated cluster."""
         gate = cluster.gate
@@ -5845,9 +5897,12 @@ def create_mcp_server(
         active is the same predicate get_entity filters on, so active false
         means get_entity leaves this edge out. Use this before concluding
         anything about node identity from an edge's absence in get_entity.
+        To move node X's end with reassign_edge, pass which_end='source' or
+        'target', whichever side has uuid X, with expected_old_endpoint_uuid=X.
 
         Args:
-            edge_uuid: Full 36-character UUID of the edge; a prefix is refused
+            edge_uuid: UUID of the edge. The server expands a prefix naming
+                exactly one id to that full uuid; otherwise pass the full uuid
             project_id: Project scope (required)
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
@@ -8138,6 +8193,7 @@ def create_mcp_server(
         agent_id: str | None = None,
         session_id: str | None = None,
         metadata: dict | None = None,
+        expected_old_endpoint_uuid: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Re-point one existing edge's endpoint to a different Entity node, losslessly.
@@ -8156,6 +8212,10 @@ def create_mcp_server(
         endpoint. Re-running against an already-reassigned edge is a no-op
         (returns ``moved=False``).
 
+        Pick which_end from get_edge_by_uuid and pass that end's node as
+        expected_old_endpoint_uuid: a move whose end changed since is refused
+        (EdgeEndpointChangedError).
+
         Waits at most ``identity_lock.acquire_timeout_seconds`` for the
         project's identity lock and otherwise returns an ``IdentityLockBusy``
         refusal; it is safe to retry.
@@ -8168,6 +8228,7 @@ def create_mcp_server(
             agent_id: Which agent is calling (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
+            expected_old_endpoint_uuid: Full uuid the moved end must hold (optional)
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -8176,6 +8237,10 @@ def create_mcp_server(
         if err := validate_project_id(project_id):
             return err
         if err := _known_project_gate(project_id):
+            return err
+        if expected_old_endpoint_uuid is not None and (
+            err := validate_full_uuid(expected_old_endpoint_uuid, field_name='expected_old_endpoint_uuid')
+        ):
             return err
         if not edge_uuid or not edge_uuid.strip():
             return {
@@ -8202,6 +8267,7 @@ def create_mcp_server(
             session_id=session_id,
             causation_id=causation_id,
             _source=source,
+            expected_old_endpoint_uuid=expected_old_endpoint_uuid,
         )
 
     @mcp.tool()
@@ -8342,62 +8408,10 @@ def create_mcp_server(
         # (1) Identity first — nothing downstream can gate an unresolved agent_id.
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
 
-        # (2) Authorization immediately next, BEFORE project canonicalization
-        # and before the name is even parsed. Minting is the one entity
-        # primitive that CREATES an identity node, so this gate is the whole
-        # point of the tool: an unauthorized caller is turned away before any
-        # work is done on its behalf, and learns nothing about the validity of
-        # its other arguments. Same ordering rationale `update_memory` and
-        # `add_system_record` record for their own gates — note `update_memory`
-        # has an extra arm-PRESENCE check between identity and authz, which is
-        # specific to its multi-arm shape and has no analogue here.
-        decision = resolve_entity_mint_authorization(memory_service, agent_id=agent_id)
-        if not decision.allowed:
-            return {
-                'status': 'refused',
-                'error': decision.error,
-                'error_type': decision.error_type,
-                'agent_id': agent_id,
-            }
-
-        # (3) `reassign_edge`'s prologue verbatim, INCLUDING `_known_project_gate`
-        # — which is load-bearing here rather than decorative: `_graph_for(group_id)`
-        # creates a graph ON DEMAND, so a typo'd project_id would mint into a
-        # brand-new graph nobody is watching. Of the four existing entity tools
-        # only `reassign_edge` calls this gate; `rename_entity`, `merge_entities`
-        # and `delete_entity` all stop at `validate_project_id`. Wiring it here
-        # is a deliberate correction to that prevailing local pattern, not a
-        # restatement of it — those three can only act on a uuid that already
-        # exists, whereas this one creates.
-        #
-        # NO `_backlog_gate`: that gate is for tools creating new task-backlog
-        # pressure (add_memory, add_system_record). This one touches the
-        # identity graph and creates none — the same reason `update_memory`
-        # omits it.
-        project_id, err = _canonicalize_project_id_arg(project_id)
+        # (2) The shared mint gate: authorization, the project gates, the
+        # canonical name and the referent, in that order (`_entity_mint_gate`).
+        project_id, err = await _entity_mint_gate(agent_id, project_id, name)
         if err:
-            return err
-        if err := validate_project_id(project_id):
-            return err
-        if err := _known_project_gate(project_id):
-            return err
-
-        # (4) The name must be canonical and task-shaped. Returns the parsed
-        # referent so nothing downstream re-parses it.
-        name_decision = validate_mint_name(name)
-        if not name_decision.allowed:
-            return {
-                'status': 'refused',
-                'error': name_decision.error,
-                'error_type': name_decision.error_type,
-                'name': name,
-            }
-
-        # (5) The referent must name a task the live registry actually has —
-        # but ONLY when the registry can be consulted. See
-        # `_verify_mint_referent` for the FOUND / NO_SUCH_TASK /
-        # COULD_NOT_CHECK rule.
-        if err := await _verify_mint_referent(name_decision.referent, project_id):
             return err
 
         causation_id, source, _ = _extract_causation(metadata, agent_id)
@@ -8405,6 +8419,75 @@ def create_mcp_server(
             name=name,
             project_id=project_id,
             summary=summary,
+            agent_id=agent_id,
+            session_id=session_id,
+            causation_id=causation_id,
+            _source=source,
+        )
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def split_entity(
+        entity_uuid: str,
+        new_name: str,
+        edge_uuids: list[str],
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        metadata: dict | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Split a conflated Entity node: mint new_name and move entity_uuid's end of each listed edge onto it.
+
+        Mints through ensure_entity_node's gate (same allowlist and kill
+        switch; canonical task names only, e.g. 'Task 3222'). Each move is
+        lossless, as reassign_edge's is. Every edge is checked before anything
+        is written; an edge that is missing, shares its uuid with another
+        edge (repair the duplicate first), does not touch entity_uuid or is a
+        self-loop refuses the whole split (SplitEntityInvalidEdges). A name
+        that already resolves is refused (SplitEntityNameExists): use
+        reassign_edge to move edges onto an existing node. Status 'partial'
+        means the node was minted but some moves failed: finish failed_edges
+        with reassign_edge. IdentityLockBusy is safe to retry. Use
+        get_edge_by_uuid to choose the edges. The identity lock is held for
+        the whole split, re-summarising entity_uuid per edge, so a long list
+        blocks other identity writes: split a first batch, then reassign_edge
+        the rest onto new_entity_uuid.
+
+        Args:
+            entity_uuid: Full uuid of the node being split
+            new_name: Canonical name of the node to mint
+            edge_uuids: Full uuids of the edges to move (at least one)
+            project_id: Project scope (required)
+            agent_id: Which agent is calling (optional, auto-derived from MCP context)
+            session_id: Session context (optional, auto-derived from MCP context)
+            metadata: Optional key-value pairs (may contain _causation_id for recon)
+
+        Returns:
+            {'status': 'split'|'partial', 'entity_uuid', 'new_entity_uuid',
+            'new_entity_name', 'moved_edges', 'failed_edges'}, or a refusal
+            {'status': 'refused', 'error', 'error_type', ...}.
+        """
+        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        project_id, err = await _entity_mint_gate(agent_id, project_id, new_name)
+        if err:
+            return err
+        if err := validate_full_uuid(entity_uuid, field_name='entity_uuid'):
+            return err
+        if not edge_uuids:
+            return {
+                'error': 'edge_uuids must name at least one edge',
+                'error_type': 'ValidationError',
+            }
+        for edge_uuid in edge_uuids:
+            if err := validate_full_uuid(edge_uuid, field_name='edge_uuids'):
+                return err
+        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        return await memory_service.split_entity(
+            entity_uuid=entity_uuid,
+            new_name=new_name,
+            edge_uuids=edge_uuids,
+            project_id=project_id,
             agent_id=agent_id,
             session_id=session_id,
             causation_id=causation_id,

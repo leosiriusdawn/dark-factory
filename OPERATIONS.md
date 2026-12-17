@@ -4438,7 +4438,8 @@ a bind change is restart-only in both processes (the orchestrator's
   `StormCounter` takes both values per `record()` call rather than
   capturing them at construction.
 - `entity_mint.enabled` — **the kill switch for `ensure_entity_node`**, the
-  MCP tool that mints a Graphiti Entity node (task 4932). Green-tier for the
+  MCP tool that mints a Graphiti Entity node (task 4932), and for
+  `split_entity`, which mints through the same gate (task 3010). Green-tier for the
   reason the `mem0_update.enabled` bullet above gives. Flipping it to
   `false` denies EVERY caller on the very next call, allowlisted prefix or
   not, with no restart: this is the knob for a runaway-mint incident.
@@ -4458,7 +4459,7 @@ a bind change is restart-only in both processes (the orchestrator's
 - `identity_lock.acquire_timeout_seconds` — the INTERACTIVE bound (default
   5.0 s) on the wait for the per-`group_id` write-identity lock, taken
   in-process and host-wide by `merge_entities`, `rename_entity`,
-  `delete_entity`, `reassign_edge` and `ensure_entity_node`. On expiry an MCP
+  `delete_entity`, `reassign_edge`, `ensure_entity_node` and `split_entity`. On expiry an MCP
   tool returns an `IdentityLockBusy` refusal naming the group and the holder's
   pid, and changes nothing. Until γ of
   `plans/fm-cross-process-identity-exclusion-prd.md` bounds the durable-queue

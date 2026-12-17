@@ -36,6 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- fused-memory gains a `split_entity` MCP tool for a conflated Entity node: it mints `new_name` and moves the conflated node's end of each listed edge onto it, losslessly, under one identity-lock hold. It mints through `ensure_entity_node`'s gate (allowlist, `entity_mint.enabled` kill switch, canonical task names only), takes full uuids only (it is exempt from the uuid-prefix guard), checks every edge before writing anything, refuses a name that already resolves (`SplitEntityNameExists`), and reports a failed move as `status='partial'` with `failed_edges` to finish with `reassign_edge`. `reassign_edge` gains an optional `expected_old_endpoint_uuid`: a real move whose end is no longer that node is refused with `EdgeEndpointChangedError` before any write, and a retry of a landed move is still a no-op. `get_edge_by_uuid`'s description no longer says a prefix is refused: the served boundary expands a prefix naming exactly one edge (task 3010).
+
 #### Holder tasks as a class, and a project can hold filings by path (task 11766)
 
 A holder is now any task whose metadata carries a registered marker, not only

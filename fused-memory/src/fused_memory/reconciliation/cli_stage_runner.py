@@ -143,6 +143,10 @@ DISALLOW_MEMORY_WRITES = [
     # Stage 1's ADVERTISEMENT of the op in the stage prompts is separate work;
     # this is the safety classification, which belongs with the tool.
     'mcp__fused-memory__ensure_entity_node',
+    # split_entity (task 3010) mints a node through ensure_entity_node's gate and
+    # moves edges onto it, so the ensure_entity_node rationale above applies:
+    # denied in Stage 3, kept for Stage 1 and the curator.
+    'mcp__fused-memory__split_entity',
 ]
 
 # Recon-report tools that perform DURABLE writes (disallowed outside Stage 2).
