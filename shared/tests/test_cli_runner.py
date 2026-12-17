@@ -1,4 +1,4 @@
-"""The public CLI runner contract: ``shared.cli_invoke.run_cli_subprocess``.
+"""The public CLI runner contract: ``shared.claude_runner.run_cli_subprocess``.
 
 Every spawning test drives a REAL child written into ``tmp_path``. The
 group-kill tests use a fake that Popen-s a ``sleep 30`` grandchild into its
@@ -360,7 +360,7 @@ class TestCancellation:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch(
-                'shared.cli_invoke.terminate_process_group',
+                'shared.claude_runner.terminate_process_group',
                 side_effect=fake_terminate_process_group,
             ),
         ):

@@ -33,6 +33,7 @@ from _transcript_fixtures import (
 from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.claude_runner import _cpu_priority_prefix, _materialize_stdin
 from shared.cli_invoke import (
     _CAP_HIT_COOLDOWN_SECS,
     _MAX_CAP_COOLDOWN_SECS,
@@ -42,8 +43,6 @@ from shared.cli_invoke import (
     AgentResult,
     SubprocessResult,
     TranscriptWatch,
-    _cpu_priority_prefix,
-    _materialize_stdin,
     build_failure_message,
     classify_agent_failure,
     classify_cap_kill,
@@ -1116,7 +1115,7 @@ class TestLargePayloadHandling:
             raise RuntimeError('Simulated subprocess failure')
 
         with (
-            patch('shared.cli_invoke.tempfile.mkstemp', side_effect=tracking_mkstemp),
+            patch('shared.claude_runner.tempfile.mkstemp', side_effect=tracking_mkstemp),
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=failing_exec),
             pytest.raises(RuntimeError, match='Simulated subprocess failure'),
         ):
@@ -1382,7 +1381,7 @@ class TestEnvOverrides:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.VllmBridge', MockVllmBridge),
+            patch('shared.claude_runner.VllmBridge', MockVllmBridge),
         ):
             await invoke_claude_agent(
                 prompt='hello',
@@ -1747,7 +1746,7 @@ class TestVllmBridgeActivation:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec',
                   side_effect=_make_fake_exec(captured_kwargs)),
-            patch('shared.cli_invoke.VllmBridge', MockVllmBridge, create=True),
+            patch('shared.claude_runner.VllmBridge', MockVllmBridge, create=True),
         ):
             await invoke_claude_agent(
                 prompt='hello',
@@ -1771,7 +1770,7 @@ class TestVllmBridgeActivation:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec',
                   side_effect=_make_fake_exec(captured_kwargs)),
-            patch('shared.cli_invoke.VllmBridge', MockVllmBridge, create=True),
+            patch('shared.claude_runner.VllmBridge', MockVllmBridge, create=True),
         ):
             # No ANTHROPIC_BASE_URL in overrides
             await invoke_claude_agent(
@@ -1826,7 +1825,7 @@ class TestVllmBridgeActivation:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec',
                   side_effect=fake_exec_recording),
-            patch('shared.cli_invoke.VllmBridge', MockVllmBridge, create=True),
+            patch('shared.claude_runner.VllmBridge', MockVllmBridge, create=True),
         ):
             await invoke_claude_agent(
                 prompt='hello',
@@ -1851,7 +1850,7 @@ class TestVllmBridgeActivation:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec',
                   side_effect=fake_exec_raises),
-            patch('shared.cli_invoke.VllmBridge', MockVllmBridge, create=True),
+            patch('shared.claude_runner.VllmBridge', MockVllmBridge, create=True),
             pytest.raises(RuntimeError, match='subprocess failed'),
         ):
             await invoke_claude_agent(
@@ -1879,7 +1878,7 @@ class TestVllmBridgeActivation:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec',
                   side_effect=_make_fake_exec(captured_kwargs)),
-            patch('shared.cli_invoke.VllmBridge', MockVllmBridge, create=True),
+            patch('shared.claude_runner.VllmBridge', MockVllmBridge, create=True),
             pytest.raises(RuntimeError, match='partial init failure'),
         ):
             await invoke_claude_agent(
@@ -1989,7 +1988,7 @@ class TestRunSubprocessTimedOut:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -2075,7 +2074,7 @@ class TestRunSubprocessTimedOut:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -2101,7 +2100,7 @@ class TestRunSubprocessTimedOut:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -3618,7 +3617,7 @@ class TestCpuPriorityPrefix:
     def test_nice_binary_absent_returns_empty(self):
         """Returns [] when nice is not on PATH — degrades to no-renice, never fails spawn."""
         env = {'DF_AGENT_CPU_NICE': '10'}
-        with patch('shared.cli_invoke.shutil.which', return_value=None):
+        with patch('shared.claude_runner.shutil.which', return_value=None):
             result = _cpu_priority_prefix(env)
         assert result == []
         # Key is still popped so a nested invocation won't try again.
@@ -3789,18 +3788,18 @@ class TestCpuGovernPrefix:
 
     def test_returns_empty_for_absent_key(self):
         """Empty dict (key absent) → []."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         assert _cpu_govern_prefix({}) == []
 
     def test_returns_empty_for_empty_string(self, tmp_path):
         """DF_AGENT_CPU_GOVERN='' (empty string) → []."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         env = {'DF_AGENT_CPU_GOVERN': ''}
         assert _cpu_govern_prefix(env) == []
 
     def test_returns_govern_prefix_for_executable(self, tmp_path):
         """DF_AGENT_CPU_GOVERN set to an executable → [<path>, '--role', 'task', '--']."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         exec_file = tmp_path / 'cpu-governed-exec.sh'
         exec_file.write_text('#!/bin/sh\nexec "$@"\n')
         exec_file.chmod(0o755)
@@ -3810,7 +3809,7 @@ class TestCpuGovernPrefix:
 
     def test_returns_empty_for_non_executable_path(self, tmp_path):
         """DF_AGENT_CPU_GOVERN set to a non-executable path → [] (fail-open)."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         f = tmp_path / 'not-exec.sh'
         f.write_text('#!/bin/sh\n')
         f.chmod(0o644)
@@ -3819,13 +3818,13 @@ class TestCpuGovernPrefix:
 
     def test_returns_empty_for_missing_path(self, tmp_path):
         """DF_AGENT_CPU_GOVERN set to a nonexistent path → [] (fail-open)."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         env = {'DF_AGENT_CPU_GOVERN': str(tmp_path / 'nonexistent.sh')}
         assert _cpu_govern_prefix(env) == []
 
     def test_pops_df_agent_cpu_govern_from_env(self, tmp_path):
         """_cpu_govern_prefix pops DF_AGENT_CPU_GOVERN from the env dict."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         exec_file = tmp_path / 'cpu-governed-exec.sh'
         exec_file.write_text('#!/bin/sh\n')
         exec_file.chmod(0o755)
@@ -3836,7 +3835,7 @@ class TestCpuGovernPrefix:
 
     def test_pops_key_even_when_returning_empty(self, tmp_path):
         """DF_AGENT_CPU_GOVERN pointing at non-executable is popped (returns []) — key removed."""
-        from shared.cli_invoke import _cpu_govern_prefix
+        from shared.claude_runner import _cpu_govern_prefix
         env = {'DF_AGENT_CPU_GOVERN': '/tmp/nonexistent-govern.sh'}
         _cpu_govern_prefix(env)
         assert 'DF_AGENT_CPU_GOVERN' not in env
@@ -4075,8 +4074,8 @@ class TestRunSubprocessWatchdog:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.snapshot_process_group', side_effect=snapshot_side_effect),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4120,7 +4119,7 @@ class TestRunSubprocessWatchdog:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4160,7 +4159,7 @@ class TestRunSubprocessWatchdog:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4215,8 +4214,8 @@ class TestRunSubprocessWatchdog:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.05),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.05),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -4251,8 +4250,8 @@ class TestRunSubprocessWatchdog:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.05),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.05),
         ):
             task = asyncio.ensure_future(run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -4298,9 +4297,9 @@ class TestWatchdogKillAttribution:
             stack.enter_context(
                 patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec)
             )
-            stack.enter_context(patch('shared.cli_invoke.terminate_process_group', AsyncMock()))
+            stack.enter_context(patch('shared.claude_runner.terminate_process_group', AsyncMock()))
             stack.enter_context(
-                patch('shared.cli_invoke.snapshot_process_group', return_value='stubbed tree')
+                patch('shared.claude_runner.snapshot_process_group', return_value='stubbed tree')
             )
             return await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -4644,8 +4643,8 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
-            patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),
+            patch('shared.claude_runner._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4687,10 +4686,10 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
-            patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.snapshot_process_group', side_effect=snapshot_side_effect),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),
+            patch('shared.claude_runner._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4746,8 +4745,8 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
-            patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),
+            patch('shared.claude_runner._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4788,10 +4787,10 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
-            patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.snapshot_process_group', side_effect=snapshot_side_effect),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),
+            patch('shared.claude_runner._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -4835,9 +4834,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.snapshot_process_group', side_effect=snapshot_side_effect),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
             result = await run_cli_subprocess(
@@ -5237,9 +5236,9 @@ class TestUnreadableTranscriptEscapeWiring:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.005),
-            patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.005),
-            patch('shared.cli_invoke._WATCHDOG_MIN_POLL_SECS', 0.001),
+            patch('shared.claude_runner._WATCHDOG_POLL_SECS', 0.005),
+            patch('shared.claude_runner._WATCHDOG_WORKING_POLL_SECS', 0.005),
+            patch('shared.claude_runner._WATCHDOG_MIN_POLL_SECS', 0.001),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -5285,7 +5284,7 @@ class TestUnreadableTranscriptEscapeWiring:
                 _time.sleep(_STARVATION_STALL_SECS)
             return None
 
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             reads = await self._drive(
                 tmp_path,
                 turns_script=_stalling_read,
@@ -5330,7 +5329,7 @@ class TestUnreadableTranscriptEscapeWiring:
         unreachable_reads = 5
 
         started = _time.monotonic()
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             reads = await self._drive(
                 tmp_path,
                 turns_script=lambda index: 1,
@@ -5363,7 +5362,7 @@ class TestUnreadableTranscriptEscapeWiring:
         whole of a long run, and one WARNING per poll would bury the very signal
         this exists to raise. The caller owns that latch.
         """
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             reads = await self._drive(
                 tmp_path,
                 turns_script=lambda index: None,
@@ -5392,7 +5391,7 @@ class TestUnreadableTranscriptEscapeWiring:
         initialise first. A poll-count gate of 3 would fire ~15s after spawn and
         so emit this WARNING once on every healthy invocation.
         """
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             reads = await self._drive(
                 tmp_path,
                 turns_script=lambda index: None,
@@ -5415,7 +5414,7 @@ class TestUnreadableTranscriptEscapeWiring:
 
     async def test_no_escape_when_transcript_readable(self, tmp_path, caplog):
         """A readable transcript never fires the escape, even with grace at zero."""
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             reads = await self._drive(
                 tmp_path,
                 turns_script=lambda index: 1,
@@ -5443,7 +5442,7 @@ class TestUnreadableTranscriptEscapeWiring:
         all further reads and the alternation would be untestable). The idle and
         absolute bounds are far beyond this run's length, so no kill is in play.
         """
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             reads = await self._drive(
                 tmp_path,
                 turns_script=lambda index: None if index % 2 == 0 else 1,
@@ -5487,7 +5486,7 @@ class TestUnreadableTranscriptEscapeWiring:
             (None, None),
         ):
             caplog.clear()
-            with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+            with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
                 reads = await self._drive(
                     tmp_path,
                     turns_script=lambda index: None,
@@ -5741,7 +5740,7 @@ class TestMaterializeStdin:
             proxy.write.side_effect = OSError(28, 'No space left on device')
 
             with (
-                patch('shared.cli_invoke.tempfile.TemporaryFile', return_value=proxy),
+                patch('shared.claude_runner.tempfile.TemporaryFile', return_value=proxy),
                 pytest.raises(OSError),
             ):
                 _materialize_stdin(b'payload')
@@ -5758,7 +5757,7 @@ class TestMaterializeStdin:
         """Fd exhaustion at creation raises too — no fallback arm anywhere."""
         with (
             patch(
-                'shared.cli_invoke.tempfile.TemporaryFile',
+                'shared.claude_runner.tempfile.TemporaryFile',
                 side_effect=OSError(24, 'Too many open files'),
             ),
             pytest.raises(OSError),
@@ -5797,7 +5796,7 @@ class TestMaterializeStdin:
         """
         with (
             caplog.at_level(logging.WARNING),
-            patch('shared.cli_invoke.open', side_effect=OSError(2, 'No such file')),
+            patch('shared.claude_runner.open', side_effect=OSError(2, 'No such file')),
         ):
             f = _materialize_stdin(b'payload')
         try:
@@ -6182,7 +6181,7 @@ class TestRunSubprocessStampsModelId:
                 'shared.cli_invoke.asyncio.create_subprocess_exec',
                 AsyncMock(return_value=_sigkill_proc()),
             ),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -6218,7 +6217,7 @@ class TestRunSubprocessStampsModelId:
                 'shared.cli_invoke.asyncio.create_subprocess_exec',
                 AsyncMock(return_value=_sigkill_proc()),
             ),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -6236,7 +6235,7 @@ class TestRunSubprocessStampsModelId:
                 'shared.cli_invoke.asyncio.create_subprocess_exec',
                 AsyncMock(return_value=_sigkill_proc()),
             ),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -6262,7 +6261,7 @@ class TestRunSubprocessStampsModelId:
                 'shared.cli_invoke.asyncio.create_subprocess_exec',
                 AsyncMock(return_value=_sigkill_proc()),
             ),
-            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+            patch('shared.claude_runner.terminate_process_group', new_callable=AsyncMock),
         ):
             sub = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},

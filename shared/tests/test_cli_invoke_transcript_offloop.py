@@ -75,7 +75,7 @@ from _transcript_fixtures import (
 )
 from _watchdog_fakes import make_watchdog_proc, parse_kill_stderr
 
-from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
 from shared.watchdog_bounds import KillRegime
 
 pytestmark = pytest.mark.medium
@@ -182,9 +182,9 @@ def _patched_spawn(proc, **module_patches):
     stack.enter_context(
         patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=_fake_exec_returning(proc))
     )
-    stack.enter_context(patch('shared.cli_invoke.terminate_process_group', AsyncMock()))
+    stack.enter_context(patch('shared.claude_runner.terminate_process_group', AsyncMock()))
     for name, value in module_patches.items():
-        stack.enter_context(patch(f'shared.cli_invoke.{name}', value))
+        stack.enter_context(patch(f'shared.claude_runner.{name}', value))
     return stack
 
 

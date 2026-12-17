@@ -104,8 +104,18 @@ class TestModuleLevelAll:
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
             'PromptBuilder',
             'AllAccountsCappedException',
-            'invoke_claude_agent',
             'invoke_with_cap_retry',
+        }
+
+    def test_claude_runner_all(self):
+        from shared import claude_runner
+
+        assert set(claude_runner.__all__) == {
+            'ArgvWrapper',
+            'CliRunner',
+            'TranscriptWatch',
+            'invoke_claude_agent',
+            'run_cli_subprocess',
         }
 
     def test_claude_argv_all(self):
@@ -257,6 +267,7 @@ class TestInitAllCompleteness:
             agent_result,
             async_sqlite_base,
             claude_argv,
+            claude_runner,
             cli_invoke,
             cli_result,
             config_models,
@@ -274,6 +285,7 @@ class TestInitAllCompleteness:
             | set(agent_result.__all__)
             | set(agent_failure.__all__)
             | set(claude_argv.__all__)
+            | set(claude_runner.__all__)
             | set(cli_invoke.__all__)
             | set(cli_result.__all__)
             | set(usage_gate.__all__)
@@ -300,6 +312,7 @@ class TestInitAllCompleteness:
             agent_result,
             async_sqlite_base,
             claude_argv,
+            claude_runner,
             cli_invoke,
             cli_result,
             config_models,
@@ -318,6 +331,7 @@ class TestInitAllCompleteness:
             (agent_result, 'agent_result'),
             (agent_failure, 'agent_failure'),
             (claude_argv, 'claude_argv'),
+            (claude_runner, 'claude_runner'),
             (cli_invoke, 'cli_invoke'),
             (cli_result, 'cli_result'),
             (usage_gate, 'usage_gate'),

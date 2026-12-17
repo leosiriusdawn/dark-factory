@@ -265,6 +265,8 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/test_api_refusal.py': XI1,
     'shared/tests/test_auth_failed.py': XI1,
     'shared/tests/test_cap_retry.py': XI1,
+    # Imports TranscriptWatch through cli_invoke (S20 θ moved it).
+    'shared/tests/test_cap_retry_mcp_connect_handoff.py': XI1,
     'shared/tests/test_cap_retry_attempt_verdict.py': XI1,
     'shared/tests/test_cap_retry_cost_rows.py': XI1,
     'shared/tests/test_cap_retry_dispatch_provenance.py': XI1,
@@ -474,6 +476,8 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/src/orchestrator/evals/reviewer_trial/mining.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/reviewer_trial/runner.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/reviewer_trial/scorer.py': OMICRON2,
+    # Imports CliRunner and run_cli_subprocess through cli_invoke (S20 θ).
+    'orchestrator/src/orchestrator/evals/shadow_judging.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/shadow_architect_runner.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/steward_shadow.py': OMICRON2,
     'orchestrator/src/orchestrator/harness.py': OMICRON2,
@@ -495,19 +499,10 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/src/shared/__init__.py': OMICRON3,
 }
 
-#: Files still patching a moved name through shared.cli_invoke.  None was
-#: measured when the block landed; S20 γ's transcript names added two, which
-#: ξ1 repoints once θ's runner seam lands, and S20 δ's argv names one more.
-PATCH_ALLOWLIST: dict[str, Owner] = {
-    # Intercepts _invoke_claude's build_claude_argv call, which resolves the
-    # name in cli_invoke's globals until θ moves _invoke_claude.
-    'shared/tests/test_cli_input_rejected.py': XI1,
-    # Patches startup_complete_for_session at the runner's call site.
-    'shared/tests/test_watchdog_two_regime_grace.py': XI1,
-    # Spies on the runner's direct read_transcript_records reads to tell the
-    # MCP watch's reads from turn polls; only a runner seam (θ) can replace it.
-    'shared/tests/test_watchdog_mcp_connect_kill.py': XI1,
-}
+#: Files still patching a moved name, or a runner global (RUNNER_ONLY),
+#: through shared.cli_invoke.  S20 θ moved the runner and repointed every such
+#: patch, including the three γ and δ left here, to shared.claude_runner.
+PATCH_ALLOWLIST: dict[str, Owner] = {}
 
 
 _EXCLUDED = frozenset({

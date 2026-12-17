@@ -906,7 +906,7 @@ class TestNonBlankPromptPrecondition:
             return_value=SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=10),
         )
         argv_patch = patch(
-            'shared.cli_invoke.build_claude_argv',
+            'shared.claude_runner.build_claude_argv',
             return_value=(['claude', '--print'], []),
         )
         return runner, argv_patch
