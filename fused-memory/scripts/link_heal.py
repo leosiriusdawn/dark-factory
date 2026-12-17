@@ -399,6 +399,7 @@ def report_document(report: RunReport) -> dict[str, Any]:
         'outcome': 'complete' if report.counts.complete else 'partial',
         'plan_path': None if report.plan_path is None else str(report.plan_path),
         'plan_sha256': report.plan_sha256,
+        'approve_command': report.approve_command,
         'counts': report.counts.as_json(),
     }
 

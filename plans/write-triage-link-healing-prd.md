@@ -103,7 +103,7 @@ A pair counts as judged when the corpus or the ledger holds a verdict for it at 
 - Per unattended run, at most `link_heal.max_actions_per_run` actions are applied, oldest-planned first. The rest stay `planned` and are disclosed as `skipped_cap`, to be drained on later runs.
 - When pending planned actions exceed `max_actions_per_run × link_heal.backlog_multiplier`, the run escalates once and keeps draining.
 - `link_heal.write_failure_streak` consecutive failed writes stop the run with a non-zero exit.
-- An attended apply (β) may exceed the cap only with `--approved-plan-sha <sha256>` equal to the plan file the operator reviewed.
+- An attended apply (β) may exceed the cap only with `--approved-plan-sha <sha256>` equal to the plan file the operator reviewed, and only when the apply names the same source and projects that plan covered: the sha hashes one source's pending heals in one project set. A plan run's report carries `approve_command`, the apply that approves it, and a mismatched apply is refused with the read-only `status --pending-plan` command for its own scope.
 - δ adds the adjudicator's escapes (H2).
 - Each escape condition files through `fused-memory/src/fused_memory/middleware/_folded_escalation.py::file_folded_escalation` into dark-factory's queue under its own anchor: `link-heal-backlog`, `link-heal-write-failure`, `link-heal-misfile-share`, `link-heal-corrects-share`, `link-heal-adjudicator`. Each anchor is registered with `fused-memory/tests/test_folded_escalation.py::TestNoTwoFilersShareAnAnchor`.
 - A run that does not write evaluates every escape and records it as `would_escape` without filing.

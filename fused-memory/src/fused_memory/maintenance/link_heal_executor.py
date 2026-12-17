@@ -525,6 +525,8 @@ class RunReport:
     counts: RunCounts
     plan_sha256: str | None = None
     plan_path: Path | None = None
+    #: For a plan run, the apply that approves this plan: same source, same projects.
+    approve_command: str | None = None
 
 
 def render_plan_document(rows: Iterable[ActionRow]) -> bytes:
@@ -757,7 +759,10 @@ async def _publish_plan(
     )
     counts = replace(counts, would_escape=would_escape)
     ledger.finish_run(run_id, counts=counts.as_json(), plan_sha256=sha, plan_path=plan_path)
-    return RunReport(run_id=run_id, counts=counts, plan_sha256=sha, plan_path=plan_path)
+    return RunReport(
+        run_id=run_id, counts=counts, plan_sha256=sha, plan_path=plan_path,
+        approve_command=approve_command(source, projects, sha),
+    )
 
 
 @dataclass(frozen=True)
@@ -1093,21 +1098,40 @@ async def _heal_one(heal: PlannedAction, *, store: LinkHealStore, run_id: str) -
 
 
 class ApprovalMismatch(ValueError):
-    """The approved plan sha is not the sha of the plan pending now."""
+    """The approved plan sha is not the sha of the plan pending now in the apply's scope.
 
-    def __init__(self, expected: str, actual: str) -> None:
+    The sha covers one source's pending heals in one set of projects, so a plan
+    reviewed over other projects than the apply names is refused even when nothing
+    changed; the message names the scope it hashed and the read-only command that
+    prints that scope's plan and the apply that approves it.
+    """
+
+    def __init__(
+        self, expected: str, actual: str, *, source: RunSource, projects: Sequence[str],
+    ) -> None:
         self.expected = expected
         self.actual = actual
+        self.source = source
+        self.projects = tuple(projects)
         super().__init__(
-            f'approved plan sha256 {expected} is not the pending plan\'s sha256 {actual}; '
-            'the pending heals changed since that plan was reviewed — re-plan and review it',
+            f'approved plan sha256 {expected} is not the sha256 {actual} of the '
+            f'{source.value} heals pending now in projects {", ".join(self.projects)}. '
+            'Either the plan was reviewed over another source or other projects than '
+            'this apply names (a plan run\'s report gives the exact approve command for '
+            'its own scope), or the pending heals changed since. Review the plan pending '
+            f'in this scope with `{pending_plan_command(source, self.projects)}`, which '
+            'prints its sha and the command that approves it',
         )
 
 
-def _check_approval(approved: str, pending: Sequence[ActionRow]) -> None:
+def _check_approval(
+    approved: str, pending: Sequence[ActionRow], *, source: RunSource, projects: Sequence[str],
+) -> None:
     actual = pending_plan_sha256(pending)
     if actual != approved:
-        raise ApprovalMismatch(expected=approved, actual=actual)
+        raise ApprovalMismatch(
+            expected=approved, actual=actual, source=source, projects=projects,
+        )
 
 
 @dataclass
@@ -1251,7 +1275,7 @@ async def run_apply(
     scoped = ledger.pending_actions(source, scope)
     attended = approved_plan_sha256 is not None
     if approved_plan_sha256 is not None:
-        _check_approval(approved_plan_sha256, scoped)
+        _check_approval(approved_plan_sha256, scoped, source=source, projects=scope)
     pending = list(scoped) if attended else [row for row in scoped if not row.dry_run_only]
     left = _Left(
         out_of_scope=_by_project(
@@ -1265,10 +1289,10 @@ async def run_apply(
         if source in CALIBRATION_GATED_SOURCES
         else (list(pending), 0)
     )
-    projects = _projects(admitted)
+    acting_projects = _projects(admitted)
     refusal = _share_refusal(
         admitted, taken_on=pending, withheld_uncalibrated=withheld, ledger=ledger,
-        limits=limits, filer=filer, projects=projects, approved_plan_sha256=approved_plan_sha256,
+        limits=limits, filer=filer, projects=acting_projects, approved_plan_sha256=approved_plan_sha256,
     )
     if refusal is not None:
         refusal = left.disclose(refusal)
@@ -1276,7 +1300,7 @@ async def run_apply(
         return RunReport(run_id=run_id, counts=refusal)
     escaped = () if attended else _file(
         filer, backlog_escape(
-            len(admitted), limits, projects=projects,
+            len(admitted), limits, projects=acting_projects,
             review_command=pending_plan_command(source, scope),
         ),
     )
@@ -1288,7 +1312,7 @@ async def run_apply(
     if drain.stopped_by is not None:
         escaped += _file(filer, write_failure_escape(
             run_id, streak=drain.streak, not_attempted=drain.not_attempted,
-            last_failure=drain.last_failure, projects=projects,
+            last_failure=drain.last_failure, projects=acting_projects,
         ))
     counts = left.disclose(_drain_counts(
         pending, drain, escaped=escaped, approved_plan_sha256=approved_plan_sha256,

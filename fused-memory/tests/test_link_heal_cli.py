@@ -1786,6 +1786,37 @@ class TestTheScopedApply:
         assert workspace.pending(RunSource.SWEEP, [DF]) == 0
         assert workspace.pending(RunSource.SWEEP, [REIFY]) == 2
 
+    @pytest.mark.asyncio
+    async def test_a_plans_own_approve_command_approves_it_when_the_scopes_differ(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'projects': [DF, REIFY]})
+        seed_unrated_sightings(harness, 1)
+        seed_unrated_sightings(harness, 1, project=REIFY, first=200)
+        env = env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await plan_adjudicated(env, workspace, capsys, '--project', DF)
+        _code, planned = await plan_adjudicated(env, workspace, capsys, '--project', REIFY)
+        sha = planned['plan_sha256']
+
+        code = await run_cli(
+            env, workspace, 'apply', '--from-adjudicator', '--approved-plan-sha', sha,
+        )
+
+        assert code == 2
+        err = capsys.readouterr().err
+        assert f'in projects {DF}, {REIFY}' in err
+        assert pending_plan_command(RunSource.ADJUDICATOR, [DF, REIFY]) in err
+        assert harness.mem0.write_count == 0
+
+        _script, *approve = shlex.split(planned['approve_command'])
+        assert approve[0] == 'apply'
+        code, applied = await apply(env, workspace, capsys, *approve[1:])
+
+        assert code == 0
+        assert applied['counts']['applied'] == 1
+        assert workspace.pending(RunSource.ADJUDICATOR, [REIFY]) == 0
+        assert workspace.pending(RunSource.ADJUDICATOR, [DF]) == 1
+
 
 def scoped_pending(workspace: Workspace, source: RunSource, projects: list[str]):
     ledger = LinkHealLedger(workspace.ledger_path)
