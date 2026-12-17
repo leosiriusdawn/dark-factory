@@ -21198,9 +21198,15 @@ class TaskWorkflow:
         before.  A soft cancel propagates as from any other wait.  The
         workflow stays a live incarnation meanwhile, so the orphan-L0 reaper
         leaves its L0 alone.
+
+        Only a spawn is deferred: with no steward factory, or a steward
+        already running, :meth:`_ensure_steward_started` would start nothing,
+        so there is nothing to wait for.
         """
         policy = self._api_health
         if policy is None or not policy.suppresses_steward(api_error_status):
+            return
+        if self._steward is not None or not self._steward_factory or not self.worktree:
             return
         logger.warning(
             'Task %s: steward spawn deferred: provider degraded (HTTP %s)',
