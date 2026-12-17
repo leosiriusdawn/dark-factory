@@ -37,6 +37,7 @@ from allowance_reserve_report_fixtures import (
     store_with_config,
     write_rotated_proxy_log,
 )
+from fused_memory.models.invocation_ledger import INVOCATIONS_LEDGER_FILENAME
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from orchestrator.event_store import EventType
 from shared.account_reserve import ReserveEvent
@@ -76,6 +77,9 @@ class TestLocalCopies:
 
     def test_reconciliation_role_is_the_recon_work_class_role(self):
         assert RECONCILIATION_WORK_CLASS.role == report.RECONCILIATION_ROLE
+
+    def test_memory_service_store_name_is_its_invocations_ledgers(self):
+        assert report.MEMORY_SERVICE_STORE_NAME == INVOCATIONS_LEDGER_FILENAME
 
     def test_default_calendar_is_the_shipped_default_block(self):
         calendar = report.DEFAULT_CALENDAR
@@ -554,6 +558,18 @@ class TestWeeklyReport:
         heading = 'Reconciliation on max-h in the protected window'
         assert _line_with(current, heading).endswith(f': 1 call, {report.usd(RECON_CALL_USD)}')
         assert _line_with(previous, heading).endswith(': 0 calls, $0.00')
+
+    def test_without_the_memory_services_store_reconciliation_is_not_read_rather_than_zero(self, fleet: Fleet):
+        result = run_report(
+            ['--weeks', '2', '--project-root', str(fleet.alpha), '--project-root', str(fleet.beta)],
+            {'HOME': str(fleet.home)},
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        for week in _weeks(result.stdout):
+            line = _line_with(week, 'Reconciliation on max-h in the protected window')
+            assert line.endswith(f"not read: pass --store with the memory service's {INVOCATIONS_LEDGER_FILENAME}")
+            assert 'call' not in line
 
     def test_release_window_calls_by_project(self, fleet_report):
         previous = _weeks(fleet_report.stdout)[0]

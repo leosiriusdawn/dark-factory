@@ -455,7 +455,8 @@ memory service's curator store. For each of the reserve's weeks (reset to reset)
 Three states are kept apart: a store with no `reserve_config` row since the reference time prints "reserve not
 active in this process"; an active reserve with no waits prints zero; a consumer that keeps no store
 (the nightly census, evals) is listed as "not recorded". Every store it could not read is named. Reconciliation's
-gate records to the curator's store (D16), and each week prints its protected-window calls on a line of their own.
+gate records to the curator's store (D16), and each week prints its protected-window calls on a line of their own,
+which reads "not read" when that store is not given.
 
 `--state` prints only the state each store's process last reported, and exits non-zero if any store has no `active`
 row newer than `--since`.

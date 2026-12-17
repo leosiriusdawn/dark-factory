@@ -6931,7 +6931,8 @@ listed too (ruling 2026-10-06: never disabled or commented out).
   the block up. Reconciliation's reserve spend is the week's
   `Reconciliation on max-h in the protected window` line. Its gate records to
   the memory service's store, so pass
-  `--store /home/leo/src/dark-factory/data/reconciliation/curator_events.db`.
+  `--store /home/leo/src/dark-factory/data/reconciliation/curator_events.db`;
+  without it the line reads `not read`, never a count.
 - **Events.** In each caller's `account_events`: `reserve_config` (`active` or
   `invalid`, with the next reset and release), `reserve_wait_started` and
   `reserve_wait_ended`, `reserve_served`, `reserve_schedule_drift` and
