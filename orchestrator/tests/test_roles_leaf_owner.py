@@ -6,13 +6,15 @@ Containment checks name the spliced constants only, never prose literals
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
-from orchestrator.agents import roles
 from orchestrator.agents.harness_guidance import BASH_CAPABLE_ROLE_PREAMBLE
 from orchestrator.agents.roles import (
     ARCHITECT,
     ARCHITECT_CODE_QUALITY_ADDENDUM,
+    ARCHITECT_PREMISE_RECORDING,
     CODE_QUALITY_GUIDANCE,
     DEFECT_TEST_RULE,
     ESCALATE_BLOCKER_TOOL,
@@ -20,12 +22,15 @@ from orchestrator.agents.roles import (
     ESCALATION_LADDER_CORE,
     FIXING_ROLE_PROMPT_BUILDERS,
     LEAF_OWNER,
-    PLAN_PREMISE_EXITS,
+    LEAF_OWNER_PREMISE_RECORDING,
     RED_TEST_PREMISE_VALIDATION,
     ROLES,
+    SCOPE_BOUNDARY_GUIDANCE,
     SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER,
+    SCOPE_BOUNDARY_GUIDANCE_SIMPLE,
     SESSION_GIT_STAGING_RULES,
     SIMPLE_TASK,
+    plan_premise_exits,
 )
 from orchestrator.defect_record_writes import DECLARE_DEFECT_TOOL, RECORD_DEFECT_OUTCOME_TOOL
 
@@ -44,14 +49,26 @@ class TestRoleShape:
         assert LEAF_OWNER.prompt_spec is None
 
 
+_PLAN_TOOLS_PREFIX = 'mcp__plan-tools__'
+_WITHHELD_PLAN_TOOLS = [
+    _PLAN_TOOLS_PREFIX + 'record_premise_correction',
+    _PLAN_TOOLS_PREFIX + 'record_step_deviation',
+    _PLAN_TOOLS_PREFIX + 'report_missing_plan_file',
+]
+
+
 class TestToolGrants:
+    def test_holds_every_plan_tools_grant_the_architect_holds_but_the_withheld_ones(self):
+        architect_plan_tools = {t for t in ARCHITECT.allowed_tools if t.startswith(_PLAN_TOOLS_PREFIX)}
+
+        assert architect_plan_tools - set(_WITHHELD_PLAN_TOOLS) <= set(LEAF_OWNER.allowed_tools)
+
     @pytest.mark.parametrize(
         'tool',
         [
             'Edit',
             'Write',
             'Bash',
-            *roles._PLAN_CREATOR_TOOLS,
             'mcp__plan-tools__mark_step_done',
             ESCALATE_INFO_TOOL,
             ESCALATE_BLOCKER_TOOL,
@@ -62,16 +79,13 @@ class TestToolGrants:
     def test_holds(self, tool):
         assert tool in LEAF_OWNER.allowed_tools
 
-    @pytest.mark.parametrize(
-        'tool',
-        [
-            'mcp__plan-tools__record_premise_correction',
-            'mcp__plan-tools__record_step_deviation',
-            'mcp__plan-tools__report_missing_plan_file',
-        ],
-    )
+    @pytest.mark.parametrize('tool', _WITHHELD_PLAN_TOOLS)
     def test_does_not_hold(self, tool):
         assert tool not in LEAF_OWNER.allowed_tools
+
+    @pytest.mark.parametrize('tool', _WITHHELD_PLAN_TOOLS)
+    def test_the_prompt_never_names_a_plan_tool_it_does_not_hold(self, tool):
+        assert tool.removeprefix(_PLAN_TOOLS_PREFIX) not in LEAF_OWNER.system_prompt
 
     @pytest.mark.parametrize(
         'tool',
@@ -87,7 +101,7 @@ class TestSplices:
         [
             pytest.param(CODE_QUALITY_GUIDANCE, id='CODE_QUALITY_GUIDANCE'),
             pytest.param(ARCHITECT_CODE_QUALITY_ADDENDUM, id='ARCHITECT_CODE_QUALITY_ADDENDUM'),
-            pytest.param(PLAN_PREMISE_EXITS, id='PLAN_PREMISE_EXITS'),
+            pytest.param(plan_premise_exits(LEAF_OWNER_PREMISE_RECORDING), id='plan_premise_exits'),
             pytest.param(RED_TEST_PREMISE_VALIDATION, id='RED_TEST_PREMISE_VALIDATION'),
             pytest.param(SESSION_GIT_STAGING_RULES, id='SESSION_GIT_STAGING_RULES'),
             pytest.param(SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER, id='SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER'),
@@ -99,12 +113,21 @@ class TestSplices:
     def test_each_shared_block_is_spliced_exactly_once(self, constant):
         assert LEAF_OWNER.system_prompt.count(constant) == 1
 
-    def test_the_scope_boundary_variant_opens_with_the_shared_facts(self):
-        assert SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER.startswith(roles._SCOPE_BOUNDARY_FACTS)
+    def test_the_scope_boundary_variant_opens_with_the_facts_the_other_variants_share(self):
+        shared_facts = os.path.commonprefix([SCOPE_BOUNDARY_GUIDANCE, SCOPE_BOUNDARY_GUIDANCE_SIMPLE])
+
+        assert shared_facts.strip()
+        assert SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER.startswith(shared_facts)
 
 
 class TestExtractionIsASpliceNotAFork:
-    @pytest.mark.parametrize('constant', [PLAN_PREMISE_EXITS, RED_TEST_PREMISE_VALIDATION])
+    @pytest.mark.parametrize(
+        'constant',
+        [
+            pytest.param(plan_premise_exits(ARCHITECT_PREMISE_RECORDING), id='plan_premise_exits'),
+            pytest.param(RED_TEST_PREMISE_VALIDATION, id='RED_TEST_PREMISE_VALIDATION'),
+        ],
+    )
     def test_the_architect_still_carries_its_extracted_blocks(self, constant):
         assert constant in ARCHITECT.system_prompt
 

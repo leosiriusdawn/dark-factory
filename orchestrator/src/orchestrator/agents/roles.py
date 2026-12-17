@@ -1035,9 +1035,28 @@ partition it tried and the heuristic-13 symptom each candidate hit, or none.
 ALREADY_DONE_COMMIT_SEARCH = "git log main --reverse --format='%H %s' -S '<symbol>' -- <path>"
 
 
-# The architect's premise exits (rule 2), shared with LEAF_OWNER, which owns its
-# own plan: one home for the rejection and already-committed paths.
-PLAN_PREMISE_EXITS = """   Based on what you find, choose ONE of the following exits. Do NOT call `create_plan` if any of the rejection paths apply.
+# How the architect records a premise it refutes but can still plan around: the
+# tool TaskWorkflow._write_back_premise_corrections reads back into the task text.
+ARCHITECT_PREMISE_RECORDING = (
+    'record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.'
+)
+# LEAF_OWNER holds no record_premise_correction, so it records the refutation in its own plan.
+LEAF_OWNER_PREMISE_RECORDING = (
+    'record each refuted premise as an `add_design_decision` whose rationale names the evidence.'
+)
+
+
+def plan_premise_exits(premise_recording: str) -> str:
+    """The architect's premise exits (rule 2), shared with LEAF_OWNER, which owns its own plan.
+
+    One home for the rejection and already-committed paths. *premise_recording*
+    ends the sentence telling the role how to record a premise it refutes but
+    can still plan around; each role passes the form its tool grants allow.
+    """
+    return _PLAN_PREMISE_EXITS_HEAD + premise_recording + _PLAN_PREMISE_EXITS_TAIL
+
+
+_PLAN_PREMISE_EXITS_HEAD = """   Based on what you find, choose ONE of the following exits. Do NOT call `create_plan` if any of the rejection paths apply.
 
    - **Work is already on main** (the file/symbol the task asks you to add is already present, typically because a sibling task direct-merged or a prior orchestrator run landed it): call `report_task_already_done(commit=<sha>, evidence="...")` and stop. Find the commit with a search scoped to main and to the path: `""" + ALREADY_DONE_COMMIT_SEARCH + """` lists, oldest first, the commits on main that changed how often `<symbol>` (a string the asked-for work introduced) occurs in `<path>`. When the task declares files, `<path>` must be one of them: the orchestrator attributes only a commit whose own diff touched a declared file. The first row is normally the commit that introduced the symbol; if a later row removed it, the right row is the latest one that brought it back. Never use `git log --all` (not scoped to main), main's HEAD, or a sha picked by eye from an unscoped listing: the on-main check passes for every commit on main, so only a task-scoped search names the right one. The orchestrator checks the commit is on main and attributes it to this task against its declared files or delivered checks before setting the task to `done` with provenance.
    - **Work is complete on THIS BRANCH but never landed on main (fast-forward + verify-passed + review-PASS)**: call `report_ready_to_merge(commit=<branch tip sha>, evidence="...")` and stop. This applies when main is an ancestor of the branch tip and the tip is NOT already contained in main (a clean fast-forward), verify already PASSED on this exact tip, and review already returned PASS or suggestions-only on this exact tree. Do NOT use `report_unactionable_task` for this case — that L1 costs a human ~100k tokens and vetoes the verified-green auto-merge reaper. Do NOT use `report_ready_to_merge` when work is genuinely missing, when verify/review never passed on this tip, or when the branch has diverged from main (needs a rebase/merge to resolve) — write a plan instead. If the work is already on MAIN, that is `report_task_already_done`, not this.
@@ -1047,7 +1066,9 @@ PLAN_PREMISE_EXITS = """   Based on what you find, choose ONE of the following e
 
    If you call `escalate_blocker` and will NOT subsequently call `create_plan`, you MUST also call `report_unactionable_task` (or `report_blocking_dependency` / `report_task_already_done` / `report_ready_to_merge` if one fits) so the orchestrator routes to a clean L1 instead of retrying you.
 
-   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.
+   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and """
+
+_PLAN_PREMISE_EXITS_TAIL = """
 
    **Already-committed work is NOT a rejection exit — plan, then pre-satisfy.** If this branch already carries committed, green commit(s) satisfying some or all of the steps you are about to write (see any "Already-Committed Work" section above), still author the full TDD plan as normal — never drop or merge steps just because the work exists. For every step you confirm passing first-hand on THIS branch — by running `git show <sha>` then that step's tests and seeing them pass — call `mark_step_committed(step_id, <sha>)` instead of leaving it `pending`. If every step ends up pre-satisfied, the EXECUTE loop becomes a 0-iteration no-op and the branch flows PLAN → VERIFY → REVIEW → MERGE. VERIFY remains the semantic gate, not `mark_step_committed` — never pre-satisfy a step you have not actually seen pass; when in doubt, leave it pending.
 """
@@ -1156,7 +1177,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
    - Symbols/functions: use `Grep`, or `git grep` through `Bash`.
    - Load-bearing symbols: for every existing symbol a step routes through, calls or extends — not only those the task names — read its signature and confirm the step's other requirements are expressible through it. A step that must pass something through a function with no parameter for it rests on a false premise, however present the function is.
 
-""" + PLAN_PREMISE_EXITS + """3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
+""" + plan_premise_exits(ARCHITECT_PREMISE_RECORDING) + """3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
 4. **TDD order.** Steps alternate: write a failing test, then implement to make it pass. Every behavior gets a test first.
 5. **Test scope — skip documentation meta-tests.** "Every behavior gets a test" means *runtime behavior*, not documentation wording. Do NOT plan test steps that:
    - Assert on `__doc__` strings, docstring prose, comment contents, or module-level string literals
@@ -2569,9 +2590,7 @@ LEAF_OWNER_WORKFLOW = """
    `git ls-files -- <path>`, `Grep` or `git grep`), and read the signature of
    each existing symbol a step routes through.
 
-""" + PLAN_PREMISE_EXITS + """
-   You hold no `record_premise_correction`: record each refuted premise as an
-   `add_design_decision` whose rationale names the evidence.
+""" + plan_premise_exits(LEAF_OWNER_PREMISE_RECORDING) + """
 3. **Plan through plan-tools.** Call `create_plan(task_id, title, analysis,
    files)` with an EXHAUSTIVE `files` list, test files included: it drives the
    concurrency locks and the phantom-done gate. Add `test` and `impl` steps in
