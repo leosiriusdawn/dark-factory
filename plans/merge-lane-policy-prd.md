@@ -43,8 +43,8 @@ What an operator sees when this PRD lands:
 6. `merge_verify.chain_items > 1` appears on ordinary dispatches, including the head, with
    `chain_depth_reason` naming the pass-rate estimate that chose the depth; a tip failure is followed by a
    half-chain verify, not a full-depth retry.
-7. A direct commit to main that would turn a whole-tree guard or a module's type check red is refused by
-   `hooks/project-checks` before it lands; a main-tip sweep red of the `type_error` class arms the 7921 hold.
+7. A direct commit to main that would turn a whole-tree guard on the screen list (`scripts/merge_screen.yaml`)
+   or a module's type check red is refused by `hooks/project-checks` before it lands; a main-tip sweep red of the `type_error` class arms the 7921 hold.
 
 ## 2. Background and premise validity (G6)
 
@@ -291,11 +291,41 @@ the file maps to, taken from the same registry the merge gate reads
 exactly as the gate would (this closes the 11-02 class: `PYRIGHT_PACKAGES` is retired in favour of the
 registry, and `tests/scripts/test_hook_pyright_packages_drift.py` pins the new derivation); (b) for a staged
 file under `plans/`, `docs/`, `review/`, or any `*.yaml`/`*.json`/`*.md` outside a package, the whole-tree
-screen list from `scripts/merge_screen.yaml` (the pre-verify screen PRD's fast seven, Leo 2026-10-29). If
-that manifest does not yet exist when leaf η lands, η creates it in the shape `merge-pre-verify-screen-prd.md`
-§3 decision 3 specifies and 7919 consumes it (seam owner: this PRD creates, 7919 consumes; recorded in §5).
-Cost bound: ≤ 45 s per direct commit (the fast seven measure 9.8 s warm / 44.7 s cold; a module pyright is
-seconds). `--no-verify` remains possible; `hooks/reference-transaction` is unchanged.
+screen list from `scripts/merge_screen.yaml` (originally the pre-verify screen PRD's fast seven, Leo
+2026-10-29). If that manifest does not yet exist when leaf η lands, η creates it in the shape
+`merge-pre-verify-screen-prd.md` §3 decision 3 specifies and 7919 consumes it (seam owner: this PRD creates,
+7919 consumes; recorded in §5).
+The screen leg does not read capability manifests, so the hook does not catch the E5 class (a capability
+manifest naming a missing script): the merge gate catches it on a landing through the queue, and a red-main fix
+that stages one lands unchecked (see the amendment below).
+Cost per direct commit: the hook runs its units in parallel, at most `hooks/project-checks::GATE_SLOTS` at once,
+so a commit costs about as long as the slowest units it runs; there is no fixed bound. Leg (a) runs each
+registered `type_check_command` verbatim, not scoped to the staged files, so one module pyright costs 27–240 s:
+`scripts/` about 27–83 s (`scripts/orchestrator.yaml::type_check_command` measures 27.61 s, 33.15 s and 83.1 s),
+shared about 65 s, and orchestrator about 240 s. `shared/orchestrator.yaml::type_check_command` measures
+orchestrator's pyright at 240 s unthreaded and 118 s with `--threads 8`, but
+`orchestrator/orchestrator.yaml::type_check_command` passes no `--threads`, so the hook pays the 240 s arm. The
+worst case is a staged `.py` under `shared/` or `escalation/`, or a repo-root module other than `conftest.py`: it
+runs the type check of every registered module, so such a commit can take well over 240 s. Leg (b) costs
+9.8 s warm / 44.7 s cold for docs-shaped files, measured when the list held the fast seven
+(`plans/merge-pre-verify-screen-prd.md` §3 decision 4). What a commit costs for each kind of staged file, the
+task 12714 reader units included, lives in `OPERATIONS.md` §9 "Working in the main checkout". The hook prints
+each unit it runs and the elapsed time; it asserts no timing bound. `--no-verify` remains possible;
+`hooks/reference-transaction` is unchanged.
+
+*Amended 2026-12-17, Leo's ruling 2026-11-22 (esc-8545-2, L2 item 657, option C; task 8545).* D8 first stated a
+cost bound of ≤ 45 s per direct commit, on the premise that a module pyright takes seconds. That bound was false for the
+module type legs, which take tens of seconds to minutes. The measured cost above is accepted, and the hook keeps
+running each module's `type_check_command` verbatim rather than a cheaper form scoped to the staged files.
+The same ruling leaves `scripts/merge_screen.yaml` as it is: no `TestCheckedInScriptCheckTargets` node ids and no
+hook-only list are added. Since task 8260 docs reach main through the merge queue (a direct commit is for a
+red-main fix only), and the merge gate runs
+`tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInScriptCheckTargets` on every landing
+that carries a capability manifest: a docs-only landing takes the narrow docs gate, whose whole-tree guard family
+includes that test (`docs/narrow-merge-gate.md` "The module form"; `plans/*.capability-manifest.yaml` is on
+`narrow_merge_gate.docs_paths`), and any other landing takes the full gate. A red-main fix that stages a bad
+manifest is not checked before it lands: the hook passes it, and the next merge gate or the main-tip sweep is
+the first check to see it.
 
 **D9. The main-red hold arms on type-error verdicts.** 8411 (pending high, depends on 7921) is amended at
 decompose: its failing-id set F is `junit failing test ids ∪ {module:<m>:type}` for a `type_error` category
@@ -447,7 +477,7 @@ patterns match runs that entry's node ids, scoped exactly as a screen check is.
 | 8 | p̂ crosses a depth-table boundary | 30 verdicts in the window | the next dispatch's `chain_depth_reason` names the new row; `chain_cap: 0` disables chaining regardless of the table |
 | 9 | head alone in the frontier, queue ≥ 2 | D5 | the head itself chains (`chain_items > 1` on a non-speculative dispatch) |
 | 10 | staged `scripts/foo.py` with a type error, commit on main | hook installed | commit refused naming `module:scripts:type`; `--no-verify` still lands it |
-| 11 | staged `plans/x.capability-manifest.yaml` naming a script that does not exist | | commit refused by the screen leg naming the manifest test |
+| 11 | staged `plans/x.capability-manifest.yaml` naming a script that does not exist | | not refused by the pre-commit hook: the screen list does not read capability manifests. Since task 8260 docs reach main through the merge queue (a direct commit is for a red-main fix only), and the merge gate fails such a manifest on `tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInScriptCheckTargets`; a red-main fix that stages one is not checked before it lands (esc-8545-2; D8's amendment) |
 | 12 | main-tip sweep reports `type_error` on `module:scripts:type` | 8411 landed | hold armed with F containing `module:scripts:type`; an item whose tree passes the module's type check verifies at once |
 | 13 | canary readout | 7 d after deploy | every §1 ratio computed from the new fields with the report's rules; a false predicate sets `chain_cap: 0` and files one L2 |
 | 14 | gate re-verify of a head alone in the frontier, queue ≥ 2 | D3, chain_cap > 0 | the rebased head's re-verify has `chain_items = 1`, a re-merge at its dispatch included; signal: no `merge_verify` with `chain_items > 1` follows a `merge_reverify_gate{reverify: true}` for the same request before its next `merge_finalized` (`test_merge_queue_deep_reservation.py::TestGTheRebasedHeadReverifiesItsOwnTreeUnchained`) |
@@ -503,8 +533,8 @@ is not used (this is not a quality-instrument remediation).
   part of ζ.
 - **η — Hook parity with the merge gate's module checks, plus the screen leg for tree-read files** (leaf;
   `hooks/project-checks`, `scripts/hook_module_checks.py`, `scripts/merge_screen.yaml` if absent,
-  `tests/scripts/test_hook_pyright_packages_drift.py` rewritten; ~400 LOC). Signal: boundary rows 10, 11
-  against a throwaway repo in CI, and the first refused direct commit on main (hook output in the committer's
+  `tests/scripts/test_hook_pyright_packages_drift.py` rewritten; ~400 LOC). Signal: boundary row 10 (row 11's
+  class moved to the merge gate, per esc-8545-2) against a throwaway repo in CI, and the first refused direct commit on main (hook output in the committer's
   terminal). Prereqs: none. G7: `exceptions-owned-or-ratified` — the hook refuses, it never allow-lists.
 - **θ — Amend 8411: F includes type-error units** (decompose action, not a new leaf: `update_task` on 8411
   with D9's text; 8411 keeps its dependency on 7921). Signal: boundary row 12 belongs to 8411.
