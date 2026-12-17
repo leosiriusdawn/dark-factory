@@ -901,6 +901,19 @@ class TestValidateReportCompleteness:
         report = _report(_disposition(A_MERGE), _disposition(A_MEMORY), anonymous)
         assert _violations_naming(arc.validate_report(report, _small_population()), 'entry_id')
 
+    def test_a_roster_row_that_is_not_an_object_is_a_violation(self) -> None:
+        """Guards fail-closed against a list helper that filters out non-objects, hiding a malformed row."""
+        population = _population(_roster_entry(A_MERGE), _roster_entry(A_MEMORY))
+        population['roster'].append('not-a-row')
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        assert _violations_naming(arc.validate_report(report, population), 'not-a-row')
+
+    def test_a_disposition_that_is_not_an_object_is_a_violation(self) -> None:
+        """Guards fail-closed against a list helper that filters out non-objects, hiding a malformed item."""
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        report['dispositions'].append('not-a-disposition')
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'not-a-disposition')
+
 
 WALK = {'walk': True, 'rationale': 'x', 'followup': 'tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3A'}
 NO_WALK = {'walk': False, 'rationale': 'x'}
