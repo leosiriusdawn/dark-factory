@@ -5104,6 +5104,74 @@ class TestCaptureEnvFingerprintIncludeToolchain:
         assert fp.extra_probes == {'uv': 'uv 1.0.0'}
 
 
+_VERIFY_HOME_INTERPRETER = (
+    '/home/verify/.local/share/uv/python/cpython-3.11.15/bin/python3.11 '
+    '3.11.15 3.50.4'
+)
+
+
+@pytest.mark.asyncio
+class TestCaptureEnvFingerprintHomeRelative:
+    """Every recorded probe value is made relative to the probed host's $HOME.
+
+    The same uv-managed interpreter under /home/leo and /home/verify must
+    compare equal; capture is the one normalisation point for both sides.
+    """
+
+    _UV_PYTHON = [('uv-python', ['uv', 'python', 'find'])]
+
+    def _run(self, stdout_by_head, rc=0):
+        async def fake_run(argv, *, cwd=None):
+            return (rc, stdout_by_head.get(argv[0], ''), '')
+
+        return fake_run
+
+    async def test_an_extra_probe_value_is_stored_home_relative(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            self._run({'uv': _VERIFY_HOME_INTERPRETER + '\n'}),
+            home='/home/verify',
+            extra_probe_specs=self._UV_PYTHON,
+            include_toolchain=False,
+        )
+        assert fp.extra_probes['uv-python'] == (
+            '~/.local/share/uv/python/cpython-3.11.15/bin/python3.11 3.11.15 3.50.4'
+        )
+
+    async def test_without_a_home_the_value_is_stored_verbatim(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            self._run({'uv': _VERIFY_HOME_INTERPRETER + '\n'}),
+            extra_probe_specs=self._UV_PYTHON,
+            include_toolchain=False,
+        )
+        assert fp.extra_probes['uv-python'] == _VERIFY_HOME_INTERPRETER
+
+    async def test_a_failing_probe_still_records_unavailable_with_a_home(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            self._run({}, rc=2),
+            home='/home/verify',
+            extra_probe_specs=self._UV_PYTHON,
+            include_toolchain=False,
+        )
+        assert fp.extra_probes['uv-python'] == '<unavailable rc=2>'
+
+    async def test_the_toolchain_text_is_stored_home_relative(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            self._run({
+                'rustc': 'rustc 1.80.0 /home/verify/.rustup/toolchains/stable\n',
+                'cargo': 'cargo 1.80.0\n',
+            }),
+            home='/home/verify',
+            include_toolchain=True,
+        )
+        assert fp.toolchain == (
+            'rustc 1.80.0 ~/.rustup/toolchains/stable\ncargo 1.80.0'
+        )
+
+
 @pytest.mark.asyncio
 class TestCheckEnvSkipsUnreadToolchainProbes:
     """check_env derives include_toolchain from its `dimensions`, not a hardcode."""
