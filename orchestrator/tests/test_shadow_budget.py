@@ -73,31 +73,36 @@ class TestBudgetSpendTotals:
         spend = _spend(
             CellSpend('a', 1.0, _LIST, 'no sheet'),
             CellSpend('b', 1.0, _PLAN),
-            CellSpend('c', 1.0, _LIST, 'cell c: unreadable result'),
+            CellSpend('c', 1.0, _LIST, 'unmeasured role_usage'),
             CellSpend('d', 1.0, _LIST, 'no sheet'),
         )
         assert list(spend.fallbacks.items()) == [
             ('no sheet', ('a', 'd')),
-            ('cell c: unreadable result', ('c',)),
+            ('unmeasured role_usage', ('c',)),
         ]
 
 
 class TestDescribe:
-    def test_it_names_the_total_each_part_with_its_cells_and_each_reason_once(self):
+    def test_it_names_the_total_each_part_with_its_cells_and_each_reason_once_with_its_cells(self):
         spend = _spend(
             CellSpend('a', 1.0, _PLAN),
             CellSpend('b', 2.0, _PLAN),
             CellSpend('c', 4.0, _LIST, 'no price sheet'),
             CellSpend('d', 8.0, _LIST, 'no price sheet'),
-            CellSpend('e', 16.0, _LIST, 'cell e: no role_usage'),
+            CellSpend('e', 16.0, _LIST, 'unmeasured role_usage'),
         )
         text = spend.describe()
         assert '31.00 USD' in text
         assert '3.00 USD on the plan basis over 2 cells' in text
         assert '28.00 USD at list dollars over 3 cells' in text
         assert text.count('no price sheet') == 1
-        assert 'no price sheet (2 cells)' in text
-        assert 'cell e: no role_usage (1 cell)' in text
+        assert 'no price sheet (2 cells: c, d)' in text
+        assert 'unmeasured role_usage (1 cell: e)' in text
+
+    def test_a_reason_over_many_cells_names_the_first_few_and_counts_the_rest(self):
+        ids = [f'c{index}' for index in range(7)]
+        spend = _spend(*(CellSpend(cell_id, 1.0, _LIST, 'no price sheet') for cell_id in ids))
+        assert 'no price sheet (7 cells: c0, c1, c2, c3, c4 and 2 more)' in spend.describe()
 
     def test_an_all_plan_spend_names_no_fallback(self):
         text = _spend(CellSpend('a', 1.5, _PLAN)).describe()

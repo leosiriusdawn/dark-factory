@@ -162,7 +162,7 @@ class TestEvaluateStorm:
         spend = BudgetSpend((
             CellSpend('a', 0.25, SpendBasis.PLAN),
             CellSpend('b', 0.5, SpendBasis.LIST, 'no eval price sheet at /x.yaml'),
-            CellSpend('c', 0.75, SpendBasis.LIST, 'cell c: unmeasured role_usage'),
+            CellSpend('c', 0.75, SpendBasis.LIST, 'unmeasured role_usage'),
         ))
         trip = evaluate_storm(dataclasses.replace(_CALM, spend=spend))
 
@@ -172,7 +172,7 @@ class TestEvaluateStorm:
         assert '0.25 USD on the plan basis' in trip.detail
         assert '1.25 USD at list dollars' in trip.detail
         assert 'no eval price sheet at /x.yaml' in trip.detail
-        assert 'cell c: unmeasured role_usage' in trip.detail
+        assert 'unmeasured role_usage (1 cell: c)' in trip.detail
 
     def test_the_streak_trip_names_its_cells(self):
         trip = evaluate_storm(dataclasses.replace(_CALM, **_STREAK))

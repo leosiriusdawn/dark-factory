@@ -86,21 +86,24 @@ def price_window(
 
 
 def _price_one(cell: ShadowCell, sheet: PriceSheet, rules: PurchaseRules) -> CellSpend:
-    """One cell's spend; one bad row counts at list and never disarms the guard (INV-4)."""
-    cell_id = cell.cell_id
+    """One cell's spend; one bad row counts at list and never disarms the guard (INV-4).
+
+    A fallback reason is the cause alone: the cell is named by its CellSpend,
+    so cells that fell back for one cause group under one reason.
+    """
     try:
         metrics = read_cell_metrics(cell)
         if isinstance(metrics, MissingResult):
             where = '' if metrics.result_path is None else f' at {metrics.result_path}'
-            return at_list(cell, f'cell {cell_id}: no readable result{where} ({metrics.detail})')
+            return at_list(cell, f'no readable result{where} ({metrics.detail})')
         price = price_spend(cell, metrics, sheet=sheet, rules=rules)
         if isinstance(price, Priced):
-            return CellSpend(cell_id, price.usd, SpendBasis.PLAN)
+            return CellSpend(cell.cell_id, price.usd, SpendBasis.PLAN)
     except Exception as exc:
-        return at_list(cell, f'cell {cell_id}: pricing raised {type(exc).__name__}: {exc}')
+        return at_list(cell, f'pricing raised {type(exc).__name__}: {exc}')
     if isinstance(price, Unmeasured):
-        return at_list(cell, f'cell {cell_id}: unmeasured {price.field}')
-    return at_list(cell, f'cell {cell_id}: unpriced ({price.reason})')
+        return at_list(cell, f'unmeasured {price.field}')
+    return at_list(cell, f'unpriced ({price.reason})')
 
 
 def budget_spend_pricer(config: OrchestratorConfig, env: Mapping[str, str]) -> BudgetPricer:

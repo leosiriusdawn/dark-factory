@@ -169,13 +169,15 @@ class TestNoSheet:
 
 
 class TestFallbacks:
-    """Acceptance (c): a cell the plan basis cannot price counts at list dollars, naming the cell and the cause."""
+    """Acceptance (c): a cell the plan basis cannot price counts at list dollars, its cause named and grouped with it."""
 
     def _only(self, cell: ShadowCell) -> CellSpend:
-        [counted] = price_window([cell], sheet=SHEET, rules=RULES).cells
+        spend = price_window([cell], sheet=SHEET, rules=RULES)
+        [counted] = spend.cells
         assert counted.basis is SpendBasis.LIST
         assert counted.usd == cell.cost_usd
-        assert counted.fallback is not None and cell.cell_id in counted.fallback
+        assert counted.fallback is not None
+        assert dict(spend.fallbacks) == {counted.fallback: (cell.cell_id,)}
         return counted
 
     def test_a_chatgpt_login_cell(self, tmp_path: Path) -> None:
@@ -213,6 +215,15 @@ class TestFallbacks:
         monkeypatch.setattr(shadow_budget_pricing, 'price_spend', boom)
         counted = self._only(seat_cell(tmp_path))
         assert 'RuntimeError' in (counted.fallback or '') and 'bad row' in (counted.fallback or '')
+
+
+    def test_cells_that_fell_back_for_one_cause_share_one_reason(self, tmp_path: Path) -> None:
+        capped = [build_cell(state=ShadowCellState.CAP_EXCLUDED, cost_usd=0.3) for _ in range(2)]
+        unmeasured = [_result_cell(tmp_path, None, cost_usd=2.0) for _ in range(2)]
+        spend = price_window([*capped, *unmeasured], sheet=SHEET, rules=RULES)
+        assert list(spend.fallbacks.values()) == [
+            tuple(cell.cell_id for cell in capped), tuple(cell.cell_id for cell in unmeasured),
+        ]
 
 
 class TestCounted:

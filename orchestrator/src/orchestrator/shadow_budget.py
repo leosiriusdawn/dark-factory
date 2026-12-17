@@ -35,7 +35,11 @@ class SpendBasis(StrEnum):
 
 @dataclass(frozen=True)
 class CellSpend:
-    """One cell's counted spend; a list-dollar spend names why the plan basis could not price it."""
+    """One cell's counted spend; a list-dollar spend names why the plan basis could not price it.
+
+    *fallback* is the cause alone, never the cell's id, so cells that fell
+    back for one cause share one reason (:attr:`BudgetSpend.fallbacks`).
+    """
 
     cell_id: str
     usd: float
@@ -76,6 +80,16 @@ def _cells(count: int) -> str:
     return f'{count} cell' if count == 1 else f'{count} cells'
 
 
+_IDS_SHOWN = 5
+"""How many of a fallback's cell ids :meth:`BudgetSpend.describe` names before counting the rest."""
+
+
+def _cells_named(ids: Sequence[str]) -> str:
+    shown = ', '.join(ids[:_IDS_SHOWN])
+    rest = len(ids) - _IDS_SHOWN
+    return f'{_cells(len(ids))}: {shown}' + (f' and {rest} more' if rest > 0 else '')
+
+
 @dataclass(frozen=True)
 class BudgetSpend:
     """The budget's figure over one window's cells: the plan-basis part plus the list-dollar part."""
@@ -112,7 +126,7 @@ class BudgetSpend:
         return {reason: tuple(ids) for reason, ids in grouped.items()}
 
     def describe(self) -> str:
-        """The total, each basis's part with its cell count, and every fallback reason once."""
+        """The total, each basis's part with its cell count, and every fallback reason once with its cells."""
         plan, listed = self._on(SpendBasis.PLAN), self._on(SpendBasis.LIST)
         text = (
             f'{_usd(self.usd)} in all: {_usd(self.plan_usd)} on the plan basis over '
@@ -121,7 +135,7 @@ class BudgetSpend:
         fallbacks = self.fallbacks
         if not fallbacks:
             return text
-        reasons = '; '.join(f'{reason} ({_cells(len(ids))})' for reason, ids in fallbacks.items())
+        reasons = '; '.join(f'{reason} ({_cells_named(ids)})' for reason, ids in fallbacks.items())
         return f'{text}; fell back to list dollars for: {reasons}'
 
 
