@@ -12,6 +12,11 @@
     "already_reverted": "A later commit or write reverted the call's effect (§6 merge row)."
   },
   "tier_b_triggered": true,
+  "tail_walk": {
+    "walk": true,
+    "rationale": "scoping-proposal.md §8 fires: the window holds one harmful merge call still in effect, 0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01DahgxKhC9iw3NVAgTm9CVy (reify task 5632 landed on main as b72bcfd8547 with a never-reviewed tail; tkt_0RY8C6WX02PVQ3YRVGYS2QANNK). No task_status call is harmful. Per §8, the newest pre-window month (July 2026, sessions 2026-07-01..2026-07-26: 634 Tier A calls, reproduced 2026-12-17 with --since 2026-07-01 --until 2026-07-26 --cwd-prefix /home/leo/src --json) is filed as one follow-up carrying §6's criteria and §8's stop rule (June 131, then May 55). The 14162 ruling approved the rule but priced no tail budget. The tail is not walked in this task.",
+    "followup": "tkt_0RY8CT2PDFZZAF0B3KKK3P23E7"
+  },
   "followups": [
     {
       "ref": "tkt_0RY8C6WX02PVQ3YRVGYS2QANNK",
@@ -37,6 +42,14 @@
       ],
       "project_root": "/home/leo/src/dark-factory",
       "title": "Existing done task: warm-lane acquire now refuses a branch checked out in a foreign worktree and names the holder (BranchCheckedOutElsewhere); the broken dispatches have healed, so no new remediation is filed"
+    },
+    {
+      "ref": "tkt_0RY8CT2PDFZZAF0B3KKK3P23E7",
+      "entry_ids": [
+        "0686c1e7-7547-47b2-9c1d-e611cbc83517:toolu_01DahgxKhC9iw3NVAgTm9CVy"
+      ],
+      "project_root": "/home/leo/src/dark-factory",
+      "title": "Walk July 2026 of the charter-loss damage-audit tail: triage the 634 Tier A calls (task 14164 tail-walk rule fired)"
     }
   ],
   "dispositions": [
