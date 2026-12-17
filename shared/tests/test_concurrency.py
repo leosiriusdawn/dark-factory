@@ -23,9 +23,7 @@ from _usage_gate_seam import (
     SERVED,
     RecordingCostStore,
     SleepRecorder,
-    TaskWatch,
     install_probe_cli,
-    pass_a_clock_tick,
     pin_inert_probe_cli,
     reset_ahead,
     token_for,
@@ -33,12 +31,19 @@ from _usage_gate_seam import (
 
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.testing import claim_probe, drive_to, snapshot_of
+from shared.testing import (
+    TaskWatch,
+    claim_probe,
+    drive_to,
+    let_tasks_run,
+    observe_alone,
+    pass_a_clock_tick,
+    snapshot_of,
+)
 from shared.usage_gate import (
     AccountLease,
     AccountPhase,
     AccountVerdict,
-    Decision,
     InvokeSlot,
     SessionBudgetExhausted,
     UsageGate,
@@ -100,24 +105,11 @@ def all_tokens(gate: UsageGate) -> set[str]:
     return {token_for(name) for name in gate.account_names}
 
 
-async def let_tasks_run() -> None:
-    """Yield to the event loop until every runnable task has reached its next wait."""
-    for _ in range(5):
-        await asyncio.sleep(0)
-
-
 def capped_turn(resets_in: str) -> AgentResult:
     """A failed turn whose stderr is the cap banner, resetting in *resets_in* (e.g. '3h')."""
     return AgentResult(
         success=False, output='', stderr=f"You've hit your usage limit · resets in {resets_in}",
     )
-
-
-def observe_cap(gate: UsageGate, name: str, resets_in: str) -> Decision:
-    """Lease account *name* alone and observe a cap resetting in *resets_in* on its slot."""
-    lease = gate.try_lease(exclude=[other for other in gate.account_names if other != name])
-    assert lease is not None and lease.name == name
-    return InvokeSlot(gate, lease).observe(capped_turn(resets_in))
 
 
 # ---------------------------------------------------------------------------
@@ -210,8 +202,9 @@ class TestConcurrentBeforeInvoke:
         tasks = [asyncio.create_task(slow_caller(i)) for i in range(5)]
         tasks.append(asyncio.create_task(capper()))
 
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks)
 
+        assert len(results) == 5
         for token in results:
             assert token is not None
             assert token.token in valid
@@ -523,7 +516,7 @@ class TestCapDuringProbing:
 
         # First cap: starts a resume loop, which waits toward its probe
         first_watch = TaskWatch()
-        assert observe_cap(gate, 'acct', '1h').verdict is AccountVerdict.CAPPED
+        assert observe_alone(gate, 'acct', capped_turn('1h')).verdict is AccountVerdict.CAPPED
         await recorder.wait_parked()
         (first_loop,) = first_watch.live()
 
@@ -537,7 +530,7 @@ class TestCapDuringProbing:
 
         # Second cap: must start a new resume loop
         second_watch = TaskWatch()
-        assert observe_cap(gate, 'acct', '2h').verdict is AccountVerdict.CAPPED
+        assert observe_alone(gate, 'acct', capped_turn('2h')).verdict is AccountVerdict.CAPPED
         await recorder.wait_parked(2)
         (second_loop,) = second_watch.live()
         assert second_loop is not first_loop
@@ -870,7 +863,7 @@ class TestProbeLoopConcurrency:
         try:
             # Each cap's reset is already reached: its loop probes without a wait
             for name in ('a', 'b'):
-                assert observe_cap(gate, name, '0m').verdict is AccountVerdict.CAPPED
+                assert observe_alone(gate, name, capped_turn('0m')).verdict is AccountVerdict.CAPPED
 
             resumed = await store.wait_for('resumed', 2)
 

@@ -6,7 +6,15 @@ account of a REAL gate in a chosen phase through the gate's public calls only;
 use it wherever a test needs an account capped, probing, claimed or failing
 authentication. ``claim_probe()`` takes an account's probe claim and hands the
 test its lease, for a test that must settle the claim itself. ``snapshot_of()``
-reads one account's state by name.
+reads one account's state by name, and ``observe_alone()`` observes one result
+on a slot leasing a named account.
+
+The rest settle the event loop a gate test runs on: ``let_tasks_run()`` lets
+every runnable task reach its next wait, ``TaskWatch`` names the tasks the gate
+started (its resume and re-probe loops, its cost-row writes), and
+``pass_a_clock_tick()`` makes two reads of the gate's pause clock differ. They
+live here, not in ``shared/tests``, because ``orchestrator/tests`` needs them
+too and cannot import ``shared/tests``.
 
 **Why a helper and not bare ``MagicMock(spec=UsageGate)``.**  Since
 commit 065e95a4c9, ``shared.cli_invoke.invoke_with_cap_retry`` routes every
@@ -38,12 +46,14 @@ observe's verdict directly, is the configuration that survives it.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import WorkClass, WorkClassSource, WorkKind
 from shared.account_state import (
     ACCOUNT_POOL_BACKENDS,
     AccountLease,
@@ -70,7 +80,16 @@ from shared.usage_gate import (
     UsageGate,
 )
 
-__all__ = ['claim_probe', 'drive_to', 'make_gate_mock', 'snapshot_of']
+__all__ = [
+    'TaskWatch',
+    'claim_probe',
+    'drive_to',
+    'let_tasks_run',
+    'make_gate_mock',
+    'observe_alone',
+    'pass_a_clock_tick',
+    'snapshot_of',
+]
 
 
 def _reachable_verdicts(outcome: object) -> frozenset[AccountVerdict]:
@@ -523,18 +542,49 @@ def _refused(current: AccountSnapshot, phase: AccountPhase, why: str) -> ValueEr
     )
 
 
-def _lease(gate: UsageGate, name: str) -> AccountLease:
+def _lease_alone(
+    gate: UsageGate, name: str, work_class: WorkClassSource | None,
+) -> AccountLease:
     """Select *name* alone; selecting a PROBING account claims its probe slot."""
     others = [other for other in gate.account_names if other != name]
-    lease = gate.try_lease(exclude=others, work_class=_ESSENTIAL)
+    lease = gate.try_lease(exclude=others, work_class=work_class)
     if lease is None or lease.name != name:
-        raise ValueError(f'drive_to: account {name!r} could not be leased (got {lease!r})')
+        raise ValueError(f'account {name!r} could not be leased alone (got {lease!r})')
     return lease
 
 
+def _lease(gate: UsageGate, name: str) -> AccountLease:
+    """Select *name* alone as the ESSENTIAL work a drive is, so no reserve refuses it."""
+    return _lease_alone(gate, name, _ESSENTIAL)
+
+
+def observe_alone(
+    gate: UsageGate,
+    name: str,
+    result: AgentResult,
+    *,
+    scope: str | None = None,
+    work_class: WorkClassSource | None = None,
+) -> Decision:
+    """Lease account *name* alone and return the Decision observing *result* on its slot.
+
+    The lease is ``gate.try_lease`` with every other account excluded, so the
+    gate's own selection picks *name*; leasing a PROBING account claims its
+    probe slot. The slot is ``InvokeSlot(gate, lease, scope,
+    work_class=work_class)``: *scope* is the scope an observed cap or near-cap
+    is attributed to, and *work_class* is the class both the lease and the
+    slot's settlement carry (None: the gate's default). Raises ValueError,
+    naming the lease the gate gave instead, when the gate will not lease
+    *name* alone: it is capped, failing authentication or its probe is
+    already claimed, or an allowance reserve refuses *work_class*.
+    """
+    lease = _lease_alone(gate, name, work_class)
+    return InvokeSlot(gate, lease, scope, work_class=work_class).observe(result)
+
+
 def _observe(gate: UsageGate, name: str, result: AgentResult) -> None:
-    """Observe *result* on a slot that settles as the class the drive leased with."""
-    InvokeSlot(gate, _lease(gate, name), work_class=_ESSENTIAL).observe(result)
+    """Observe *result* on a slot that settles as the ESSENTIAL class the drive leased with."""
+    observe_alone(gate, name, result, work_class=_ESSENTIAL)
 
 
 def _cap_banner(resets_at: datetime | None) -> str:
@@ -643,3 +693,70 @@ _NO_ROUTE_REASONS: dict[AccountPhase, str] = {
     ),
     AccountPhase.CAPPED: 'CAPPED leaves only for PROBING, when the clock passes its reset',
 }
+
+
+# ── the event loop a gate test runs on ───────────────────────────────────────
+
+
+async def let_tasks_run() -> None:
+    """Yield to the event loop five times, so every runnable task reaches its next wait.
+
+    Five passes carry a task through a chain of up to five awaited hand-offs:
+    a ``before_invoke`` waiter parking on the gate, a resume loop reaching its
+    sleep, a cost row's write. A test that needs a task to have parked asserts
+    it afterwards (``not task.done()``, or :meth:`TaskWatch.live`) rather than
+    trusting the count.
+    """
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def pass_a_clock_tick() -> None:
+    """Return once ``datetime.now(UTC)`` reads later than it did on entry.
+
+    The gate's pause clock is ``datetime.now(UTC)`` with no injected clock, and
+    two reads of it can fall in one microsecond. A test that checks the pause
+    clock stopped (two equal ``total_pause_secs`` reads), or that a pause took
+    some time, calls this between the two events so that a clock still running
+    always reads differently. It spins for one clock tick, a microsecond: it
+    waits for no event and no deadline, so its outcome does not move with host
+    load.
+    """
+    entered = datetime.now(UTC)
+    while datetime.now(UTC) <= entered:
+        pass
+
+
+class TaskWatch:
+    """The tasks started on the running loop since this watch was made.
+
+    Make it inside the running loop before the edge under test: every task the
+    gate then starts (its resume and auth re-probe loops, its cost-row
+    writes) is one :meth:`live` reports and :meth:`settle` awaits. Use
+    :meth:`settle` only where the loop ends on its own (a served probe, a
+    cap that left during the wait); a loop parked on a long sleep ends only
+    at ``gate.shutdown()``.
+    """
+
+    def __init__(self) -> None:
+        self._before = set(asyncio.all_tasks())
+
+    def live(self) -> set[asyncio.Task[Any]]:
+        """The unfinished tasks started since the watch was made, other than the caller's."""
+        return {
+            task for task in asyncio.all_tasks()
+            if task not in self._before and task is not asyncio.current_task()
+            and not task.done()
+        }
+
+    async def settle(self) -> None:
+        """Return once every task started since the watch has finished; raise the first failure.
+
+        A task started while waiting is waited for too. A task that raised
+        (an ``IllegalTransitionError`` inside a probe loop, say) re-raises
+        here rather than vanishing into the loop's exception handler.
+        """
+        while pending := self.live():
+            for outcome in await asyncio.gather(*pending, return_exceptions=True):
+                if isinstance(outcome, Exception):
+                    raise outcome

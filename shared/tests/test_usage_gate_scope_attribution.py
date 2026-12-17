@@ -30,7 +30,7 @@ from shared.cli_invoke import (
 )
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit
-from shared.testing import claim_probe, drive_to, snapshot_of
+from shared.testing import claim_probe, drive_to, observe_alone, snapshot_of
 from shared.usage_gate import AccountPhase, AccountVerdict, Decision, InvokeSlot, UsageGate
 
 SCOPE = 'claude-fable-5'
@@ -73,13 +73,6 @@ def _failed(stderr: str) -> AgentResult:
     return AgentResult(success=False, output='', stderr=stderr)
 
 
-def _observe(gate: UsageGate, stderr: str, *, scope: str | None, name: str = 'a') -> Decision:
-    """Lease account *name* alone and observe a failed turn with *stderr* on a slot of *scope*."""
-    lease = gate.try_lease(exclude=[n for n in gate.account_names if n != name])
-    assert lease is not None and lease.name == name
-    return InvokeSlot(gate, lease, scope=scope).observe(_failed(stderr))
-
-
 def _cap(decision: Decision) -> CapHit:
     """The cap *decision* classified its attempt as."""
     assert isinstance(decision.outcome, CapHit), decision.outcome
@@ -91,7 +84,7 @@ def _cap(decision: Decision) -> CapHit:
 # ===========================================================================
 
 
-class TestScopedHandlerAttribution:
+class TestScopedObserveAttribution:
     """A cap or near-cap observed on a slot of scope ``<model>`` writes the
     account's ``scope_caps[m]`` and does NOT touch the account-level phase
     machine or flags."""
@@ -101,7 +94,7 @@ class TestScopedHandlerAttribution:
     def test_scoped_cap_writes_scope_cap_not_account_phase(self):
         gate = make_gate(['a'])
 
-        decision = _observe(gate, CAP_STDERR, scope=SCOPE)
+        decision = observe_alone(gate, 'a', _failed(CAP_STDERR), scope=SCOPE)
 
         assert decision.verdict is AccountVerdict.CAPPED
         assert decision.scope == SCOPE
@@ -123,7 +116,7 @@ class TestScopedHandlerAttribution:
         unknown (None) is stored verbatim — the None-backoff policy is γ's."""
         gate = make_gate(['a'])
 
-        _observe(gate, CAP_NO_RESET_STDERR, scope=SCOPE)
+        observe_alone(gate, 'a', _failed(CAP_NO_RESET_STDERR), scope=SCOPE)
 
         acct = snapshot_of(gate, 'a')
         sc = acct.scope_caps[SCOPE]
@@ -137,7 +130,7 @@ class TestScopedHandlerAttribution:
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
 
-        decision = _observe(gate, CAP_STDERR, scope=SCOPE)
+        decision = observe_alone(gate, 'a', _failed(CAP_STDERR), scope=SCOPE)
         await gate.flush_events()
 
         [row] = store.rows
@@ -155,7 +148,7 @@ class TestScopedHandlerAttribution:
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
 
-        decision = _observe(gate, CAP_NO_RESET_STDERR, scope=SCOPE)
+        decision = observe_alone(gate, 'a', _failed(CAP_NO_RESET_STDERR), scope=SCOPE)
         await gate.flush_events()
 
         [row] = store.rows
@@ -167,7 +160,7 @@ class TestScopedHandlerAttribution:
     def test_scoped_near_cap_writes_scope_cap_not_account_flag(self):
         gate = make_gate(['a'])
 
-        decision = _observe(gate, NEAR_CAP_STDERR, scope=SCOPE)
+        decision = observe_alone(gate, 'a', _failed(NEAR_CAP_STDERR), scope=SCOPE)
 
         assert decision.verdict is AccountVerdict.NOT_ACCOUNT
         acct = snapshot_of(gate, 'a')
@@ -182,7 +175,7 @@ class TestScopedHandlerAttribution:
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
 
-        _observe(gate, NEAR_CAP_STDERR, scope=SCOPE)
+        observe_alone(gate, 'a', _failed(NEAR_CAP_STDERR), scope=SCOPE)
         await gate.flush_events()
 
         [row] = store.rows
@@ -193,14 +186,14 @@ class TestScopedHandlerAttribution:
         assert row.details['reason']
 
 
-class TestUnscopedHandlerByteEquivalence:
+class TestUnscopedObserveByteEquivalence:
     """``scope=None`` (the general scope) keeps today's account-level paths
     byte-identical: account phase machine + flags + cost-row shape."""
 
     def test_unscoped_cap_transitions_account_no_scope_caps(self):
         gate = make_gate(['a'])
 
-        decision = _observe(gate, CAP_STDERR, scope=None)
+        decision = observe_alone(gate, 'a', _failed(CAP_STDERR), scope=None)
 
         assert decision.verdict is AccountVerdict.CAPPED
         assert decision.scope is None
@@ -212,7 +205,7 @@ class TestUnscopedHandlerByteEquivalence:
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
 
-        decision = _observe(gate, CAP_STDERR, scope=None)
+        decision = observe_alone(gate, 'a', _failed(CAP_STDERR), scope=None)
         await gate.flush_events()
 
         [row] = store.rows
@@ -224,7 +217,7 @@ class TestUnscopedHandlerByteEquivalence:
     def test_unscoped_near_cap_sets_account_flag_no_scope_caps(self):
         gate = make_gate(['a'])
 
-        decision = _observe(gate, NEAR_CAP_STDERR, scope=None)
+        decision = observe_alone(gate, 'a', _failed(NEAR_CAP_STDERR), scope=None)
 
         assert decision.verdict is AccountVerdict.NOT_ACCOUNT
         acct = snapshot_of(gate, 'a')
@@ -235,7 +228,7 @@ class TestUnscopedHandlerByteEquivalence:
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
 
-        _observe(gate, NEAR_CAP_STDERR, scope=None)
+        observe_alone(gate, 'a', _failed(NEAR_CAP_STDERR), scope=None)
         await gate.flush_events()
 
         [row] = store.rows

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import logging
 import os
 import random
 import tempfile
 import warnings
+import weakref
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -25,13 +27,11 @@ from _usage_gate_seam import (
     ProbeRun,
     RecordingCostStore,
     SleepRecorder,
-    TaskWatch,
     cap_result,
     capture_sighup,
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
-    pass_a_clock_tick,
     pin_inert_probe_cli,
     reset_ahead,
     token_for,
@@ -46,7 +46,15 @@ from shared.cli_result import parse_claude_cli_output
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
-from shared.testing import claim_probe, drive_to, snapshot_of
+from shared.testing import (
+    TaskWatch,
+    claim_probe,
+    drive_to,
+    let_tasks_run,
+    observe_alone,
+    pass_a_clock_tick,
+    snapshot_of,
+)
 from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
     AccountLease,
@@ -199,6 +207,29 @@ class TestCostRowWrites:
         await gate.flush_events()
 
         assert [row.account_name for row in store.of_type('cap_hit')] == ['acct-A']
+
+    async def test_a_finished_row_task_is_let_go(self):
+        """Once a row's task finishes the gate keeps no reference to it.
+
+        The gate holds each row task while it runs, or the loop could drop it
+        mid-write, then lets it go. One task kept per row would grow for the
+        life of an orchestrator. The loop's own task registry is a WeakSet, so
+        once this test drops its reference only the gate can keep it alive.
+        """
+        store = RecordingCostStore()
+        gate = make_gate(['acct-A'], cost_store=store)
+        watch = TaskWatch()
+
+        drive_to(gate, 'acct-A', AccountPhase.CAPPED)
+        (row_task,) = watch.live()  # the cap_hit row, not yet written
+        row_task_ref = weakref.ref(row_task)
+        del row_task
+        await gate.flush_events()
+        await let_tasks_run()  # asyncio.gather's own bookkeeping lets go on the next loop pass
+        gc.collect()
+
+        assert store.of_type('cap_hit'), 'the row was not written'
+        assert row_task_ref() is None, 'the gate still holds the finished row task'
 
 
 # ---------------------------------------------------------------------------
@@ -945,19 +976,6 @@ class TestProbeConfigDirLeakSweep:
 # ---------------------------------------------------------------------------
 
 
-async def _let_tasks_run() -> None:
-    """Yield to the event loop until every runnable task has reached its next wait."""
-    for _ in range(5):
-        await asyncio.sleep(0)
-
-
-def _observe(gate: UsageGate, name: str, stderr: str) -> None:
-    """Lease account *name* alone and observe a failed turn whose stderr is *stderr*."""
-    lease = gate.try_lease(exclude=[other for other in gate.account_names if other != name])
-    assert lease is not None and lease.name == name
-    InvokeSlot(gate, lease).observe(AgentResult(success=False, output='', stderr=stderr))
-
-
 @pytest.mark.asyncio
 class TestWaitForOpen:
     """Used by :meth:`fused_memory.middleware.task_interceptor.TaskInterceptor._curator_worker`
@@ -979,7 +997,7 @@ class TestWaitForOpen:
         assert gate.is_paused is True
 
         waiter = asyncio.create_task(gate.wait_for_open())
-        await _let_tasks_run()
+        await let_tasks_run()
         assert not waiter.done(), 'wait_for_open returned while every account was capped'
 
         drive_to(gate, 'A', AccountPhase.AVAILABLE)
@@ -998,7 +1016,9 @@ class TestWaitForOpen:
         """If an account's reset has passed at call time, the call's own clock
         sweep reopens it (PROBING) and returns True without waiting."""
         gate = make_gate(['A'])
-        _observe(gate, 'A', "You've hit your usage limit · resets in 0m")
+        observe_alone(gate, 'A', AgentResult(
+            success=False, output='', stderr="You've hit your usage limit · resets in 0m",
+        ))
         assert gate.is_paused is True
 
         assert await gate.wait_for_open(timeout=0) is True
@@ -1122,7 +1142,9 @@ class TestTransitionCore:
 
     async def test_a_cap_closes_the_gate_and_clears_near_cap(self):
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
-        _observe(gate, 'acct-A', "You're close to your usage limit. resets in 2h")
+        observe_alone(gate, 'acct-A', AgentResult(
+            success=False, output='', stderr="You're close to your usage limit. resets in 2h",
+        ))
         assert snapshot_of(gate, 'acct-A').near_cap is True
 
         drive_to(gate, 'acct-A', AccountPhase.CAPPED)  # AVAILABLE -> CAPPED
@@ -1150,7 +1172,7 @@ class TestTransitionCore:
         assert snapshot_of(gate, 'acct-A').phase == AccountPhase.PROBE_IN_FLIGHT
         waiter = asyncio.create_task(gate.before_invoke())
         try:
-            await _let_tasks_run()
+            await let_tasks_run()
             assert not waiter.done(), 'a caller got past the held probe claim'
         finally:
             waiter.cancel()
@@ -1161,7 +1183,7 @@ class TestTransitionCore:
         gate = make_gate(['acct-A'], wait_for_reset=False, cost_store=None)
         claim = claim_probe(gate, 'acct-A')
         waiter = asyncio.create_task(gate.before_invoke())
-        await _let_tasks_run()
+        await let_tasks_run()
         assert not waiter.done()
 
         InvokeSlot(gate, claim).observe(AgentResult(success=True, output=''))  # -> AVAILABLE
@@ -1400,7 +1422,7 @@ class TestAuthFailedEdgeSideEffects:
                 decision = InvokeSlot(gate, second).observe(
                     AgentResult(success=False, output='', stderr="You've hit your usage limit"),
                 )
-            await _let_tasks_run()
+            await let_tasks_run()
 
             assert decision.verdict is AccountVerdict.CAPPED
             assert snapshot_of(gate, 'acct-A').phase is AccountPhase.CAPPED
@@ -1602,10 +1624,10 @@ async def _check_the_open_state_around(
     """Await ``move()``, a public move, checking DD-5 publicly around it."""
     waiter = asyncio.create_task(gate.wait_for_open()) if gate.is_paused else None
     try:
-        await _let_tasks_run()
+        await let_tasks_run()
         assert waiter is None or not waiter.done(), 'wait_for_open returned while every account was blocked'
         await move()
-        await _let_tasks_run()
+        await let_tasks_run()
         phases = [snap.phase for snap in gate.account_snapshot()]
         assert gate.is_paused == all(phase in _BLOCKED for phase in phases), phases
         if gate.is_paused:
@@ -1624,7 +1646,7 @@ async def _check_a_caller_is_served_iff_an_account_serves(gate: UsageGate) -> No
     phases = [snap.phase for snap in gate.account_snapshot()]
     caller = asyncio.create_task(gate.before_invoke())
     try:
-        await _let_tasks_run()
+        await let_tasks_run()
         assert caller.done() is any(phase in _SERVING for phase in phases), phases
     finally:
         caller.cancel()
