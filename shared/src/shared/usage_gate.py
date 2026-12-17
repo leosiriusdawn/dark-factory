@@ -2775,7 +2775,17 @@ class UsageGate:
 
     async def _refresh_capped_accounts(self) -> bool:
         """Check reset times for all capped accounts. Return True if any uncapped."""
-        now = datetime.now(UTC)
+        return self.reopen_expired_caps()
+
+    def reopen_expired_caps(self, *, now: datetime | None = None) -> bool:
+        """Move every CAPPED account whose known reset is at or before *now* —
+        the wall clock when None — to PROBING; return whether any moved.
+
+        The clock's edge out of CAPPED. The gate itself passes no *now*; a test
+        passes one to stand in for the clock reaching a reset.
+        """
+        if now is None:
+            now = datetime.now(UTC)
         any_uncapped = False
         for acct in self._accounts:
             if not acct.capped:
