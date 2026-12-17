@@ -860,7 +860,7 @@ def _is_followup_ref(value: object) -> bool:
     return isinstance(value, str) and FOLLOWUP_REF.fullmatch(value) is not None
 
 
-def _mappings(value: object) -> list[Any]:
+def _list_or_empty(value: object) -> list[Any]:
     return list(value) if isinstance(value, list) else []
 
 
@@ -884,7 +884,7 @@ def _audited_entry(raw: object) -> _AuditedEntry | str:
 def _parse_roster(population: Mapping[str, Any]) -> tuple[dict[str, _AuditedEntry], list[str]]:
     roster: dict[str, _AuditedEntry] = {}
     violations: list[str] = []
-    for raw in _mappings(population.get('roster')):
+    for raw in _list_or_empty(population.get('roster')):
         parsed = _audited_entry(raw)
         if isinstance(parsed, str):
             violations.append(parsed)
@@ -1019,7 +1019,7 @@ def validate_report(report: Mapping[str, Any], population: Mapping[str, Any]) ->
     because every other check is satisfied vacuously by an empty one.
     """
     roster, violations = _parse_roster(population)
-    dispositions = _mappings(report.get('dispositions'))
+    dispositions = _list_or_empty(report.get('dispositions'))
     judgements = _judgements(dispositions, roster)
     # The scope follows the DERIVED trigger, so a mis-declared flag can neither open nor skip Tier B.
     triggered = tier_b_triggered(judgements)
