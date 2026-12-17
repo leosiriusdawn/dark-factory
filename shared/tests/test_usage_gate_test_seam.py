@@ -12,12 +12,15 @@ Every gate here is real (``_usage_gate_test_helpers.make_gate``: reset-wait off,
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import json
 import operator
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
-from _usage_gate_test_helpers import SCOPE, make_gate
+from _usage_gate_test_helpers import SCOPE, make_gate, make_mock_cost_store
 
 from shared.account_state import AccountPhase, AccountSnapshot, AccountState, PoolFrozen
 from shared.cli_result import AgentResult
@@ -48,6 +51,20 @@ def _cap_banner(resets_at: datetime | None) -> str:
 
 def _cap_result(resets_at: datetime | None = None) -> AgentResult:
     return AgentResult(success=False, output='', stderr=_cap_banner(resets_at))
+
+
+async def _account_events(store: AsyncMock, event_type: str) -> list[tuple[str, dict[str, object]]]:
+    """The ``(account_name, details)`` of every *event_type* row the gate wrote to *store*.
+
+    Gate events are fire-and-forget tasks, so the loop is given a few turns to run them first.
+    """
+    for _ in range(5):
+        await asyncio.sleep(0)
+    return [
+        (call.kwargs['account_name'], json.loads(call.kwargs['details']))
+        for call in store.save_account_event.call_args_list
+        if call.kwargs['event_type'] == event_type
+    ]
 
 
 class TestAccountSnapshot:
@@ -315,6 +332,20 @@ class TestDriveTo:
         reached = drive_to(gate, RESERVE_ACCOUNT, AccountPhase.CAPPED)
 
         assert reached.phase is AccountPhase.CAPPED
+
+    async def test_a_reserve_drive_is_recorded_as_the_essential_work_it_leased_as(
+        self, tmp_path,
+    ) -> None:
+        store = make_mock_cost_store()
+        gate = reserve_gate(tmp_path, clock=ReserveClock(PROTECTED))
+        gate.attach_cost_store(store)
+
+        drive_to(gate, RESERVE_ACCOUNT, AccountPhase.CAPPED)
+
+        served = await _account_events(store, 'reserve_served')
+        assert [(name, details['kind']) for name, details in served] == [
+            (RESERVE_ACCOUNT, 'essential')
+        ]
 
 
 _FLAG_PHASES = {

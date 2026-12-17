@@ -314,7 +314,9 @@ def drive_to(
     resumed, auth_failed and failover cost events, the failover tracker, and,
     when an event loop is running, the resume-probe task (``wait_for_reset``)
     or the auth re-probe task (``auth_reprobe_enabled``) the gate starts on
-    entering CAPPED or AUTH_FAILED.
+    entering CAPPED or AUTH_FAILED. Each observed slot settles as the
+    ESSENTIAL class it leased with, so on an allowance reserve inside its
+    protected window it writes a ``reserve_served`` row of kind essential.
 
     Synchronous and never yields, so no parked ``before_invoke`` waiter runs
     in the middle of a drive (``try_lease``'s single-caller contract).
@@ -398,7 +400,8 @@ def _lease(gate: UsageGate, name: str) -> AccountLease:
 
 
 def _observe(gate: UsageGate, name: str, result: AgentResult) -> None:
-    InvokeSlot(gate, _lease(gate, name)).observe(result)
+    """Observe *result* on a slot that settles as the class the drive leased with."""
+    InvokeSlot(gate, _lease(gate, name), work_class=_ESSENTIAL).observe(result)
 
 
 def _cap_banner(resets_at: datetime | None) -> str:
