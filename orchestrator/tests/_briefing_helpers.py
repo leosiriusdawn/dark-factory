@@ -37,12 +37,14 @@ def memory_transport(mock):
 
 
 def answering_by_tool(
-    replies: Mapping[str, dict | BaseException], default: dict | BaseException | None = None,
+    replies: Mapping[str, dict | str | BaseException],
+    default: dict | str | BaseException | None = None,
 ) -> AsyncMock:
     """A transport answering each ``tools/call`` by its tool name.
 
-    A dict value is the tool's payload, put on the wire as its text block; an
-    exception value is raised. Any tool *replies* does not name gets *default*,
+    A dict value is the tool's payload, put on the wire as its text block; a
+    str value is put on the wire verbatim as the text block, for a reply that
+    is not JSON; an exception value is raised. Any tool *replies* does not name gets *default*,
     an empty ``search`` reply when none is given. Answering by name rather than
     by call order keeps a reply from being consumed by the wrong tool when a
     briefing makes task-store reads alongside its memory calls.
@@ -56,13 +58,14 @@ def answering_by_tool(
 
 
 def answering_by_query(
-    searches: Mapping[str, dict | BaseException],
-    default: dict | BaseException | None = None,
+    searches: Mapping[str, dict | str | BaseException],
+    default: dict | str | BaseException | None = None,
 ) -> AsyncMock:
     """A transport answering each ``search`` by its ``arguments['query']`` text.
 
-    A dict value is the search payload, put on the wire as its text block; an
-    exception value is raised. A query *searches* does not name gets
+    A dict value is the search payload, put on the wire as its text block; a
+    str value is put on the wire verbatim as the text block, for a reply that
+    is not JSON; an exception value is raised. A query *searches* does not name gets
     *default*, an empty ``search`` reply when none is given. Every other tool
     gets the benign empty reply :func:`answering_by_tool` gives by default, so
     the briefing's task-store reads and ``get_entity`` still succeed even when
@@ -81,9 +84,11 @@ def answering_by_query(
     return AsyncMock(side_effect=answer)
 
 
-def _answer(reply: dict | BaseException) -> dict:
+def _answer(reply: dict | str | BaseException) -> dict:
     if isinstance(reply, BaseException):
         raise reply
+    if isinstance(reply, str):
+        return _text_block_envelope(reply)
     return _tool_text_envelope(reply, None)
 
 
@@ -128,7 +133,12 @@ def _mcp_search_envelope(results: list[dict], task_facts: dict | None = None) ->
 def _tool_text_envelope(payload: dict, task_facts: dict | None) -> dict:
     if task_facts is not None:
         payload = {**payload, 'task_facts': task_facts}
-    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
+    return _text_block_envelope(json.dumps(payload))
+
+
+def _text_block_envelope(text: str) -> dict:
+    """A ``tools/call`` reply carrying *text*, byte for byte, as its one text block."""
+    return {'result': {'content': [{'type': 'text', 'text': text}]}}
 
 
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
@@ -165,7 +175,7 @@ def recorded_search_text(name: str, *, fixtures: Path = CONTESTING_CHILD_FIXTURE
 
 def recorded_search_envelope(name: str) -> dict:
     """The recorded reply *name* put on the wire byte for byte; see PROVENANCE.md."""
-    return {'result': {'content': [{'type': 'text', 'text': recorded_search_text(name)}]}}
+    return _text_block_envelope(recorded_search_text(name))
 
 
 def _search_arguments(mcp_call_mock) -> list[dict]:
