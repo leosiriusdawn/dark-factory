@@ -121,7 +121,10 @@ class TestGetEpisodeByUuid:
         _backend_read(service).assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_hit_is_journalled_as_one_read(self, service, tmp_path):
+    async def test_a_backend_failure_is_journalled_as_a_failed_read(self, service, tmp_path):
+        """Only failed reads are stored as rows; a successful one is counted (write_journal.py::WriteJournal.log_write_op)."""
+        failure = TimeoutError('FalkorDB query timed out')
+        _backend_read(service).side_effect = failure
         journal = WriteJournal(tmp_path / 'wj')
         await journal.initialize()
         try:
@@ -131,4 +134,5 @@ class TestGetEpisodeByUuid:
             await journal.close()
 
         (row,) = [row for row in rows if row['operation'] == 'get_episode_by_uuid']
-        assert row['success'] == 1
+        assert row['success'] == 0
+        assert row['error'] == str(failure)

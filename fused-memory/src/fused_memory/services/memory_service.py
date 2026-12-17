@@ -1980,6 +1980,9 @@ class MemoryService:
     async def get_episodes(self, project_id: str = 'main', last_n: int = 10) -> list[dict]:
         return await self._reads.get_episodes(project_id=project_id, last_n=last_n)
 
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict | None:
+        return await self._reads.get_episode(episode_uuid=episode_uuid, project_id=project_id)
+
     async def get_episode_content(self, episode_uuid: str, project_id: str) -> str | None:
         return await self._reads.get_episode_content(episode_uuid=episode_uuid, project_id=project_id)
 

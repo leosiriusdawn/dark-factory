@@ -142,6 +142,18 @@ def _edge_endpoint_uuids(edge: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(node_uuid for node_uuid in ends if node_uuid))
 
 
+def _episode_record(ep: Any) -> dict:
+    """One Graphiti episode node as the record get_episodes and get_episode reply with."""
+    return {
+        'uuid': getattr(ep, 'uuid', None),
+        'name': getattr(ep, 'name', None),
+        'content': getattr(ep, 'content', None),
+        'created_at': created_at_to_utc_iso(getattr(ep, 'created_at', None)),
+        'source': getattr(ep, 'source', None),
+        'group_id': getattr(ep, 'group_id', None),
+    }
+
+
 def _graph_search_result(
     edge: Any,
     rank: int,
@@ -833,17 +845,24 @@ class MemoryReads:
             group_ids=[project_id],
             last_n=last_n,
         )
-        return [
-            {
-                'uuid': getattr(ep, 'uuid', None),
-                'name': getattr(ep, 'name', None),
-                'content': getattr(ep, 'content', None),
-                'created_at': created_at_to_utc_iso(getattr(ep, 'created_at', None)),
-                'source': getattr(ep, 'source', None),
-                'group_id': getattr(ep, 'group_id', None),
-            }
-            for ep in episodes
-        ]
+        return [_episode_record(ep) for ep in episodes]
+
+    # ------------------------------------------------------------------
+    # Read: get_episode (one episode by uuid)
+    # ------------------------------------------------------------------
+
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict | None:
+        """Episode *episode_uuid* as a get_episodes record, or None when it is not in *project_id*.
+
+        Scoped as redact_episode_content's write is (uuid AND group_id): a
+        node whose own group_id names another project is a miss, so the read
+        never offers text the redaction cannot reach. A Graphiti read
+        timeout raises TimeoutError rather than reading as a miss.
+        """
+        node = await self._graphiti.get_episode_by_uuid(episode_uuid, group_id=project_id)
+        if node is None or getattr(node, 'group_id', None) != project_id:
+            return None
+        return _episode_record(node)
 
     # ------------------------------------------------------------------
     # Read: get_episode_content

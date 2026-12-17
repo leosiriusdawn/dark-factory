@@ -46,6 +46,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'get_edge_by_uuid': 1000,
         'get_entity': 2500,
         'get_entity_by_uuid': 1250,
+        'get_episode_by_uuid': 750,
         'get_episodes': 750,
         'get_external_statuses': 2250,
         'get_memories_by_metadata': 2500,
