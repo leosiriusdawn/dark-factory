@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from shared.account_state import AccountPhase
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
@@ -26,6 +27,7 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore
+from shared.testing import drive_to
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import (
     SessionBudgetExhausted,
@@ -405,8 +407,8 @@ class TestAllCappedThenResume:
         """After uncap, probing=True. First task claims slot. confirm_account_ok opens gate."""
         gate = make_gate(['A'])
 
-        # Manually cap, then uncap via refresh (simulating timer-based uncap)
-        gate._accounts[0].capped = True
+        # Cap, then uncap via refresh (simulating timer-based uncap)
+        drive_to(gate, 'A', AccountPhase.CAPPED)
         gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(minutes=1)
         await gate._refresh_capped_accounts()
 
@@ -490,10 +492,7 @@ class TestSingleAccountFullLifecycle:
             """Simulate the probe loop uncapping the account during cooldown sleep."""
             acct = gate._accounts[0]
             if acct.capped:
-                acct.capped = False
-                acct.probing = False
-                acct.probe_in_flight = False
-                gate._open.set()
+                drive_to(gate, acct.name, AccountPhase.AVAILABLE)
 
         with (
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,

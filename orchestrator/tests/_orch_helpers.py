@@ -1751,7 +1751,6 @@ def build_usage_gate(
     gate._run_id = None
     gate._last_account_name = None
     gate._background_tasks = set()
-    gate._probe_config_dir = MagicMock()
     gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)

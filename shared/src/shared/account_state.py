@@ -14,16 +14,20 @@ re-exports every name here until ο3 (task 9898) repoints the last importer
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from shared.config_models import UsageCapConfig
 
 __all__ = [
     'AccountPhase',
+    'AccountSnapshot',
     'AccountState',
     'IllegalTransitionError',
     'ProbeSpawnError',
@@ -206,70 +210,60 @@ class AccountState:
     # general (unscoped) paths stay byte-identical.
     scope_caps: dict[str, ScopeCap] = field(default_factory=dict)
 
-    # --- Legacy-compat boolean shim -----------------------------------
-    #
-    # capped/probing/probe_in_flight/auth_failed used to be four independent
-    # dataclass fields, mutated directly across ~10 sites in ``shared.usage_gate`` and
-    # read/written by sibling test files outside this task's edit scope
-    # (test_concurrency.py, test_usage_gate_exhaustive.py, test_auth_failed.py,
-    # test_probe_loop.py, test_failover_integration.py, and
-    # orchestrator/tests/test_usage_gate.py via its re-export shim).
-    #
-    # Production code (UsageGate._transition) now writes `phase` exclusively.
-    # These properties keep the old boolean attribute-access surface working
-    # for those out-of-scope callers: getter compares to the matching phase;
-    # setter(True) enters that phase, setter(False) reverts to AVAILABLE only
-    # if the flag being cleared is the account's *current* phase (clearing a
-    # non-current flag is a no-op, matching legacy behavior where the other
-    # flags were already False).
+    # Read-only views of ``phase``, which only ``UsageGate._transition`` writes.
     @property
     def capped(self) -> bool:
         return self.phase == AccountPhase.CAPPED
-
-    @capped.setter
-    def capped(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.CAPPED
-        elif self.phase == AccountPhase.CAPPED:
-            self.phase = AccountPhase.AVAILABLE
 
     @property
     def probing(self) -> bool:
         return self.phase == AccountPhase.PROBING
 
-    @probing.setter
-    def probing(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.PROBING
-        elif self.phase == AccountPhase.PROBING:
-            self.phase = AccountPhase.AVAILABLE
-
     @property
     def probe_in_flight(self) -> bool:
         return self.phase == AccountPhase.PROBE_IN_FLIGHT
-
-    @probe_in_flight.setter
-    def probe_in_flight(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.PROBE_IN_FLIGHT
-        elif self.phase == AccountPhase.PROBE_IN_FLIGHT:
-            self.phase = AccountPhase.AVAILABLE
 
     @property
     def auth_failed(self) -> bool:
         return self.phase == AccountPhase.AUTH_FAILED
 
-    @auth_failed.setter
-    def auth_failed(self, value: bool) -> None:
-        if value:
-            self.phase = AccountPhase.AUTH_FAILED
-        elif self.phase == AccountPhase.AUTH_FAILED:
-            self.phase = AccountPhase.AVAILABLE
-
     @property
     def is_open(self) -> bool:
         """Neither capped, probe-in-flight nor failing authentication: selection may take it."""
         return self.phase in (AccountPhase.AVAILABLE, AccountPhase.PROBING)
+
+
+@dataclass(frozen=True)
+class AccountSnapshot:
+    """One account's state as :meth:`UsageGate.account_snapshot` read it.
+
+    A copy: later edges on the account do not change it, and its *scope_caps*
+    is a read-only mapping over copies of the account's :class:`ScopeCap`
+    records, which the gate mutates in place.
+
+    Snapshots compare on every field and hash on every field but *scope_caps*
+    (its ScopeCap copies are mutable, so unhashable): equal snapshots share a
+    hash, and two that differ only in scope caps share one but compare unequal.
+    """
+
+    name: str
+    phase: AccountPhase
+    resets_at: datetime | None
+    near_cap: bool
+    scope_caps: Mapping[str, ScopeCap] = field(hash=False)
+
+    @classmethod
+    def of(cls, acct: AccountState) -> AccountSnapshot:
+        """The snapshot of *acct* now."""
+        return cls(
+            name=acct.name,
+            phase=acct.phase,
+            resets_at=acct.resets_at,
+            near_cap=acct.near_cap,
+            scope_caps=MappingProxyType(
+                {scope: replace(cap) for scope, cap in acct.scope_caps.items()}
+            ),
+        )
 
 
 @dataclass(frozen=True)

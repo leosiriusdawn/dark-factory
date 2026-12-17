@@ -31,6 +31,7 @@ from shared.cli_invoke import (
 )
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit
+from shared.testing import drive_to
 from shared.usage_gate import AccountPhase, InvokeSlot, UsageGate
 
 SCOPE = 'claude-fable-5'
@@ -341,15 +342,15 @@ class TestInvokeSlotScope:
 async def _probe_in_flight_slot(gate, *, scope):
     """Drive gate's sole account to PROBE_IN_FLIGHT through before_invoke().
 
-    ``acct.probing = True`` uses the legacy boolean shim (no ``_transition``, so
-    no resume-probe background task is started — this file's ``make_gate`` only
-    AsyncMocks ``_run_probe``); ``before_invoke`` then takes the real
-    ``if acct.probing:`` branch (usage_gate.py:867) and performs the genuine
+    ``drive_to`` reaches PROBING through the real cap and clock edges (this
+    file's ``make_gate`` sets ``wait_for_reset=False``, so the CAPPED edge
+    starts no resume-probe task); ``before_invoke`` then takes the selection
+    walk's real ``if acct.probing:`` branch and performs the genuine
     PROBING -> PROBE_IN_FLIGHT transition, so ``_open`` is correctly cleared and
     the lease generation matches (no spurious stale-lease warning).
     """
     acct = gate._accounts[0]
-    acct.probing = True
+    drive_to(gate, acct.name, AccountPhase.PROBING)
     lease = await gate.before_invoke(scope=scope)
     assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
     assert gate._open.is_set() is False  # single-account gate closed by the claim
@@ -463,12 +464,12 @@ class TestScopedCapHitReleasesProbeSlot:
     async def _capped_via_cm(self, gate, drive):
         """Enter the real CM at PROBE_IN_FLIGHT, run *drive*, assert in-block.
 
-        ``acct.probing = True`` is the same legacy-shim precondition
+        ``drive_to(..., PROBING)`` is the same precondition
         ``_probe_in_flight_slot`` uses; here ``invoke_slot()``'s own
         ``before_invoke(scope=...)`` takes the real claim.
         """
         acct = gate._accounts[0]
-        acct.probing = True
+        drive_to(gate, acct.name, AccountPhase.PROBING)
         async with gate.invoke_slot(model=SCOPE) as slot:
             assert acct.phase == AccountPhase.PROBE_IN_FLIGHT
             assert gate._open.is_set() is False
