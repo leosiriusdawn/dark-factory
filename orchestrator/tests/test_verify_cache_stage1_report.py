@@ -37,6 +37,7 @@ from _stage1_report_fixtures import (
     STARTED,
     Flags,
     PassSpec,
+    budget_spent_after,
     child,
     child_read,
     commit_home_switch_guard,
@@ -149,6 +150,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_FILES_PER_MODULE_DEFAULT,
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
+    LANE_BOUND_SHARE,
 )
 from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState, Unproduced
 from orchestrator.verify_evidence import UnitTier
@@ -225,7 +227,7 @@ def _main_ref(layout: Layout) -> str:
     return git(layout.checkout, 'symbolic-ref', '--short', 'HEAD')
 
 
-def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
+def _inputs(layout: Layout, url: str, *, now: datetime = NOW, budget: RunBudget | None = None) -> ReportInputs:
     return ReportInputs(
         tree=layout.lane,
         store=layout.store,
@@ -236,6 +238,7 @@ def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
         home=layout.home,
         runs_db=runs_db_of(layout.checkout),
         main_ref=_main_ref(layout),
+        budget=budget or RunBudget.unbounded(),
     )
 
 
@@ -354,6 +357,22 @@ class TestStates:
         status, lines = await _report(layout, server_url, capsys)
         assert status == EXIT_COULD_NOT_READ
         assert any(str(path) in line for line in lines)
+        assert fake.calls() == ()
+
+    async def test_a_budget_spent_before_the_tables_pass_is_read_exits_1_says_so_and_files_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        budget = budget_spent_after(0)
+        status = await run_report(_inputs(layout, server_url, budget=budget))
+        lines = capsys.readouterr().out.splitlines()
+        assert status == EXIT_COULD_NOT_READ
+        ran_out = budget.ran_out('')
+        heading = next(index for index, line in enumerate(lines) if STATE_TEXT[SectionState.COULD_NOT_READ] in line)
+        assert any(ran_out in line for line in lines[heading + 1:]), lines
+        record = _last_run(layout)
+        assert any(ran_out in reason for reason in record['read']['failure'])
+        assert record['filing']['kind'] == 'not attempted'
         assert fake.calls() == ()
 
     async def test_an_older_pass_s_unreadable_flagged_module_prints_its_seconds_unknown_exits_0_and_files(
@@ -1319,6 +1338,20 @@ class TestCli:
     def _invoke(self, config_path: Path, *options: str) -> Result:
         return CliRunner().invoke(main, ['verify-cache', 'report', '--config', str(config_path), *options])
 
+    def _reached_inputs(self, config_path: Path, monkeypatch: pytest.MonkeyPatch, *options: str) -> ReportInputs:
+        """The ReportInputs the command hands run_report, which is replaced so that nothing runs."""
+        reached: list[ReportInputs] = []
+
+        async def capturing(inputs: ReportInputs) -> int:
+            reached.append(inputs)
+            return 0
+
+        monkeypatch.setattr(stage1_report, 'run_report', capturing)
+        result = self._invoke(config_path, *options)
+        assert result.exit_code == 0, result.output
+        [inputs] = reached
+        return inputs
+
     def test_an_empty_store_exits_0_and_says_no_producer_has_written(self, config_path: Path) -> None:
         result = self._invoke(config_path)
         assert result.exit_code == 0, result.output
@@ -1388,19 +1421,23 @@ class TestCli:
         self, layout: Layout, config_path: Path, monkeypatch: pytest.MonkeyPatch,
         options: tuple[str, ...], limits: KeyingLimits,
     ) -> None:
-        reached: list[ReportInputs] = []
-
-        async def capturing(inputs: ReportInputs) -> int:
-            reached.append(inputs)
-            return 0
-
-        monkeypatch.setattr(stage1_report, 'run_report', capturing)
-        result = self._invoke(config_path, *options)
-        assert result.exit_code == 0, result.output
-        [inputs] = reached
+        inputs = self._reached_inputs(config_path, monkeypatch, *options)
         assert inputs.keying == limits
         assert inputs.runs_db == runs_db_of(layout.checkout)
         assert inputs.main_ref == _main_ref(layout)
+
+    def test_the_run_s_budget_ends_its_share_of_the_lane_s_bound_after_it_starts(
+        self, config_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        bound = 4000.0
+        config = yaml.safe_load(config_path.read_text())
+        config['git']['offline_lane_run_timeout_secs'] = bound
+        config_path.write_text(yaml.safe_dump(config))
+
+        inputs = self._reached_inputs(config_path, monkeypatch)
+
+        assert inputs.budget.deadline is not None
+        assert inputs.budget.deadline - inputs.now == timedelta(seconds=LANE_BOUND_SHARE * bound)
 
     @pytest.mark.parametrize('option', ['--key-units-per-run', '--landings-per-run', '--key-files-per-module'])
     def test_a_zero_keying_budget_is_refused(self, config_path: Path, option: str) -> None:
