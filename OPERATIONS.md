@@ -760,9 +760,13 @@ and contract: `plans/verify-admission-fifo-prd.md`.
 | `verify_admission_background_promote_secs` | `7200` | A background waiter queued this long ranks with the task class but keeps its original arrival: it never overtakes a task that arrived before it, and later tasks stop overtaking it. |
 | `verify_admission_wait_alarm_secs` | `43200` | The waiter age that raises `verify_admission_wait_aged`. |
 
-The order and the slot count (`verify_admission_task_slots`) apply from the
-next grant, the promotion age from the next ranking, and the alarm age from the
-next watch tick.
+A `reload_config` re-offers free turns at once, on the local gate and on every
+remote-host gate. So a raised slot count (`verify_admission_task_slots`) grants
+queued legs immediately rather than at the next arrival or departure. The order
+applies from the next grant, the promotion age from the next ranking, and the
+alarm age from the next watch tick. `verify_admission_slots_dir` is
+restart-only: the gate and the flock slots both key on it, so a reload that
+changes it reports `restart_required` and keeps the old dir.
 
 **The events.** They are written to `<project_root>/data/orchestrator/runs.db`,
 table `events`, keyed by `event_type`, with the payload as JSON in `data`. Each
@@ -4388,6 +4392,8 @@ effect until a full restart):**
 - `env_overrides` and `role_env_overrides`, including each role's
   `MCP_TIMEOUT`, which must stay 30 s inside `timeouts.startup_grace_secs` —
   see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)
+- `verify_admission_slots_dir` — the admission gate and the flock slots both
+  key on it; see [Reading a task-verify admission wait](#reading-a-task-verify-admission-wait)
 
 **Always read the returned `applied` / `restart_required` dispositions**
 from the reload call — not just its top-level `reloaded` flag. A reload
