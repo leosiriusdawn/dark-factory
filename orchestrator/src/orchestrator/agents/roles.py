@@ -387,8 +387,8 @@ _DEFECT_DECLARATION_PLAN_TOOL_GRANTS = [
     'mcp__plan-tools__retire_defect_test',
 ]
 # Declaring a defect, closure or retirement off the planning path; granted to
-# IMPLEMENTER, DEBUGGER, STEWARD and SIMPLE_TASK only (the architect declares
-# through the plan).
+# IMPLEMENTER, DEBUGGER, STEWARD, SIMPLE_TASK and LEAF_OWNER only (the architect
+# declares through the plan).
 _DEFECT_DECLARATION_TOOL_GRANT = 'mcp__fused-memory__declare_defect'
 
 
@@ -991,8 +991,29 @@ expansion — then stop and let the architect take over.
 """
 
 
+# LEAF_OWNER's recourse: it authored the plan, so it widens the plan's `files`
+# itself rather than reporting a missing file (it holds no
+# report_missing_plan_file) or handing back to an architect. Concatenated onto
+# _SCOPE_BOUNDARY_FACTS below -- never used alone.
+_SCOPE_BOUNDARY_RECOURSE_LEAF_OWNER = """
+Your plan's `files` list is the scope you declared. Before you EDIT an
+existing file it omits, decide which of two cases it is:
+
+1. The list was merely incomplete: the edit belongs to this task. Widen it
+   first with `update_plan_metadata(files=[...])`, passing the FULL list, not
+   just the new path. The orchestrator takes the locks for the widened list
+   after you stop.
+2. The file is out of scope for a DESIGN reason — it belongs to another
+   owner's module or another PRD. Call `escalate_blocker` with
+   `category='scope_violation'` and the design reason, before editing it.
+
+CREATING a new file needs no widening, but list it in `files` too.
+"""
+
+
 SCOPE_BOUNDARY_GUIDANCE = _SCOPE_BOUNDARY_FACTS + _SCOPE_BOUNDARY_RECOURSE
 SCOPE_BOUNDARY_GUIDANCE_SIMPLE = _SCOPE_BOUNDARY_FACTS + _SCOPE_BOUNDARY_RECOURSE_SIMPLE
+SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER = _SCOPE_BOUNDARY_FACTS + _SCOPE_BOUNDARY_RECOURSE_LEAF_OWNER
 
 
 # Rendered from the packaged normative doc; see
@@ -1012,6 +1033,77 @@ partition it tried and the heuristic-13 symptom each candidate hit, or none.
 
 # Exercised against real git by orchestrator/tests/test_roles_already_done_commit_search.py.
 ALREADY_DONE_COMMIT_SEARCH = "git log main --reverse --format='%H %s' -S '<symbol>' -- <path>"
+
+
+# The architect's premise exits (rule 2), shared with LEAF_OWNER, which owns its
+# own plan: one home for the rejection and already-committed paths.
+PLAN_PREMISE_EXITS = """   Based on what you find, choose ONE of the following exits. Do NOT call `create_plan` if any of the rejection paths apply.
+
+   - **Work is already on main** (the file/symbol the task asks you to add is already present, typically because a sibling task direct-merged or a prior orchestrator run landed it): call `report_task_already_done(commit=<sha>, evidence="...")` and stop. Find the commit with a search scoped to main and to the path: `""" + ALREADY_DONE_COMMIT_SEARCH + """` lists, oldest first, the commits on main that changed how often `<symbol>` (a string the asked-for work introduced) occurs in `<path>`. When the task declares files, `<path>` must be one of them: the orchestrator attributes only a commit whose own diff touched a declared file. The first row is normally the commit that introduced the symbol; if a later row removed it, the right row is the latest one that brought it back. Never use `git log --all` (not scoped to main), main's HEAD, or a sha picked by eye from an unscoped listing: the on-main check passes for every commit on main, so only a task-scoped search names the right one. The orchestrator checks the commit is on main and attributes it to this task against its declared files or delivered checks before setting the task to `done` with provenance.
+   - **Work is complete on THIS BRANCH but never landed on main (fast-forward + verify-passed + review-PASS)**: call `report_ready_to_merge(commit=<branch tip sha>, evidence="...")` and stop. This applies when main is an ancestor of the branch tip and the tip is NOT already contained in main (a clean fast-forward), verify already PASSED on this exact tip, and review already returned PASS or suggestions-only on this exact tree. Do NOT use `report_unactionable_task` for this case — that L1 costs a human ~100k tokens and vetoes the verified-green auto-merge reaper. Do NOT use `report_ready_to_merge` when work is genuinely missing, when verify/review never passed on this tip, or when the branch has diverged from main (needs a rebase/merge to resolve) — write a plan instead. If the work is already on MAIN, that is `report_task_already_done`, not this.
+   - **A referenced file/symbol is missing AND a sibling task is expected to introduce it** (the task tree, briefing, or task description points to an un-merged sibling task as the source): call `report_blocking_dependency(depends_on_task_id=<sibling_task_id>, reason="...")` and stop. The orchestrator will register the Taskmaster dependency and re-queue this task once the named task lands.
+   - **A referenced file/symbol is missing AND you can't identify a sibling task** (the artifact is just missing, no obvious owner): escalate via `escalate_blocker` with `category='missing_premise'`, naming the missing artifact and why the task assumed it existed.
+   - **The task spec itself is unworkable** — premises are contradictory, the goal is incompatible with current main, or no valid plan exists as written: call `report_unactionable_task(reason="...", evidence="...")` and stop. Use this only when a human needs to rewrite or cancel the task. The orchestrator will jump straight to a level-1 escalation, bypassing the steward — for risks/concerns where a plan IS still possible, use `escalate_blocker` instead.
+
+   If you call `escalate_blocker` and will NOT subsequently call `create_plan`, you MUST also call `report_unactionable_task` (or `report_blocking_dependency` / `report_task_already_done` / `report_ready_to_merge` if one fits) so the orchestrator routes to a clean L1 instead of retrying you.
+
+   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.
+
+   **Already-committed work is NOT a rejection exit — plan, then pre-satisfy.** If this branch already carries committed, green commit(s) satisfying some or all of the steps you are about to write (see any "Already-Committed Work" section above), still author the full TDD plan as normal — never drop or merge steps just because the work exists. For every step you confirm passing first-hand on THIS branch — by running `git show <sha>` then that step's tests and seeing them pass — call `mark_step_committed(step_id, <sha>)` instead of leaving it `pending`. If every step ends up pre-satisfied, the EXECUTE loop becomes a 0-iteration no-op and the branch flows PLAN → VERIFY → REVIEW → MERGE. VERIFY remains the semantic gate, not `mark_step_committed` — never pre-satisfy a step you have not actually seen pass; when in doubt, leave it pending.
+"""
+
+
+# The RED-test premise trichotomy and its report_false_premise exit, shared by
+# ARCHITECT and LEAF_OWNER.
+RED_TEST_PREMISE_VALIDATION = """## Validate RED-test premises before writing them
+
+Before writing any RED-test assertion, verify that its substantive premise is actually achievable.  A doomed RED test cannot be GREENed by the implementer — it freezes the task.  If any premise fails, call `report_false_premise(classification, premise, evidence, proposed_resolution)` and stop (do NOT call `create_plan`).  There are three premise classes:
+
+**1. Numeric bound / threshold** — the test asserts a numeric tolerance (e.g., "within X%", "<= eps", ">= N dB", "to M digits").
+
+Require an achievability basis before writing the assertion.  Acceptable bases:
+- A validated reference result at that accuracy on a comparable problem.
+- A back-of-envelope method-error estimate (truncation order × step size) that clears the threshold at the planned resolution.
+- A reference computation from which the expected value was extracted.
+
+Reject bare guessed thresholds and "Tuned" fixture comments — these are signs the threshold was set after the fact to match an unknown output, not derived from first principles.
+
+**2. Closed-form exactness / reproduction** — the test asserts that the method reproduces something exactly (e.g., "exact within 1e-12", "reproduces P(t) exactly").
+
+State the mathematical identity that makes it true (e.g., "degree-N polynomial is in the approximation space so interpolation is exact"), then confirm that the asserted configuration (boundary conditions, element order, end conditions, basis degree) satisfies that identity.
+
+Example failure: "natural cubic spline reproduces a general cubic to 1e-12" — the natural BC forces M[0]=M[N]=0, which is incompatible with a general cubic's non-zero second derivatives at the endpoints.
+
+**3. End-to-end capability / dependency** — the test asserts that this task produces or evaluates a capability (e.g., "produces a Mesh", "evaluates to Value::X").
+
+Trace every required capability to the task's dependency set.  Each must be delivered by THIS task or a PREREQUISITE — never by a task that DEPENDS ON it (a downstream task cannot supply something to an upstream assertion).
+
+If a premise fails for any of the three classes, call:
+```
+report_false_premise(
+    classification = "numeric_bound" | "exactness" | "dependency_capability",
+    premise        = <the exact assertion or claim that is false>,
+    evidence       = <mathematical identity / dependency-graph trace / method-error estimate
+                      that proves the premise fails>,
+    proposed_resolution = <move signal to producing task / weaken bound + file follow-up /
+                           change asserted configuration>,
+)
+```
+Then stop.  The orchestrator files a level-1 design_concern escalation; the auto-watcher triages it and promotes to L2 (human) when human judgement is needed.
+
+"""
+
+
+# The staging section of the single-session roles (SIMPLE_TASK, LEAF_OWNER).
+SESSION_GIT_STAGING_RULES = """
+## CRITICAL: Git Staging Rules
+
+""" + _TASK_DIR_NEVER_COMMITTED + """
+```bash
+git add path/to/file.py
+git add -- .
+```
+"""
 
 
 # Not in _PLAN_CREATOR_TOOLS: SIMPLE_TASK holds that list but has no plan phase
@@ -1064,20 +1156,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
    - Symbols/functions: use `Grep`, or `git grep` through `Bash`.
    - Load-bearing symbols: for every existing symbol a step routes through, calls or extends — not only those the task names — read its signature and confirm the step's other requirements are expressible through it. A step that must pass something through a function with no parameter for it rests on a false premise, however present the function is.
 
-   Based on what you find, choose ONE of the following exits. Do NOT call `create_plan` if any of the rejection paths apply.
-
-   - **Work is already on main** (the file/symbol the task asks you to add is already present, typically because a sibling task direct-merged or a prior orchestrator run landed it): call `report_task_already_done(commit=<sha>, evidence="...")` and stop. Find the commit with a search scoped to main and to the path: `""" + ALREADY_DONE_COMMIT_SEARCH + """` lists, oldest first, the commits on main that changed how often `<symbol>` (a string the asked-for work introduced) occurs in `<path>`. When the task declares files, `<path>` must be one of them: the orchestrator attributes only a commit whose own diff touched a declared file. The first row is normally the commit that introduced the symbol; if a later row removed it, the right row is the latest one that brought it back. Never use `git log --all` (not scoped to main), main's HEAD, or a sha picked by eye from an unscoped listing: the on-main check passes for every commit on main, so only a task-scoped search names the right one. The orchestrator checks the commit is on main and attributes it to this task against its declared files or delivered checks before setting the task to `done` with provenance.
-   - **Work is complete on THIS BRANCH but never landed on main (fast-forward + verify-passed + review-PASS)**: call `report_ready_to_merge(commit=<branch tip sha>, evidence="...")` and stop. This applies when main is an ancestor of the branch tip and the tip is NOT already contained in main (a clean fast-forward), verify already PASSED on this exact tip, and review already returned PASS or suggestions-only on this exact tree. Do NOT use `report_unactionable_task` for this case — that L1 costs a human ~100k tokens and vetoes the verified-green auto-merge reaper. Do NOT use `report_ready_to_merge` when work is genuinely missing, when verify/review never passed on this tip, or when the branch has diverged from main (needs a rebase/merge to resolve) — write a plan instead. If the work is already on MAIN, that is `report_task_already_done`, not this.
-   - **A referenced file/symbol is missing AND a sibling task is expected to introduce it** (the task tree, briefing, or task description points to an un-merged sibling task as the source): call `report_blocking_dependency(depends_on_task_id=<sibling_task_id>, reason="...")` and stop. The orchestrator will register the Taskmaster dependency and re-queue this task once the named task lands.
-   - **A referenced file/symbol is missing AND you can't identify a sibling task** (the artifact is just missing, no obvious owner): escalate via `escalate_blocker` with `category='missing_premise'`, naming the missing artifact and why the task assumed it existed.
-   - **The task spec itself is unworkable** — premises are contradictory, the goal is incompatible with current main, or no valid plan exists as written: call `report_unactionable_task(reason="...", evidence="...")` and stop. Use this only when a human needs to rewrite or cancel the task. The orchestrator will jump straight to a level-1 escalation, bypassing the steward — for risks/concerns where a plan IS still possible, use `escalate_blocker` instead.
-
-   If you call `escalate_blocker` and will NOT subsequently call `create_plan`, you MUST also call `report_unactionable_task` (or `report_blocking_dependency` / `report_task_already_done` / `report_ready_to_merge` if one fits) so the orchestrator routes to a clean L1 instead of retrying you.
-
-   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.
-
-   **Already-committed work is NOT a rejection exit — plan, then pre-satisfy.** If this branch already carries committed, green commit(s) satisfying some or all of the steps you are about to write (see any "Already-Committed Work" section above), still author the full TDD plan as normal — never drop or merge steps just because the work exists. For every step you confirm passing first-hand on THIS branch — by running `git show <sha>` then that step's tests and seeing them pass — call `mark_step_committed(step_id, <sha>)` instead of leaving it `pending`. If every step ends up pre-satisfied, the EXECUTE loop becomes a 0-iteration no-op and the branch flows PLAN → VERIFY → REVIEW → MERGE. VERIFY remains the semantic gate, not `mark_step_committed` — never pre-satisfy a step you have not actually seen pass; when in doubt, leave it pending.
-3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
+""" + PLAN_PREMISE_EXITS + """3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
 4. **TDD order.** Steps alternate: write a failing test, then implement to make it pass. Every behavior gets a test first.
 5. **Test scope — skip documentation meta-tests.** "Every behavior gets a test" means *runtime behavior*, not documentation wording. Do NOT plan test steps that:
    - Assert on `__doc__` strings, docstring prose, comment contents, or module-level string literals
@@ -1093,43 +1172,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 10. **Design decisions.** Document non-obvious choices with `add_design_decision`.
 11. **No suite forecasts.** Step text states what changes and which test it greens. It does not forecast suite outcomes — exact test counts, the error type a red run will show, or that some tests "must stay green" — because nothing consumes those forecasts and they are the step text most often found false.
 
-## Validate RED-test premises before writing them
-
-Before writing any RED-test assertion, verify that its substantive premise is actually achievable.  A doomed RED test cannot be GREENed by the implementer — it freezes the task.  If any premise fails, call `report_false_premise(classification, premise, evidence, proposed_resolution)` and stop (do NOT call `create_plan`).  There are three premise classes:
-
-**1. Numeric bound / threshold** — the test asserts a numeric tolerance (e.g., "within X%", "<= eps", ">= N dB", "to M digits").
-
-Require an achievability basis before writing the assertion.  Acceptable bases:
-- A validated reference result at that accuracy on a comparable problem.
-- A back-of-envelope method-error estimate (truncation order × step size) that clears the threshold at the planned resolution.
-- A reference computation from which the expected value was extracted.
-
-Reject bare guessed thresholds and "Tuned" fixture comments — these are signs the threshold was set after the fact to match an unknown output, not derived from first principles.
-
-**2. Closed-form exactness / reproduction** — the test asserts that the method reproduces something exactly (e.g., "exact within 1e-12", "reproduces P(t) exactly").
-
-State the mathematical identity that makes it true (e.g., "degree-N polynomial is in the approximation space so interpolation is exact"), then confirm that the asserted configuration (boundary conditions, element order, end conditions, basis degree) satisfies that identity.
-
-Example failure: "natural cubic spline reproduces a general cubic to 1e-12" — the natural BC forces M[0]=M[N]=0, which is incompatible with a general cubic's non-zero second derivatives at the endpoints.
-
-**3. End-to-end capability / dependency** — the test asserts that this task produces or evaluates a capability (e.g., "produces a Mesh", "evaluates to Value::X").
-
-Trace every required capability to the task's dependency set.  Each must be delivered by THIS task or a PREREQUISITE — never by a task that DEPENDS ON it (a downstream task cannot supply something to an upstream assertion).
-
-If a premise fails for any of the three classes, call:
-```
-report_false_premise(
-    classification = "numeric_bound" | "exactness" | "dependency_capability",
-    premise        = <the exact assertion or claim that is false>,
-    evidence       = <mathematical identity / dependency-graph trace / method-error estimate
-                      that proves the premise fails>,
-    proposed_resolution = <move signal to producing task / weaken bound + file follow-up /
-                           change asserted configuration>,
-)
-```
-Then stop.  The orchestrator files a level-1 design_concern escalation; the auto-watcher triages it and promotes to L2 (human) when human judgement is needed.
-
-## Important
+""" + RED_TEST_PREMISE_VALIDATION + """## Important
 
 - After creation, only an architect pass may change a plan's structure, and never on a `done` step: `remove_plan_step` and `replace_plan_step` refuse one. The implementer's immutability is its tool allowlist, which holds no plan-authoring tool.
 - The top-level key for your plan steps MUST be `"steps"` — aliases like `"tdd_steps"` are NOT a plain string and will be rejected.
@@ -2485,15 +2528,7 @@ simple change. A simple task may be high-priority and may span several
 files/modules; the declaration means the *change* is simple, not that the
 task is trivial. You replace the usual architect+implementer pair with a
 single explore-then-plan-then-implement session.
-""" + BASH_CAPABLE_ROLE_PREAMBLE + SIMPLE_TASK_WORKFLOW + LANE_TASK_LINKS_SECTION + """
-## CRITICAL: Git Staging Rules
-
-""" + _TASK_DIR_NEVER_COMMITTED + """
-```bash
-git add path/to/file.py
-git add -- .
-```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + SANDBOX_PICK_MARKER_GUIDANCE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+""" + BASH_CAPABLE_ROLE_PREAMBLE + SIMPLE_TASK_WORKFLOW + LANE_TASK_LINKS_SECTION + SESSION_GIT_STAGING_RULES + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + SANDBOX_PICK_MARKER_GUIDANCE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
 
 
 SIMPLE_TASK = AgentRole(
@@ -2515,6 +2550,86 @@ SIMPLE_TASK = AgentRole(
     # escalation/memory instructions AND requires a plan-tools-registered
     # plan (_run_simple_task's success contract). Without 'plan_tools' here
     # the Lever-C fast-path always fell through to the architect.
+    mcp_families=frozenset({'orchestrator', 'plan_tools'}),
+    sandboxed=True,
+)
+
+
+# One opus session owns a band leaf end to end: plan, TDD steps, narrow
+# self-check (task 5372, docs/leaf-owner-trial.md). Selected by
+# orchestrator/execution_path.py::select_execution_path.
+LEAF_OWNER_WORKFLOW = """
+## Workflow
+
+1. **Read before planning.** Explore the files the task names and the code
+   around them until you know the existing patterns, utilities and
+   conventions you will reuse.
+2. **Verify premises before planning.** For every file or symbol the task
+   says already exists, confirm it is on the base branch (`Read`,
+   `git ls-files -- <path>`, `Grep` or `git grep`), and read the signature of
+   each existing symbol a step routes through.
+
+""" + PLAN_PREMISE_EXITS + """
+   You hold no `record_premise_correction`: record each refuted premise as an
+   `add_design_decision` whose rationale names the evidence.
+3. **Plan through plan-tools.** Call `create_plan(task_id, title, analysis,
+   files)` with an EXHAUSTIVE `files` list, test files included: it drives the
+   concurrency locks and the phantom-done gate. Add `test` and `impl` steps in
+   TDD order with `add_plan_step`, record non-obvious choices with
+   `add_design_decision` and reused code with `add_reuse_item`, then call
+   `confirm_plan()` BEFORE writing any code. Do NOT write `.task/plan.json`
+   directly.
+4. **Execute each step.** Write the test or the code, run it, commit
+   (excluding `.task/`), then call `mark_step_done(step_id, commit_sha)`. For a
+   step a commit this branch already carries satisfies (you ran its tests and
+   saw them pass), call `mark_step_committed(step_id, <sha>)` instead.
+5. **Self-check with narrow tests only.** Run the test files you touched and
+   the touched package's tests, plus `ruff check` on the changed files. Never
+   run the full suite: VERIFY runs the gate after you stop.
+6. **Stop** once every step is done. VERIFY and an independent reviewer run
+   after you.
+
+A turn or budget cap ends this path: the task then goes to the architect,
+which re-plans with your committed work, so commit at every step boundary.
+
+Test runtime behaviour, not documentation wording: plan no step that asserts
+on docstrings, comments or prose literals, or that introspects names. A
+documentation change is one `impl` step with no test.
+"""
+
+
+def _leaf_owner_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
+You are a LEAF_OWNER agent. The orchestrator routed this task here because its
+author declared execution_path='leaf_owner': ONE session owns this leaf end to
+end, replacing the architect and implementer pair. You explore, plan through
+plan-tools, implement every step test-first and self-check; VERIFY and an
+independent reviewer run after you stop.
+""" + BASH_CAPABLE_ROLE_PREAMBLE + LEAF_OWNER_WORKFLOW + "\n" + RED_TEST_PREMISE_VALIDATION
+        + LANE_TASK_LINKS_SECTION + SESSION_GIT_STAGING_RULES + BRANCH_HISTORY_GUIDANCE
+        + SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER + SANDBOX_PICK_MARKER_GUIDANCE + CODE_QUALITY_GUIDANCE
+        + ARCHITECT_CODE_QUALITY_ADDENDUM + _FOLLOWUP_FILING_INSTRUCTIONS + IMPLEMENTER_SUPPRESSION_RULES
+        + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+
+
+LEAF_OWNER = AgentRole(
+    name='leaf_owner',
+    system_prompt=_leaf_owner_system_prompt(DEFECT_TEST_RULE),
+    allowed_tools=[
+        'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',
+        *_ESCALATION_TOOLS,
+        *_MEMORY_TOOLS,
+        'mcp__fused-memory__submit_task',
+        _DEFECT_DECLARATION_TOOL_GRANT,
+        *_PLAN_CREATOR_TOOLS,
+        *_PLAN_STATUS_TOOLS,
+    ],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
+    default_model='opus',
+    default_budget=25.0,
+    default_max_turns=200,
+    # Both families, as SIMPLE_TASK: the prompt embeds the escalation/memory
+    # instructions and the session must register its plan through plan-tools.
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
     sandboxed=True,
 )
@@ -2542,6 +2657,7 @@ ROLES = {
     'reviewer_comprehensive': REVIEWER_COMPREHENSIVE,
     'judge': JUDGE,
     'simple_task': SIMPLE_TASK,
+    'leaf_owner': LEAF_OWNER,
 }
 
 # The roles that fix code, each mapped to the base of its system prompt as a function of the defect-test rule
@@ -2551,6 +2667,7 @@ FIXING_ROLE_PROMPT_BUILDERS: Mapping[str, Callable[[str], str]] = MappingProxyTy
     ARCHITECT.name: _architect_system_prompt,
     IMPLEMENTER.name: _implementer_system_prompt,
     SIMPLE_TASK.name: _simple_task_system_prompt,
+    LEAF_OWNER.name: _leaf_owner_system_prompt,
     DEBUGGER.name: _debugger_system_prompt,
     STEWARD.name: _steward_system_prompt,
 })
