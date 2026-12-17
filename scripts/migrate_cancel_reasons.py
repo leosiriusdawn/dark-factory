@@ -3,11 +3,14 @@
 Contract: plans/cancel-with-children-prd.md, the task-8264 amendment. The record is
 ``{kind: 'legacy', legacy_keys: [...]}``: it points at the reason-ish keys the row already
 carries, which stay in place, and guesses no more specific kind. A pre-gate cancel_reason that
-is not a record (free text, or a value that does not parse, kept as its JSON) is moved in the same
-write to x_cancel_reason, or to the first free x_cancel_reason_<n> when that holds other text, so
-the record can take its key and the old text survives. That rule is
-shared.cancel_dispositions::preserved_text_fields, which a reasoned cancel of a reopened row
-follows too. Dry run by default; ``--apply`` writes.
+is not a record is moved in the same write to x_cancel_reason (or the first free
+x_cancel_reason_<n>), so the record can take its key and the old text survives.
+
+Each row is stamped through the fused-memory stamp_legacy_cancel_reason seam, never update_task,
+whose write-authority floor refuses any change to cancel_reason (task 14074). The server computes
+the record and re-checks the row in the write, so this needs a fused-memory server that serves
+that tool. The dry-run report comes from the same planner the server writes with,
+shared.legacy_cancel_reason::plan_legacy_stamp. Dry run by default; ``--apply`` writes.
 
     uv run --project shared python scripts/migrate_cancel_reasons.py [--project-root ROOT] [--apply]
 """
@@ -19,7 +22,6 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Final, TypeVar
@@ -80,12 +82,10 @@ class CancelReasonStore:
         }
         return self._call('get_tasks', arguments, _rows)
 
-    def stamp(self, root: Path, task_id: str, metadata: dict[str, Any]) -> None:
-        self._call('update_task', {
+    def stamp(self, root: Path, task_id: str) -> None:
+        self._call('stamp_legacy_cancel_reason', {
             'project_root': str(root),
             'id': task_id,
-            'metadata': metadata,
-            'metadata_mode': 'merge',
             'agent_id': MIGRATION_AGENT_ID,
         }, lambda reply: None)
 
@@ -112,7 +112,7 @@ def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], lis
 
 
 def migrate_project(
-    store: CancelReasonStore, target: ProjectTarget, *, apply: bool, now: datetime
+    store: CancelReasonStore, target: ProjectTarget, *, apply: bool
 ) -> ProjectReport | UnreadableProject:
     if (unknown := project_report.unknown_project(target)) is not None:
         return unknown
@@ -124,9 +124,9 @@ def migrate_project(
     stamped: list[str] = []
     failed: str | None = None
     if apply:
-        for task_id, legacy_stamp in to_stamp.items():
+        for task_id in to_stamp:
             try:
-                store.stamp(target.root, task_id, legacy_stamp.fields(stamped_at=now, stamped_by=MIGRATION_AGENT_ID))
+                store.stamp(target.root, task_id)
             except StoreUnreachable as exc:
                 failed = str(exc)
                 break
@@ -172,8 +172,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _migrate(post: mcp_servers.Post, url: str, targets: Sequence[ProjectTarget], *, apply: bool) -> MigrationExit:
     store = CancelReasonStore(url=url, post=post)
-    now = datetime.now(UTC)
-    results = tuple(migrate_project(store, target, apply=apply, now=now) for target in targets)
+    results = tuple(migrate_project(store, target, apply=apply) for target in targets)
     project_report.render(results, _report_lines, out=sys.stdout)
     return exit_code(results)
 
