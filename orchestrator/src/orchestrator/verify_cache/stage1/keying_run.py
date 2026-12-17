@@ -1,9 +1,8 @@
 """The stage-1 figures' bounded incremental keying run (plans/verify-result-cache-prd-a7-per-test.md, leaf R2).
 
 One run keys at most a budget of units, the newest usable observed pass's head first, each started only while the
-run's time budget lasts: a unit is a (pass, commit)
-pair, comparing a pass with the next when that pair was keyed before the next pass existed, or comparing a
-pass's second run with its first. Each pass's sampled tests are read once per run, one
+run's time budget lasts: a unit is a (pass, commit) pair, comparing a pass with the next when that pair was keyed
+before the next pass existed, or comparing a pass's second run with its first. Each pass's sampled tests are read once per run, one
 module resident at a time, and the pass's record is written after every unit, so a killed run keeps what it
 finished. The run then computes the landings due since the oldest usable observed pass's head, within their own
 budget, and deletes the records of passes the store no longer holds. Synchronous: only the lane's report process
