@@ -294,8 +294,20 @@ file under `plans/`, `docs/`, `review/`, or any `*.yaml`/`*.json`/`*.md` outside
 screen list from `scripts/merge_screen.yaml` (the pre-verify screen PRD's fast seven, Leo 2026-10-29). If
 that manifest does not yet exist when leaf η lands, η creates it in the shape `merge-pre-verify-screen-prd.md`
 §3 decision 3 specifies and 7919 consumes it (seam owner: this PRD creates, 7919 consumes; recorded in §5).
-Cost bound: ≤ 45 s per direct commit (the fast seven measure 9.8 s warm / 44.7 s cold; a module pyright is
-seconds). `--no-verify` remains possible; `hooks/reference-transaction` is unchanged.
+Cost per direct commit: leg (a) runs each registered `type_check_command` verbatim, not scoped to the staged
+files, so a module pyright costs 27–240 s: `scripts/` about 27–83 s (`scripts/orchestrator.yaml::type_check_command`
+measures 27.61 s, 33.15 s and 83.1 s), shared about 65 s, and orchestrator 118–240 s
+(`shared/orchestrator.yaml::type_check_command` measures orchestrator at 240 s unthreaded, 118 s with
+`--threads 8`). Leg (b) costs 9.8 s warm / 44.7 s cold for docs-shaped files, measured when the list held the
+fast seven (`plans/merge-pre-verify-screen-prd.md` §3 decision 4). The per-leg costs, the task 12714 reader units
+included, live in `OPERATIONS.md` §9 "Working in the main checkout". The hook prints each unit it runs and the
+elapsed time; it asserts no timing bound. `--no-verify` remains possible; `hooks/reference-transaction` is
+unchanged.
+
+*Amended 2026-11-22, Leo's ruling (esc-8545-2, L2 item 657, option C; task 8545).* D8 first stated a cost bound
+of ≤ 45 s per direct commit, on the premise that a module pyright takes seconds. That bound was false for the
+module type legs, which take tens of seconds to minutes. The measured cost above is accepted, and the hook keeps
+running each module's `type_check_command` verbatim rather than a cheaper form scoped to the staged files.
 
 **D9. The main-red hold arms on type-error verdicts.** 8411 (pending high, depends on 7921) is amended at
 decompose: its failing-id set F is `junit failing test ids ∪ {module:<m>:type}` for a `type_error` category
