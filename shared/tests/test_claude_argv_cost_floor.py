@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _usage_gate_test_helpers import make_gate
 
 from shared.claude_argv import (
     INVOCATION_COST_FLOOR_USD,
@@ -25,6 +24,8 @@ from shared.claude_argv import (
     resolve_claude_binary,
 )
 from shared.cli_invoke import invoke_claude_agent
+from shared.config_models import AccountConfig, UsageCapConfig
+from shared.usage_gate import UsageGate
 
 # Case (f) spawns one recording fake of the CLI.
 pytestmark = pytest.mark.medium
@@ -174,10 +175,15 @@ async def test_the_usage_gate_probe_keeps_its_own_sub_floor_budget(
     fake, record = _recording_fake_claude(tmp_path)
     monkeypatch.setenv('CLAUDE_BINARY', str(fake))
     assert resolve_claude_binary() == str(fake), 'the fake must be the CLI that runs'
-    gate = make_gate(['a'])
-    # make_gate shadows the probe with an AsyncMock on the instance; drop the
-    # shadow so the real probe spawns the fake.
-    del gate._run_probe
+    # Built here rather than through _usage_gate_test_helpers.make_gate, which
+    # replaces the probe with a mock: this case needs the real probe to spawn
+    # the fake.  _run_probe is the probe's only entry point until ε lands a
+    # public account_probe.run_probe; drive that seam here once it exists.
+    monkeypatch.setenv('TEST_TOKEN_A', 'fake-token-a')
+    gate = UsageGate(UsageCapConfig(
+        accounts=[AccountConfig(name='a', oauth_token_env='TEST_TOKEN_A')],
+        wait_for_reset=False,
+    ))
 
     assert await gate._run_probe(gate._accounts[0]) is True
 
