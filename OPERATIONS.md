@@ -5169,6 +5169,18 @@ nothing calls it yet: there is no CLI subcommand, MCP tool or harness hook.
 Setting `shadow_eval.enabled: false` and hot-reloading stops new cells, but it
 leaves the `shadow_storm` row paused.
 
+The daily budget (`shadow_eval.daily_budget_usd`) counts the trailing 24 hours'
+shadow model spend at what each cell's purchase costs: the plan basis, the eval
+judge included and merge-verify hours excluded (PRD decision 10;
+`orchestrator/src/orchestrator/evals/shadow_budget_pricing.py::price_window`).
+The open gate and the storm guard read that one figure. Without a price sheet
+at `$ORCH_EVAL_PRICE_SHEET`, or else `<operator config dir>/eval-price-sheet.yaml`,
+every cell counts at its list dollars, a credit-plan cell at its imputed ones;
+so does any one cell the plan basis cannot price. Each such fallback is named in
+a WARNING from `orchestrator.evals.shadow_budget_pricing` and in the storm
+escalation's detail, which splits the figure into its plan-basis and
+list-dollar parts, so a trip on a missing sheet can be told from a real one.
+
 **Reading `UNDERPOWERED`.** A report line is tagged `UNDERPOWERED` when its
 `pairs` count is below `shadow_eval.n_min`
 (`orchestrator/src/orchestrator/evals/shadow_report.py::LineTag`). The line is

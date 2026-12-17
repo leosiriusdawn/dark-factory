@@ -742,6 +742,22 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     escalation when: the daily USD cap trips, or `failed`+`expired` cells reach a streak of
     `shadow_eval.failure_streak_pause` (default 5), or the cell/production cost ratio for
     a candidate exceeds `shadow_eval.cost_ratio_ceiling` over the trailing window.
+
+    **Amended 2026-12-17 (Leo's ruling at gate 5393, task 14422). What the daily USD cap
+    counts.** It counts each storm-window cell's model spend on the plan basis: each role's
+    recorded list dollars times the rate its purchase pays, plus credits times the plan's
+    price per credit, with pay-as-you-go at 1.0
+    (`orchestrator/src/orchestrator/evals/shadow_budget_pricing.py::price_window` over
+    `orchestrator/src/orchestrator/evals/shadow_cell_pricing.py::price_spend`). The eval-only
+    judge's spend is in: for a spend guard it is spend, while the C5 report leaves it out as
+    an instrument cost. Merge-verify machine hours are out, because the field is a
+    model-spend cap. A cell the plan basis cannot price counts at its recorded list dollars,
+    never zero (INV-4): no price sheet, an unreadable sheet, an Unmeasured or Unpriced cell
+    (a ChatGPT login with no measured capacity, a credit plan with no price), and a
+    credit-plan cell then counts at its imputed `cost_usd`. Each fallback is named in a
+    WARNING and in the `shadow_eval_storm` escalation's detail. The open gate and the storm
+    guard read that one figure (`orchestrator/src/orchestrator/shadow_budget.py::BudgetSpend`).
+    Abandoned attempts' spend (`abandoned_cost_usd`) stays outside it, as before.
 11. **One home (INV-9).** The `shadow_cells` row is the authoritative record of a cell;
     the `EvalResult` JSON carries the row id and the report renders from rows. No cell
     fact is copied into task metadata, escalations or memory.
@@ -909,6 +925,9 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     `cap_excluded` with reason `credits_exhausted`, and the `cost_ratio_ceiling` storm escape
     compares only within a matching `cost_basis`: across bases it would be permanently
     un-trippable for the subscription arm, a guard present and green and disarmed (INV-4).
+
+    **Amended 2026-12-17 (task 14422).** The `cost_basis` split now governs only the
+    `cost_ratio_ceiling` guard; the daily USD budget counts both bases (decision 10).
 
     **Amended 2026-10-31 (Leo, task 7991).** The MiMo Token Plan is credit-metered too, so both
     MiMo price rows are `subscription` and their dollar figures imputed. Credits per token
@@ -1173,7 +1192,7 @@ cell with the exception class in `reason`).
 >   gate reads that row. `storm_state()` returns an advisory `StormState(paused, cause,
 >   detail)`. Only the call that creates the pause escalates. `resume()` restarts every
 >   storm window at `resumed_at`.
-> - **Both cost guards count only `metered` cells:** the USD budget, and the ratio, which
+> - **The USD budget counts plan-basis model spend (decision 10);** the ratio still
 >   compares a cell only against production's metered `cost_basis`.
 > - **An unreadable production cost store** skips the ratio, but only for a bounded time:
 >   after `COST_UNREADABLE_PAUSE` consecutive failed reads, it pauses with cause
@@ -1426,7 +1445,8 @@ result, with its window, into the private sheet. The example sheet carries this 
 control arm, which must be listed in `candidates`, decision 8),
 `consequence_implementer` (`implementer-opus-xhigh-control` — the `EvalConfig` name of the
 incumbent implementer consequence leg 2 runs, resolved when the leg runs),
-`daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
+`daily_budget_usd` (50.0 — plan-basis model spend over the trailing 24h, decision 10;
+the `auto_eval_redo_budget_usd` budget
 semantics, but **[S2]** *not* its reload tier: that field is restart-only, so `shadow_eval`
 is made green-tier by an explicit `_submodel_leaf_paths('shadow_eval', ShadowEvalConfig)`
 entry in `config.py::RELOADABLE_FIELDS`),

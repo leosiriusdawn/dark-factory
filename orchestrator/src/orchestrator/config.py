@@ -4514,8 +4514,10 @@ class ShadowEvalConfig(BaseModel):
         default=50.0,
         ge=0.0,
         description=(
-            'auto_eval_redo_budget_usd semantics: a trailing-24h USD sum of shadow '
-            'invocation cost, above which no cell opens.'
+            "A trailing-24h cap on shadow model spend at what each cell's purchase costs "
+            '(the plan basis, eval judge included, verify hours excluded), with list '
+            'dollars for a cell the plan basis cannot price; above it no cell opens and '
+            'the storm guard pauses. See plans/live-shadow-eval-prd.md decision 10.'
         ),
     )
     settle_deadline_hours: float = Field(
