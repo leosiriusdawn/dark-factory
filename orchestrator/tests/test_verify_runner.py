@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -7412,7 +7413,7 @@ class TestEnvProbeSshTimeout:
 
     def _hanging_runner(self):
         async def fake_run(argv, *, cwd=None):
-            if argv[-1] == 'true':
+            if argv[-1] == _ENV_PROBE_OPEN:
                 return (0, '', '')
             await asyncio.sleep(60)
             return (0, '', '')
@@ -7429,7 +7430,7 @@ class TestEnvProbeSshTimeout:
         """Transport failure, NOT a recorded rc: a wedged link is not a finding."""
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_SSH_PROBE_TIMEOUT_SECS', 0.05)
-        adapter = await self._hanging_runner().env_probe_run()
+        adapter = (await self._hanging_runner().env_probe_run()).run
         with pytest.raises(vr.RunnerUnavailable) as excinfo:
             await adapter(['uv', '--version'])
         assert 'laptop.local' in str(excinfo.value)
@@ -7707,7 +7708,8 @@ class TestDriftDetectorCheckEnvSafelyInconclusiveReason:
         from orchestrator.config import EnvProbeConfig
         from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
         reason = (
-            "ssh laptop.local exited 255 probing 'true': unix_listener: cannot "
+            'ssh laptop.local exited 255 probing \'printf %s "$HOME"\': '
+            'unix_listener: cannot '
             'bind to path /home/leo/.df-env-probe-0123abcd.XyZ: Permission denied'
         )
         pool, _, _ = _make_env_drift_pool(remote_raises=RunnerUnavailable(reason))
@@ -7767,6 +7769,10 @@ class TestDriftDetectorCheckEnvSafelyInconclusiveReason:
 # ssh(1) EXIT STATUS).  A sleeping laptop, a refused connection and a
 # ConnectTimeout all land here.
 _SSH_UNREACHABLE_RC = 255
+
+
+# RemoteRunner.env_probe_run's master open: it also learns the remote $HOME.
+_ENV_PROBE_OPEN = 'printf %s "$HOME"'
 
 
 def _make_ssh_seam(rc_by_probe=None, *, default=None):
@@ -7970,7 +7976,7 @@ class TestDriftDetectorCheckEnvUnreachableRemote:
         """
         from orchestrator.verify_runner import DriftVerdict
         ssh_run = _make_ssh_seam({
-            'true': (0, '', ''),
+            _ENV_PROBE_OPEN: (0, '', ''),
             'npx pyright --version': (127, '', 'npx: command not found'),
             'uv --version': (0, 'uv 0.11.6\n', ''),
             'rustc --version': (127, '', 'rustc: command not found'),
@@ -8853,28 +8859,29 @@ class TestRemoteRunnerEnvProbeRun:
     ~/.local/bin tools the way RemoteRunner's own `uv sync` does."""
 
     @staticmethod
-    def _runner_over(run):
+    def _runner_over(run, **kwargs):
         return gated_remote_runner(
             name='laptop',
             ssh_host='laptop.local',
             git_remote='origin',
             cwd='/repo',
             run=run,
+            **kwargs,
         )
 
-    def _make_runner(self, *, responses=None, open_reply=None):
+    def _make_runner(self, *, responses=None, open_reply=None, **kwargs):
         calls = []
         queue = list(responses or [])
 
         async def fake_run(argv, *, cwd=None):
             calls.append(argv[:])
-            if argv[-1] == 'true':
+            if argv[-1] == _ENV_PROBE_OPEN:
                 return await open_reply() if open_reply is not None else (0, '', '')
             if queue:
                 return queue.pop(0)
             return (0, 'ok\n', '')
 
-        return self._runner_over(fake_run), calls
+        return self._runner_over(fake_run, **kwargs), calls
 
     @staticmethod
     def _probe_opts():
@@ -8888,29 +8895,29 @@ class TestRemoteRunnerEnvProbeRun:
 
     @pytest.mark.asyncio
     async def test_opens_the_probe_master_then_probes_over_it(self):
-        """The probe-only option set is spelled literally; the open is a bare `true`."""
+        """The probe-only option set is spelled literally; the open asks for $HOME."""
         from orchestrator import verify_runner as vr
 
         opts = self._probe_opts()
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         await adapter(['uv', '--version'])
 
         assert calls == [
-            ['ssh', *opts, 'laptop.local', 'true'],
+            ['ssh', *opts, 'laptop.local', _ENV_PROBE_OPEN],
             ['ssh', *opts, 'laptop.local', f'{vr.REMOTE_TOOL_PATH_PRELUDE} uv --version'],
         ]
 
     @pytest.mark.asyncio
     async def test_one_open_serves_every_probe_of_an_adapter(self):
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         for argv in (['uv', '--version'], ['npx', 'pyright', '--version'], ['rustc', '--version']):
             await adapter(argv)
 
         remote_cmds = [argv[-1] for argv in calls]
-        assert remote_cmds.count('true') == 1
-        assert remote_cmds[0] == 'true'
+        assert remote_cmds.count(_ENV_PROBE_OPEN) == 1
+        assert remote_cmds[0] == _ENV_PROBE_OPEN
         assert len(remote_cmds) == 4
 
     @pytest.mark.timing(reason='the per-call ssh probe budget is the behaviour under test; the blocking stall is deliberate')
@@ -8923,14 +8930,14 @@ class TestRemoteRunnerEnvProbeRun:
         monkeypatch.setattr(vr, '_SSH_PROBE_TIMEOUT_SECS', 1.0)
 
         async def slow_ssh(argv, *, cwd=None):
-            if argv[-1] == 'true':
+            if argv[-1] == _ENV_PROBE_OPEN:
                 time.sleep(0.5)
                 await asyncio.sleep(0.6)
                 return (0, '', '')
             await asyncio.sleep(0.6)
             return (0, 'uv 0.11.6\n', '')
 
-        adapter = await self._runner_over(slow_ssh).env_probe_run()
+        adapter = (await self._runner_over(slow_ssh).env_probe_run()).run
 
         assert await adapter(['uv', '--version']) == (0, 'uv 0.11.6\n', '')
 
@@ -8944,7 +8951,7 @@ class TestRemoteRunnerEnvProbeRun:
             await runner.env_probe_run()
 
         assert 'laptop.local' in str(excinfo.value)
-        assert calls == [['ssh', *self._probe_opts(), 'laptop.local', 'true']]
+        assert calls == [['ssh', *self._probe_opts(), 'laptop.local', _ENV_PROBE_OPEN]]
 
     @pytest.mark.parametrize(
         'open_reply',
@@ -8972,7 +8979,7 @@ class TestRemoteRunnerEnvProbeRun:
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         await adapter(['sh', '-c', 'echo a b'])
 
         remote_cmd = calls[-1][-1]
@@ -8984,7 +8991,7 @@ class TestRemoteRunnerEnvProbeRun:
     async def test_returns_run_result_tuple_unchanged(self):
         """(rc, stdout, stderr) passes through — satisfies capture's run contract."""
         runner, _ = self._make_runner(responses=[(0, 'uv 0.10.6\n', 'warn')])
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         assert await adapter(['uv', '--version']) == (0, 'uv 0.10.6\n', 'warn')
 
     @pytest.mark.asyncio
@@ -8993,7 +9000,7 @@ class TestRemoteRunnerEnvProbeRun:
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         await adapter(['sh', '-c', 'echo a b'])
 
         assert calls[-1][-1] == f"{REMOTE_TOOL_PATH_PRELUDE} sh -c 'echo a b'"
@@ -9010,7 +9017,7 @@ class TestRemoteRunnerEnvProbeRun:
             (0, '1.1.377\n', ''),                    # pyright probe
             (0, 'uv 0.10.6\n', ''),                  # uv probe
         ])
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         fp = await capture_env_fingerprint(adapter, extra_probe_specs=[
             ('pyright', ['npx', 'pyright', '--version']),
             ('uv', ['uv', '--version']),
@@ -9023,13 +9030,82 @@ class TestRemoteRunnerEnvProbeRun:
         assert calls[-1][-1] == f'{REMOTE_TOOL_PATH_PRELUDE} uv --version'
 
     @pytest.mark.asyncio
+    async def test_the_seam_carries_the_home_the_open_printed(self):
+        """The open is ONE ssh whose unquoted command expands $HOME remotely."""
+        from orchestrator.env_probe_seam import EnvProbeSeam
+
+        async def open_prints_home():
+            return (0, '/home/verify\n', '')
+
+        runner, calls = self._make_runner(open_reply=open_prints_home)
+        seam = await runner.env_probe_run()
+
+        assert isinstance(seam, EnvProbeSeam)
+        assert seam.home == '/home/verify'
+        assert calls == [['ssh', *self._probe_opts(), 'laptop.local', _ENV_PROBE_OPEN]]
+
+    @pytest.mark.parametrize('printed', ['', '\n', 'verify', '/', '/\n'])
+    @pytest.mark.asyncio
+    async def test_a_degenerate_home_reply_gives_no_home(self, printed):
+        async def open_prints(printed=printed):
+            return (0, printed, '')
+
+        runner, _ = self._make_runner(open_reply=open_prints)
+        assert (await runner.env_probe_run()).home is None
+
+    @pytest.mark.asyncio
+    async def test_the_local_project_root_is_sent_re_rooted(self):
+        """A whole argv element naming the local root reaches the remote checkout;
+        script text that merely mentions the root is sent untouched."""
+        from orchestrator.env_probe_seam import ProjectRoots
+        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+
+        script = 'cd /home/leo/src/scp && uv python find --directory "$1"'
+        runner, calls = self._make_runner(
+            project_roots=ProjectRoots('/home/leo/src/scp', '/home/verify/src/scp'),
+        )
+        seam = await runner.env_probe_run()
+        await seam.run(['sh', '-c', script, 'sh', '/home/leo/src/scp'])
+
+        words = shlex.split(calls[-1][-1].removeprefix(f'{REMOTE_TOOL_PATH_PRELUDE} '))
+        assert words == ['sh', '-c', script, 'sh', '/home/verify/src/scp']
+
+    @pytest.mark.asyncio
+    async def test_without_project_roots_the_argv_is_sent_verbatim(self):
+        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+
+        runner, calls = self._make_runner()
+        seam = await runner.env_probe_run()
+        await seam.run(['sh', '-c', 'x', 'sh', '/home/leo/src/scp'])
+
+        words = shlex.split(calls[-1][-1].removeprefix(f'{REMOTE_TOOL_PATH_PRELUDE} '))
+        assert words == ['sh', '-c', 'x', 'sh', '/home/leo/src/scp']
+
+    @pytest.mark.asyncio
+    async def test_rebasing_changes_only_what_is_sent(self):
+        """The reply tuple comes back raw: home rewriting is capture's job."""
+        from orchestrator.env_probe_seam import ProjectRoots
+
+        async def open_prints_home():
+            return (0, '/home/verify', '')
+
+        reply = (0, '/home/verify/.local/bin/python3 3.11.15\n', 'warn')
+        runner, _ = self._make_runner(
+            responses=[reply],
+            open_reply=open_prints_home,
+            project_roots=ProjectRoots('/home/leo/src/scp', '/home/verify/src/scp'),
+        )
+        seam = await runner.env_probe_run()
+        assert await seam.run(['uv', 'python', 'find', '/home/leo/src/scp']) == reply
+
+    @pytest.mark.asyncio
     async def test_check_env_opens_one_master_then_one_ssh_per_declared_probe(self):
         """Through DriftDetector.check_env and a REAL RemoteRunner: the remote
         side costs one handshake, not one per probe."""
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE, DriftDetector, DriftVerdict
 
         ssh_run = _make_ssh_seam({
-            'true': (0, '', ''),
+            _ENV_PROBE_OPEN: (0, '', ''),
             'npx pyright --version': (0, 'pyright 1.1.377\n', ''),
             'uv --version': (0, 'uv 0.11.6\n', ''),
         })
@@ -9040,7 +9116,7 @@ class TestRemoteRunnerEnvProbeRun:
 
         assert result.verdict == DriftVerdict.AGREE
         assert [argv[-1] for argv in ssh_run.issued] == [
-            'true',
+            _ENV_PROBE_OPEN,
             *(f'{REMOTE_TOOL_PATH_PRELUDE} {" ".join(argv)}' for _, argv in _ENV_PROBE_SPECS),
         ]
         prefix = ['ssh', *self._probe_opts()]
@@ -9070,8 +9146,8 @@ async def test_env_probe_master_against_a_real_sshd():
     )
     _, check_stderr = await check.communicate()
     assert check.returncode == 0, check_stderr
-    assert (await probe(['uname', '-s']))[0] == 0
-    assert (await probe(['df-env-probe-absent-tool', '--version']))[0] == 127
+    assert (await probe.run(['uname', '-s']))[0] == 0
+    assert (await probe.run(['df-env-probe-absent-tool', '--version']))[0] == 127
 
 
 # ---------------------------------------------------------------------------
