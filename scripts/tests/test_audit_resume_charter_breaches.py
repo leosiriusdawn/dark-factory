@@ -997,7 +997,18 @@ class TestValidateReportTailWalk:
         assert _violations_naming(arc.validate_report(report, _small_population()), 'tail_walk')
 
 
-# ─── main() ─────────────────────────────────────────────────────────────────
+AUDIT_DIR = Path(__file__).resolve().parents[2] / 'docs' / 'resume-charter-breach-audit-2026-12'
+
+
+def test_the_committed_damage_audit_report_is_complete_against_the_frozen_roster() -> None:
+    """The task 14164 audit report dispositions every approved roster id, validly."""
+    report = json.loads((AUDIT_DIR / 'report.json').read_text(encoding='utf-8'))
+    population = json.loads((AUDIT_DIR / 'population.json').read_text(encoding='utf-8'))
+    violations = arc.validate_report(report, population)
+    assert violations == [], '\n'.join(violations)
+
+
+# ─── main()─────────────────────────────────────────────────────────────────
 
 WINDOW_ARGS = ['--since', '2026-07-27', '--until', '2026-08-10']
 
