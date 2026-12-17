@@ -15,6 +15,10 @@ and every verdict it returns is ``NOT_ACCOUNT``.
 Each test opens ``gate.invoke_slot(...)`` and calls ``slot.observe(result)``
 once.  Cost events are awaited through ``UsageGate.flush_events`` before they
 are read off the mock cost store.
+
+Account phases are set up with ``gate._transition`` and read off
+``gate._accounts``: the gate has no public seam for either yet.  They move
+onto the UsageGate public test seam when ι (task 9857) lands.
 """
 
 from __future__ import annotations

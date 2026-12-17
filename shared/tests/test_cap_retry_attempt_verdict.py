@@ -205,6 +205,14 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
 
 
 # ── B6: one classification per attempt, by the slot ─────────────────────────
+#
+# B6 and B6b count classify_invocation calls by spying on the two module
+# bindings, shared.usage_gate.classify_invocation (the slot's observe) and
+# shared.cli_invoke.classify_invocation (the ungated executor). That pins
+# where each module imports the classifier from, deliberately: "classified
+# once, and by whom" has no observable effect a row, verdict or gate event
+# would show. Moving either import breaks these tests, and that is the
+# signal to move the spy too.
 
 
 def _cap_rejected_success(costs: tuple[float, float, float] = (0.0, 0.0, 1.25)) -> scripted_invoke:

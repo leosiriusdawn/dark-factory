@@ -2534,21 +2534,13 @@ class TestInvokeClaudeAgentForwardsProgressExtensionParams:
 
 @pytest.mark.asyncio
 class TestInvokeWithCapRetryOutcomeRouting:
-    """Pin invoke_with_cap_retry's auth/wedge/heuristic routing to a single
-    classify_invocation call (task beta consumer-rewire, reify-3604 at the
-    cli layer).
+    """Pin invoke_with_cap_retry's caller-visible routing of a local CLI
+    error, an unresolvable resume, an auth failure and a zero-output wedge
+    (task beta consumer-rewire, reify-3604 at the cli layer).
 
-    Each test asserts both (1) the caller-visible routing behaviour is
-    unchanged, and (2) the routing decision is actually driven by
-    ``classify_invocation`` via a ``wraps=`` spy on
-    ``shared.testing.classify_invocation``, the binding the gate double's
-    ``observe`` reads: since S20 η the slot classifies each attempt once and
-    the loop never does. Assertion (2) was RED
-    today — invoke_with_cap_retry does not call classify_invocation at all
-    yet (auth/wedge/heuristic routing reads AgentResult fields directly, and
-    the cap path delegates to ``slot.detect_cap_hit`` on a *mocked* gate here,
-    which never touches the real classifier) — and turns GREEN once the
-    consumer-rewire lands.
+    That routing is derived from one ``classify_invocation`` per attempt;
+    test_cap_retry_attempt_verdict.py (B6) pins that single classification on
+    a real gate, so these tests assert routing only.
     """
 
     async def test_reify_3604_cli_local_error_not_treated_as_cap(self):
@@ -2567,8 +2559,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   return_value=result) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.testing.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
 
@@ -2577,10 +2567,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         mock_sleep.assert_not_awaited()
         assert got is result
         assert got.success is False
-        assert spy_classify.called, (
-            "the slot's observe must classify the result via "
-            'classify_invocation so CliLocalError precedence applies'
-        )
 
     async def test_unresolvable_resume_session_not_treated_as_cap(self):
         """An unresolvable ``--resume`` must not mark a HEALTHY account CAPPED.
@@ -2589,12 +2575,11 @@ class TestInvokeWithCapRetryOutcomeRouting:
         escape of 2026-07-29): a zero-cost, <=1-turn, sub-5s failure the CLI
         produced entirely LOCALLY — it resolves the session id against the
         on-disk transcript store and exits before contacting the API, so a usage
-        cap can never be the cause.  Without a positive non-cap attribution the
-        heuristic net takes its ``else`` branch and reports a SYNTHETIC cap hit,
-        churning the account pool through compounding cooldowns for an error the
-        API never saw.
+        cap can never be the cause.  Before S20 η the zero-cost heuristic net
+        reported such a failure as a SYNTHETIC cap hit, churning the account pool
+        through compounding cooldowns for an error the API never saw.
 
-        A genuine rejection exits in about 1s, inside the net's 5000 ms window
+        A genuine rejection exits in about 1s, inside the old net's 5000 ms window
         (re-measured on CLI 2.1.314, task 5579).  The stderr string and its
         placement were first measured against Claude Code CLI 2.1.236 on
         2026-08-19.
@@ -2638,8 +2623,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[auth_failed, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-            patch('shared.testing.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
 
@@ -2647,10 +2630,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         assert mock_invoke.await_count == 2
         gate._handle_auth_failure.assert_called_once()
         mock_sleep.assert_not_awaited()
-        assert spy_classify.called, (
-            "the slot's observe must classify the result via "
-            'classify_invocation so AuthFailed is derived from it'
-        )
 
     async def test_zero_output_wedge_on_resume_clears_session(self):
         """A zero-output timed-out result on a caller-initiated resume clears
@@ -2668,8 +2647,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
                   side_effect=[wedge, ok]) as mock_invoke,
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-            patch('shared.testing.classify_invocation',
-                  wraps=classify_invocation) as spy_classify,
         ):
             got = await invoke_with_cap_retry(
                 gate, 'lbl', prompt='real-prompt', resume_session_id='wedged-Y',
@@ -2680,10 +2657,6 @@ class TestInvokeWithCapRetryOutcomeRouting:
         second = mock_invoke.call_args_list[1]
         assert second.kwargs.get('resume_session_id') is None
         assert second.kwargs.get('prompt') == 'real-prompt'
-        assert spy_classify.called, (
-            "the slot's observe must classify the result via "
-            'classify_invocation so ZeroOutputWedge is derived from it'
-        )
 
 
 # ── run_cli_subprocess process-group fix ────────────────────────────────────────
