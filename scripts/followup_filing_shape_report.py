@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""The follow-up filing shape observation report, per project (task 8421).
+
+plans/follow-up-filing-shape-prd.md §6 row θ and §3 decision 17: fourteen days
+after the integration gate ι, report what the follow-up filing shape's
+producers (α..η) wrote, and mark every series whose producer has never written
+as such, a state distinct from a measured zero. This script is the INV-13 proof
+that each producer wrote in production.
+
+Usage, with the checkout's own interpreter (``.venv/bin/python``) or
+``uv run --project shared python scripts/followup_filing_shape_report.py``::
+
+    followup_filing_shape_report.py [--project-root DIR ...]
+                                    [--since ISO --until ISO | --days N [--until ISO]]
+                                    [--combine-audit PATH] [--json]
+
+Every store is opened READ-ONLY: tasks.db through
+shared.tasks_db_readonly.connect_ro, runs.db through
+shared.runs_read.query.read_runs_db, and the combine audit as a plain read.
+Nothing is ever created at a store's path.
+
+DEFINITIONS
+
+- WINDOW: [since, until), timezone-aware ISO 8601 ('Z' accepted). The default
+  is the 14 days ending now; ``--days N`` sets the length ending at --until.
+- PROJECT: one ``--project-root``; default the roots DASHBOARD_KNOWN_PROJECT_ROOTS
+  lists, else the main checkout. Its project id is
+  shared.project_id.project_id_for_root(root), which is also the ``project_id``
+  its combine-audit rows carry.
+- STORES: ``<root>/.taskmaster/tasks/tasks.db`` (tasks and dependency edges,
+  tag master), ``<root>/data/orchestrator/runs.db`` (events), and the one
+  combine audit fused-memory's TaskInterceptor appends for every project
+  (fused-memory/src/fused_memory/middleware/task_interceptor.py::_combine_audit_path),
+  default ``<main checkout>/data/combine_audit.jsonl``.
+- PRODUCER CENSUS: each producer's ALL-TIME record count in the project's
+  stores. A series whose producer counts 0 reads "producer has not written";
+  one whose producer wrote but not inside the window reads a measured zero.
+  An absent runs.db or combine audit counts 0 (no producer has written it).
+  - α declared_scope_stamps: tasks carrying metadata.declared_scope.
+  - β followup_items: tasks carrying metadata.followup_items.
+  - γ combine_item_fields: this project's combine-audit rows carrying items_before.
+  - δ batch_internal_folds: this project's combine-audit rows with batch_internal true.
+  - ε followup_hold_records: tasks carrying metadata.followup_holder (the holder
+    marker) or metadata.followup_hold (a hold record).
+  - ζ followup_hold_promotions: metadata.followup_hold records carrying promoted.
+  - η declared_scope_outcome_events: runs.db declared_scope_outcome events.
+  - merge_finalized_events: runs.db merge_finalized events, the orchestrator
+    merge lane's record of a landing (no PRD leaf; it gates the landings series).
+  The fused-memory hold events (followup_held, followup_promoted,
+  followup_hold_backfilled) live in the reconciliation event buffer, which
+  deletes drained rows after about an hour, so the hold series prove their
+  producer by the durable tasks.db records instead.
+- UNDECODABLE: a task whose metadata is not a JSON object is counted, never
+  read; a combine-audit line that is not a JSON object with an ISO ``ts`` is
+  counted (file-wide, since no project can be read from it), never fatal.
+
+EXIT CODES: 0 when the report printed; 2 on a usage error, no resolvable
+project root, an absent or unreadable tasks.db, or an unreadable runs.db or
+combine audit, naming the path on stderr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+
+import _checkout as _checkout
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
+from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HOLDER_METADATA_KEY
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
+from shared.project_id import project_id_for_root
+from shared.project_layout import (
+    CheckoutRootError,
+    default_project_root,
+    known_project_roots,
+    runs_db,
+    tasks_db,
+)
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.query import Absent, Read, Unreadable, read_runs_db
+from shared.task_metadata_wire import coerce_task_metadata
+from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+
+_PROG = 'followup_filing_shape_report'
+_DEFAULT_DAYS = 14.0
+_EVENT_TYPES = (
+    EventType.merge_finalized,
+    EventType.verify_admission_plan,
+    EventType.merge_verify,
+    EventType.declared_scope_outcome,
+)
+
+
+class StoreUnreadable(Exception):
+    """A store could not be read; the message names its path."""
+
+
+# --- the record model ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Window:
+    since: datetime
+    until: datetime
+
+    def holds(self, at: datetime | None) -> bool:
+        return at is not None and self.since <= at < self.until
+
+
+@dataclass(frozen=True)
+class TaskRecord:
+    task_id: str
+    status: str
+    priority: str | None
+    created_at: datetime | None
+    metadata: Mapping[str, object] | None
+    """None when the stored metadata is not a JSON object (undecodable)."""
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    at: datetime
+    data: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class CombineAudit:
+    rows: tuple[AuditRow, ...]
+    undecodable: int
+
+
+@dataclass(frozen=True)
+class Project:
+    project_id: str
+    root: Path
+    tasks: Mapping[str, TaskRecord]
+    edges: tuple[tuple[str, str], ...]
+    """(task_id, depends_on) dependency edges."""
+    events: Mapping[EventType, tuple[EventRow, ...]]
+    audit: tuple[AuditRow, ...]
+    """This project's combine-audit rows."""
+    audit_undecodable: int
+    """Undecodable combine-audit lines, file-wide."""
+
+    def metadata_of(self, key: str) -> list[tuple[TaskRecord, object]]:
+        """(task, value) for every decodable task carrying metadata *key*."""
+        return [
+            (task, task.metadata[key])
+            for task in self.tasks.values()
+            if task.metadata is not None and key in task.metadata
+        ]
+
+    @property
+    def undecodable_metadata(self) -> int:
+        return sum(1 for task in self.tasks.values() if task.metadata is None)
+
+
+# --- readers -------------------------------------------------------------------
+
+
+def _parse_time(value: object) -> datetime | None:
+    """An aware datetime from ISO text, naive read as UTC; None when absent or unparseable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def read_tasks(path: Path) -> tuple[dict[str, TaskRecord], tuple[tuple[str, str], ...]]:
+    """The task store's tasks (tag master) and dependency edges."""
+    try:
+        conn = connect_ro(path)
+    except (TaskDbUnreadable, sqlite3.Error, OSError) as exc:
+        raise StoreUnreadable(f'cannot read the task store {path}: {exc}') from exc
+    try:
+        tasks = {
+            str(task_id): TaskRecord(
+                task_id=str(task_id),
+                status=str(status),
+                priority=priority,
+                created_at=_parse_time(created_at),
+                metadata=coerce_task_metadata(metadata),
+            )
+            for task_id, status, priority, metadata, created_at in conn.execute(
+                "SELECT id, status, priority, metadata, created_at FROM tasks WHERE tag = 'master'"
+            )
+        }
+        edges = tuple(
+            (str(task_id), str(depends_on))
+            for task_id, depends_on in conn.execute(
+                "SELECT task_id, depends_on FROM dependencies WHERE tag = 'master' ORDER BY task_id, depends_on"
+            )
+        )
+    except sqlite3.Error as exc:
+        raise StoreUnreadable(f'cannot read the task store {path}: {exc}') from exc
+    finally:
+        conn.close()
+    return tasks, edges
+
+
+def read_events(path: Path) -> dict[EventType, tuple[EventRow, ...]]:
+    """The report's event types from runs.db, by type; all empty when runs.db is absent."""
+    try:
+        result = read_runs_db(path, events_of_types(_EVENT_TYPES))
+    except ValueError as exc:
+        raise StoreUnreadable(f'cannot decode the event store {path}: {exc}') from exc
+    match result:
+        case Read(value=rows):
+            pass
+        case Absent():
+            rows = []
+        case Unreadable(reason=reason):
+            raise StoreUnreadable(f'cannot read the event store {path}: {reason}')
+    by_type: dict[EventType, list[EventRow]] = {event_type: [] for event_type in _EVENT_TYPES}
+    for row in rows:
+        if isinstance(row.event_type, EventType) and row.event_type in by_type:
+            by_type[row.event_type].append(row)
+    return {event_type: tuple(found) for event_type, found in by_type.items()}
+
+
+@dataclass(frozen=True)
+class _AuditLine:
+    project_id: object
+    row: AuditRow
+
+
+def read_combine_audit(path: Path) -> tuple[list[_AuditLine], int]:
+    """Every decodable combine-audit line, and the count of undecodable ones; ([], 0) when absent."""
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except FileNotFoundError:
+        return [], 0
+    except OSError as exc:
+        raise StoreUnreadable(f'cannot read the combine audit {path}: {exc}') from exc
+    lines: list[_AuditLine] = []
+    undecodable = 0
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        at = _parse_time(data.get('ts')) if isinstance(data, dict) else None
+        if not isinstance(data, dict) or at is None:
+            undecodable += 1
+            continue
+        lines.append(_AuditLine(project_id=data.get('project_id'), row=AuditRow(at=at, data=data)))
+    return lines, undecodable
+
+
+def load_project(root: Path, project_id: str, audit: tuple[Sequence[_AuditLine], int]) -> Project:
+    tasks, edges = read_tasks(tasks_db(root))
+    lines, undecodable = audit
+    return Project(
+        project_id=project_id,
+        root=root,
+        tasks=tasks,
+        edges=edges,
+        events=read_events(runs_db(root)),
+        audit=tuple(line.row for line in lines if line.project_id == project_id),
+        audit_undecodable=undecodable,
+    )
+
+
+# --- the producer census ---------------------------------------------------------
+
+
+class Producer(StrEnum):
+    DECLARED_SCOPE_STAMPS = 'declared_scope_stamps'
+    FOLLOWUP_ITEMS = 'followup_items'
+    COMBINE_ITEM_FIELDS = 'combine_item_fields'
+    BATCH_INTERNAL_FOLDS = 'batch_internal_folds'
+    FOLLOWUP_HOLD_RECORDS = 'followup_hold_records'
+    FOLLOWUP_HOLD_PROMOTIONS = 'followup_hold_promotions'
+    DECLARED_SCOPE_OUTCOME_EVENTS = 'declared_scope_outcome_events'
+    MERGE_FINALIZED_EVENTS = 'merge_finalized_events'
+
+
+@dataclass(frozen=True)
+class ProducerSpec:
+    leaf: str
+    writes: str
+    count: Callable[[Project], int]
+
+
+def _promotions(project: Project) -> int:
+    return sum(
+        1 for _task, hold in project.metadata_of(FOLLOWUP_HOLD_METADATA_KEY)
+        if isinstance(hold, dict) and hold.get('promoted') is not None
+    )
+
+
+PRODUCERS: Mapping[Producer, ProducerSpec] = {
+    Producer.DECLARED_SCOPE_STAMPS: ProducerSpec(
+        'α', 'tasks.db metadata.declared_scope stamps',
+        lambda project: len(project.metadata_of(DECLARED_SCOPE_METADATA_KEY)),
+    ),
+    Producer.FOLLOWUP_ITEMS: ProducerSpec(
+        'β', 'tasks.db metadata.followup_items lists',
+        lambda project: len(project.metadata_of(FOLLOWUP_ITEMS_METADATA_KEY)),
+    ),
+    Producer.COMBINE_ITEM_FIELDS: ProducerSpec(
+        'γ', 'combine-audit rows carrying items_before',
+        lambda project: sum(1 for row in project.audit if 'items_before' in row.data),
+    ),
+    Producer.BATCH_INTERNAL_FOLDS: ProducerSpec(
+        'δ', 'combine-audit rows with batch_internal true',
+        lambda project: sum(1 for row in project.audit if row.data.get('batch_internal') is True),
+    ),
+    Producer.FOLLOWUP_HOLD_RECORDS: ProducerSpec(
+        'ε', 'tasks.db metadata.followup_holder markers and metadata.followup_hold records',
+        lambda project: len({
+            task.task_id
+            for key in (FOLLOWUP_HOLDER_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY)
+            for task, _value in project.metadata_of(key)
+        }),
+    ),
+    Producer.FOLLOWUP_HOLD_PROMOTIONS: ProducerSpec(
+        'ζ', 'tasks.db metadata.followup_hold.promoted records', _promotions,
+    ),
+    Producer.DECLARED_SCOPE_OUTCOME_EVENTS: ProducerSpec(
+        'η', 'runs.db declared_scope_outcome events',
+        lambda project: len(project.events[EventType.declared_scope_outcome]),
+    ),
+    Producer.MERGE_FINALIZED_EVENTS: ProducerSpec(
+        'merge lane', 'runs.db merge_finalized events',
+        lambda project: len(project.events[EventType.merge_finalized]),
+    ),
+}
+
+
+def producer_census(project: Project) -> dict[Producer, int]:
+    """Each producer's all-time record count in *project*'s stores."""
+    return {producer: spec.count(project) for producer, spec in PRODUCERS.items()}
+
+
+# --- series ----------------------------------------------------------------------
+
+
+class SeriesState(StrEnum):
+    MEASURED = 'measured'
+    PRODUCER_NOT_WRITTEN = 'producer_not_written'
+
+
+@dataclass(frozen=True)
+class Placeholder:
+    """A series whose figures are not wired yet."""
+
+    def markdown(self) -> list[str]:
+        return ['(figures not yet measured)']
+
+
+Figures = Placeholder
+
+
+@dataclass(frozen=True)
+class SeriesSpec:
+    title: str
+    producer: Producer
+    measure: Callable[[Project, Window], Figures]
+
+
+@dataclass(frozen=True)
+class Series:
+    title: str
+    producer: Producer
+    producer_records: int
+    figures: Figures | None
+    """None exactly when the producer has not written."""
+
+    @property
+    def state(self) -> SeriesState:
+        return SeriesState.MEASURED if self.figures is not None else SeriesState.PRODUCER_NOT_WRITTEN
+
+
+def _placeholder(_project: Project, _window: Window) -> Figures:
+    return Placeholder()
+
+
+SERIES: Mapping[str, SeriesSpec] = {
+    'bundles': SeriesSpec('Bundles filed', Producer.FOLLOWUP_ITEMS, _placeholder),
+    'landings': SeriesSpec('Landings and verifies', Producer.MERGE_FINALIZED_EVENTS, _placeholder),
+    'held': SeriesSpec('Held population', Producer.FOLLOWUP_HOLD_RECORDS, _placeholder),
+    'promotions': SeriesSpec('Promotions by cause', Producer.FOLLOWUP_HOLD_PROMOTIONS, _placeholder),
+    'confusion': SeriesSpec(
+        'Declared-scope confusion table', Producer.DECLARED_SCOPE_OUTCOME_EVENTS, _placeholder,
+    ),
+    'combines': SeriesSpec('Curator combines', Producer.COMBINE_ITEM_FIELDS, _placeholder),
+    'batch_folds': SeriesSpec('Within-batch folds', Producer.BATCH_INTERNAL_FOLDS, _placeholder),
+}
+
+
+@dataclass(frozen=True)
+class ProjectReport:
+    project_id: str
+    root: Path
+    census: Mapping[Producer, int]
+    undecodable_metadata: int
+    series: Mapping[str, Series]
+
+
+def project_report(project: Project, window: Window) -> ProjectReport:
+    census = producer_census(project)
+    series = {
+        name: Series(
+            title=spec.title,
+            producer=spec.producer,
+            producer_records=census[spec.producer],
+            figures=spec.measure(project, window) if census[spec.producer] > 0 else None,
+        )
+        for name, spec in SERIES.items()
+    }
+    return ProjectReport(
+        project_id=project.project_id,
+        root=project.root,
+        census=census,
+        undecodable_metadata=project.undecodable_metadata,
+        series=series,
+    )
+
+
+# --- rendering -------------------------------------------------------------------
+
+
+def _not_written(series: Series) -> list[str]:
+    spec = PRODUCERS[series.producer]
+    return [
+        f'**producer has not written**: no {spec.writes} exist in this project\'s stores, '
+        'so this series is not a measured zero.'
+    ]
+
+
+def render_text(window: Window, reports: Sequence[ProjectReport]) -> str:
+    lines = [
+        '# Follow-up filing shape report',
+        '',
+        f'Window: `{window.since.isoformat()}` to `{window.until.isoformat()}` (since inclusive, until exclusive).',
+        '',
+    ]
+    for report in reports:
+        lines += [
+            f'## {report.project_id}',
+            '',
+            f'Root: `{report.root}`',
+            '',
+            '### Producer census',
+            '',
+            '| producer | leaf | writes | records (all time) |',
+            '|---|---|---|---|',
+        ]
+        lines += [
+            f'| {producer.value} | {PRODUCERS[producer].leaf} | {PRODUCERS[producer].writes} | {count} |'
+            for producer, count in report.census.items()
+        ]
+        lines += ['', f'Tasks with undecodable metadata: {report.undecodable_metadata}', '']
+        for series in report.series.values():
+            lines += [
+                f'### {series.title}',
+                '',
+                f'Producer: {series.producer.value} ({PRODUCERS[series.producer].leaf}), '
+                f'{series.producer_records} records all time.',
+                '',
+                *(series.figures.markdown() if series.figures is not None else _not_written(series)),
+                '',
+            ]
+    return '\n'.join(lines) + '\n'
+
+
+def _series_json(series: Series) -> dict[str, object]:
+    return {
+        'title': series.title,
+        'producer': series.producer.value,
+        'state': series.state.value,
+        'producer_records': series.producer_records,
+        'figures': asdict(series.figures) if series.figures is not None else None,
+    }
+
+
+def render_json(window: Window, reports: Sequence[ProjectReport]) -> str:
+    payload = {
+        'since': window.since.isoformat(),
+        'until': window.until.isoformat(),
+        'projects': {
+            report.project_id: {
+                'root': str(report.root),
+                'producers': {
+                    producer.value: {
+                        'leaf': PRODUCERS[producer].leaf,
+                        'writes': PRODUCERS[producer].writes,
+                        'producer_records': count,
+                    }
+                    for producer, count in report.census.items()
+                },
+                'undecodable_metadata': report.undecodable_metadata,
+                'series': {name: _series_json(series) for name, series in report.series.items()},
+            }
+            for report in reports
+        },
+    }
+    return json.dumps(payload, indent=2) + '\n'
+
+
+# --- CLI -------------------------------------------------------------------------
+
+
+def _aware_iso(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'not an ISO 8601 timestamp: {value!r}') from exc
+    if parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError(f'must carry a UTC offset (timezone-aware): {value!r}')
+    return parsed
+
+
+def _parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog=_PROG, description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument(
+        '--project-root', type=Path, action='append', default=None,
+        help='a project root (repeatable; default DASHBOARD_KNOWN_PROJECT_ROOTS, else the main checkout)',
+    )
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument('--since', type=_aware_iso, help='window start, timezone-aware ISO 8601')
+    window.add_argument(
+        '--days', type=float, default=_DEFAULT_DAYS, help='window length ending at --until (default 14)',
+    )
+    parser.add_argument('--until', type=_aware_iso, help='window end, timezone-aware ISO 8601 (default now)')
+    parser.add_argument(
+        '--combine-audit', type=Path, default=None,
+        help='the combine-audit JSONL (default <main checkout>/data/combine_audit.jsonl)',
+    )
+    parser.add_argument('--json', action='store_true', help='print the report as JSON')
+    return parser.parse_args(argv)
+
+
+def _fail(message: str) -> int:
+    print(f'{_PROG}: {message}', file=sys.stderr)
+    return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_arguments(argv)
+    until: datetime = args.until or datetime.now(UTC)
+    since: datetime = args.since or until - timedelta(days=args.days)
+    if since >= until:
+        return _fail(f'the window is empty: --since {since.isoformat()} is not before --until {until.isoformat()}')
+    try:
+        roots = list(args.project_root or known_project_roots() or [default_project_root()])
+        audit_path = args.combine_audit or default_project_root() / 'data' / 'combine_audit.jsonl'
+        project_ids = [project_id_for_root(root) for root in roots]
+    except (CheckoutRootError, ValueError) as exc:
+        return _fail(f'no project root resolves: {exc}')
+    try:
+        audit = read_combine_audit(audit_path)
+        projects = [load_project(root, project_id, audit) for root, project_id in zip(roots, project_ids, strict=True)]
+    except StoreUnreadable as exc:
+        return _fail(str(exc))
+    window = Window(since=since, until=until)
+    reports = [project_report(project, window) for project in projects]
+    sys.stdout.write(render_json(window, reports) if args.json else render_text(window, reports))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
