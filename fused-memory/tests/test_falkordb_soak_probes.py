@@ -56,18 +56,24 @@ class ProbeGraph:
     """Answers the catalog, fulltext and token-evidence reads; records every read and refuses every write."""
 
     def __init__(self, rows: list, *, hits: Mapping[tuple[str, str], int] | None = None,
-                 evidence: Mapping[tuple[str, str], int] | None = None) -> None:
+                 evidence: Mapping[tuple[str, str], int] | None = None,
+                 refuse_evidence: Mapping[str, Exception] | None = None) -> None:
         self.rows = rows
         self.hits = dict(hits or {})
         self.evidence = dict(evidence or {})
+        self.refuse_evidence = dict(refuse_evidence or {})
         self.reads: list[tuple[str, dict]] = []
+        self.timeouts: list[tuple[str, int | None]] = []
         self.writes: list[str] = []
 
     async def ro_query(self, query: str, params: dict | None = None, timeout: int | None = None) -> FakeResult:
         params = dict(params or {})
         self.reads.append((query, params))
+        self.timeouts.append((query, timeout))
         if 'db.indexes' in query:
             return FakeResult(self.rows, LIVE_HEADER)
+        if 'CONTAINS' in query and params['padded'].strip() in self.refuse_evidence:
+            raise self.refuse_evidence[params['padded'].strip()]
         if 'db.idx.fulltext.queryNodes' in query:
             return FakeResult([[self.hits.get((params['label'], params['word']), 0)]])
         if 'CONTAINS' in query:
@@ -161,6 +167,29 @@ class TestStopwordApplication:
         query = evidence[0][0]
         assert "'the'" not in query and 'toLower' in query
         assert all(f'n.`{field}`' in query for field in ENTITY_FULLTEXT)
+
+    @pytest.mark.asyncio
+    async def test_every_count_read_is_bounded_by_the_count_timeout(self) -> None:
+        graph = ProbeGraph(catalog_rows({'Entity': ['a', 'the']}))
+
+        await _mod.read_stopword_application(graph)
+
+        counts = [timeout for query, timeout in graph.timeouts if 'db.indexes' not in query]
+        assert counts and set(counts) == {_mod.COUNT_READ_TIMEOUT_MS}
+
+    @pytest.mark.asyncio
+    async def test_a_refused_read_leaves_that_label_not_measured_with_the_reply(self) -> None:
+        graph = ProbeGraph(catalog_rows({'Entity': ['a', 'the'], 'Episodic': ['the']}),
+                           evidence={('Episodic', 'the'): 1},
+                           refuse_evidence={'the': ResponseError('Query timed out')})
+
+        states = await _mod.read_stopword_application(graph)
+
+        entity = _label(states, 'Entity')
+        assert entity.state is _mod.StopwordState.NOT_MEASURED
+        assert "'the'" in entity.reason and 'Query timed out' in entity.reason
+        assert [w.word for w in entity.words] == ['a']
+        assert _label(states, 'Episodic').state is _mod.StopwordState.NOT_MEASURED
 
     @pytest.mark.asyncio
     async def test_every_read_is_read_only(self) -> None:
@@ -264,9 +293,10 @@ class InListGraph(ProbeGraph):
 
     def __init__(self, *, stopwords: Mapping[str, list[str]] = APPLIED, refuse: str | None = None,
                  control: int | Exception = 0, in_list: int | Exception = 1,
-                 evidence: Mapping[tuple[str, str], int] | None = None) -> None:
+                 evidence: Mapping[tuple[str, str], int] | None = None, insert: Exception | None = None) -> None:
         super().__init__(catalog_rows(stopwords), evidence={('Entity', 'the'): 1} if evidence is None else evidence)
         self.refuse = refuse
+        self.insert = insert
         self.control = control
         self.in_list = in_list
         self.written: list[tuple[str, dict]] = []
@@ -276,6 +306,8 @@ class InListGraph(ProbeGraph):
         self.written.append((query, dict(params or {})))
         if query == self.refuse:
             raise ResponseError('Attribute uuid is already indexed')
+        if query == _mod.INLIST_INSERT and self.insert is not None:
+            raise self.insert
         return FakeResult([])
 
     async def ro_query(self, query: str, params: dict | None = None, timeout: int | None = None) -> FakeResult:
@@ -425,6 +457,28 @@ class TestInListFresh:
         assert graph.in_list_reads() == []
         assert graph.deleted
 
+    @pytest.mark.parametrize(('ping', 'deleted'), [(None, True), (RedisConnectionError('Connection refused'), False)])
+    def test_a_lost_connection_while_provisioning_is_recorded_and_deletes_only_on_an_answering_server(
+            self, tmp_path: Path, ping: Exception | None, deleted: bool) -> None:
+        graph = InListGraph(insert=RedisConnectionError('Connection closed by server.'))
+
+        rc, record = _in_list(tmp_path, InListClient(graph, ping=ping))
+
+        assert rc == 0
+        assert record['outcome'] == 'not measured'
+        assert 'RedisConnectionError' not in record['reason'] and 'Connection closed by server.' in record['reason']
+        assert graph.in_list_reads() == []
+        assert record['deleted'] is deleted and graph.deleted is deleted
+
+    def test_a_refused_insert_is_not_measured_and_the_graph_deleted(self, tmp_path: Path) -> None:
+        graph = InListGraph(insert=ResponseError('Out of memory'))
+
+        rc, record = _in_list(tmp_path, InListClient(graph))
+
+        assert rc == 0
+        assert record['outcome'] == 'not measured' and 'Out of memory' in record['reason']
+        assert record['deleted'] is True and graph.deleted
+
     def test_a_failed_control_is_not_measured_and_the_in_list_never_runs(self, tmp_path: Path) -> None:
         graph = InListGraph(control=ResponseError('Query timed out'))
 
@@ -443,6 +497,9 @@ class TestInListFresh:
     def test_the_outcomes_are_a_str_enum(self) -> None:
         assert {str(o) for o in _mod.InListOutcome} == {'answered', 'error reply', 'server lost', 'not measured'}
 
+    def test_the_modes_are_a_str_enum(self) -> None:
+        assert {str(m) for m in _mod.InListMode} == {'fresh', 'migrated'}
+
 
 class TestInListMigrated:
     def test_a_named_graph_gets_no_write_and_runs_control_then_in_list(self, tmp_path: Path) -> None:
@@ -457,6 +514,13 @@ class TestInListMigrated:
         assert [f"['{STOPWORDS[0]}'," in q for q in graph.in_list_reads()] == [False, True]
         assert (record['graph'], record['mode'], record['outcome']) == (GRAPH, 'migrated', 'error reply')
         assert record['deleted'] is None
+
+    def test_an_empty_graph_name_is_rejected_before_connecting_and_nothing_is_written(self, tmp_path: Path) -> None:
+        with pytest.raises(SystemExit) as exited:
+            _in_list(tmp_path, InListClient(InListGraph()), '--graph', '')
+
+        assert exited.value.code == 2
+        assert not (tmp_path / 'in-list.json').exists()
 
 
 class Found:
@@ -530,6 +594,17 @@ class TestSearchResults:
         assert record['search'][2] == {'uuid': 'edge-2', 'results': None,
                                        'error': {'type': 'ResponseError', 'message': 'Query timed out'}}
         assert len(record['search']) == 4
+
+    @pytest.mark.parametrize('error', [TypeError("search() got an unexpected keyword argument 'num_results'"),
+                                       LookupError('no sampled vector')])
+    def test_a_tool_defect_fails_the_command_rather_than_being_recorded(self, tmp_path: Path,
+                                                                        error: Exception) -> None:
+        backend = FakeSearchBackend({'fact number 1': error})
+
+        with pytest.raises(type(error)):
+            self._run(tmp_path, backend)
+
+        assert not (tmp_path / 'search.json').exists()
 
     def test_a_sample_of_another_graph_is_refused(self, tmp_path: Path) -> None:
         backend = FakeSearchBackend({})
@@ -738,6 +813,21 @@ class TestRelationshipReads:
         assert first['errors'] == [{'read': 'fact_embedding', 'type': 'ResponseError', 'message': 'Query timed out'}]
         assert (first['edge_present'], first['embedding_present']) == (True, None)
         assert [e['read'] for e in absent['errors']] == ['fact_embedding'] and absent['edge_present'] is False
+
+    def test_a_budget_timeout_is_recorded_on_its_uuid(self, tmp_path: Path) -> None:
+        raw = RawGraph({'edge-1': TimeoutError('falkordb soak_relationship_reads timed out after 300.0s')}, set())
+
+        _, record, _ = self._run(tmp_path, raw)
+
+        assert [e['type'] for e in record['edges'][1]['errors']] == ['TimeoutError']
+
+    def test_a_tool_defect_fails_the_command_rather_than_being_recorded(self, tmp_path: Path) -> None:
+        raw = RawGraph({'edge-0': AttributeError("'NoneType' object has no attribute 'decode'")}, set())
+
+        with pytest.raises(AttributeError):
+            self._run(tmp_path, raw)
+
+        assert not (tmp_path / 'reads.json').exists()
 
 
 def _reads_file(tmp_path: Path, name: str, edges: list[dict], **overrides: Any) -> str:

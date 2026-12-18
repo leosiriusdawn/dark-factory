@@ -25,7 +25,6 @@ from _falkordb_soak_fixtures import GRAPH, sampled_backend_module
 from _falkordb_soak_fixtures import sample as _sample
 from _falkordb_soak_fixtures import vector as _vector
 from _fm_helpers import load_script_module
-from falkordb.asyncio.graph import AsyncGraph
 from falkordb.execution_plan import ExecutionPlan
 from graphiti_core.edges import EntityEdge, EpisodicEdge
 from graphiti_core.nodes import EntityNode, EpisodicNode
@@ -473,39 +472,32 @@ class TestServerTime:
 
 
 class StubClient:
-    """All a falkordb Graph's constructor reads from its client."""
+    """A falkordb client whose every command answers a statistics-only GRAPH.QUERY reply, as the server sends it."""
 
-    async def execute_command(self, *args: Any) -> Any:
-        raise AssertionError('the stubbed _query must not reach the client')
-
-
-class StubResult:
     def __init__(self, run_time_ms: float) -> None:
-        self.run_time_ms = run_time_ms
+        self.stats = ['Cached execution: 0', f'Query internal execution time: {run_time_ms} milliseconds']
+        self.commands: list[tuple[Any, ...]] = []
+
+    async def execute_command(self, *args: Any) -> list[list[str]]:
+        self.commands.append(args)
+        return [list(self.stats)]
 
 
 class TestRecordingGraphServerTime:
     @pytest.mark.asyncio
-    async def test_the_query_results_run_time_is_noted_only_inside_a_call(
-            self, monkeypatch: pytest.MonkeyPatch) -> None:
-        issued: list[str] = []
-
-        async def parent_query(self: Any, q: str, params: Any = None, timeout: Any = None,
-                               read_only: bool = False) -> StubResult:
-            issued.append(q)
-            return StubResult(2.25)
-
-        monkeypatch.setattr(AsyncGraph, '_query', parent_query)
+    async def test_the_servers_reported_execution_time_is_noted_only_inside_a_call(self) -> None:
+        client = StubClient(2.25)
         meter, recorder = _mod.ServerTimeMeter(), _mod.CypherRecorder()
-        graph = _mod.RecordingGraph(StubClient(), GRAPH, recorder, meter)
+        graph = _mod.RecordingGraph(client, GRAPH, recorder, meter)
 
-        outside = await graph._query('RETURN 0')
+        outside = await graph.query('RETURN 0')
         with meter.call() as statements:
-            inside = await graph._query('RETURN 1', read_only=True)
-        await graph._query('RETURN 2')
+            inside = await graph.ro_query('RETURN 1')
+        await graph.query('RETURN 2')
 
         assert (outside.run_time_ms, inside.run_time_ms) == (2.25, 2.25)
-        assert issued == ['RETURN 0', 'RETURN 1', 'RETURN 2']
+        assert [(command[0], command[2]) for command in client.commands] == [
+            ('GRAPH.QUERY', 'RETURN 0'), ('GRAPH.RO_QUERY', 'RETURN 1'), ('GRAPH.QUERY', 'RETURN 2')]
         assert statements == [2.25]
 
 
@@ -641,8 +633,8 @@ class TestEndpointGuard:
 
     @pytest.mark.parametrize('port', ['6379', '6380'])
     @pytest.mark.parametrize('command', ['sample', 'run'])
-    def test_production_is_refused_before_connecting(self, command: str, port: str,
-                                                     commands: dict[str, list[str]], tmp_path: Path) -> None:
+    def test_production_and_shared_scratch_are_refused_before_connecting(
+            self, command: str, port: str, commands: dict[str, list[str]], tmp_path: Path) -> None:
         connected = []
         argv = commands[command]
 

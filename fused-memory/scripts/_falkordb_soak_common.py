@@ -1,9 +1,11 @@
 """What the fused-memory FalkorDB soak scripts share (tasks 12459 and 14521).
 
-falkordb_soak_census.py, falkordb_soak_shapes.py and falkordb_soak_workload.py
-each import this module and never one another: the refusal of production and
-of the shared scratch server that every entry point applies before it connects, the client it then connects with, the
-server's versions, and the operator listing of an EXPLAIN plan.
+falkordb_soak_census.py, falkordb_soak_shapes.py, falkordb_soak_workload.py and
+falkordb_soak_probes.py each import this module and never one another: the
+refusal of production and of the shared scratch server that every entry point
+applies before it connects, the client it then connects with, the timeout of a
+full-scan count read, the server's versions, and the operator listing of an
+EXPLAIN plan.
 
 A script imports this module beside itself::
 

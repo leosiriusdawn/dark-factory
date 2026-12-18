@@ -6,7 +6,9 @@ stopword list is applied. For each word of the label's catalog list it runs a
 fulltext query for the word alone, and an evidence read that counts the nodes
 whose indexed properties hold the word as a whole token. A hit on any word
 means the list is not applied. No hit while some node holds a word means it
-is applied. With no such node, or no list, the probe has measured nothing.
+is applied. With no such node, or no list, or a read the server refused or
+timed out (each read is bounded by COUNT_READ_TIMEOUT_MS), the probe has
+measured nothing for that label.
 
 ``in-list`` (K7, R8) runs the #3348 crash shape, ``MATCH (n:Entity) WHERE
 n.uuid IN [...] RETURN count(n)`` with a stopword first in the list, through
@@ -22,7 +24,9 @@ server.
 ``search-results`` (R1) records, for every item of the workload's sample, the
 uuids production's ``search`` (per sampled fact) and ``search_nodes`` (per
 sampled entity name) return, top SEARCH_RESULTS, through the sampled graphiti
-backend. ``overlap`` compares two such files, control and candidate, without
+backend. A server-side failure (an error reply, a dropped connection or a
+timeout) is recorded on its item; any other exception is a tool defect and
+fails the command. ``overlap`` compares two such files, control and candidate, without
 connecting: per item the intersection, union and Jaccard of the two lists, and
 per kind the mean and minimum Jaccard, the identical lists and the changed top
 results. An item that errored on either side is counted, not scored.
@@ -32,7 +36,9 @@ undirected RELATES_TO reads, imported from cross_graph_move so a renamed or
 changed statement is measured as production issues it: the ``--compact``
 fact_embedding read and the presence probe, through a BudgetedGraph. It
 records presence, and the embedding reply's length, width and sha256, never
-its text. ``compare-reads`` lists the uuids whose presence, digest or errors
+its text, and records a server-side failure per read as ``search-results``
+does, plus the ValueError production's embedding read raises on a reply with
+no row or no vector. ``compare-reads`` lists the uuids whose presence, digest or errors
 differ between two such files, without connecting.
 
 Every subcommand that connects refuses production and the shared scratch
@@ -76,13 +82,14 @@ from fused_memory.maintenance.cross_graph_move import (
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
+    COUNT_READ_TIMEOUT_MS,
     EXIT_REFUSED,
     REFUSED_TARGETS,
     open_client,
     require_soak_endpoint,
     text,
 )
-from _falkordb_soak_sampled_backend import Sample, sampled_backend
+from _falkordb_soak_sampled_backend import SEARCH_RESULTS, Sample, sampled_backend
 
 STOPWORD_CATALOG_COLUMNS = {'label': 'label', 'types': 'types', 'stopwords': 'stopwords', 'entity_type': 'entitytype'}
 FULLTEXT_HITS_QUERY = 'CALL db.idx.fulltext.queryNodes($label, $word) YIELD node RETURN count(node)'
@@ -97,6 +104,12 @@ INLIST_INSERT = 'CREATE (:Entity {uuid: $uuid, name: $name, group_id: $group_id}
 INLIST_CONTROL_QUERY = f"MATCH (n:Entity) WHERE n.uuid IN ['{INLIST_ENTITY_UUID}'] RETURN count(n)"
 INLIST_QUERY = f"MATCH (n:Entity) WHERE n.uuid IN ['{INLIST_STOPWORD}', '{INLIST_ENTITY_UUID}'] RETURN count(n)"
 CONNECTION_LOST = (RedisConnectionError, RedisTimeoutError)
+#: What the server, not the tool, can make a read fail with: an error reply, a lost connection, or the
+#: TimeoutError a BudgetedGraph read raises when its budget runs out (timeout_budget.await_within).
+SERVER_FAILURES = (ResponseError, *CONNECTION_LOST, TimeoutError)
+#: Production's fact_embedding read also raises ValueError on the server's reply: zero rows (an edge the
+#: server does not hold) or a non-vector cell (cross_graph_move.py::_read_compact_vector). That is measured.
+FACT_EMBEDDING_READ_FAILURES = (*SERVER_FAILURES, ValueError)
 
 
 class StopwordState(StrEnum):
@@ -154,7 +167,7 @@ def token_evidence_query(label: str, properties: Sequence[str]) -> str:
 
 
 async def _count(graph: Any, query: str, params: dict[str, Any]) -> int:
-    result = await graph.ro_query(query, params)
+    result = await graph.ro_query(query, params, timeout=COUNT_READ_TIMEOUT_MS)
     return int(result.result_set[0][0])
 
 
@@ -164,8 +177,12 @@ async def _label_stopwords(graph: Any, label: _FulltextLabel) -> LabelStopwords:
     evidence_query = token_evidence_query(label.label, label.properties)
     words = []
     for word in label.stopwords:
-        hits = await _count(graph, FULLTEXT_HITS_QUERY, {'label': label.label, 'word': word})
-        held = await _count(graph, evidence_query, {'padded': f' {word.lower()} '})
+        try:
+            hits = await _count(graph, FULLTEXT_HITS_QUERY, {'label': label.label, 'word': word})
+            held = await _count(graph, evidence_query, {'padded': f' {word.lower()} '})
+        except ResponseError as exc:
+            return LabelStopwords(label.label, label.properties, label.stopwords, tuple(words),
+                                  StopwordState.NOT_MEASURED, f'a read of {word!r} was refused: {exc}')
         words.append(WordEvidence(word, hits, held))
     if any(word.fulltext_hits for word in words):
         state, reason = StopwordState.NOT_APPLIED, None
@@ -190,6 +207,11 @@ class InListOutcome(StrEnum):
     NOT_MEASURED = 'not measured'
 
 
+class InListMode(StrEnum):
+    FRESH = 'fresh'
+    MIGRATED = 'migrated'
+
+
 class InListGraphExists(RuntimeError):
     """The fresh probe's scratch graph name is already on the server, so nothing was written."""
 
@@ -203,17 +225,25 @@ class InListResult:
 
 
 async def _provision_fresh(graph: Any) -> tuple[list[str], str | None, LabelStopwords | None]:
-    """Production's index statements, one Entity, then the stopword read; a refusal reason stops it."""
+    """Production's index statements, one Entity, then the stopword read; a refusal reason stops it.
+
+    A server-side failure on any of them is that reason, so the caller still records the run and
+    deletes the scratch graph when the server answers, rather than leaving it to refuse the next run.
+    """
     issued = []
     for statement, _ in plan_index_statements(expected_index_set()):
         try:
             await graph.query(statement)
-        except ResponseError as exc:
-            return issued, f'index statement {statement!r} was refused: {exc}', None
+        except (ResponseError, *CONNECTION_LOST) as exc:
+            return issued, f'index statement {statement!r} failed: {type(exc).__name__}: {exc}', None
         issued.append(statement)
-    await graph.query(INLIST_INSERT, {'uuid': INLIST_ENTITY_UUID, 'name': INLIST_ENTITY_NAME,
-                                      'group_id': INLIST_GRAPH})
-    entity = next((state for state in await read_stopword_application(graph) if state.label == INLIST_LABEL), None)
+    try:
+        await graph.query(INLIST_INSERT, {'uuid': INLIST_ENTITY_UUID, 'name': INLIST_ENTITY_NAME,
+                                          'group_id': INLIST_GRAPH})
+        states = await read_stopword_application(graph)
+    except (ResponseError, *CONNECTION_LOST) as exc:
+        return issued, f'provisioning the {INLIST_LABEL} failed: {type(exc).__name__}: {exc}', None
+    entity = next((state for state in states if state.label == INLIST_LABEL), None)
     if entity is None or entity.state is not StopwordState.APPLIED:
         shown = 'no fulltext index' if entity is None else f'{entity.state} ({entity.reason})'
         return issued, f'the {INLIST_LABEL} stopword list is not shown applied on the fresh graph: {shown}', entity
@@ -248,9 +278,10 @@ async def run_in_list(client: Any, graph: Any) -> InListResult:
 
 async def probe_in_list(client: Any, graph_name: str | None) -> dict[str, Any]:
     """``graph_name`` None runs fresh on INLIST_GRAPH, created and deleted here; else on that graph, read-only."""
-    record: dict[str, Any] = {'mode': 'migrated' if graph_name else 'fresh', 'graph': graph_name or INLIST_GRAPH,
+    mode = InListMode.FRESH if graph_name is None else InListMode.MIGRATED
+    record: dict[str, Any] = {'mode': str(mode), 'graph': INLIST_GRAPH if graph_name is None else graph_name,
                               'control_query': INLIST_CONTROL_QUERY, 'query': INLIST_QUERY}
-    if graph_name:
+    if graph_name is not None:
         result = await run_in_list(client, client.select_graph(graph_name))
         return {**record, **_result_json(result), 'deleted': None}
     if INLIST_GRAPH in {text(name) for name in await client.list_graphs()}:
@@ -287,8 +318,6 @@ async def _stopwords_and_close(client: Any, graphs: Sequence[str] | None) -> dic
         await client.aclose()
 
 
-#: The workload's own top-N (falkordb_soak_workload.SEARCH_RESULTS); the re-soak PRD's open question 1.
-SEARCH_RESULTS = 10
 SEARCH_KINDS = ('search', 'search_nodes')
 BackendFactory = Callable[[Any, Sample], Any]
 
@@ -301,7 +330,7 @@ def sampled_search_backend(client: Any, sample: Sample) -> Any:
 async def _result_uuids(call: Callable[[], Any]) -> dict[str, Any]:
     try:
         found = await call()
-    except Exception as exc:
+    except SERVER_FAILURES as exc:
         return {'results': None, 'error': {'type': type(exc).__name__, 'message': str(exc)}}
     return {'results': [item.uuid for item in found], 'error': None}
 
@@ -429,12 +458,12 @@ async def read_relationship_reads(raw_graph: Any, sample: Sample) -> list[dict[s
         try:
             entry.update(_embedding_facts(
                 await _read_edge_fact_embedding(graph, edge.uuid, op=RELATIONSHIP_READS_OP)))
-        except Exception as exc:
+        except FACT_EMBEDDING_READ_FAILURES as exc:
             entry['errors'].append(_read_error('fact_embedding', exc))
         try:
             entry['edge_present'] = await _relates_to_edge_already_in_target(graph, edge.uuid,
                                                                              op=RELATIONSHIP_READS_OP)
-        except Exception as exc:
+        except SERVER_FAILURES as exc:
             entry['errors'].append(_read_error('presence', exc))
         edges.append(entry)
     return edges
@@ -471,7 +500,14 @@ def compare_reads(control: Mapping[str, Any], candidate: Mapping[str, Any]) -> R
     return ReadsComparison(tuple(differing), len(control['edges']) - len(differing))
 
 
+def _graph_name(value: str) -> str:
+    if not value:
+        raise argparse.ArgumentTypeError('a graph name must not be empty')
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
+    """Each subcommand names its handler: ``handler`` connects to nothing, ``connected`` runs past the refusal."""
     parser = LoudArgumentParser(description='Probes of the FalkorDB re-soak against one private soak server.')
     endpoint = LoudArgumentParser(add_help=False)
     endpoint.add_argument('--host', required=True)
@@ -480,25 +516,30 @@ def _build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest='command', required=True)
     stopwords = commands.add_parser('stopwords', parents=[endpoint],
                                     help="whether each node label's stopword list is applied (R1), read-only")
-    stopwords.add_argument('--graph', action='append', default=None, help='repeatable; default: every graph')
+    stopwords.add_argument('--graph', type=_graph_name, action='append', default=None,
+                           help='repeatable; default: every graph')
+    stopwords.set_defaults(connected=_stopwords_command)
     in_list = commands.add_parser('in-list', parents=[endpoint],
                                   help='the stopword IN-list query (K7, R8); can kill a 4.x server')
     target = in_list.add_mutually_exclusive_group(required=True)
     target.add_argument('--fresh', action='store_true', help=f'on a scratch graph {INLIST_GRAPH} created here')
-    target.add_argument('--graph', default=None, help='on this migrated graph, read-only')
-    search = commands.add_parser('search-results', parents=[endpoint],
-                                 help="each sampled item's search / search_nodes result uuids (R1)")
-    search.add_argument('--graph', required=True)
-    search.add_argument('--sample', type=Path, required=True, help="a falkordb_soak_workload.py 'sample' file")
-    reads = commands.add_parser('relationship-reads', parents=[endpoint],
-                                help="production's two undirected RELATES_TO reads per sampled edge (R9)")
-    reads.add_argument('--graph', required=True)
-    reads.add_argument('--sample', type=Path, required=True, help="a falkordb_soak_workload.py 'sample' file")
-    for name, compared in (('overlap', 'search-results'), ('compare-reads', 'relationship-reads')):
+    target.add_argument('--graph', type=_graph_name, default=None, help='on this migrated graph, read-only')
+    in_list.set_defaults(connected=_in_list_command)
+    for name, handler, help_text in (
+            ('search-results', _search_results_command, "each sampled item's search / search_nodes result uuids (R1)"),
+            ('relationship-reads', _relationship_reads_command,
+             "production's two undirected RELATES_TO reads per sampled edge (R9)")):
+        sampled = commands.add_parser(name, parents=[endpoint], help=help_text)
+        sampled.add_argument('--graph', type=_graph_name, required=True)
+        sampled.add_argument('--sample', type=Path, required=True, help="a falkordb_soak_workload.py 'sample' file")
+        sampled.set_defaults(connected=handler)
+    for name, handler, compared in (('overlap', _overlap_command, 'search-results'),
+                                    ('compare-reads', _compare_reads_command, 'relationship-reads')):
         compare = commands.add_parser(name, help=f'compare two {compared} files; connects to nothing')
         compare.add_argument('control', type=Path)
         compare.add_argument('candidate', type=Path)
         compare.add_argument('--out', type=Path, required=True)
+        compare.set_defaults(handler=handler)
     return parser
 
 
@@ -536,47 +577,66 @@ def _compare_reads_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _read_sample(args: argparse.Namespace) -> Sample | None:
+class _Refusal(Exception):
+    """A connected subcommand's refusal after the endpoint check: nothing is written."""
+
+
+#: A connected handler reads the server and returns what it adds to the record, or raises _Refusal.
+ConnectedHandler = Callable[[argparse.Namespace, FalkorEndpoint, Callable[[FalkorEndpoint], Any], BackendFactory],
+                            dict[str, Any]]
+
+
+def _read_sample(args: argparse.Namespace) -> Sample:
     sample = Sample.from_json(json.loads(args.sample.read_text()))
-    return sample if sample.graph == args.graph else None
+    if sample.graph != args.graph:
+        raise _Refusal(f'the sample in {args.sample} is not of graph {args.graph!r}')
+    return sample
 
 
-def _connected_command(args: argparse.Namespace, endpoint: FalkorEndpoint, connect: Callable[[FalkorEndpoint], Any],
-                       backend_factory: BackendFactory) -> int:
-    record: dict[str, Any] = {'endpoint': endpoint.uri, 'read_at': datetime.now(UTC).isoformat(timespec='seconds')}
-    if args.command in ('search-results', 'relationship-reads'):
-        sample = _read_sample(args)
-        if sample is None:
-            return _refused(f'the sample in {args.sample} is not of graph {args.graph!r}')
-        if args.command == 'relationship-reads':
-            record.update(asyncio.run(_relationship_reads_and_close(connect(endpoint), sample)))
-        else:
-            os.environ.setdefault('GRAPHITI_TELEMETRY_ENABLED', 'false')
-            record.update(asyncio.run(_search_and_close(backend_factory(connect(endpoint), sample), sample)))
-    elif args.command == 'in-list':
-        try:
-            record.update(asyncio.run(_in_list_and_close(connect(endpoint), args.graph)))
-        except InListGraphExists as exc:
-            return _refused(exc)
-    else:
-        record['graphs'] = asyncio.run(_stopwords_and_close(connect(endpoint), args.graph))
-    _write_json(args.out, record)
-    print(f'{args.command} on {endpoint.uri}: written to {args.out}')
-    return 0
+def _stopwords_command(args: argparse.Namespace, endpoint: FalkorEndpoint, connect: Callable[[FalkorEndpoint], Any],
+                       backend_factory: BackendFactory) -> dict[str, Any]:
+    return {'graphs': asyncio.run(_stopwords_and_close(connect(endpoint), args.graph))}
+
+
+def _in_list_command(args: argparse.Namespace, endpoint: FalkorEndpoint, connect: Callable[[FalkorEndpoint], Any],
+                     backend_factory: BackendFactory) -> dict[str, Any]:
+    try:
+        return asyncio.run(_in_list_and_close(connect(endpoint), args.graph))
+    except InListGraphExists as exc:
+        raise _Refusal(exc) from exc
+
+
+def _search_results_command(args: argparse.Namespace, endpoint: FalkorEndpoint,
+                            connect: Callable[[FalkorEndpoint], Any], backend_factory: BackendFactory) -> dict[str, Any]:
+    sample = _read_sample(args)
+    return asyncio.run(_search_and_close(backend_factory(connect(endpoint), sample), sample))
+
+
+def _relationship_reads_command(args: argparse.Namespace, endpoint: FalkorEndpoint,
+                                connect: Callable[[FalkorEndpoint], Any],
+                                backend_factory: BackendFactory) -> dict[str, Any]:
+    sample = _read_sample(args)
+    return asyncio.run(_relationship_reads_and_close(connect(endpoint), sample))
 
 
 def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = open_client,
          backend_factory: BackendFactory = sampled_search_backend) -> int:
     args = _build_parser().parse_args(argv)
-    if args.command == 'overlap':
-        return _overlap_command(args)
-    if args.command == 'compare-reads':
-        return _compare_reads_command(args)
+    if 'handler' in args:
+        return args.handler(args)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
     except REFUSED_TARGETS as exc:
         return _refused(exc)
-    return _connected_command(args, endpoint, connect, backend_factory)
+    handler: ConnectedHandler = args.connected
+    record: dict[str, Any] = {'endpoint': endpoint.uri, 'read_at': datetime.now(UTC).isoformat(timespec='seconds')}
+    try:
+        record.update(handler(args, endpoint, connect, backend_factory))
+    except _Refusal as exc:
+        return _refused(exc)
+    _write_json(args.out, record)
+    print(f'{args.command} on {endpoint.uri}: written to {args.out}')
+    return 0
 
 
 if __name__ == '__main__':

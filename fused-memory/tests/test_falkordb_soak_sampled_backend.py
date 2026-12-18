@@ -6,6 +6,7 @@ the backend factory wiring them over one driver. No server is reached.
 """
 
 import json
+import os
 
 import pytest
 from _falkordb_soak_fixtures import GRAPH, sample, sampled_backend_module, vector
@@ -82,3 +83,17 @@ class TestSampledBackend:
             await graphiti.llm_client.generate_response([])
         with pytest.raises(_mod.LLMCallRefused):
             await graphiti.cross_encoder.rank('query', ['passage'])
+
+    @pytest.mark.parametrize(('preset', 'expected'), [(None, 'false'), ('true', 'true')])
+    def test_building_one_turns_graphiti_telemetry_off_unless_already_set(
+            self, monkeypatch: pytest.MonkeyPatch, preset: str | None, expected: str) -> None:
+        if preset is None:
+            monkeypatch.delenv(_mod.GRAPHITI_TELEMETRY_ENV, raising=False)
+        else:
+            monkeypatch.setenv(_mod.GRAPHITI_TELEMETRY_ENV, preset)
+
+        _mod.sampled_backend(FakeClient(), sample())
+
+        assert _mod.GRAPHITI_TELEMETRY_ENV == 'GRAPHITI_TELEMETRY_ENABLED'
+        assert os.environ[_mod.GRAPHITI_TELEMETRY_ENV] == expected
+

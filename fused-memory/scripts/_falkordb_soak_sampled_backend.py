@@ -5,7 +5,9 @@ and never each other (task 14521). ``sampled_backend`` wires production's own
 driver class (graphiti_client._MultiTenantFalkorDriver) over the soak client
 into a GraphitiBackend and a Graphiti that share it. Queries embed through the
 sample's stored vectors, and the LLM and cross-encoder are doubles that refuse
-every call.
+every call. Building one turns graphiti's telemetry off unless the environment
+already says otherwise. SEARCH_RESULTS is the one top-N both scripts' searches
+ask for, so the probes' result overlap measures the lists the workload times.
 
 A script imports this module beside itself::
 
@@ -15,6 +17,7 @@ A script imports this module beside itself::
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -26,6 +29,10 @@ from graphiti_core.llm_client.client import LLMClient
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
 from fused_memory.config.schema import FusedMemoryConfig
+
+#: The top-N of every soak search, timed (workload) and compared (probes); the re-soak PRD's open question 1.
+SEARCH_RESULTS = 10
+GRAPHITI_TELEMETRY_ENV = 'GRAPHITI_TELEMETRY_ENABLED'
 
 
 @dataclass(frozen=True)
@@ -124,8 +131,10 @@ class RefusingCrossEncoder(CrossEncoderClient):
 def sampled_backend(client: Any, sample: Sample) -> tuple[GraphitiBackend, Graphiti]:
     """A GraphitiBackend and a Graphiti over one driver on *client*, embedding only *sample*'s texts.
 
-    The backend owns the driver: ``backend.close()`` releases it.
+    The backend owns the driver: ``backend.close()`` releases it. Graphiti's
+    telemetry is off unless GRAPHITI_TELEMETRY_ENABLED is already set.
     """
+    os.environ.setdefault(GRAPHITI_TELEMETRY_ENV, 'false')
     driver = _MultiTenantFalkorDriver(falkor_db=client, database=sample.graph)
     embedder = SampledVectorEmbedder(sample)
     llm, cross_encoder = RefusingLLMClient(), RefusingCrossEncoder()

@@ -1,4 +1,4 @@
-"""Time a deterministic graphiti workload against one private soak FalkorDB server (task 12459).
+"""Time a deterministic graphiti workload against one private soak FalkorDB server (tasks 12459 and 14521).
 
 ``sample`` reads, read-only, a seeded sample of a loaded graph: Entity names
 with their name embeddings and active RELATES_TO facts with their fact
@@ -29,8 +29,9 @@ and each production op's candidate/control ratio of sequential server p95 is
 judged. Wall-time and concurrent-phase ratios, and every non-production op,
 are reported as context only. It connects to nothing.
 
-Production is refused before any connection is made, by both connecting
-subcommands, and both connect through the one injectable client factory.
+Production and the shared scratch server are refused before any connection
+is made, by both connecting subcommands, and both connect through the one
+injectable client factory.
 """
 
 from __future__ import annotations
@@ -84,6 +85,7 @@ from _falkordb_soak_common import (
     require_soak_endpoint,
 )
 from _falkordb_soak_sampled_backend import (
+    SEARCH_RESULTS,
     Sample,
     SampledEdge,
     SampledEntity,
@@ -92,7 +94,6 @@ from _falkordb_soak_sampled_backend import (
 
 EXIT_INCOMPLETE_SAMPLE = 3
 ROUTING_PARAM = 'routing_'
-SEARCH_RESULTS = 10
 EPISODE_WINDOW = 10
 BFS_DEPTHS = (1, 2, 3)
 ENTITIES_PER_WRITE = 3
@@ -818,7 +819,6 @@ def main(argv: list[str] | None = None, *, connect: ClientFactory = recording_cl
         if sample.graph != args.graph:
             print(f'REFUSED: sample is of graph {sample.graph!r}, not {args.graph!r}', file=sys.stderr)
             return EXIT_REFUSED
-        os.environ.setdefault('GRAPHITI_TELEMETRY_ENABLED', 'false')
         shape = WorkloadShape(args.read_iterations, args.write_iterations, args.concurrency, args.concurrent_ops)
         record = asyncio.run(run_workload(endpoint, sample, round_no=args.round, label=args.label, shape=shape,
                                           connect=connect))
