@@ -9,8 +9,11 @@ local; this wins over the next kind. It is ALREADY_LOADED when every target is
 loaded whenever the importer is, through the closure of its UNCONDITIONAL
 module-body imports and ancestor packages, so deferring it defers nothing. It
 is LAZY otherwise: it keeps a module off the importer's import-time path.
-Both rules err toward not reporting ALREADY_LOADED. ``test_deferred_import_gate.py``
-is the gate that fails on any ALREADY_LOADED site.
+A name a package serves through a module ``__getattr__`` (PEP 562), as the
+``orchestrator.merge_lane`` facade does, names a module this scan cannot see,
+so it is never proven loaded. Both rules err toward not reporting
+ALREADY_LOADED. ``test_deferred_import_gate.py`` is the gate that fails on any
+ALREADY_LOADED site.
 """
 
 from __future__ import annotations
@@ -89,24 +92,39 @@ def _longest_known_prefix(dotted: str, known: frozenset[str]) -> str | None:
     return None
 
 
-def _from_target(base: str, name: str, known: frozenset[str]) -> str | None:
-    """``base.name`` when that is a module, else *base* when it is one."""
+@dataclasses.dataclass(frozen=True)
+class _Index:
+    known: frozenset[str]  # every module name
+    lazy: frozenset[str]  # the packages serving names through a module __getattr__
+
+
+def _serves_names_lazily(tree: ast.Module) -> bool:
+    """A module-level ``__getattr__`` (PEP 562): a name it serves loads its module when first read."""
+    return any(isinstance(node, ast.FunctionDef) and node.name == '__getattr__' for node in tree.body)
+
+
+def _from_target(base: str, name: str, index: _Index) -> str | None:
+    """``base.name`` when that is a module, else *base* when it is one.
+
+    A name a lazy package serves stays ``base.name``: a target no module
+    table holds, so it is never proven loaded.
+    """
     submodule = f'{base}.{name}'
-    if name != '*' and submodule in known:
+    if name != '*' and (submodule in index.known or base in index.lazy):
         return submodule
-    return base if base in known else None
+    return base if base in index.known else None
 
 
 def _targets(
-    statement: source_measures.ImportStatement, module: SourceModule, known: frozenset[str]
+    statement: source_measures.ImportStatement, module: SourceModule, index: _Index
 ) -> tuple[str, ...]:
     """The first-party modules *statement* names, *module* itself excluded."""
     node = statement.node
     if isinstance(node, ast.Import):
-        found = [_longest_known_prefix(alias.name, known) for alias in node.names]
+        found = [_longest_known_prefix(alias.name, index.known) for alias in node.names]
     else:
         base = source_measures.absolute_import_from(node, module.name, is_package=module.is_package)
-        found = [] if base is None else [_from_target(base, alias.name, known) for alias in node.names]
+        found = [] if base is None else [_from_target(base, alias.name, index) for alias in node.names]
     return tuple(dict.fromkeys(t for t in found if t is not None and t != module.name))
 
 
@@ -155,14 +173,14 @@ class _ModuleImports:
     deferred: tuple[tuple[source_measures.ImportStatement, tuple[str, ...]], ...]
 
 
-def _module_imports(module: SourceModule, known: frozenset[str]) -> _ModuleImports:
+def _module_imports(module: SourceModule, index: _Index) -> _ModuleImports:
     top_level = {id(node) for node in module.tree.body}
     never_on_import = {id(node) for node in _main_guarded_imports(module.tree.body)}
     unconditional, import_time, deferred = [], [], []
     for statement in source_measures.import_statements_in_tree(module.tree):
         if not statement.runtime:
             continue
-        targets = _targets(statement, module, known)
+        targets = _targets(statement, module, index)
         if statement.deferred:
             if targets:
                 deferred.append((statement, targets))
@@ -212,7 +230,8 @@ def classify_deferrals(modules: Sequence[SourceModule]) -> tuple[Deferral, ...]:
     reversed import-time edges) per importer that has a deferral.
     """
     known = frozenset(module.name for module in modules)
-    imports = [_module_imports(module, known) for module in modules]
+    lazy = frozenset(module.name for module in modules if _serves_names_lazily(module.tree))
+    imports = [_module_imports(module, _Index(known, lazy)) for module in modules]
     unconditional: dict[str, set[str]] = defaultdict(set)
     loaded_by: dict[str, set[str]] = defaultdict(set)
     for entry in imports:

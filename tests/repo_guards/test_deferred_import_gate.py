@@ -187,6 +187,31 @@ class TestTargets:
         assert deferrals == (_deferral(2, targets, kind),)
 
 
+class TestLazyFacade:
+    def test_a_name_a_package_serves_through_module_getattr_is_never_already_loaded(self) -> None:
+        # pkg is loaded (pkg.a's ancestor), but its PEP 562 __getattr__ imports
+        # the module behind X only when X is first read.
+        deferrals = _classify({
+            'pkg': """\
+                import importlib
+
+                def __getattr__(name):
+                    return getattr(importlib.import_module('pkg.b'), name)
+            """,
+            'pkg.a': 'def f():\n    from pkg import X\n',
+            'pkg.b': 'X = 1\n',
+        })
+        assert deferrals == (_deferral(2, ('pkg.X',), LAZY),)
+
+    def test_a_submodule_of_a_lazy_package_still_resolves(self) -> None:
+        deferrals = _classify({
+            'pkg': 'def __getattr__(name):\n    raise AttributeError(name)\n',
+            'pkg.a': 'import pkg.b\n\ndef f():\n    from pkg import b\n',
+            'pkg.b': '',
+        })
+        assert deferrals == (_deferral(4, ('pkg.b',), ALREADY_LOADED),)
+
+
 class TestNotReported:
     def test_a_deferral_of_only_stdlib_or_third_party_modules(self) -> None:
         deferrals = _classify({
