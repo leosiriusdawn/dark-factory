@@ -15,10 +15,11 @@ from _shadow_report_seed import build_cell, write_result
 from shared.config_models import UsageCapConfig
 
 from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.config import load_config
 from orchestrator.evals import configs
 from orchestrator.evals.credits import CreditPlan
 from orchestrator.evals.metrics import resolve_cost_usd, summarize_cost_sources
-from orchestrator.evals.price_sheet import MissingPriceSheet
+from orchestrator.evals.price_sheet import MissingPriceSheet, PriceSheet
 from orchestrator.evals.shadow_cell_pricing import (
     PriceBasis,
     Priced,
@@ -113,6 +114,12 @@ class TestPurchase:
 
     def test_an_unknown_model_has_no_purchase_rule(self) -> None:
         assert purchase_of('no-such-model', RULES) is None
+
+    def test_neon_runs_on_the_antigravity_plan_by_the_config_built_rules(self, tmp_path: Path) -> None:
+        cfg_path = tmp_path / 'orchestrator.yaml'
+        cfg_path.write_text(f'project_root: {tmp_path}\n')
+        rules = PurchaseRules.from_config(load_config(cfg_path))
+        assert purchase_of('gemini-4-neon', rules) == Purchase(PurchaseKind.ANTIGRAVITY_PLAN, None)
 
 
 class TestListBasis:
@@ -249,6 +256,58 @@ class TestPlanBasis:
     def test_without_a_sheet_the_plan_basis_carries_the_sheets_reason(self, tmp_path: Path) -> None:
         priced = price_cell(opus_cell(tmp_path), basis=PriceBasis.PLAN, sheet=MISSING, rules=RULES)
         assert priced == Unpriced(MISSING.reason)
+
+
+def antigravity_rules() -> PurchaseRules:
+    return replace(RULES, antigravity_models=frozenset({'gemini-4-neon'}))
+
+
+def sheet_with_antigravity_plan(plan: dict[str, Any] | None) -> PriceSheet:
+    """SHEET with its antigravity_plan section set to *plan*, validated as the loader validates it."""
+    return PriceSheet.model_validate({**SHEET.model_dump(), 'antigravity_plan': plan})
+
+
+def neon_cell(tmp_path: Path) -> ScoredCell:
+    """A Neon implementer (3.0 list dollars) on the Antigravity plan, an opus reviewer (2.0), half an hour of verify."""
+    return opus_cell(
+        tmp_path,
+        role_usage={'implementer': usage(3.0, 'price_table'), 'reviewer': usage(2.0)},
+        dispatched={'implementer': ['gemini-4-neon'], 'reviewer': ['opus']},
+        configured_model='gemini-4-neon',
+        cost_basis=CostBasis.SUBSCRIPTION, cost_credits=0.0, cost_usd=3.0,
+    )
+
+
+class TestAntigravityPlanBasis:
+    def test_the_neon_role_is_its_list_dollars_at_the_plan_rate(self, tmp_path: Path) -> None:
+        sheet = sheet_with_antigravity_plan(
+            {'price_usd': 10.0, 'period': 'week', 'weekly_capacity_list_usd': 40.0},
+        )
+        priced = price_cell(neon_cell(tmp_path), basis=PriceBasis.PLAN, sheet=sheet, rules=antigravity_rules())
+        assert_priced(priced, 3.0 * (10.0 / 40.0) + 2.0 * 0.12 + 1.0)
+
+    def test_a_sheet_without_the_section_is_unpriced_naming_it(self, tmp_path: Path) -> None:
+        priced = price_cell(
+            neon_cell(tmp_path), basis=PriceBasis.PLAN, sheet=sheet_with_antigravity_plan(None),
+            rules=antigravity_rules(),
+        )
+        assert isinstance(priced, Unpriced)
+        assert 'antigravity_plan' in priced.reason
+
+    def test_an_unmeasured_capacity_is_unpriced_naming_it(self, tmp_path: Path) -> None:
+        sheet = sheet_with_antigravity_plan(
+            {'price_usd': 10.0, 'period': 'week', 'weekly_capacity_list_usd': None},
+        )
+        priced = price_cell(neon_cell(tmp_path), basis=PriceBasis.PLAN, sheet=sheet, rules=antigravity_rules())
+        assert isinstance(priced, Unpriced)
+        assert 'Antigravity plan' in priced.reason
+        assert 'weekly capacity' in priced.reason
+
+    def test_its_list_basis_is_its_imputed_list_dollars(self, tmp_path: Path) -> None:
+        priced = price_cell(
+            neon_cell(tmp_path), basis=PriceBasis.LIST, sheet=SHEET, rules=antigravity_rules(),
+        )
+        assert_priced(priced, 3.0 + 2.0 + 1.0)
 
 
 class TestUnmeasured:
