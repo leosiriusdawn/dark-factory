@@ -827,6 +827,14 @@ def _max_turns_after_real_work() -> AgentResult:
     )
 
 
+def _productive_timeout() -> AgentResult:
+    """A wall-clock kill after 40 transcript turns: real work, then cut short."""
+    return AgentResult(
+        success=False, output='', subtype='error_empty_output', turns=0, cost_usd=0.0,
+        duration_ms=600_000, timed_out=True, transcript_turns=40,
+    )
+
+
 _TASK_TEXT_REPORTS = [
     pytest.param(
         lambda a: a.write_unactionable_task('spec unworkable', 'ev'),
@@ -928,3 +936,40 @@ class TestExitReportOutranksTheFailureLadder:
         assert (f.wf.task_id, 'pending') not in [
             call.args for call in f.scheduler.set_task_status.await_args_list
         ]
+
+    async def test_a_timed_out_runs_own_report_is_discarded_and_quoted(self, tmp_path: Path):
+        """A wall-clock kill can cut a run short mid-verdict, so a report the
+        killed run wrote is not trusted (the task-4631 reviewer carve-out).
+        It is cleared, so no later read can trust it, and quoted in the block
+        so the verdict the architect reached is not lost."""
+        f = self._make_writing(
+            tmp_path,
+            lambda a: a.write_unactionable_task('spec unworkable', 'ev'),
+            _productive_timeout(),
+        )
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Planning failed: ')
+        detail = f.mark_blocked.await_args.kwargs['detail']
+        assert 'unactionable_task' in detail
+        assert 'spec unworkable' in detail
+        assert f.artifacts.read_unactionable_task() is None
+
+    async def test_a_report_predating_a_timed_out_run_is_still_routed(self, tmp_path: Path):
+        """The kill says nothing about a report written before the run began."""
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_productive_timeout(), _succeeded()],
+        )
+        f.artifacts.write_unactionable_task('spec unworkable', 'ev')
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Architect reported task unactionable')
+        assert f.artifacts.read_unactionable_task() is None
