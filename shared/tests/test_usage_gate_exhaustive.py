@@ -37,6 +37,9 @@ from _usage_gate_seam import (
     TaskWatch,
     account,
     cap_result,
+    failed_attempt,
+    foreign_lease,
+    held_lease,
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
@@ -45,19 +48,14 @@ from _usage_gate_seam import (
     reset_ahead,
     token_for,
 )
+from _usage_gate_test_helpers import cap_banner
 
 from shared.account_state import AccountLease, AccountPhase, SessionBudgetExhausted
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.invocation_outcome import (
-    CAP_HIT_PREFIXES,
-    CODEX_CAP_PATTERNS,
-    GEMINI_CAP_PATTERNS,
-    NEAR_CAP_PREFIXES,
-)
-from shared.testing import claim_probe, drive_to
-from shared.usage_gate import UsageGate, _read_oauth_token
+from shared.testing import claim_probe, drive_to, observe_alone
+from shared.usage_gate import AccountVerdict, InvokeSlot, UsageGate, _read_oauth_token
 
 pytestmark = pytest.mark.medium
 
@@ -109,218 +107,32 @@ def make_mock_cost_store() -> AsyncMock:
 
 
 # =========================================================================
-# TestCapDetectionPatterns
+# TestCapObservation
 # =========================================================================
 
 
-class TestCapDetectionPatterns:
-    """detect_cap_hit pattern matching — all prefixes, backends, and edge cases."""
+class TestCapObservation:
+    """A cap observed on a slot lands on the slot's account, found by its token.
 
-    # --- CAP_HIT_PREFIXES (3 tests) ---
+    Which texts are caps (the prefixes, the confirm-keyword guard, the
+    backends) is the classifier's, pinned in test_invocation_outcome.py; the
+    verdict-to-effect map is pinned in test_slot_observe.py (B7).
+    """
 
-    @pytest.mark.parametrize('prefix', CAP_HIT_PREFIXES, ids=lambda p: p[:30])
-    def test_cap_hit_prefix_detected(self, prefix):
-        gate = make_gate(['a'])
-        text = f'{prefix} usage limit. Your plan resets in 5h.'
-        assert gate.detect_cap_hit('', text) is True
-
-    # --- NEAR_CAP_PREFIXES (2 tests) ---
-
-    @pytest.mark.parametrize('prefix', NEAR_CAP_PREFIXES, ids=lambda p: p[:30])
-    def test_near_cap_prefix_detected(self, prefix):
-        gate = make_gate(['a'])
-        text = f'{prefix} your usage limit. Your plan resets in 2h.'
-        assert gate.detect_cap_hit('', text) is True
-
-    # --- CODEX_CAP_PATTERNS with backend='codex' (5 tests) ---
-
-    @pytest.mark.parametrize('pattern', CODEX_CAP_PATTERNS)
-    def test_codex_cap_pattern_detected(self, pattern):
-        gate = make_gate(['a'])
-        text = f'Error: {pattern}'
-        assert gate.detect_cap_hit('', text, backend='codex') is True
-
-    # --- GEMINI_CAP_PATTERNS with backend='gemini' (5 tests) ---
-
-    @pytest.mark.parametrize('pattern', GEMINI_CAP_PATTERNS)
-    def test_gemini_cap_pattern_detected(self, pattern):
-        gate = make_gate(['a'])
-        text = f'Error: {pattern}'
-        assert gate.detect_cap_hit('', text, backend='gemini') is True
-
-    # --- Case insensitivity for Claude patterns ---
-
-    def test_cap_hit_prefix_uppercase(self):
-        gate = make_gate(['a'])
-        text = "YOU'VE HIT YOUR usage limit resets in 3h"
-        assert gate.detect_cap_hit('', text) is True
-
-    def test_cap_hit_prefix_lowercase(self):
-        gate = make_gate(['a'])
-        text = "you've hit your usage limit resets in 3h"
-        assert gate.detect_cap_hit('', text) is True
-
-    def test_cap_hit_prefix_mixed_case(self):
-        gate = make_gate(['a'])
-        text = "You'Ve HiT yOuR usage limit resets in 3h"
-        assert gate.detect_cap_hit('', text) is True
-
-    # --- Pattern location: stderr only, result_text only, both ---
-
-    def test_cap_in_stderr_only(self):
-        gate = make_gate(['a'])
-        stderr = "You've hit your usage limit. resets in 3h"
-        assert gate.detect_cap_hit(stderr, '') is True
-
-    def test_cap_in_result_text_only(self):
-        gate = make_gate(['a'])
-        result = "You've hit your usage limit. resets in 3h"
-        assert gate.detect_cap_hit('', result) is True
-
-    def test_cap_in_both(self):
-        gate = make_gate(['a'])
-        text = "You've hit your usage limit. resets in 3h"
-        assert gate.detect_cap_hit(text, text) is True
-
-    # --- No false positives ---
-
-    def test_no_false_positive_normal_output(self):
-        gate = make_gate(['a'])
-        assert gate.detect_cap_hit('', 'Task completed successfully') is False
-
-    def test_no_false_positive_compliment(self):
-        gate = make_gate(['a'])
-        assert gate.detect_cap_hit('', 'Your code is great') is False
-
-    def test_no_false_positive_partial_match(self):
-        """'You've hit the nail on the head' contains 'You've hit' but not 'your'."""
-        gate = make_gate(['a'])
-        # The prefix is "You've hit your" — 'You've hit the nail' should NOT match
-        assert gate.detect_cap_hit('', "You've hit the nail on the head") is False
-
-    # --- Backend routing: codex patterns don't trigger for claude ---
-
-    def test_codex_pattern_not_detected_for_claude_backend(self):
-        gate = make_gate(['a'])
-        # 'insufficient_quota' is codex-only
-        assert gate.detect_cap_hit('', 'insufficient_quota', backend='claude') is False
-
-    def test_claude_patterns_checked_for_all_backends(self):
-        """Claude CAP_HIT_PREFIXES are always checked regardless of backend."""
-        gate = make_gate(['a'])
-        text = "You've hit your usage limit. resets in 3h"
-        assert gate.detect_cap_hit('', text, backend='codex') is True
-        gate2 = make_gate(['b'])
-        assert gate2.detect_cap_hit('', text, backend='gemini') is True
-
-    # --- Empty strings ---
-
-    def test_empty_strings(self):
-        gate = make_gate(['a'])
-        assert gate.detect_cap_hit('', '') is False
-
-    # --- Pattern marks correct account as capped ---
+    _CAP = "You've hit your usage limit resets in 3h"
 
     def test_marks_correct_account_by_token(self):
         gate = make_gate(['a', 'b'])
-        gate.detect_cap_hit(
-            '', "You've hit your usage limit resets in 3h", oauth_token=token_for('b'),
-        )
+        decision = observe_alone(gate, 'b', failed_attempt(self._CAP))
+        assert decision.verdict is AccountVerdict.CAPPED
         assert gate.capped_account_names == ('b',)
 
-    # --- Unknown token does not cap any account ---
-
     def test_unknown_token_does_not_cap_any_account(self):
-        """Explicit unknown token: detect_cap_hit returns False (no account resolved/mutated)."""
+        """A token no account holds resolves nothing: UNATTRIBUTED_CAP, nothing capped."""
         gate = make_gate(['a', 'b'])
-        result = gate.detect_cap_hit(
-            '', "You've hit your usage limit resets in 3h", oauth_token='unknown-token'
-        )
-        assert result is False
+        decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._CAP))
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
         assert gate.capped_account_names == ()
-
-    # --- No oauth_token and all uncapped ---
-
-    def test_no_oauth_token_caps_first_uncapped(self):
-        gate = make_gate(['a', 'b'])
-        gate.detect_cap_hit('', "You've hit your usage limit resets in 3h", oauth_token=None)
-        assert gate.capped_account_names == ('a',)
-
-    # --- Gemini RESOURCE_EXHAUSTED exact case ---
-
-    def test_gemini_resource_exhausted_exact_case(self):
-        gate = make_gate(['a'])
-        assert gate.detect_cap_hit('', 'RESOURCE_EXHAUSTED', backend='gemini') is True
-
-    # --- Realistic cap-hit smoke tests (verbatim Claude UI strings) ---
-
-    def test_realistic_cap_hit_out_of_extra_usage(self):
-        """Verbatim: 'You're out of extra usage for this billing period.'"""
-        gate = make_gate(['a'])
-        msg = "You're out of extra usage for this billing period. Your plan resets in 3 hours."
-        assert gate.detect_cap_hit('', msg) is True
-
-    def test_realistic_cap_hit_pro_plan_date_format(self):
-        """Verbatim: 'You've hit your usage limit for Claude Pro. Your plan resets on Apr 10, 9pm (UTC).'"""
-        gate = make_gate(['a'])
-        msg = "You've hit your usage limit for Claude Pro. Your plan resets on Apr 10, 9pm (UTC)."
-        assert gate.detect_cap_hit('', msg) is True
-
-    # --- Realistic near-cap smoke tests (verbatim Claude UI strings) ---
-
-    def test_realistic_near_cap_close_to_limit(self):
-        """Verbatim: 'You're close to reaching your usage limit. Your plan resets in 1h.'"""
-        gate = make_gate(['a'])
-        msg = "You're close to reaching your usage limit. Your plan resets in 1h."
-        assert gate.detect_cap_hit('', msg) is True
-
-    # --- Parametrized realistic cap messages (one per prefix) ---
-
-    @pytest.mark.parametrize(
-        'message,expected',
-        [
-            # CAP_HIT_PREFIXES
-            (
-                "You've hit your usage limit for Claude Pro. Your plan resets in 3 hours.",
-                True,
-            ),
-            (
-                "You've used all available credits. Upgrade your plan for more capacity.",
-                True,
-            ),
-            (
-                "You're out of extra usage for this billing period. Your plan resets in 2h.",
-                True,
-            ),
-            (
-                "You're now using extra compute credits. Your plan resets in 1h.",
-                True,
-            ),
-            # NEAR_CAP_PREFIXES
-            (
-                "You're close to reaching your plan limit. Your plan resets in 5h.",
-                True,
-            ),
-            # Negative case: bare 'upgrade' no longer satisfies the confirm-keyword
-            # guard after task-662 narrowing to 'upgrade your plan' / 'upgrade your
-            # subscription'.  This was previously a True row before narrowing.
-            (
-                "You've used all available credits. Upgrade for more capacity.",
-                False,
-            ),
-        ],
-        ids=[
-            'cap_hit_prefix_hit_your',
-            'cap_hit_prefix_used',
-            'cap_hit_prefix_out_of_extra',
-            'cap_hit_prefix_now_using_extra',
-            'near_cap_prefix_close_to',
-            'cap_hit_prefix_used_bare_upgrade_negative',
-        ],
-    )
-    def test_realistic_cap_messages(self, message, expected):
-        gate = make_gate(['a'])
-        assert gate.detect_cap_hit('', message) is expected
 
 
 # =========================================================================
@@ -329,36 +141,28 @@ class TestCapDetectionPatterns:
 
 
 class TestNearCapStateDistinction:
-    """Behavioral tests that distinguish NEAR_CAP from CAP_HIT state transitions."""
+    """A near-cap observed on a slot flags its account and blocks nothing; a cap caps it.
+
+    observe answers NOT_ACCOUNT for a near-cap: it is the attempt's own
+    failure, not a cap (D5).
+    """
 
     _NEAR = "You're close to reaching your usage limit. Your plan resets in 4h."
-
-    def test_near_cap_does_not_set_capped_true(self):
-        """NEAR_CAP message must NOT cap the account; it must set its near-cap flag."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', self._NEAR)
-        snap = account(gate, 'a')
-        assert result is True  # detection must still return True
-        assert snap.phase is AccountPhase.AVAILABLE  # account is NOT blocked
-        assert snap.near_cap is True  # but the near-cap warning flag is set
-
-    def test_cap_hit_still_sets_capped_true(self):
-        """CAP_HIT message must still cap the account (existing behavior preserved)."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You've hit your usage limit. Your plan resets in 3h.")
-        assert result is True
-        assert gate.capped_account_names == ('a',)
 
     def test_near_cap_then_cap_hit_sets_capped(self):
         """Near-cap followed by cap-hit on the same account caps it and clears near_cap."""
         gate = make_gate(['a'])
 
-        gate.detect_cap_hit('', self._NEAR)
+        decision = observe_alone(gate, 'a', failed_attempt(self._NEAR))
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
         snap = account(gate, 'a')
         assert snap.near_cap is True
         assert snap.phase is AccountPhase.AVAILABLE
 
-        gate.detect_cap_hit('', "You've hit your usage limit. Your plan resets in 3h.")
+        decision = observe_alone(
+            gate, 'a', failed_attempt("You've hit your usage limit. Your plan resets in 3h."),
+        )
+        assert decision.verdict is AccountVerdict.CAPPED
         snap = account(gate, 'a')
         assert snap.phase is AccountPhase.CAPPED
         assert snap.near_cap is False
@@ -366,37 +170,28 @@ class TestNearCapStateDistinction:
     def test_near_cap_does_not_close_gate(self):
         """A single-account gate must remain open after a NEAR_CAP message."""
         gate = make_gate(['a'])
-        gate.detect_cap_hit(
-            '', "You're close to reaching your usage limit. Your plan resets in 1h."
+        observe_alone(
+            gate, 'a',
+            failed_attempt("You're close to reaching your usage limit. Your plan resets in 1h."),
         )
         assert gate.is_paused is False
 
     def test_near_cap_marks_correct_account_by_token(self):
-        """NEAR_CAP message with oauth_token=token_b must set near_cap only on account b."""
+        """A near-cap on b's slot flags b alone; nothing is capped and the gate stays open."""
         gate = make_gate(['a', 'b'])
-        result = gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('b'))
-        assert result is True
-        assert account(gate, 'a').near_cap is False
-        assert account(gate, 'b').near_cap is True
+        decision = observe_alone(gate, 'b', failed_attempt(self._NEAR))
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
+        assert [snap.near_cap for snap in gate.account_snapshot()] == [False, True]
         assert gate.capped_account_names == ()
         assert gate.is_paused is False
 
     def test_near_cap_unknown_token_does_not_mark_any_account(self):
-        """NEAR_CAP with an explicit unknown oauth_token: detect_cap_hit returns False (no account resolved/mutated)."""
+        """A near-cap on a token no account holds marks nothing."""
         gate = make_gate(['a', 'b'])
-        result = gate.detect_cap_hit('', self._NEAR, oauth_token='unknown-token')
-        assert result is False
+        decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._NEAR))
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
         assert [snap.near_cap for snap in gate.account_snapshot()] == [False, False]
         assert gate.capped_account_names == ()
-        assert gate.is_paused is False
-
-    def test_near_cap_no_oauth_token_falls_back_to_first_uncapped(self):
-        """NEAR_CAP with oauth_token=None falls back to the first uncapped account."""
-        gate = make_gate(['a', 'b'])
-        result = gate.detect_cap_hit('', self._NEAR, oauth_token=None)
-        assert result is True
-        assert account(gate, 'a').near_cap is True
-        assert account(gate, 'b').near_cap is False
         assert gate.is_paused is False
 
     @pytest.mark.asyncio
@@ -410,13 +205,16 @@ class TestNearCapStateDistinction:
         watch = TaskWatch()
         gate = make_gate(['a'], wait_for_reset=True)
         try:
-            gate.detect_cap_hit('', self._NEAR)
+            observe_alone(gate, 'a', failed_attempt(self._NEAR))
             await asyncio.sleep(0)  # one real yield: a started loop would record its first wait
             assert watch.live() == set()
             assert recorder.slept == []
 
             # Positive control: a cap on the same gate does start the loop.
-            gate.detect_cap_hit('', "You've hit your usage limit. Your plan resets in 4h.")
+            observe_alone(
+                gate, 'a',
+                failed_attempt("You've hit your usage limit. Your plan resets in 4h."),
+            )
             await recorder.wait_parked()
             assert recorder.slept == [300]
             assert watch.live()
@@ -428,7 +226,7 @@ class TestNearCapStateDistinction:
         """A near-cap warning writes one near_cap row naming the account and the reason."""
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
-        gate.detect_cap_hit('', self._NEAR)
+        observe_alone(gate, 'a', failed_attempt(self._NEAR))
         await gate.flush_events()
         assert [(row.account_name, row.event_type) for row in store.rows] == [('a', 'near_cap')]
         assert store.rows[0].details == {'reason': self._NEAR}
@@ -438,24 +236,22 @@ class TestNearCapStateDistinction:
         """Capped → near-cap warning → probe succeeds → near_cap cleared → re-detected.
 
         The account is capped until now with wait_for_reset=True, so the gate
-        starts its own resume loop; a near-cap warning then arrives with the
-        capped account's token. The loop needs no wait (the reset has passed),
-        probes the fake CLI, which answers served, and the account resumes
-        with its near-cap flag cleared.
+        starts its own resume loop; a near-cap warning then arrives on a lease
+        an in-flight call took before the cap. The loop needs no wait (the
+        reset has passed), probes the fake CLI, which answers served, and the
+        account resumes with its near-cap flag cleared.
         """
         install_probe_cli(tmp_path, monkeypatch, [SERVED])
         recorder = SleepRecorder().install(monkeypatch)
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
         try:
-            gate.detect_cap_hit(
-                '', "You've hit your usage limit · resets in 0m", oauth_token=token_for('a'),
-            )
-            gate.detect_cap_hit(
-                '',
+            held = held_lease(gate, 'a')
+            decision = observe_alone(gate, 'a', failed_attempt(cap_banner(timedelta(0))))
+            assert decision.verdict is AccountVerdict.CAPPED
+            InvokeSlot(gate, held).observe(failed_attempt(
                 "You're close to reaching your usage limit. Your plan resets in 1h.",
-                oauth_token=token_for('a'),
-            )
+            ))
             snap = account(gate, 'a')
             assert snap.phase is AccountPhase.CAPPED
             assert snap.near_cap is True
@@ -467,50 +263,12 @@ class TestNearCapStateDistinction:
             assert snap.near_cap is False
             assert recorder.slept == []  # a reset already reached needs no wait
 
-            gate.detect_cap_hit(
-                '', "You're close to reaching your usage limit. Your plan resets in 2h."
-            )
+            observe_alone(gate, 'a', failed_attempt(
+                "You're close to reaching your usage limit. Your plan resets in 2h.",
+            ))
             assert account(gate, 'a').near_cap is True
         finally:
             await gate.shutdown()
-
-    def test_near_cap_multi_account_isolation_keeps_gate_open(self):
-        """Multi-account: NEAR_CAP on one account leaves the other untouched and gate open."""
-        gate = make_gate(['a', 'b'])
-        gate.detect_cap_hit(
-            '',
-            self._NEAR,
-            oauth_token=None,  # routes to first uncapped account ('a')
-        )
-        assert [snap.near_cap for snap in gate.account_snapshot()] == [True, False]
-        assert gate.capped_account_names == ()
-        assert gate.is_paused is False
-
-    def test_near_cap_with_precapped_account_falls_back_to_next_uncapped(self):
-        """NEAR_CAP with oauth_token=None skips the pre-capped account and sets near_cap on 'b'."""
-        gate = make_gate(['a', 'b'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-
-        result = gate.detect_cap_hit('', self._NEAR, oauth_token=None)
-
-        assert result is True
-        assert account(gate, 'a').phase is AccountPhase.CAPPED  # 'a' stays capped
-        assert account(gate, 'a').near_cap is False  # NEAR_CAP did not touch 'a'
-        assert account(gate, 'b').near_cap is True  # 'b' got the near-cap flag
-        assert gate.capped_account_names == ('a',)  # 'b' is not capped
-        assert gate.is_paused is False  # NEAR_CAP must never close the gate
-
-    def test_near_cap_all_accounts_capped_returns_false(self):
-        """NEAR_CAP with oauth_token=None returns False when all accounts are capped."""
-        gate = make_gate(['a', 'b'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        drive_to(gate, 'b', AccountPhase.CAPPED)
-        before = gate.account_snapshot()
-
-        result = gate.detect_cap_hit('', self._NEAR, oauth_token=None)
-
-        assert result is False  # no account was resolved
-        assert gate.account_snapshot() == before  # nothing changed
 
 
 # =========================================================================
@@ -522,8 +280,9 @@ class TestCapHitNowUsingExtraSemantics:
     """Asserts that the 'You're now using extra' prefix is a cap hit, not a near-cap.
 
     Semantically 'now using extra compute credits' means the account has crossed
-    its base plan's hard cap and is billing overage, so it must close the gate
-    and trigger the resume probe loop, not merely flag near_cap.
+    its base plan's hard cap and is billing overage, so observing it must cap
+    the account, close the gate and trigger the resume probe loop, not merely
+    flag near_cap.
     """
 
     # All messages include 'resets' as a secondary keyword so they remain valid
@@ -534,13 +293,14 @@ class TestCapHitNowUsingExtraSemantics:
     def test_now_using_extra_sets_capped_true(self):
         """'You're now using extra' must cap the account."""
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', self._MSG)
+        decision = observe_alone(gate, 'a', failed_attempt(self._MSG))
+        assert decision.verdict is AccountVerdict.CAPPED
         assert gate.capped_account_names == ('a',)
 
     def test_now_using_extra_does_not_set_near_cap(self):
         """'You're now using extra' must leave the near-cap flag unset."""
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', self._MSG)
+        observe_alone(gate, 'a', failed_attempt(self._MSG))
         assert account(gate, 'a').near_cap is False
 
     @pytest.mark.asyncio
@@ -548,7 +308,7 @@ class TestCapHitNowUsingExtraSemantics:
         """The cap path runs, not the near-cap path: one cap_hit row and no near_cap row."""
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
-        gate.detect_cap_hit('', self._MSG)
+        observe_alone(gate, 'a', failed_attempt(self._MSG))
         await gate.flush_events()
         snap = account(gate, 'a')
         assert snap.phase is AccountPhase.CAPPED
@@ -558,181 +318,18 @@ class TestCapHitNowUsingExtraSemantics:
     def test_now_using_extra_closes_gate_when_single_account(self):
         """A single-account gate must pause after a cap hit."""
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', self._MSG)
+        observe_alone(gate, 'a', failed_attempt(self._MSG))
         assert gate.is_paused is True
 
     def test_now_using_extra_parses_resets_at_from_message(self):
         """The cap parses 'resets in 4h' and carries a reset ~4h ahead."""
         gate = make_gate(['a'])
         before = datetime.now(UTC)
-        gate.detect_cap_hit('', self._MSG)
+        observe_alone(gate, 'a', failed_attempt(self._MSG))
         resets_at = account(gate, 'a').resets_at
         assert resets_at is not None
         expected = before + timedelta(hours=4)
         assert abs((resets_at - expected).total_seconds()) < 5
-
-
-# =========================================================================
-# TestCapConfirmKeywordEnforcement
-# =========================================================================
-
-
-class TestCapConfirmKeywordEnforcement:
-    """Asserts that detect_cap_hit requires BOTH a matching prefix AND at least one CAP_CONFIRM_KEYWORDS entry.
-
-    The secondary keyword guard ('resets', 'usage limit', 'upgrade your plan',
-    'upgrade your subscription') must be present in the combined text before
-    the gate records a cap or a near-cap. This is the
-    defense-in-depth guard against false positives on ambiguous generic prefixes
-    like 'You've used' or 'You're close to'.
-
-    Note: 'upgrade' was narrowed to multi-word phrases (task 662) because the
-    bare verb is too common in unrelated CLI messaging and would reduce the guard
-    to near-prefix-only behaviour in false-positive scenarios.
-    """
-
-    def test_cap_hit_prefix_without_confirm_keyword_returns_false(self):
-        """Prefix match alone must not trigger detection when no secondary keyword present."""
-        gate = make_gate(['a'])
-        # Exercises the 'You've used' prefix false-positive scenario from commit 5e01a8ee3f:
-        # generic verb-use of 'used' (e.g. 'used this tool correctly' / 'used the --verbose
-        # flag incorrectly') must not be misclassified as a cap hit.
-        result = gate.detect_cap_hit('', "You've used the --verbose flag incorrectly")
-        assert result is False
-        assert gate.capped_account_names == ()
-
-    def test_near_cap_prefix_without_confirm_keyword_returns_false(self):
-        """NEAR_CAP prefix alone must not trigger detection when no secondary keyword present."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You're close to the finish line")
-        assert result is False
-        assert account(gate, 'a').near_cap is False
-
-    def test_cap_hit_prefix_with_resets_keyword_returns_true(self):
-        """Prefix + 'resets' secondary keyword must trigger CAP_HIT detection."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You've hit your quota. resets in 3h.")
-        assert result is True
-        assert gate.capped_account_names == ('a',)
-
-    def test_cap_hit_prefix_with_usage_limit_keyword_returns_true(self):
-        """Prefix + 'usage limit' secondary keyword must trigger CAP_HIT detection."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You've hit your usage limit")
-        assert result is True
-        assert gate.capped_account_names == ('a',)
-
-    def test_cap_hit_prefix_with_upgrade_your_plan_keyword_returns_true(self):
-        """Prefix + 'upgrade your plan' secondary keyword must trigger CAP_HIT detection."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You've used all credits. Upgrade your plan for more.")
-        assert result is True
-        assert gate.capped_account_names == ('a',)
-
-    def test_cap_hit_prefix_with_upgrade_your_subscription_keyword_returns_true(self):
-        """Prefix + 'upgrade your subscription' secondary keyword must trigger CAP_HIT detection."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit(
-            '', "You've used all credits. Upgrade your subscription for more."
-        )
-        assert result is True
-        assert gate.capped_account_names == ('a',)
-
-    def test_non_cap_upgrade_message_returns_false(self):
-        """Non-cap 'upgrade' message must NOT be misclassified as a cap hit.
-
-        The bare word 'upgrade' is a common English verb that appears in many
-        unrelated CLI messages (e.g. tool version announcements).  A message like
-        "You've used the CLI. Upgrade to v2 for more features." matches the
-        'You've used' prefix AND the broad bare 'upgrade' keyword — so it would
-        produce a false cap-hit under the old ['resets', 'usage limit', 'upgrade']
-        guard.  After narrowing to 'upgrade your plan' this test must return False.
-        """
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You've used the CLI. Upgrade to v2 for more features.")
-        assert result is False
-        assert gate.capped_account_names == ()
-
-    def test_near_cap_prefix_with_confirm_keyword_returns_true(self):
-        """NEAR_CAP prefix + secondary keyword must trigger near-cap detection."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit('', "You're close to your usage limit")
-        assert result is True
-        assert account(gate, 'a').near_cap is True
-
-    def test_confirm_keyword_without_prefix_returns_false(self):
-        """Confirm keyword alone (no matching prefix) must not trigger detection."""
-        gate = make_gate(['a'])
-        result = gate.detect_cap_hit(
-            '',
-            'Your test run resets the state and the upgrade worked',
-        )
-        assert result is False
-
-    def test_detect_cap_hit_cap_prefix_without_confirm_logs_debug(self, caplog):
-        """CAP_HIT prefix without confirm keyword → returns False AND emits debug breadcrumb.
-
-        When a CAP_HIT prefix is present but no CAP_CONFIRM_KEYWORDS keyword,
-        detect_cap_hit must emit a logger.debug('Cap-like prefix ...') breadcrumb
-        to help diagnose silent false-negatives in production.
-        """
-        gate = make_gate(['a'])
-        prefix = CAP_HIT_PREFIXES[0]  # e.g. "You've hit your"
-        msg = f'{prefix} some message with no confirm keyword'
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            result = gate.detect_cap_hit('', msg)
-        assert result is False
-        debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
-        assert any('Cap-like prefix' in m and prefix in m for m in debug_msgs), (
-            f"Expected 'Cap-like prefix' debug breadcrumb containing {prefix!r} in {debug_msgs!r}"
-        )
-
-    def test_detect_cap_hit_near_cap_prefix_without_confirm_logs_debug(self, caplog):
-        """NEAR_CAP prefix without confirm keyword → returns False AND emits debug breadcrumb.
-
-        Same as the CAP_HIT variant but for NEAR_CAP_PREFIXES.
-        """
-        gate = make_gate(['a'])
-        prefix = NEAR_CAP_PREFIXES[0]  # "You're close to"
-        msg = f'{prefix} the end of the road'
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            result = gate.detect_cap_hit('', msg)
-        assert result is False
-        debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
-        assert any('Cap-like prefix' in m and prefix in m for m in debug_msgs), (
-            f"Expected 'Cap-like prefix' debug breadcrumb containing {prefix!r} in {debug_msgs!r}"
-        )
-
-    def test_detect_cap_hit_no_prefix_no_debug_log(self, caplog):
-        """Unrelated string → no 'Cap-like prefix' debug log emitted.
-
-        Regression guard: the debug breadcrumb must NOT fire when the input
-        contains neither a CAP_HIT nor NEAR_CAP prefix.
-        """
-        gate = make_gate(['a'])
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            gate.detect_cap_hit('', 'Task completed successfully')
-        debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
-        assert not any('Cap-like prefix' in m for m in debug_msgs), (
-            f"Unexpected 'Cap-like prefix' debug breadcrumb in {debug_msgs!r}"
-        )
-
-    def test_detect_cap_hit_normal_path_no_debug_log(self, caplog):
-        """Prefix + confirm keyword → returns True and no 'Cap-like prefix' debug log.
-
-        Regression guard: when the normal detection path succeeds (prefix AND
-        confirm keyword both present), no debug breadcrumb should be emitted.
-        """
-        gate = make_gate(['a'])
-        prefix = CAP_HIT_PREFIXES[0]  # e.g. "You've hit your"
-        msg = f'{prefix} usage limit'  # 'usage limit' is a CAP_CONFIRM_KEYWORDS entry
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            result = gate.detect_cap_hit('', msg)
-        assert result is True
-        debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
-        assert not any('Cap-like prefix' in m for m in debug_msgs), (
-            f"Unexpected 'Cap-like prefix' debug breadcrumb on happy path in {debug_msgs!r}"
-        )
 
 
 # =========================================================================
