@@ -9260,6 +9260,249 @@ class SpeculativeMergeWorker:
             'verify_age_secs': max(0.0, now - record.started_ts),
         }
 
+    def pipeline_depth(self) -> int:
+        """The merge pipeline's depth: the count ``snapshot()['depth']`` and ``merge_heartbeat.depth`` report."""
+        return len(self._pipeline_entries(self._clock.now(), *self._rendered_inflight()))
+
+    def _census_entry(
+        self,
+        now: float,
+        req: MergeRequest,
+        state: str,
+        worktree_path=None,
+        position: int = 0,
+    ) -> dict:
+        """One :meth:`snapshot` entry dict for *req* in wire *state*, aged against *now*."""
+        return {
+            'task_id': req.task_id,
+            'branch': req.branch.bare_id,
+            'state': state,
+            'enqueued_at': req.enqueued_at,
+            'age_secs': max(0.0, now - req.enqueued_at),
+            'position': position,
+            'waiter_alive': not req.result.cancelled(),
+            'worktree': str(worktree_path) if worktree_path is not None else None,
+            'pre_rebased': req.pre_rebased,
+            'request_id': req.request_id,
+            'lane': req.lane,
+            # Uniform schema: present on all entries; non-None only on _inflight entries.
+            'host': None,
+            'verify_started_at': None,
+            'verify_age_secs': None,
+            'verify_base': None,
+            'tree': None,
+            'cleared_at': self._batch_state.cleared_at(req.request_id),
+            'alone': self._batch_state.alone(req.request_id),
+            'in_scan': self._batch_state.in_scan(req.request_id),
+        }
+
+    def _infl_census_entry(self, now: float, infl: InflightEntry, position: int) -> dict:
+        """Build an entry dict for an in-flight (or finalizing) entry.
+
+        Fills host/verify_started_at/verify_age_secs — fields shared by
+        section 0 (_finalizing_head) and section 1 (_inflight loop).
+        """
+        e = self._census_entry(
+            now, infl.item.request,
+            self._entry_phase(infl),
+            worktree_path=infl.merge_wt,
+            position=position,
+        )
+        e['host'] = infl.verify_host
+        e['verify_started_at'] = infl.started_at
+        e['verify_age_secs'] = (
+            max(0.0, now - infl.started_at)
+            if infl.started_at is not None else None
+        )
+        e['verify_base'] = (
+            dataclasses.asdict(infl.verify_base)
+            if infl.verify_base is not None else None
+        )
+        e['tree'] = infl.tree.to_wire() if infl.tree is not None else None
+        return e
+
+    def _container_request_ids(
+        self, arrivals: Sequence[MergeRequest], occupying: Sequence[InflightEntry],
+    ) -> set[str]:
+        """Ids a container section of :meth:`_pipeline_entries` lists: the
+        occupying in-flight entries, the redispatch park, the verifier queue,
+        the lane buffers and the not-yet-drained *arrivals*."""
+        # Pre-scan container membership (task 2435 kappa-b) — computed BEFORE
+        # any entries are built so the registry-sourced section below can
+        # skip request_ids already surfaced by a container section further
+        # down (double-count avoidance), while still running in its original
+        # position right after the _inflight loop. Independent of emission
+        # order because it reads the containers directly rather than the
+        # `entries` list built so far. The finalize head and the occupying
+        # entries come from _rendered_inflight(), which the heartbeat's
+        # occupancy segment shares.
+        _inflight_ids: set[str] = {e.item.request.request_id for e in occupying}
+        _container_ids: set[str] = set(_inflight_ids)
+        _container_ids |= {_rd.request.request_id for _rd in self._intake.pending_redispatch()}
+        _container_ids |= {
+            _vq_item.request.request_id
+            for _vq_item in self._verifier_queue._queue  # type: ignore[attr-defined]
+            if _vq_item is not None
+        }
+        _container_ids |= {
+            _lb_req.request_id
+            for _lane in MERGE_LANES
+            for _lb_req in self._intake.buffered(_lane)
+        }
+        _container_ids |= {_q_req.request_id for _q_req in arrivals}
+        return _container_ids
+
+    def _append_registry_entries(
+        self, entries: list[dict], now: float, excluded_ids: set[str],
+    ) -> None:
+        """Append :meth:`_pipeline_entries`' registry-sourced section to *entries*."""
+        # 1b/3 replacement (task 2435 kappa-b): every remaining non-terminal
+        # _live_items entry not already surfaced by a container section (1,
+        # 1c, 2, 4) or the finalize-head (0) of _pipeline_entries. Covers the two
+        # historical transient-field windows — _inflight_req's initial
+        # dequeue-time merge and _remerging_item's dispatch-time
+        # chain-invalidation remerge, both registry MERGING, DD6-collapsed to
+        # the SAME 'merging' wire string — plus the net-new DISPATCHING
+        # window (closes the task-2068 census gap: an item off every
+        # container mid VerifyDispatcher.dispatch, formerly tracked only by the
+        # census-only, snapshot-blind _dispatching_item field).
+        # MergeRequest / SpeculativeItem shapes map their registry state to a
+        # wire string via _REGISTRY_STATE_TO_WIRE; InflightEntry shapes are
+        # structurally unreachable here — the only _live_items InflightEntry
+        # ever absent from _inflight is the finalize head, already excluded
+        # above (ordering invariant: at most one at a time).
+        #
+        # Sourced from ItemLifecycle.non_terminal_items() (task 2435 amend)
+        # rather than a bespoke `_live_items.items()` + `_lifecycle.current()`
+        # reconstruction, so this is the one production call site the
+        # accessor's own docstring cites, not a second derivation of the same
+        # census. `_live_items[_rid]` (not `.get`) trusts the invariant that
+        # `_register_item`/`_note_transition`/`_retire_item` are the only
+        # `_lifecycle` mutators and always keep `_live_items` in lockstep with
+        # the registry's non-terminal set — proven by construction, so a
+        # missing key here would mean that invariant broke and a loud
+        # KeyError is preferable to a silently incomplete census.
+        for _rid, _state in self._lifecycle.non_terminal_items().items():
+            if _rid in excluded_ids:
+                continue
+            _obj = self._live_items[_rid]
+            if isinstance(_obj, MergeRequest):
+                entries.append(self._census_entry(
+                    now, _obj, self._request_wire_state(_rid, _state),
+                    worktree_path=None, position=len(entries),
+                ))
+            elif isinstance(_obj, InflightEntry):
+                continue
+            else:
+                entries.append(self._census_entry(
+                    now, _obj.request, _REGISTRY_STATE_TO_WIRE[_state],
+                    worktree_path=item_merge_wt(_obj), position=len(entries),
+                ))
+
+    def _pipeline_entries(
+        self, now: float, fh_entry: InflightEntry | None, occupying: Sequence[InflightEntry],
+    ) -> list[dict]:
+        """The pipeline census :meth:`snapshot` lists and :meth:`pipeline_depth`
+        counts: every live request, head-of-line first, one entry per
+        request_id. *fh_entry* and *occupying* are :meth:`_rendered_inflight`'s."""
+        entries: list[dict] = []
+        arrivals = self._intake.queued_arrivals()
+        _container_ids = self._container_request_ids(arrivals, occupying)
+        _decided = self._decided_predispatch_ids(arrivals)
+
+        # 0. Finalize-head window: derived from _live_items — the single
+        # InflightEntry whose request_id is absent from the _inflight deque
+        # (popped by _finalize_inflight but still tracked pre-/mid-await).
+        # Prepended at position 0 so it remains head-of-line — it is the
+        # submission-order head. Replaces the deleted _finalizing_head field
+        # (merge-queue-reliability PRD scope-4 kappa-b / task 2435).
+        _excluded_ids: set[str] = _container_ids | _decided
+        if fh_entry is not None:
+            entries.append(self._infl_census_entry(now, fh_entry, 0))
+            _excluded_ids.add(fh_entry.item.request.request_id)
+
+        # 1. In-flight verify entries: iterate the occupying (non-vacated,
+        # task 4582) _inflight entries head-first; they are the sole source of
+        # truth for concurrent-verify state.
+        # The vestigial single-host _verify_item/_verify_phase fields (set but
+        # never cleared after γ, causing a stale phantom entry) were deleted by
+        # task λ (2173) — that phantom-entry class is now structurally
+        # impossible.
+        # Each entry carries host (from lease.name), started_at (dispatch time ≈
+        # verify start), and phase (per-entry authoritative source under multi-host).
+        for _infl in occupying:
+            entries.append(self._infl_census_entry(now, _infl, len(entries)))
+
+        self._append_registry_entries(entries, now, _excluded_ids)
+
+
+        # 1c. Redispatch window: an item popped from the verifier queue —
+        # either a speculative item bounced back because no host was free
+        # (free_host_count() == 0, verify hosts < speculation_depth) or a
+        # cascade-remerged item awaiting re-dispatch — parked on
+        # the redispatch park, not yet re-appended to self._inflight.  Without
+        # this section the item is invisible to dashboard/heartbeat entries
+        # and depth for the whole multi-heartbeat window it spends parked
+        # (task 2068, follow-up from esc-2063-2 / task 2063's I4
+        # speculation-permit conservation characterization — 2063 fixes only
+        # the conservation COUNT via _inflight_speculative_count() and
+        # deliberately does not touch entries; this closes the matching
+        # observability gap). This restores entries/depth visibility ONLY —
+        # a redispatch-parked item holds no host lease while it waits, so it
+        # must NOT be counted toward occupancy. Occupancy derives from the
+        # in-flight entries and from section 1b's held items whose inline
+        # verify is running on a host (_held_verifies_on_hosts, task 5245).
+        # the redispatch park is front-priority (drained by
+        # the verifier loop's DISPATCH-FILL ahead of _verifier_queue), so its
+        # entries are listed here, ahead of the awaiting_verify section below.
+        for _rd_item in self._intake.pending_redispatch():
+            entries.append(self._census_entry(
+                now, _rd_item.request, 'awaiting_host',
+                worktree_path=item_merge_wt(_rd_item),
+                position=len(entries),
+            ))
+
+        # 2. Awaiting-verify items from the verifier queue (skip None sentinel)
+        # Accessing asyncio.Queue._queue (the internal deque) directly — a CPython
+        # implementation detail.  Safe here: snapshot() is synchronous, runs under
+        # the single asyncio event loop, and never mutates the deque; the only
+        # alternative would be maintaining a separate side-list at every put/get
+        # call site.  A # type: ignore[attr-defined] suppresses the attr check.
+        for item in list(self._verifier_queue._queue):  # type: ignore[attr-defined]
+            if item is None:
+                continue
+            entries.append(self._census_entry(
+                now, item.request, 'awaiting_verify',
+                worktree_path=item_merge_wt(item),
+                position=len(entries),
+            ))
+
+        # 4. Queued (waiting for the merger; the incident blind spot)
+        # Items may be in the external _queue OR already drained into the lane buffers.
+        # Enumerate the lane buffers first in pool order (items here are already
+        # waiting; task 9935), then _queue for any not-yet-drained arrivals, and
+        # list them by each request's OWN lane, high first, which a relane (task
+        # 5246) changes before the merger re-buckets it; the sort is stable.
+        _waiting = sorted(
+            (
+                req
+                for req in (
+                    *(_pooled.request for _pooled in self._intake.pool_order()),
+                    *arrivals,
+                )
+                if req.request_id not in _decided
+            ),
+            key=lambda req: MERGE_LANES.index(normalize_lane(req.lane)),
+        )
+        for req in _waiting:
+            entries.append(self._census_entry(
+                now, req, 'queued', worktree_path=None, position=len(entries),
+            ))
+
+        entries, _duplicate_rids = _first_copy_per_request(entries)
+        self._duplicate_render_log.report(_duplicate_rids)
+        return entries
+
     def snapshot(self) -> dict:
         """Return a synchronous read-only snapshot of the merge worker pipeline state.
 
@@ -9269,7 +9512,7 @@ class SpeculativeMergeWorker:
         Returns a dict with:
           entries: list of entry dicts, head-of-line first.
           depth: number of distinct request_ids (entries deduplicated
-            head-of-line-first).
+            head-of-line-first); :meth:`pipeline_depth` returns the same count.
           head_of_line: task_id of the first entry, or None.
           verify_in_progress: {task_id, phase, age_secs, verify_age_secs} when the
             deque head is actively verifying (phase in verifying/gate_reverify/finalizing);
@@ -9385,221 +9628,9 @@ class SpeculativeMergeWorker:
           chain-invalidation remerge are registry-sourced MERGING entries;
           'dispatching' is net-new, closing the task-2068 census gap.)
         """
-        entries: list[dict] = []
         now = self._clock.now()
-
-        def _entry(
-            req: MergeRequest,
-            state: str,
-            worktree_path=None,
-            position: int = 0,
-        ) -> dict:
-            return {
-                'task_id': req.task_id,
-                'branch': req.branch.bare_id,
-                'state': state,
-                'enqueued_at': req.enqueued_at,
-                'age_secs': max(0.0, now - req.enqueued_at),
-                'position': position,
-                'waiter_alive': not req.result.cancelled(),
-                'worktree': str(worktree_path) if worktree_path is not None else None,
-                'pre_rebased': req.pre_rebased,
-                'request_id': req.request_id,
-                'lane': req.lane,
-                # Uniform schema: present on all entries; non-None only on _inflight entries.
-                'host': None,
-                'verify_started_at': None,
-                'verify_age_secs': None,
-                'verify_base': None,
-                'tree': None,
-                'cleared_at': self._batch_state.cleared_at(req.request_id),
-                'alone': self._batch_state.alone(req.request_id),
-                'in_scan': self._batch_state.in_scan(req.request_id),
-            }
-
-        def _infl_entry(infl: InflightEntry, position: int) -> dict:
-            """Build an entry dict for an in-flight (or finalizing) entry.
-
-            Fills host/verify_started_at/verify_age_secs — fields shared by
-            section 0 (_finalizing_head) and section 1 (_inflight loop).
-            """
-            e = _entry(
-                infl.item.request,
-                self._entry_phase(infl),
-                worktree_path=infl.merge_wt,
-                position=position,
-            )
-            e['host'] = infl.verify_host
-            e['verify_started_at'] = infl.started_at
-            e['verify_age_secs'] = (
-                max(0.0, now - infl.started_at)
-                if infl.started_at is not None else None
-            )
-            e['verify_base'] = (
-                dataclasses.asdict(infl.verify_base)
-                if infl.verify_base is not None else None
-            )
-            e['tree'] = infl.tree.to_wire() if infl.tree is not None else None
-            return e
-
-        # Pre-scan container membership (task 2435 kappa-b) — computed BEFORE
-        # any entries are built so the registry-sourced section below can
-        # skip request_ids already surfaced by a container section further
-        # down (double-count avoidance), while still running in its original
-        # position right after the _inflight loop. Independent of emission
-        # order because it reads the containers directly rather than the
-        # `entries` list built so far. The finalize head and the occupying
-        # entries come from _rendered_inflight(), which the heartbeat's
-        # occupancy segment shares.
         _fh_entry, _occupying = self._rendered_inflight()
-        _inflight_ids: set[str] = {e.item.request.request_id for e in _occupying}
-        _container_ids: set[str] = set(_inflight_ids)
-        _container_ids |= {_rd.request.request_id for _rd in self._intake.pending_redispatch()}
-        _container_ids |= {
-            _vq_item.request.request_id
-            for _vq_item in self._verifier_queue._queue  # type: ignore[attr-defined]
-            if _vq_item is not None
-        }
-        _container_ids |= {
-            _lb_req.request_id
-            for _lane in MERGE_LANES
-            for _lb_req in self._intake.buffered(_lane)
-        }
-        _arrivals = self._intake.queued_arrivals()
-        _container_ids |= {_q_req.request_id for _q_req in _arrivals}
-        _decided = self._decided_predispatch_ids(_arrivals)
-
-        # 0. Finalize-head window: derived from _live_items — the single
-        # InflightEntry whose request_id is absent from the _inflight deque
-        # (popped by _finalize_inflight but still tracked pre-/mid-await).
-        # Prepended at position 0 so it remains head-of-line — it is the
-        # submission-order head. Replaces the deleted _finalizing_head field
-        # (merge-queue-reliability PRD scope-4 kappa-b / task 2435).
-        _excluded_ids: set[str] = _container_ids | _decided
-        if _fh_entry is not None:
-            entries.append(_infl_entry(_fh_entry, 0))
-            _excluded_ids.add(_fh_entry.item.request.request_id)
-
-        # 1. In-flight verify entries: iterate the occupying (non-vacated,
-        # task 4582) _inflight entries head-first; they are the sole source of
-        # truth for concurrent-verify state.
-        # The vestigial single-host _verify_item/_verify_phase fields (set but
-        # never cleared after γ, causing a stale phantom entry) were deleted by
-        # task λ (2173) — that phantom-entry class is now structurally
-        # impossible.
-        # Each entry carries host (from lease.name), started_at (dispatch time ≈
-        # verify start), and phase (per-entry authoritative source under multi-host).
-        for _infl in _occupying:
-            entries.append(_infl_entry(_infl, len(entries)))
-
-        # 1b/3 replacement (task 2435 kappa-b): every remaining non-terminal
-        # _live_items entry not already surfaced by a container section (1,
-        # 1c, 2, 4 below) or the finalize-head above. Covers the two
-        # historical transient-field windows — _inflight_req's initial
-        # dequeue-time merge and _remerging_item's dispatch-time
-        # chain-invalidation remerge, both registry MERGING, DD6-collapsed to
-        # the SAME 'merging' wire string — plus the net-new DISPATCHING
-        # window (closes the task-2068 census gap: an item off every
-        # container mid VerifyDispatcher.dispatch, formerly tracked only by the
-        # census-only, snapshot-blind _dispatching_item field).
-        # MergeRequest / SpeculativeItem shapes map their registry state to a
-        # wire string via _REGISTRY_STATE_TO_WIRE; InflightEntry shapes are
-        # structurally unreachable here — the only _live_items InflightEntry
-        # ever absent from _inflight is the finalize head, already excluded
-        # above (ordering invariant: at most one at a time).
-        #
-        # Sourced from ItemLifecycle.non_terminal_items() (task 2435 amend)
-        # rather than a bespoke `_live_items.items()` + `_lifecycle.current()`
-        # reconstruction, so this is the one production call site the
-        # accessor's own docstring cites, not a second derivation of the same
-        # census. `_live_items[_rid]` (not `.get`) trusts the invariant that
-        # `_register_item`/`_note_transition`/`_retire_item` are the only
-        # `_lifecycle` mutators and always keep `_live_items` in lockstep with
-        # the registry's non-terminal set — proven by construction, so a
-        # missing key here would mean that invariant broke and a loud
-        # KeyError is preferable to a silently incomplete census.
-        for _rid, _state in self._lifecycle.non_terminal_items().items():
-            if _rid in _excluded_ids:
-                continue
-            _obj = self._live_items[_rid]
-            if isinstance(_obj, MergeRequest):
-                entries.append(_entry(
-                    _obj, self._request_wire_state(_rid, _state),
-                    worktree_path=None, position=len(entries),
-                ))
-            elif isinstance(_obj, InflightEntry):
-                continue
-            else:
-                entries.append(_entry(
-                    _obj.request, _REGISTRY_STATE_TO_WIRE[_state],
-                    worktree_path=item_merge_wt(_obj), position=len(entries),
-                ))
-
-        # 1c. Redispatch window: an item popped from the verifier queue —
-        # either a speculative item bounced back because no host was free
-        # (free_host_count() == 0, verify hosts < speculation_depth) or a
-        # cascade-remerged item awaiting re-dispatch — parked on
-        # the redispatch park, not yet re-appended to self._inflight.  Without
-        # this section the item is invisible to dashboard/heartbeat entries
-        # and depth for the whole multi-heartbeat window it spends parked
-        # (task 2068, follow-up from esc-2063-2 / task 2063's I4
-        # speculation-permit conservation characterization — 2063 fixes only
-        # the conservation COUNT via _inflight_speculative_count() and
-        # deliberately does not touch entries; this closes the matching
-        # observability gap). This restores entries/depth visibility ONLY —
-        # a redispatch-parked item holds no host lease while it waits, so it
-        # must NOT be counted toward occupancy. Occupancy derives from the
-        # in-flight entries and from section 1b's held items whose inline
-        # verify is running on a host (_held_verifies_on_hosts, task 5245).
-        # the redispatch park is front-priority (drained by
-        # the verifier loop's DISPATCH-FILL ahead of _verifier_queue), so its
-        # entries are listed here, ahead of the awaiting_verify section below.
-        for _rd_item in self._intake.pending_redispatch():
-            entries.append(_entry(
-                _rd_item.request, 'awaiting_host',
-                worktree_path=item_merge_wt(_rd_item),
-                position=len(entries),
-            ))
-
-        # 2. Awaiting-verify items from the verifier queue (skip None sentinel)
-        # Accessing asyncio.Queue._queue (the internal deque) directly — a CPython
-        # implementation detail.  Safe here: snapshot() is synchronous, runs under
-        # the single asyncio event loop, and never mutates the deque; the only
-        # alternative would be maintaining a separate side-list at every put/get
-        # call site.  A # type: ignore[attr-defined] suppresses the attr check.
-        for item in list(self._verifier_queue._queue):  # type: ignore[attr-defined]
-            if item is None:
-                continue
-            entries.append(_entry(
-                item.request, 'awaiting_verify',
-                worktree_path=item_merge_wt(item),
-                position=len(entries),
-            ))
-
-        # 4. Queued (waiting for the merger; the incident blind spot)
-        # Items may be in the external _queue OR already drained into the lane buffers.
-        # Enumerate the lane buffers first in pool order (items here are already
-        # waiting; task 9935), then _queue for any not-yet-drained arrivals, and
-        # list them by each request's OWN lane, high first, which a relane (task
-        # 5246) changes before the merger re-buckets it; the sort is stable.
-        _waiting = sorted(
-            (
-                req
-                for req in (
-                    *(_pooled.request for _pooled in self._intake.pool_order()),
-                    *_arrivals,
-                )
-                if req.request_id not in _decided
-            ),
-            key=lambda req: MERGE_LANES.index(normalize_lane(req.lane)),
-        )
-        for req in _waiting:
-            entries.append(_entry(
-                req, 'queued', worktree_path=None, position=len(entries),
-            ))
-
-        entries, _duplicate_rids = _first_copy_per_request(entries)
-        self._duplicate_render_log.report(_duplicate_rids)
+        entries = self._pipeline_entries(now, _fh_entry, _occupying)
 
         _held = self._held_verifies_on_hosts(now)
         occupancy = self._occupancy_block(self._lease_rows(_fh_entry, _occupying, _held))
