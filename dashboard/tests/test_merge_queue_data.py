@@ -23,6 +23,8 @@ from _dashboard_helpers import (
 from _runs_db_fixture import runs_db_path, write_runs_db
 from shared.testing_virtual_clock import virtual_clock_test
 
+from dashboard.api.window import _WINDOW_DAYS
+
 pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
@@ -134,7 +136,6 @@ async def tableless_runs_conn(tmp_path):
 # Imports under test (deferred so the test file fails gracefully before impl)
 # ---------------------------------------------------------------------------
 
-from dashboard.api.window import _WINDOW_DAYS  # noqa: E402
 from dashboard.data import merge_queue  # noqa: E402
 from dashboard.data.datum import Datum, DatumState, validate_datum  # noqa: E402
 from dashboard.data.merge_queue import (  # noqa: E402
