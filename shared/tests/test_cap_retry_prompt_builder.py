@@ -495,7 +495,7 @@ class TestBuilderBuildsTheFirstDispatch:
         builder = AsyncMock(side_effect=['BUILT-1', 'BUILT-2'])
         inv = AsyncMock(return_value=_ok())
         await invoke_with_cap_retry(
-            _resume_rejecting_gate(), 'lbl', build_prompt=builder,
+            make_gate_mock(verdicts=[AccountVerdict.SERVED]), 'lbl', build_prompt=builder,
             resume_session_id='sess-caller', resume_delivers_prompt=True,
             invoke_fn=inv, clock=fake_retry_clock()[1],
         )
