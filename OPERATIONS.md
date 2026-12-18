@@ -7923,6 +7923,22 @@ check.
   the others. The rest are recorded `unexamined`, the run is partial
   (`adjudication_capped`, exit 0) and does not move the window, so later runs
   drain a backlog a batch at a time (task 6188).
+  Each run also re-reads, whatever their creation time, the links of the sweep
+  heals that ended `withheld_uncalibrated`, `skipped_stale` or `failed` since
+  the project's last complete sweep without `--dry-run`
+  (`fused-memory/src/fused_memory/maintenance/link_heal_ledger.py::LinkHealLedger.sweep_revisits`).
+  Such a link is examined again, asked about again where its texts or the
+  adjudicator changed, and its heal staged afresh. A dry run or an incomplete
+  run leaves it for the next run, and a link a landed heal already removed
+  simply reads as no link (task 9602). Two consequences follow. A revisited
+  link whose read fails makes the run incomplete like any failed read, so it
+  holds every covered project's window watermark, not only the revisit: later
+  runs re-read the whole window from there until that read succeeds. And a heal
+  whose write fails every time (a record the server always refuses) is
+  revisited, staged and attempted again by every complete writing sweep, one
+  new ledger row a night; several such links trip `write_failure_streak` and
+  escalate nightly. Find them as repeated `failed` rows on one child across
+  runs, and fix the record or the server's admission rather than the sweep.
 - **When it writes.** It writes only when `link_heal.writes: true` is set, no
   `--dry-run` is given, and the latest calibration of the adjudicator's exact
   model and prompt version passed. The prompt version is the sha256 of the
@@ -7946,11 +7962,23 @@ check.
   model or brief change. Each one is recorded as `withheld_uncalibrated`, and the
   report's Writes line counts them. A writing sweep withholds them before it
   stages its own heals, so a link its window re-examines under a newly
-  calibrated adjudicator is staged afresh and written in the same run. A link
-  outside the window is not re-examined: after a recalibration, run
-  `link_heal.py sweep --since <the oldest withheld child's created_at>`. The
-  report's Writes line and its `withheld_heals.oldest_child_created_at` give
-  that time, and its tables count every heal the run withheld or superseded.
+  calibrated adjudicator is staged afresh and written in the same run. The
+  next sweep re-examines every withheld heal's link outside its window under
+  the adjudicator it then asks, so no manual step follows a recalibration;
+  `--since` stays the way to re-read everything created since a time. The
+  report's Writes line and its `withheld_heals.oldest_child_created_at` still
+  give the oldest withheld child, and its tables count every heal the run
+  withheld or superseded. A write whose reply was lost (a client timeout) is
+  settled by the verification read
+  (`fused-memory/src/fused_memory/maintenance/link_heal_executor.py::_write_and_verify`):
+  a record showing the planned after-state is recorded `applied`, and is
+  undoable, with the lost reply kept in its detail as `reply_lost`; anything
+  else is recorded `failed`. The read can be served before a late write lands,
+  so a `failed` row whose detail is `failure: write` with a timeout
+  `error_type` (`ReadTimeout`, `TimeoutError`) may still have landed: read the
+  child before treating it as unwritten. `undo --run` does not take such a
+  write back, and when it removed the link the revisit reads no link and
+  stages nothing.
 - **Calibrate first, and again after any change of model, alias target, brief
   or `link_heal.field_chars`.** From the
   main checkout (the soak data is gitignored there), in the same environment
@@ -8013,7 +8041,11 @@ check.
     filed and would-escape, the window, the calibration status and the undo
     run. Their "Actions this run took" section counts the apply run's own
     ledger rows by project × action × state, and names the heals the run left
-    pending outside its projects or behind a dry run.
+    pending outside its projects or behind a dry run. Their `revisited` block
+    counts, by project × state, the earlier heals whose link the run set out to re-read
+    because they ended withheld, stale or failed; the Markdown gives it a
+    `- revisited:` line when there are any, and the run-report escalation's
+    detail carries the same block.
   - One info escalation per run naming the report, or naming why the report
     could not be written (the run then exits 1): category
     `link_heal_run_report`, anchor `link-heal-run-report`, never folded.

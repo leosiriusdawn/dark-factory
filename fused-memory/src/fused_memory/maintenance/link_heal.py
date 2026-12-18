@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from pathlib import Path
@@ -861,9 +861,12 @@ async def read_links(
     created_in: CreatedWindow | None = None,
     *,
     presence_projects: Sequence[str] = (),
+    revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> LinkReads:
     """Every live link of *projects*, only those whose child *created_in* admits
-    when it is given.
+    when it is given, then the children *revisit* names for each project, whatever
+    *created_in* says. Each child is read once; one that is no longer a link reads
+    as nothing, as a census child does.
 
     A parent missing from its child's project is looked for in *projects* and in
     *presence_projects*, so a subset run still reads a parent hosted elsewhere as
@@ -873,7 +876,8 @@ async def read_links(
     states: list[LinkState] = []
     unread: list[tuple[str, str]] = []
     for project_id in projects:
-        for child_id in await census.linked_ids(project_id, created_in):
+        census_ids = await census.linked_ids(project_id, created_in)
+        for child_id in dict.fromkeys((*census_ids, *revisit.get(project_id, ()))):
             try:
                 state = await read_link_state(store, project_id, child_id, universe)
             except StoreReadFailed:
