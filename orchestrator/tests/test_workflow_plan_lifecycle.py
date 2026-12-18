@@ -414,6 +414,15 @@ def raw_rewrite_without(artifacts: TaskArtifacts, keys: set[str]) -> None:
     path.write_text(json.dumps({key: value for key, value in document.items() if key not in keys}))
 
 
+def delete_plan(artifacts: TaskArtifacts) -> None:
+    artifacts.artifact_path('plan.json').unlink()
+
+
+def strip_steps(artifacts: TaskArtifacts) -> None:
+    raw_rewrite_without(artifacts, {'steps'})
+
+
+@pytest.mark.asyncio
 class TestTheImplementerRestamp:
     """Rows 5c/5d at the workflow seam: what the per-iteration re-stamp reports."""
 
@@ -423,15 +432,16 @@ class TestTheImplementerRestamp:
         self.event_store = MagicMock()
         scene.wf.event_store = self.event_store
 
-    def test_a_stripped_lifecycle_is_restored_with_a_warning_and_an_event(
+    async def test_a_stripped_lifecycle_is_restored_with_a_warning_and_an_event(
         self, scene: Scene, caplog: pytest.LogCaptureFixture,
     ):
         pre = read_model(scene.artifacts)
         raw_rewrite_without(scene.artifacts, set(pre.lifecycle.markers_present()))
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
-            scene.wf._restamp_after_implementer(pre)
+            outcome = await scene.wf._restamp_after_implementer(pre)
 
+        assert outcome is None
         [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert _TASK_ID in warning.getMessage()
         self.event_store.emit.assert_called_once_with(
@@ -445,19 +455,51 @@ class TestTheImplementerRestamp:
         assert plan.state is PlanState.STAMPED
         assert plan.lifecycle.session_id == scene.wf.session_id
 
-    def test_an_unconfirmed_plan_is_left_with_a_warning_and_no_event(
+    async def test_an_unconfirmed_plan_is_left_with_a_warning_and_no_event(
         self, scene: Scene, caplog: pytest.LogCaptureFixture,
     ):
         pre = read_model(scene.artifacts)
         raw_rewrite_without(scene.artifacts, {'_finalized_at'})
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
-            scene.wf._restamp_after_implementer(pre)
+            outcome = await scene.wf._restamp_after_implementer(pre)
 
+        assert outcome is None
         [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert _TASK_ID in warning.getMessage()
         self.event_store.emit.assert_not_called()
+        scene.mark_blocked.assert_not_awaited()
         assert read_model(scene.artifacts).state is PlanState.PARTIAL
+
+    @pytest.mark.parametrize(('damage', 'found'), [
+        pytest.param(delete_plan, 'no plan.json', id='plan_deleted'),
+        pytest.param(strip_steps, 'PlanState shell', id='steps_removed'),
+    ])
+    async def test_a_confirmed_plan_the_iteration_left_without_steps_blocks_with_a_warning(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture, damage: Action, found: str,
+    ):
+        pre = read_model(scene.artifacts)
+        damage(scene.artifacts)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            outcome = await scene.wf._restamp_after_implementer(pre)
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert _TASK_ID in warning.getMessage()
+        assert found in warning.getMessage()
+        scene.mark_blocked.assert_awaited_once()
+        assert scene.mark_blocked.await_args.args[0] == 'Implementer iteration left no confirmed plan'
+        assert found in scene.mark_blocked.await_args.kwargs['detail']
+
+    async def test_no_plan_before_the_iteration_and_none_after_is_left_quietly(self, scene: Scene):
+        delete_plan(scene.artifacts)
+
+        outcome = await scene.wf._restamp_after_implementer(None)
+
+        assert outcome is None
+        scene.mark_blocked.assert_not_awaited()
+        self.event_store.emit.assert_not_called()
 
 
 def scene_adopting(tmp_path: Path, origin: str, seed: Callable[[TaskArtifacts], None]) -> Scene:

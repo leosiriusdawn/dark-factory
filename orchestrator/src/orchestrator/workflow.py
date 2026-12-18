@@ -10789,13 +10789,19 @@ class TaskWorkflow:
         self.plan = self.artifacts.read_plan()
         return None
 
-    def _restamp_after_implementer(self, pre: Plan | None) -> None:
+    async def _restamp_after_implementer(self, pre: Plan | None) -> WorkflowOutcome | None:
         """Re-stamp the plan an implementer iteration left, *pre* being the plan before it (PRD S9 D3).
 
         A stripped lifecycle put back is logged and emitted as
         ``plan_lifecycle_restored``. A plan a raw edit left unconfirmed is
-        logged and left as it is: the next plan-phase state check sends it
-        to the architect's completion pass.
+        logged and left as it is, and stays unconfirmed for the rest of this
+        EXECUTE: an architect confirms it only at the next post-review
+        replan, or at ``_plan()``'s completion pass on a re-dispatch.
+
+        A confirmed *pre* the iteration left missing or without steps
+        blocks the task (the returned outcome): an empty plan has no
+        pending steps, so EXECUTE would otherwise end quietly as if every
+        step were done.
         """
         assert self.artifacts is not None
         match restamp_after_agent_edit(self.artifacts, pre, session_id=self.session_id):
@@ -10819,8 +10825,31 @@ class TaskWorkflow:
                     '_finalized_at); not stamping it',
                     self.task_id,
                 )
+            case PlanRestamp.NOT_STAMPED if is_confirmed(pre):
+                return await self._block_on_a_lost_plan(pre)
             case PlanRestamp.STAMPED | PlanRestamp.NOT_STAMPED:
                 pass
+        return None
+
+    async def _block_on_a_lost_plan(self, pre: Plan) -> WorkflowOutcome:
+        """Block a task whose implementer iteration left no steps where the confirmed *pre* was."""
+        assert self.artifacts is not None
+        left = self.artifacts.peek_plan_model()
+        found = 'no plan.json' if left is None else f'a plan.json in PlanState {left.state.value}'
+        logger.warning(
+            'Task %s: the implementer iteration left %s where a confirmed plan of %d steps was; '
+            'blocking rather than ending EXECUTE on an empty plan',
+            self.task_id, found, len(pre.steps),
+        )
+        return await self._mark_blocked(
+            'Implementer iteration left no confirmed plan',
+            detail=(
+                f'Before the implementer iteration plan.json read PlanState {pre.state.value} '
+                f'with {len(pre.steps)} steps; after it there is {found}. A plan with no steps '
+                'has no pending steps, so EXECUTE would have ended as if every step were done. '
+                f'Lifecycle markers before the iteration: {list(pre.lifecycle.markers_present())}'
+            ),
+        )
 
     def _execute_iteration_cap(self) -> int:
         """The EXECUTE loop's bound under ``config.implementer_brief_variant``."""
@@ -11204,7 +11233,8 @@ class TaskWorkflow:
             # Defense-in-depth: re-stamp after each implementer iteration.
             # The plan-tools MCP server preserves the lifecycle, but a model
             # that also edited plan.json directly may have stripped it.
-            self._restamp_after_implementer(pre)
+            if outcome := await self._restamp_after_implementer(pre):
+                return outcome
             # The boundary kept any request off the unowned plan; it is ours now.
             await self._apply_scope_requests(
                 role=IMPLEMENTER.name, boundary=ScopeBoundary.EXECUTE,
