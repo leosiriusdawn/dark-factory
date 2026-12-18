@@ -152,6 +152,25 @@ class CancelRounds:
     still_running: frozenset[asyncio.Task]
     """The tasks the second cancel left running too; always a subset of :attr:`recancelled`."""
 
+    def __post_init__(self) -> None:
+        if not self.still_running <= self.recancelled:
+            raise ValueError(
+                f'CancelRounds: still_running {_task_names(self.still_running)} is not a subset of '
+                f'recancelled {_task_names(self.recancelled)}: a task the second cancel left '
+                'running was necessarily cancelled twice',
+            )
+
+    def __or__(self, other: CancelRounds) -> CancelRounds:
+        """One report for tasks drained side by side: each round's tasks, from both."""
+        return CancelRounds(
+            recancelled=self.recancelled | other.recancelled,
+            still_running=self.still_running | other.still_running,
+        )
+
+
+def _task_names(tasks: Collection[asyncio.Task]) -> list[str]:
+    return sorted(task.get_name() for task in tasks)
+
 
 async def cancel_all_within(
     tasks: Collection[asyncio.Task],
