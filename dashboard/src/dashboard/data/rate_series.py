@@ -29,9 +29,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import accumulate, groupby, pairwise
 from types import MappingProxyType
-from typing import TypeVar
+from typing import Any, NoReturn, TypeVar
 
-from dashboard.data.datum import DatumState
+from dashboard.data.datum import DatumContractError, DatumInvariant, DatumState
 
 __all__ = [
     'DEFAULT_BURNDOWN_CADENCE',
@@ -41,6 +41,7 @@ __all__ = [
     'MIN_PARTIAL_COVERAGE_FRACTION',
     'MONDAY_1970_EPOCH',
     'RATE_WINDOW_SPEC',
+    'SCHEMA_VERSION',
     'BinEdge',
     'BinLine',
     'BinSeries',
@@ -60,6 +61,8 @@ __all__ = [
     'RateMark',
     'RatioSpec',
     'RateSeries',
+    'RateSeriesContractError',
+    'RateSeriesInvariant',
     'RateSpan',
     'RateTick',
     'RateWindowSpec',
@@ -72,6 +75,7 @@ __all__ = [
     'align_ceil',
     'align_floor',
     'build_rate_series',
+    'validate_rate_series',
 ]
 
 
@@ -128,6 +132,11 @@ def _require_aware(field: str, value: datetime) -> datetime:
             f'{field} must be a tz-aware instant, got {field}={value!r}',
         )
     return value.astimezone(UTC)
+
+
+def _iso(t: datetime | None) -> str | None:
+    """An instant's wire spelling: ISO-8601 normalised to +00:00."""
+    return None if t is None else t.astimezone(UTC).isoformat()
 
 
 @dataclass(frozen=True)
@@ -281,6 +290,9 @@ def _render_tick_label(at: datetime, label: TickLabel) -> str:
 class RateTick:
     at: datetime
     label: str
+
+    def to_wire(self) -> dict[str, object]:
+        return {'at': _iso(self.at), 'label': self.label}
 
 
 def _require(condition: bool, field: str, value: object, rule: str) -> None:
@@ -481,6 +493,13 @@ class RateSpan:
     def is_zero(self) -> bool:
         return self.start >= self.end
 
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'start': _iso(self.start), 'end': _iso(self.end), 'kind': self.kind.value,
+            'requested_hours': self.requested_hours, 'truncated': self.truncated,
+            'truncated_at': _iso(self.truncated_at),
+        }
+
 
 def _resolve_span(
     spec: RateWindowSpec | None, now: datetime, store_epoch: datetime | None, has_evidence: bool,
@@ -513,6 +532,13 @@ class BinEdge:
     covered_fraction: float
     partial: bool
     insufficient_exposure: bool
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'start': _iso(self.start), 'end': _iso(self.end), 'covered_seconds': self.covered_seconds,
+            'covered_fraction': round(self.covered_fraction, 4), 'partial': self.partial,
+            'insufficient_exposure': self.insufficient_exposure,
+        }
 
 
 def _micros(delta: timedelta) -> int:
@@ -700,6 +726,9 @@ class RateMark:
         if not isinstance(self.label, str):
             raise ValueError(f'RateMark label must be a string, got label={self.label!r}')
         _require_aware('at', self.at)
+
+    def to_wire(self) -> dict[str, object]:
+        return {'key': self.key, 'kind': self.kind, 'label': self.label, 'at': _iso(self.at)}
 
 
 DEFAULT_BURNDOWN_CADENCE: tuple[tuple[timedelta | None, float], ...] = (
@@ -962,6 +991,9 @@ _NORMALISERS: Mapping[SourceKind, _Normaliser] = MappingProxyType({
 # --- Section 3: arithmetic over tracks — the output types --------------------
 
 
+SCHEMA_VERSION = 1
+
+
 class NowBasis(enum.StrEnum):
     EXACT_NOW = 'exact_now'
     LAST_COMPLETE_HOUR = 'last_complete_hour'
@@ -983,12 +1015,18 @@ class Hole:
     end: datetime
     reason: HoleReason
 
+    def to_wire(self) -> dict[str, object]:
+        return {'start': _iso(self.start), 'end': _iso(self.end), 'reason': self.reason.value}
+
 
 @dataclass(frozen=True)
 class SmoothLine:
     key: str
     values: tuple[float | None, ...]
     holes: tuple[Hole, ...]
+
+    def to_wire(self) -> dict[str, object]:
+        return {'key': self.key, 'values': list(self.values), 'holes': [h.to_wire() for h in self.holes]}
 
 
 @dataclass(frozen=True)
@@ -998,6 +1036,13 @@ class SmoothSeries:
     instants: tuple[datetime, ...]
     series: tuple[SmoothLine, ...]
 
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'step_minutes': self.step_minutes, 'trailing_minutes': self.trailing_minutes,
+            'instants': [_iso(t) for t in self.instants],
+            'series': [line.to_wire() for line in self.series],
+        }
+
 
 @dataclass(frozen=True)
 class BinLine:
@@ -1006,6 +1051,13 @@ class BinLine:
     counts: tuple[float | None, ...]
     projected_values: tuple[float | None, ...]
     holes: tuple[Hole, ...]
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'key': self.key, 'values': list(self.values), 'counts': list(self.counts),
+            'projected_values': list(self.projected_values),
+            'holes': [hole.to_wire() for hole in self.holes],
+        }
 
 
 @dataclass(frozen=True)
@@ -1017,6 +1069,13 @@ class BinSeries:
     edges: tuple[BinEdge, ...]
     series: tuple[BinLine, ...]
 
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'width_minutes': self.width_minutes, 'width_months': self.width_months,
+            'edges': [edge.to_wire() for edge in self.edges],
+            'series': [line.to_wire() for line in self.series],
+        }
+
 
 @dataclass(frozen=True)
 class KeyHeadline:
@@ -1026,6 +1085,13 @@ class KeyHeadline:
     coverage_start: datetime | None
     coverage_through: datetime | None
     state: DatumState
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'now': self.now, 'mean': self.mean, 'total': self.total,
+            'coverage_start': _iso(self.coverage_start),
+            'coverage_through': _iso(self.coverage_through), 'state': self.state.value,
+        }
 
 
 @dataclass(frozen=True)
@@ -1041,12 +1107,28 @@ class Headline:
     coverage_state: CoverageState
     by_key: Mapping[str, KeyHeadline]
 
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'primary_keys': list(self.primary_keys), 'now': self.now, 'mean': self.mean,
+            'total': self.total, 'trailing_minutes': self.trailing_minutes,
+            'now_basis': self.now_basis.value, 'now_as_of': _iso(self.now_as_of),
+            'mean_span_seconds': self.mean_span_seconds,
+            'coverage_state': self.coverage_state.value,
+            'by_key': {key: entry.to_wire() for key, entry in self.by_key.items()},
+        }
+
 
 @dataclass(frozen=True)
 class Diagnostics:
     future_excluded: int = 0
     non_finite_excluded: int = 0
     reopens: float = 0.0
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'future_excluded': self.future_excluded,
+            'non_finite_excluded': self.non_finite_excluded, 'reopens': self.reopens,
+        }
 
 
 @dataclass(frozen=True)
@@ -1062,6 +1144,21 @@ class RateSeries:
     headline: Headline
     marks: tuple[RateMark, ...]
     diagnostics: Diagnostics
+
+    def to_wire(self) -> dict[str, object]:
+        """The C1 item 7 wire, plus ``bins.width_months`` for calendar bins."""
+        return {
+            'schema_version': SCHEMA_VERSION,
+            'span': self.span.to_wire(),
+            'unit': self.unit,
+            'signed': self.signed,
+            'ticks': [tick.to_wire() for tick in self.ticks],
+            'smooth': self.smooth.to_wire(),
+            'bins': self.bins.to_wire(),
+            'headline': self.headline.to_wire(),
+            'marks': [mark.to_wire() for mark in self.marks],
+            'diagnostics': self.diagnostics.to_wire(),
+        }
 
 
 def _bin_widths(step: TimeStep) -> tuple[int | None, int | None]:
@@ -1196,15 +1293,18 @@ def _bin_point(
 ) -> _BinPoint:
     """One key's figures for one bin (C1 item 3, D6).
 
-    ``count`` is the raw partition sum whenever the key covers any of the bin,
-    so ``Σ counts == total`` holds even where ``value`` is withheld.
+    ``count`` is the raw partition sum whenever the key covers any of the bin
+    or the bin holds evidence (an increment landing exactly on the
+    left-closed effective start can sit in a bin with no covered seconds), so
+    ``Σ counts == total`` holds even where ``value`` is withheld.
     """
     edge_start, edge_end = _to_us(edge.start), _to_us(edge.end)
     effective_start = _effective_start(model, span_start)
     low, high = max(edge_start, effective_start), min(edge_end, model.frame.end)
     covered = _covered(model, low, high) if high > low else 0
-    count = _mass(model.track, low, high, closed_left=low == effective_start) if covered else None
-    projected = None if count is None else _rate(count, covered, rate_scale_seconds)
+    mass = _mass(model.track, low, high, closed_left=low == effective_start) if high > low else 0.0
+    count = mass if covered or mass else None
+    projected = _rate(mass, covered, rate_scale_seconds) if covered else None
     if edge.insufficient_exposure:
         return _BinPoint(None, count, projected, None)
     if covered and covered / (edge_end - edge_start) >= exposure_floor:
@@ -1685,3 +1785,351 @@ def build_rate_series(
         marks=_sorted_marks(marks),
         diagnostics=Diagnostics(tally.future_excluded, tally.non_finite_excluded, tally.reopens),
     )
+
+
+# --- Section 4: wire validator and Datum adapter (C1 items 6, 7 and 10) ------
+
+
+class RateSeriesInvariant(enum.StrEnum):
+    """The rule a :class:`RateSeriesContractError` reports."""
+
+    SCHEMA = 'schema'
+    BOUNDS = 'bounds'
+    SPAN = 'span'
+    ARRAY_LENGTH = 'array_length'
+    INSTANT_ORDER = 'instant_order'
+    EDGES = 'edges'
+    HOLES = 'holes'
+    HEADLINE = 'headline'
+    SIGN = 'sign'
+    CONSERVATION = 'conservation'
+    NULL_EXPLAINED = 'null_explained'
+
+
+class RateSeriesContractError(DatumContractError):
+    """A rate-series wire payload broke one of its declared rules, named by :attr:`rule`."""
+
+    def __init__(self, rule: RateSeriesInvariant, message: str) -> None:
+        super().__init__(DatumInvariant.VALUE_CONTRACT, f'{rule.value}: {message}')
+        self.rule = rule
+
+
+def _fail(rule: RateSeriesInvariant, message: str) -> NoReturn:
+    raise RateSeriesContractError(rule, message)
+
+
+_WIRE_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
+    level: frozenset(keys) for level, keys in {
+        '': ('schema_version', 'span', 'unit', 'signed', 'ticks', 'smooth', 'bins', 'headline',
+             'marks', 'diagnostics'),
+        'span': ('start', 'end', 'kind', 'requested_hours', 'truncated', 'truncated_at'),
+        'tick': ('at', 'label'),
+        'smooth': ('step_minutes', 'trailing_minutes', 'instants', 'series'),
+        'smooth_line': ('key', 'values', 'holes'),
+        'hole': ('start', 'end', 'reason'),
+        'bins': ('width_minutes', 'width_months', 'edges', 'series'),
+        'edge': ('start', 'end', 'covered_seconds', 'covered_fraction', 'partial',
+                 'insufficient_exposure'),
+        'bin_line': ('key', 'values', 'counts', 'projected_values', 'holes'),
+        'headline': ('primary_keys', 'now', 'mean', 'total', 'trailing_minutes', 'now_basis',
+                     'now_as_of', 'mean_span_seconds', 'coverage_state', 'by_key'),
+        'key_headline': ('now', 'mean', 'total', 'coverage_start', 'coverage_through', 'state'),
+        'mark': ('key', 'kind', 'label', 'at'),
+        'diagnostics': ('future_excluded', 'non_finite_excluded', 'reopens'),
+    }.items()
+})
+
+
+def _mapping(path: str, value: object, level: str) -> Mapping[str, Any]:
+    """*value* as a mapping holding exactly the keys of wire *level*, or a SCHEMA failure."""
+    if not isinstance(value, Mapping):
+        _fail(RateSeriesInvariant.SCHEMA, f'{path or "payload"} must be an object, got {value!r}')
+    expected = _WIRE_KEYS[level]
+    if set(value) != expected:
+        _fail(RateSeriesInvariant.SCHEMA,
+              f'{path or "payload"} keys differ from the contract: missing '
+              f'{sorted(expected - set(value))}, unexpected {sorted(set(value) - expected)}')
+    return value
+
+
+def _array(path: str, value: object) -> Sequence[Any]:
+    if not isinstance(value, (list, tuple)):
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} must be an array, got {value!r}')
+    return value
+
+
+def _instant(path: str, value: object) -> datetime:
+    if not isinstance(value, str):
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} must be an ISO-8601 instant, got {value!r}')
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} is not an ISO-8601 instant: {value!r}')
+    if parsed.utcoffset() is None:
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} must carry a UTC offset: {value!r}')
+    return parsed
+
+
+@dataclass(frozen=True)
+class _ParsedWire:
+    """The parts of a payload several rules read, parsed once after the schema check."""
+
+    payload: Mapping[str, Any]
+    start: datetime
+    end: datetime
+    instants: tuple[datetime, ...]
+    edges: tuple[tuple[datetime, datetime], ...]
+    smooth_lines: tuple[Mapping[str, Any], ...]
+    bin_lines: tuple[Mapping[str, Any], ...]
+    by_key: Mapping[str, Mapping[str, Any]]
+
+
+def _check_schema(payload: object) -> _ParsedWire:
+    top = _mapping('', payload, '')
+    if top['schema_version'] != SCHEMA_VERSION:
+        _fail(RateSeriesInvariant.SCHEMA,
+              f'schema_version must be {SCHEMA_VERSION}, got {top["schema_version"]!r}')
+    if not isinstance(top['signed'], bool):
+        _fail(RateSeriesInvariant.SCHEMA, f'signed must be a bool, got {top["signed"]!r}')
+    span = _mapping('span', top['span'], 'span')
+    for index, tick in enumerate(_array('ticks', top['ticks'])):
+        _instant(f'ticks[{index}].at', _mapping(f'ticks[{index}]', tick, 'tick')['at'])
+    smooth = _mapping('smooth', top['smooth'], 'smooth')
+    bins = _mapping('bins', top['bins'], 'bins')
+    smooth_lines = tuple(
+        _mapping(f'smooth.series[{i}]', line, 'smooth_line')
+        for i, line in enumerate(_array('smooth.series', smooth['series']))
+    )
+    bin_lines = tuple(
+        _mapping(f'bins.series[{i}]', line, 'bin_line')
+        for i, line in enumerate(_array('bins.series', bins['series']))
+    )
+    for group, lines in (('smooth', smooth_lines), ('bins', bin_lines)):
+        for i, line in enumerate(lines):
+            for j, hole in enumerate(_array(f'{group}.series[{i}].holes', line['holes'])):
+                path = f'{group}.series[{i}].holes[{j}]'
+                _mapping(path, hole, 'hole')
+                _instant(f'{path}.start', hole['start'])
+                _instant(f'{path}.end', hole['end'])
+    edges = tuple(
+        _mapping(f'bins.edges[{i}]', edge, 'edge') for i, edge in enumerate(_array('bins.edges', bins['edges']))
+    )
+    headline = _mapping('headline', top['headline'], 'headline')
+    by_key = headline['by_key']
+    if not isinstance(by_key, Mapping):
+        _fail(RateSeriesInvariant.SCHEMA, f'headline.by_key must be an object, got {by_key!r}')
+    for key, entry in by_key.items():
+        _mapping(f'headline.by_key[{key!r}]', entry, 'key_headline')
+    _instant('headline.now_as_of', headline['now_as_of'])
+    for index, mark in enumerate(_array('marks', top['marks'])):
+        _instant(f'marks[{index}].at', _mapping(f'marks[{index}]', mark, 'mark')['at'])
+    _mapping('diagnostics', top['diagnostics'], 'diagnostics')
+    return _ParsedWire(
+        payload=top,
+        start=_instant('span.start', span['start']),
+        end=_instant('span.end', span['end']),
+        instants=tuple(_instant(f'smooth.instants[{i}]', at)
+                       for i, at in enumerate(_array('smooth.instants', smooth['instants']))),
+        edges=tuple((_instant(f'bins.edges[{i}].start', edge['start']),
+                     _instant(f'bins.edges[{i}].end', edge['end'])) for i, edge in enumerate(edges)),
+        smooth_lines=smooth_lines,
+        bin_lines=bin_lines,
+        by_key=by_key,
+    )
+
+
+def _check_bounds(wire: _ParsedWire) -> None:
+    for what, count, bound in (
+        ('smooth.instants', len(wire.instants), MAX_SMOOTH_POINTS),
+        ('bins.edges', len(wire.edges), MAX_BINS),
+        ('ticks', len(wire.payload['ticks']), MAX_TICKS),
+    ):
+        if count > bound:
+            _fail(RateSeriesInvariant.BOUNDS, f'{what} holds {count} entries, over the hard bound {bound}')
+
+
+def _check_span(wire: _ParsedWire) -> None:
+    span = wire.payload['span']
+    if wire.start > wire.end:
+        _fail(RateSeriesInvariant.SPAN, f'span.start {span["start"]} is after span.end {span["end"]}')
+    if span['kind'] not in set(SpanKind):
+        _fail(RateSeriesInvariant.SPAN, f'span.kind {span["kind"]!r} is not one of {[k.value for k in SpanKind]}')
+    truncated = span['kind'] == SpanKind.TRUNCATED
+    if span['truncated'] is not truncated or (span['truncated_at'] is None) == truncated:
+        _fail(RateSeriesInvariant.SPAN,
+              f'span.kind={span["kind"]!r}, truncated={span["truncated"]!r} and '
+              f'truncated_at={span["truncated_at"]!r} disagree')
+    if (span['requested_hours'] is None) != (span['kind'] != SpanKind.WINDOW):
+        _fail(RateSeriesInvariant.SPAN,
+              f'span.requested_hours={span["requested_hours"]!r} must be set exactly for a window span')
+
+
+def _check_array_lengths(wire: _ParsedWire) -> None:
+    for line in wire.smooth_lines:
+        if len(_array(f'smooth values of {line["key"]!r}', line['values'])) != len(wire.instants):
+            _fail(RateSeriesInvariant.ARRAY_LENGTH,
+                  f'smooth series {line["key"]!r} has {len(line["values"])} values for '
+                  f'{len(wire.instants)} instants')
+    for line in wire.bin_lines:
+        for field in ('values', 'counts', 'projected_values'):
+            if len(_array(f'bins {field} of {line["key"]!r}', line[field])) != len(wire.edges):
+                _fail(RateSeriesInvariant.ARRAY_LENGTH,
+                      f'bin series {line["key"]!r} has {len(line[field])} {field} for '
+                      f'{len(wire.edges)} edges')
+
+
+def _check_instant_order(wire: _ParsedWire) -> None:
+    ticks = tuple(datetime.fromisoformat(tick['at']) for tick in wire.payload['ticks'])
+    for what, instants in (('smooth.instants', wire.instants), ('ticks', ticks)):
+        for index, instant in enumerate(instants):
+            if not wire.start <= instant <= wire.end:
+                _fail(RateSeriesInvariant.INSTANT_ORDER,
+                      f'{what}[{index}]={instant.isoformat()} lies outside the span '
+                      f'[{wire.start.isoformat()}, {wire.end.isoformat()}]')
+            if index and instant <= instants[index - 1]:
+                _fail(RateSeriesInvariant.INSTANT_ORDER,
+                      f'{what}[{index}]={instant.isoformat()} does not follow '
+                      f'{instants[index - 1].isoformat()}')
+
+
+def _check_edges(wire: _ParsedWire) -> None:
+    raw = wire.payload['bins']['edges']
+    for index, (start, end) in enumerate(wire.edges):
+        if end <= start or (index and start != wire.edges[index - 1][1]):
+            _fail(RateSeriesInvariant.EDGES,
+                  f'bins.edges[{index}] [{start.isoformat()}, {end.isoformat()}] is not ascending '
+                  f'and contiguous with the edge before it')
+    if wire.edges and not (wire.edges[0][0] <= wire.start < wire.edges[0][1]
+                           and wire.edges[-1][0] < wire.end <= wire.edges[-1][1]):
+        _fail(RateSeriesInvariant.EDGES, 'bins.edges do not tile the span from its start to its end')
+    for index, ((start, end), edge) in enumerate(zip(wire.edges, raw, strict=True)):
+        width = (end - start).total_seconds()
+        covered, fraction = edge['covered_seconds'], edge['covered_fraction']
+        if not (0 <= fraction <= 1 and 0 <= covered <= width
+                and abs(fraction - covered / width) <= 5e-5 + 1e-12
+                and edge['partial'] is (covered < width)):
+            _fail(RateSeriesInvariant.EDGES,
+                  f'bins.edges[{index}] exposure is inconsistent: covered_seconds={covered!r}, '
+                  f'covered_fraction={fraction!r}, partial={edge["partial"]!r}, width={width!r}s')
+
+
+def _check_holes(wire: _ParsedWire) -> None:
+    reasons = {reason.value for reason in HoleReason}
+    bounds = {
+        'smooth': (wire.start, wire.end),
+        'bins': (wire.edges[0][0], wire.edges[-1][1]) if wire.edges else (wire.start, wire.end),
+    }
+    for group, lines in (('smooth', wire.smooth_lines), ('bins', wire.bin_lines)):
+        low, high = bounds[group]
+        for line in lines:
+            for hole in line['holes']:
+                start, end = datetime.fromisoformat(hole['start']), datetime.fromisoformat(hole['end'])
+                if hole['reason'] not in reasons or not low <= start <= end <= high:
+                    _fail(RateSeriesInvariant.HOLES,
+                          f'{group} series {line["key"]!r} has a hole {dict(hole)!r} with an unknown '
+                          f'reason or outside [{low.isoformat()}, {high.isoformat()}]')
+
+
+def _check_headline(wire: _ParsedWire) -> None:
+    headline = wire.payload['headline']
+    if headline['now_basis'] not in {basis.value for basis in NowBasis}:
+        _fail(RateSeriesInvariant.HEADLINE, f'headline.now_basis {headline["now_basis"]!r} is unknown')
+    if headline['coverage_state'] not in {state.value for state in CoverageState}:
+        _fail(RateSeriesInvariant.HEADLINE,
+              f'headline.coverage_state {headline["coverage_state"]!r} is unknown')
+    smooth_keys = [line['key'] for line in wire.smooth_lines]
+    bin_keys = [line['key'] for line in wire.bin_lines]
+    if smooth_keys != bin_keys or smooth_keys != list(wire.by_key) or len(set(smooth_keys)) != len(smooth_keys):
+        _fail(RateSeriesInvariant.HEADLINE,
+              f'series keys disagree: smooth {smooth_keys}, bins {bin_keys}, '
+              f'headline.by_key {list(wire.by_key)}')
+    primary = _array('headline.primary_keys', headline['primary_keys'])
+    if not primary or not set(primary) <= set(smooth_keys):
+        _fail(RateSeriesInvariant.HEADLINE,
+              f'headline.primary_keys {list(primary)} must be a non-empty subset of {smooth_keys}')
+    states = {DatumState.FRESH.value, DatumState.UNKNOWN.value}
+    for key, entry in wire.by_key.items():
+        if entry['state'] not in states:
+            _fail(RateSeriesInvariant.HEADLINE, f'headline.by_key[{key!r}].state {entry["state"]!r} is unknown')
+
+
+def _figures(wire: _ParsedWire) -> Iterable[tuple[str, object]]:
+    """Every numeric figure a sign rule constrains, with its path."""
+    headline = wire.payload['headline']
+    for field in ('now', 'mean', 'total'):
+        yield f'headline.{field}', headline[field]
+    for key, entry in wire.by_key.items():
+        for field in ('now', 'mean', 'total'):
+            yield f'headline.by_key[{key!r}].{field}', entry[field]
+    for line in wire.smooth_lines:
+        for index, value in enumerate(line['values']):
+            yield f'smooth series {line["key"]!r} values[{index}]', value
+    for line in wire.bin_lines:
+        for field in ('values', 'counts', 'projected_values'):
+            for index, value in enumerate(line[field]):
+                yield f'bin series {line["key"]!r} {field}[{index}]', value
+
+
+def _check_sign(wire: _ParsedWire) -> None:
+    signed = wire.payload['signed']
+    for path, value in _figures(wire):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            _fail(RateSeriesInvariant.SCHEMA, f'{path} must be a finite number or null, got {value!r}')
+        if value < 0 and not signed:
+            _fail(RateSeriesInvariant.SIGN, f'{path}={value!r} is negative on an unsigned series')
+
+
+def _check_conservation(wire: _ParsedWire) -> None:
+    for line in wire.bin_lines:
+        total = wire.by_key[line['key']]['total']
+        if total is None:
+            continue
+        counts = [count for count in line['counts'] if count is not None]
+        counted = math.fsum(counts)
+        scale = max(1.0, math.fsum(abs(count) for count in counts), abs(total))
+        if not math.isclose(counted, total, rel_tol=1e-9, abs_tol=1e-9 * scale):
+            _fail(RateSeriesInvariant.CONSERVATION,
+                  f'bin counts of {line["key"]!r} sum to {counted!r}, not its headline total {total!r}')
+
+
+def _covered_by_hole(holes: Sequence[Mapping[str, Any]], start: datetime, end: datetime) -> bool:
+    return any(
+        datetime.fromisoformat(hole['start']) <= start and end <= datetime.fromisoformat(hole['end'])
+        for hole in holes
+    )
+
+
+def _check_nulls(wire: _ParsedWire) -> None:
+    for line in wire.smooth_lines:
+        for index, value in enumerate(line['values']):
+            instant = wire.instants[index]
+            if value is None and not _covered_by_hole(line['holes'], instant, instant):
+                _fail(RateSeriesInvariant.NULL_EXPLAINED,
+                      f'smooth series {line["key"]!r} is null at {instant.isoformat()} with no hole')
+    insufficient = [edge['insufficient_exposure'] for edge in wire.payload['bins']['edges']]
+    for line in wire.bin_lines:
+        fields = ('values', 'counts') if wire.by_key[line['key']]['total'] is not None else ('values',)
+        for field in fields:
+            for index, value in enumerate(line[field]):
+                start, end = wire.edges[index]
+                if value is None and not insufficient[index] and not _covered_by_hole(line['holes'], start, end):
+                    _fail(RateSeriesInvariant.NULL_EXPLAINED,
+                          f'bin series {line["key"]!r} {field} is null on [{start.isoformat()}, '
+                          f'{end.isoformat()}] with no hole and sufficient exposure')
+
+
+def validate_rate_series(payload: Mapping[str, Any]) -> None:
+    """Raise :class:`RateSeriesContractError` if *payload* breaks a C1 item 7 rule.
+
+    *payload* is a :meth:`RateSeries.to_wire` dict. The error is a
+    :class:`~dashboard.data.datum.DatumContractError` with invariant
+    ``VALUE_CONTRACT`` and a :class:`RateSeriesInvariant` as ``rule``, so route
+    code that already degrades on a contract error handles a bad series too.
+    """
+    wire = _check_schema(payload)
+    for check in (_check_bounds, _check_span, _check_array_lengths, _check_instant_order,
+                  _check_edges, _check_holes, _check_headline, _check_sign, _check_conservation,
+                  _check_nulls):
+        check(wire)

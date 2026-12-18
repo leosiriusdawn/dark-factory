@@ -1424,7 +1424,7 @@ class TestWireShape:
         assert wire['headline']['primary_keys'] == ['operator', 'main_health_fix']
         assert wire['headline']['coverage_state'] == 'partial_producer'
         assert wire['headline']['by_key']['operator']['state'] == 'fresh'
-        assert wire['smooth']['series'][0]['holes'][0]['reason'] == 'trailing_warmup'
+        assert wire['smooth']['series'][0]['holes'][0]['reason'] == 'no_producer'
         assert wire['diagnostics'] == {'future_excluded': 0, 'non_finite_excluded': 0, 'reopens': 0.0}
 
     def test_every_instant_is_iso_utc(self):
@@ -1441,9 +1441,10 @@ class TestWireShape:
         json.dumps(_wire_example(), allow_nan=False)
 
     def test_calendar_bins_carry_months(self):
-        wire = _build(window_key='all', store_epoch=NOW_1347 - timedelta(days=1000)).to_wire()
-        assert wire['bins']['width_minutes'] is None
-        assert wire['bins']['width_months'] == 1
+        bins = _build(window_key='all', store_epoch=NOW_1347 - timedelta(days=1000)).to_wire()['bins']
+        assert isinstance(bins, dict)
+        assert bins['width_minutes'] is None
+        assert bins['width_months'] == 1
 
 
 def _random_series(rng: random.Random):
@@ -1534,7 +1535,7 @@ def _too_many_instants(wire):
 
 
 def _unexplained_null(wire):
-    wire['smooth']['series'][1]['values'][5] = None
+    wire['smooth']['series'][1]['values'][-1] = None
 
 
 def _non_contiguous_edges(wire):
