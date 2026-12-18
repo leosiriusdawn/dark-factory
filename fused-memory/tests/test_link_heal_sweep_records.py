@@ -1697,6 +1697,84 @@ class TestASweepRevisitsHealsThatEndedUnwritten:
         ) == healed.planned.post_image
 
 
+    @pytest.mark.asyncio
+    async def test_a_complete_sweep_revisits_a_heal_once(self, harness, ledger, tmp_path):
+        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
+        second = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + DAY,
+        )
+        assert _report_json(second)['revisited']['count'] == 1
+        assert second.view.plan.counts.complete
+
+        third = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + 2 * DAY,
+        )
+
+        assert _report_json(third)['revisited'] == {'count': 0, 'rows': []}
+        assert ledger.run_records(third.plan_run_id) == []
+        assert ledger.sweep_revisits(PROJECTS) == []
+        assert failed.planned.child_id not in {
+            row.planned.child_id for row in ledger.executed_actions(third.plan_run_id)
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_incomplete_sweep_leaves_the_revisit_for_the_next(
+        self, harness, ledger, tmp_path,
+    ):
+        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
+        child = failed.planned.child_id
+        harness.mem0.read_failures.add(child)
+        second = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + DAY,
+        )
+        assert not second.view.plan.counts.complete
+        assert _report_json(second)['revisited']['count'] == 1
+        assert second.apply_run_id is None or ledger.applied_actions(second.apply_run_id) == []
+        harness.mem0.read_failures.discard(child)
+
+        third = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + 2 * DAY,
+        )
+
+        assert _report_json(third)['revisited']['count'] == 1
+        assert third.apply_run_id is not None
+        (healed,) = ledger.applied_actions(third.apply_run_id)
+        assert healed.planned.child_id == child
+        assert LinkImage.from_metadata(harness.mem0.payload(DF, child)) == healed.planned.post_image
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_revisit_does_not_settle_it(self, harness, ledger, tmp_path):
+        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
+        child = failed.planned.child_id
+        writes_before = harness.mem0.write_count
+        dry = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True, dry_run=True),
+            filer=RecordingFiler(), now=NOW + DAY,
+        )
+        assert _report_json(dry)['revisited']['count'] == 1
+        (restaged,) = ledger.run_actions(dry.plan_run_id)
+        assert restaged.planned.child_id == child
+        assert restaged.dry_run_only
+        assert harness.mem0.write_count == writes_before
+
+        third = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + 2 * DAY,
+        )
+
+        assert _report_json(third)['revisited']['count'] == 1
+        (record,) = ledger.run_records(third.plan_run_id)
+        assert (record.child_id, record.disposition) == (child, Disposition.ALREADY_PENDING)
+        assert third.apply_run_id is not None
+        (healed,) = ledger.applied_actions(third.apply_run_id)
+        assert healed.action_id == restaged.action_id
+        assert LinkImage.from_metadata(harness.mem0.payload(DF, child)) == healed.planned.post_image
+
+
 async def _a_failed_sweep_heal(harness, ledger, tmp_path):
     """Night 1, calibrated and writing, with one detach write failing: the heal
     that failed, and night 1's report."""
