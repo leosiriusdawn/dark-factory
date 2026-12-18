@@ -230,9 +230,22 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
     'orchestrator-watchdog', 'harness-dashboard-watchdog',
 })
 
-# The executor's deny roles: the sentinel role above plus the host alarms.
-# Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
-EXECUTOR_DENY_ROLES: frozenset[str] = L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
+# The roles a rotation supervisor's outage alarm files under:
+# orchestrator/src/orchestrator/harness.py::Harness._WATCHER_OUTAGE_ALARM and task
+# 8423's orchestrator/src/orchestrator/executor_rotation.py::executor_outage_alarm.
+# The executor must never claim an alarm saying its own or a sibling rotation's
+# supervisor is down: the host resolves each on recovery. Like
+# 'orchestrator-watchdog', the executor role is reserved until its filer lands;
+# tests/test_authority.py pins the watcher role in lockstep.
+SUPERVISOR_OUTAGE_ROLES: frozenset[str] = frozenset({
+    'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor',
+})
+
+# The executor's deny roles: the sentinel role above, the host alarms and the
+# supervisor outage alarms. Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
+EXECUTOR_DENY_ROLES: frozenset[str] = (
+    L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES | SUPERVISOR_OUTAGE_ROLES
+)
 
 # How long an executor claim stays fresh: it expires with the triage-ack
 # freshness window (plans/decision-stream-prd.md §3 decision 4).
