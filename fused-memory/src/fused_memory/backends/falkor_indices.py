@@ -166,21 +166,23 @@ class UnparsedIndexStatementError(ValueError):
 #
 # Neither admits an index-name token between INDEX and FOR, nor `IF NOT EXISTS`.
 # That rejection is the tripwire documented in the module docstring; it is not
-# an oversight.
+# an oversight.  Text after `ON (...)` is captured and checked by _check_tail.
 
 _RANGE_OR_FULLTEXT_NODE_RE = re.compile(
     r'^\s*CREATE\s+(?P<fulltext>FULLTEXT\s+)?INDEX\s+'
     r'FOR\s*\(\s*(?P<var>\w+)\s*:\s*(?P<label>\w+)\s*\)\s*'
-    r'ON\s*\((?P<props>[^)]*)\)\s*$',
+    r'ON\s*\((?P<props>[^)]*)\)(?P<tail>.*)$',
     re.IGNORECASE | re.DOTALL,
 )
 
 _RANGE_OR_FULLTEXT_EDGE_RE = re.compile(
     r'^\s*CREATE\s+(?P<fulltext>FULLTEXT\s+)?INDEX\s+'
     r'FOR\s*\(\s*\)\s*-\s*\[\s*(?P<var>\w+)\s*:\s*(?P<label>\w+)\s*\]\s*-\s*\(\s*\)\s*'
-    r'ON\s*\((?P<props>[^)]*)\)\s*$',
+    r'ON\s*\((?P<props>[^)]*)\)(?P<tail>.*)$',
     re.IGNORECASE | re.DOTALL,
 )
+
+_OPTIONS_KEYWORD_RE = re.compile(r'\s*OPTIONS\s*', re.IGNORECASE)
 
 
 def _fail(statement: str, why: str) -> UnparsedIndexStatementError:
@@ -202,6 +204,19 @@ _CONFIG_LABEL_RE = re.compile(r"\blabel\s*:\s*'(?P<label>[^']*)'")
 _QUOTED_ARG_RE = re.compile(r"'([^']*)'")
 
 
+def _closing_brace(text: str, open_idx: int) -> int:
+    """The index of the ``}`` that closes the map opening at ``text[open_idx]``, or -1 if none does."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _parse_fulltext_call(statement: str) -> list[IndexSpec]:
     """Parse ``CALL db.idx.fulltext.createNodeIndex(<config-map>, 'p1', 'p2', ...)``.
 
@@ -216,16 +231,7 @@ def _parse_fulltext_call(statement: str) -> list[IndexSpec]:
     if open_idx == -1:
         raise _fail(statement, 'fulltext CALL has no { config map')
 
-    depth = 0
-    close_idx = -1
-    for i in range(open_idx, len(statement)):
-        if statement[i] == '{':
-            depth += 1
-        elif statement[i] == '}':
-            depth -= 1
-            if depth == 0:
-                close_idx = i
-                break
+    close_idx = _closing_brace(statement, open_idx)
     if close_idx == -1:
         raise _fail(statement, 'fulltext CALL config map has unbalanced braces')
 
@@ -263,6 +269,25 @@ def _split_properties(statement: str, var: str, props: str) -> list[str]:
     return names
 
 
+def _check_tail(statement: str, tail: str, index_type: str) -> None:
+    """Accept what follows ``ON (...)``: nothing, or on a FULLTEXT index one ``OPTIONS {...}`` map.
+
+    The map is located by brace matching, as in :func:`_parse_fulltext_call`,
+    because it holds a quoted, comma-separated stopword list; properties are
+    read only from the ``ON (...)`` clause, never from the map.
+    """
+    if not tail.strip():
+        return
+    keyword = _OPTIONS_KEYWORD_RE.match(tail)
+    if index_type != 'FULLTEXT' or keyword is None or not tail.startswith('{', keyword.end()):
+        raise _fail(statement, 'unexpected text after the ON (...) clause')
+    close_idx = _closing_brace(tail, keyword.end())
+    if close_idx == -1:
+        raise _fail(statement, 'the OPTIONS map has unbalanced braces')
+    if tail[close_idx + 1:].strip():
+        raise _fail(statement, 'unexpected text after the OPTIONS map')
+
+
 def parse_index_statement(statement: str) -> list[IndexSpec]:
     """Fan one graphiti index statement out to one :data:`IndexSpec` per property.
 
@@ -291,6 +316,7 @@ def parse_index_statement(statement: str) -> list[IndexSpec]:
         if match is None:
             continue
         index_type = 'FULLTEXT' if match.group('fulltext') else 'RANGE'
+        _check_tail(statement, match.group('tail'), index_type)
         label = match.group('label')
         props = _split_properties(statement, match.group('var'), match.group('props'))
         return [(label, entity_type, prop, index_type) for prop in props]
