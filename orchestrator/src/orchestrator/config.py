@@ -498,7 +498,10 @@ class TimeoutsConfig(BaseModel):
 
 
 class BackendsConfig(BaseModel):
-    """Backend CLI selection per agent role. Values: 'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'."""
+    """Backend CLI selection per agent role. Values: 'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'.
+
+    'gemini' is Google's Gemini models through the Antigravity CLI (agy).
+    """
 
     architect: str = Field(default='claude')
     implementer: str = Field(default='claude')
@@ -4260,7 +4263,7 @@ def _never_cache_if_unknown(prefix: str, kwargs: dict[str, Any]) -> dict[str, An
 
 _DEFAULT_PRICES: dict[str, dict[str, float]] = {
     # Per-model USD cost per 1M tokens, for backends without native cost
-    # reporting (codex, gemini). Migrated from the former invoke.py
+    # reporting (codex, and agy on backend 'gemini'). Migrated from the former invoke.py
     # `_MODEL_COSTS` constant (task 2459). defaults.yaml's `prices:` block is
     # the operator-editable seed source; this constant is the safety-net
     # default for OrchestratorConfig.prices and backs default_price_table(),
@@ -4284,8 +4287,6 @@ _DEFAULT_PRICES: dict[str, dict[str, float]] = {
         'cached_input_per_1m': 0.40, 'cache_write_per_1m': 10.00,
     },
     'o4-mini': {'input_per_1m': 1.10, 'output_per_1m': 4.40},
-    'gemini-3.1-pro-preview': {'input_per_1m': 1.25, 'output_per_1m': 5.00},
-    'gemini-3-flash': {'input_per_1m': 0.075, 'output_per_1m': 0.30},
 }
 
 
@@ -4293,7 +4294,7 @@ class PriceEntry(BaseModel):
     """Per-model USD price, in dollars per 1M tokens.
 
     Used by cost estimation for backends without native cost reporting
-    (codex, gemini) — see orchestrator.agents.invoke._estimate_cost.
+    (codex, and agy on backend 'gemini') — see orchestrator.agents.invoke._estimate_cost.
     """
 
     input_per_1m: float = Field(ge=0, description='USD per 1M input tokens.')
@@ -5187,7 +5188,7 @@ class OrchestratorConfig(BaseSettings):
     verify_cold_preprovision_command: str = Field(default='')
 
     # Per-model USD/1M-token prices for backends without native cost
-    # reporting (codex, gemini). Seeded from defaults.yaml's `prices:` block
+    # reporting (codex, and agy on backend 'gemini'). Seeded from defaults.yaml's `prices:` block
     # (task 2459; migrated off invoke.py's former hardcoded _MODEL_COSTS).
     # Green-tier hot-reloadable (see RELOADABLE_FIELDS): a `prices` edit is
     # picked up by reload_config like any other green-tier field.
@@ -5199,7 +5200,7 @@ class OrchestratorConfig(BaseSettings):
     # same **invoke_kwargs forwarding path as backend= (task 2457) through
     # to invoke_agent(prices=...), so orchestrator.agents.invoke.
     # _estimate_cost() resolves this LIVE, operator-tunable table for
-    # codex/gemini/pi (claude ignores it — reports native cost) instead of
+    # codex/agy/pi (claude ignores it — reports native cost) instead of
     # always falling back to the packaged default_price_table(). steward.py
     # and cli.py's eval-flow invoke_agent() call sites do NOT yet pass
     # prices=config.prices — still a noted future follow-up.

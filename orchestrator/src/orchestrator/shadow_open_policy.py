@@ -2,7 +2,9 @@
 
 The pure open policy of the live shadow eval: deterministic sampling, the
 host-load verdict, a candidate's credentials and cost basis, the phase
-triggers, and two ordered gate walks. The block walk over a ``BlockInputs``
+triggers, and two ordered gate walks. Its one read of the world is an agy
+candidate's credential check, delegated to
+``agents/agy_backend.py::agy_signin_present``. The block walk over a ``BlockInputs``
 snapshot decides once whether a sampled task's block opens, for every arm;
 the arm walk over one ``ArmInputs`` per candidate then drops only the arm
 whose own facts refuse it. The coordinator
@@ -14,15 +16,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol
 
+from shared.backends import Backend
 from shared.psi import PsiSample
 from shared.task_statuses import TaskStatus
 
+from orchestrator.agents.agy_backend import agy_signin_present
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
@@ -112,7 +117,16 @@ _CREDENTIAL_ENV_KEYS = ('ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY')
 
 
 def candidate_has_credentials(config: EvalConfig) -> bool:
-    """False when the candidate names a credential key but it is blank."""
+    """False when the candidate's credential is missing.
+
+    A 'gemini' (Antigravity CLI) candidate signs in from the operator's
+    provisioned token file, not an env key, so it has credentials only when
+    ``agents/agy_backend.py::agy_signin_present`` finds that file. Every
+    other candidate lacks credentials when it names a credential key whose
+    value is blank.
+    """
+    if config.backend == Backend.GEMINI:
+        return agy_signin_present(os.environ)
     return not any(
         key in config.env_overrides and not config.env_overrides[key].strip()
         for key in _CREDENTIAL_ENV_KEYS

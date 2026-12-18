@@ -20,6 +20,7 @@ from pathlib import Path
 from shared.git_async import run_git
 
 from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.evals.configs import antigravity_plan_models
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.snapshots import (
     cleanup_eval_worktree,
@@ -149,7 +150,11 @@ async def release_cell(project_root: Path, worktree: Path) -> None:
 def charged_credits(
     request: CellRequest, tokens: TokenUsage | None, started_at: datetime, ended_at: datetime,
 ) -> float:
-    """The credits the candidate's own *tokens* cost on its plan; 0.0 for a metered cell."""
+    """The credits the candidate's own *tokens* cost on its plan; 0.0 for a metered cell.
+
+    An Antigravity-plan cell is 0.0 too: that plan bills an opaque quota, not
+    credits, and its plan-basis dollars come from the private price sheet.
+    """
     cell_id = request.cell.cell_id
     if request.cell.cost_basis is not CostBasis.SUBSCRIPTION:
         return 0.0
@@ -157,6 +162,12 @@ def charged_credits(
         logger.warning(f'Shadow cell {cell_id}: no candidate usage recorded, its credits are unmeasured (0.0)')
         return 0.0
     model = request.candidate.model
+    if model in antigravity_plan_models():
+        logger.info(
+            f"Shadow cell {cell_id}: {model} bills the Antigravity plan's opaque quota, not credits; "
+            'its plan-basis dollars come from the price sheet'
+        )
+        return 0.0
     charge = credits_for_usage(model, tokens, started_at=started_at, ended_at=ended_at)
     logger.info(
         f'Shadow cell {cell_id}: {model} charged {charge.credits} credits at coefficient {charge.coefficient}'

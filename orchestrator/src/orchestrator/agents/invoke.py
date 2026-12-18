@@ -1,4 +1,6 @@
-"""Multi-backend agent invocation: Claude Code, Codex, Gemini, pi, ZCode and MiMo Code CLIs.
+"""Multi-backend agent invocation: the Claude Code, Codex, Antigravity (agy), pi, ZCode and MiMo Code CLIs.
+
+Backend ``gemini`` drives Google's Gemini models through the Antigravity CLI, ``agy``.
 
 Claude-specific invocation is delegated to ``shared.cli_invoke`` so that
 other subsystems (e.g. fused-memory reconciliation) can reuse it without
@@ -36,6 +38,20 @@ from shared.secret_env import agent_subprocess_env
 from shared.sysprompt_digest import sysprompt_sha
 
 from orchestrator.agents.agent_run_home import require_operator_home
+from orchestrator.agents.agy_backend import (
+    AGY_SHUTDOWN_GRACE_SECS,
+    USAGE_READ_TIMEOUT_SECS,
+    agy_agent_result,
+    agy_argv,
+    agy_run_home,
+    agy_signin_token_path,
+    agy_spawn_env,
+    agy_stdin,
+    agy_usage_argv,
+    parse_agy_usage,
+    read_agy_run,
+    refuse_workspace_mcp,
+)
 from orchestrator.agents.mimo_backend import (
     MimoEndpoint,
     mimo_config_document,
@@ -71,7 +87,7 @@ def _estimate_cost(
     cached_input_tokens: int = 0,
 ) -> float:
     """Estimate USD cost for *model* from token counts (backends without
-    native cost reporting: codex, gemini).
+    native cost reporting: codex, gemini (agy), pi, zcode, mimo).
 
     *prices*, when provided, is a config-shaped map (e.g. ``config.prices``,
     or a plain dict of dicts) consulted first. When None, resolves to the
@@ -140,7 +156,8 @@ async def invoke_agent(
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
 
-    Dispatches to the appropriate backend (claude, codex, gemini, pi, zcode, mimo).
+    Dispatches to the appropriate backend (claude, codex, gemini through agy, pi,
+    zcode, mimo).
     *strict_mcp_config* (claude backend ONLY): when True, ``--strict-mcp-config``
     is emitted alongside ``--mcp-config`` so the invocation is scoped to only
     the servers in *mcp_config*, ignoring the ambient project ``.mcp.json``
@@ -229,11 +246,12 @@ async def invoke_agent(
             canon_root=canon_root,
         )
     elif backend == 'gemini':
-        return await _invoke_gemini(
+        return await _invoke_agy(
             prompt=prompt, system_prompt=system_prompt, cwd=cwd, model=model,
-            max_budget_usd=max_budget_usd, mcp_config=mcp_config,
-            sandbox_modules=sandbox_modules, sandbox_extras=sandbox_extras,
-            effort=effort,
+            max_turns=max_turns, max_budget_usd=max_budget_usd,
+            allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
+            mcp_config=mcp_config, sandbox_modules=sandbox_modules,
+            sandbox_extras=sandbox_extras, effort=effort,
             timeout_seconds=timeout_seconds, prices=prices,
             runner=runner,
             canon_root=canon_root,
@@ -865,148 +883,6 @@ def _parse_codex_output(
     )
 
 
-# ---------------------------------------------------------------------------
-# Gemini backend
-# ---------------------------------------------------------------------------
-
-# The two API-key variables the gemini CLI reads (task 7311, measured).
-GEMINI_CREDENTIAL_VARS = frozenset({'GEMINI_API_KEY', 'GOOGLE_API_KEY'})
-
-async def _invoke_gemini(
-    prompt: str,
-    system_prompt: str,
-    cwd: Path,
-    model: str,
-    max_budget_usd: float,
-    mcp_config: dict | None,
-    sandbox_modules: list[str] | None,
-    effort: str | None,
-    sandbox_extras: list[str] | None = None,
-    timeout_seconds: float | None = None,
-    prices: dict[str, Any] | None = None,
-    *,
-    runner: CliRunner,
-    canon_root: str = '',
-) -> AgentResult:
-    """Invoke Google Gemini CLI."""
-    temp_files: list[Path] = []
-    try:
-        # Write system prompt as GEMINI.md
-        gemini_md = cwd / 'GEMINI.md'
-        _write_temp_instruction_file(gemini_md, system_prompt)
-        temp_files.append(gemini_md)
-
-        # Write .gemini/settings.json (MCP config + thinking level)
-        gemini_dir = cwd / '.gemini'
-        gemini_dir.mkdir(exist_ok=True)
-        settings_path = gemini_dir / 'settings.json'
-        _write_gemini_settings(settings_path, mcp_config, effort)
-        temp_files.append(settings_path)
-
-        cmd = ['gemini', '-p', prompt, '-m', model, '-o', 'json', '--yolo']
-
-        cmd, env = _sandbox_spawn(
-            cmd, agent_subprocess_env(os.environ, credentials=GEMINI_CREDENTIAL_VARS),
-            cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
-        )
-
-        result = await runner(
-            cmd, cwd, env, backend='gemini', model=model, timeout_seconds=timeout_seconds,
-            transcript=None,
-        )
-        return _parse_gemini_output(result, model, prices)
-
-    finally:
-        for f in temp_files:
-            f.unlink(missing_ok=True)
-
-
-def _parse_gemini_output(
-    result: SubprocessResult,
-    model: str,
-    prices: dict[str, Any] | None = None,
-) -> AgentResult:
-    """Parse Gemini JSON output into AgentResult.
-
-    timed_out is propagated directly from result.timed_out on every return path.
-    *prices*, when provided, is forwarded to _estimate_cost (see there for the
-    resolution order when None).
-    """
-    if not result.stdout.strip():
-        return AgentResult(
-            success=False,
-            output='Agent produced no output',
-            subtype='error_empty_output',
-            stderr=result.stderr,
-            timed_out=result.timed_out,
-        )
-
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return AgentResult(
-            success=result.returncode == 0,
-            output=result.stdout,
-            subtype='text_output',
-            stderr=result.stderr,
-            timed_out=result.timed_out,
-        )
-
-    # Gemini output: {"response": "...", "stats": {"input_tokens": N, "output_tokens": N}}
-    output_text = data.get('response', data.get('result', ''))
-    stats = data.get('stats') or {}
-    input_tokens = stats.get('input_tokens') or 0
-    output_tokens = stats.get('output_tokens') or 0
-
-    cost = _estimate_cost(model, input_tokens, output_tokens, prices)
-
-    return AgentResult(
-        success=result.returncode == 0,
-        output=output_text,
-        cost_usd=cost,
-        cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
-        duration_ms=result.duration_ms,
-        turns=stats.get('turns', 0),
-        session_id=data.get('session_id', ''),
-        structured_output=data.get('structured_output'),
-        subtype='success' if result.returncode == 0 else 'error',
-        stderr=result.stderr,
-        timed_out=result.timed_out,
-    )
-
-
-def _write_gemini_settings(
-    settings_path: Path,
-    mcp_config: dict | None,
-    effort: str | None,
-) -> None:
-    """Write .gemini/settings.json with MCP servers and thinking level."""
-    settings: dict[str, Any] = {}
-
-    # Map effort to Gemini thinking levels
-    if effort:
-        thinking_map = {
-            'low': 'low',
-            'medium': 'medium',
-            'high': 'high',
-            'max': 'max',
-        }
-        settings['thinkingLevel'] = thinking_map.get(effort, 'high')
-
-    # Convert MCP config to Gemini format
-    if mcp_config:
-        mcp_servers = {}
-        for name, cfg in mcp_config.get('mcpServers', {}).items():
-            mcp_servers[name] = {
-                'command': cfg.get('command', ''),
-                'args': cfg.get('args', []),
-            }
-            if 'env' in cfg:
-                mcp_servers[name]['env'] = cfg['env']
-        if mcp_servers:
-            settings['mcpServers'] = mcp_servers
-
-    settings_path.write_text(json.dumps(settings, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -1069,8 +945,7 @@ def _pi_thinking(effort: str | None) -> str | None:
     recognized effort passes through unchanged. An unset/empty effort
     returns None (caller omits ``--thinking`` entirely); an unrecognized
     non-empty effort string falls back to pi's 'high' level rather than
-    being silently dropped, mirroring _write_gemini_settings'
-    ``thinking_map.get(effort, 'high')`` pattern.
+    being silently dropped.
     """
     if not effort:
         return None
@@ -1095,7 +970,7 @@ def _parse_pi_output(
     content[type=="text"].text of the *terminal* (last) assistant message.
 
     timed_out/duration_ms are propagated from *result* unchanged, exactly
-    like _parse_codex_output / _parse_gemini_output.
+    like _parse_codex_output.
     """
     if not result.stdout.strip():
         return AgentResult(
@@ -1586,6 +1461,80 @@ async def _invoke_mimo(
             model, uncached + cached, output, prices, cached_input_tokens=cached,
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Gemini backend — Google's Antigravity CLI (agy); its translation layer is
+# orchestrator.agents.agy_backend
+# ---------------------------------------------------------------------------
+
+async def _invoke_agy(
+    prompt: str,
+    system_prompt: str,
+    cwd: Path,
+    model: str,
+    max_turns: int,
+    max_budget_usd: float,
+    allowed_tools: list[str] | None,
+    disallowed_tools: list[str] | None,
+    mcp_config: dict | None,
+    sandbox_modules: list[str] | None,
+    sandbox_extras: list[str] | None,
+    effort: str | None,
+    timeout_seconds: float | None,
+    prices: dict[str, Any] | None,
+    *,
+    runner: CliRunner,
+    canon_root: str = '',
+) -> AgentResult:
+    """Run one agy turn in a private run home on the Antigravity plan sign-in; after a failure, read the plan's quota in that home."""
+    if timeout_seconds is None:
+        raise ValueError(
+            'the gemini backend needs timeout_seconds: agy has no turn or cost bound, so its '
+            '--print-timeout and the wall-clock watchdog behind it are its only ceiling '
+            '(plans/antigravity-harness-probe-2026-12.md)',
+        )
+    logger.debug(
+        'gemini backend: max_turns=%r max_budget_usd=%r allowed_tools=%r disallowed_tools=%r '
+        'are not enforced by agy; only the wall clock (timeout_seconds=%r) bounds it',
+        max_turns, max_budget_usd, allowed_tools, disallowed_tools, timeout_seconds,
+    )
+    base_env = dict(os.environ)
+    operator_home = require_operator_home(base_env, backend='gemini')
+    refuse_workspace_mcp(cwd)
+
+    def cost_of(uncached: int, output: int, cached: int) -> float:
+        return _estimate_cost(model, uncached + cached, output, prices, cached_input_tokens=cached)
+
+    with agy_run_home(
+        system_prompt=system_prompt, mcp_config=mcp_config,
+        signin_token=agy_signin_token_path(base_env), operator_home=operator_home,
+    ) as home:
+        env = agy_spawn_env(base_env, home)
+        extras = [*(sandbox_extras or []), str(home.root)]
+
+        async def spawn(argv: list[str], timeout: float, stdin: bytes) -> SubprocessResult:
+            cmd, wrapped_env = _sandbox_spawn(argv, env, cwd, sandbox_modules, extras, canon_root=canon_root)
+            return await runner(
+                cmd, cwd, wrapped_env, backend='gemini', model=model, timeout_seconds=timeout,
+                stdin_data=stdin, transcript=None,
+            )
+
+        run = read_agy_run(await spawn(
+            agy_argv(model, effort, timeout_seconds), timeout_seconds + AGY_SHUTDOWN_GRACE_SECS,
+            agy_stdin(prompt).encode(),
+        ))
+        if not run.needs_quota_read:
+            return agy_agent_result(run, cost_of=cost_of, quota=None)
+        usage = await spawn(agy_usage_argv(), USAGE_READ_TIMEOUT_SECS, b'')
+    quota = parse_agy_usage(usage.stdout) if usage.returncode == 0 else None
+    if quota is None:
+        logger.warning(
+            'gemini backend: the quota read after a failed agy run is unusable (rc=%d), so a '
+            'plan-quota refusal is told only by its text: %.200r',
+            usage.returncode, usage.stdout or usage.stderr,
+        )
+    return agy_agent_result(run, cost_of=cost_of, quota=quota)
 
 
 def _write_temp_instruction_file(path: Path, content: str) -> None:

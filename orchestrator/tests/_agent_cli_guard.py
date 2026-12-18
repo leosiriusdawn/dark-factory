@@ -11,12 +11,17 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
-AGENT_CLI_BINARIES: frozenset[str] = frozenset({'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'})
+# The executable each agent-CLI backend spawns; backend 'gemini' drives Google's Antigravity CLI, `agy`.
+BACKEND_BINARIES: Mapping[str, str] = MappingProxyType({
+    'claude': 'claude', 'codex': 'codex', 'gemini': 'agy', 'pi': 'pi', 'zcode': 'zcode', 'mimo': 'mimo',
+})
+AGENT_CLI_BINARIES: frozenset[str] = frozenset(BACKEND_BINARIES.values())
 SPAWNS_AGENT_CLI_MARKER = 'spawns_agent_cli'
 
 

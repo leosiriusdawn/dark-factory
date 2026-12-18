@@ -985,7 +985,7 @@ class _SlowTaskGate:
 
 
 _HELD_CELL_TOKENS = TokenUsage(input_tokens=1_000_000)
-_HELD_CELL_MODELS = {'implementer': 'gpt-5.4', 'reviewer': 'o4-mini', 'judge': 'gemini-3-flash'}
+_HELD_CELL_MODELS = {'implementer': 'gpt-5.4', 'reviewer': 'o4-mini', 'judge': 'gpt-6.2-sol'}
 
 
 def _priced_usage(role: str, model: str) -> InvocationUsage:
