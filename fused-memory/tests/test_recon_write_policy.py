@@ -2440,8 +2440,9 @@ def _task_8162(**overrides) -> dict:
 
 class TestGate2PendingAwaitingDependency:
     """The bare project lock no longer rejects a recon-stage status write for an
-    unclaimed pending normal task whose local dependency is positively unmet: the
-    scheduler will not dispatch it, so there is no pipeline to race.
+    unclaimed pending normal task whose local dependency is positively unmet, but
+    only for a terminal recon write: a dispatch that raced it is refused at the
+    interceptor's terminal-exit gate.
 
     Real detector, lock forced live, git against the non-existent '/project'
     (fails safe to no worktree and no commit) unless patched.
@@ -2607,6 +2608,43 @@ class TestGate2PendingAwaitingDependency:
 
         assert verdict.is_rejection is rejected
         assert (verdict.error_type == 'ReconLiveWorkflowWriteRejected') is rejected
+
+    @pytest.mark.parametrize(
+        ('target_status', 'rejected'),
+        [('cancelled', False), ('done', False), ('blocked', True), ('deferred', True)],
+    )
+    @pytest.mark.asyncio
+    async def test_check_drops_the_lock_only_for_a_terminal_target(
+        self, monkeypatch, target_status, rejected,
+    ):
+        self._force_orchestrator_live(monkeypatch)
+
+        verdict = await _check(
+            'set_task_status',
+            task_id='8162',
+            project_root='/project',
+            target_status=target_status,
+            live_status='pending',
+            task_metadata={'task_kind': 'normal'},
+            task_snapshot=_task_8162(),
+            dependency_statuses={'9739': 'in-progress'},
+        )
+
+        assert verdict.is_rejection is rejected
+        assert (verdict.error_type == 'ReconLiveWorkflowWriteRejected') is rejected
+
+    @pytest.mark.asyncio
+    async def test_non_terminal_recon_write_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(), {'9739': 'pending'})
+
+        result = await interceptor.set_task_status(
+            '8162', 'blocked', '/project', agent_id=AGENT_ID,
+        )
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
 
 
 class _FakeStatusReader:
