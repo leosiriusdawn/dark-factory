@@ -341,7 +341,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/tests/test_merger_disposition_verdict.py': XI3,
     'orchestrator/tests/test_merger_failure.py': XI3,
     'orchestrator/tests/test_metrics.py': XI3,
-    'orchestrator/tests/test_mimo_backend.py': XI3,
     'orchestrator/tests/test_review_checkpoint_cap.py': XI3,
     'orchestrator/tests/test_review_checkpoint_degraded_outcomes.py': XI3,
     'orchestrator/tests/test_review_checkpoint_dispatch_argv.py': XI3,
