@@ -1389,6 +1389,10 @@ class EventType(StrEnum):
     shadow_cell_skipped = 'shadow_cell_skipped'
     shadow_cell_settled = 'shadow_cell_settled'
     shadow_cell_ended = 'shadow_cell_ended'
+    # shadow_storm_resumed — one row per storm pause lifted. task_id null.
+    #   Producer: orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator.resume.
+    #   Payload: {lifted_by, escalation_id, cause, detail, paused_at, resumed_at}
+    shadow_storm_resumed = 'shadow_storm_resumed'
 
     # startup_step_failed — one row per startup step whose outcome is not ok
     #   (plans/startup-hardening-prd.md §3.1). Producer:

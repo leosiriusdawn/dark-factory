@@ -1479,15 +1479,38 @@ class ShadowCoordinator:
         """The latest pause this coordinator observed or wrote; advisory, never the open gate."""
         return self._storm
 
-    async def resume(self) -> bool:
-        """Lift the pause, restarting every storm window now; False when none stood."""
+    async def resume(self, *, lifted_by: str, escalation_id: str) -> ShadowStormRecord | None:
+        """Lift the standing pause, restarting every storm window now; the pause it cleared, or None when none stood."""
         async with self._storm_lock:
-            resumed = await asyncio.to_thread(
-                self._deps.store.resume_shadow_storm, self.project_id, self._deps.clock(),
+            cleared = await asyncio.to_thread(
+                self._lift_standing, self._deps.clock(), lifted_by, escalation_id,
             )
             self._storm = _UNPAUSED
-            self._cost_unreadable_streak = 0
-        return resumed
+            if cleared is not None:
+                self._cost_unreadable_streak = 0
+        return cleared
+
+    def _lift_standing(
+        self, now: datetime, lifted_by: str, escalation_id: str,
+    ) -> ShadowStormRecord | None:
+        """Read the row, lift it and record the lift, all in one thread hop under the storm lock."""
+        store = self._deps.store
+        standing = store.get_shadow_storm(self.project_id)
+        if not standing.paused or not store.resume_shadow_storm(self.project_id, now):
+            return None
+        resumed_at = store.get_shadow_storm(self.project_id).resumed_at
+        self._deps.events.emit(
+            EventType.shadow_storm_resumed,
+            data={
+                'lifted_by': lifted_by,
+                'escalation_id': escalation_id,
+                'cause': standing.cause.value if standing.cause is not None else None,
+                'detail': standing.detail,
+                'paused_at': standing.paused_at.isoformat() if standing.paused_at else None,
+                'resumed_at': resumed_at.isoformat() if resumed_at else None,
+            },
+        )
+        return standing
 
     async def _evaluate_storm(self) -> None:
         """Pause on a tripped storm guard; run after every cell end, expire and start. Never raises.
