@@ -2686,6 +2686,17 @@ The L1 rotation investigates first. A record reaching you is one it could not di
 2. Offer: (A) link or own the cause in an existing task; (B) file a fix task; (C) file a design-discussion gate (`execution_class="decision"`).
 3. Leave the escalation pending until the human picks one, and append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while it is pending.
 
+### `shadow_eval_storm` (blocking, L1/L2)
+
+The shadow coordinator files one L1 under the sentinel `task_id` `shadow-eval-storm-<project_id>`, role `orchestrator-scheduler`, when a storm guard trips (daily budget, failure streak, cost ratio or unreadable production cost) and pauses shadow eval for the project. The pause is durable and survives restarts.
+
+The act that lifts it is resolving that record with action `resume` through `resolve_issue`. `resolve_issue` without an `action` counts as `resume`, so ending the campaign takes an explicit `action='close_only'`. Any action other than `resume` leaves shadow eval paused, as does an in-process close that recorded no action. The harness appends the outcome to the record's resolution: the cleared cause and detail, or why nothing was lifted. If the condition still holds after a resume, shadow eval pauses again and files a new record. `OPERATIONS.md` §"Storm escape" has the full behaviour.
+
+**Handling:**
+1. Tell the human about the trip, with its cause and the record's detail.
+2. Never resume on your own. Leave the record pending, and append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while it is pending.
+3. The human's ruling decides: `resolve_issue(action='resume')` lifts the pause, and `resolve_issue(action='close_only')` ends the campaign with shadow eval left paused. Always pass the action: leaving it out means `resume`.
+
 ### `recon_*` categories
 
 `recon_failure`, `recon_backlog_overflow`, `recon_stale_run`, `recon_integrity_issue` — these are all fused-memory reconciliation problems.

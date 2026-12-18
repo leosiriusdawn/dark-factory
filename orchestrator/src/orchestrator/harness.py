@@ -350,6 +350,7 @@ from orchestrator.service_restart import (
     schedule_detached_systemd_restart,
 )
 from orchestrator.shadow_eval import ShadowCoordinator
+from orchestrator.shadow_storm_escalation import answer_storm_resolution, is_storm_record
 from orchestrator.shadow_wiring import SHADOW_SETTLE_INTERVAL_SECS, build_shadow_coordinator
 from orchestrator.slot_exception_backstop import (
     SlotExceptionStreaks,
@@ -17975,6 +17976,12 @@ class Harness:
                     label=f'auto-resume-scheduler (via {escalation.id})',
                 )
 
+        # The shadow-eval storm L1 names no task: its answer is the live
+        # coordinator's, and it must not reach the task action dispatch below.
+        if is_storm_record(escalation):
+            self._answer_shadow_storm(escalation)
+            return
+
         # Unified action dispatch — β (task 1620).
         # _resolve_escalation_action maps the escalation to a canonical action
         # string (resume/close_only/restart/park/abandon) using the explicit
@@ -18672,6 +18679,18 @@ class Harness:
                 "re-issue resolve_issue(action='restart', recut=True) on a fresh "
                 'escalation.'
             ),
+        )
+
+    def _answer_shadow_storm(self, escalation) -> None:
+        """Schedule shadow_storm_escalation.py::answer_storm_resolution for a closed storm record."""
+        self._schedule_coro_threadsafe(
+            answer_storm_resolution(
+                escalation,
+                self._cascade_parent(escalation),
+                coordinator=self._shadow_coordinator,
+                queue=self._escalation_queue,
+            ),
+            label=f'shadow-storm answer (via {escalation.id})',
         )
 
     def _cascade_parent(self, escalation) -> Escalation | None:
