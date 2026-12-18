@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from _falkor_index_doubles import LIVE_HEADER, rows_for
+from _falkordb_soak_fixtures import sample as _sample
 from _fm_helpers import load_script_module
 from graphiti_core.driver.falkordb import STOPWORDS
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -182,7 +183,17 @@ CONNECTING_COMMANDS: dict[str, list[str]] = {
     'stopwords': ['stopwords'],
     'in-list fresh': ['in-list', '--fresh'],
     'in-list migrated': ['in-list', '--graph', GRAPH],
+    'search-results': ['search-results', '--graph', GRAPH, '--sample', '{sample}'],
 }
+
+
+def _argv(command: str, port: str, tmp_path: Path) -> list[str]:
+    """*command*'s argv on 127.0.0.1:*port*, with a written sample file standing in for ``{sample}``."""
+    sample_file = tmp_path / 'sample.json'
+    sample_file.write_text(json.dumps(_sample().to_json()))
+    name, *rest = CONNECTING_COMMANDS[command]
+    rest = [str(sample_file) if arg == '{sample}' else arg for arg in rest]
+    return [name, '--host', '127.0.0.1', '--port', port, *rest, '--out', str(tmp_path / 'p.json')]
 
 
 class TestEndpointGuard:
@@ -191,10 +202,8 @@ class TestEndpointGuard:
     def test_production_and_shared_scratch_are_refused_before_connecting(self, command: str, port: str,
                                                                           tmp_path: Path) -> None:
         connected: list[Any] = []
-        name, *rest = CONNECTING_COMMANDS[command]
 
-        rc = _mod.main([name, '--host', '127.0.0.1', '--port', port, *rest, '--out', str(tmp_path / 'p.json')],
-                       connect=connected.append)
+        rc = _mod.main(_argv(command, port, tmp_path), connect=connected.append)
 
         assert rc != 0
         assert connected == []
@@ -202,11 +211,8 @@ class TestEndpointGuard:
 
     @pytest.mark.parametrize('command', sorted(CONNECTING_COMMANDS))
     def test_a_private_port_connects_through_the_injected_factory(self, command: str, tmp_path: Path) -> None:
-        name, *rest = CONNECTING_COMMANDS[command]
-
         with pytest.raises(Reached) as reached:
-            _mod.main([name, '--host', '127.0.0.1', '--port', PRIVATE_PORT, *rest, '--out',
-                       str(tmp_path / 'p.json')], connect=_reach)
+            _mod.main(_argv(command, PRIVATE_PORT, tmp_path), connect=_reach)
 
         assert reached.value.args[0].port == int(PRIVATE_PORT)
 
@@ -447,3 +453,149 @@ class TestInListMigrated:
         assert [f"['{STOPWORDS[0]}'," in q for q in graph.in_list_reads()] == [False, True]
         assert (record['graph'], record['mode'], record['outcome']) == (GRAPH, 'migrated', 'error reply')
         assert record['deleted'] is None
+
+
+class Found:
+    def __init__(self, uuid: str) -> None:
+        self.uuid = uuid
+
+
+class FakeSearchBackend:
+    """Answers each query with the uuids in *answers*, or raises the exception stored there."""
+
+    def __init__(self, answers: Mapping[str, list[str] | Exception]) -> None:
+        self.answers = dict(answers)
+        self.calls: list[tuple[str, str, dict]] = []
+        self.closed = False
+
+    def _answer(self, kind: str, query: str, **kwargs: Any) -> list[Found]:
+        self.calls.append((kind, query, kwargs))
+        answer = self.answers.get(query, [])
+        if isinstance(answer, Exception):
+            raise answer
+        return [Found(uuid) for uuid in answer]
+
+    async def search(self, query: str, **kwargs: Any) -> list[Found]:
+        return self._answer('search', query, **kwargs)
+
+    async def search_nodes(self, query: str, **kwargs: Any) -> list[Found]:
+        return self._answer('search_nodes', query, **kwargs)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TestSearchResults:
+    def _run(self, tmp_path: Path, backend: FakeSearchBackend, *, graph: str = GRAPH) -> tuple[int, Any, list]:
+        sample_file = tmp_path / 'sample.json'
+        sample_file.write_text(json.dumps(_sample().to_json()))
+        out = tmp_path / 'search.json'
+        built: list[tuple[Any, Any]] = []
+        client = object()
+
+        def factory(client_: Any, sample: Any) -> FakeSearchBackend:
+            built.append((client_, sample))
+            return backend
+
+        rc = _mod.main(['search-results', '--host', '127.0.0.1', '--port', PRIVATE_PORT, '--graph', graph,
+                        '--sample', str(sample_file), '--out', str(out)],
+                       connect=lambda endpoint: client, backend_factory=factory)
+        assert all(client_ is client for client_, _ in built)
+        return rc, json.loads(out.read_text()) if out.exists() else None, built
+
+    def test_every_sampled_edge_and_entity_records_its_result_uuids_in_order(self, tmp_path: Path) -> None:
+        backend = FakeSearchBackend({'fact number 0': ['edge-2', 'edge-0'], 'entity name 1': ['ent-1', 'ent-3']})
+
+        rc, record, built = self._run(tmp_path, backend)
+
+        assert rc == 0 and len(built) == 1 and backend.closed
+        assert (record['graph'], record['seed'], record['top_n']) == (GRAPH, 7, 10)
+        assert [item['uuid'] for item in record['search']] == ['edge-0', 'edge-1', 'edge-2', 'edge-3']
+        assert [item['uuid'] for item in record['search_nodes']] == ['ent-0', 'ent-1', 'ent-2', 'ent-3']
+        assert record['search'][0] == {'uuid': 'edge-0', 'results': ['edge-2', 'edge-0'], 'error': None}
+        assert record['search_nodes'][1]['results'] == ['ent-1', 'ent-3']
+        assert ('search', 'fact number 0', {'group_ids': [GRAPH], 'num_results': 10}) in backend.calls
+        assert ('search_nodes', 'entity name 1', {'group_ids': [GRAPH], 'max_nodes': 10}) in backend.calls
+
+    def test_a_failed_call_is_recorded_on_its_item(self, tmp_path: Path) -> None:
+        backend = FakeSearchBackend({'fact number 2': ResponseError('Query timed out')})
+
+        rc, record, _ = self._run(tmp_path, backend)
+
+        assert rc == 0
+        assert record['search'][2] == {'uuid': 'edge-2', 'results': None,
+                                       'error': {'type': 'ResponseError', 'message': 'Query timed out'}}
+        assert len(record['search']) == 4
+
+    def test_a_sample_of_another_graph_is_refused(self, tmp_path: Path) -> None:
+        backend = FakeSearchBackend({})
+
+        rc, record, built = self._run(tmp_path, backend, graph='other_graph')
+
+        assert rc != 0 and record is None and built == []
+
+
+def _search_file(tmp_path: Path, name: str, search: list[list[str] | None],
+                 search_nodes: list[list[str] | None] | None = None, **overrides: Any) -> str:
+    def items(prefix: str, results: list[list[str] | None]) -> list[dict]:
+        return [{'uuid': f'{prefix}-{n}', 'results': r,
+                 'error': None if r is not None else {'type': 'ResponseError', 'message': 'boom'}}
+                for n, r in enumerate(results)]
+
+    record = {'graph': GRAPH, 'seed': 7, 'top_n': 10, 'search': items('edge', search),
+              'search_nodes': items('ent', search_nodes if search_nodes is not None else [['x']])}
+    record.update(overrides)
+    path = tmp_path / f'{name}.json'
+    path.write_text(json.dumps(record))
+    return str(path)
+
+
+class TestOverlap:
+    def _overlap(self, tmp_path: Path, control: str, candidate: str) -> tuple[int, Any]:
+        out = tmp_path / 'overlap.json'
+        rc = _mod.main(['overlap', control, candidate, '--out', str(out)], connect=_reach)
+        return rc, json.loads(out.read_text()) if out.exists() else None
+
+    def test_per_item_intersection_union_and_jaccard(self, tmp_path: Path) -> None:
+        control = _search_file(tmp_path, 'c', [['a', 'b', 'c'], ['a', 'b'], ['p']])
+        candidate = _search_file(tmp_path, 'k', [['a', 'b', 'd'], ['b', 'a'], ['p']])
+
+        rc, out = self._overlap(tmp_path, control, candidate)
+
+        search = out['kinds']['search']
+        assert rc == 0
+        assert [(i['uuid'], i['intersection'], i['union'], i['jaccard']) for i in search['items']] == [
+            ('edge-0', 2, 4, 0.5), ('edge-1', 2, 2, 1.0), ('edge-2', 1, 1, 1.0)]
+        assert search['mean_jaccard'] == pytest.approx(2.5 / 3)
+        assert search['min_jaccard'] == 0.5
+        assert search['identical'] == 1
+        assert search['top_changed'] == 1
+        assert out['kinds']['search_nodes']['identical'] == 1
+
+    def test_an_item_errored_on_either_side_is_counted_not_scored(self, tmp_path: Path) -> None:
+        control = _search_file(tmp_path, 'c', [None, ['a'], ['b']])
+        candidate = _search_file(tmp_path, 'k', [['a'], ['a'], None])
+
+        _, out = self._overlap(tmp_path, control, candidate)
+
+        search = out['kinds']['search']
+        assert [i['uuid'] for i in search['items']] == ['edge-1']
+        assert search['errored'] == ['edge-0', 'edge-2']
+        assert (search['mean_jaccard'], search['min_jaccard']) == (1.0, 1.0)
+
+    @pytest.mark.parametrize('overrides', [{'graph': 'other_graph'}, {'seed': 8}])
+    def test_files_of_a_different_graph_or_seed_are_refused(self, tmp_path: Path, overrides: dict) -> None:
+        control = _search_file(tmp_path, 'c', [['a']])
+        candidate = _search_file(tmp_path, 'k', [['a']], **overrides)
+
+        rc, out = self._overlap(tmp_path, control, candidate)
+
+        assert rc != 0 and out is None
+
+    def test_files_of_a_different_item_set_are_refused(self, tmp_path: Path) -> None:
+        control = _search_file(tmp_path, 'c', [['a'], ['b']])
+        candidate = _search_file(tmp_path, 'k', [['a']])
+
+        rc, out = self._overlap(tmp_path, control, candidate)
+
+        assert rc != 0 and out is None
