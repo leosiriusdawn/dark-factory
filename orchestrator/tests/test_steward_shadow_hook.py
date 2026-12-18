@@ -413,7 +413,7 @@ class TestSinkNeverAffectsProduction:
 @pytest.mark.asyncio
 class TestInvocationEndData:
     @pytest.mark.parametrize(
-        ('subtype', 'killed'), [(CliSubtype.ERROR_MAX_BUDGET_USD, True), ('success', False), ('', False)],
+        ('subtype', 'killed'), [(CliSubtype.ERROR_MAX_BUDGET_USD, True), (CliSubtype.SUCCESS, False), ('', False)],
     )
     async def test_budget_killed_tracks_the_budget_exhausted_subtype(
         self, make_steward, queue, l0, subtype, killed,

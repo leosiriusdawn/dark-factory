@@ -37,8 +37,17 @@ T1 = '2026-11-23T11:00:00+00:00'
 
 
 def _make_workflow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, event_store: _RecordingEventStore | None = None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    event_store: _RecordingEventStore | None = None,
+    verdicts: tuple[AccountVerdict, ...] = (),
 ) -> TaskWorkflow:
+    """A workflow over real artifacts whose gate answers one observe per entry of *verdicts*.
+
+    The default scripts none, so a test that never reaches the cap-retry loop
+    says so: an unexpected observe fails in ``make_gate_mock``.
+    """
     assignment = MagicMock()
     assignment.task_id = _TASK_ID
     assignment.task = {'id': _TASK_ID, 'title': 'T', 'description': 'd'}
@@ -80,10 +89,15 @@ def _make_workflow(
     monkeypatch.setattr(wf, '_build_agent_env', MagicMock(return_value=None))
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
+        verdicts=verdicts,
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
     return wf
+
+
+# A declined retry observes once (the cap); a retry that dispatches observes twice.
+_CAPPED_ONLY = (AccountVerdict.CAPPED,)
+_CAPPED_THEN_SERVED = (AccountVerdict.CAPPED, AccountVerdict.SERVED)
 
 
 def _write_plan(artifacts: TaskArtifacts, *, finalized_at: str | None) -> None:
@@ -131,7 +145,7 @@ def _events(rec: _RecordingEventStore, event_type: EventType) -> list[dict]:
 class TestReDispatchAfterConfirmIsDeclined:
     async def test_retry_after_the_run_confirmed_its_plan_is_declined_and_salvaged(self, tmp_path, monkeypatch):
         rec = _RecordingEventStore()
-        wf = _make_workflow(tmp_path, monkeypatch, event_store=rec)
+        wf = _make_workflow(tmp_path, monkeypatch, event_store=rec, verdicts=_CAPPED_ONLY)
         artifacts = wf.artifacts
         assert artifacts is not None
         builder = AsyncMock(return_value='BRIEF')
@@ -149,7 +163,7 @@ class TestReDispatchAfterConfirmIsDeclined:
         assert _events(rec, EventType.plan_salvaged)
 
     async def test_retry_of_an_unconfirmed_plan_still_dispatches(self, tmp_path, monkeypatch):
-        wf = _make_workflow(tmp_path, monkeypatch)
+        wf = _make_workflow(tmp_path, monkeypatch, verdicts=_CAPPED_THEN_SERVED)
         artifacts = wf.artifacts
         assert artifacts is not None
         builder = AsyncMock(return_value='BRIEF')
@@ -170,7 +184,7 @@ class TestReDispatchAfterConfirmIsDeclined:
         assert outcome is None
 
     async def test_revalidation_reconfirmed_with_a_new_stamp_is_declined(self, tmp_path, monkeypatch):
-        wf = _make_workflow(tmp_path, monkeypatch)
+        wf = _make_workflow(tmp_path, monkeypatch, verdicts=_CAPPED_ONLY)
         artifacts = wf.artifacts
         assert artifacts is not None
         _write_plan(artifacts, finalized_at=T0)
@@ -187,7 +201,7 @@ class TestReDispatchAfterConfirmIsDeclined:
         assert wf.plan['_finalized_at'] == T1
 
     async def test_revalidation_leaving_the_prior_stamp_still_retries(self, tmp_path, monkeypatch):
-        wf = _make_workflow(tmp_path, monkeypatch)
+        wf = _make_workflow(tmp_path, monkeypatch, verdicts=_CAPPED_THEN_SERVED)
         artifacts = wf.artifacts
         assert artifacts is not None
         _write_plan(artifacts, finalized_at=T0)

@@ -166,8 +166,6 @@ def _codex_cap_agent_result():
     the payload is a live probe of whether ``backend=`` actually reached
     ``classify_invocation``.
     """
-    from shared.cli_result import AgentResult
-
     return AgentResult(
         success=False,
         output='stream error: usage limit reached for this account',
@@ -180,8 +178,6 @@ def _codex_cap_agent_result():
 
 def _wedged_agent_result():
     """A zero-output CLI wedge: full timeout, zero transcript turns, zero cost."""
-    from shared.cli_result import AgentResult
-
     return AgentResult(
         success=False,
         output='',

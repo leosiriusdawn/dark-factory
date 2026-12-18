@@ -21,7 +21,7 @@ import pytest
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation.queue import EscalationQueue
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_result import AgentResult
+from shared.cli_result import AgentResult, CliSubtype
 from shared.testing import make_gate_mock
 from shared.usage_gate import AccountVerdict
 
@@ -202,7 +202,7 @@ class TestDeclinedRunIsNoVerdictOnTheEscalation:
                 duration_ms=900_000, stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
             ),
             AgentResult(
-                success=False, output='', subtype='error_empty_output',
+                success=False, output='', subtype=CliSubtype.ERROR_EMPTY_OUTPUT,
                 stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
             ),
         ],
