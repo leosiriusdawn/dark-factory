@@ -24,6 +24,7 @@ from _falkordb_soak_fixtures import GRAPH, sampled_backend_module
 from _falkordb_soak_fixtures import sample as _sample
 from _falkordb_soak_fixtures import vector as _vector
 from _fm_helpers import load_script_module
+from falkordb.asyncio.graph import AsyncGraph
 from falkordb.execution_plan import ExecutionPlan
 from graphiti_core.edges import EntityEdge, EpisodicEdge
 from graphiti_core.nodes import EntityNode, EpisodicNode
@@ -204,7 +205,7 @@ class TestRunSequential:
         assert [(op, cypher) for op, cypher, _ in recorder.captured] == [
             ('a', 'MATCH (a) RETURN 0'), ('w', 'MATCH (w) RETURN 0')]
         assert calls == [('a', i) for i in range(5)] + [('w', i) for i in range(3)]
-        assert (record['a']['summary']['n'], record['w']['summary']['n']) == (4, 2)
+        assert (record['a']['wall']['n'], record['w']['wall']['n']) == (4, 2)
         assert recorder.op is None
 
     @pytest.mark.asyncio
@@ -230,7 +231,7 @@ class TestRunSequential:
 
         assert record['search_nodes']['warm_up_errors'] == {
             'UnsampledText': {'count': 1, 'first_message': 'no sampled vector for text'}}
-        assert record['search_nodes']['summary'] is None
+        assert record['search_nodes']['wall'] is None
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -355,6 +356,147 @@ class TestRunConcurrent:
         assert len(write_indices) == len(set(write_indices))
 
 
+def _metered_op(name: str, meter: Any, clock: FakeClock, statement_ms: tuple[float, ...], *,
+                log: list[tuple[str, float]] | None = None, fail_on: set[int] = frozenset()) -> Any:
+    """An op whose call issues one statement per entry of *statement_ms*, noting each on *meter* the way
+    RecordingGraph does, awaiting between statements so concurrent calls really interleave."""
+
+    async def call(i: int) -> None:
+        clock.now += 0.004
+        for ms in statement_ms:
+            meter.note(ms)
+            if log is not None:
+                log.append((name, ms))
+            await asyncio.sleep(0)
+        if i in fail_on:
+            raise ResponseError('Query timed out')
+
+    return _mod.Op(name, _mod.OpKind.READ, call)
+
+
+class TestServerTime:
+    @pytest.mark.asyncio
+    async def test_a_call_records_wall_and_the_sum_of_its_statements_server_time(self) -> None:
+        meter, clock = _mod.ServerTimeMeter(), FakeClock()
+        op = _metered_op('search_edges', meter, clock, (1.5, 2.0, 0.5), fail_on={1})
+
+        run = await _mod.run_op_iterations(op, 3, clock, meter=meter)
+
+        assert run.samples_ms == pytest.approx((4.0, 4.0))
+        assert run.server_ms == pytest.approx((4.0, 4.0))
+        assert [call.statements for call in run.calls] == [3, 3]
+        assert [call.wall_ms for call in run.calls] == pytest.approx([4.0, 4.0])
+        assert run.errors == {'ResponseError': {'count': 1, 'first_message': 'Query timed out'}}
+
+    @pytest.mark.asyncio
+    async def test_statements_from_gathered_child_tasks_belong_to_the_call(self) -> None:
+        meter, clock = _mod.ServerTimeMeter(), FakeClock()
+
+        async def child(ms: float) -> None:
+            await asyncio.sleep(0)
+            meter.note(ms)
+
+        async def call(i: int) -> None:
+            meter.note(1.0)
+            await asyncio.gather(child(2.0), child(3.0), asyncio.ensure_future(child(4.0)))
+            clock.now += 0.001
+
+        run = await _mod.run_op_iterations(_mod.Op('episode_write', _mod.OpKind.WRITE, call), 2, clock,
+                                           meter=meter)
+
+        assert run.server_ms == pytest.approx((10.0, 10.0))
+        assert [call.statements for call in run.calls] == [4, 4]
+
+    def test_a_note_outside_any_call_is_dropped(self) -> None:
+        meter = _mod.ServerTimeMeter()
+
+        meter.note(9.0)
+        with meter.call() as statements:
+            meter.note(1.0)
+        meter.note(9.0)
+
+        assert statements == [1.0]
+
+    @pytest.mark.asyncio
+    async def test_interleaved_concurrent_calls_each_get_only_their_own_statements(self) -> None:
+        meter, clock, log = _mod.ServerTimeMeter(), FakeClock(), []
+        ops = [_metered_op('x', meter, clock, (1.0, 2.0), log=log),
+               _metered_op('y', meter, clock, (10.0, 20.0), log=log)]
+        shape = _mod.WorkloadShape(read_iterations=1, write_iterations=1, concurrency=2, concurrent_ops=12)
+
+        record = await _mod.run_concurrent(ops, shape, '7:1', clock, meter=meter)
+
+        assert any(first == third and first != second
+                   for (first, _), (second, _), (third, _) in zip(log, log[1:], log[2:], strict=False)), \
+            'the two workers never interleaved'
+        x, y = record['ops']['x'], record['ops']['y']
+        assert (x['server']['p50_ms'], x['server']['max_ms']) == (3.0, 3.0)
+        assert (y['server']['p50_ms'], y['server']['max_ms']) == (30.0, 30.0)
+        assert x['server']['n'] + y['server']['n'] == 12
+        assert x['statements'] == 2 * x['server']['n']
+
+    @pytest.mark.asyncio
+    async def test_sequential_records_wall_server_and_statements_per_op(self) -> None:
+        meter, recorder, clock, calls = _mod.ServerTimeMeter(), _mod.CypherRecorder(), FakeClock(), []
+        metered = _metered_op('m', meter, clock, (2.0, 5.0))
+
+        async def recorded_and_metered(i: int) -> None:
+            recorder.note('MATCH (m) RETURN 1', None)
+            await metered.call(i)
+
+        ops = [_mod.Op('m', _mod.OpKind.READ, recorded_and_metered), _recording_op('quiet', recorder, clock, calls)]
+
+        record = await _mod.run_sequential(ops, SHAPE, recorder, clock, meter=meter)
+
+        assert record['m']['wall'] == {'n': 4, 'p50_ms': 4.0, 'p95_ms': 4.0, 'max_ms': 4.0}
+        assert record['m']['server'] == {'n': 4, 'p50_ms': 7.0, 'p95_ms': 7.0, 'max_ms': 7.0}
+        assert record['m']['statements'] == 8
+        assert record['quiet']['wall']['n'] == 4
+        assert (record['quiet']['server'], record['quiet']['statements']) == (None, 0)
+
+    @pytest.mark.asyncio
+    async def test_the_concurrent_record_carries_the_same_blocks(self) -> None:
+        meter, clock = _mod.ServerTimeMeter(), FakeClock()
+        ops = [_metered_op('x', meter, clock, (1.0,), fail_on=set(range(100)))]
+        shape = _mod.WorkloadShape(read_iterations=1, write_iterations=1, concurrency=2, concurrent_ops=3)
+
+        record = await _mod.run_concurrent(ops, shape, '7:1', clock, meter=meter)
+
+        assert {key: record['ops']['x'][key] for key in ('wall', 'server', 'statements')} == {
+            'wall': None, 'server': None, 'statements': 0}
+        assert record['ops']['x']['errors']['ResponseError']['count'] == 3
+
+
+class StubResult:
+    def __init__(self, run_time_ms: float) -> None:
+        self.run_time_ms = run_time_ms
+
+
+class TestRecordingGraphServerTime:
+    @pytest.mark.asyncio
+    async def test_the_query_results_run_time_is_noted_only_inside_a_call(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        issued: list[str] = []
+
+        async def parent_query(self: Any, q: str, params: Any = None, timeout: Any = None,
+                               read_only: bool = False) -> StubResult:
+            issued.append(q)
+            return StubResult(2.25)
+
+        monkeypatch.setattr(AsyncGraph, '_query', parent_query)
+        meter, recorder = _mod.ServerTimeMeter(), _mod.CypherRecorder()
+        graph = _mod.RecordingGraph(object(), GRAPH, recorder, meter)
+
+        outside = await graph._query('RETURN 0')
+        with meter.call() as statements:
+            inside = await graph._query('RETURN 1', read_only=True)
+        await graph._query('RETURN 2')
+
+        assert (outside.run_time_ms, inside.run_time_ms) == (2.25, 2.25)
+        assert issued == ['RETURN 0', 'RETURN 1', 'RETURN 2']
+        assert statements == [2.25]
+
+
 class ExplainingGraph:
     def __init__(self, refused: set[str]) -> None:
         self.refused = refused
@@ -468,7 +610,7 @@ class Reached(Exception):
     pass
 
 
-def _reach(endpoint: Any, recorder: Any) -> Any:
+def _reach(endpoint: Any, recorder: Any, meter: Any) -> Any:
     raise Reached(endpoint)
 
 
@@ -493,7 +635,8 @@ class TestEndpointGuard:
         argv = commands[command]
 
         rc = _mod.main([argv[0], '--host', '127.0.0.1', '--port', port, *argv[1:], '--out',
-                        str(tmp_path / 'r.json')], connect=lambda endpoint, recorder: connected.append(endpoint))
+                        str(tmp_path / 'r.json')],
+                       connect=lambda endpoint, recorder, meter: connected.append(endpoint))
 
         assert rc != 0
         assert connected == []
