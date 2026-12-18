@@ -265,6 +265,26 @@ class SyncCounters:
         return cls.parse(harness.check(redis_cli(name, "INFO", "stats")))
 
 
+class ResyncKind(enum.Enum):
+    FULL = "full"
+    PARTIAL = "partial"
+    NONE = "none"
+
+
+def resync_kind(before: SyncCounters, after: SyncCounters) -> ResyncKind:
+    """What a master served between two reads of its counters; a full resync outranks a partial one."""
+    if after.sync_full > before.sync_full:
+        return ResyncKind.FULL
+    if after.sync_partial_ok > before.sync_partial_ok:
+        return ResyncKind.PARTIAL
+    return ResyncKind.NONE
+
+
+def sync_delta(before: SyncCounters, after: SyncCounters) -> dict[str, int]:
+    return {"sync_full": after.sync_full - before.sync_full,
+            "sync_partial_ok": after.sync_partial_ok - before.sync_partial_ok}
+
+
 class LinkOutcome(enum.Enum):
     LINKED = "linked"
     TIMED_OUT = "timed_out"
@@ -295,6 +315,33 @@ def wait_until_linked(harness: "Harness", name: str, deadline_secs: float) -> Li
             return LinkWait(LinkOutcome.LINKED, elapsed, last)
         if elapsed >= deadline_secs:
             return LinkWait(LinkOutcome.TIMED_OUT, elapsed, last)
+        harness.sleep(harness.poll_secs)
+
+
+class CatchUpOutcome(enum.Enum):
+    CAUGHT_UP = "caught_up"
+    NOT_CAUGHT_UP = "not_caught_up"
+
+
+@dataclass(frozen=True)
+class CatchUp:
+    outcome: CatchUpOutcome
+    seconds: float
+    replica_offset: int | None
+    master_offset: int
+
+
+def wait_until_caught_up(harness: "Harness", replica: str, master: str, deadline_secs: float) -> CatchUp:
+    """Poll until the replica has applied everything the master has written so far."""
+    started = harness.clock()
+    while True:
+        replica_offset = ReplicationState.read(harness, replica).slave_repl_offset
+        master_offset = ReplicationState.read(harness, master).master_repl_offset
+        elapsed = harness.clock() - started
+        if replica_offset == master_offset:
+            return CatchUp(CatchUpOutcome.CAUGHT_UP, elapsed, replica_offset, master_offset)
+        if elapsed >= deadline_secs:
+            return CatchUp(CatchUpOutcome.NOT_CAUGHT_UP, elapsed, replica_offset, master_offset)
         harness.sleep(harness.poll_secs)
 
 
@@ -435,6 +482,57 @@ def replicate(args: argparse.Namespace, harness: Harness) -> int:
     }
     write_record(args.out, record)
     log(f"{replica} -> {master}: {wait.outcome.value} after {wait.seconds:.1f}s")
+    return 0 if wait.outcome is LinkOutcome.LINKED else 1
+
+
+def _require_linked_replica(harness: Harness, replica: str, master: str) -> ReplicationState:
+    state = ReplicationState.read(harness, replica)
+    if not state.is_linked_replica_of(master):
+        raise HarnessFailed(f"{replica} is not a linked replica of {master} (role {state.role}, master_host "
+                            f"{state.master_host}, link {state.master_link_status}, sync in progress "
+                            f"{state.master_sync_in_progress}); refusing to touch the pair")
+    return state
+
+
+def promote(args: argparse.Namespace, harness: Harness) -> int:
+    """Switch-over: once --replica has caught up, it becomes the master and --master its persistent replica."""
+    replica, master = _pair_names(args)
+    for name in (replica, master):
+        _require_pair_member(harness, name)
+    _require_linked_replica(harness, replica, master)
+    began = harness.clock()
+    catch_up = wait_until_caught_up(harness, replica, master, args.deadline_secs)
+    head = {"replica_name": replica, "master_name": master, "catch_up": {
+        "outcome": catch_up.outcome.value, "seconds": round(catch_up.seconds, 3),
+        "replica_offset": catch_up.replica_offset, "master_offset": catch_up.master_offset}}
+    if catch_up.outcome is CatchUpOutcome.NOT_CAUGHT_UP:
+        write_record(args.out, {**head, "outcome": catch_up.outcome.value,
+                                "seconds": round(harness.clock() - began, 3)})
+        log(f"{replica} never caught up with {master} ({catch_up.replica_offset} vs {catch_up.master_offset}); "
+            "nothing was switched")
+        return 1
+    before = SyncCounters.read(harness, replica)
+    _write_replica_config(harness, replica, None)
+    _replicaof(harness, replica, None)
+    _write_replica_config(harness, master, replica)
+    _replicaof(harness, master, replica)
+    wait = harness.wait_until_linked(master, args.deadline_secs)
+    after = SyncCounters.read(harness, replica)
+    kind = resync_kind(before, after)
+    record = {
+        **head,
+        "outcome": wait.outcome.value,
+        "seconds": round(harness.clock() - began, 3),
+        "link_seconds": round(wait.seconds, 3),
+        "exit_code": wait.exit_code,
+        "new_replica": dataclasses.asdict(wait.state) if wait.state is not None else None,
+        "sync_before": dataclasses.asdict(before),
+        "sync_after": dataclasses.asdict(after),
+        "sync_delta": sync_delta(before, after),
+        "resync_kind": kind.value,
+    }
+    write_record(args.out, record)
+    log(f"{replica} promoted; {master} -> {replica}: {wait.outcome.value}, {kind.value} resync")
     return 0 if wait.outcome is LinkOutcome.LINKED else 1
 
 
@@ -729,6 +827,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     replicate_cmd = commands.add_parser("replicate", parents=[polling, pair],
                                         help="persistently make --replica a replica of --master")
     replicate_cmd.set_defaults(handler=replicate)
+
+    promote_cmd = commands.add_parser("promote", parents=[polling, pair],
+                                      help="switch-over: --replica becomes master, --master its replica")
+    promote_cmd.set_defaults(handler=promote)
 
     expired_cmd = commands.add_parser("expired", help="list private containers past their expiry label")
     expired_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
