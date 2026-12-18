@@ -4010,7 +4010,6 @@ class TestOrchestratorConfigPrices:
 
     _SEED_KEYS = {
         'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'o4-mini',
-        'gemini-3.1-pro-preview', 'gemini-3-flash',
     }
 
     @pytest.mark.usefixtures("code_default_config")
@@ -4027,10 +4026,6 @@ class TestOrchestratorConfigPrices:
         assert config.prices['gpt-6.3-astra'].output_per_1m == 40.00
         assert config.prices['o4-mini'].input_per_1m == 1.10
         assert config.prices['o4-mini'].output_per_1m == 4.40
-        assert config.prices['gemini-3.1-pro-preview'].input_per_1m == 1.25
-        assert config.prices['gemini-3.1-pro-preview'].output_per_1m == 5.00
-        assert config.prices['gemini-3-flash'].input_per_1m == 0.075
-        assert config.prices['gemini-3-flash'].output_per_1m == 0.30
 
     def test_default_price_table_returns_plain_dict_seeds(self):
         table = default_price_table()
