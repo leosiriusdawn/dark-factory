@@ -32,7 +32,12 @@ Measured verbatim 2026-08-06 against the installed **graphiti-core 0.28.2**
     FT-edge  CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.name, e.fact, e.group_id)
 
 No FalkorDB form carries ``IF NOT EXISTS`` (it is a FalkorDB syntax error) and
-none carries an index-name token.
+none carries an index-name token.  The parser also reads the node fulltext form
+:func:`plan_index_statements` issues in place of FT-node, which FalkorDB 6.x
+refuses (task 14520)::
+
+    CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.summary, n.group_id)
+        OPTIONS {stopwords: [...]}
 
 Why the strict parse is load-bearing
 ------------------------------------
@@ -93,15 +98,16 @@ and a ``RELATES_TO(uuid)`` range index already present):
   already indexed``.  One already-present property loses all four.  Worse, that
   rejection is swallowed by ``falkordb_driver.py``'s ``execute_query``, so the
   loss is silent — this is the defect the whole PRD exists to remove.
-* The same trap state provisioned per-property: 24 RANGE + 4 verbatim FULLTEXT =
+* The same trap state provisioned per-property: 24 RANGE + 4 FULLTEXT =
   28 statements, **0 failures**, and all 11 previously-lost range fields present
   afterwards (``Entity`` uuid/group_id/name/created_at and ``RELATES_TO``
   uuid/group_id/name/created_at/expired_at/valid_at/invalid_at).  Per-property
   converges to an identical index state while degrading one property at a time.
-* The 4 FULLTEXT statements were measured to succeed VERBATIM against that same
-  trap state, so decomposing them would be unmeasured churn against a form that
-  already works.  Hence: RANGE is synthesized per-property, FULLTEXT is issued
-  exactly as upstream emits it.
+* The 4 FULLTEXT statements, then issued verbatim from upstream, succeeded
+  against that same trap state.  Since task 14520 they are built per label from
+  the missing specs instead (PRD ``plans/falkordb-replica-route-resoak-prd.md``
+  D5): FalkorDB 6.x refuses upstream's node procedure, and no whole-label form
+  can repair a label that already has some fulltext properties.
 * Virgin graph: 26 RANGE + 4 FULLTEXT = **30 statements** creating
   ``len(created) == 38 == expected_total`` specs (26 RANGE + 12 FULLTEXT — the 4
   fulltext statements cover 12 specs between them, which is why statement and
@@ -885,15 +891,14 @@ class IndexProvisionResult:
     two obligations need it and neither is served by the other four.  Boundary
     test 1 asserts that no COMPOSITE statement appears in the issued-statement
     log, and D7 requires the WARNING to name each failed STATEMENT — which cannot
-    be reconstructed from an ``IndexSpec``, since a fulltext spec's statement is
-    upstream's verbatim ``CALL db.idx.fulltext.createNodeIndex(...)`` string.
+    be reconstructed from an ``IndexSpec``, since one fulltext statement covers
+    several specs and its form depends on what the label already carries.
     Carrying it is also straight INV-2: emit the facts the caller actually has.
 
     Invariants, all exact rather than approximate:
 
     * ``created`` ⊆ ``missing`` — a statement is paired with only the specs it was
-      issued FOR, so a fulltext statement re-covering already-present properties
-      on a partially-provisioned graph does not inflate ``created``.
+      issued FOR.
     * ``len(created) + len(failed) == len(missing)`` — every missing spec ends up
       in exactly one of the two.
     * ``already_present + len(missing) == expected_total``.

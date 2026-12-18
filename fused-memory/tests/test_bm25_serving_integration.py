@@ -331,8 +331,8 @@ class TestProductionExpectedSet:
     ):
         """The negative control: the check FAILS on a graph missing ANY expected index.
 
-        A fresh graph per spec, because a partially dropped fulltext index
-        cannot be re-created, so one graph cannot be repaired between cases.
+        A fresh graph per spec, so every case starts from a fully provisioned
+        graph.
         """
         name, graph = scratch('drop_one')
         await graph.query('CREATE (:Probe {seed: 1})')
