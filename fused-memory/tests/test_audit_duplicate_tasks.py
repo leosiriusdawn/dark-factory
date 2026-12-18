@@ -511,7 +511,7 @@ class TestPickSurvivorMissingPriority:
         assert survivor['id'] == '231'
 
     def test_none_priority_ranks_below_low(self):
-        """priority=None is treated the same as absent (rank=0)."""
+        """priority=None is treated the same as absent (below every tier)."""
         group = [
             {'id': '240', 'title': 'Task Y', 'priority': None},
             _task('241', 'Task Y', priority='low'),
