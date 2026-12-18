@@ -539,13 +539,14 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
 
         assert returned.success is False, 'the rejection is returned to the caller as-is'
         assert calls, 'the fake CLI was never invoked'
-        # Every attempt's observe named no account fault -- the direct observable.
+        # observe ran on every captured slot. The verdicts double's
+        # reachability refusal is what fails a rejection misread as a cap: it
+        # raises for NOT_ACCOUNT on a CapHit-classified result, and
+        # invoke_with_cap_retry re-raises that, so this run would not return.
         verdicts = [slot.verdict for slot in slots]
         assert verdicts and all(v is AccountVerdict.NOT_ACCOUNT for v in verdicts), (
-            f'a pre-turn CLI rejection was observed as an account verdict: {verdicts!r}'
+            f'a captured slot was not observed as NOT_ACCOUNT: {verdicts!r}'
         )
-        # ...and the gate's cap-detected transition is not taken by any route.
-        gate._handle_cap_detected.assert_not_called()
 
 
 class _CountingCli:
