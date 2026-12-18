@@ -842,6 +842,100 @@ class TestReplicate:
         assert record["exit_code"] == 139
 
 
+def _configs(docker: FakeDocker) -> dict[str, str]:
+    return {name: docker.containers[name].files[SOAK_CONFIG] for name in (MASTER, REPLICA)}
+
+
+class TestPromote:
+    @pytest.mark.parametrize(("replica", "master"), [("docker-falkordb-1", MASTER), (REPLICA, "docker-falkordb-1")])
+    def test_refuses_a_non_private_name_before_any_docker_command(
+            self, tmp_path: Path, replica: str, master: str) -> None:
+        docker = _linked_pair_docker()
+
+        rc = _pair_main(docker, "promote", tmp_path / "rec.json", replica=replica, master=master)
+
+        assert rc != 0
+        assert docker.commands == []
+
+    @pytest.mark.parametrize("unlink", ["role_master", "other_master", "link_down", "swapped"])
+    def test_refuses_unless_the_replica_is_a_linked_replica_of_the_master(self, tmp_path: Path, unlink: str) -> None:
+        docker = _linked_pair_docker()
+        replica = docker.containers[REPLICA]
+        replica_name, master_name = REPLICA, MASTER
+        if unlink == "role_master":
+            replica.role, replica.master_host = "master", None
+        elif unlink == "other_master":
+            replica.master_host = "falkordb-soak-14521-other"
+            docker.containers["falkordb-soak-14521-other"] = FakeContainer([Boot()])
+        elif unlink == "link_down":
+            replica.link_reads_left = 1000
+        else:
+            replica_name, master_name = MASTER, REPLICA
+        before = _configs(docker)
+
+        rc = _pair_main(docker, "promote", tmp_path / "rec.json", replica=replica_name, master=master_name)
+
+        assert rc != 0
+        assert _writes(docker) == []
+        assert _configs(docker) == before
+
+    @pytest.mark.parametrize(("resync", "kind", "delta"), [
+        ("partial", "partial", {"sync_full": 0, "sync_partial_ok": 1}),
+        ("full", "full", {"sync_full": 1, "sync_partial_ok": 0}),
+    ])
+    def test_switch_over_waits_for_catch_up_then_swaps_roles_and_reports_the_resync(
+            self, tmp_path: Path, resync: str, kind: str, delta: dict[str, int]) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[REPLICA].lag_reads_left = 2
+        docker.containers[MASTER].resync = resync
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "promote", out)
+
+        assert rc == 0
+        writes = _writes(docker)
+        assert [(command[2], command[3:5]) for command in writes] == [
+            (REPLICA, ("sh", "-c")), (REPLICA, ("redis-cli", "REPLICAOF")),
+            (MASTER, ("sh", "-c")), (MASTER, ("redis-cli", "REPLICAOF")),
+        ]
+        assert writes[1][5:] == ("NO", "ONE")
+        assert writes[3][5:] == (REPLICA, "6379")
+        assert _configs(docker) == {REPLICA: "", MASTER: f"replicaof {REPLICA} 6379\n"}
+        offset_reads = [c for c in docker.issued("docker", "exec", REPLICA, "redis-cli", "INFO", "replication")
+                        if docker.commands.index(c) < docker.commands.index(writes[0])]
+        assert len(offset_reads) >= 3
+        assert (docker.containers[REPLICA].role, docker.containers[MASTER].role) == ("master", "slave")
+        record = _record(out)
+        assert record["outcome"] == "linked"
+        assert record["resync_kind"] == kind
+        assert record["sync_delta"] == delta
+        assert record["seconds"] >= 0
+
+    def test_offsets_that_never_converge_switch_nothing(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[REPLICA].lag_reads_left = 10_000
+        before = _configs(docker)
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "promote", out, deadline_secs=10)
+
+        assert rc == 1
+        assert _record(out)["outcome"] == "not_caught_up"
+        assert _writes(docker) == []
+        assert _configs(docker) == before
+        assert docker.containers[REPLICA].role == "slave"
+
+    def test_an_old_master_whose_link_never_comes_up_times_out(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[MASTER].link_polls = 10_000
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "promote", out, deadline_secs=10)
+
+        assert rc == 1
+        assert _record(out)["outcome"] == "timed_out"
+
+
 class TestNetworks:
     def test_create_network_labels_it_with_owner_and_expiry(self) -> None:
         docker = FakeDocker()
