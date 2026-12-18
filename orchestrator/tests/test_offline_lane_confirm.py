@@ -36,6 +36,7 @@ from _lane_confirm_project import (
 from _orch_helpers import env_resolving_running_interpreter
 from _poll_responsive import poll_responsive
 from _pytest_output_shapes import CONFTEST_IMPORT_ERROR
+from _reify_confirm_contract import REIFY_OUTCOME_RECORD, REIFY_REFUSED_PREFIX, UNNAMED_RED
 from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
 from shared.verify_admission import nice_prefix
@@ -119,18 +120,6 @@ _TRACEBACK_IMPORT_ERROR = (
     '    from y import X',
     "ImportError: cannot import name 'X' from 'y' (/p/y.py)",
 )
-
-# reify's confirm contract, spelled literally so a Dark Factory constant that
-# disagrees with reify fails here (reify scripts/reify_verify/confirm.py module
-# docstring and ::_refuse, reify task 12226).
-REIFY_REFUSED_PREFIX = 'verify.sh: ERROR — confirm refused: '
-UNNAMED_RED = (
-    'unnamed red — the detect run exited 1 and recorded no test ids: '
-    'step 5 (gui_node, scripts/gui-vitest-run.sh) exited 1'
-)
-# reify's outcome record of a confirm that exited 0 or 100: the default of its
-# REIFY_VERIFY_CONFIRM_OUTCOME knob, relative to the worktree.
-REIFY_OUTCOME_RECORD = 'target/reify-confirm-failed-outcome.json'
 
 
 def _outcome_record(

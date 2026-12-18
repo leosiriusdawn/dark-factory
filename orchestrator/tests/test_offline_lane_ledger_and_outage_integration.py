@@ -46,6 +46,7 @@ from _offline_lane_red_path_fixtures import (
     stall_episode_saves,
     sync_storm_window,
 )
+from _reify_confirm_contract import REIFY_OUTCOME_RECORD, REIFY_REFUSED_LINE
 from escalation.categories import EscalationCategory
 from shared.lane_probe import OUTAGE_EXIT_STATUS
 
@@ -172,16 +173,6 @@ async def test_scenario_25_scenario_22as_numeric_passes_write_their_own_rows(tmp
     assert [(row.verdict, detail_of(row)['unconfirmable_reason']) for row in unnamed] == [
         ('unconfirmable', NUMERIC_UNNAMED_CLEAR), ('unconfirmable', 'numeric_exit'),
     ]
-
-
-# reify's confirm contract, spelled literally (reify scripts/reify_verify/confirm.py
-# module docstring, reify task 12226): the outcome record a confirm exiting 0 or 100
-# leaves in the worktree, and the line an exit-64 refusal prints.
-REIFY_OUTCOME_RECORD = 'target/reify-confirm-failed-outcome.json'
-REIFY_REFUSED_LINE = (
-    'verify.sh: ERROR — confirm refused: unnamed red — the detect run exited 1 and recorded no test ids: '
-    'step 5 (gui_node, scripts/gui-vitest-run.sh) exited 1'
-)
 
 
 @pytest.mark.asyncio

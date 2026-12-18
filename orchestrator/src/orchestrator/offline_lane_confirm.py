@@ -530,7 +530,7 @@ def _read_record(path: Path) -> _RecordNamed:
 
 
 def _numeric_unconfirmable(launched: Launched) -> Unconfirmable | None:
-    """Why the numeric confirm *launched* confirms nothing; ``None`` when it exited 0 or 100 printing ids."""
+    """Why the numeric confirm *launched* confirms nothing; ``None`` when the confirm ended by exit 0 or NUMERIC_CONFIRM_IDS_EXIT with no refusal or usage text."""
     record = launched.record
     unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
     if unfinished is not None:
