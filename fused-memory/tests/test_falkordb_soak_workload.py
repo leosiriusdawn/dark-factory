@@ -450,13 +450,14 @@ class TestEndpointGuard:
                     '--concurrent-ops', '4'],
         }
 
+    @pytest.mark.parametrize('port', ['6379', '6380'])
     @pytest.mark.parametrize('command', ['sample', 'run'])
-    def test_production_is_refused_before_connecting(self, command: str, commands: dict[str, list[str]],
-                                                     tmp_path: Path) -> None:
+    def test_production_is_refused_before_connecting(self, command: str, port: str,
+                                                     commands: dict[str, list[str]], tmp_path: Path) -> None:
         connected = []
         argv = commands[command]
 
-        rc = _mod.main([argv[0], '--host', '127.0.0.1', '--port', '6379', *argv[1:], '--out',
+        rc = _mod.main([argv[0], '--host', '127.0.0.1', '--port', port, *argv[1:], '--out',
                         str(tmp_path / 'r.json')], connect=lambda endpoint, recorder: connected.append(endpoint))
 
         assert rc != 0

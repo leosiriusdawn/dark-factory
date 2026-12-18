@@ -110,11 +110,12 @@ async def _census(client: FakeClient):
 
 
 class TestEndpointGuard:
+    @pytest.mark.parametrize('port', ['6379', '6380'])
     @pytest.mark.parametrize('host', ['localhost', '127.0.0.1', '::1'])
-    def test_production_is_refused_before_connecting(self, host: str, tmp_path: Path) -> None:
+    def test_production_is_refused_before_connecting(self, host: str, port: str, tmp_path: Path) -> None:
         connected = []
 
-        rc = _mod.main(['read', '--host', host, '--port', '6379', '--out', str(tmp_path / 'c.json')],
+        rc = _mod.main(['read', '--host', host, '--port', port, '--out', str(tmp_path / 'c.json')],
                        connect=lambda endpoint: connected.append(endpoint))
 
         assert rc != 0
