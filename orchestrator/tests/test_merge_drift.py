@@ -2361,6 +2361,7 @@ class TestTheLaneOwnsTheDriftCheck:
 
         assert EventType.verdict_parity_ok not in scene.events.types()
 
+    @pytest.mark.timing(reason='stop() must return within its bounded detached-task drain')
     async def test_stopping_the_lane_ends_a_leg_that_survives_one_cancel_within_its_budget(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:

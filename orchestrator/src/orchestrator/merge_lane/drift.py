@@ -372,7 +372,7 @@ class DriftCheck:
         Returns what each cancel round left running, for the caller to report.
         """
         return await cancel_all_within_rounds(
-            [*filter(None, (self._legs,)), *self._env_checks], timeout_secs=timeout_secs,
+            [t for t in (self._legs, *self._env_checks) if t is not None], timeout_secs=timeout_secs,
         )
 
     def _counted(
