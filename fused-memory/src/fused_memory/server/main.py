@@ -85,6 +85,7 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
     recover_mem0_intents_at_startup,
     start_followup_repromote_sweep,
     start_loop_lag_monitor,
+    start_manifest_resync_sweep,
     start_mem0_retry_loop,
     start_remint_sweep,
     thread_monitor_loop,
@@ -1203,6 +1204,10 @@ async def run_server():
         start_followup_repromote_sweep(config, task_interceptor, _known_projects_map.values())
         if taskmaster is not None else None
     )
+    manifest_resync_task: asyncio.Task[None] | None = (
+        start_manifest_resync_sweep(config, task_interceptor, _known_projects_map.values())
+        if taskmaster is not None else None
+    )
 
     # Run transport
     transport = config.server.transport
@@ -1365,6 +1370,10 @@ async def run_server():
             followup_repromote_task.cancel()
             with contextlib.suppress(BaseException):
                 await followup_repromote_task
+        if manifest_resync_task is not None:
+            manifest_resync_task.cancel()
+            with contextlib.suppress(BaseException):
+                await manifest_resync_task
         loop_lag_task.cancel()
         with contextlib.suppress(BaseException):
             await loop_lag_task

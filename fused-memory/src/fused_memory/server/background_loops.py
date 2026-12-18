@@ -19,6 +19,7 @@ from fused_memory.middleware.recurrence_mint import (
     run_remint_sweep_loop,
 )
 from fused_memory.models.scope import is_phantom_project_root
+from fused_memory.server.manifest_resync import ManifestResyncSweeper
 from fused_memory.server.tools import _checkpoint_overrides_db_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
@@ -550,6 +551,41 @@ def start_followup_repromote_sweep(
         )
 
     return asyncio.create_task(sweep_real_roots(), name='followup_repromote_sweep')
+
+
+def start_manifest_resync_sweep(
+    config: FusedMemoryConfig,
+    task_interceptor: object,
+    project_roots: Iterable[str],
+) -> asyncio.Task[None] | None:
+    """Spawn the capability-manifest re-sync sweep, and RETURN its handle for teardown.
+
+    Each pass re-syncs, in every real root, the sidecars whose blob at main
+    changed since their last clean pass (server/manifest_resync.py::ManifestResyncSweeper).
+    """
+    if not config.manifest_resync.enabled:
+        logger.info('  Manifest re-sync sweep: disabled (manifest_resync.enabled)')
+        return None
+    interval_secs = config.manifest_resync.interval_seconds
+    roots = tuple(project_roots)
+    sweeper = ManifestResyncSweeper(task_interceptor)
+
+    async def sweep_real_roots() -> None:
+        real_roots = await _real_project_roots(roots)
+        logger.info(
+            '  Manifest re-sync sweep: at startup, then every %.0fs, %d project root(s)',
+            interval_secs,
+            len(real_roots),
+        )
+        await run_per_root_sweep(
+            sweeper.sweep_root,
+            real_roots,
+            interval_secs=interval_secs,
+            log=logger,
+            failure_label='manifest_resync_sweep_failed',
+        )
+
+    return asyncio.create_task(sweep_real_roots(), name='manifest_resync_sweep')
 
 
 async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:

@@ -32,7 +32,7 @@ from shared.capability_manifest import ManifestDiscoveryUnavailable
 
 from fused_memory.config.schema import FusedMemoryConfig, ManifestResyncConfig
 from fused_memory.server.background_loops import start_manifest_resync_sweep
-from fused_memory.server.manifest_resync import ManifestResyncSweeper, resync_sidecars
+from fused_memory.server.manifest_resync import ManifestResyncSweeper, ResyncReport, resync_sidecars
 from fused_memory.utils.per_root_sweep import run_per_root_sweep
 
 pytestmark = [pytest.mark.medium]
@@ -196,20 +196,19 @@ async def test_a_report_only_entry_is_remembered_as_clean(tmp_path: Path, main_r
     async with hermetic_task_stack(main_repo) as stack:
         kind = await arrange(stack, main_repo, tmp_path)
         counting = _CountingResync()
-        report = None
+        reports: list[ResyncReport] = []
 
-        async def recording(**kwargs: Any):
-            nonlocal report
-            report = await counting(**kwargs)
-            return report
+        async def recording(**kwargs: Any) -> ResyncReport:
+            reports.append(await counting(**kwargs))
+            return reports[-1]
 
         sweeper = ManifestResyncSweeper(stack.interceptor, resync=recording)
         await sweeper.sweep_root(str(main_repo))
         await sweeper.sweep_root(str(main_repo))
 
         assert counting.nonempty_since(0) == [[_FOO]]
-        assert report is not None
-        [entry] = report.to_dict()['sidecars'][0]['entries']
+        assert reports
+        [entry] = reports[-1].to_dict()['sidecars'][0]['entries']
         assert entry['kind'] == kind
         assert entry['written'] is False
 

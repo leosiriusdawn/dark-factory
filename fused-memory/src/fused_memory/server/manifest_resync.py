@@ -36,7 +36,7 @@ import asyncio
 import json
 import logging
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -67,6 +67,8 @@ from fused_memory.server.manifest_check_screen import ScreenedChecks, screen_lab
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'SWEEP_AGENT_ID',
+    'ManifestResyncSweeper',
     'ResyncDecision',
     'ResyncKind',
     'ResyncReport',
@@ -543,3 +545,66 @@ def _load_at(project_root: str, commit: str, rel: str) -> CapabilityManifestDoc 
     """Synchronous: sidecar *rel* as it stood at *commit*; ``None`` when it was not tracked there."""
     blob = tracked_sidecar_blobs(project_root, commit).get(rel)
     return None if blob is None else _load_blob(project_root, blob)
+
+
+# ---------------------------------------------------------------------------
+# The periodic sweep: one pass per project root, unchanged sidecars skipped.
+# ---------------------------------------------------------------------------
+
+#: The agent_id the sweep's metadata writes are attributed to.
+SWEEP_AGENT_ID = 'fused-memory-manifest-resync'
+
+
+class ManifestResyncSweeper:
+    """One re-sync pass per project root, over the sidecars whose blob at ``main`` changed.
+
+    Its one piece of state is, per (root, sidecar), the blob sha of that
+    sidecar's last CLEAN pass: no error and no rejected write. So a failed
+    sidecar is retried on the next pass, while a reported-only one
+    (diverged, awaiting_landing, a terminal producer) waits for its blob to
+    change. The state is in memory: a restart re-reads every sidecar once,
+    which the idempotent decision makes safe. *resync* is the pass itself,
+    injectable so a test can count its calls.
+    """
+
+    def __init__(
+        self,
+        task_interceptor: Any,
+        *,
+        resync: Callable[..., Awaitable[ResyncReport]] = resync_sidecars,
+    ) -> None:
+        self._task_interceptor = task_interceptor
+        self._resync = resync
+        self._clean: dict[tuple[str, str], str] = {}
+
+    async def sweep_root(self, project_root: str) -> None:
+        """One pass over *project_root*; raises ``ManifestDiscoveryUnavailable`` when git cannot list it."""
+        listing = await asyncio.to_thread(list_sidecars, project_root)
+        changed = [
+            rel for rel, blob in listing.blobs.items()
+            if self._clean.get((project_root, rel)) != blob
+        ]
+        if not changed:
+            return
+        report = await self._resync(
+            project_root=project_root,
+            task_interceptor=self._task_interceptor,
+            sidecar_paths=changed,
+            dry_run=False,
+            agent_id=SWEEP_AGENT_ID,
+            listing=listing,
+        )
+        for sidecar in report.sidecars:
+            if _clean(sidecar):
+                self._clean[(project_root, sidecar['path'])] = listing.blobs[sidecar['path']]
+        logger.info(
+            'manifest_resync: swept %d changed sidecar(s) of %s at %s',
+            len(changed), project_root, listing.commit,
+        )
+
+
+def _clean(sidecar_report: Mapping[str, Any]) -> bool:
+    """No error on the sidecar or any of its entries, a rejected write included."""
+    return not sidecar_report['errors'] and not any(
+        entry.get('errors') for entry in sidecar_report['entries']
+    )
