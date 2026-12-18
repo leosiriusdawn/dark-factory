@@ -215,7 +215,7 @@ from shared.task_claimant import (
     has_live_claimant,
 )
 from shared.task_fields import dependency_ids as task_dependency_ids
-from shared.task_metadata import RoutingState
+from shared.task_metadata import RoutingState, parse_metadata
 from shared.task_statuses import ACTIVE, TaskStatus
 
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
@@ -275,9 +275,10 @@ DETERMINISTIC_TASK_KIND: str = 'deterministic'
 NORMAL_TASK_KIND: str = 'normal'
 
 # Dependency statuses that are positive evidence the scheduler will not dispatch
-# the dependent: a strict subset of what
-# orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict counts
-# unsatisfied. Terminal satisfies there; a same-train merge-deferred dep may too.
+# the dependent: a strict subset of what both
+# orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict and
+# ::_external_verdict count unsatisfied. Terminal satisfies a local dep, and a
+# same-train merge-deferred one may too; an external dep is satisfied only on 'done'.
 UNMET_DEPENDENCY_STATUSES: frozenset[str] = ACTIVE - {TaskStatus.MERGE_DEFERRED}
 
 
@@ -962,12 +963,22 @@ def is_pure_gate_metadata(metadata: object) -> bool:
     return bool(metadata.get('always_escalates')) and not metadata.get('before_done')
 
 
+def external_dependency_ids(task: Mapping) -> list[str]:
+    """Return *task*'s ``metadata.external_deps`` ("project:id" strings), read with
+    the scheduler's parser (``dependency_verdict.py::task_external_deps``).
+
+    Best-effort: absent or malformed metadata reads as ``[]``.
+    """
+    return parse_metadata(task.get('metadata'), direction='read')[0].external_deps
+
+
 def is_unclaimed_awaiting_dependency(task: object, dependency_statuses: object) -> bool:
-    """Return True when *task* is unclaimed and awaits at least one unmet local dependency.
+    """Return True when *task* is unclaimed and awaits at least one unmet local or external dependency.
 
     Unclaimed means no claimant (null or blank ``claimant_run_id``) and no
-    ``heartbeat_at``. Unmet means a dependency id whose status in
-    *dependency_statuses* is in :data:`UNMET_DEPENDENCY_STATUSES`. Feeds rule 6
+    ``heartbeat_at``. Unmet means a dependency key whose status in
+    *dependency_statuses* is in :data:`UNMET_DEPENDENCY_STATUSES`: a bare local
+    id, or a verbatim ``metadata.external_deps`` string (task 8599). Feeds rule 6
     of :func:`_orchestrator_signal_ineligible` (task 8330).
 
     Fail-safe toward live: only positive evidence returns True. A non-Mapping
@@ -979,8 +990,8 @@ def is_unclaimed_awaiting_dependency(task: object, dependency_statuses: object) 
     if carries_claimant(task) or task.get('heartbeat_at') is not None:
         return False
     return any(
-        dependency_statuses.get(dep_id) in UNMET_DEPENDENCY_STATUSES
-        for dep_id in task_dependency_ids(dict(task))
+        dependency_statuses.get(dep_key) in UNMET_DEPENDENCY_STATUSES
+        for dep_key in (*task_dependency_ids(dict(task)), *external_dependency_ids(task))
     )
 
 
@@ -1097,7 +1108,7 @@ def _orchestrator_signal_ineligible(
     6. ``status == 'pending' and task_kind in (None, NORMAL_TASK_KIND) and not
        worktree_registered and not recent_commit and
        unclaimed_awaiting_dependency`` — an unclaimed pending normal task with a
-       positively unmet local dependency (classified by
+       positively unmet local or cross-project dependency (classified by
        :func:`is_unclaimed_awaiting_dependency`), for which the bare project
        lock alone does not hold the task live (task 8330). The caller forwards
        the verdict only for a terminal recon write, which a racing dispatch

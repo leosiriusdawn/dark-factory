@@ -1202,11 +1202,12 @@ class TestIsUnclaimedAwaitingDependency:
 
 def _externally_awaiting_task(**overrides: object) -> dict:
     """An unclaimed pending normal task held only by cross-project dep reify:5613 (task 8599)."""
-    return _awaiting_task(
-        dependencies=[],
-        metadata={'task_kind': 'normal', 'external_deps': ['reify:5613']},
-        **overrides,
-    )
+    fields: dict = {
+        'dependencies': [],
+        'metadata': {'task_kind': 'normal', 'external_deps': ['reify:5613']},
+    }
+    fields.update(overrides)
+    return _awaiting_task(**fields)
 
 
 class TestIsUnclaimedAwaitingExternalDependency:
