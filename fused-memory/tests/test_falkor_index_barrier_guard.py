@@ -188,6 +188,20 @@ class TestDiscoveryItself:
             'test_helper_route.py'
         ]
 
+    def test_a_fulltext_ddl_literal_puts_a_module_in_scope(self, tmp_path):
+        (tmp_path / 'test_fulltext_ddl.py').write_text(
+            'from _falkor_index_live import scratch_graphs\n'
+            '\n'
+            '\n'
+            'async def build():\n'
+            "    async with scratch_graphs('x') as make:\n"
+            "        name, graph = make('y')\n"
+            "        await graph.query('CREATE FULLTEXT INDEX FOR (n:E) ON (n.f)')\n"
+        )
+        assert [p.name for p in _discover_live_index_modules(tmp_path)] == [
+            'test_fulltext_ddl.py'
+        ]
+
     def test_a_module_only_mentioning_the_scratch_helper_is_not_discovered(self, tmp_path):
         (tmp_path / 'test_helper_mention.py').write_text(
             '"""Graphs here would come from scratch_graphs, but none is made."""\n'
