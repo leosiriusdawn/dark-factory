@@ -80,6 +80,39 @@ def cut_off_at_max_turns() -> AgentResult:
     )
 
 
+def cut_off_at_budget() -> AgentResult:
+    return AgentResult(
+        success=False, output='', subtype=CliSubtype.ERROR_MAX_BUDGET_USD,
+        cost_usd=3.0, duration_ms=600_000, turns=80,
+    )
+
+
+def cut_off_by_timeout() -> AgentResult:
+    """A productive kill: the transcript shows turns, so it is no zero-output wedge to retry."""
+    return AgentResult(
+        success=False, output='', timed_out=True, transcript_turns=40,
+        cost_usd=3.0, duration_ms=600_000, turns=80,
+    )
+
+
+def refused_auth() -> AgentResult:
+    """A run that failed for a reason other than a cut-off: the API refused its credentials."""
+    return AgentResult(
+        success=False, output='', api_error_status=401,
+        cost_usd=3.0, duration_ms=600_000, turns=80,
+    )
+
+
+# A pass that ends PARTIAL without confirming, by a clean exit or one of
+# workflow._CUT_OFF_FAILURE_KINDS (max_turns, budget, timed_out).
+_PARTIAL_ENDINGS = [
+    pytest.param(succeeded, id='no_confirm'),
+    pytest.param(cut_off_at_max_turns, id='max_turns'),
+    pytest.param(cut_off_at_budget, id='budget'),
+    pytest.param(cut_off_by_timeout, id='timed_out'),
+]
+
+
 @dataclass
 class Scene:
     wf: TaskWorkflow
@@ -263,7 +296,7 @@ class TestPlanDispatchesOnState:
 class TestAPartialPassGetsOneCompletionPass:
     """OQ-2: a structuring pass that ends PARTIAL is finished once in process, then blocks planning_stalled."""
 
-    @pytest.mark.parametrize('result', [succeeded, cut_off_at_max_turns], ids=['no_confirm', 'max_turns'])
+    @pytest.mark.parametrize('result', _PARTIAL_ENDINGS)
     async def test_a_revalidation_that_restructures_without_confirming_is_restored_after_one_completion_pass(
         self, scene: Scene, result: Callable[[], AgentResult],
     ):
@@ -282,8 +315,12 @@ class TestAPartialPassGetsOneCompletionPass:
         assert scene.artifacts.read_plan() == before
         assert read_model(scene.artifacts).lifecycle.session_id == _PRIOR_SESSION
 
-    async def test_a_fresh_plan_cut_off_before_confirming_gets_one_completion_pass_then_stalls(self, scene: Scene):
-        scene.script([create, add_step('step-1', 'test'), add_step('step-2')], [])
+    @pytest.mark.parametrize('result', _PARTIAL_ENDINGS)
+    async def test_a_fresh_plan_cut_off_before_confirming_gets_one_completion_pass_then_stalls(
+        self, scene: Scene, result: Callable[[], AgentResult],
+    ):
+        scene.script([create, add_step('step-1', 'test'), add_step('step-2')], result=result)
+        scene.script([])
 
         outcome = await scene.wf._plan()
 
@@ -294,6 +331,20 @@ class TestAPartialPassGetsOneCompletionPass:
         plan = read_model(scene.artifacts)
         assert plan.state is PlanState.PARTIAL
         assert plan.lifecycle.session_id is None
+
+    async def test_a_partial_plan_left_by_a_failure_that_is_no_cut_off_blocks_without_a_completion_pass(
+        self, scene: Scene,
+    ):
+        scene.script([create, add_step('step-1', 'test'), add_step('step-2')], result=refused_auth)
+
+        outcome = await scene.wf._plan()
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        assert scene.invocations == 1
+        scene.briefing.build_plan_completion_prompt.assert_not_awaited()
+        scene.mark_blocked.assert_awaited_once()
+        assert scene.mark_blocked.await_args.args[0].startswith('Planning failed')
+        assert read_model(scene.artifacts).state is PlanState.PARTIAL
 
     async def test_a_completion_pass_that_confirms_plans_the_task(self, scene: Scene):
         scene.script([create, add_step('step-1', 'test'), add_step('step-2')], [confirm])
