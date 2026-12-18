@@ -31,10 +31,8 @@ from shared.usage_gate import AccountLease, AccountVerdict, Decision, InvokeSlot
 from orchestrator.agents.invoke import (
     _invoke_claude_with_sandbox,
     _invoke_codex,
-    _invoke_gemini,
     _invoke_pi,
     _parse_codex_output,
-    _parse_gemini_output,
     codex_exec_argv,
     invoke_agent,
 )
@@ -320,30 +318,6 @@ class TestParseCodexOutputPropagatesTimedOut:
         sub = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
                                 duration_ms=100, timed_out=input_timed_out)
         agent = _parse_codex_output(sub, 'gpt-5.4')
-        assert agent.timed_out is input_timed_out
-
-
-_GEMINI_VALID_JSON_STDOUT = json.dumps({'response': 'hi', 'stats': {'input_tokens': 10, 'output_tokens': 5}})
-
-
-class TestParseGeminiOutputPropagatesTimedOut:
-    """Parser always sets timed_out — callers no longer need to patch it post-hoc."""
-
-    @pytest.mark.parametrize('input_timed_out', [True, False])
-    @pytest.mark.parametrize(
-        'stdout,stderr,returncode',
-        [
-            ('', 'timeout', 1),
-            ('not json', '', 1),
-            (_GEMINI_VALID_JSON_STDOUT, '', 0),
-        ],
-        ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
-    )
-    def test_propagates_timed_out(self, stdout, stderr, returncode, input_timed_out):
-        """_parse_gemini_output propagates timed_out from the subprocess result."""
-        sub = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
-                                duration_ms=100, timed_out=input_timed_out)
-        agent = _parse_gemini_output(sub, 'gemini-3.1-pro-preview')
         assert agent.timed_out is input_timed_out
 
 
@@ -684,24 +658,6 @@ class TestInvokeCodexRunsTheBuiltArgv:
 
 
 @pytest.mark.asyncio
-class TestGeminiCallerPropagatesTimedOut:
-    """_invoke_gemini must propagate timed_out=True from subprocess result."""
-
-    async def test_gemini_caller_propagates_timed_out(self, tmp_path):
-        """_invoke_gemini returns AgentResult with timed_out=True when subprocess timed out."""
-        timed_result = SubprocessResult(stdout='', stderr='timeout', returncode=1,
-                                         duration_ms=100, timed_out=True)
-        agent = await _invoke_gemini(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            model='gemini-3.1-pro-preview', max_budget_usd=1.0,
-            mcp_config=None, sandbox_modules=None, effort=None,
-            timeout_seconds=30.0,
-            runner=AsyncMock(return_value=timed_result),
-        )
-        assert agent.timed_out is True
-
-
-@pytest.mark.asyncio
 class TestSandboxCallerPropagatesTimedOut:
     """_invoke_claude_with_sandbox must propagate timed_out=True from subprocess result."""
 
@@ -728,9 +684,8 @@ class TestSandboxCallerPropagatesTimedOut:
 
 @pytest.mark.asyncio
 class TestPricesThreadedToParser:
-    """`prices` must reach both _parse_codex_output and _parse_gemini_output,
-    from the backend-specific _invoke_* function directly and via
-    invoke_agent(backend=...) (task 2459).
+    """`prices` must reach _parse_codex_output, from _invoke_codex directly and
+    via invoke_agent(backend=...) (task 2459).
 
     Uses a deliberately non-seed rate so a passing cost proves the passed-in
     map — not the packaged default_price_table() — was used.
@@ -765,34 +720,6 @@ class TestPricesThreadedToParser:
         )
         assert agent.cost_usd == pytest.approx((10 * 100.0 + 5 * 100.0) / 1_000_000)
 
-    async def test_invoke_gemini_forwards_prices_to_parser(self, tmp_path):
-        """_invoke_gemini(prices=...) reaches _parse_gemini_output's cost calc."""
-        gemini_result = SubprocessResult(
-            stdout=_GEMINI_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
-        )
-        agent = await _invoke_gemini(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            model='gemini-3-flash', max_budget_usd=1.0,
-            mcp_config=None, sandbox_modules=None, effort=None,
-            timeout_seconds=30.0,
-            prices={'gemini-3-flash': {'input_per_1m': 50.0, 'output_per_1m': 50.0}},
-            runner=AsyncMock(return_value=gemini_result),
-        )
-        assert agent.cost_usd == pytest.approx((10 * 50.0 + 5 * 50.0) / 1_000_000)
-
-    async def test_invoke_agent_forwards_prices_to_invoke_gemini(self, tmp_path):
-        """invoke_agent(backend='gemini', prices=...) forwards through to _invoke_gemini."""
-        gemini_result = SubprocessResult(
-            stdout=_GEMINI_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
-        )
-        agent = await invoke_agent(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            backend='gemini', model='gemini-3-flash', max_budget_usd=1.0,
-            sandbox_modules=None, effort=None, timeout_seconds=30.0,
-            prices={'gemini-3-flash': {'input_per_1m': 50.0, 'output_per_1m': 50.0}},
-            runner=AsyncMock(return_value=gemini_result),
-        )
-        assert agent.cost_usd == pytest.approx((10 * 50.0 + 5 * 50.0) / 1_000_000)
 
 
 _PI_VALID_JSONL_STDOUT = '\n'.join(json.dumps(e) for e in [
@@ -1803,7 +1730,7 @@ class TestSandboxExtrasForwarding:
         ('backend', 'subinvoker'),
         [
             ('codex', '_invoke_codex'),
-            ('gemini', '_invoke_gemini'),
+            ('gemini', '_invoke_agy'),
             ('pi', '_invoke_pi'),
         ],
     )

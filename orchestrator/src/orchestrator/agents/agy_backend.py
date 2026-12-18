@@ -38,6 +38,8 @@ SCRUBBED_ENV_NAMES = frozenset({'DBUS_SESSION_BUS_ADDRESS'})
 # No API key, project or alternate agy home reaches the child: the arm runs on the plan sign-in only.
 SCRUBBED_ENV_PREFIXES = ('GEMINI_', 'GOOGLE_', 'AGY_')
 USAGE_READ_TIMEOUT_SECS = 60
+# agy ends a turn at its own --print-timeout and shuts down within 30 s (changelog); the watchdog is a backstop.
+AGY_SHUTDOWN_GRACE_SECS = 60
 # The `agy usage` group whose buckets meter the Gemini models (probe note (g)).
 GEMINI_QUOTA_GROUP = 'Gemini Models'
 # agy's own quota texts, from its changelog and binary; no real refusal was reached (probe note (g)).
