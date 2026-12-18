@@ -10,6 +10,7 @@ from fused_memory.config.falkordb_endpoints import (
     FalkorEndpoint,
     ProductionFalkorDBTarget,
     is_production_falkordb,
+    is_scratch_falkordb,
     scratch_falkordb_from_env,
     with_falkordb,
 )
@@ -121,6 +122,20 @@ class TestIsProductionFalkorDB:
 
     def test_a_remote_host_on_6379_is_not_production(self):
         assert not is_production_falkordb(FalkorEndpoint('falkordb.internal', 6379))
+
+
+class TestIsScratchFalkorDB:
+    @pytest.mark.parametrize('host', ['localhost', '127.0.0.1', '::1', '127.1', 'LOCALHOST', '[::1]', '0.0.0.0'])
+    def test_this_host_on_6380_is_the_scratch_server_in_any_spelling(self, host):
+        assert is_scratch_falkordb(FalkorEndpoint(host, 6380))
+
+    @pytest.mark.parametrize('host', ['10.0.0.5', 'falkordb.internal', 'notlocalhost'])
+    def test_another_host_on_6380_is_not_the_scratch_server(self, host):
+        assert not is_scratch_falkordb(FalkorEndpoint(host, 6380))
+
+    @pytest.mark.parametrize('port', [6379, 32771])
+    def test_other_ports_on_this_host_are_not_the_scratch_server(self, port):
+        assert not is_scratch_falkordb(FalkorEndpoint('localhost', port))
 
 
 class TestWithFalkorDB:

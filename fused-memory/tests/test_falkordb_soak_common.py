@@ -28,6 +28,18 @@ class TestRequireSoakEndpoint:
 
         assert (endpoint.host, endpoint.port) == ('127.0.0.1', 32771)
 
+    @pytest.mark.parametrize('host', ['localhost', '127.0.0.1', '::1', '127.1'])
+    def test_the_shared_scratch_server_raises_its_own_refusal_naming_the_endpoint(self, host: str) -> None:
+        with pytest.raises(_mod.ScratchFalkorDBTarget) as raised:
+            _mod.require_soak_endpoint(host, 6380)
+
+        assert '6380' in str(raised.value)
+        assert not isinstance(raised.value, ProductionFalkorDBTarget)
+
+    def test_refused_targets_are_exactly_production_and_scratch(self) -> None:
+        assert set(_mod.REFUSED_TARGETS) == {ProductionFalkorDBTarget, _mod.ScratchFalkorDBTarget}
+        assert len(_mod.REFUSED_TARGETS) == 2
+
 
 class FakeConnection:
     def __init__(self, modules: list[dict]) -> None:
