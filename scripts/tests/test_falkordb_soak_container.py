@@ -152,6 +152,7 @@ class FakeDocker:
         self.commands: list[tuple[str, ...]] = []
         self.networks: dict[str, tuple[str, ...]] = {}
         self.config_file_overrides: dict[str, str] = {}
+        self.exit_on_start: dict[str, int] = {}
 
     def issued(self, *prefix: str) -> list[tuple[str, ...]]:
         return [command for command in self.commands if command[:len(prefix)] == prefix]
@@ -179,6 +180,9 @@ class FakeDocker:
         if verb == "start":
             if self.containers[command[2]].status != "running":
                 self.containers[command[2]].start()
+            if command[2] in self.exit_on_start:
+                self.containers[command[2]].status = "exited"
+                self.containers[command[2]].exit_code = self.exit_on_start[command[2]]
             return CommandResult(0, command[2] + "\n", "")
         if command[:4] == ("docker", "restart", "-t", "10"):
             self.containers[command[4]].start()
@@ -212,9 +216,25 @@ class FakeDocker:
         return CommandResult(0, "".join(f"{name}\n" for name in self.containers if value in name), "")
 
     def _cp(self, source: str, dest: str) -> CommandResult:
+        """Like docker cp, it works whether or not the container is running."""
+        source_name, source_colon, source_path = source.partition(":")
+        if source_colon:
+            return self._cp_out(self.containers[source_name], source_path, Path(dest))
         name, colon, path = dest.partition(":")
         if colon and not source.endswith("/."):
             self.containers[name].files[path] = Path(source).read_text()
+        return CommandResult(0, "", "")
+
+    @staticmethod
+    def _cp_out(container: FakeContainer, source_path: str, dest: Path) -> CommandResult:
+        assert source_path.endswith("/."), source_path
+        directory = source_path[:-1]
+        held = {path[len(directory):]: text for path, text in container.files.items() if path.startswith(directory)}
+        if not held:
+            return CommandResult(1, "", f"Error response from daemon: Could not find the file {source_path}\n")
+        for relative, text in held.items():
+            (dest / relative).parent.mkdir(parents=True, exist_ok=True)
+            (dest / relative).write_text(text)
         return CommandResult(0, "", "")
 
     def _network(self, args: tuple[str, ...]) -> CommandResult:
@@ -1020,6 +1040,168 @@ class TestForceFullResync:
         record = _record(out)
         assert record["outcome"] == "not_flushed"
         assert record["dbsize_after_flush"] == 3
+
+
+LOAD = "falkordb-soak-14521-load"
+LOAD_SCRIPT = Path(__file__).resolve().parents[1] / "falkordb_soak_endurance_load.sh"
+LOAD_DIR = "/var/lib/falkordb/soak-load"
+
+
+def _start_load_argv(out: Path, *extra: str, name: str = LOAD, network: str = NETWORK, master: str = MASTER,
+                     servers: tuple[str, ...] = (MASTER, REPLICA)) -> list[str]:
+    return ["start-load", "--name", name, "--image", IMAGE, "--network", network, "--master", master,
+            "--servers", *servers, "--graph", "know_live", "--owner-task", OWNER_TASK, "--expires-at", EXPIRES_AT,
+            "--out", str(out), *extra]
+
+
+def _load_docker() -> FakeDocker:
+    docker = FakeDocker(planned={LOAD: [Boot()]})
+    docker.networks[NETWORK] = ()
+    return docker
+
+
+def _env(create: tuple[str, ...]) -> dict[str, str]:
+    return dict(create[i + 1].partition("=")[::2] for i, word in enumerate(create) if word == "-e")
+
+
+class TestStartLoad:
+    @pytest.mark.parametrize("field", ["name", "network", "master", "server"])
+    def test_refuses_any_non_private_name_before_any_docker_command(self, tmp_path: Path, field: str) -> None:
+        docker = _load_docker()
+        names = {"name": LOAD, "network": NETWORK, "master": MASTER, "servers": (MASTER, REPLICA)}
+        if field == "server":
+            names["servers"] = (MASTER, "docker-falkordb-1")
+        else:
+            names[field] = "docker-falkordb-1"
+
+        rc = main(_start_load_argv(tmp_path / "rec.json", **names), run=docker)
+
+        assert rc != 0
+        assert docker.commands == []
+
+    def test_creates_a_labelled_sh_container_on_the_pair_network_copies_the_script_and_starts_it(
+            self, tmp_path: Path) -> None:
+        docker = _load_docker()
+        out = tmp_path / "rec.json"
+
+        rc = main(_start_load_argv(out, "--reads-per-tick", "7", "--write-pool", "100"), run=docker)
+
+        assert rc == 0
+        [create] = docker.issued("docker", "create")
+        assert create[2:4] == ("--name", LOAD)
+        assert create[create.index("--restart") + 1] == "no"
+        assert create[create.index("--network") + 1] == NETWORK
+        assert create[create.index("--entrypoint") + 1] == "sh"
+        for label in OWNER_LABELS[1::2]:
+            assert create[create.index(label) - 1] == "--label"
+        env = _env(create)
+        assert env["LOAD_MASTER"] == MASTER
+        assert env["LOAD_SERVERS"] == f"{MASTER} {REPLICA}"
+        assert env["LOAD_GRAPH"] == "know_live"
+        assert (env["LOAD_READS_PER_TICK"], env["LOAD_WRITE_POOL"]) == ("7", "100")
+        assert {"LOAD_TICK_SECS", "LOAD_TICKS_PER_CYCLE", "LOAD_CYCLES", "LOAD_DIR"} <= set(env)
+        assert env["LOAD_DIR"] == LOAD_DIR
+        image_at = create.index(IMAGE)
+        [script_path] = create[image_at + 1:]
+        assert script_path.startswith("/var/lib/falkordb/")
+        [copy] = docker.issued("docker", "cp")
+        assert copy == ("docker", "cp", str(LOAD_SCRIPT), f"{LOAD}:{script_path}")
+        assert docker.commands.index(copy) < docker.commands.index(("docker", "start", LOAD))
+        assert docker.containers[LOAD].files[script_path] == LOAD_SCRIPT.read_text()
+        record = _record(out)
+        assert record["image_id"] == IMAGE_ID
+        assert (record["owner_task"], record["expires_at"]) == (int(OWNER_TASK), EXPIRES_AT)
+        assert record["rates"]["LOAD_READS_PER_TICK"] == "7"
+        assert record["servers"] == [MASTER, REPLICA]
+        assert record["status"] == "running"
+
+    def test_a_load_container_that_exits_at_once_is_recorded_and_fails(self, tmp_path: Path) -> None:
+        docker = _load_docker()
+        docker.exit_on_start[LOAD] = 2
+        out = tmp_path / "rec.json"
+
+        rc = main(_start_load_argv(out), run=docker)
+
+        assert rc == 1
+        record = _record(out)
+        assert (record["status"], record["exit_code"]) == ("exited", 2)
+
+
+def _memory_line(t: int, server: str, used: int | None) -> str:
+    if used is None:
+        return json.dumps({"t": t, "cycle": 1, "server": server, "error": "unreachable"})
+    return json.dumps({"t": t, "cycle": 1, "server": server, "used_memory": used, "used_memory_rss": used * 2})
+
+
+def _ops_line(cycle: int, write_ok: int, read_error: int) -> str:
+    return json.dumps({"t": cycle, "cycle": cycle, "ops": {
+        "write": {"ok": write_ok, "error": 0}, "fulltext_read": {"ok": 1, "error": read_error},
+        "range_read": {"ok": 2, "error": 0}, "scratch_graph": {"ok": 1, "error": 0}}})
+
+
+def _collect(docker: FakeDocker, tmp_path: Path) -> tuple[int, dict]:
+    out = tmp_path / "rec.json"
+    rc = main(["collect-load", "--name", LOAD, "--dest", str(tmp_path / "load"), "--out", str(out)], run=docker)
+    return rc, (_record(out) if out.exists() else {})
+
+
+class TestCollectLoad:
+    def _docker(self, memory: str | None, ops: str = "") -> FakeDocker:
+        docker = FakeDocker({LOAD: [Boot()]})
+        if memory is not None:
+            docker.containers[LOAD].files[f"{LOAD_DIR}/memory.jsonl"] = memory
+        docker.containers[LOAD].files[f"{LOAD_DIR}/ops.jsonl"] = ops
+        return docker
+
+    def test_summarises_memory_per_server_and_sums_ops(self, tmp_path: Path) -> None:
+        memory = "\n".join([
+            _memory_line(100, MASTER, 500), _memory_line(100, REPLICA, 400),
+            _memory_line(160, MASTER, 700), _memory_line(160, REPLICA, None),
+            _memory_line(220, MASTER, 600), _memory_line(220, REPLICA, 300),
+        ]) + "\n"
+        ops = _ops_line(1, 60, 0) + "\n" + _ops_line(2, 59, 3) + "\n"
+        docker = self._docker(memory, ops)
+
+        rc, record = _collect(docker, tmp_path)
+
+        assert rc == 0
+        assert docker.issued("docker", "cp") == [("docker", "cp", f"{LOAD}:{LOAD_DIR}/.", f"{tmp_path / 'load'}/")]
+        assert (tmp_path / "load" / "memory.jsonl").read_text() == memory
+        assert record["samples"] == "samples"
+        assert record["servers"][MASTER] == {"samples": 3, "error_samples": 0, "first_t": 100, "last_t": 220,
+                                             "min_used_memory": 500, "max_used_memory": 700}
+        assert record["servers"][REPLICA] == {"samples": 2, "error_samples": 1, "first_t": 100, "last_t": 220,
+                                              "min_used_memory": 300, "max_used_memory": 400}
+        assert record["ops"] == {"write": {"ok": 119, "error": 0}, "fulltext_read": {"ok": 2, "error": 3},
+                                 "range_read": {"ok": 4, "error": 0}, "scratch_graph": {"ok": 2, "error": 0}}
+
+    @pytest.mark.parametrize("memory", [None, ""])
+    def test_no_memory_samples_is_an_explicit_state_never_zeros(self, tmp_path: Path, memory: str | None) -> None:
+        docker = self._docker(memory)
+
+        rc, record = _collect(docker, tmp_path)
+
+        assert rc == 1
+        assert record["samples"] == "no samples"
+        assert record["servers"] == {}
+
+    def test_a_stopped_load_container_still_collects(self, tmp_path: Path) -> None:
+        docker = self._docker(_memory_line(100, MASTER, 500) + "\n", _ops_line(1, 60, 0) + "\n")
+        docker.containers[LOAD].status = "exited"
+
+        rc, record = _collect(docker, tmp_path)
+
+        assert rc == 0
+        assert record["servers"][MASTER]["samples"] == 1
+
+    def test_refuses_a_non_private_name(self, tmp_path: Path) -> None:
+        docker = FakeDocker()
+
+        rc = main(["collect-load", "--name", "docker-falkordb-1", "--dest", str(tmp_path / "d"),
+                   "--out", str(tmp_path / "rec.json")], run=docker)
+
+        assert rc != 0
+        assert docker.commands == []
 
 
 class TestNetworks:
