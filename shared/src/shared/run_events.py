@@ -374,8 +374,11 @@ class EventType(StrEnum):
     # verify host.  Absent when verify_env_probes is [] (the shipped default).
     verify_env_parity_ok = 'verify_env_parity_ok'
     verify_env_divergence = 'verify_env_divergence'
-    # data.queue_depth = depth-at-enqueue INCLUDING the newly-queued item
-    # (CAS-retry: qsize()+len(urgent)+1; plain enqueue: qsize() after put)
+    # data.queue_depth = the merge pipeline's depth right after the put,
+    # INCLUDING the newly-queued request: the count that
+    # orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.pipeline_depth,
+    # snapshot()['depth'] and merge_heartbeat.depth share (task 5622).
+    # Absent when the enqueuer holds no merge worker or the read failed.
     # PLUS the merge-pool facts of task 9908, always present and null when
     # unknown: orchestrator/src/orchestrator/merge_pool_facts.py::queued_request_fields.
     merge_queued = 'merge_queued'
