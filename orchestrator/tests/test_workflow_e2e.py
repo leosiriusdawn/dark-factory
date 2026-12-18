@@ -42,6 +42,7 @@ from shared.task_transitions import outcome_allows_status
 from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
+from orchestrator.architect_phase_verdict import read_exit_reports
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
     CpuGovernConfig,
@@ -5135,7 +5136,11 @@ class TestRedispatchIterationLogHygiene:
     """e2e regression tests for Layer B (task 2372): ``_setup_worktree_and_artifacts``
     wipes a stale ``iterations.jsonl`` inherited from a prior dispatch when
     re-dispatch lands on a NEW fork point, and preserves it when the fork
-    point is unchanged (same-base crash-resume).
+    point is unchanged (same-base crash-resume). The same predicate clears
+    every architect exit report (task 5763, SCP task 202 / esc-202-5): a
+    report written against the old base must not win a dispatch on the new
+    one, while a same-base resume keeps the report a raising handler left on
+    disk on purpose for the next attempt to file again.
 
     Each test pre-seeds the sibling ``.task-meta/<task_id>`` root — the exact
     location a prior, since-abandoned dispatch would have left behind — via
@@ -5146,7 +5151,7 @@ class TestRedispatchIterationLogHygiene:
     (eval mode) branch.
     """
 
-    async def test_redispatch_clears_stale_iteration_log_when_base_changed(
+    async def test_redispatch_clears_stale_iteration_log_and_exit_reports_when_base_changed(
         self, config, git_ops, task_assignment, tmp_path,
     ):
         """OLD base_commit != NEW base_commit (re-dispatch onto a new fork
@@ -5173,6 +5178,8 @@ class TestRedispatchIterationLogHygiene:
             'steps_attempted': [], 'steps_completed': [],
             'commit': old_base, 'summary': 'No new steps completed',
         })
+        stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
+        stale_artifacts.write_blocking_dependency('202', 'needs it', old_base)
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
         #    performs its own real git_ops.create_worktree — a genuinely fresh
@@ -5198,8 +5205,9 @@ class TestRedispatchIterationLogHygiene:
             f'Expected iterations.jsonl to be wiped on re-dispatch onto a new '
             f'base, but found entries={entries!r} corrupted={corrupted!r}'
         )
+        assert read_exit_reports(workflow.artifacts) == {}
 
-    async def test_redispatch_preserves_iteration_log_when_base_unchanged(
+    async def test_redispatch_preserves_iteration_log_and_exit_reports_when_base_unchanged(
         self, config, git_ops, task_assignment, tmp_path,
     ):
         """OLD base_commit == NEW base_commit (same-base crash-resume) must
@@ -5223,6 +5231,7 @@ class TestRedispatchIterationLogHygiene:
             'steps_attempted': ['step-1'], 'steps_completed': ['step-1'],
             'commit': main_sha, 'summary': 'Completed step-1',
         })
+        stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
         #    performs its own real git_ops.create_worktree.
@@ -5246,6 +5255,7 @@ class TestRedispatchIterationLogHygiene:
             f'got entries={entries!r}'
         )
         assert entries[0]['steps_completed'] == ['step-1']
+        assert workflow.artifacts.read_false_premise() is not None
 
 
 # ---------------------------------------------------------------------------

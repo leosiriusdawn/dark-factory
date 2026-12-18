@@ -11,6 +11,8 @@ from orchestrator.architect_phase_verdict import (
     ExitReport,
     PlanExitConflict,
     clear_exit_reports,
+    discard_reports_written_since,
+    discarded_reports_detail,
     find_plan_exit_conflict,
     is_confirmed,
     newly_confirmed,
@@ -171,3 +173,70 @@ class TestClearExitReports:
         assert artifacts.read_blocking_dependency() is None
         assert artifacts.read_already_done() is not None
         assert artifacts.read_plan()['_finalized_at'] == T0
+
+
+class TestDiscardReportsWrittenSince:
+    """The exit reports a run wrote after a snapshot, removed so an untrusted run's verdict cannot win a later read (task 5763)."""
+
+    @pytest.mark.parametrize('report', list(_WRITERS), ids=lambda r: r.value)
+    def test_returns_and_clears_a_report_written_after_the_snapshot(
+        self, artifacts: TaskArtifacts, report: ExitReport,
+    ) -> None:
+        before = read_exit_reports(artifacts)
+        _WRITERS[report](artifacts)
+        written = read_exit_reports(artifacts)[report]
+
+        discarded = discard_reports_written_since(artifacts, before)
+
+        assert discarded == {report: written}
+        assert read_exit_reports(artifacts) == {}
+
+    def test_returns_and_clears_a_report_rewritten_after_the_snapshot(self, artifacts: TaskArtifacts) -> None:
+        artifacts.write_unactionable_task('spec unworkable', 'ev-u')
+        before = read_exit_reports(artifacts)
+        artifacts.write_unactionable_task('a different reason', 'ev-u2')
+        rewritten = artifacts.read_unactionable_task()
+
+        discarded = discard_reports_written_since(artifacts, before)
+
+        assert discarded == {ExitReport.UNACTIONABLE_TASK: rewritten}
+        assert artifacts.read_unactionable_task() is None
+
+    def test_keeps_a_report_unchanged_since_the_snapshot(self, artifacts: TaskArtifacts) -> None:
+        artifacts.write_false_premise('false', 'the premise', 'ev-f', 'respec')
+        before = read_exit_reports(artifacts)
+        artifacts.write_already_done('abc123', 'ev-a')
+
+        discarded = discard_reports_written_since(artifacts, before)
+
+        assert list(discarded) == [ExitReport.ALREADY_DONE]
+        assert artifacts.read_already_done() is None
+        assert artifacts.read_false_premise() == before[ExitReport.FALSE_PREMISE]
+
+    def test_empty_when_nothing_before_and_nothing_on_disk(self, artifacts: TaskArtifacts) -> None:
+        assert discard_reports_written_since(artifacts, read_exit_reports(artifacts)) == {}
+
+
+class TestDiscardedReportsDetail:
+    """The block-detail suffix that quotes a timed-out run's discarded reports, so its verdict is not lost (task 5763)."""
+
+    def test_empty_when_nothing_was_discarded(self) -> None:
+        assert discarded_reports_detail({}) == ''
+
+    def test_quotes_each_report_on_a_line_led_by_its_kind(self) -> None:
+        payload = {'reason': 'spec unworkable', 'evidence': 'ev-u'}
+
+        detail = discarded_reports_detail({ExitReport.UNACTIONABLE_TASK: payload})
+
+        assert detail.startswith('\n')
+        line = detail.splitlines()[-1]
+        assert line.startswith('unactionable_task: ')
+        assert '"spec unworkable"' in line
+
+    def test_clips_a_long_payload(self) -> None:
+        detail = discarded_reports_detail({ExitReport.FALSE_PREMISE: {'reason': 'x' * 2000}})
+
+        line = detail.splitlines()[-1]
+        assert line.startswith('false_premise: ')
+        assert len(line) == 500
+        assert line.endswith('…')

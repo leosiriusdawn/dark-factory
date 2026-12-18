@@ -114,7 +114,10 @@ from orchestrator.agents.write_set import (
     sandbox_tool_env,
 )
 from orchestrator.architect_phase_verdict import (
+    ExitReport,
     clear_exit_reports,
+    discard_reports_written_since,
+    discarded_reports_detail,
     find_plan_exit_conflict,
     is_confirmed,
     newly_confirmed,
@@ -3478,6 +3481,9 @@ class TaskWorkflow:
         # first-ever dispatch (`_old_plan_base is None`) are left untouched so
         # in-flight progress survives; external (eval-mode) worktrees are
         # never wiped since their lifecycle is caller-owned.
+        # A report written against the old base must not win a dispatch on
+        # the new one, so every architect exit report goes too (SCP task 202,
+        # esc-202-5).
         if (
             not self._worktree_external
             and self._old_plan_base is not None
@@ -3486,10 +3492,11 @@ class TaskWorkflow:
         ):
             logger.warning(
                 'Task %s: re-dispatch onto new base (%s→%s) — '
-                'clearing stale iterations.jsonl from prior dispatch',
+                'clearing stale iterations.jsonl and architect exit reports from prior dispatch',
                 self.task_id, self._old_plan_base[:8], base_commit[:8],
             )
             self.artifacts.clear_iteration_log()
+            clear_exit_reports(self.artifacts, ExitReport)
 
         # A branch-swapping quarantine stamped since the last dispatch ended
         # the review record's lineage; retire it before PLAN and the loop seed.
@@ -6792,6 +6799,7 @@ class TaskWorkflow:
         rebase_retry_used = False
         for _outer_attempt in range(2):  # at most one rebase-retry round-trip
             for attempt in range(2):
+                reports_before_invoke = read_exit_reports(self.artifacts)
                 result = await self._invoke(
                     ARCHITECT,
                     partial(
@@ -6850,6 +6858,12 @@ class TaskWorkflow:
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
 
+                    discarded_detail, route_report = self._failed_run_exit_reports(
+                        result, cls.kind, reports_before_invoke,
+                    )
+                    if route_report:
+                        break  # into the exit-report ladder below
+
                     if is_server_error_failure(result):
                         outcome = await self._requeue_on_server_error(
                             result, activity='Planning', iteration=attempt + 1,
@@ -6904,10 +6918,11 @@ class TaskWorkflow:
                     ):
                         return await self._route_partial_plan(
                             salvaged_plan, completion_spent=completion_spent,
+                            detail_suffix=discarded_detail,
                         )
                     return await self._mark_blocked(
                         f'Planning failed: {cls.summary}',
-                        detail=cls.diagnostic_detail,
+                        detail=cls.diagnostic_detail + discarded_detail,
                     )
 
                 # Detect anomalous premature exit: succeeded but suspiciously
@@ -6939,6 +6954,7 @@ class TaskWorkflow:
             # re-looping blocking_dependency); blocking_dependency may re-loop
             # the architect.  A plan confirmed in this same phase turns any of
             # them into a conflict, held for a ruling before routing (task 6814).
+            # A failed run reaches this ladder too when a report is on disk (task 5763).
             if outcome := await self._hold_on_plan_exit_conflict(plan_before_phase):
                 return outcome
             verdict = await self._route_task_verdict_report()
@@ -7029,8 +7045,41 @@ class TaskWorkflow:
             return await self._route_partial_plan(plan, completion_spent=completion_spent)
         return None
 
-    async def _route_partial_plan(self, plan: Plan, *, completion_spent: bool) -> WorkflowOutcome | None:
-        """One in-process completion pass for a PARTIAL *plan*, or a planning_stalled block once it is spent."""
+    def _failed_run_exit_reports(
+        self, result: AgentResult, failure_kind: AgentFailureKind,
+        before: Mapping[ExitReport, Mapping],
+    ) -> tuple[str, bool]:
+        """The exit-report rungs of a failed architect run, ranked below plan salvage (task 5763).
+
+        A timed-out run's own reports, those written since *before*, are
+        cleared rather than trusted, since a wall-clock kill can cut a verdict
+        short (the task-4631 reviewer carve-out). The first item quotes them for
+        a block detail, '' when none were. The second is whether a report is
+        still on disk: that is the architect's verdict, so the caller routes it
+        through the exit-report ladder ahead of the requeue, retry, completion
+        pass and block.
+        """
+        assert self.artifacts is not None
+        discarded = discard_reports_written_since(self.artifacts, before) if result.timed_out else {}
+        discarded_detail = discarded_reports_detail(discarded)
+        if discarded:
+            logger.warning('Task %s: architect run timed out%s', self.task_id, discarded_detail)
+        on_disk = read_exit_reports(self.artifacts)
+        if on_disk:
+            logger.warning(
+                'Task %s: architect run failed (%s) but exit report(s) %s '
+                'are on disk; routing instead of discarding (task 5763)',
+                self.task_id, failure_kind.value, [report.value for report in on_disk],
+            )
+        return discarded_detail, bool(on_disk)
+
+    async def _route_partial_plan(
+        self, plan: Plan, *, completion_spent: bool, detail_suffix: str = '',
+    ) -> WorkflowOutcome | None:
+        """One in-process completion pass for a PARTIAL *plan*, or a planning_stalled block once it is spent.
+
+        *detail_suffix* is appended to that block's detail.
+        """
         if not completion_spent:
             logger.info(
                 'Task %s: the architect left a partial plan (%d steps, not confirmed); '
@@ -7046,6 +7095,7 @@ class TaskWorkflow:
             detail=(
                 f'PlanState {plan.state.value}; lifecycle markers present: '
                 f'{list(plan.lifecycle.markers_present())}; steps: {len(plan.steps)}'
+                f'{detail_suffix}'
             ),
             category='planning_stalled',
         )
