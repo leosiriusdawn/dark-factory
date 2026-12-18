@@ -992,7 +992,9 @@ class TestHeadlineRollup:
         assert series.headline.primary_keys == ('operator', 'main_health_fix')
         assert series.headline.total == 4.0
         assert by_key['starvation_watchdog'].total == 1.0
-        assert series.headline.now == pytest.approx(by_key['operator'].now + by_key['main_health_fix'].now)
+        operator_now, fix_now = by_key['operator'].now, by_key['main_health_fix'].now
+        assert operator_now is not None and fix_now is not None
+        assert series.headline.now == pytest.approx(operator_now + fix_now)
 
     def test_a_primary_key_without_now_nulls_the_headline_now(self):
         series = _pins(coverage_through={'main_health_fix': NOW_ALIGNED - timedelta(hours=2)})
