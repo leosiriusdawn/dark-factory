@@ -27,6 +27,7 @@ from dashboard.data.rate_series import (
     CalendarStep,
     CalendarUnit,
     FixedStep,
+    HourlyCount,
     RateMark,
     TickLabel,
     WeightedInstant,
@@ -666,3 +667,154 @@ class TestInputTypes:
     def test_rate_mark_refuses_an_empty_kind(self):
         with pytest.raises(ValueError, match=r'\bkind\b'):
             RateMark('m', '', 'cutover', NOW_1347)
+
+
+# --- Section 3: partial bins, the exposure floor and hourly_counts (D5, D6, §6 row 3)
+
+
+NOW_1415 = datetime(2026, 12, 18, 14, 15, tzinfo=UTC)
+NOW_140001 = datetime(2026, 12, 18, 14, 0, 1, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+
+
+def _hourly_buckets(now: datetime, newest: tuple[float | None, float], **changes) -> tuple:
+    """31 hourly buckets from align_floor(now - 30h) through align_floor(now): 60 ops per
+    complete hour, *newest* as (count, covered_seconds) for the current hour. *changes*
+    maps 'HHMM' of an hour today or yesterday ('y0900') to (count, covered) or None (absent).
+    """
+    first = align_floor(now - timedelta(hours=30), FixedStep(60))
+    last = align_floor(now, FixedStep(60))
+    buckets = []
+    hour = first
+    while hour <= last:
+        tag = ('' if hour.date() == now.date() else 'y') + hour.strftime('%H%M')
+        figures = newest if hour == last else (60.0, 3600.0)
+        figures = changes.get(tag, figures)
+        if figures is not None:
+            buckets.append(HourlyCount(hour, figures[0], figures[1]))
+        hour += HOUR
+    return tuple(buckets)
+
+
+def _hourly(now: datetime = NOW_1415, buckets: tuple | None = None, **overrides):
+    if buckets is None:
+        buckets = _hourly_buckets(now, (250.0, 900.0))
+    return _build(
+        sources={'ops': buckets}, source_kind='hourly_counts', unit='ops/hour',
+        rate_scale_seconds=3600.0, now=now, **overrides,
+    )
+
+
+class TestHourlyAt1415:
+    def test_newest_partial_bin_normalises_over_its_covered_quarter(self):
+        series = _hourly()
+        edge = series.bins.edges[-1]
+        line = _bin_line(series, 'ops')
+        assert (edge.start, edge.end) == (datetime(2026, 12, 18, 14, tzinfo=UTC), datetime(2026, 12, 18, 15, tzinfo=UTC))
+        assert edge.partial is True
+        assert edge.covered_fraction == 0.25
+        assert edge.insufficient_exposure is False
+        assert line.counts[-1] == 250.0
+        assert line.values[-1] == 1000.0
+        assert line.projected_values[-1] == 1000.0
+
+    def test_headline_now_is_the_last_complete_hour(self):
+        headline = _hourly().headline
+        assert headline.now_basis == 'last_complete_hour'
+        assert headline.now_as_of == datetime(2026, 12, 18, 14, tzinfo=UTC)
+        assert headline.now == 60.0
+
+    def test_the_31_hour_lead_in_supports_the_earliest_instant(self):
+        series = _hourly()
+        assert series.smooth.instants[0] == datetime(2026, 12, 17, 15, tzinfo=UTC)
+        assert series.smooth.series[0].values[0] == 60.0
+        assert series.smooth.series[0].holes == ()
+
+    def test_first_bin_counts_pro_rata_and_conserves_the_total(self):
+        series = _hourly()
+        edge = series.bins.edges[0]
+        line = _bin_line(series, 'ops')
+        assert edge.start == datetime(2026, 12, 17, 14, tzinfo=UTC)
+        assert edge.covered_fraction == 0.75
+        assert line.counts[0] == 45.0
+        total = series.headline.by_key['ops'].total
+        assert total == pytest.approx(45.0 + 23 * 60.0 + 250.0)
+        assert math.fsum(c for c in line.counts if c is not None) == pytest.approx(total)
+        assert series.headline.total == pytest.approx(total)
+
+
+class TestMicroEdge:
+    """§6 row 3: one op in the first second of an hour must not spike the axis 3600x."""
+
+    def _newest(self, series, key='ops'):
+        return series.bins.edges[-1], _bin_line(series, key)
+
+    def test_hourly_micro_edge_is_withheld_but_not_a_hole(self):
+        series = _hourly(now=NOW_140001, buckets=_hourly_buckets(NOW_140001, (1.0, 1.0)))
+        edge, line = self._newest(series)
+        assert edge.insufficient_exposure is True
+        assert edge.partial is True
+        assert line.values[-1] is None
+        assert line.counts[-1] == 1.0
+        assert line.projected_values[-1] == 3600.0
+        assert all(hole.end <= edge.start for hole in line.holes)
+
+    def test_a_zero_floor_lets_the_micro_edge_through(self):
+        series = _hourly(
+            now=NOW_140001, buckets=_hourly_buckets(NOW_140001, (1.0, 1.0)), min_partial_exposure=0.0,
+        )
+        edge, line = self._newest(series)
+        assert edge.insufficient_exposure is False
+        assert line.values[-1] == 3600.0
+
+    def test_weighted_micro_edge_behaves_identically(self):
+        series = _build(
+            sources={'ops': (WeightedInstant(NOW_140001),)}, now=NOW_140001, unit='ops/hour',
+            rate_scale_seconds=3600.0,
+        )
+        edge, line = self._newest(series)
+        assert edge.insufficient_exposure is True
+        assert line.values[-1] is None
+        assert line.counts[-1] == 1.0
+        assert line.projected_values[-1] == 3600.0
+        assert line.holes == ()
+
+
+class TestMissingAndMalformedHours:
+    @pytest.mark.parametrize('missing', [(None, 3600.0), None], ids=['count-none', 'absent'])
+    def test_an_unreadable_hour_is_a_source_unavailable_hole(self, missing):
+        series = _hourly(buckets=_hourly_buckets(NOW_1415, (250.0, 900.0), **{'1100': missing}))
+        bins = _bin_line(series, 'ops')
+        index = [edge.start for edge in series.bins.edges].index(datetime(2026, 12, 18, 11, tzinfo=UTC))
+        assert bins.values[index] is None
+        assert bins.counts[index] is None
+        assert [(h.start, h.end, h.reason) for h in bins.holes] == [
+            (datetime(2026, 12, 18, 11, tzinfo=UTC), datetime(2026, 12, 18, 12, tzinfo=UTC), 'source_unavailable'),
+        ]
+        smooth = series.smooth.series[0]
+        assert [(h.start, h.end, h.reason) for h in smooth.holes] == [
+            (datetime(2026, 12, 18, 12, tzinfo=UTC), datetime(2026, 12, 18, 14, tzinfo=UTC), 'source_unavailable'),
+        ]
+        assert series.headline.now is None
+
+    def test_an_unaligned_hour_start_is_refused(self):
+        with pytest.raises(ValueError, match='hour_start'):
+            HourlyCount(datetime(2026, 12, 18, 14, 30, tzinfo=UTC), 1.0, 3600.0)
+
+    @pytest.mark.parametrize('covered', [-1.0, 3600.5])
+    def test_covered_seconds_outside_an_hour_is_refused(self, covered):
+        with pytest.raises(ValueError, match='covered_seconds'):
+            HourlyCount(datetime(2026, 12, 18, 14, tzinfo=UTC), 1.0, covered)
+
+    def test_a_duplicate_hour_is_refused(self):
+        buckets = _hourly_buckets(NOW_1415, (250.0, 900.0))
+        with pytest.raises(ValueError) as caught:
+            _hourly(buckets=(*buckets, buckets[3]))
+        assert "'ops'" in str(caught.value)
+        assert buckets[3].hour_start.isoformat() in str(caught.value)
+
+    def test_covered_seconds_past_now_are_clamped(self):
+        series = _hourly(buckets=_hourly_buckets(NOW_1415, (250.0, 3600.0)))
+        line = _bin_line(series, 'ops')
+        assert line.values[-1] == 1000.0
+        assert line.counts[-1] == 250.0
