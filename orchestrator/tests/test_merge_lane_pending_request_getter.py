@@ -138,7 +138,6 @@ class TestPendingRequestGetter:
         scene = await _scene(repo)
         lane, req = scene.lane, scene.req
         run = asyncio.create_task(lane.run())
-        stopped = False
         try:
             await _getter_holds_the_request(scene, LaneRun(run))
             run.cancel()
@@ -146,12 +145,12 @@ class TestPendingRequestGetter:
                 asyncio.gather(run, return_exceptions=True),
                 label='the raw-cancelled run() to return',
             )
-            await lane.stop()
-            stopped = True
         finally:
+            # The stop under test. run() has returned and taken the merger
+            # with it, so releasing the hold first wakes nothing that could
+            # buffer R; on a give-up it frees the still-held merger.
             scene.git_ops.release.set()
-            if not stopped:
-                await lane.stop()
+            await lane.stop()
             if not run.done():
                 run.cancel()
                 await asyncio.gather(run, return_exceptions=True)
