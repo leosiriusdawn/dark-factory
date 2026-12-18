@@ -42,6 +42,7 @@ from shared.task_transitions import outcome_allows_status
 from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
+from orchestrator.architect_phase_verdict import read_exit_reports
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
     CpuGovernConfig,
@@ -5246,6 +5247,63 @@ class TestRedispatchIterationLogHygiene:
             f'got entries={entries!r}'
         )
         assert entries[0]['steps_completed'] == ['step-1']
+
+
+@pytest.mark.asyncio
+class TestRedispatchExitReportHygiene:
+    """Layer B for exit reports (task 5763, SCP task 202 / esc-202-5): a
+    re-dispatch onto a NEW base clears every architect exit report, because a
+    report written against the old base must not win a dispatch on the new one.
+    A same-base resume keeps them, since a handler whose block raised leaves
+    its report on disk on purpose for the next attempt to file again.
+
+    Seeded exactly as :class:`TestRedispatchIterationLogHygiene` seeds its log.
+    """
+
+    @staticmethod
+    def _seed(git_ops, task_assignment, base_commit: str) -> TaskArtifacts:
+        stale = TaskArtifacts.for_task(
+            git_ops.worktree_base / task_assignment.task_id, task_assignment.task_id,
+        )
+        stale.init(
+            task_assignment.task_id, task_assignment.task['title'],
+            task_assignment.task['description'], base_commit=base_commit,
+        )
+        stale.write_false_premise('false', 'the premise', 'ev', 'respec')
+        return stale
+
+    async def test_redispatch_clears_stale_exit_reports_when_base_changed(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        old_base = 'f' * 40
+        self._seed(git_ops, task_assignment, old_base).write_blocking_dependency(
+            '202', 'needs it', old_base,
+        )
+        workflow, _scheduler, _queue = _build_workflow_no_merge_worker(
+            config, git_ops, task_assignment, AgentStub(), tmp_path,
+        )
+
+        await workflow._setup_worktree_and_artifacts(task_assignment.task_id)
+
+        assert workflow._old_plan_base == old_base
+        assert workflow._base_commit != old_base
+        assert workflow.artifacts is not None
+        assert read_exit_reports(workflow.artifacts) == {}
+
+    async def test_redispatch_preserves_exit_reports_when_base_unchanged(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        main_sha = await git_ops.get_main_sha()
+        self._seed(git_ops, task_assignment, main_sha)
+        workflow, _scheduler, _queue = _build_workflow_no_merge_worker(
+            config, git_ops, task_assignment, AgentStub(), tmp_path,
+        )
+
+        await workflow._setup_worktree_and_artifacts(task_assignment.task_id)
+
+        assert workflow._base_commit == main_sha
+        assert workflow.artifacts is not None
+        assert workflow.artifacts.read_false_premise() is not None
 
 
 # ---------------------------------------------------------------------------
