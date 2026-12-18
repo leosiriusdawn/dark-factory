@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -26,6 +27,7 @@ from _link_heal_harness import (
     DF,
     PARENT,
     PARENT_TEXT,
+    PROJECTS,
     REIFY,
     WITHOUT_LINK_HEAL_PREFIX,
     LinkHealHarness,
@@ -59,6 +61,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     LinkHealLedger,
     RunSource,
 )
+from fused_memory.maintenance.link_heal_store import LinkHealStore, ToolCaller
 from fused_memory.middleware import _folded_escalation
 from fused_memory.server.grouped_read import (
     AMENDMENT_KIND,
@@ -818,3 +821,71 @@ class TestTheDrainScope:
             )
 
         assert ledger.recent_runs(10) == runs_before
+
+
+LOST_REPLY = 'the reply timed out after the write landed'
+
+
+def _losing_write_replies(harness: LinkHealHarness) -> ToolCaller:
+    """The harness's tool caller, whose ``update_memory`` lands the write and then
+    loses the reply, as a client timeout does under load."""
+    inner = harness.tool_caller()
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        reply = await inner(tool, arguments)
+        if tool == 'update_memory':
+            raise TimeoutError(LOST_REPLY)
+        return reply
+
+    return call
+
+
+async def _apply_losing_replies(
+    harness: LinkHealHarness, ledger: LinkHealLedger, limits: RunLimits = DEFAULT_LIMITS,
+) -> RunReport:
+    return await run_apply(
+        store=LinkHealStore(_losing_write_replies(harness)),
+        ledger=ledger,
+        limits=limits,
+        filer=RecordingFiler(),
+        source=RunSource.CORPUS,
+        projects=PROJECTS,
+    )
+
+
+class TestAWriteWhoseReplyWasLost:
+    """A write that landed but whose reply never came is settled by the verification
+    read (task 9602): the ledger says applied, so undo can take it back."""
+
+    @pytest.mark.asyncio
+    async def test_a_landed_write_whose_reply_was_lost_is_applied(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', (corpus_basis('RELATED'),))
+
+        report = await _apply_losing_replies(harness, ledger)
+
+        row = only_outcome(ledger, report)
+        assert row.state is ActionState.APPLIED
+        assert row.detail is not None
+        assert row.detail['reply_lost']['error_type'] == 'TimeoutError'
+        assert row.detail['reply_lost']['error'] == LOST_REPLY
+        assert [r.action_id for r in ledger.applied_actions(report.run_id)] == [row.action_id]
+        assert (report.counts.applied, report.counts.failed) == (1, 0)
+        assert PARENT_ID_KEY not in harness.mem0.payload(DF, CHILD)
+
+    @pytest.mark.asyncio
+    async def test_lost_replies_on_landed_writes_do_not_stop_the_run(
+        self, harness, ledger, tmp_path,
+    ):
+        bases = seed_sightings(harness, 3)
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', bases, STREAK_LIMITS)
+
+        report = await _apply_losing_replies(harness, ledger, STREAK_LIMITS)
+
+        rows = executed_rows(ledger, report)
+        assert len(rows) == 3
+        assert {row.state for row in rows} == {ActionState.APPLIED}
+        assert report.counts.stopped_by is None
+        assert report.counts.applied == 3
