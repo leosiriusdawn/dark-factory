@@ -387,6 +387,16 @@ class TestWeightedBoundaries:
         assert series.headline.total == 1.0
         assert series.diagnostics.non_finite_excluded == 1
 
+    def test_diagnostics_add_up_over_every_key(self):
+        later = NOW_1347 + timedelta(minutes=5)
+        sources = {
+            'a': (WeightedInstant(later), WeightedInstant(NOW_1347 - timedelta(hours=1), math.nan)),
+            'b': (WeightedInstant(later), WeightedInstant(later)),
+            'overlay': (WeightedInstant(NOW_1347 - timedelta(hours=1), math.inf),),
+        }
+        diagnostics = _build(sources=sources, primary_keys=['a', 'b']).diagnostics
+        assert (diagnostics.future_excluded, diagnostics.non_finite_excluded) == (3, 2)
+
 
 class TestWeightsAndSigns:
     def test_weights_are_summed(self):

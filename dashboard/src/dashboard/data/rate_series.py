@@ -346,13 +346,29 @@ class _Frame:
         return max(floors) if floors else None
 
 
-@dataclass
-class _Tally:
-    """Diagnostics accumulated while inputs are normalised."""
+@dataclass(frozen=True)
+class Diagnostics:
+    """What normalising one key's inputs excluded or clamped (each normaliser returns its own)."""
 
     future_excluded: int = 0
     non_finite_excluded: int = 0
     reopens: float = 0.0
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'future_excluded': self.future_excluded,
+            'non_finite_excluded': self.non_finite_excluded, 'reopens': self.reopens,
+        }
+
+
+def _summed(parts: Iterable[Diagnostics]) -> Diagnostics:
+    """Every key's diagnostics added up, for the series as a whole."""
+    collected = tuple(parts)
+    return Diagnostics(
+        future_excluded=sum(part.future_excluded for part in collected),
+        non_finite_excluded=sum(part.non_finite_excluded for part in collected),
+        reopens=math.fsum(part.reopens for part in collected),
+    )
 
 
 @dataclass(frozen=True)
@@ -365,7 +381,6 @@ class _TrackContext:
     signed: bool
     cumulative_mode: CumulativeMode
     cadence: tuple[tuple[timedelta | None, float], ...]
-    tally: _Tally
 
 
 def _items_of(key: str, items: Sequence[object], item_type: type[_I], kind: SourceKind) -> list[_I]:
@@ -380,17 +395,20 @@ def _items_of(key: str, items: Sequence[object], item_type: type[_I], kind: Sour
     return typed
 
 
-def _weighted_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+def _weighted_track(
+    key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext,
+) -> tuple[_Track, Diagnostics]:
     """One point mass per instant; future and non-finite weights are excluded and counted."""
     points: list[tuple[int, float]] = []
+    future = non_finite = 0
     for item in _items_of(key, items, WeightedInstant, SourceKind.WEIGHTED_INSTANTS):
         at = _to_us(item.at)
         if at > ctx.now:
-            ctx.tally.future_excluded += 1
+            future += 1
             continue
         weight = float(item.weight)
         if not math.isfinite(weight):
-            ctx.tally.non_finite_excluded += 1
+            non_finite += 1
             continue
         if weight < 0 and not ctx.signed:
             raise ValueError(
@@ -399,13 +417,13 @@ def _weighted_track(key: str, items: Sequence[object], frame: _Frame, ctx: _Trac
                 f'declare signed=True for a source that carries credits',
             )
         points.append((at, weight))
-    return _make_track(points)
+    return _make_track(points), Diagnostics(future, non_finite)
 
 
 _HOUR_US = micros(timedelta(hours=1))
 
 
-def _hours_by_start(key: str, items: Sequence[object], ctx: _TrackContext) -> dict[int, HourlyCount]:
+def _hours_by_start(key: str, items: Sequence[object]) -> dict[int, HourlyCount]:
     by_start: dict[int, HourlyCount] = {}
     for item in _items_of(key, items, HourlyCount, SourceKind.HOURLY_COUNTS):
         start = _to_us(item.hour_start)
@@ -415,11 +433,12 @@ def _hours_by_start(key: str, items: Sequence[object], ctx: _TrackContext) -> di
                 f'more than once',
             )
         by_start[start] = item
-    ctx.tally.future_excluded += sum(1 for start in by_start if start >= ctx.now)
     return by_start
 
 
-def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+def _hourly_track(
+    key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext,
+) -> tuple[_Track, Diagnostics]:
     """Each hour's count spread evenly over its covered seconds (D5).
 
     An hour's mass covers ``[hour_start, hour_start + min(covered_seconds, now -
@@ -428,7 +447,9 @@ def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackC
     (``count=None``) or uncovered past its covered seconds is a
     ``source_unavailable`` gap. A zero-length bucket carries no mass.
     """
-    by_start = _hours_by_start(key, items, ctx)
+    by_start = _hours_by_start(key, items)
+    future = sum(1 for start in by_start if start >= ctx.now)
+    non_finite = 0
     support = frame.support
     domain_start = ctx.domain_start if support is None else max(ctx.domain_start, support)
     first_hour = domain_start - (domain_start % _HOUR_US)
@@ -439,7 +460,7 @@ def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackC
         item = by_start.get(start)
         count = None if item is None or item.count is None else float(item.count)
         if item is not None and count is not None and not math.isfinite(count):
-            ctx.tally.non_finite_excluded += 1
+            non_finite += 1
             count = None
         if item is None or count is None:
             gaps.append((start, end, HoleReason.SOURCE_UNAVAILABLE))
@@ -454,7 +475,7 @@ def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackC
             uniform.append((start, covered_end, count))
         if covered_end < end:
             gaps.append((max(covered_end, start), end, HoleReason.SOURCE_UNAVAILABLE))
-    return _make_track((), uniform, gaps)
+    return _make_track((), uniform, gaps), Diagnostics(future, non_finite)
 
 
 def _cadence_seconds(cadence: Sequence[tuple[timedelta | None, float]], age: int) -> float:
@@ -474,7 +495,9 @@ def _gap_limit(ctx: _TrackContext, older: int) -> float:
     return 2.0 * _cadence_seconds(ctx.cadence, ctx.now - older) * MICROSECONDS_PER_SECOND
 
 
-def _cumulative_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+def _cumulative_track(
+    key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext,
+) -> tuple[_Track, Diagnostics]:
     """Each sample's increment from its predecessor as a point mass at the sample (C1 item 4).
 
     Under net_clamped a negative increment counts as zero and its magnitude is
@@ -484,23 +507,26 @@ def _cumulative_track(key: str, items: Sequence[object], frame: _Frame, ctx: _Tr
     late last one.
     """
     readings: list[tuple[int, float]] = []
+    future = non_finite = 0
     for item in _items_of(key, items, CumulativeSample, SourceKind.CUMULATIVE_SAMPLES):
         at, value = _to_us(item.at), float(item.value)
         if at > ctx.now:
-            ctx.tally.future_excluded += 1
+            future += 1
         elif not math.isfinite(value):
-            ctx.tally.non_finite_excluded += 1
+            non_finite += 1
         else:
             readings.append((at, value))
     readings.sort(key=lambda reading: reading[0])
     support = frame.support
     domain_start = ctx.domain_start if support is None else max(ctx.domain_start, support)
     if not readings:
-        return _make_track((), (), [(domain_start, max(domain_start, frame.end), HoleReason.COLLECTOR_GAP)])
+        missing = (domain_start, max(domain_start, frame.end), HoleReason.COLLECTOR_GAP)
+        return _make_track((), (), [missing]), Diagnostics(future, non_finite)
     gaps: list[tuple[int, int, HoleReason]] = []
     if readings[0][0] > domain_start:
         gaps.append((domain_start, readings[0][0], HoleReason.COLLECTOR_GAP))
     points: list[tuple[int, float]] = []
+    reopens = 0.0
     for (older, before), (at, after) in pairwise(readings):
         if at - older > _gap_limit(ctx, older):
             gaps.append((older, at, HoleReason.COLLECTOR_GAP))
@@ -508,16 +534,16 @@ def _cumulative_track(key: str, items: Sequence[object], frame: _Frame, ctx: _Tr
         increment = after - before
         if increment < 0 and ctx.cumulative_mode is CumulativeMode.NET_CLAMPED:
             if at >= ctx.span_start:
-                ctx.tally.reopens += -increment
+                reopens += -increment
             increment = 0.0
         points.append((at, increment))
     last = readings[-1][0]
     if frame.end - last > _gap_limit(ctx, last):
         gaps.append((last, frame.end, HoleReason.COLLECTOR_GAP))
-    return _make_track(points, (), gaps)
+    return _make_track(points, (), gaps), Diagnostics(future, non_finite, reopens)
 
 
-_Normaliser = Callable[[str, Sequence[object], _Frame, _TrackContext], _Track]
+_Normaliser = Callable[[str, Sequence[object], _Frame, _TrackContext], tuple[_Track, Diagnostics]]
 
 _NORMALISERS: Mapping[SourceKind, _Normaliser] = MappingProxyType({
     SourceKind.WEIGHTED_INSTANTS: _weighted_track,
@@ -663,19 +689,6 @@ class Headline:
             'mean_span_seconds': self.mean_span_seconds,
             'coverage_state': self.coverage_state.value,
             'by_key': {key: entry.to_wire() for key, entry in self.by_key.items()},
-        }
-
-
-@dataclass(frozen=True)
-class Diagnostics:
-    future_excluded: int = 0
-    non_finite_excluded: int = 0
-    reopens: float = 0.0
-
-    def to_wire(self) -> dict[str, object]:
-        return {
-            'future_excluded': self.future_excluded,
-            'non_finite_excluded': self.non_finite_excluded, 'reopens': self.reopens,
         }
 
 
@@ -1295,7 +1308,6 @@ def build_rate_series(
                        exposure_floor=min_partial_exposure)
     frames = _frames(keys, now, store_epoch, coverage_start, coverage_through, unavailable_keys,
                      retention_horizon)
-    tally = _Tally()
     context = _TrackContext(
         now=_to_us(now),
         span_start=_to_us(span.start),
@@ -1303,13 +1315,12 @@ def build_rate_series(
         signed=signed,
         cumulative_mode=mode,
         cadence=cadence,
-        tally=tally,
     )
     required = min_coverage_fraction if kind is SourceKind.CUMULATIVE_SAMPLES else 1.0
     normalise = _NORMALISERS[kind]
+    normalised = {key: normalise(key, sources[key], frames[key], context) for key in keys}
     models = {
-        key: _KeyModel(key, frames[key], normalise(key, sources[key], frames[key], context), required)
-        for key in keys
+        key: _KeyModel(key, frames[key], track, required) for key, (track, _) in normalised.items()
     }
     hourly = kind is SourceKind.HOURLY_COUNTS
     now_as_of = align_floor(now, HOUR_STEP) if hourly else now
@@ -1350,7 +1361,7 @@ def build_rate_series(
             by_key=by_key,
         ),
         marks=_sorted_marks(marks),
-        diagnostics=Diagnostics(tally.future_excluded, tally.non_finite_excluded, tally.reopens),
+        diagnostics=_summed(diagnostics for _, diagnostics in normalised.values()),
     )
 
 
