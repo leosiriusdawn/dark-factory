@@ -83,6 +83,13 @@ def _causes(rig: CoordinatorRig) -> list[ShadowStormCause]:
     return [trip.cause for trip in rig.escalator.trips]
 
 
+_ESCALATION_ID = 'esc-shadow-eval-storm-dark_factory-1'
+
+
+async def _resume(rig: CoordinatorRig) -> ShadowStormRecord | None:
+    return await rig.coordinator.resume(lifted_by='interactive', escalation_id=_ESCALATION_ID)
+
+
 def _fail_every_run(rig: CoordinatorRig) -> None:
     rig.runner.script(
         ShadowShape.IMPLEMENTER, _METERED_CANDIDATE, run_raises=RuntimeError('runner broke'),
@@ -245,7 +252,9 @@ class TestFailureStreakEscape:
         rig = await _tripped_streak(tmp_path, costs)
         rig.clock.advance(timedelta(minutes=5))
 
-        assert await rig.coordinator.resume() is True
+        cleared = await _resume(rig)
+
+        assert cleared is not None and cleared.cause is ShadowStormCause.FAILURE_STREAK
 
         assert rig.coordinator.storm_state() == StormState(paused=False, cause=None, detail=None)
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is False
@@ -259,11 +268,50 @@ class TestFailureStreakEscape:
         assert len(rig.escalator.trips) == 1
 
     @pytest.mark.asyncio
+    async def test_resume_returns_the_pause_it_cleared_and_records_the_lift(self, tmp_path, costs):
+        rig = await _tripped_streak(tmp_path, costs)
+        trip_detail = rig.escalator.trips[0].detail
+        rig.clock.advance(timedelta(minutes=5))
+
+        cleared = await _resume(rig)
+
+        assert cleared is not None
+        assert cleared.cause is ShadowStormCause.FAILURE_STREAK
+        assert cleared.detail == trip_detail
+        assert cleared.paused_at is not None
+        row = rig.store.get_shadow_storm(PROJECT_ID)
+        assert row.paused is False
+        assert rig.coordinator.storm_state().paused is False
+        [event] = rig.events_of(EventType.shadow_storm_resumed)
+        assert event['data'] == {
+            'lifted_by': 'interactive',
+            'escalation_id': _ESCALATION_ID,
+            'cause': ShadowStormCause.FAILURE_STREAK.value,
+            'detail': trip_detail,
+            'paused_at': cleared.paused_at.isoformat(),
+            'resumed_at': row.resumed_at.isoformat(),
+        }
+
+    @pytest.mark.asyncio
     async def test_resume_without_a_pause_changes_nothing(self, tmp_path, costs):
         rig = _storm_rig(tmp_path, costs)
 
-        assert await rig.coordinator.resume() is False
+        assert await _resume(rig) is None
         assert rig.store.get_shadow_storm(PROJECT_ID).resumed_at is None
+        assert rig.events_of(EventType.shadow_storm_resumed) == []
+
+    @pytest.mark.asyncio
+    async def test_a_resume_while_the_condition_holds_pauses_again_with_a_second_escalation(
+        self, tmp_path, costs,
+    ):
+        rig = await _tripped_streak(tmp_path, costs)
+
+        assert await _resume(rig) is not None
+        rig.clock.advance(timedelta(minutes=1))
+        await _open_and_finish(rig, *(f'again-{i}' for i in range(_STREAK_LENGTH)))
+
+        assert _causes(rig) == [ShadowStormCause.FAILURE_STREAK, ShadowStormCause.FAILURE_STREAK]
+        assert rig.store.get_shadow_storm(PROJECT_ID).cause is ShadowStormCause.FAILURE_STREAK
 
     @pytest.mark.parametrize(
         'breaker,expected',
@@ -493,7 +541,7 @@ class TestConcurrentStormEvaluations:
         evaluation = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
         await wait_responsive(snapshot_taken.wait(), label='a paused storm snapshot is held')
         try:
-            assert await rig.coordinator.resume() is True
+            assert await _resume(rig) is not None
         finally:
             resumed.set()
         await evaluation
@@ -516,14 +564,15 @@ class TestConcurrentStormEvaluations:
         try:
             await wait_responsive(escalator.filing.wait(), label='the storm escalation is parked')
             resumed = await wait_responsive(
-                rig.coordinator.resume(), label='resume while the storm escalation hangs',
+                _resume(rig), label='resume while the storm escalation hangs',
             )
             still_filing = not evaluation.done()
         finally:
             escalator.release.set()
         await evaluation
 
-        assert (resumed, still_filing) == (True, True)
+        assert resumed is not None and resumed.cause is ShadowStormCause.DAILY_BUDGET
+        assert still_filing is True
         assert _causes(rig) == [ShadowStormCause.DAILY_BUDGET]
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is False
         assert rig.coordinator.storm_state() == StormState(paused=False, cause=None, detail=None)
@@ -584,7 +633,8 @@ class TestUnreadableCostStore:
         for _ in range(COST_UNREADABLE_PAUSE):
             await rig.coordinator.expire(rig.clock.now())
 
-        assert await rig.coordinator.resume() is True
+        cleared = await _resume(rig)
+        assert cleared is not None and cleared.cause is ShadowStormCause.COST_UNREADABLE
         rig.clock.advance(timedelta(minutes=1))
         _seed(rig, _S.SETTLED, task_id='settled-after-resume')
         await rig.coordinator.expire(rig.clock.now())
