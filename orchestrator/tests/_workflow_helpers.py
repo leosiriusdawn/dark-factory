@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -517,7 +517,7 @@ def start_session(iwcr_kwargs: dict[str, Any]) -> str:
     return session_id
 
 
-async def built_prompt(iwcr_kwargs: dict[str, Any]) -> str:
+async def built_prompt(iwcr_kwargs: Mapping[str, Any]) -> str:
     """The first dispatch's prompt, built the way ``invoke_with_cap_retry`` builds it.
 
     ``TaskWorkflow._invoke`` hands its prompt builder down as the call's only
