@@ -61,6 +61,11 @@ REPLICA_PORT = "6379"
 # Run by `sh -c SCRIPT sh ARGS...`: names arrive as positional args, never spliced into the script text.
 WRITE_REPLICAOF_SCRIPT = 'printf "replicaof %s ' + REPLICA_PORT + '\\n" "$1" > "$2"'
 CLEAR_CONFIG_SCRIPT = ': > "$1"'
+LOAD_SCRIPT = Path(__file__).resolve().parent / "falkordb_soak_endurance_load.sh"
+# /var/lib/falkordb exists in every FalkorDB image: it holds the data dir.
+LOAD_SCRIPT_IN_CONTAINER = "/var/lib/falkordb/soak-endurance-load.sh"
+LOAD_DIR_IN_CONTAINER = "/var/lib/falkordb/soak-load"
+LOAD_OP_KINDS = ("write", "fulltext_read", "range_read", "scratch_graph")
 
 
 class NotAPrivateContainer(ValueError):
@@ -590,6 +595,109 @@ def force_full_resync(args: argparse.Namespace, harness: Harness) -> int:
     return 0 if outcome is ForcedResyncOutcome.FULL else 1
 
 
+LOAD_RATE_OPTIONS = {
+    "tick_secs": "LOAD_TICK_SECS",
+    "reads_per_tick": "LOAD_READS_PER_TICK",
+    "ticks_per_cycle": "LOAD_TICKS_PER_CYCLE",
+    "write_pool": "LOAD_WRITE_POOL",
+    "cycles": "LOAD_CYCLES",
+}
+
+
+def start_load(args: argparse.Namespace, harness: Harness) -> int:
+    """Start the endurance load (falkordb_soak_endurance_load.sh) under sh in a container on the pair network."""
+    name, network, master = (require_private_name(value) for value in (args.name, args.network, args.master))
+    servers = [require_private_name(server) for server in args.servers]
+    rates = {env: str(getattr(args, option)) for option, env in LOAD_RATE_OPTIONS.items()}
+    env = {"LOAD_MASTER": master, "LOAD_SERVERS": " ".join(servers), "LOAD_GRAPH": args.graph, **rates,
+           "LOAD_DIR": LOAD_DIR_IN_CONTAINER}
+    harness.check([
+        "docker", "create", "--name", name, "--restart", "no", *args.ownership.docker_label_args(),
+        "--network", network, "--entrypoint", "sh",
+        *(word for key, value in env.items() for word in ("-e", f"{key}={value}")),
+        args.image, LOAD_SCRIPT_IN_CONTAINER,
+    ])
+    harness.check(["docker", "cp", str(LOAD_SCRIPT), f"{name}:{LOAD_SCRIPT_IN_CONTAINER}"])
+    harness.check(["docker", "start", name])
+    state = ContainerState.read(harness.run, name)
+    record = {
+        "name": name,
+        "image": args.image,
+        "image_id": harness.check(["docker", "inspect", "--format", "{{.Image}}", name]).strip(),
+        **args.ownership.record(),
+        "network": network,
+        "master": master,
+        "servers": servers,
+        "graph": args.graph,
+        "rates": rates,
+        "status": state.status,
+        "exit_code": state.exit_code if state.status != "running" else None,
+    }
+    write_record(args.out, record)
+    log(f"{name}: load {state.status} against {master} (servers {' '.join(servers)})")
+    return 0 if state.status == "running" else 1
+
+
+class SampleState(enum.Enum):
+    SAMPLES = "samples"
+    NO_SAMPLES = "no samples"
+
+
+@dataclass(frozen=True)
+class ServerMemory:
+    samples: int
+    error_samples: int
+    first_t: int | None
+    last_t: int | None
+    min_used_memory: int | None
+    max_used_memory: int | None
+
+
+def _json_lines(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def summarize_memory(lines: Sequence[dict[str, Any]]) -> dict[str, ServerMemory]:
+    """Per server: good samples, error samples, the sample time span and the used_memory range."""
+    summaries: dict[str, ServerMemory] = {}
+    for server in dict.fromkeys(line["server"] for line in lines):
+        own = [line for line in lines if line["server"] == server]
+        good = [line for line in own if "error" not in line]
+        used = [int(line["used_memory"]) for line in good]
+        times = [int(line["t"]) for line in own]
+        summaries[server] = ServerMemory(len(good), len(own) - len(good), min(times), max(times),
+                                         min(used) if used else None, max(used) if used else None)
+    return summaries
+
+
+def summarize_ops(lines: Sequence[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    return {kind: {outcome: sum(int(line["ops"][kind][outcome]) for line in lines) for outcome in ("ok", "error")}
+            for kind in LOAD_OP_KINDS}
+
+
+def collect_load(args: argparse.Namespace, harness: Harness) -> int:
+    """Copy the load's sample files out (a stopped container copies too) and summarise them."""
+    name = require_private_name(args.name)
+    args.dest.mkdir(parents=True, exist_ok=True)
+    harness.check(["docker", "cp", f"{name}:{LOAD_DIR_IN_CONTAINER}/.", f"{args.dest}/"])
+    memory = _json_lines(args.dest / "memory.jsonl")
+    ops = _json_lines(args.dest / "ops.jsonl")
+    state = SampleState.SAMPLES if memory else SampleState.NO_SAMPLES
+    record = {
+        "name": name,
+        "dest": str(args.dest),
+        "samples": state.value,
+        "servers": {server: dataclasses.asdict(summary) for server, summary in summarize_memory(memory).items()},
+        "cycles": len(ops),
+        "ops": summarize_ops(ops),
+    }
+    write_record(args.out, record)
+    log(f"{name}: {state.value}, {len(memory)} memory lines, {len(ops)} ops tallies")
+    return 0 if state is SampleState.SAMPLES else 1
+
+
 def create_network(args: argparse.Namespace, harness: Harness) -> int:
     name = require_private_name(args.name)
     harness.check(["docker", "network", "create", *args.ownership.docker_label_args(), name])
@@ -889,6 +997,27 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     resync_cmd = commands.add_parser("force-full-resync", parents=[polling, pair],
                                      help="detach, FLUSHALL and re-attach --replica; pass only on a full resync")
     resync_cmd.set_defaults(handler=force_full_resync)
+
+    load_cmd = commands.add_parser("start-load", parents=[owned], help="start the endurance load on a pair network")
+    load_cmd.add_argument("--name", required=True)
+    load_cmd.add_argument("--image", required=True, help="a FalkorDB image: it carries sh and redis-cli")
+    load_cmd.add_argument("--network", required=True)
+    load_cmd.add_argument("--master", required=True, help="the pair member that takes the writes")
+    load_cmd.add_argument("--servers", nargs="+", required=True, help="pair members to read from and sample")
+    load_cmd.add_argument("--graph", required=True)
+    load_cmd.add_argument("--tick-secs", type=float, default=1)
+    load_cmd.add_argument("--reads-per-tick", type=int, default=5)
+    load_cmd.add_argument("--ticks-per-cycle", type=int, default=60)
+    load_cmd.add_argument("--write-pool", type=int, default=3600)
+    load_cmd.add_argument("--cycles", type=int, default=0, help="0 runs until the container is removed")
+    load_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
+    load_cmd.set_defaults(handler=start_load)
+
+    collect_cmd = commands.add_parser("collect-load", help="copy out and summarise the endurance load's samples")
+    collect_cmd.add_argument("--name", required=True)
+    collect_cmd.add_argument("--dest", type=Path, required=True)
+    collect_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
+    collect_cmd.set_defaults(handler=collect_load)
 
     expired_cmd = commands.add_parser("expired", help="list private containers past their expiry label")
     expired_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
