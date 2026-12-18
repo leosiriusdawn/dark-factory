@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _agy_signin_fixture import provision_agy_signin
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
@@ -36,6 +37,8 @@ _SUCCESS_JSON = json.dumps({
 
 _SELECTION_NAMES = ('VIRTUAL_ENV', 'UV_PROJECT_ENVIRONMENT', 'UV_RUN_RECURSION_DEPTH')
 _PATH_NAMED_BACKENDS = ('codex', 'gemini', 'pi')
+# Backend 'gemini' drives Google's Antigravity CLI, `agy`.
+_CLI_BINARY = {'gemini': 'agy'}
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,7 @@ def agent_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentChild:
     original_path = os.environ['PATH'].split(os.pathsep)
 
     fake_claude = tmp_bin / 'fake-claude'
-    for script in (fake_claude, *(tmp_bin / name for name in _PATH_NAMED_BACKENDS)):
+    for script in (fake_claude, *(tmp_bin / _CLI_BINARY.get(name, name) for name in _PATH_NAMED_BACKENDS)):
         _write_env_dumping_fake(script, _SUCCESS_JSON)
 
     monkeypatch.setenv('VIRTUAL_ENV', str(orch_venv))
@@ -76,6 +79,7 @@ def agent_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentChild:
     monkeypatch.setenv('FAKE_AGENT_ENV_DUMP', str(dump))
     for var in ('DF_AGENT_CPU_NICE', 'DF_AGENT_CPU_GOVERN'):
         monkeypatch.delenv(var, raising=False)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
 
     assert resolve_claude_binary() == str(fake_claude), 'the fake must be the CLI that runs'
 

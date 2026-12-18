@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _agy_signin_fixture import provision_agy_signin
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 
@@ -122,24 +123,28 @@ _SUCCESS_JSON = json.dumps({
 
 @pytest.fixture
 def fake_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[str]]:
-    """Put claude/codex/gemini/pi on PATH, each recording the rerere config git reads."""
+    """Put claude/codex/agy/pi on PATH, each recording the rerere config git reads.
+
+    Backend 'gemini' drives Google's Antigravity CLI, `agy`, which signs in from a provisioned file.
+    """
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     dump = tmp_path / 'git-dump'
-    # No stdin read: gemini and pi inherit stdin, so a `cat` could block.
+    # No stdin read: pi inherits stdin, so a `cat` could block.
     body = (
         '#!/bin/sh\n'
         '{ git config --get rerere.enabled; git config --get rerere.autoupdate; }'
         ' > "$FAKE_AGENT_GIT_DUMP"\n'
         f"printf '%s\\n' '{_SUCCESS_JSON}'\n"
     )
-    for name in ('claude', 'codex', 'gemini', 'pi'):
+    for name in ('claude', 'codex', 'agy', 'pi'):
         script = bin_dir / name
         script.write_text(body)
         script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}')
     monkeypatch.setenv('FAKE_AGENT_GIT_DUMP', str(dump))
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
     for var in ('DF_AGENT_CPU_NICE', 'DF_AGENT_CPU_GOVERN'):
         monkeypatch.delenv(var, raising=False)
 
@@ -212,6 +217,7 @@ class TestSandboxedDispatchGitConfig:
                 max_budget_usd=INVOCATION_COST_FLOOR_USD,
                 sandbox_modules=sandbox_modules,
                 env_overrides=overrides,
+                timeout_seconds=30,
             )
 
         if backend == 'claude':
