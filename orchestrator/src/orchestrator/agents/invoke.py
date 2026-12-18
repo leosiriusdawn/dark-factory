@@ -41,14 +41,15 @@ from orchestrator.agents.agent_run_home import require_operator_home
 from orchestrator.agents.agy_backend import (
     AGY_SHUTDOWN_GRACE_SECS,
     USAGE_READ_TIMEOUT_SECS,
+    agy_agent_result,
     agy_argv,
     agy_run_home,
     agy_signin_token_path,
     agy_spawn_env,
     agy_stdin,
     agy_usage_argv,
-    parse_agy_stream,
     parse_agy_usage,
+    read_agy_run,
     refuse_workspace_mcp,
 )
 from orchestrator.agents.mimo_backend import (
@@ -1519,13 +1520,12 @@ async def _invoke_agy(
                 stdin_data=stdin, transcript=None,
             )
 
-        run = await spawn(
+        run = read_agy_run(await spawn(
             agy_argv(model, effort, timeout_seconds), timeout_seconds + AGY_SHUTDOWN_GRACE_SECS,
             agy_stdin(prompt).encode(),
-        )
-        result = parse_agy_stream(run, cost_of=cost_of, quota=None)
-        if result.success or result.timed_out:
-            return result
+        ))
+        if not run.needs_quota_read:
+            return agy_agent_result(run, cost_of=cost_of, quota=None)
         usage = await spawn(agy_usage_argv(), USAGE_READ_TIMEOUT_SECS, b'')
     quota = parse_agy_usage(usage.stdout) if usage.returncode == 0 else None
     if quota is None:
@@ -1534,7 +1534,7 @@ async def _invoke_agy(
             'plan-quota refusal is told only by its text: %.200r',
             usage.returncode, usage.stdout or usage.stderr,
         )
-    return parse_agy_stream(run, cost_of=cost_of, quota=quota)
+    return agy_agent_result(run, cost_of=cost_of, quota=quota)
 
 
 def _write_temp_instruction_file(path: Path, content: str) -> None:

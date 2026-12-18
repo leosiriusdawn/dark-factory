@@ -180,7 +180,8 @@ binary: a rolling 5-hour limit reports `5-hour usage limit reached`; other texts
 exhausted your quota on this model.`, `RESOURCE_EXHAUSTED` and `NON_RETRYABLE_QUOTA_EXCEEDED`, and
 since 1.5.x such errors fail at once rather than retrying. So the arm, on a failed run, reads
 `agy usage` in the same run home: a `Gemini Models` bucket at `remaining_fraction` 0 means the
-plan refused, whatever the text. The text markers are a second signal.
+plan refused, whatever the text. The text markers are a fallback, read only when that read is
+unusable.
 
 ## (h) Capacity
 
@@ -224,8 +225,8 @@ module that never imports `invoke.py`.
   sign-in lives (`agy_signin_token_path`: `$ORCH_ANTIGRAVITY_HOME`, else
   `<operator config dir>/antigravity`, at `.gemini/antigravity-cli/antigravity-oauth-token`), the
   per-run home (`agy_run_home`), the child env (`agy_spawn_env`), the argv and stdin
-  (`agy_argv`, `agy_stdin`), the stream parser (`parse_agy_stream`) and the quota read
-  (`parse_agy_usage`).
+  (`agy_argv`, `agy_stdin`), the stream reader and result (`read_agy_run`, `agy_agent_result`) and
+  the quota read (`parse_agy_usage`).
 - `orchestrator/src/orchestrator/agents/invoke.py` drives `agy` from the existing `gemini`
   backend arm. The retired `gemini` CLI arm is gone.
 - The shadow candidate is `gemini-4-neon-high-antigravity` (backend `gemini`, model
@@ -233,9 +234,11 @@ module that never imports `invoke.py`.
   `orchestrator/src/orchestrator/evals/configs.py::antigravity_candidates`.
 - The prompt goes on stdin as one stream-json line. `--print-timeout` carries the wall clock, and
   the runner's watchdog fires 60 s later as a backstop.
-- On a failed run the arm reads `agy usage` in the same run home. A `Gemini Models` bucket at 0,
-  or one of agy's quota texts, stamps the result as a `RESOURCE_EXHAUSTED` 429, so a plan-quota
-  refusal ends `cap_excluded`, never `failed`.
+- On a failed run the arm reads `agy usage` in the same run home. A `Gemini Models` bucket at 0
+  stamps the result as a `RESOURCE_EXHAUSTED` 429, so a plan-quota refusal ends `cap_excluded`,
+  never `failed`. A usable read that shows headroom is trusted: the failure stays a failure,
+  whatever text agy printed. Only when the read is unusable does one of agy's quota texts, in the
+  result's error or agy's stderr, stamp the 429.
 
 ## Operator follow-up
 

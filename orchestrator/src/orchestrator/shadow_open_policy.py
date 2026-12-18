@@ -3,7 +3,8 @@
 The pure open policy of the live shadow eval: deterministic sampling, the
 host-load verdict, a candidate's credentials and cost basis, the phase
 triggers, and two ordered gate walks. Its one read of the world is an agy
-candidate's credential check, which looks for the sign-in file on disk. The block walk over a ``BlockInputs``
+candidate's credential check, delegated to
+``agents/agy_backend.py::agy_signin_present``. The block walk over a ``BlockInputs``
 snapshot decides once whether a sampled task's block opens, for every arm;
 the arm walk over one ``ArmInputs`` per candidate then drops only the arm
 whose own facts refuse it. The coordinator
@@ -26,7 +27,7 @@ from shared.backends import Backend
 from shared.psi import PsiSample
 from shared.task_statuses import TaskStatus
 
-from orchestrator.agents.agy_backend import agy_signin_token_path
+from orchestrator.agents.agy_backend import agy_signin_present
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
@@ -120,14 +121,12 @@ def candidate_has_credentials(config: EvalConfig) -> bool:
 
     A 'gemini' (Antigravity CLI) candidate signs in from the operator's
     provisioned token file, not an env key, so it has credentials only when
-    that file exists at ``agents/agy_backend.py::agy_signin_token_path``; the
-    file is re-read at every call, so provisioning it needs no restart. Every
+    ``agents/agy_backend.py::agy_signin_present`` finds that file. Every
     other candidate lacks credentials when it names a credential key whose
     value is blank.
     """
     if config.backend == Backend.GEMINI:
-        token = agy_signin_token_path(os.environ)
-        return token is not None and token.is_file()
+        return agy_signin_present(os.environ)
     return not any(
         key in config.env_overrides and not config.env_overrides[key].strip()
         for key in _CREDENTIAL_ENV_KEYS

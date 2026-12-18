@@ -1073,7 +1073,9 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     the `gemini-weekly` bucket's `remaining_fraction` (`agy usage`). Until it is measured the
     section's capacity is null and the cell is unpriced on the plan basis, never zero. A quota
     refusal ends `cap_excluded`, never `failed`: the arm stamps it as a `RESOURCE_EXHAUSTED` 429
-    when `agy usage` shows a `Gemini Models` bucket at 0 or agy prints a quota text. The
+    when `agy usage` shows a `Gemini Models` bucket at 0, or, only when that read is unusable,
+    when agy prints a quota text in its error or stderr. A usable read with headroom is
+    trusted, so the failure stays a failure. The
     cap-retry layer then waits out the window (`shared/src/shared/cli_invoke.py`, a backend cap
     on a call that spends no pool account), and spent patience ends the cell `cap_excluded` with
     reason `usage_cap`; a run that otherwise ends blocked on the 429 ends `cap_excluded` with

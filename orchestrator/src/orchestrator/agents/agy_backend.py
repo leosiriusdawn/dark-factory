@@ -43,6 +43,7 @@ AGY_SHUTDOWN_GRACE_SECS = 60
 # The `agy usage` group whose buckets meter the Gemini models (probe note (g)).
 GEMINI_QUOTA_GROUP = 'Gemini Models'
 # agy's own quota texts, from its changelog and binary; no real refusal was reached (probe note (g)).
+# They decide a refusal only when no usable `agy usage` read exists (_quota_refusal).
 QUOTA_MARKERS = (
     '5-hour usage limit reached',
     'exhausted your quota',
@@ -68,6 +69,12 @@ def agy_signin_token_path(env: Mapping[str, str]) -> Path | None:
     if config_dir is None:
         return None
     return config_dir / SIGNIN_HOME_DIRNAME / SIGNIN_TOKEN_RELPATH
+
+
+def agy_signin_present(env: Mapping[str, str]) -> bool:
+    """Whether the provisioned sign-in file exists now; read at each call, so provisioning needs no restart."""
+    token = agy_signin_token_path(env)
+    return token is not None and token.is_file()
 
 
 @dataclass(frozen=True)
@@ -273,16 +280,37 @@ class _Usage:
         )
 
 
+@dataclass(frozen=True)
+class _ResultEvent:
+    """agy's result event, read once (probe note (c))."""
+
+    status: str | None
+    response: str
+    error: str
+    finished_reason: str | None
+    usage: _Usage
+
+    @classmethod
+    def of(cls, payload: Mapping[str, Any]) -> _ResultEvent:
+        return cls(
+            status=_text_or_none(payload.get('status')),
+            response=str(payload.get('response') or ''),
+            error=str(payload.get('error') or '').strip(),
+            finished_reason=_text_or_none(payload.get('finished_reason')),
+            usage=_Usage.of(payload.get('usage')),
+        )
+
+
+def _text_or_none(value: Any) -> str | None:
+    return str(value) if value not in (None, '') else None
+
+
 @dataclass
 class _Stream:
     conversation_id: str = ''
     model: str | None = None
     answered: dict[Any, _Usage] = field(default_factory=dict)
-    result: dict[str, Any] | None = None
-
-    @property
-    def step_usage(self) -> _Usage:
-        return sum(self.answered.values(), _Usage())
+    result: _ResultEvent | None = None
 
 
 def _read_stream(stdout: str) -> _Stream:
@@ -311,7 +339,7 @@ def _read_stream(stdout: str) -> _Stream:
             key = payload.get('step_index', len(stream.answered))
             stream.answered[key] = _Usage.of(payload.get('usage'))
         elif kind == 'result':
-            stream.result = payload
+            stream.result = _ResultEvent.of(payload)
     return stream
 
 
@@ -322,42 +350,85 @@ def _is_answered(step: Mapping[str, Any]) -> bool:
     )
 
 
-def parse_agy_stream(
-    result: SubprocessResult, *, cost_of: CostOf, quota: AgyQuota | None,
-) -> AgentResult:
-    """One agy stream-json run; *cost_of* prices (uncached input, output, cached input) tokens in dollars.
+@dataclass(frozen=True)
+class AgyRun:
+    """One agy subprocess and its stream-json output, read once by ``read_agy_run``."""
 
-    *quota* is the run home's `agy usage` read after a failure, or None. A failure it shows
-    exhausted, or whose error carries one of agy's quota texts, reads as a RESOURCE_EXHAUSTED 429.
-    """
-    stream = _read_stream(result.stdout)
-    final = stream.result
-    usage = _Usage.of(final.get('usage')) if final is not None else stream.step_usage
-    timed_out = result.timed_out or (final or {}).get('finished_reason') == PRINT_TIMEOUT_REASON
-    empty = not result.stdout.strip()
-    success = (
-        not empty and not timed_out and result.returncode == 0
-        and final is not None and final.get('status') == SUCCESS_STATUS
+    process: SubprocessResult
+    conversation_id: str
+    model: str | None
+    answered_steps: int
+    step_usage: _Usage
+    result: _ResultEvent | None
+
+    @property
+    def empty(self) -> bool:
+        return not self.process.stdout.strip()
+
+    @property
+    def timed_out(self) -> bool:
+        """The runner's watchdog fired or agy's own --print-timeout ended the turn."""
+        return self.process.timed_out or (
+            self.result is not None and self.result.finished_reason == PRINT_TIMEOUT_REASON
+        )
+
+    @property
+    def succeeded(self) -> bool:
+        return (
+            not self.empty and not self.timed_out and self.process.returncode == 0
+            and self.result is not None and self.result.status == SUCCESS_STATUS
+        )
+
+    @property
+    def needs_quota_read(self) -> bool:
+        """A failure that is not a timeout: only such a run can be a plan-quota refusal."""
+        return not self.succeeded and not self.timed_out
+
+    @property
+    def usage(self) -> _Usage:
+        """The result's usage, else the sum over the answered steps (a watchdog kill has no result)."""
+        return self.result.usage if self.result is not None else self.step_usage
+
+
+def read_agy_run(process: SubprocessResult) -> AgyRun:
+    stream = _read_stream(process.stdout)
+    return AgyRun(
+        process=process,
+        conversation_id=stream.conversation_id,
+        model=stream.model,
+        answered_steps=len(stream.answered),
+        step_usage=sum(stream.answered.values(), _Usage()),
+        result=stream.result,
     )
-    refusal = None if success else _quota_refusal(result, final, quota)
+
+
+def agy_agent_result(run: AgyRun, *, cost_of: CostOf, quota: AgyQuota | None) -> AgentResult:
+    """One agy run as an AgentResult; *cost_of* prices (uncached input, output, cached input) tokens in dollars.
+
+    *quota* is the run home's `agy usage` read after a failure, or None when there was none or it
+    was unusable. See ``_quota_refusal`` for when a failure reads as a RESOURCE_EXHAUSTED 429.
+    """
+    usage = run.usage
+    success = run.succeeded
+    refusal = None if success else _quota_refusal(run, quota)
     if success:
-        output = str(final.get('response') or '') if final is not None else ''
+        output = run.result.response if run.result is not None else ''
     else:
-        detail = 'agy produced no output' if empty else _failure_detail(result, final)
+        detail = 'agy produced no output' if run.empty else _failure_detail(run)
         output = f'{refusal}\n{detail}' if refusal else detail
     return AgentResult(
         success=success,
         output=output,
         cost_usd=cost_of(usage.input, usage.output, usage.cache_read),
         cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
-        duration_ms=result.duration_ms,
-        turns=len(stream.answered),
-        transcript_turns=len(stream.answered),
-        session_id=stream.conversation_id,
-        model_id=stream.model,
-        subtype=_subtype(success, empty),
-        stderr=result.stderr,
-        timed_out=timed_out,
+        duration_ms=run.process.duration_ms,
+        turns=run.answered_steps,
+        transcript_turns=run.answered_steps,
+        session_id=run.conversation_id,
+        model_id=run.model,
+        subtype=_subtype(success, run.empty),
+        stderr=run.process.stderr,
+        timed_out=run.timed_out,
         api_error_status=429 if refusal else None,
         input_tokens=usage.input,
         output_tokens=usage.output,
@@ -372,36 +443,38 @@ def _subtype(success: bool, empty: bool) -> CliSubtype:
     return CliSubtype.ERROR_EMPTY_OUTPUT if empty else CliSubtype.ERROR
 
 
-def _exit_line(result: SubprocessResult) -> str:
-    return f'agy exited rc={result.returncode}' + (' (timed out)' if result.timed_out else '')
+def _exit_line(process: SubprocessResult) -> str:
+    return f'agy exited rc={process.returncode}' + (' (timed out)' if process.timed_out else '')
 
 
-def _failure_detail(result: SubprocessResult, final: Mapping[str, Any] | None) -> str:
+def _failure_detail(run: AgyRun) -> str:
+    final = run.result
     if final is None:
-        return f'{_exit_line(result)} without a result event'
-    reason = final.get('finished_reason')
-    head = f'{_exit_line(result)}, status {final.get("status")!r}' + (
-        f', finished {reason}' if reason else ''
+        return f'{_exit_line(run.process)} without a result event'
+    head = f'{_exit_line(run.process)}, status {final.status!r}' + (
+        f', finished {final.finished_reason}' if final.finished_reason else ''
     )
-    error = str(final.get('error') or '').strip()
-    return f'{head}: {error}' if error else head
+    return f'{head}: {final.error}' if final.error else head
 
 
-def _quota_refusal(
-    result: SubprocessResult, final: Mapping[str, Any] | None, quota: AgyQuota | None,
-) -> str | None:
+def _quota_refusal(run: AgyRun, quota: AgyQuota | None) -> str | None:
     """The leading RESOURCE_EXHAUSTED line of a plan-quota refusal, or None.
 
-    Only agy's own error text and stderr are searched, never the agent's streamed text, which
-    can quote a marker from the code it reads.
+    A usable quota read decides alone: an exhausted Gemini bucket is a refusal and headroom is
+    not, whatever text the run printed. agy's quota texts are searched only when there is no
+    usable read, and then only in the result's error and agy's stderr, never in the agent's
+    streamed text, which can quote a marker from the code it reads.
     """
-    exhausted = quota.exhausted_buckets() if quota is not None else ()
-    if exhausted:
+    if quota is not None:
+        exhausted = quota.exhausted_buckets()
+        if not exhausted:
+            return None
         buckets = ', '.join(
             f'{bucket.id} at 0, resets {bucket.reset_time or "unknown"}' for bucket in exhausted
         )
         return f'RESOURCE_EXHAUSTED: the Antigravity plan refused ({buckets})'
-    error_text = f'{(final or {}).get("error") or ""}\n{result.stderr}'.casefold()
+    error = run.result.error if run.result is not None else ''
+    error_text = f'{error}\n{run.process.stderr}'.casefold()
     marker = next((m for m in QUOTA_MARKERS if m.casefold() in error_text), None)
     if marker is not None:
         return f'RESOURCE_EXHAUSTED: the Antigravity plan refused (agy reported {marker!r})'

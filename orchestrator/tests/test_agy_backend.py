@@ -25,14 +25,16 @@ from orchestrator.agents.agy_backend import (
     AgyQuota,
     AgyRunHome,
     AgySigninMissing,
+    agy_agent_result,
     agy_argv,
     agy_run_home,
+    agy_signin_present,
     agy_signin_token_path,
     agy_spawn_env,
     agy_stdin,
     agy_usage_argv,
-    parse_agy_stream,
     parse_agy_usage,
+    read_agy_run,
     refuse_workspace_mcp,
 )
 
@@ -89,6 +91,23 @@ class TestAgySigninTokenPath:
 
     def test_none_when_nothing_names_a_home(self):
         assert agy_signin_token_path({}) is None
+
+
+class TestAgySigninPresent:
+
+    def test_a_provisioned_file_is_present(self, signin_token):
+        home = signin_token.parents[len(TOKEN_RELPATH.parts) - 1]
+        assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(home)}) is True
+
+    def test_an_unprovisioned_home_is_absent(self, tmp_path):
+        assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)}) is False
+
+    def test_a_directory_at_the_token_path_is_absent(self, tmp_path):
+        (tmp_path / TOKEN_RELPATH).mkdir(parents=True)
+        assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)}) is False
+
+    def test_no_home_at_all_is_absent(self):
+        assert agy_signin_present({}) is False
 
 
 class TestAgyRunHome:
@@ -401,7 +420,40 @@ def _usage_document(*, gemini_5h: float | None = 0.66, gemini_weekly: float | No
 
 
 def _parse(run, *, quota=None):
-    return parse_agy_stream(run, cost_of=_cost_of, quota=quota)
+    return agy_agent_result(read_agy_run(run), cost_of=_cost_of, quota=quota)
+
+
+class TestReadAgyRun:
+
+    def test_a_success_needs_no_quota_read(self):
+        run = read_agy_run(_run(_stream(_init_event(), *_steps(), _result_event())))
+        assert run.succeeded is True
+        assert run.needs_quota_read is False
+
+    def test_a_failure_needs_a_quota_read(self):
+        stdout = _stream(_init_event(), _result_event(status='ERROR', response='', error='boom'))
+        run = read_agy_run(_run(stdout, returncode=3))
+        assert run.succeeded is False
+        assert run.needs_quota_read is True
+
+    def test_an_empty_failure_needs_a_quota_read(self):
+        assert read_agy_run(_run('', returncode=3)).needs_quota_read is True
+
+    @pytest.mark.parametrize('timeout', ['print_timeout', 'watchdog'])
+    def test_a_timeout_needs_no_quota_read(self, timeout):
+        if timeout == 'print_timeout':
+            stdout = _stream(_init_event(), _result_event(status='ERROR', finished_reason='print_timeout'))
+            process = _run(stdout, returncode=3)
+        else:
+            process = _run(_stream(_init_event(), *_steps(), noise=False), returncode=-9, timed_out=True)
+        run = read_agy_run(process)
+        assert run.timed_out is True
+        assert run.needs_quota_read is False
+
+    def test_the_run_value_is_frozen(self):
+        run = read_agy_run(_run(_stream(_init_event(), _result_event())))
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            run.model = 'other'  # type: ignore[misc]
 
 
 class TestParseAgyStreamSuccess:
@@ -547,6 +599,29 @@ class TestParseAgyStreamQuota:
     def test_a_quota_text_on_stderr_is_a_429(self):
         result = _parse(self._failed_run(stderr='AGY_ERROR: 5-hour usage limit reached'))
         assert result.api_error_status == 429
+
+    def test_a_usable_read_with_headroom_outranks_a_quota_text_on_stderr(self):
+        result = _parse(
+            self._failed_run(stderr='AGY_ERROR: RESOURCE_EXHAUSTED'), quota=_quota(),
+        )
+        assert result.api_error_status is None
+        assert not result.output.startswith('RESOURCE_EXHAUSTED')
+
+    def test_a_usable_read_with_headroom_outranks_a_quota_text_in_the_error(self):
+        result = _parse(
+            self._failed_run(error='request failed: 5-hour usage limit reached'), quota=_quota(),
+        )
+        assert result.api_error_status is None
+
+    @pytest.mark.parametrize('quota', [None, 'headroom'])
+    def test_a_marker_quoted_in_the_response_is_never_a_refusal(self, quota):
+        stdout = _stream(_init_event(), _result_event(
+            status='ERROR', response='the code raises RESOURCE_EXHAUSTED when the 5-hour usage limit reached',
+            error='model request failed', finished_reason='error',
+        ))
+        result = _parse(_run(stdout, returncode=3), quota=_quota() if quota else None)
+        assert result.api_error_status is None
+        assert 'RESOURCE_EXHAUSTED' not in result.output
 
     def test_a_failure_with_no_quota_sign_keeps_no_status(self):
         result = _parse(self._failed_run(), quota=_quota())
