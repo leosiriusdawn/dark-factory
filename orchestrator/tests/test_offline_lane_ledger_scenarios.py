@@ -349,6 +349,40 @@ async def test_the_lanes_rows_leave_the_merge_gates_report_counters_unchanged(tm
     assert after.systemic_by_call_site['offline_lane'].peak_distinct_tests == 1
 
 
+# --- a command that names no test tells the ledger nothing (task 14537) ------------------
+
+
+REPORT = LANE_COMMAND.model_copy(update={'names_tests': False})
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_writes_no_row_and_still_files_its_fix_task(tmp_path: Path):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    await lane.unconfirmable()
+    lane.clock.advance(minutes=30)
+
+    effect = await lane.unconfirmable()
+
+    assert _rows(lane) == []
+    assert len(effect.tasks_filed) == 1
+    assert lane.lane_metadata()['nodes'] == [unconfirmable_node(COMMAND)]
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_owes_no_debt_for_a_clear_or_a_recovery(tmp_path: Path):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    effects = [await lane.red(reproduced=(), cleared=(A,))]
+    lane.clock.advance(minutes=30)
+    effects.append(await lane.red())
+    lane.clock.advance(minutes=10)
+
+    effects.append(await lane.green())
+
+    assert _rows(lane) == []
+    assert _due(lane) == []
+    assert [effect.debts_offered for effect in effects] == [()] * 3
+
+
 # --- a cleared test owes debt unless an open fix task covers it ---------------------------
 
 

@@ -361,6 +361,7 @@ class Lane:
     """A lane command's passes, written as real run records and observed by a real engine.
 
     *psi* is the host pressure the engine reads: a sample, or a reader passed through as is.
+    *lane_command* is the config every generic pass carries; a legacy leg carries none.
     """
 
     def __init__(
@@ -370,8 +371,10 @@ class Lane:
         client: bool = True,
         queue: EscalationQueue | None | bool = True,
         psi: PsiSample | Callable[[], PsiSample] = HEALTHY_PSI,
+        lane_command: LaneCommand = LANE_COMMAND,
     ) -> None:
         self.tmp_path = tmp_path
+        self.lane_command = lane_command
         self.log: list[str] = []
         self.clock = Clock()
         self.client = FakeLedgerClient(self.log)
@@ -453,7 +456,7 @@ class Lane:
             outcome=outcome,
             fix_task_priority='medium' if leg == 'generic' else 'high',
             notes=notes,
-            lane_command=LANE_COMMAND if leg == 'generic' else None,
+            lane_command=self.lane_command if leg == 'generic' else None,
         )
 
     async def red(
