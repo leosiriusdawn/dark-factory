@@ -58,10 +58,23 @@ DEFAULT_BLOCK: dict[str, object] = {
     'admit_tiers': {'default': ['critical', 'high']},
 }
 
-WEDNESDAY = datetime(2026, 11, 11, 12, tzinfo=UTC)
-RELEASE_AT = datetime(2026, 11, 15, 9, tzinfo=UTC)
-NEXT_RESET = datetime(2026, 11, 16, 21, tzinfo=UTC)
-IN_RELEASE = datetime(2026, 11, 15, 12, tzinfo=UTC)
+
+
+def wednesday_noon_a_week_out() -> datetime:
+    """Noon UTC on the first Wednesday at least 7 days after the wall clock now."""
+    earliest = datetime.now(UTC) + timedelta(days=7)
+    day = earliest.replace(hour=12, minute=0, second=0, microsecond=0)
+    while day < earliest or day.weekday() != 2:
+        day += timedelta(days=1)
+    return day
+
+
+# The reserve calendar for DEFAULT_BLOCK (weekly reset Monday 21:00, released 36 h before it),
+# every instant an offset of one Wednesday noon in the real future.
+WEDNESDAY = wednesday_noon_a_week_out()
+RELEASE_AT = WEDNESDAY + timedelta(days=3, hours=21)  # Sunday 09:00
+NEXT_RESET = WEDNESDAY + timedelta(days=5, hours=9)  # Monday 21:00
+IN_RELEASE = WEDNESDAY + timedelta(days=4)  # Sunday 12:00
 
 LOW = WorkClass(
     kind=WorkKind.TASK, project_id='dark_factory', tier='low', task_id='7', role='implementer'
@@ -75,8 +88,10 @@ ESSENTIAL = WorkClass(kind=WorkKind.ESSENTIAL, role='steward')
 class FakeClock:
     """The reserve clock: an aware UTC instant that moves only when told to.
 
-    WEDNESDAY is deliberately in the real past, so a banner reset placed on this calendar is
-    already due on the wall clock the gate's cap sweep reads.
+    The calendar (WEDNESDAY and its offsets) lies in the real future, so a dated cap banner
+    names a calendar reset exactly: ``drive_to`` carries only a future reset. A test reopens a
+    cap with ``reopen`` (``drive_to`` to PROBING), which stands in for the wall clock reaching
+    the reset; the gate's cap sweep never reads this clock.
     """
 
     def __init__(self, now: datetime = WEDNESDAY) -> None:
@@ -909,7 +924,7 @@ class TestReserveWaitRouting:
         assert await events(store, 'reserve_wait_started') == []
 
 
-SUNDAY_10 = datetime(2026, 11, 15, 10, tzinfo=UTC)
+SUNDAY_10 = WEDNESDAY + timedelta(days=3, hours=22)
 NEXT_WEEK_RELEASE_AT = RELEASE_AT + timedelta(days=7)
 
 
