@@ -1635,6 +1635,10 @@ class TestASweepRevisitsHealsThatEndedUnwritten:
         }
         assert applied == STAGED_HEALS
         assert PARENT_ID_KEY not in harness.mem0.payload(DF, MISFILED)
+        assert _report_json(third)['revisited'] == {
+            'count': 3,
+            'rows': [{'project': DF, 'state': 'withheld_uncalibrated', 'count': 3}],
+        }
 
     @pytest.mark.asyncio
     async def test_a_heal_skipped_stale_is_re_examined_at_the_new_texts_and_healed(
