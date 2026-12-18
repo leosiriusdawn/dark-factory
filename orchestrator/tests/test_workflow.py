@@ -1468,6 +1468,87 @@ class TestMergePhaseGraceStampLifecycle:
 
 
 @pytest.mark.asyncio
+class TestSubmitRecordsTheWorkersPipelineDepth:
+    """_submit_to_merge_queue hands the merge worker's pipeline depth to the
+    merge_queued row (task 5622); with no worker the row omits it."""
+
+    @staticmethod
+    async def _submit(tmp_path: Path, merge_worker: object | None) -> list[dict]:
+        import json
+        import sqlite3
+
+        from orchestrator.event_store import EventStore
+        from orchestrator.merge_lane.worker import InFlightMergeRegistry
+
+        real_queue: asyncio.Queue = asyncio.Queue()
+        assignment = MagicMock()
+        assignment.task_id = 'B'
+        assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
+        assignment.modules = []
+
+        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+        config.git.branch_prefix = 'task/'
+        config.fused_memory.project_id = 'dark_factory'
+        config.fused_memory.url = 'http://localhost:8002'
+        config.max_review_cycles = 2
+        config.max_amendment_rounds = 1
+        config.lock_depth = 2
+        config.steward_completion_timeout = 300.0
+        config.project_root = tmp_path
+
+        wt = tmp_path / 'wt'
+        wt.mkdir(parents=True, exist_ok=True)
+        db_path = tmp_path / 'events.db'
+        wf = TaskWorkflow(
+            assignment=assignment,
+            config=config,
+            git_ops=MagicMock(),
+            scheduler=MagicMock(),
+            briefing=MagicMock(),
+            mcp=MagicMock(),
+            merge_queue=real_queue,
+            merge_inflight_registry=InFlightMergeRegistry(),
+            merge_worker=merge_worker,
+            event_store=EventStore(db_path, 'run-5622'),
+        )
+        wf.worktree = wt
+        wf.plan = {}
+        wf._base_commit = None
+        wf._module_configs = []
+        wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)
+
+        async def _worker():
+            req = await real_queue.get()
+            req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
+
+        worker_task = asyncio.create_task(_worker())
+        outcome = await wf._submit_to_merge_queue('B')
+        await worker_task
+        assert outcome == WorkflowOutcome.DONE
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT data FROM events WHERE event_type = 'merge_queued' ORDER BY id",
+            ).fetchall()
+        finally:
+            conn.close()
+        return [json.loads(data) for (data,) in rows]
+
+    async def test_the_row_carries_the_worker_s_depth(self, tmp_path: Path) -> None:
+        worker = SimpleNamespace(pipeline_depth=lambda: 7)
+
+        [queued] = await self._submit(tmp_path, worker)
+
+        assert queued['queue_depth'] == 7
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path) -> None:
+        [queued] = await self._submit(tmp_path, None)
+
+        assert 'queue_depth' not in queued
+
+
+@pytest.mark.asyncio
 class TestSubmitToMergeQueueAttachesAsPeer:
     """_submit_to_merge_queue attaches as a peer waiter when an entry is in-flight."""
 
