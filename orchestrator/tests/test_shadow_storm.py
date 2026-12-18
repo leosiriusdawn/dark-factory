@@ -568,6 +568,7 @@ class TestConcurrentStormEvaluations:
             return lift(project_id, at)
 
         monkeypatch.setattr(rig.store, 'resume_shadow_storm', held_lift)
+        rig.clock.advance(timedelta(minutes=5))
 
         resuming = asyncio.create_task(_resume(rig))
         try:

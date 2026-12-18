@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from escalation.models import Escalation
 from shared.cost_store import CostStore
@@ -110,6 +110,8 @@ from orchestrator.workflow_types import (
 )
 
 logger = logging.getLogger(__name__)
+
+_WriteT = TypeVar('_WriteT')
 
 __all__ = [
     'CREDIT_WINDOW',
@@ -1480,15 +1482,22 @@ class ShadowCoordinator:
         return self._storm
 
     async def resume(self, *, lifted_by: str, escalation_id: str) -> ShadowStormRecord | None:
-        """Lift the standing pause, restarting every storm window now; the pause it cleared, or None when none stood."""
+        """Lift the standing pause, restarting every storm window now; the pause it cleared, or None when none stood.
+
+        A cancelled resume still holds the storm lock until its lift lands, and
+        its in-memory reset applies once it has.
+        """
         async with self._storm_lock:
-            cleared = await asyncio.to_thread(
+            return await _landed(
                 self._lift_standing, self._deps.clock(), lifted_by, escalation_id,
+                then=self._after_lift,
             )
-            self._storm = _UNPAUSED
-            if cleared is not None:
-                self._cost_unreadable_streak = 0
-        return cleared
+
+    def _after_lift(self, cleared: ShadowStormRecord | None) -> None:
+        """Re-sync the advisory state; a lift that cleared a pause also restarts the unreadable count."""
+        self._storm = _UNPAUSED
+        if cleared is not None:
+            self._cost_unreadable_streak = 0
 
     def _lift_standing(
         self, now: datetime, lifted_by: str, escalation_id: str,
@@ -1617,19 +1626,26 @@ class ShadowCoordinator:
         return {candidate: cost_ratio_verdict(found, ceiling) for candidate, found in pairs.items()}
 
     async def _pause(self, trip: StormTrip) -> bool:
-        """Write the durable pause and the advisory state; True only for the call that created it."""
+        """Write the durable pause and the advisory state; True only for the call that created it.
+
+        A cancelled pause still holds the storm lock until its write lands, and
+        sets the advisory state once it has.
+        """
         store = self._deps.store
-        created = await asyncio.to_thread(
+        created = await _landed(
             store.pause_shadow_storm, self.project_id, trip.cause, trip.detail, self._deps.clock(),
+            then=lambda created: self._after_pause(trip, created),
         )
         if not created:
             self._storm = StormState.of(
                 await asyncio.to_thread(store.get_shadow_storm, self.project_id),
             )
-            return False
-        self._storm = StormState(paused=True, cause=trip.cause, detail=trip.detail)
-        logger.warning('shadow coordinator: paused on %s: %s', trip.cause.value, trip.detail)
-        return True
+        return created
+
+    def _after_pause(self, trip: StormTrip, created: bool) -> None:
+        if created:
+            self._storm = StormState(paused=True, cause=trip.cause, detail=trip.detail)
+            logger.warning('shadow coordinator: paused on %s: %s', trip.cause.value, trip.detail)
 
     async def _escalate(self, trip: StormTrip) -> None:
         try:
@@ -1698,6 +1714,31 @@ class ShadowCoordinator:
             task_id=task_id,
             data={'reason': reason.value, 'shape': shape.value, 'candidate': candidate, **detail},
         )
+
+
+async def _landed(
+    write: Callable[..., _WriteT], *args: Any, then: Callable[[_WriteT], None],
+) -> _WriteT:
+    """Run the store *write* in a thread and wait for it to land, even when cancelled, then apply *then*.
+
+    A cancel, or any number of them, is held until the write has landed and
+    *then* has run on its result, and is then re-raised once, so a caller's
+    lock is never released while its write is still in flight (task 8535).
+    """
+    landing = asyncio.ensure_future(asyncio.to_thread(write, *args))
+    try:
+        result = await asyncio.shield(landing)
+    except asyncio.CancelledError:
+        while not landing.done():
+            try:
+                await asyncio.wait({landing})
+            except asyncio.CancelledError:
+                continue
+        if landing.exception() is None:
+            then(landing.result())
+        raise
+    then(result)
+    return result
 
 
 async def _cancel_and_gather(tasks: Collection[asyncio.Task[None]]) -> None:
