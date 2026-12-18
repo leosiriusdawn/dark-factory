@@ -37,7 +37,10 @@ def no_op_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _open_fd_identities() -> frozenset[tuple[str, str]]:
-    """This process's open fds as (number, link target) pairs: an fd that closes simply drops out, while a new open is seen even at a reused number, because its link target (e.g. ``pipe:[<inode>]``) is new."""
+    """This process's open fds as (number, link target) pairs: an fd that closes simply drops out, while a new pipe or socket is seen even at a reused number, because its ``pipe:[<inode>]``/``socket:[<inode>]`` target is new.
+
+    Not every fd kind is told apart: ``anon_inode:[eventpoll]``, ``anon_inode:[eventfd]`` and ``anon_inode:[pidfd]`` share one target per kind, and a regular file reopened at the same path keeps its target, so such an fd leaked onto a number freed in the window goes unseen.
+    """
     identities = set()
     for name in os.listdir('/proc/self/fd'):
         try:
