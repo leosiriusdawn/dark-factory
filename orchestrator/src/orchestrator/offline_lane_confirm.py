@@ -62,12 +62,17 @@ if TYPE_CHECKING:
 
 CONFIRM_TEST_TIMEOUT_SECS = 300
 NUMERIC_CONFIRM_IDS_EXIT = 100
+NUMERIC_CONFIRM_REFUSED_EXIT = 64
 
 # Markers of reify verify.sh's usage()/error text (task 5308): a whole line that
 # is exactly ``Usage:`` or ``Options:``, or a ``verify.sh: ERROR`` banner.
 # run-offline-deep.sh merges stderr into stdout, so a malformed invocation
 # floods the numeric confirm's id list with this text.
 _VERIFY_USAGE_MARKER_RE = re.compile(r'^\s*(?:Usage|Options):\s*$|^\s*verify\.sh:\s*ERROR\b')
+# reify's refusal of a numeric confirm (reify scripts/reify_verify/confirm.py
+# module docstring, reify task 12226).  verify.sh's usage errors also exit 64,
+# so this line, not the exit, identifies a refusal.
+_REIFY_CONFIRM_REFUSED_RE = re.compile(r'^\s*verify\.sh: ERROR — confirm refused: (?P<reason>.*?)\s*$')
 # An import failure's exception line (task 14066): at column 0 as Python's
 # top-level traceback prints it, or behind pytest's ``E   `` prefix as a
 # conftest that cannot load prints it (rc=4, with no FAILED or ERROR line).
@@ -96,6 +101,7 @@ class UnconfirmableReason(StrEnum):
     CONFIRM_EXITED_NONZERO_NAMING_NO_TEST = 'confirm_exited_nonzero_naming_no_test'
     NUMERIC_EXIT = 'numeric_exit'
     USAGE_TEXT = 'usage_text'
+    CONFIRM_REFUSED = 'confirm_refused'
 
 
 _UNFINISHED_DETECT: Mapping[str, UnconfirmableReason] = {
@@ -456,6 +462,15 @@ def _usage_marker(text: str) -> str | None:
     )
 
 
+def _refusal_reason(text: str) -> str | None:
+    """What reify's first ``confirm refused:`` line in *text* says it refused, capped; ``None`` without one."""
+    for line in text.splitlines():
+        match = _REIFY_CONFIRM_REFUSED_RE.search(line)
+        if match is not None:
+            return match.group('reason')[:FIRST_LINE_MAX_CHARS]
+    return None
+
+
 def _printed_ids(text: str) -> tuple[str, ...]:
     return tuple(line.strip() for line in text.splitlines() if line.strip())
 
@@ -472,6 +487,9 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
     unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
     if unfinished is not None:
         return unfinished
+    refused = _refusal_reason(launched.text) if record.returncode == NUMERIC_CONFIRM_REFUSED_EXIT else None
+    if refused is not None:
+        return Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, refused)
     marker = _usage_marker(launched.text)
     if marker is not None:
         return Unconfirmable(UnconfirmableReason.USAGE_TEXT, marker)
