@@ -39,8 +39,11 @@ from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
 from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.shadow_wiring import storm_escalator
 
 if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
     from orchestrator.shadow_eval import StewardShapeDeps
 
 PROJECT_ID = 'dark_factory'
@@ -251,6 +254,18 @@ class RecordingEscalator:
         self.trips.append(trip)
         if self.raises is not None:
             raise self.raises
+
+
+class FilingEscalator(RecordingEscalator):
+    """A recording escalator that also files each trip through the real storm_escalator into *queue*."""
+
+    def __init__(self, queue: EscalationQueue) -> None:
+        super().__init__()
+        self._file = storm_escalator(queue, PROJECT_ID)
+
+    async def __call__(self, trip: StormTrip) -> None:
+        await super().__call__(trip)
+        await self._file(trip)
 
 
 def make_task(
