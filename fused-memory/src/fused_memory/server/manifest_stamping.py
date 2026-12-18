@@ -62,6 +62,12 @@ task store, the polarity lint and corpus indexing stay on ``project_root``.
 Which worktrees are accepted is :mod:`fused_memory.server.manifest_root`'s
 contract.
 
+Each delivered_checks write also carries ``delivered_checks_stamp``
+(:class:`shared.capability_manifest.DeliveredChecksStamp`), in the same
+``update_task`` call, whenever ``main`` resolves: it is the base the manifest
+re-sync merges from, and that rule's home is
+:mod:`fused_memory.server.manifest_resync`.
+
 I/O contract: every filesystem and YAML step runs in an ``asyncio.to_thread``
 hop — one to locate the batch's sidecars, then one per sidecar — and a
 process-wide lock serializes each sidecar read-modify-write.
@@ -121,12 +127,16 @@ from pydantic import ValidationError
 from shared.capability_manifest import (
     MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
+    DeliveredChecksStamp,
+    ManifestDiscoveryUnavailable,
     ManifestTask,
+    checks_digest,
     metadata_check_entry,
     parse_capability_manifest,
+    resolve_ref_commit,
     sidecar_path,
 )
-from shared.delivered_check_polarity import CheckFinding
+from shared.delivered_check_polarity import GATE_REF, CheckFinding
 from shared.safe_io import atomic_write_text
 
 from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
@@ -190,14 +200,17 @@ class _SidecarPartition:
 class _BatchContext:
     """What every sidecar's delivered_checks copy needs from the batch.
 
-    ``project_root`` is the task-store and polarity-lint root, and
-    ``files_by_task_id`` each batch task's declared ``metadata.files``.
+    ``project_root`` is the task-store and polarity-lint root,
+    ``files_by_task_id`` each batch task's declared ``metadata.files``, and
+    ``main_at_stamp`` the commit ``main`` resolved to for this batch, or
+    ``None`` when it could not be resolved (then no stamp is written).
     """
 
     project_root: str
     files_by_task_id: Mapping[str, list[str]]
     task_interceptor: Any
     agent_id: str | None
+    main_at_stamp: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,6 +351,7 @@ async def _stamp_capability_manifests_impl(
         files_by_task_id=_declared_files_by_task_id(ids, tasks_data),
         task_interceptor=task_interceptor,
         agent_id=agent_id,
+        main_at_stamp=await asyncio.to_thread(_resolve_main, project_root),
     )
     sidecar_reports = [
         await _stamp_sidecar_isolated(
@@ -351,6 +365,24 @@ async def _stamp_capability_manifests_impl(
     report = _batch_report(partition, sidecar_reports)
     _warn_if_action_required(report)
     return report
+
+
+def _resolve_main(project_root: str) -> str | None:
+    """The commit ``main`` names in *project_root*, or ``None`` when it does not resolve.
+
+    Run via ``asyncio.to_thread``. ``None`` costs only the stamp: such a
+    block falls back to the re-sync's unstamped rules, and the flip and the
+    copy go ahead.
+    """
+    try:
+        return resolve_ref_commit(project_root, GATE_REF)
+    except ManifestDiscoveryUnavailable as exc:
+        logger.info(
+            'stamp_capability_manifests: %s does not resolve in %s, so no '
+            'delivered_checks_stamp is written — %s',
+            GATE_REF, project_root, exc,
+        )
+        return None
 
 
 def _batch_report(
@@ -531,15 +563,27 @@ async def _copy_delivered_checks(
                 {'task_id': tid, 'label': task.label, **substitution}
                 for substitution in screened.substitutions
             ]
+            sidecar_entries = mechanical
             mechanical = list(screened.copied)
             # An all-refused label writes nothing at all — the same arm a
             # checkless label takes.
             if not mechanical:
                 continue
+            payload: dict[str, Any] = {'delivered_checks': mechanical}
+            if batch.main_at_stamp is not None:
+                # One call, so the copy and its re-sync base are never
+                # written apart.
+                payload['delivered_checks_stamp'] = DeliveredChecksStamp(
+                    sidecar=sidecar_rel,
+                    label=task.label,
+                    sidecar_digest=checks_digest(sidecar_entries),
+                    copied_digest=checks_digest(mechanical),
+                    main_at_stamp=batch.main_at_stamp,
+                ).model_dump()
             resp = await batch.task_interceptor.update_task(
                 tid,
                 batch.project_root,
-                metadata=json.dumps({'delivered_checks': mechanical}),
+                metadata=json.dumps(payload),
                 agent_id=batch.agent_id,
             )
         except Exception as exc:
