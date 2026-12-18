@@ -395,18 +395,18 @@ against code on 2026-10-26 (task 6082).
   returns `BlastRadiusResult(applied=False, repend_error=e)` instead of a
   bare `False`, and `workflow.py::TaskWorkflow._requeue_on_lock_conflict`
   records the error in the run()-exit write-failure ledger, so the failure
-  yields one STORE_UNAVAILABLE exit-contract record. Still open: the
+  yields one STORE_UNAVAILABLE exit-contract record. Task 6119 closed the
+  revalidation-skip consumer: a not-applied result on that path
+  (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._apply_revalidation_skip`)
+  now exits through `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_lock_conflict`
+  like the other plan-boundary consumers, instead of falling through to
+  the architect. Still open: the
   scheduler keeps its locks "for reconcile to recover", but
   `harness.py::Harness._run_slot`'s exit releases them anyway
   (`SlotLease.release` → `Scheduler.release`). The row is left
   `(in-progress, NULL claimant)`, an ordinary strand for the stranded
   sweep rather than the actively-held LEAVE described above. Task 5735
-  owns making that contract explicit. Task 6119 routes a not-applied
-  result on the revalidation-skip path
-  (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._apply_revalidation_skip`)
-  through `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_lock_conflict`
-  like the other plan-boundary consumers, instead of falling through to
-  the architect.
+  owns making that contract explicit.
 - **E7 — the recovery veto is `bool(open)` at any level/severity**,
   five hand-rolled copies (task_ground_truth `_shape`; harness
   `:5560`; scheduler `:5719`; harness `:11759`+`:11373`), silent at

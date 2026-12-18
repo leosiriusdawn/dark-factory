@@ -206,6 +206,13 @@ def _make(
     scheduler.handle_blast_radius_expansion = handle_blast_radius_expansion
     scheduler.update_task = update_task
     if metadata_backend is not None:
+        # wire_metadata_backend rebuilds the result from `applied` alone and
+        # models none of the acquire-failure effects, so a refused shape
+        # would silently lose repend_error and the re-pend/release.
+        if not blast_radius.applied:
+            raise ValueError(
+                '_make: metadata_backend= supports only an applied blast_radius'
+            )
         handle_blast_radius_expansion, update_task = wire_metadata_backend(
             scheduler, metadata_backend,
             seed=task_metadata or {}, grants=blast_radius.applied,
@@ -471,7 +478,12 @@ async def test_a_refused_widen_on_the_skip_path_exits_requeued_without_the_archi
         plan_files=['mod_b/x.py'],   # module mod_b
         modules=['mod_a'],            # held lock is mod_a
         blast_radius=shape.result,
+        plan_base_commit='oldmain123',  # the prior dispatch's stamp
     )
+
+    stamp_keys = ('_revalidated_at', '_revalidated_by_session', PLAN_BASE_COMMIT_KEY)
+    before = f.artifacts.read_plan()
+    assert before[PLAN_BASE_COMMIT_KEY] == 'oldmain123'
 
     outcome = await f.wf._plan()
 
@@ -485,9 +497,9 @@ async def test_a_refused_widen_on_the_skip_path_exits_requeued_without_the_archi
     assert f.release.call_args_list == shape.releases
     assert f.wf.modules == ['mod_a']
 
-    plan = f.artifacts.read_plan()
-    assert '_revalidated_at' not in plan
-    assert plan.get(PLAN_BASE_COMMIT_KEY) != 'newmain456'
+    # The plan is left exactly as the prior dispatch stamped it.
+    after = f.artifacts.read_plan()
+    assert {k: after.get(k) for k in stamp_keys} == {k: before.get(k) for k in stamp_keys}
     assert _events(f, EventType.phase_skipped) == []
     assert not [
         c for c in f.update_task.call_args_list

@@ -7435,12 +7435,8 @@ class TaskWorkflow:
             return None
 
         # Re-derive modules from plan files; if scope grew, ask scheduler
-        # to expand the lock. A denial means a sibling task holds an
-        # overlapping module, and the scheduler has already re-pended the row
-        # and released every lock — or, with repend_error, failed that write
-        # and kept the locks with the row in-progress. Either way this
-        # dispatch exits, as every other plan-boundary consumer does, before
-        # the plan is stamped.
+        # to expand the lock. A refused widen exits like every plan-boundary
+        # consumer (see _reconcile_scope_locks), before the plan is stamped.
         plan_files: list[str] = list(plan.body.get('files', ()))
         if not (scope := await self._reconcile_plan_scope(plan_files)).applied:
             logger.info(
