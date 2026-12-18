@@ -1,25 +1,31 @@
-"""scripts/falkordb_soak_container.py: private FalkorDB containers for the 6.2.1-redis soak (task 12459).
+"""scripts/falkordb_soak_container.py: private FalkorDB containers for the FalkorDB soaks (tasks 12459 and 14521).
 
-FakeDocker answers the harness's docker and redis-cli commands from a small
-model of containers. Each boot answers PING with ``refused_polls`` connection
-refusals, then ``loading_polls`` LOADING replies, then PONG; a boot told to
-crash leaves ``running`` after ``exit_after_polls`` polls and logs a crash
-line. ``docker create`` takes its boots from the plan the fake was built with;
-every later start, restart or kill moves the container to its next boot. Like
-redis-cli 8.x, an error reply arrives on stdout with exit 0. FakeClock stands
-in for time.
+Every command runs against fake_soak_docker.FakeDocker, a small model of
+containers, their boots and their replication, with FakeClock standing in for
+time; that module's docstring says how the model behaves.
 """
 
 import dataclasses
 import json
 import os
-import subprocess
-import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fake_soak_docker import (
+    CRASH_LINE,
+    HOST_PORT,
+    IMAGE_ID,
+    LOADING,
+    MANIFEST,
+    NAME,
+    Boot,
+    FakeClock,
+    FakeContainer,
+    FakeDocker,
+    flag_pairs,
+)
 from falkordb_aof_gate import CommandResult
 from falkordb_soak_container import (
     PRIVATE_NAME_PREFIX,
@@ -35,18 +41,7 @@ from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # medium: the fake runs the harness's own config-write scripts under a real sh.
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
-NAME = "falkordb-soak-12459-v621"
 IMAGE = "falkordb/falkordb@sha256:50f95836dbd6b6624f407ffdf1372dfc076bd0c57588a7eb3c610345a431dc0c"
-IMAGE_ID = "sha256:7bf6fde3f92b8914558575fad404f8acbb6ce6da5ebec54daf2b15e0334e1bc0"
-HOST_PORT = 32771
-LOADING = "LOADING Redis is loading the dataset in memory"
-REFUSED = "Could not connect to Redis at 127.0.0.1:6379: Connection refused"
-CRASH_LINE = "1:M 02 Dec 2026 14:00:00.000 # Redis 8.2.2 crashed by signal: 11, si_code: 1"
-MANIFEST_PATH = "/var/lib/falkordb/data/appendonlydir/appendonly.aof.manifest"
-MANIFEST = (
-    "file appendonly.aof.1.base.rdb seq 1 type b\n"
-    "file appendonly.aof.1.incr.aof seq 1 type i startoffset 0\n"
-)
 REWRITTEN_MANIFEST = (
     "file appendonly.aof.2.base.rdb seq 2 type b\n"
     "file appendonly.aof.2.incr.aof seq 2 type i startoffset 0\n"
@@ -60,310 +55,6 @@ NETWORK = "falkordb-soak-14521-net"
 SOAK_CONFIG = "/var/lib/falkordb/soak-replica.conf"
 FALKORDB_ARGS = "MAX_QUEUED_QUERIES 25 TIMEOUT 30000 RESULTSET_SIZE 10000"
 POLL_SECS = 2
-
-
-class FakeClock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, secs: float) -> None:
-        self.now += secs
-
-
-@dataclasses.dataclass
-class Boot:
-    """How one boot of a container behaves; ``manifest`` replaces the AOF manifest when the boot begins."""
-
-    loading_polls: int = 0
-    exit_after_polls: int | None = None
-    exit_code: int = 139
-    oom_killed: bool = False
-    refused_polls: int = 1
-    manifest: str | None = None
-
-
-@dataclasses.dataclass
-class FakeContainer:
-    boots: list[Boot]
-    status: str = "running"
-    boot_index: int = 0
-    exit_code: int = 0
-    oom_killed: bool = False
-    polls: int = 0
-    manifest: str = MANIFEST
-    logs: list[str] = dataclasses.field(default_factory=list)
-    env: dict[str, str] = dataclasses.field(default_factory=dict)
-    network: str | None = None
-    files: dict[str, str] = dataclasses.field(default_factory=dict)
-    config_file_override: str | None = None
-    labels: dict[str, str] | None = None
-    # Replication model: a REPLICAOF link comes up after ``link_polls`` INFO replication reads; once up, the
-    # replica's offset lags the master's for ``lag_reads`` more reads. Linking bumps the MASTER's sync_full
-    # or sync_partial_ok, as this container's ``resync`` says.
-    role: str = "master"
-    master_host: str | None = None
-    link_polls: int = 2
-    link_reads_left: int = 0
-    lag_reads: int = 0
-    lag_reads_left: int = 0
-    resync: str = "full"
-    repl_offset: int = 5000
-    sync_full: int = 0
-    sync_partial_ok: int = 0
-    keys: int = 0
-    flushall_leaves: int = 0
-    exit_after_info_reads: int | None = None
-    info_reads: int = 0
-
-    @property
-    def config_file(self) -> str:
-        """redis-server reads a leading non-option argument as its config file; INFO server reports it."""
-        if self.config_file_override is not None:
-            return self.config_file_override
-        tokens = self.env.get("REDIS_ARGS", "").split()
-        return tokens[0] if tokens and not tokens[0].startswith("--") else ""
-
-    @property
-    def boot(self) -> Boot:
-        return self.boots[min(self.boot_index, len(self.boots) - 1)]
-
-    def start(self) -> None:
-        self.boot_index += 1
-        self.status, self.polls, self.exit_code, self.oom_killed = "running", 0, 0, False
-        if self.boot.manifest is not None:
-            self.manifest = self.boot.manifest
-        self.logs.append("1:M * Ready to accept connections tcp")
-
-    def kill(self) -> None:
-        self.status, self.exit_code = "exited", 137
-
-
-class FakeDocker:
-    """``containers`` are already running on their first boot; ``planned`` ones come into being on
-    ``docker create`` and run their first boot on ``docker start``."""
-
-    def __init__(self, containers: dict[str, list[Boot]] | None = None,
-                 planned: dict[str, list[Boot]] | None = None) -> None:
-        self.containers = {name: FakeContainer(list(boots)) for name, boots in (containers or {}).items()}
-        self.planned = dict(planned or {})
-        self.commands: list[tuple[str, ...]] = []
-        self.networks: dict[str, tuple[str, ...]] = {}
-        self.config_file_overrides: dict[str, str] = {}
-        self.exit_on_start: dict[str, int] = {}
-
-    def issued(self, *prefix: str) -> list[tuple[str, ...]]:
-        return [command for command in self.commands if command[:len(prefix)] == prefix]
-
-    def __call__(self, argv: Sequence[str]) -> CommandResult:
-        command = tuple(argv)
-        self.commands.append(command)
-        verb = command[1]
-        if command[:4] == ("docker", "inspect", "--format", "{{json .State}}"):
-            return self._inspect_state(command[4])
-        if command[:4] == ("docker", "inspect", "--format", "{{.Image}}"):
-            return CommandResult(0, IMAGE_ID + "\n", "")
-        if command[:4] == ("docker", "inspect", "--format", "{{json .Config.Labels}}"):
-            return CommandResult(0, json.dumps(self.containers[command[4]].labels) + "\n", "")
-        if command[:4] == ("docker", "ps", "-a", "--filter"):
-            return self._ps(command[4:])
-        if verb == "exec":
-            return self._exec(command[2], command[3:])
-        if verb == "create":
-            return self._create(command)
-        if verb == "cp":
-            return self._cp(command[2], command[3])
-        if verb == "network":
-            return self._network(command[2:])
-        if verb == "start":
-            if self.containers[command[2]].status != "running":
-                self.containers[command[2]].start()
-            if command[2] in self.exit_on_start:
-                self.containers[command[2]].status = "exited"
-                self.containers[command[2]].exit_code = self.exit_on_start[command[2]]
-            return CommandResult(0, command[2] + "\n", "")
-        if command[:4] == ("docker", "restart", "-t", "10"):
-            self.containers[command[4]].start()
-            return CommandResult(0, command[4] + "\n", "")
-        if verb == "kill":
-            return self._kill(command[2])
-        if command[:3] == ("docker", "port", NAME) and command[3:] == ("6379/tcp",):
-            return CommandResult(0, f"127.0.0.1:{HOST_PORT}\n", "")
-        if verb == "logs":
-            return CommandResult(0, "\n".join(self.containers[command[2]].logs) + "\n", "")
-        if verb == "rm":
-            return CommandResult(0, command[-1] + "\n", "")
-        raise AssertionError(f"unexpected command {command!r}")
-
-    def _create(self, command: tuple[str, ...]) -> CommandResult:
-        name = command[command.index("--name") + 1]
-        env = _flag_pairs(command, "-e")
-        labels = _flag_pairs(command, "--label")
-        network = command[command.index("--network") + 1] if "--network" in command else None
-        if network is not None and network not in self.networks:
-            return CommandResult(1, "", f"Error response from daemon: network {network} not found")
-        self.containers[name] = FakeContainer(self.planned.pop(name), status="created", boot_index=-1, env=env,
-                                              network=network, labels=labels or None,
-                                              config_file_override=self.config_file_overrides.get(name))
-        return CommandResult(0, "c0ffee\n", "")
-
-    def _ps(self, args: tuple[str, ...]) -> CommandResult:
-        """Like docker, a name filter matches any name that CONTAINS the value."""
-        key, _, value = args[0].partition("=")
-        assert key == "name" and args[1:] == ("--format", "{{.Names}}"), args
-        return CommandResult(0, "".join(f"{name}\n" for name in self.containers if value in name), "")
-
-    def _cp(self, source: str, dest: str) -> CommandResult:
-        """Like docker cp, it works whether or not the container is running."""
-        source_name, source_colon, source_path = source.partition(":")
-        if source_colon:
-            return self._cp_out(self.containers[source_name], source_path, Path(dest))
-        name, colon, path = dest.partition(":")
-        if colon and not source.endswith("/."):
-            self.containers[name].files[path] = Path(source).read_text()
-        return CommandResult(0, "", "")
-
-    @staticmethod
-    def _cp_out(container: FakeContainer, source_path: str, dest: Path) -> CommandResult:
-        assert source_path.endswith("/."), source_path
-        directory = source_path[:-1]
-        held = {path[len(directory):]: text for path, text in container.files.items() if path.startswith(directory)}
-        if not held:
-            return CommandResult(1, "", f"Error response from daemon: Could not find the file {source_path}\n")
-        for relative, text in held.items():
-            (dest / relative).parent.mkdir(parents=True, exist_ok=True)
-            (dest / relative).write_text(text)
-        return CommandResult(0, "", "")
-
-    def _network(self, args: tuple[str, ...]) -> CommandResult:
-        if args[0] == "create":
-            self.networks[args[-1]] = args[1:-1]
-            return CommandResult(0, "n0ffee\n", "")
-        if args[0] == "rm":
-            self.networks.pop(args[1], None)
-            return CommandResult(0, args[1] + "\n", "")
-        raise AssertionError(f"unexpected network command {args!r}")
-
-    def _inspect_state(self, name: str) -> CommandResult:
-        container = self.containers.get(name)
-        if container is None:
-            return CommandResult(1, "", f"Error: No such object: {name}")
-        state = {"Status": container.status, "ExitCode": container.exit_code, "OOMKilled": container.oom_killed}
-        return CommandResult(0, json.dumps(state) + "\n", "")
-
-    def _kill(self, name: str) -> CommandResult:
-        container = self.containers[name]
-        if container.status != "running":
-            return CommandResult(1, "", f"Error response from daemon: cannot kill container: {name}: "
-                                        "container is not running")
-        container.kill()
-        return CommandResult(0, name + "\n", "")
-
-    def _exec(self, name: str, args: tuple[str, ...]) -> CommandResult:
-        container = self.containers[name]
-        if container.status != "running":
-            return CommandResult(1, "", f"Error response from daemon: container {name} is not running")
-        if args == ("cat", MANIFEST_PATH):
-            return CommandResult(0, container.manifest, "")
-        if args == ("redis-cli", "PING"):
-            return self._ping(container)
-        if args == ("redis-cli", "INFO", "server"):
-            return CommandResult(0, f"# Server\r\nredis_version:7.4.2\r\nconfig_file:{container.config_file}\r\n", "")
-        if args == ("redis-cli", "INFO", "replication"):
-            return self._info_replication(name, container)
-        if args == ("redis-cli", "INFO", "stats"):
-            return CommandResult(0, _info("Stats", sync_full=container.sync_full,
-                                          sync_partial_ok=container.sync_partial_ok), "")
-        if args[:2] == ("redis-cli", "REPLICAOF"):
-            return self._replicaof(container, args[2:])
-        if args == ("redis-cli", "FLUSHALL"):
-            if container.role != "master":
-                return CommandResult(0, "READONLY You can't write against a read only replica.\n", "")
-            container.keys = container.flushall_leaves
-            return CommandResult(0, "OK\n", "")
-        if args == ("redis-cli", "DBSIZE"):
-            return CommandResult(0, f"{container.keys}\n", "")
-        if args[0] == "cat" and len(args) == 2:
-            if args[1] not in container.files:
-                return CommandResult(1, "", f"cat: can't open '{args[1]}': No such file or directory\n")
-            return CommandResult(0, container.files[args[1]], "")
-        if args[:2] == ("sh", "-c"):
-            return self._sh(container, args[2], args[3:])
-        raise AssertionError(f"unexpected exec {args!r}")
-
-    def _sh(self, container: FakeContainer, script: str, positional: tuple[str, ...]) -> CommandResult:
-        """Run the harness's own script under a real sh, with the container paths mapped to host files."""
-        with tempfile.TemporaryDirectory(prefix="fake-docker-sh-") as sh_dir:
-            mapped = {path: Path(sh_dir) / str(index) for index, path in enumerate(container.files)}
-            for path, host in mapped.items():
-                host.write_text(container.files[path])
-            assert all(arg in mapped or not arg.startswith("/") for arg in positional), positional
-            host_args = [str(mapped.get(arg, arg)) for arg in positional]
-            done = subprocess.run(["sh", "-c", script, *host_args], capture_output=True, text=True, timeout=10)
-            for path, host in mapped.items():
-                container.files[path] = host.read_text()
-        return CommandResult(done.returncode, done.stdout, done.stderr)
-
-    def _replicaof(self, container: FakeContainer, args: tuple[str, ...]) -> CommandResult:
-        if args == ("NO", "ONE"):
-            container.role, container.master_host = "master", None
-            return CommandResult(0, "OK\n", "")
-        host, port = args
-        assert port == "6379", args
-        container.role, container.master_host = "slave", host
-        container.link_reads_left, container.lag_reads_left = container.link_polls, container.lag_reads
-        return CommandResult(0, "OK\n", "")
-
-    def _info_replication(self, name: str, container: FakeContainer) -> CommandResult:
-        container.info_reads += 1
-        if container.exit_after_info_reads is not None and container.info_reads >= container.exit_after_info_reads:
-            container.status, container.exit_code = "exited", 139
-            return CommandResult(1, "", "Error: server closed the connection")
-        if container.role == "master":
-            replicas = sum(other.role == "slave" and other.master_host == name for other in self.containers.values())
-            return CommandResult(0, _info("Replication", role="master", connected_slaves=replicas,
-                                          master_repl_offset=container.repl_offset), "")
-        master = self.containers.get(container.master_host or "")
-        if container.link_reads_left > 0:
-            container.link_reads_left -= 1
-            if container.link_reads_left == 0 and master is not None:
-                self._link(container, master)
-        up = container.link_reads_left == 0 and master is not None
-        offset = master.repl_offset if up and master is not None else 0
-        if up and container.lag_reads_left > 0:
-            container.lag_reads_left -= 1
-            offset -= 100
-        return CommandResult(0, _info(
-            "Replication", role="slave", master_host=container.master_host, master_port=6379,
-            master_link_status="up" if up else "down", master_sync_in_progress=0 if up else 1,
-            slave_repl_offset=offset, master_repl_offset=offset, connected_slaves=0), "")
-
-    @staticmethod
-    def _link(replica: FakeContainer, master: FakeContainer) -> None:
-        if replica.resync == "full":
-            master.sync_full += 1
-            replica.keys = master.keys
-        else:
-            master.sync_partial_ok += 1
-
-    def _ping(self, container: FakeContainer) -> CommandResult:
-        boot = container.boot
-        container.polls += 1
-        if boot.exit_after_polls is not None and container.polls >= boot.exit_after_polls:
-            container.status, container.exit_code, container.oom_killed = "exited", boot.exit_code, boot.oom_killed
-            container.logs.append(CRASH_LINE)
-            return CommandResult(1, "", "Error: server closed the connection")
-        if container.polls <= boot.refused_polls:
-            return CommandResult(1, "", REFUSED + "\n")
-        if container.polls <= boot.refused_polls + boot.loading_polls:
-            return CommandResult(0, LOADING + "\n", "")
-        return CommandResult(0, "PONG\n", "")
-
-
-def _info(section: str, **fields: object) -> str:
-    return f"# {section}\r\n" + "".join(f"{key}:{value}\r\n" for key, value in fields.items())
 
 
 def _wait(docker: FakeDocker, clock: FakeClock, deadline_secs: float = 120) -> StartOutcome:
@@ -825,6 +516,20 @@ class TestReplicate:
         assert record["master"]["role"] == "master"
         assert record["master"]["connected_slaves"] == 1
 
+    def test_a_replica_already_following_the_master_is_linked_not_a_failure(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "replicate", out)
+
+        assert rc == 0
+        replicaof = docker.issued("docker", "exec", REPLICA, "redis-cli", "REPLICAOF")
+        assert replicaof == [("docker", "exec", REPLICA, "redis-cli", "REPLICAOF", MASTER, "6379")]
+        assert docker.containers[MASTER].sync_full == 1
+        record = _record(out)
+        assert record["outcome"] == "linked"
+        assert record["config_text"] == f"replicaof {MASTER} 6379\n"
+
     def test_a_master_name_is_passed_to_the_config_write_as_an_argument_not_spliced_into_the_script(
             self, tmp_path: Path) -> None:
         docker = _pair_docker()
@@ -898,6 +603,20 @@ class TestPromote:
         assert rc != 0
         assert _writes(docker) == []
         assert _configs(docker) == before
+
+    def test_refuses_a_master_that_is_not_a_pair_member_before_any_write(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[MASTER].env = {"REDIS_ARGS": REDIS_ARGS}
+        before = _configs(docker)
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "promote", out)
+
+        assert rc == 2
+        assert _writes(docker) == []
+        assert _configs(docker) == before
+        assert not out.exists()
+        assert (docker.containers[REPLICA].role, docker.containers[MASTER].role) == ("slave", "master")
 
     @pytest.mark.parametrize(("resync", "kind", "delta"), [
         ("partial", "partial", {"sync_full": 0, "sync_partial_ok": 1}),
@@ -1028,6 +747,35 @@ class TestForceFullResync:
         assert record["resync_kind"] == "partial"
         assert record["sync_after"] == {"sync_full": 1, "sync_partial_ok": 1}
 
+    def test_a_reattach_whose_link_never_comes_up_times_out_with_the_record_written(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[REPLICA].link_polls = 10_000
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "force-full-resync", out, deadline_secs=10)
+
+        assert rc == 1
+        record = _record(out)
+        assert record["outcome"] == "timed_out"
+        assert record["link"]["outcome"] == "timed_out"
+        assert record["config_text"] == f"replicaof {MASTER} 6379\n"
+
+    def test_a_replica_that_exits_after_the_reattach_is_recorded_as_exited(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        replica = docker.containers[REPLICA]
+        replica.link_polls = 10_000
+        replica.exit_after_info_reads = 3
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "force-full-resync", out)
+
+        assert rc == 1
+        assert ("docker", "exec", REPLICA, "redis-cli", "REPLICAOF", MASTER, "6379") in docker.commands
+        record = _record(out)
+        assert record["outcome"] == "exited"
+        assert (record["link"]["outcome"], record["link"]["exit_code"]) == ("exited", 139)
+        assert record["config_text"] is None
+
     def test_keys_left_after_flushall_refuse_the_reattach(self, tmp_path: Path) -> None:
         docker = _linked_pair_docker()
         docker.containers[REPLICA].flushall_leaves = 3
@@ -1060,18 +808,8 @@ def _load_docker() -> FakeDocker:
     return docker
 
 
-def _flag_pairs(command: tuple[str, ...], flag: str) -> dict[str, str]:
-    """The KEY=VALUE words following each *flag* in a docker argv, as a dict."""
-    pairs: dict[str, str] = {}
-    for i, word in enumerate(command):
-        if word == flag:
-            key, _, value = command[i + 1].partition("=")
-            pairs[key] = value
-    return pairs
-
-
 def _env(create: tuple[str, ...]) -> dict[str, str]:
-    return _flag_pairs(create, "-e")
+    return flag_pairs(create, "-e")
 
 
 class TestStartLoad:
@@ -1121,9 +859,24 @@ class TestStartLoad:
         record = _record(out)
         assert record["image_id"] == IMAGE_ID
         assert (record["owner_task"], record["expires_at"]) == (int(OWNER_TASK), EXPIRES_AT)
-        assert record["rates"]["LOAD_READS_PER_TICK"] == "7"
+        assert record["rates"] == {"tick_secs": 1.0, "reads_per_tick": 7, "ticks_per_cycle": 60, "write_pool": 100,
+                                   "cycles": 0}
+        assert (env["LOAD_TICK_SECS"], env["LOAD_TICKS_PER_CYCLE"], env["LOAD_CYCLES"]) == ("1", "60", "0")
         assert record["servers"] == [MASTER, REPLICA]
         assert record["status"] == "running"
+
+    @pytest.mark.parametrize(("given", "recorded", "env_value"), [("1", 1.0, "1"), ("1.0", 1.0, "1"),
+                                                                  ("0.5", 0.5, "0.5")])
+    def test_tick_secs_is_recorded_as_a_number_however_it_was_written(
+            self, tmp_path: Path, given: str, recorded: float, env_value: str) -> None:
+        docker = _load_docker()
+        out = tmp_path / "rec.json"
+
+        main(_start_load_argv(out, "--tick-secs", given), run=docker)
+
+        [create] = docker.issued("docker", "create")
+        assert _record(out)["rates"]["tick_secs"] == recorded
+        assert _env(create)["LOAD_TICK_SECS"] == env_value
 
     def test_a_load_container_that_exits_at_once_is_recorded_and_fails(self, tmp_path: Path) -> None:
         docker = _load_docker()
@@ -1203,6 +956,35 @@ class TestCollectLoad:
 
         assert rc == 0
         assert record["servers"][MASTER]["samples"] == 1
+
+    def test_a_torn_final_line_is_dropped_and_counted(self, tmp_path: Path) -> None:
+        memory = _memory_line(100, MASTER, 500) + "\n" + _memory_line(160, MASTER, 700)[:20]
+        ops = _ops_line(1, 60, 0) + "\n" + _ops_line(2, 59, 3) + "\n" + _ops_line(3, 1, 0)[:30] + "\n"
+        docker = self._docker(memory, ops)
+
+        rc, record = _collect(docker, tmp_path)
+
+        assert rc == 0
+        assert record["servers"][MASTER]["samples"] == 1
+        assert record["cycles"] == 2
+        assert record["ops"]["write"] == {"ok": 119, "error": 0}
+        assert record["torn_lines"] == {"memory": 1, "ops": 1}
+
+    def test_whole_files_report_no_torn_lines(self, tmp_path: Path) -> None:
+        docker = self._docker(_memory_line(100, MASTER, 500) + "\n", _ops_line(1, 60, 0) + "\n")
+
+        _, record = _collect(docker, tmp_path)
+
+        assert record["torn_lines"] == {"memory": 0, "ops": 0}
+
+    def test_a_bad_line_before_the_last_fails_with_no_record(self, tmp_path: Path) -> None:
+        memory = _memory_line(100, MASTER, 500)[:20] + "\n" + _memory_line(160, MASTER, 700) + "\n"
+        docker = self._docker(memory)
+
+        rc, record = _collect(docker, tmp_path)
+
+        assert rc == 2
+        assert record == {}
 
     def test_refuses_a_non_private_name(self, tmp_path: Path) -> None:
         docker = FakeDocker()

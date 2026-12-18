@@ -9,6 +9,7 @@ bounded LOAD_CYCLES keep the loop short with no real sleeps.
 
 import json
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,11 +119,20 @@ def _run(tmp_path: Path, *, cycles: int = 1, ticks: int = 2, reads: int = 5, poo
     return Run(calls, out, done.returncode, done.stderr)
 
 
-def test_the_script_is_posix_sh_with_no_bashisms() -> None:
+def test_the_script_has_a_sh_shebang_and_parses_under_sh() -> None:
     first = SCRIPT.read_text().splitlines()[0]
     assert first == "#!/bin/sh"
     done = subprocess.run(["sh", "-n", str(SCRIPT)], capture_output=True, text=True, timeout=10)
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck absent: sh -n and the runtime tests "
+                    "under sh are then the only checks")
+def test_shellcheck_finds_no_bashism() -> None:
+    """``sh -n`` checks syntax only; the runtime tests under sh catch bashisms only on the paths they run."""
+    done = subprocess.run(["shellcheck", "--shell=sh", "--severity=warning", str(SCRIPT)], capture_output=True,
+                          text=True, timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_every_call_exits_non_zero_on_an_error_reply_and_names_its_host(tmp_path: Path) -> None:

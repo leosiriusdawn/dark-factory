@@ -110,10 +110,10 @@ memory_sample() {
     printf '{"t":%s,"cycle":%s,"server":"%s","error":"%s"}\n' "$now" "$cycle" "$server" "$error" >> "$MEMORY_FILE"
 }
 
+# One printf per line, so a stop mid-append can tear only the final line (collect-load drops it).
 ops_tally() {
-    printf '{"t":%s,"cycle":%s,"ops":{"write":{"ok":%s,"error":%s},"fulltext_read":{"ok":%s,"error":%s},' \
-        "$(date +%s)" "$1" "$write_ok" "$write_error" "$fulltext_read_ok" "$fulltext_read_error" >> "$OPS_FILE"
-    printf '"range_read":{"ok":%s,"error":%s},"scratch_graph":{"ok":%s,"error":%s}}}\n' \
+    printf '{"t":%s,"cycle":%s,"ops":{"write":{"ok":%s,"error":%s},"fulltext_read":{"ok":%s,"error":%s},"range_read":{"ok":%s,"error":%s},"scratch_graph":{"ok":%s,"error":%s}}}\n' \
+        "$(date +%s)" "$1" "$write_ok" "$write_error" "$fulltext_read_ok" "$fulltext_read_error" \
         "$range_read_ok" "$range_read_error" "$scratch_graph_ok" "$scratch_graph_error" >> "$OPS_FILE"
 }
 

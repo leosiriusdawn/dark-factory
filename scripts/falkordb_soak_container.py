@@ -58,6 +58,9 @@ EXPIRES_AT_LABEL = "dark-factory.soak.expires-at"
 # It sits outside the data dir, so 6.4's run.sh still sees a data dir holding redis files alone.
 SOAK_CONFIG_IN_CONTAINER = "/var/lib/falkordb/soak-replica.conf"
 REPLICA_PORT = "6379"
+# Redis answers +OK, or this when the server already replicates the named master.
+REPLICAOF_ALREADY_CONNECTED = "OK Already connected to specified master"
+REPLICAOF_OK_REPLIES = frozenset({"OK", REPLICAOF_ALREADY_CONNECTED})
 # Run by `sh -c SCRIPT sh ARGS...`: names arrive as positional args, never spliced into the script text.
 WRITE_REPLICAOF_SCRIPT = 'printf "replicaof %s ' + REPLICA_PORT + '\\n" "$1" > "$2"'
 CLEAR_CONFIG_SCRIPT = ': > "$1"'
@@ -443,10 +446,13 @@ def _read_replica_config(harness: Harness, name: str) -> str:
 
 
 def _replicaof(harness: Harness, name: str, master: str | None) -> None:
-    """redis-cli prints an error reply on stdout and exits 0, so anything but OK is a failure."""
+    """redis-cli prints an error reply on stdout and exits 0, so anything but an OK reply is a failure.
+
+    A server already replicating that master answers REPLICAOF_ALREADY_CONNECTED, which is the desired state.
+    """
     target = [master, REPLICA_PORT] if master is not None else ["NO", "ONE"]
     reply = harness.check(redis_cli(name, "REPLICAOF", *target)).strip()
-    if reply != "OK":
+    if reply not in REPLICAOF_OK_REPLIES:
         raise HarnessFailed(f"REPLICAOF {' '.join(target)} on {name} answered {reply!r}")
 
 
@@ -545,8 +551,15 @@ class ForcedResyncOutcome(enum.Enum):
     FULL = "full"
     NOT_FULL = "not_full"
     NOT_FLUSHED = "not_flushed"
-    TIMED_OUT = LinkOutcome.TIMED_OUT.value
-    EXITED = LinkOutcome.EXITED.value
+    TIMED_OUT = "timed_out"
+    EXITED = "exited"
+
+
+#: A re-attach whose link never came up: the outcome, whatever the master's counters say.
+FORCED_RESYNC_LINK_FAILURES = {
+    LinkOutcome.TIMED_OUT: ForcedResyncOutcome.TIMED_OUT,
+    LinkOutcome.EXITED: ForcedResyncOutcome.EXITED,
+}
 
 
 def force_full_resync(args: argparse.Namespace, harness: Harness) -> int:
@@ -576,7 +589,7 @@ def force_full_resync(args: argparse.Namespace, harness: Harness) -> int:
     after = SyncCounters.read(harness, master)
     kind = resync_kind(before, after)
     if wait.outcome is not LinkOutcome.LINKED:
-        outcome = ForcedResyncOutcome(wait.outcome.value)
+        outcome = FORCED_RESYNC_LINK_FAILURES[wait.outcome]
     else:
         outcome = ForcedResyncOutcome.FULL if kind is ResyncKind.FULL else ForcedResyncOutcome.NOT_FULL
     record = {
@@ -595,6 +608,7 @@ def force_full_resync(args: argparse.Namespace, harness: Harness) -> int:
     return 0 if outcome is ForcedResyncOutcome.FULL else 1
 
 
+#: Each load-rate option and the env var that carries it into the load script. The record keeps the typed value.
 LOAD_RATE_OPTIONS = {
     "tick_secs": "LOAD_TICK_SECS",
     "reads_per_tick": "LOAD_READS_PER_TICK",
@@ -604,12 +618,18 @@ LOAD_RATE_OPTIONS = {
 }
 
 
+def _env_number(value: int | float) -> str:
+    """An option value as the load script reads it: an integral float without its ``.0``, so 1.0 is ``1``."""
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
 def start_load(args: argparse.Namespace, harness: Harness) -> int:
     """Start the endurance load (falkordb_soak_endurance_load.sh) under sh in a container on the pair network."""
     name, network, master = (require_private_name(value) for value in (args.name, args.network, args.master))
     servers = [require_private_name(server) for server in args.servers]
-    rates = {env: str(getattr(args, option)) for option, env in LOAD_RATE_OPTIONS.items()}
-    env = {"LOAD_MASTER": master, "LOAD_SERVERS": " ".join(servers), "LOAD_GRAPH": args.graph, **rates,
+    rates: dict[str, int | float] = {option: getattr(args, option) for option in LOAD_RATE_OPTIONS}
+    env = {"LOAD_MASTER": master, "LOAD_SERVERS": " ".join(servers), "LOAD_GRAPH": args.graph,
+           **{LOAD_RATE_OPTIONS[option]: _env_number(value) for option, value in rates.items()},
            "LOAD_DIR": LOAD_DIR_IN_CONTAINER}
     harness.check([
         "docker", "create", "--name", name, "--restart", "no", *args.ownership.docker_label_args(),
@@ -653,10 +673,31 @@ class ServerMemory:
     max_used_memory: int | None
 
 
-def _json_lines(path: Path) -> list[dict[str, Any]]:
+class TornLine(ValueError):
+    """A sample file line before the last that does not parse: the file is damaged, not merely cut short."""
+
+
+@dataclass(frozen=True)
+class JsonLines:
+    lines: list[dict[str, Any]]
+    torn_final_line: bool
+
+
+def _json_lines(path: Path) -> JsonLines:
+    """Every line of a load sample file. A final line that does not parse is one the load was still
+    appending when it stopped or was copied, so it is dropped and reported; any earlier one fails."""
     if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        return JsonLines([], False)
+    texts = [line for line in path.read_text().splitlines() if line.strip()]
+    lines = []
+    for number, text in enumerate(texts, start=1):
+        try:
+            lines.append(json.loads(text))
+        except json.JSONDecodeError as exc:
+            if number == len(texts):
+                return JsonLines(lines, True)
+            raise TornLine(f"{path} line {number} does not parse: {exc}") from exc
+    return JsonLines(lines, False)
 
 
 def summarize_memory(lines: Sequence[dict[str, Any]]) -> dict[str, ServerMemory]:
@@ -682,8 +723,8 @@ def collect_load(args: argparse.Namespace, harness: Harness) -> int:
     name = require_private_name(args.name)
     args.dest.mkdir(parents=True, exist_ok=True)
     harness.check(["docker", "cp", f"{name}:{LOAD_DIR_IN_CONTAINER}/.", f"{args.dest}/"])
-    memory = _json_lines(args.dest / "memory.jsonl")
-    ops = _json_lines(args.dest / "ops.jsonl")
+    memory_file, ops_file = _json_lines(args.dest / "memory.jsonl"), _json_lines(args.dest / "ops.jsonl")
+    memory, ops = memory_file.lines, ops_file.lines
     state = SampleState.SAMPLES if memory else SampleState.NO_SAMPLES
     record = {
         "name": name,
@@ -692,6 +733,7 @@ def collect_load(args: argparse.Namespace, harness: Harness) -> int:
         "servers": {server: dataclasses.asdict(summary) for server, summary in summarize_memory(memory).items()},
         "cycles": len(ops),
         "ops": summarize_ops(ops),
+        "torn_lines": {"memory": int(memory_file.torn_final_line), "ops": int(ops_file.torn_final_line)},
     }
     write_record(args.out, record)
     log(f"{name}: {state.value}, {len(memory)} memory lines, {len(ops)} ops tallies")
@@ -1005,7 +1047,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     load_cmd.add_argument("--master", required=True, help="the pair member that takes the writes")
     load_cmd.add_argument("--servers", nargs="+", required=True, help="pair members to read from and sample")
     load_cmd.add_argument("--graph", required=True)
-    load_cmd.add_argument("--tick-secs", type=float, default=1)
+    load_cmd.add_argument("--tick-secs", type=float, default=1.0)
     load_cmd.add_argument("--reads-per-tick", type=int, default=5)
     load_cmd.add_argument("--ticks-per-cycle", type=int, default=60)
     load_cmd.add_argument("--write-pool", type=int, default=3600)
