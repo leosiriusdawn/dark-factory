@@ -1271,6 +1271,7 @@ class TestRatioValues:
         filings, done, ratio = (_bin_line(series, key) for key in ('filings', 'done', 'esc_per_done'))
         for f, d, value in zip(filings.counts, done.counts, ratio.values, strict=True):
             if d:
+                assert f is not None
                 assert value == pytest.approx(f / d)
             else:
                 assert value is None
