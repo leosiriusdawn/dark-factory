@@ -61,6 +61,7 @@ __all__ = [
     'canonical_check_entries',
     'checks_digest',
     'load_capability_manifest',
+    'mechanical_check_entries',
     'metadata_check_entry',
     'parse_capability_manifest',
     'read_blob_text',
@@ -756,10 +757,28 @@ The element type is :data:`MechanicalCheckKind`, not ``str``, so a
 ``kind in MECHANICAL_CHECK_KINDS`` test narrows a :class:`DeliveredCheck`
 ``kind`` to one :class:`DeliveredCheckMeta` accepts.
 
-Consumers: ``fused-memory``'s ``manifest_stamping`` copy filter and
-``scripts/audit_combine_gate_marker_loss.py``'s sweep, both of which
-previously hand-kept their own copy of the tuple.
+Consumers: :func:`mechanical_check_entries` (the per-label copy that
+``fused-memory``'s ``manifest_stamping`` and ``manifest_resync`` share) and
+``scripts/audit_combine_gate_marker_loss.py``'s sweep. The stamper and
+that sweep previously hand-kept their own copy of the tuple.
 """
+
+
+def mechanical_check_entries(block: ManifestTask) -> list[dict[str, Any]]:
+    """The label's ``metadata.delivered_checks`` as its sidecar *block* asks for it.
+
+    Every mechanical check through :func:`metadata_check_entry`, in capability
+    order; manual and checkless capabilities are dropped. The one per-label
+    copy rule: the commit_planning stamper writes it and the manifest re-sync
+    compares against it, so a stamp's ``sidecar_digest`` means the same list on
+    both sides. Raises ``ValidationError`` only if a mechanical check fails
+    :class:`DeliveredCheckMeta` re-validation.
+    """
+    return [
+        metadata_check_entry(cap.name, cap.delivered_check)
+        for cap in block.capabilities
+        if cap.delivered_check is not None and cap.delivered_check.kind in MECHANICAL_CHECK_KINDS
+    ]
 
 
 CHECK_SUBJECT_FIELD: dict[str, str] = {
