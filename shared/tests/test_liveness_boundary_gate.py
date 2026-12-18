@@ -24,13 +24,11 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentResult,
-    count_transcript_turns,
-    invoke_with_cap_retry,
-    is_timed_out_with_progress,
-    is_zero_output_timeout,
-)
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, is_timed_out_with_progress, is_zero_output_timeout
+from shared.testing import make_gate_mock
+from shared.transcript import count_transcript_turns
+from shared.usage_gate import AccountVerdict
 
 # ---------------------------------------------------------------------------
 # Module-level helpers
@@ -270,58 +268,10 @@ class TestB4CapRetryGuardGated:
           - _reset_for_fresh_retry is NOT called (neither guard fires on the success path).
           - The invoke_fn received resume_session_id='killed-sid' (session preserved).
         """
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
-        # Build a minimal mock gate (no real accounts needed — success on first call)
-        gate = MagicMock()
-        gate.account_count = 1
-        gate.before_invoke = AsyncMock(return_value='tok')
-        gate.detect_cap_hit = MagicMock(return_value=False)
-        gate.active_account_name = 'acct'
-        gate.on_agent_complete = MagicMock()
-        gate.confirm_account_ok = MagicMock()
-        gate.release_probe_slot = MagicMock()
-        gate.soonest_resets_at = None
-        gate._handle_auth_failure = MagicMock(return_value=False)
-
-        # Wire gate.invoke_slot() as an async context manager yielding a slot proxy.
-        def _make_slot_cm():
-            async def _aenter(*_a, **_kw):
-                token = await gate.before_invoke()
-                slot = MagicMock()
-                slot.token = token
-                slot.account_name = gate.active_account_name
-                slot._settled = False
-
-                def _detect(stderr, output, backend='claude'):
-                    hit = gate.detect_cap_hit(stderr, output, backend, oauth_token=slot.token)
-                    if hit:
-                        slot._settled = True
-                    return hit
-
-                def _confirm(cost_usd=0.0):
-                    gate.confirm_account_ok(slot.token)
-                    gate.on_agent_complete(cost_usd)
-                    slot._settled = True
-
-                def _settle():
-                    slot._settled = True
-
-                slot.detect_cap_hit = _detect
-                slot.confirm = _confirm
-                slot.settle = _settle
-                return slot
-
-            async def _aexit(slot, *_args):
-                if not slot._settled:
-                    gate.release_probe_slot(slot.token)
-
-            cm = MagicMock()
-            cm.__aenter__ = _aenter
-            cm.__aexit__ = _aexit
-            return cm
-
-        gate.invoke_slot = MagicMock(side_effect=lambda *_a, **_kw: _make_slot_cm())
+        # One account, served on the first attempt.
+        gate = make_gate_mock(verdicts=[AccountVerdict.SERVED])
 
         # invoke_fn returns success on the first call
         success_result = AgentResult(

@@ -34,6 +34,7 @@ from shared.account_reserve import (
     WorkClassSource,
     WorkKind,
 )
+from shared.account_state import AccountLease, AccountState, PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
@@ -41,7 +42,7 @@ from shared.invocation_outcome import OK, AuthFailed, CapHit
 from shared.testing import make_gate_mock
 from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
-from shared.usage_gate import AccountLease, AccountState, InvokeSlot, PoolFrozen, UsageGate
+from shared.usage_gate import InvokeSlot, UsageGate
 from shared.wait_ledger import TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium

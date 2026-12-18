@@ -26,13 +26,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    BUDGET_EXHAUSTED_SUBTYPE,
-    AgentFailureKind,
+from shared.account_state import AccountPhase
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import (
     AgentResult,
-    AllAccountsCappedException,
-    classify_agent_failure,
-    invoke_with_cap_retry,
+    CliSubtype,
     is_server_error_status,
     is_zero_output_timeout,
 )
@@ -49,7 +48,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import AccountPhase, UsageGate
+from shared.usage_gate import UsageGate
 
 # The 529 "Overloaded" body the provider returns during a server-side outage.
 OVERLOADED_BODY = (
@@ -412,7 +411,7 @@ class TestClassifyAgentFailureServerErrorPrecedence:
         result = AgentResult(
             success=False,
             output='',
-            subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            subtype=CliSubtype.ERROR_MAX_BUDGET_USD,
             turns=40,
             cost_usd=5.01,
             api_error_status=503,

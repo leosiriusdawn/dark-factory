@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import invoke_with_cap_retry, no_mcp_servers_config
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import invoke_with_cap_retry
 
 
 class _SpawnIntercepted(Exception):

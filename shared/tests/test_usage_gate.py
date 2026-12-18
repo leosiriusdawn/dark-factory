@@ -40,9 +40,14 @@ from _usage_gate_test_helpers import SCOPE
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
 from shared.account_probe import ProbeVerdict, probe_verdict, run_probe
-from shared.account_state import is_legal_edge
-from shared.cli_invoke import AgentResult
-from shared.cli_result import parse_claude_cli_output
+from shared.account_state import (
+    AccountLease,
+    AccountPhase,
+    AccountState,
+    IllegalTransitionError,
+    is_legal_edge,
+)
+from shared.cli_result import AgentResult, parse_claude_cli_output
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
@@ -56,15 +61,7 @@ from shared.testing import (
     snapshot_of,
 )
 from shared.testing_fake_clock import FakeClock
-from shared.usage_gate import (
-    AccountLease,
-    AccountPhase,
-    AccountState,
-    AccountVerdict,
-    IllegalTransitionError,
-    InvokeSlot,
-    UsageGate,
-)
+from shared.usage_gate import AccountVerdict, InvokeSlot, UsageGate
 from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium

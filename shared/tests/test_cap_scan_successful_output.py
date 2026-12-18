@@ -18,7 +18,8 @@ from unittest.mock import patch
 from _usage_gate_test_helpers import make_gate
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.testing_retry_clock import fake_retry_clock
 
 _BOUND_SECS = 2.0

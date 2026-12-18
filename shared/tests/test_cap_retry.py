@@ -11,16 +11,18 @@ import json
 import logging
 import re
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
+from _usage_gate_seam import reset_ahead
 from _usage_gate_test_helpers import make_gate as _shared_make_gate
 from _usage_gate_test_helpers import scripted_invoke
 
 import shared.cli_invoke as cli_invoke_module
 import shared.usage_gate as usage_gate_module
+from shared.account_state import AccountLease, AccountPhase, SessionBudgetExhausted
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import (
@@ -29,35 +31,17 @@ from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     CRASH_RECOVERY_RESUME_PROMPT,
     PROGRESS_TIMEOUT_RESUME_PROMPT,
-    AgentResult,
     AllAccountsCappedException,
     RetryClock,
     invoke_with_cap_retry,
 )
+from shared.cli_result import AgentResult
 from shared.config_dir import TaskConfigDir
-from shared.invocation_outcome import (
-    OK,
-    AuthFailed,
-    CapHit,
-    CliLocalError,
-    Failure,
-    NearCap,
-    ZeroOutputWedge,
-)
-from shared.testing import claim_probe, drive_to, make_gate_mock
+from shared.testing import drive_to, make_gate_mock
 from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import (
-    AccountLease,
-    AccountPhase,
-    AccountState,
-    AccountVerdict,
-    InvokeSlot,
-    SessionBudgetExhausted,
-    SlotAlreadySettled,
-    UsageGate,
-)
+from shared.usage_gate import AccountVerdict, SlotAlreadySettled, UsageGate
 from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
@@ -121,8 +105,7 @@ def _mock_gate(**overrides) -> MagicMock:
     :func:`shared.testing.make_gate_mock`, which this now simply delegates to.
 
     Was a ~110-line near-verbatim copy of that shipped helper: same defaults,
-    same ``invoke_slot()`` async-CM wiring, same ``detect_cap_hit`` / ``confirm``
-    / ``settle`` / ``report`` proxies. Keeping two copies in step by hand failed
+    same ``invoke_slot()`` async-CM wiring. Keeping two copies in step by hand failed
     three times in the task-4096 series alone (both copies modelled the pre-fix
     CapHit and detect_cap_hit arms), so the copy is retired and only the name
     survives — the ~90 call sites below read better as ``_mock_gate(...)`` and
@@ -158,56 +141,34 @@ def test_mock_gate_defaults_include_release_probe_slot():
     )
 
 
-async def test_mock_gate_auth_failed_reason_mirrors_production():
-    """The SHIPPED mock-gate double must not drift from production on the
-    AuthFailed arm (task 4042).
-
-    ``make_gate_mock``'s ``_slot_report`` is a mirror of production
-    ``InvokeSlot.report``, and its own docstring requires it byte-for-byte in
-    step. Once production renders the reason via ``auth_failure_reason``, a
-    hand-built ``f'HTTP {status}'`` here would make every downstream consumer
-    of the double assert against a reason shape production no longer emits.
-    """
-    gate = _mock_gate()
-    async with gate.invoke_slot() as slot:
-        slot.report(AuthFailed(status=401, body='OAuth token has been revoked'))
-    assert gate._handle_auth_failure.call_args.args[0] == (
-        'HTTP 401: OAuth token has been revoked'
-    )
-
-    bodiless = _mock_gate()
-    async with bodiless.invoke_slot() as slot:
-        slot.report(AuthFailed(status=401))
-    assert bodiless._handle_auth_failure.call_args.args[0] == 'HTTP 401'
-
-
 # ---------------------------------------------------------------------------
 # Probe-release fidelity: production InvokeSlot vs. the MagicMock double
 # ---------------------------------------------------------------------------
 #
-# ``shared.testing.make_gate_mock`` hand-reimplements ``InvokeSlot``'s
-# dispatch, so it can silently drift from production — exactly what task 4096
-# found (it modelled the pre-fix CapHit and detect_cap_hit arms, which stranded
-# the PROBE_IN_FLIGHT claim on a scoped cap). A test that restates the double's
-# body can only fail when someone edits the double, i.e. at the moment they'd
-# edit the test too. So instead: drive a REAL ``UsageGate``-backed
-# ``InvokeSlot`` and the double through the SAME outcome script and assert
-# their ``release_probe_slot`` call counts agree. A production-side change that
-# no one mirrors into the double fails this.
+# ``shared.testing.make_gate_mock`` reimplements the gate calls production
+# ``InvokeSlot.observe`` makes, so it can silently drift from production —
+# exactly what task 4096 found in the double's earlier per-arm proxies, which
+# stranded the PROBE_IN_FLIGHT claim on a scoped cap. A test that restates the
+# double's body can only fail when someone edits the double, i.e. at the moment
+# they'd edit the test too. So instead: observe the SAME result on a REAL
+# ``UsageGate``-backed ``InvokeSlot`` and on the double configured with the
+# verdict production gives it, and assert the two release the probe claim
+# alike. A production-side change that no one mirrors into the double fails
+# this.
 
-_FIDELITY_CAP_STDERR = "You've hit your usage limit resets in 3h"
-
-# (id, drive(slot), expected release_probe_slot calls) — one entry per arm
-# that InvokeSlot dispatches, covering BOTH entry points (report /
-# detect_cap_hit). Counts are whole-``async with`` totals, so they also pin
-# that the ``__aexit__`` safety net does not double-release a settled slot.
+# (id, result, the verdict observe gives it) — one row per observe arm.
+# Release counts are whole-``async with`` totals, so they also pin that the
+# ``__aexit__`` safety net does not release a settled slot a second time.
 _PROBE_RELEASE_SCRIPT = [
-    ('report_ok', lambda slot: slot.report(OK()), 0),
-    ('report_cap_hit', lambda slot: slot.report(CapHit(resets_at=None, reason='cap')), 1),
-    ('report_near_cap', lambda slot: slot.report(NearCap(reason='close to limit')), 1),
-    ('report_auth_failed', lambda slot: slot.report(AuthFailed(status=401)), 0),
-    ('report_failure', lambda slot: slot.report(Failure(kind='boom')), 1),
-    ('detect_cap_hit', lambda slot: slot.detect_cap_hit(_FIDELITY_CAP_STDERR, ''), 1),
+    ('ok', make_result(), AccountVerdict.SERVED),
+    ('cap_hit', make_cap_result(), AccountVerdict.CAPPED),
+    (
+        'near_cap',
+        make_result(success=False, output="You're close to your usage limit"),
+        AccountVerdict.NOT_ACCOUNT,
+    ),
+    ('auth_failed', make_auth_rejected_result(401), AccountVerdict.AUTH_FAILED),
+    ('failure', make_result(success=False, output='boom'), AccountVerdict.NOT_ACCOUNT),
 ]
 
 
@@ -217,8 +178,8 @@ def _release_calls(mock, token) -> tuple[int, bool]:
     return len(calls), all(c == call(token) for c in calls)
 
 
-async def _production_releases(drive) -> tuple[int, bool]:
-    """Run *drive* against a production InvokeSlot over a real UsageGate."""
+async def _production_releases(result: AgentResult) -> tuple[int, bool, AccountVerdict]:
+    """Observe *result* on a production InvokeSlot over a real UsageGate."""
     # wait_for_reset=False so the CAPPED arm does not spawn a resume-probe
     # background task; shutdown() below drains the auth-reprobe one anyway.
     gate = make_gate(['a'], wait_for_reset=False)
@@ -228,61 +189,39 @@ async def _production_releases(drive) -> tuple[int, bool]:
         ) as spy:
             async with gate.invoke_slot() as slot:
                 token = slot.token
-                drive(slot)
-        return _release_calls(spy, token)
+                decision = slot.observe(result)
+        return (*_release_calls(spy, token), decision.verdict)
     finally:
         await gate.shutdown()
 
 
-async def _double_releases(drive) -> tuple[int, bool]:
-    """Run *drive* against the MagicMock gate double.
-
-    ``detect_cap_hit=True`` makes the double return the same verdict the real
-    classifier returns for ``_FIDELITY_CAP_STDERR``, so both parties run the
-    same script; it is inert for the ``report`` steps.
-    """
-    gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=True))
+async def _double_releases(
+    result: AgentResult, verdict: AccountVerdict,
+) -> tuple[int, bool, AccountVerdict]:
+    """Observe *result* on the MagicMock gate double configured with *verdict*."""
+    gate = make_gate_mock(verdicts=[verdict])
     async with gate.invoke_slot() as slot:
-        drive(slot)
-    return _release_calls(gate.release_probe_slot, 'tok')
+        decision = slot.observe(result)
+    return (*_release_calls(gate.release_probe_slot, 'tok'), decision.verdict)
 
 
 @pytest.mark.parametrize(
-    ('drive', 'expected'),
-    [(drive, expected) for _id, drive, expected in _PROBE_RELEASE_SCRIPT],
-    ids=[_id for _id, _drive, _expected in _PROBE_RELEASE_SCRIPT],
+    ('result', 'verdict'),
+    [(result, verdict) for _id, result, verdict in _PROBE_RELEASE_SCRIPT],
+    ids=[_id for _id, _result, _verdict in _PROBE_RELEASE_SCRIPT],
 )
-async def test_gate_double_matches_production_probe_release(drive, expected):
+async def test_gate_double_matches_production_probe_release(result, verdict):
     """The double must release the probe claim exactly when production does.
 
     Comparing against a real gate (not against the double's own source) is what
-    makes this detect drift rather than restate it. The bool in each tuple
-    asserts every release carried that party's own slot token.
+    makes this detect drift rather than restate it. Each party releases exactly
+    once, with its own slot token, and answers with the row's verdict.
     """
     parties = {
-        'production': await _production_releases(drive),
-        'make_gate_mock': await _double_releases(drive),
+        'production': await _production_releases(result),
+        'make_gate_mock': await _double_releases(result, verdict),
     }
-    assert parties == dict.fromkeys(parties, (expected, True))
-
-
-async def test_detect_cap_hit_called_with_correct_args():
-    """detect_cap_hit receives stderr, output, 'claude', oauth_token and scope
-    from each invocation."""
-    gate = _mock_gate(
-        account_count=2,
-        before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-        detect_cap_hit=MagicMock(side_effect=[True, False]),
-        active_account_name='acct-b',
-    )
-    r1 = make_cap_result(stderr='err1', output='out1')
-    r2 = make_result(success=False, stderr='err2', output='out2')
-    invoke_fn = AsyncMock(side_effect=[r1, r2])
-    fake, clock = fake_retry_clock()
-    await invoke_with_cap_retry(gate, 'lbl', prompt='hi', invoke_fn=invoke_fn, clock=clock)
-    calls = gate.detect_cap_hit.call_args_list
-    assert calls[0] == call('err1', 'out1', 'claude', oauth_token='tok-a', scope=None)
-    assert calls[1] == call('err2', 'out2', 'claude', oauth_token='tok-b', scope=None)
+    assert parties == dict.fromkeys(parties, (1, True, verdict))
 
 
 # The loop's own logger: the one patch target left in this file
@@ -3183,13 +3122,12 @@ class TestEndpointRoutedClaudeLeavesThePoolAlone:
         assert fake.sleeps == ()
 
 
-async def _frozen_pool_gate() -> UsageGate:
+def _frozen_pool_gate() -> UsageGate:
     """A real two-account gate whose every account is capped two hours out."""
     gate = make_gate(['a', 'b'], wait_for_reset=False)
-    resets_at = datetime.now(UTC) + timedelta(hours=2)
-    for _ in gate.account_names:
-        async with gate.invoke_slot(park=False) as slot:
-            slot.report(CapHit(resets_at=resets_at, reason="You've hit your weekly limit"))
+    resets_at = reset_ahead(timedelta(hours=2))
+    for name in gate.account_names:
+        drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
     assert gate.capped_account_names == ('a', 'b')
     return gate
 
@@ -3232,7 +3170,7 @@ class TestNonPoolInvocationNeverWaitsOnTheClaudePool:
 
     @pytest.mark.parametrize(('backend', 'route'), _NON_POOL_ROUTES)
     async def test_dispatches_at_once_on_a_frozen_pool_without_a_lease(self, backend, route):
-        gate = await _frozen_pool_gate()
+        gate = _frozen_pool_gate()
         cli = scripted_invoke(make_result(output='complete'))
         fake, clock = fake_retry_clock()
         with _lease_tripwire(gate) as lease:
@@ -3248,7 +3186,7 @@ class TestNonPoolInvocationNeverWaitsOnTheClaudePool:
         assert gate.capped_account_names == ('a', 'b')
 
     async def test_backend_window_is_slept_holding_no_claude_slot(self):
-        gate = await _frozen_pool_gate()
+        gate = _frozen_pool_gate()
         now_local = datetime.now().astimezone()
         reset_at = (now_local + timedelta(minutes=2)).replace(second=0, microsecond=0)
         cli = scripted_invoke(
@@ -3273,7 +3211,7 @@ class TestNonPoolInvocationNeverWaitsOnTheClaudePool:
     async def test_claude_pool_invocation_still_parks_then_raises(self):
         """Regression guard: a pool invocation on the same frozen gate still
         parks, and spending its patience raises with the pool's snapshot."""
-        gate = await _frozen_pool_gate()
+        gate = _frozen_pool_gate()
         cli = scripted_invoke(make_result(output='complete'))
         with pytest.raises(AllAccountsCappedException) as exc_info:
             await invoke_with_cap_retry(
@@ -3419,37 +3357,28 @@ def _cli_invoke_source() -> str:
 
 class TestNoGatePrivateReachIns:
     """B6 structural guard: cli_invoke.py must not cross-module reach into
-    UsageGate privates, nor manually settle an InvokeSlot.
+    UsageGate privates.
 
     Before task W4-ε, invoke_with_cap_retry called ``UsageGate._handle_auth_failure``
     / ``UsageGate._handle_cap_detected`` directly (crossing the module boundary
-    into gate-private methods) and paired that with a manual ``slot.settle()``.
-    ``InvokeSlot.report(outcome)`` now applies the transition AND settles the
-    slot atomically — the two-step reach-in-then-settle pattern must not exist
-    in cli_invoke.py at all. RED until step 4 deletes the last two reach-in
-    sites (the AuthFailed branch and the heuristic zero-cost-instant-exit
-    branch).
+    into gate-private methods) and then settled the slot by hand.
+    ``slot.observe(result)`` now classifies the result, applies the transition
+    AND settles the slot atomically, so the reach-in pattern must not exist in
+    cli_invoke.py at all.
     """
 
     def test_no_handle_auth_failure_reach_in(self):
         source = _cli_invoke_source()
         assert '_handle_auth_failure' not in source, (
             'cli_invoke.py must not reach into UsageGate._handle_auth_failure — '
-            'use slot.report(outcome) instead (task W4-ε)'
+            'use slot.observe(result) instead (task W4-ε)'
         )
 
     def test_no_handle_cap_detected_reach_in(self):
         source = _cli_invoke_source()
         assert '_handle_cap_detected' not in source, (
             'cli_invoke.py must not reach into UsageGate._handle_cap_detected — '
-            'use slot.report(outcome) instead (task W4-ε)'
-        )
-
-    def test_no_manual_slot_settle_reach_in(self):
-        source = _cli_invoke_source()
-        assert 'slot.settle(' not in source, (
-            'cli_invoke.py must not manually call slot.settle() — '
-            'slot.report(outcome) settles atomically (task W4-ε)'
+            'use slot.observe(result) instead (task W4-ε)'
         )
 
 
@@ -3462,11 +3391,11 @@ class TestNoGatePrivateReachIns:
 class TestProbeSlotLeakOnExceptionRegression:
     """Regression lock (real UsageGate + real InvokeSlot): PROBE_IN_FLIGHT is
     released via ``invoke_slot()``'s ``__aexit__`` safety net when the invoked
-    fn raises — BEFORE any ``slot.report(outcome)`` call can run (the
-    exception fires while awaiting ``invoke()``, upstream of
-    classify_invocation/report). Locks this exact behavior across the W4-ε
-    reach-in-deletion rewiring: an account must never be left wedged in
-    PROBE_IN_FLIGHT just because ``report()`` never got a chance to run.
+    fn raises — BEFORE any ``slot.observe(result)`` call can run (the
+    exception fires while awaiting ``invoke()``, upstream of observe). Locks
+    this exact behavior across the W4-ε reach-in-deletion rewiring: an account
+    must never be left wedged in PROBE_IN_FLIGHT just because ``observe()``
+    never got a chance to run.
     """
 
     async def test_probe_in_flight_released_when_invoke_raises(self):
@@ -3481,205 +3410,11 @@ class TestProbeSlotLeakOnExceptionRegression:
 
         assert acct.phase == AccountPhase.AVAILABLE, (
             'PROBE_IN_FLIGHT must be released via __aexit__ even though '
-            'report() never ran — the invoke() call raised before '
-            'classify_invocation/report could execute'
+            'observe() never ran — the invoke() call raised before observe '
+            'could classify its result'
         )
         assert acct.probe_in_flight is False
         assert gate._open.is_set(), '_open event must be re-opened (gate not deadlocked)'
-
-
-# ===================================================================
-# TestInvokeSlotReport  (task W4-ε, PRD §7.4, step 1)
-# ===================================================================
-
-
-def _make_probe_in_flight_slot(gate: UsageGate) -> tuple[AccountState, InvokeSlot]:
-    """Put gate's sole account into PROBE_IN_FLIGHT and wrap it in a real InvokeSlot.
-
-    The state before_invoke() leaves an account in after claiming a probe slot
-    (PROBING -> PROBE_IN_FLIGHT), taken through claim_probe, whose lease is the
-    claim's own — the precondition InvokeSlot.report() runs under in
-    production. Every report() outcome maps to a legal edge from
-    PROBE_IN_FLIGHT (_LEGAL_TRANSITIONS[PROBE_IN_FLIGHT] == {AVAILABLE, CAPPED,
-    AUTH_FAILED}), so a single starting phase exercises every variant.
-    """
-    acct = gate._accounts[0]
-    return acct, InvokeSlot(gate, claim_probe(gate, acct.name))
-
-
-class TestInvokeSlotReport:
-    """InvokeSlot.report(outcome) applies the matching gate transition AND
-    settles the slot, atomically, for every InvocationOutcome variant — the
-    B6 'settled iff gate informed' invariant (PRD §7.4, task W4-ε).
-    """
-
-    def test_ok_confirms_account_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-        acct.near_cap = True
-
-        slot.report(OK())
-
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.near_cap is False
-        assert slot._settled is True
-
-    def test_cap_hit_transitions_to_capped_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-        resets_at = datetime(2026, 7, 8, 12, 0, tzinfo=UTC)
-
-        slot.report(CapHit(resets_at=resets_at, reason='cap hit reason'))
-
-        assert acct.phase == AccountPhase.CAPPED
-        assert acct.resets_at == resets_at
-        assert slot._settled is True
-
-    def test_auth_failed_transitions_to_auth_failed_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-
-        slot.report(AuthFailed(status=403))
-
-        assert acct.phase == AccountPhase.AUTH_FAILED
-        assert slot._settled is True
-
-    def test_auth_failed_reason_carries_body_snippet(self):
-        """The response-body snippet must reach the gate, not just the status.
-
-        The bare 'HTTP 403' cannot distinguish OAuth revocation from expiry from
-        an org-policy block — the distinction b68eea415b dropped (task 4042).
-        """
-        gate = make_gate(['a'])
-        _acct, slot = _make_probe_in_flight_slot(gate)
-        gate._handle_auth_failure = MagicMock(return_value=True)
-
-        slot.report(AuthFailed(status=403, body='OAuth token has been revoked'))
-
-        assert gate._handle_auth_failure.call_args.args[0] == (
-            'HTTP 403: OAuth token has been revoked'
-        )
-        # The settle-in-finally invariant must not be disturbed.
-        assert slot._settled is True
-
-    def test_auth_failed_reason_is_bare_status_when_body_empty(self):
-        gate = make_gate(['a'])
-        _acct, slot = _make_probe_in_flight_slot(gate)
-        gate._handle_auth_failure = MagicMock(return_value=True)
-
-        slot.report(AuthFailed(status=401))
-
-        assert gate._handle_auth_failure.call_args.args[0] == 'HTTP 401'
-        assert slot._settled is True
-
-    def test_near_cap_annotates_releases_probe_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-
-        slot.report(NearCap(reason="You're close to your usage limit"))
-
-        assert acct.near_cap is True
-        # NearCap is an annotation, not a block — the probe claim must still
-        # be released rather than left wedged at PROBE_IN_FLIGHT.
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert slot._settled is True
-
-    def test_failure_releases_probe_without_phase_change_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-
-        slot.report(Failure(kind='unclassified'))
-
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.capped is False
-        assert acct.auth_failed is False
-        assert slot._settled is True
-
-    def test_zero_output_wedge_releases_probe_without_phase_change_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-
-        slot.report(ZeroOutputWedge())
-
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.capped is False
-        assert acct.auth_failed is False
-        assert slot._settled is True
-
-    def test_cli_local_error_releases_probe_without_phase_change_and_settles(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-
-        slot.report(CliLocalError(marker='unrecognized arguments'))
-
-        assert acct.phase == AccountPhase.AVAILABLE
-        assert acct.capped is False
-        assert acct.auth_failed is False
-        assert slot._settled is True
-
-
-# ===================================================================
-# TestReportStaleLease  (task W4-ε, PRD §7.4, step 5 — Q4 fail-safe)
-# ===================================================================
-
-
-class TestReportStaleLease:
-    """InvokeSlot.report() on a stale lease: log-and-proceed, never hard-fail
-    (Q4 fail-safe, PRD §7.4, task W4-ε).
-
-    A lease goes stale when the leased account's ``generation`` has drifted
-    past the snapshot captured in the lease (a concurrent sibling
-    re-transitioned the same account) — ``UsageGate.lease_is_current``
-    returns False. ``report()`` must still apply the outcome's transition
-    and settle; it only logs + fires a telemetry event, never raises.
-    """
-
-    def test_stale_lease_logs_warning(self, caplog):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-        acct.generation += 1  # drift generation past the lease snapshot
-
-        with caplog.at_level(logging.WARNING):
-            slot.report(CapHit(resets_at=None, reason='cap'))
-
-        assert 'stale' in caplog.text.lower()
-        assert acct.name in caplog.text
-
-    def test_stale_lease_fires_lease_stale_cost_event(self):
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-        acct.generation += 1
-        gate._fire_cost_event = MagicMock()
-
-        slot.report(CapHit(resets_at=None, reason='cap'))
-
-        gate._fire_cost_event.assert_called_once()
-        call_args = gate._fire_cost_event.call_args.args
-        assert call_args[0] == acct.name
-        assert call_args[1] == 'lease_stale'
-        details = json.loads(call_args[2])
-        assert details['outcome'] == 'CapHit'
-
-    def test_stale_lease_still_applies_transition_and_settles(self):
-        """Log-and-proceed: a stale lease never blocks the transition."""
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-        acct.generation += 1
-
-        slot.report(CapHit(resets_at=None, reason='cap'))
-
-        assert acct.phase == AccountPhase.CAPPED
-        assert slot._settled is True
-
-    def test_fresh_lease_does_not_fire_stale_event(self):
-        """Sanity check: a current (non-drifted) lease takes the quiet path."""
-        gate = make_gate(['a'])
-        acct, slot = _make_probe_in_flight_slot(gate)
-        gate._fire_cost_event = MagicMock()
-
-        slot.report(OK())
-
-        gate._fire_cost_event.assert_not_called()
 
 
 # ===================================================================

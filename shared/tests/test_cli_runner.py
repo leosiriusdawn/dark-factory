@@ -25,12 +25,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    SubprocessResult,
-    TranscriptWatch,
-    invoke_claude_agent,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import SubprocessResult
 from shared.proc_group import pid_running, process_group_terminated
 from shared.testing_cli_runner import (
     CANNED_CLAUDE_OUTPUT,
