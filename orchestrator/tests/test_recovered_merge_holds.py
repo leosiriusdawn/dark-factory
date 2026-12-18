@@ -1064,12 +1064,18 @@ class TestAStampOwnedHoldIsAWorkingAttempt:
 # ---------------------------------------------------------------------------
 
 
-def _submitted(request_id: str = 'mr-submitted', task_id: str = _TID) -> SimpleNamespace:
+@dataclass(frozen=True)
+class _Submitted:
     """A merge request submitted through the MCP tool, its outcome unset."""
-    return SimpleNamespace(
-        task_id=task_id, request_id=request_id, route='mcp',
-        result=asyncio.get_running_loop().create_future(),
-    )
+
+    request_id: str
+    result: asyncio.Future
+    task_id: str = _TID
+    route: str = 'mcp'
+
+
+def _submitted(request_id: str = 'mr-submitted') -> _Submitted:
+    return _Submitted(request_id, asyncio.get_running_loop().create_future())
 
 
 async def _submit_scene(

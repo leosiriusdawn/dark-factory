@@ -836,7 +836,7 @@ async def recover_pending_merges(
     branch_prefix: str,
     retention: Any = None,
     registry: InFlightMergeRegistry | None = None,
-    enqueue_merge_request: Callable[..., Awaitable[None]],
+    enqueue_merge_request: Callable[..., Awaitable[object]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
     landed_lookup: Callable[[str], LandedRow | None] | None = None,
 ) -> dict[str, Any]:

@@ -9425,7 +9425,7 @@ class Scheduler:
         self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
         attempt_origin: AttemptOrigin, waiting_since: datetime | None = None,
     ) -> UncontestedAcquisition:
-        """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
+        """Take, for a task no workflow runs, every free key of *modules*; name the rest.
 
         Unlike :meth:`acquire_uncontested` it writes no module cache (a partial
         set cached there would under-lock a later dispatch), status or park.
@@ -9434,7 +9434,8 @@ class Scheduler:
         task or a confirmed dispatch of it ends that (:meth:`restored_hold`); a
         put-back of that dispatch (:meth:`put_back`) restores it. The dispatch's acquire is a union with it, and
         a claim refused before its dispatch leaves it as it was. The caller is
-        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
+        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``,
+        at start-up and when a merge is submitted for the task (task 10214).
         A *kind* that waits for a start needs *waiting_since*, any other kind
         refuses one; an invalid pair raises before any key is taken.
 
@@ -9493,6 +9494,10 @@ class Scheduler:
         if self.lock_table.is_held(task_id):
             return RequestHolder.HAND_CARRY
         return RequestHolder.NONE
+
+    def held_lock_keys(self, tid: str) -> frozenset[str]:
+        """The lock keys *tid* holds now. A READ."""
+        return self.lock_table.held_modules(tid)
 
     def restored_hold(self, tid: str) -> RestoredHold | None:
         """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it; a put-back of that dispatch restores it."""
