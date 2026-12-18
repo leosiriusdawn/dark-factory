@@ -23,7 +23,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
@@ -866,7 +866,7 @@ async def test_a_depth_that_is_not_a_count_is_unknown(
 
     with caplog.at_level(logging.WARNING):
         await intake.enqueue_merge_request(
-            asyncio.Queue(), req, stored, pipeline_depth=lambda: value,  # type: ignore[arg-type,return-value]
+            asyncio.Queue(), req, stored, pipeline_depth=lambda: cast(int, value),
         )
 
     [queued] = queued_rows(stored)

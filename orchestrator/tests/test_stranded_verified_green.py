@@ -554,7 +554,7 @@ class TestMaybeSubmitStrandedVerifiedGreen:
     ) -> None:
         """With a merge worker on the harness, the stranded submission's
         merge_queued row carries that worker's pipeline depth (task 5622)."""
-        harness._merge_worker = SimpleNamespace(pipeline_depth=lambda: 3)  # type: ignore[assignment]
+        harness._merge_worker = cast(Any, SimpleNamespace(pipeline_depth=lambda: 3))
         with patch(
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),

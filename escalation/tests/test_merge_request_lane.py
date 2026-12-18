@@ -41,10 +41,7 @@ from escalation.server import create_server
 # Cross-package orchestrator imports — mirrors test_merge_state_wiring.py's guard.
 # ---------------------------------------------------------------------------
 try:
-    from orchestrator.config import (  # type: ignore[reportMissingImports]
-        GitConfig,
-        OrchestratorConfig,
-    )
+    from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
     from orchestrator.event_store import EventStore
     from orchestrator.git_ops import GitOps
     from orchestrator.merge_lane import MergeLane
@@ -665,24 +662,22 @@ class TestMergeQueuedRecordsTheWorkersDepth:
     async def _submit(tmp_path: Path, *, with_worker: bool) -> tuple[dict[str, Any], list[dict], Any]:
         mq: asyncio.Queue = asyncio.Queue()
         harness = _make_harness()
+        orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
         worker = None
         if with_worker:
-            worker = MergeLane(GitOps(GitConfig(), tmp_path / 'repo'), mq)
+            worker = MergeLane(GitOps(orch_config.git, tmp_path / 'repo'), mq)
             harness._merge_worker = worker
         db_path = tmp_path / 'events.db'
         server = create_server(
             EscalationQueue(tmp_path / 'esc'),
             merge_queue=mq,
-            orch_config=OrchestratorConfig(project_root=tmp_path / 'repo'),
+            orch_config=orch_config,
             harness=harness,
             merge_inflight_registry=InFlightMergeRegistry(),
             event_store=EventStore(db_path, 'run-5622'),
         )
-        result = await asyncio.wait_for(
-            call_merge_request(
-                server, task_id='4888', branch='4888', worktree=str(tmp_path / 'wt'), wait_secs=0,
-            ),
-            timeout=5.0,
+        result = await call_merge_request(
+            server, task_id='4888', branch='4888', worktree=str(tmp_path / 'wt'), wait_secs=0,
         )
         conn = sqlite3.connect(str(db_path))
         try:

@@ -85,7 +85,7 @@ class _Scene:
     async def submit(self, req: MergeRequest, lane: MergeLane | None = None) -> None:
         await enqueue_merge_request(
             self.queue, req, self.store,
-            **({'pipeline_depth': lane.pipeline_depth} if lane is not None else {}),
+            pipeline_depth=lane.pipeline_depth if lane is not None else None,
         )
 
     def rows(self, event_type: str) -> list[tuple[str, dict[str, Any]]]:
