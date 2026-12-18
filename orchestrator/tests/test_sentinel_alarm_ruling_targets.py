@@ -22,12 +22,14 @@ from escalation.ruling_target import ruled_task_ids
 from escalation.server import create_server
 from fastmcp import Client
 
+from orchestrator.queued_work_claim import storm_escape_l1, storm_escape_sentinel
 from orchestrator.recovery_emission import (
     RECOVERY_VETO_STREAK_SENTINEL_PREFIX,
     LeaveReason,
     RecoverySite,
     emit_recovery_veto_streak_escalation,
 )
+from orchestrator.sentinel_l1 import file_sentinel_l1
 from orchestrator.zero_progress_requeue import (
     ZERO_PROGRESS_SENTINEL_PREFIX,
     emit_zero_progress_requeue_alert,
@@ -86,7 +88,16 @@ def _file_recovery_veto_streak(queue: EscalationQueue, task_id: str) -> str:
 
 RECOVERY_VETO_STREAK = _Filer('recovery_veto_streak', _file_recovery_veto_streak)
 
-FILERS = [ZERO_PROGRESS, RECOVERY_VETO_STREAK]
+
+
+def _file_storm_escape(queue: EscalationQueue, task_id: str) -> str:
+    file_sentinel_l1(queue, storm_escape_l1(task_id, 3))
+    return storm_escape_sentinel(task_id)
+
+
+STORM_ESCAPE = _Filer('storm_escape', _file_storm_escape)
+
+FILERS = [ZERO_PROGRESS, RECOVERY_VETO_STREAK, STORM_ESCAPE]
 
 
 @pytest.fixture(params=FILERS, ids=lambda f: f.name)
