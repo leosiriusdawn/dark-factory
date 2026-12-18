@@ -126,7 +126,7 @@ The publisher never imports `orchestrator`, `fused_memory`, `dashboard` or `esca
 for `shared.project_layout` (`tasks_db`, `runs_db`, `escalation_queue_dir`) and `shared.task_metadata` (`done_provenance`), plus, from
 §14, `shared.defects` (the ref rule, in the non-vendorable `defect_ref.py`) and `shared.mcp_session` (the filer only),
 plus `shared.run_events`, `shared.runs_read` and `shared.tasks_db_readonly` (the runs.db read model and the shared
-read-only opener, task 9895), and on `pydantic`, `pyyaml` and the standard library. It uses no helper that defaults to the factory's
+read-only opener, task 9895), and `shared.task_priorities` (`PriorityTier`, the filer's `fix_priority`, task 6642), and on `pydantic`, `pyyaml` and the standard library. It uses no helper that defaults to the factory's
 own checkout (`shared.project_layout.default_project_root` is banned in `client_feed` by a test).
 
 ## 4. Resolved design decisions
