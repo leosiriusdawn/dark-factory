@@ -554,7 +554,9 @@ class ShadowCoordinator:
         if candidate is None:
             return
         if not shape_admits(shape, candidate.role):
-            self._log_unadmitted(shape, candidate)
+            await self._emit_skip(
+                l0.task_id, shape, arm, ShadowSkipReason.ROLE_NOT_ADMITTED, role=candidate.role.value,
+            )
             return
         await self._open_block(_BlockSpec(
             task=dict(l0.task),
@@ -747,8 +749,9 @@ class ShadowCoordinator:
         """The arms of a phase *shape* block, in config.candidates order.
 
         An end-to-end name not in end_to_end_candidates is a ``shape_disabled``
-        skip, an unresolvable name an ``unknown_candidate`` skip, and a role
-        the shape does not admit is logged; none of them is an arm.
+        skip, an unresolvable name an ``unknown_candidate`` skip, and a name
+        whose role the shape does not admit a ``role_not_admitted`` skip; none
+        of them is an arm.
         """
         arms: list[EvalConfig] = []
         for name in self._config.candidates:
@@ -759,24 +762,12 @@ class ShadowCoordinator:
             if candidate is None:
                 continue
             if not shape_admits(shape, candidate.role):
-                self._log_unadmitted(shape, candidate)
+                await self._emit_skip(
+                    task_id, shape, name, ShadowSkipReason.ROLE_NOT_ADMITTED, role=candidate.role.value,
+                )
                 continue
             arms.append(candidate)
         return tuple(arms)
-
-    def _log_unadmitted(self, shape: ShadowShape, candidate: EvalConfig) -> None:
-        """A role mismatch is expected of the shared list, but not of a name listed for the shape itself."""
-        if shape is ShadowShape.END_TO_END and candidate.name in self._config.end_to_end_candidates:
-            logger.warning(
-                'shadow coordinator: %s is listed in end_to_end_candidates but is a %s candidate, '
-                'which no %s cell admits, so it opens none',
-                candidate.name, candidate.role.value, shape.value,
-            )
-            return
-        logger.debug(
-            'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
-            candidate.name, candidate.role.value, shape.value,
-        )
 
     async def _resolve(
         self,

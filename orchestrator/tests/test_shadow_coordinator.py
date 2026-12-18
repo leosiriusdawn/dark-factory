@@ -1137,6 +1137,12 @@ def _shape_candidate_pairs(cells: list[ShadowCell]) -> list[tuple[ShadowShape, s
     return [(cell.shape, cell.candidate) for cell in cells]
 
 
+def _skip_rows(rig: CoordinatorRig, *keys: str) -> list[tuple[str, ...]]:
+    return [
+        tuple(row['data'][key] for key in keys) for row in rig.events_of(EventType.shadow_cell_skipped)
+    ]
+
+
 @pytest.mark.asyncio
 async def test_plan_entry_opens_an_architect_cell_only_for_the_architect_role_candidate(
     tmp_path, costs,
@@ -1148,7 +1154,9 @@ async def test_plan_entry_opens_an_architect_cell_only_for_the_architect_role_ca
     [cell] = _cells(rig)
     assert opened == [cell.cell_id]
     assert _shape_candidate_pairs([cell]) == [(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)]
-    assert rig.events_of(EventType.shadow_cell_skipped) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'role') == [
+        ('architect', 'claude-sonnet-max', 'role_not_admitted', 'implementer'),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1163,7 +1171,9 @@ async def test_planning_done_opens_an_implementer_cell_only_for_the_implementer_
     [cell] = _cells(rig)
     assert opened == [cell.cell_id]
     assert _shape_candidate_pairs([cell]) == [(ShadowShape.IMPLEMENTER, 'claude-sonnet-max')]
-    assert rig.events_of(EventType.shadow_cell_skipped) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'role') == [
+        ('implementer', _ARCHITECT_CANDIDATE, 'role_not_admitted', 'architect'),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1202,10 +1212,10 @@ async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path
     await _plan_exit(rig, make_task('5390'))
     await rig.coordinator.join()
 
-    skipped = rig.events_of(EventType.shadow_cell_skipped)
-    assert sorted((row['data']['shape'], row['data']['candidate'], row['data']['reason'])
-                  for row in skipped) == [
+    assert sorted(_skip_rows(rig, 'shape', 'candidate', 'reason')) == [
+        ('architect', 'claude-sonnet-max', 'role_not_admitted'),
         ('architect', 'no-such-candidate', 'unknown_candidate'),
+        ('implementer', _ARCHITECT_CANDIDATE, 'role_not_admitted'),
         ('implementer', 'no-such-candidate', 'unknown_candidate'),
     ]
     assert sorted(_shape_candidate_pairs(_cells(rig))) == sorted([
@@ -1291,9 +1301,12 @@ async def test_implementer_and_architect_role_candidates_each_open_an_end_to_end
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('listed', [True, False], ids=['listed-for-end-to-end', 'shared-list-only'])
-async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_only_when_listed(
-    tmp_path, costs, caplog, listed: bool,
+@pytest.mark.parametrize(('listed', 'skip'), [
+    (True, ('end-to-end', 'judge-sonnet-high', 'role_not_admitted')),
+    (False, ('end-to-end', 'judge-sonnet-high', 'shape_disabled')),
+], ids=['listed-for-end-to-end', 'shared-list-only'])
+async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_its_skip_names_why(
+    tmp_path, costs, listed: bool, skip: tuple[str, str, str],
 ):
     judge = EvalConfig('judge-sonnet-high', 'claude', 'sonnet', 'high', role=RoleUnderTest.JUDGE)
     rig = _end_to_end_rig(
@@ -1301,20 +1314,11 @@ async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_
         configs={judge.name: judge},
     )
 
-    with caplog.at_level(logging.DEBUG, logger='orchestrator.shadow_eval'):
-        assert await _plan_entry(rig, make_task('5391')) == []
+    assert await _plan_entry(rig, make_task('5391')) == []
 
     assert _cells(rig) == []
     assert rig.runner.prepared == []
-    warnings = [
-        record.getMessage() for record in caplog.records
-        if record.name == 'orchestrator.shadow_eval' and record.levelno >= logging.WARNING
-    ]
-    if listed:
-        [warning] = warnings
-        assert judge.name in warning and 'end_to_end_candidates' in warning
-    else:
-        assert warnings == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason') == [skip]
 
 
 @pytest.mark.asyncio
