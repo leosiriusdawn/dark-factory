@@ -14414,7 +14414,10 @@ class Harness:
         files through
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``
         (task 10093), before the first ``acquire_next``, which
-        ``Scheduler.finish_startup`` gates. So does each pending or in-progress
+        ``Scheduler.finish_startup`` gates. A request that recorded the keys it
+        held at intake (``held_lock_keys``, a merge submitted for a task no
+        workflow held, task 10214) re-takes exactly those, whatever its task's
+        status. So does each pending or in-progress
         task whose ``merge_rejoin`` stamp a recovered request's fixable failure
         left (plans/one-merge-request-per-task-prd.md D19): the stamp, not a
         request, owns that hold until the task is dispatched.

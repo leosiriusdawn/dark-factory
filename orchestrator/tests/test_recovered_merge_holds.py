@@ -545,6 +545,7 @@ class _Restorable:
     task_id: str = _TID
     request_id: str = 'mr-recovered'
     task_files: list[str] | None = field(default_factory=lambda: list(_FILES))
+    held_lock_keys: tuple[str, ...] = ()
 
 
 async def _restored(scene: _Scene) -> tuple[RecoveredMergeHolds, _Restorable]:

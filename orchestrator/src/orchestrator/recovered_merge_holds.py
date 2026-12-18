@@ -131,7 +131,20 @@ class RestorableRequest(Protocol):
     @property
     def task_files(self) -> list[str] | None: ...
     @property
+    def held_lock_keys(self) -> tuple[str, ...]:
+        """The lock keys the request recorded as taken for its task at intake (task 10214); empty when none."""
+        ...
+    @property
     def result(self) -> _Outcome: ...
+
+
+@dataclass(frozen=True)
+class _Wanted:
+    """A recovered request, the keys its hold restores, and whether the request recorded them."""
+
+    request: RestorableRequest
+    keys: list[str]
+    recorded: bool
 
 
 class SubmittedRequest(Protocol):
@@ -360,7 +373,14 @@ class RecoveredMergeHolds:
         return keys or None
 
     async def restore(self, requests: Iterable[RestorableRequest]) -> None:
-        """Re-take each in-progress task's journalled files for its unfinished request.
+        """Re-take, for each unfinished request, the files its hold owns.
+
+        A request that recorded the keys it held at intake (``held_lock_keys``,
+        task 10214) restores exactly those, whatever its task's status: it was
+        submitted for a task no workflow held, so the status says nothing about
+        who holds the files. Any other request restores its journalled task
+        files' keys only for an in-progress task (task 10093), so only those
+        requests' statuses are read, and a failed read costs only them.
 
         Never raises: a failure restores less, so start-up goes on, and emits a
         ``recovered_merge_hold_incomplete`` naming its cause for each request it cost.
@@ -368,32 +388,39 @@ class RecoveredMergeHolds:
         wanted = self._wanted(requests)
         if not wanted:
             return
-        statuses, unread = await self._read_statuses([request.task_id for request, _keys in wanted])
-        if unread is not None:
-            for request, keys in wanted:
+        unrecorded = [w.request.task_id for w in wanted if not w.recorded]
+        statuses, unread = await self._read_statuses(unrecorded) if unrecorded else ({}, None)
+        restored = False
+        for w in wanted:
+            request = w.request
+            if not w.recorded and unread is not None:
                 self._report_shortfall(
                     request.task_id, request.request_id, HoldShortfall.STATUS_UNREAD,
-                    unheld=keys, error=unread,
+                    unheld=w.keys, error=unread,
                 )
-            return
-        restored = False
-        for request, keys in wanted:
-            if self._restorable(request, statuses.get(request.task_id)):
+                continue
+            restorable = (
+                self._unfinished(request) if w.recorded
+                else self._restorable(request, statuses.get(request.task_id))
+            )
+            if restorable:
                 restored |= self._take_contained(
-                    request.task_id, _RequestOwner(request.request_id), keys,
+                    request.task_id, _RequestOwner(request.request_id), w.keys,
                     LockRestoreReason.RECOVERED_MERGE,
                 )
         if restored:
             await self._flush_snapshot()
 
-    def _wanted(
-        self, requests: Iterable[RestorableRequest],
-    ) -> list[tuple[RestorableRequest, list[str]]]:
-        wanted: list[tuple[RestorableRequest, list[str]]] = []
+    def _wanted(self, requests: Iterable[RestorableRequest]) -> list[_Wanted]:
+        """Each unfinished request with its keys: the recorded ones verbatim, else its task files' keys."""
+        wanted: list[_Wanted] = []
         for request in requests:
-            keys = self._derive(request.task_id, request.request_id, request.task_files or [])
-            if keys is not None and not request.result.done():
-                wanted.append((request, keys))
+            recorded = list(request.held_lock_keys)
+            keys = recorded or self._derive(
+                request.task_id, request.request_id, request.task_files or [],
+            )
+            if keys and not request.result.done():
+                wanted.append(_Wanted(request, keys, recorded=bool(recorded)))
         return wanted
 
     async def _read_statuses(self, ids: list[str]) -> tuple[dict[str, str], str | None]:
@@ -415,17 +442,20 @@ class RecoveredMergeHolds:
         return statuses, None
 
     def _restorable(self, request: RestorableRequest, status: str | None) -> bool:
-        tid = request.task_id
+        """True for an in-progress task's unfinished request that recorded no keys."""
         if status != TaskStatus.IN_PROGRESS:
             logger.info(
                 'Task %s is %s, not in progress: recovered merge request %s '
-                'restores no hold', tid, status, request.request_id,
+                'restores no hold', request.task_id, status, request.request_id,
             )
             return False
+        return self._unfinished(request)
+
+    def _unfinished(self, request: RestorableRequest) -> bool:
         if request.result.done():
             logger.info(
                 'Recovered merge request %s finalized while statuses were read: '
-                'task %s restores no hold', request.request_id, tid,
+                'task %s restores no hold', request.request_id, request.task_id,
             )
             return False
         return True
