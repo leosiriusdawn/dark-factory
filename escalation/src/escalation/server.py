@@ -5108,6 +5108,20 @@ def create_server(
                 ),
             )
 
+        # The file hold of a task no workflow holds (task 10214): prepared here,
+        # taken by the lane only if this submission is really enqueued. The
+        # harness's prepare never raises; this guard keeps any injected
+        # callable from refusing the merge for its hold.
+        intake_hold: IntakeHold | None = None
+        if merge_hold is not None:
+            try:
+                intake_hold = await merge_hold(merge_req.task_id, queued)
+            except Exception:
+                logger.warning(
+                    'merge_request: preparing the file hold of task %s raised; '
+                    'submitting without one', merge_req.task_id, exc_info=True,
+                )
+
         # classifier_git_ops: the same harness GitOps handle is reused here so
         # the recency check (resolve_attach_action) can classify the tip relation
         # between req.snapshot_tip and the in-flight entry's snapshot_tip.  When
@@ -5120,17 +5134,6 @@ def create_server(
         # None today (no production path yet assigns
         # harness._terminal_retention — see task 3149), so this call keeps
         # behaving exactly as before until that ring is actually mounted.
-        # The file hold of a task no workflow holds (task 10214): prepared here,
-        # taken by the lane only if this submission is really enqueued.
-        intake_hold: IntakeHold | None = None
-        if merge_hold is not None:
-            try:
-                intake_hold = await merge_hold(merge_req.task_id, queued)
-            except Exception:
-                logger.warning(
-                    'merge_request: preparing the file hold of task %s raised; '
-                    'submitting without one', merge_req.task_id, exc_info=True,
-                )
         dispatch = await coalesce_or_enqueue_merge_request(
             merge_queue,
             merge_req,

@@ -22,14 +22,16 @@ hold once that outcome is routed.
 from __future__ import annotations
 
 import logging
-from collections.abc import Coroutine, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from shared.task_submit import looks_like_task_id
 
+from orchestrator.declared_files import declared_files
 from orchestrator.merge_lane import HeldElsewhere, MergeHold, MergeRequest, QueuedBranch
+from orchestrator.recovered_merge_owner import ScheduleCoro
 
 if TYPE_CHECKING:
     from orchestrator.lock_table import UncontestedAcquisition
@@ -69,23 +71,16 @@ class IntakeHolds(Protocol):
     def release(self, task_id: str, request_id: str, /) -> None: ...
 
 
-class ScheduleCoro(Protocol):
-    """Runs a coroutine in the background; ``Harness._schedule_coro_threadsafe`` is one."""
-
-    def __call__(self, coro: Coroutine[Any, Any, Any], *, label: str) -> None: ...
-
-
 class RequestOwner(Protocol):
     """Owns the outcome of a request no workflow awaits; ``recovered_merge_owner.py::RecoveredMergeOwner`` is one."""
 
     def adopt(self, requests: Iterable[MergeRequest], *, schedule: ScheduleCoro) -> None: ...
 
 
-def _declared_files(task: Mapping[str, Any]) -> list[str]:
-    """*task*'s ``metadata.files``: its string entries, empty when it declares none."""
-    metadata = task.get('metadata') or {}
-    files = metadata.get('files') if isinstance(metadata, Mapping) else None
-    return [f for f in files if isinstance(f, str)] if isinstance(files, list) else []
+def _task_declared_files(task: Mapping[str, Any]) -> list[str]:
+    """*task*'s declared ``metadata.files``; empty when its metadata is not a mapping."""
+    metadata = task.get('metadata')
+    return declared_files(metadata) if isinstance(metadata, Mapping) else []
 
 
 @dataclass(frozen=True)
@@ -105,7 +100,9 @@ class PreparedMergeHold:
         None when the task was dispatched, or its hold passed to a rejoin stamp,
         since it was prepared: that owner keeps the task, and no hold is taken.
         Otherwise the owner adopts *req* whether or not a key was free, once
-        per enqueue.
+        per enqueue. A raise after the take gives the hold back before it
+        propagates, so a request the lane journals without keys never strands
+        a hold no owner ends.
         """
         tid = self.task_id
         if not self.holds.may_take_for_merge(tid):
@@ -115,19 +112,36 @@ class PreparedMergeHold:
             )
             return None
         acquisition = self.holds.take_for_merge(req, list(self.keys))
-        self.owner.adopt([req], schedule=self.schedule)
-        self.schedule(self._flush(), label=f'merge-hold-snapshot-{tid}')
-        return MergeHold(
-            held=tuple(sorted(self.tasks.held_lock_keys(tid))),
-            held_by_others=tuple(
-                HeldElsewhere(key=blocker.module, holder=blocker.owner, kind=blocker.kind.value)
-                for blocker in acquisition.contested
-            ),
-        )
+        try:
+            self.owner.adopt([req], schedule=self.schedule)
+            receipt = MergeHold(
+                held=tuple(sorted(self.tasks.held_lock_keys(tid))),
+                held_by_others=tuple(
+                    HeldElsewhere(key=blocker.module, holder=blocker.owner, kind=blocker.kind.value)
+                    for blocker in acquisition.contested
+                ),
+            )
+        except BaseException:
+            self.holds.release(tid, req.request_id)
+            raise
+        self._schedule_flush()
+        return receipt
 
     def abandon(self, req: MergeRequest) -> None:
         """Give back what :meth:`take` took for *req*, whose put failed."""
         self.holds.release(self.task_id, req.request_id)
+
+    def _schedule_flush(self) -> None:
+        """Persist the scheduler snapshot in the background; a refused schedule only loses that write."""
+        flush = self._flush()
+        try:
+            self.schedule(flush, label=f'merge-hold-snapshot-{self.task_id}')
+        except Exception:
+            flush.close()
+            logger.warning(
+                'Scheduling the snapshot flush after task %s took its merge hold raised',
+                self.task_id, exc_info=True,
+            )
 
     async def _flush(self) -> None:
         try:
@@ -150,7 +164,23 @@ class MergeHoldIntake:
     schedule: ScheduleCoro
 
     async def prepare(self, task_id: str, branch: QueuedBranch) -> PreparedMergeHold | None:
-        """The hold *branch*'s merge would take for task *task_id*; None when it takes none."""
+        """The hold *branch*'s merge would take for task *task_id*; None when it takes none.
+
+        Never raises: a merge is never refused for its hold, so an error while
+        deriving the keys is logged and the merge goes without one. This is the
+        one containment both doors (``merge_request`` and the stranded reaper)
+        rely on.
+        """
+        try:
+            return await self._prepare(task_id, branch)
+        except Exception:
+            logger.warning(
+                'Merge of %s: preparing task %s\'s file hold raised; submitting without one',
+                branch.full_name, task_id, exc_info=True,
+            )
+            return None
+
+    async def _prepare(self, task_id: str, branch: QueuedBranch) -> PreparedMergeHold | None:
         if not looks_like_task_id(task_id):
             logger.debug('Merge of %s: %r is not a task id, no file hold', branch.full_name, task_id)
             return None
@@ -160,7 +190,7 @@ class MergeHoldIntake:
             logger.info('Merge of %s: task %s does not exist, no file hold', branch.full_name, tid)
             return None
         if isinstance(read, TaskFound):
-            declared = _declared_files(read.task)
+            declared = _task_declared_files(read.task)
         else:
             logger.warning(
                 'Merge of %s: task %s could not be read (%s); holding its changed files only',
