@@ -27,7 +27,7 @@ import pytest
 from _eval_refusal import answered, refused_agent_result
 from _orch_helpers import build_usage_gate
 from shared.account_reserve import WorkKind, resolve_work_class
-from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, AgentResult
+from shared.cli_result import AgentResult, CliSubtype
 from shared.config_models import AccountConfig
 from shared.cost_store import CapReason
 from shared.usage_gate import UsageGate
@@ -225,7 +225,7 @@ def _make_verdict_writing_invoke(
     return _invoke
 
 
-def _ceiling_killed_then_pass_invoke(kills: int, subtype: str = BUDGET_EXHAUSTED_SUBTYPE):
+def _ceiling_killed_then_pass_invoke(kills: int, subtype: str = CliSubtype.ERROR_MAX_BUDGET_USD):
     """An ``invoke_agent`` side effect whose first *kills* attempts a ceiling ends verdict-less, then a PASS."""
     calls = {'n': 0}
     with_verdict = _make_verdict_writing_invoke(verdict='PASS')
@@ -655,8 +655,8 @@ class TestRunPanel:
         assert result.run_key.reviewer_budgets_usd == (12.0,)
 
     @pytest.mark.parametrize(('kills', 'subtype', 'verdict', 'ceilings'), [
-        pytest.param(2, BUDGET_EXHAUSTED_SUBTYPE, 'ERROR', [CapReason.BUDGET, CapReason.BUDGET], id='budget-every-attempt'),
-        pytest.param(1, BUDGET_EXHAUSTED_SUBTYPE, 'PASS', [CapReason.BUDGET], id='budget-then-pass'),
+        pytest.param(2, CliSubtype.ERROR_MAX_BUDGET_USD, 'ERROR', [CapReason.BUDGET, CapReason.BUDGET], id='budget-every-attempt'),
+        pytest.param(1, CliSubtype.ERROR_MAX_BUDGET_USD, 'PASS', [CapReason.BUDGET], id='budget-then-pass'),
         pytest.param(2, 'error_max_turns', 'ERROR', [CapReason.TURNS, CapReason.TURNS], id='turns-every-attempt'),
     ])
     @pytest.mark.asyncio
@@ -876,7 +876,7 @@ class TestRunnerIsolation:
 
     @pytest.mark.asyncio
     async def test_strict_mcp_config_reaches_the_built_argv(self, source: _Source) -> None:
-        from shared.cli_invoke import build_claude_argv
+        from shared.claude_argv import build_claude_argv
 
         with patch('orchestrator.evals.reviewer_trial.runner.invoke_agent', new_callable=AsyncMock) as mock_invoke:
             mock_invoke.side_effect = _make_verdict_writing_invoke(verdict='PASS')

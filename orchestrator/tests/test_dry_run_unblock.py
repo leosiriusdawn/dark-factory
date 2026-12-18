@@ -27,13 +27,9 @@ from _orch_helpers import (
 )
 from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
-    SubprocessResult,
-    classify_agent_failure,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
 from shared.process_cost import ProcessCostBasis

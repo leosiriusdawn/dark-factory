@@ -62,9 +62,9 @@ from _workflow_helpers import (
     start_session,
 )
 from shared.account_reserve import resolve_work_class
-from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.project_id import project_id_for_root
+from shared.transcript import transcript_exists
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
