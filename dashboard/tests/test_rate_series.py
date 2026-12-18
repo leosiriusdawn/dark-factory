@@ -1369,7 +1369,37 @@ def _no_headline(wire):
     del wire['headline']
 
 
+def _setter(*path, value):
+    """A mutation that sets the wire field at *path* to *value*."""
+    def mutate(wire):
+        target = wire
+        for step in path[:-1]:
+            target = target[step]
+        target[path[-1]] = value
+    return mutate
+
+
+# Mistyped scalars a later rule compares or hashes: each must degrade to a
+# SCHEMA contract error, never escape as a bare TypeError.
+_MISTYPED = [
+    (('bins', 'edges', 0, 'covered_fraction'), 'x', 'string-covered-fraction'),
+    (('bins', 'edges', 0, 'covered_seconds'), float('nan'), 'nan-covered-seconds'),
+    (('bins', 'edges', 0, 'partial'), 'yes', 'string-partial'),
+    (('bins', 'edges', 0, 'insufficient_exposure'), 0, 'int-insufficient-exposure'),
+    (('span', 'kind'), ['window'], 'list-span-kind'),
+    (('smooth', 'series', 0, 'holes', 0, 'reason'), ['no_producer'], 'list-hole-reason'),
+    (('bins', 'series', 0, 'holes', 0, 'reason'), ['no_producer'], 'list-bin-hole-reason'),
+    (('headline', 'primary_keys'), [['operator']], 'nested-primary-key'),
+    (('headline', 'now_basis'), ['exact_now'], 'list-now-basis'),
+    (('headline', 'coverage_state'), ['full'], 'list-coverage-state'),
+    (('headline', 'by_key', 'operator', 'state'), ['fresh'], 'list-key-state'),
+    (('smooth', 'series', 0, 'key'), ['operator'], 'list-series-key'),
+]
+
+
 _MUTATIONS = [
+    *(pytest.param(_setter(*path, value=value), RateSeriesInvariant.SCHEMA, id=case)
+      for path, value, case in _MISTYPED),
     pytest.param(_schema_two, RateSeriesInvariant.SCHEMA, id='schema-version-2'),
     pytest.param(_no_headline, RateSeriesInvariant.SCHEMA, id='missing-headline'),
     pytest.param(_shorter_values, RateSeriesInvariant.ARRAY_LENGTH, id='values-one-short'),

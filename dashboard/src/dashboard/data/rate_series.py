@@ -1416,6 +1416,22 @@ def _instant(path: str, value: object) -> datetime:
     return parsed
 
 
+def _number(path: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} must be a finite number, got {value!r}')
+    return float(value)
+
+
+def _flag(path: str, value: object) -> None:
+    if not isinstance(value, bool):
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} must be a bool, got {value!r}')
+
+
+def _text(path: str, value: object) -> None:
+    if not isinstance(value, str):
+        _fail(RateSeriesInvariant.SCHEMA, f'{path} must be a string, got {value!r}')
+
+
 @dataclass(frozen=True)
 class _ParsedWire:
     """The parts of a payload several rules read, parsed once after the schema check."""
@@ -1431,13 +1447,14 @@ class _ParsedWire:
 
 
 def _check_schema(payload: object) -> _ParsedWire:
+    """The key sets, plus the type of every scalar a later rule compares or hashes."""
     top = _mapping('', payload, '')
     if top['schema_version'] != SCHEMA_VERSION:
         _fail(RateSeriesInvariant.SCHEMA,
               f'schema_version must be {SCHEMA_VERSION}, got {top["schema_version"]!r}')
-    if not isinstance(top['signed'], bool):
-        _fail(RateSeriesInvariant.SCHEMA, f'signed must be a bool, got {top["signed"]!r}')
+    _flag('signed', top['signed'])
     span = _mapping('span', top['span'], 'span')
+    _text('span.kind', span['kind'])
     for index, tick in enumerate(_array('ticks', top['ticks'])):
         _instant(f'ticks[{index}].at', _mapping(f'ticks[{index}]', tick, 'tick')['at'])
     smooth = _mapping('smooth', top['smooth'], 'smooth')
@@ -1452,20 +1469,32 @@ def _check_schema(payload: object) -> _ParsedWire:
     )
     for group, lines in (('smooth', smooth_lines), ('bins', bin_lines)):
         for i, line in enumerate(lines):
+            _text(f'{group}.series[{i}].key', line['key'])
             for j, hole in enumerate(_array(f'{group}.series[{i}].holes', line['holes'])):
                 path = f'{group}.series[{i}].holes[{j}]'
                 _mapping(path, hole, 'hole')
                 _instant(f'{path}.start', hole['start'])
                 _instant(f'{path}.end', hole['end'])
+                _text(f'{path}.reason', hole['reason'])
     edges = tuple(
         _mapping(f'bins.edges[{i}]', edge, 'edge') for i, edge in enumerate(_array('bins.edges', bins['edges']))
     )
+    for i, edge in enumerate(edges):
+        for field in ('covered_seconds', 'covered_fraction'):
+            _number(f'bins.edges[{i}].{field}', edge[field])
+        for field in ('partial', 'insufficient_exposure'):
+            _flag(f'bins.edges[{i}].{field}', edge[field])
     headline = _mapping('headline', top['headline'], 'headline')
+    for field in ('now_basis', 'coverage_state'):
+        _text(f'headline.{field}', headline[field])
+    for i, key in enumerate(_array('headline.primary_keys', headline['primary_keys'])):
+        _text(f'headline.primary_keys[{i}]', key)
     by_key = headline['by_key']
     if not isinstance(by_key, Mapping):
         _fail(RateSeriesInvariant.SCHEMA, f'headline.by_key must be an object, got {by_key!r}')
     for key, entry in by_key.items():
         _mapping(f'headline.by_key[{key!r}]', entry, 'key_headline')
+        _text(f'headline.by_key[{key!r}].state', entry['state'])
     _instant('headline.now_as_of', headline['now_as_of'])
     for index, mark in enumerate(_array('marks', top['marks'])):
         _instant(f'marks[{index}].at', _mapping(f'marks[{index}]', mark, 'mark')['at'])
@@ -1619,11 +1648,7 @@ def _figures(wire: _ParsedWire) -> Iterable[tuple[str, object]]:
 def _check_sign(wire: _ParsedWire) -> None:
     signed = wire.payload['signed']
     for path, value in _figures(wire):
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            _fail(RateSeriesInvariant.SCHEMA, f'{path} must be a finite number or null, got {value!r}')
-        if value < 0 and not signed:
+        if value is not None and _number(path, value) < 0 and not signed:
             _fail(RateSeriesInvariant.SIGN, f'{path}={value!r} is negative on an unsigned series')
 
 
