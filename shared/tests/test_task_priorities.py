@@ -37,7 +37,7 @@ class TestPriorityTier:
 
 class TestPriorityTiers:
     def test_is_the_enum_values_in_order(self) -> None:
-        assert PRIORITY_TIERS == tuple(tier.value for tier in PriorityTier)
+        assert tuple(tier.value for tier in PriorityTier) == PRIORITY_TIERS
 
     def test_elements_are_plain_str_not_enum_members(self) -> None:
         # Plain strings keep reprs in error messages and logs unchanged.
