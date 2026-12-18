@@ -2404,6 +2404,16 @@ class Harness:
         return self._shadow_coordinator
 
     @property
+    def _merge_pipeline_depth(self) -> Callable[[], int] | None:
+        """The merge worker's pipeline-depth accessor the harness's own enqueues
+        (startup recovery, the stranded reaper) hand to merge_queued (task 5622).
+
+        None without a worker. Recovery (startup step 1c0a) runs after the
+        'merge-worker' service starts at step 1b, so it gets the live worker.
+        """
+        return self._merge_worker.pipeline_depth if self._merge_worker is not None else None
+
+    @property
     def _filing_claimant_run_id(self) -> str | None:
         """This harness process's identity, stamped on every ``Escalation`` it files.
 
@@ -6386,6 +6396,7 @@ class Harness:
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,
             hold=hold,
+            pipeline_depth=self._merge_pipeline_depth,
         )
 
         # Record the action (PRD §2.1): file a stranded_blocked escalation and
@@ -14443,6 +14454,7 @@ class Harness:
             enqueue_merge_request=enqueue_merge_request,
             select_recovery_winner=select_recovery_winner,
             landed_lookup=MergeProvenance.lookup,
+            pipeline_depth=self._merge_pipeline_depth,
         )
         requests = report.get('requests', [])
         owner.adopt(requests, schedule=self._schedule_coro_threadsafe)

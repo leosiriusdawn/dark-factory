@@ -329,6 +329,7 @@ async def submit_verified_green_merge_request(
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
     update_task: Callable[[str, dict[str, Any]], Awaitable[Any]],
     hold: IntakeHold | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeRequest:
     """Submit *branch* at *tip_sha* to the merge queue and stamp a dedup marker.
 
@@ -347,6 +348,9 @@ async def submit_verified_green_merge_request(
     *hold*, when given, is the file hold the lane takes at the enqueue for a
     task no workflow holds (task 10214, ``merge_hold_intake.py``); the
     architect-desync exit passes none, since its workflow holds the files.
+
+    *pipeline_depth*, when given, is the merge worker's pipeline-depth
+    accessor, recorded on merge_queued as ``queue_depth`` (task 5622).
 
     Returns the submitted ``MergeRequest`` (callers read ``.request_id``).
     """
@@ -369,7 +373,9 @@ async def submit_verified_green_merge_request(
         route=route,
     )
     req.result.add_done_callback(done_callback)
-    await enqueue_merge_request(merge_queue, req, event_store, hold=hold)
+    await enqueue_merge_request(
+        merge_queue, req, event_store, hold=hold, pipeline_depth=pipeline_depth,
+    )
 
     try:
         await update_task(

@@ -839,6 +839,7 @@ async def recover_pending_merges(
     enqueue_merge_request: Callable[..., Awaitable[object]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
     landed_lookup: Callable[[str], LandedRow | None] | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Re-enqueue surviving merge requests from the durable journal.
 
@@ -891,6 +892,8 @@ async def recover_pending_merges(
     *enqueue_merge_request* and *select_recovery_winner* are the lane's
     functions of those names (``merge_lane/intake.py`` and
     ``merge_lane/tip_relation.py``), injected by the caller.
+    *pipeline_depth*, the merge worker's depth accessor, is forwarded to every
+    enqueue for merge_queued's ``queue_depth`` (task 5622).
 
     Errors on individual records / branch groups are logged and skipped
     (fail-open) so one bad entry never aborts the whole recovery pass.
@@ -992,6 +995,7 @@ async def recover_pending_merges(
                 req = reconstruct_merge_request(record, config, branch=qb)
                 await enqueue_merge_request(
                     queue, req, event_store, retention=retention,
+                    pipeline_depth=pipeline_depth,
                 )
                 recovered_requests.append(req)
                 recovered += 1
@@ -1046,7 +1050,7 @@ async def recover_pending_merges(
                 try:
                     await enqueue_merge_request(
                         queue, winner_req, event_store, retention=retention,
-                        registry=registry,
+                        registry=registry, pipeline_depth=pipeline_depth,
                     )
                 except BaseException:
                     # Slot-leak guard: release the freshly-claimed slot if the
