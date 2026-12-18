@@ -907,10 +907,12 @@ are asked the same question, so a family's bias toward its own kind shows as a g
 
     Codex CLI: codex-cli 0.177.4 is installed on this host (`codex --version`, 2026-12-18), which
     meets OpenAI's 0.177.1 minimum for `gpt-6.3-astra` on a ChatGPT sign-in.
-    `codex exec -m gpt-6.3-astra` was NOT measured. From a dispatched agent session codex exits 1
-    at init ("failed to initialize in-process app-server client: Permission denied (os error
-    13)"), because the agent sandbox denies writes to `~/.codex`. Serving must be measured in an
-    unsandboxed session before the arm is enabled; the Codex arms wait for task 14423.
+    A dispatched agent session cannot measure serving: there codex exits 1 at init ("failed to
+    initialize in-process app-server client: Permission denied (os error 13)"), because the agent
+    sandbox denies writes to `~/.codex`. Measured instead in an unsandboxed interactive session on
+    this host, 2026-12-18 18:46Z (task 14579): `codex exec --skip-git-repo-check -m gpt-6.3-astra
+    'Reply with the single word: ok'` exited 0 and answered `ok` (10,218 tokens). So codex-cli
+    0.177.4 serves `gpt-6.3-astra` on the ChatGPT sign-in. The Codex arms still wait for task 14423.
 
     The first campaign started 2026-12-18 with shadow_eval enabled in dark-factory and reify, on
     five arms: `implementer-opus-xhigh-control`, `implementer-fable52-high`,
@@ -1035,7 +1037,7 @@ are asked the same question, so a family's bias toward its own kind shows as a g
   sampled — a **GLM Coding Plan** key for the GLM arms (paired with the coding endpoint, not the
   general one), `MINIMAX_API_KEY`, and a Codex CLI that serves the Codex arms (codex-cli 0.170.0
   is measured to serve `gpt-6.2-sol`; `gpt-6.3-astra` needs 0.177.1 or later on a ChatGPT
-  sign-in, and 0.177.4 is installed but its serving is not yet measured — decision 12), … DeepSeek is
+  sign-in, and 0.177.4 is measured to serve it, 2026-12-18 — decision 12), … DeepSeek is
   pay-as-you-go only and the orchestrator's `.env` has no `DEEPSEEK_API_KEY`, so before the
   DeepSeek arm can open a cell, gate 5393 must have Leo create a DeepSeek API account, top it
   up, and put `DEEPSEEK_API_KEY` in the orchestrator's environment; until then the arm skips as
