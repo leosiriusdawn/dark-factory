@@ -12,7 +12,8 @@ I/O, and :func:`build_rate_series` always returns a :class:`RateSeries`. Only
 
 Four sections, each depending only on those above it:
 
-1. UTC time grid and window ladder: steps, alignment, ``RATE_WINDOW_SPEC``.
+1. UTC time grid and window ladder: steps, alignment, ``RATE_WINDOW_SPEC``,
+   which live in :mod:`dashboard.data.rate_window` and are re-exported here.
 2. Input tracks: every source kind normalised into one per-key track.
 3. Arithmetic over tracks: smooth values, bins, holes, headline, ratios.
 4. Wire, validator and ``Datum`` adapter.
@@ -31,7 +32,46 @@ from itertools import accumulate, groupby, pairwise
 from types import MappingProxyType
 from typing import Any, NoReturn, TypeVar
 
-from dashboard.data.datum import DatumContractError, DatumInvariant, DatumState
+from dashboard.data.datum import (
+    Datum,
+    DatumContractError,
+    DatumInvariant,
+    DatumState,
+    unknown_datum,
+)
+from dashboard.data.rate_window import (
+    DEFAULT_FIXED_ORIGIN,
+    HOUR_STEP,
+    MAX_ALL_DAYS,
+    MAX_BINS,
+    MAX_SMOOTH_POINTS,
+    MAX_TICKS,
+    MICROSECONDS_PER_SECOND,
+    MIN_PARTIAL_COVERAGE_FRACTION,
+    MONDAY_1970_EPOCH,
+    RATE_WINDOW_SPEC,
+    BinEdge,
+    CalendarStep,
+    CalendarUnit,
+    FixedStep,
+    RateGrid,
+    RateSpan,
+    RateTick,
+    RateWindowSpec,
+    SpanKind,
+    TickLabel,
+    TimeStep,
+    align_ceil,
+    align_floor,
+    build_grid,
+    fixed_spec,
+    iso_utc,
+    micros,
+    parse_enum,
+    require_aware,
+    resolve_all_spec,
+    resolve_span,
+)
 
 __all__ = [
     'DEFAULT_BURNDOWN_CADENCE',
@@ -75,531 +115,21 @@ __all__ = [
     'align_ceil',
     'align_floor',
     'build_rate_series',
+    'rate_series_datum',
     'validate_rate_series',
 ]
 
 
-# --- Section 1: UTC time grid and window ladder (§5 C1 ladder table) ---------
-
-MONDAY_1970_EPOCH = datetime(1970, 1, 5, tzinfo=UTC)
-"""Origin for weekly steps, so a 7d boundary falls on a Monday at 00:00Z."""
-
-DEFAULT_FIXED_ORIGIN = datetime(1970, 1, 1, tzinfo=UTC)
-"""Origin for every other fixed step: hour, day and 3d boundaries."""
-
-MAX_ALL_DAYS = 3650
-"""``window=all`` never reaches further back than this many days (§5 C1 item 1)."""
-
-MIN_PARTIAL_COVERAGE_FRACTION = 0.10
-"""Below this exposure a partial bin carries no value (D6)."""
-
-_ONE_MICROSECOND = timedelta(microseconds=1)
-_MICROSECONDS_PER_SECOND = 1_000_000
-
-
-_E = TypeVar('_E', bound=enum.StrEnum)
 _I = TypeVar('_I')
 
 
-def _parse_enum(enum_type: type[_E], field: str, value: object) -> _E:
-    """*value* as a member of *enum_type*; it may be a member or the PRD's plain string."""
-    try:
-        return enum_type(value)
-    except ValueError:
-        raise ValueError(
-            f'{field} must be one of {[member.value for member in enum_type]}, '
-            f'got {field}={value!r}',
-        ) from None
-
-
-class CalendarUnit(enum.StrEnum):
-    MONTH = 'month'
-    QUARTER = 'quarter'
-    YEAR = 'year'
-
-
-_MONTHS_PER_UNIT = {CalendarUnit.MONTH: 1, CalendarUnit.QUARTER: 3, CalendarUnit.YEAR: 12}
-
-# A calendar month's nominal length, used only to ORDER steps of different
-# kinds (is a 1-month tick at least a 7-day bin?), never to place a boundary.
-_NOMINAL_MONTH_SECONDS = 365.2425 * 86400 / 12
-
-
-def _require_aware(field: str, value: datetime) -> datetime:
-    """*value* converted to UTC, or ValueError naming *field* when it is naive."""
-    if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise ValueError(
-            f'{field} must be a tz-aware instant, got {field}={value!r}',
-        )
-    return value.astimezone(UTC)
-
-
-def _iso(t: datetime | None) -> str | None:
-    """An instant's wire spelling: ISO-8601 normalised to +00:00."""
-    return None if t is None else t.astimezone(UTC).isoformat()
-
-
-@dataclass(frozen=True)
-class FixedStep:
-    """A fixed-length step whose boundaries are ``origin + n * minutes``."""
-
-    minutes: int = 60
-    origin: datetime = DEFAULT_FIXED_ORIGIN
-
-    def __post_init__(self) -> None:
-        if isinstance(self.minutes, bool) or not isinstance(self.minutes, int) or self.minutes <= 0:
-            raise ValueError(f'FixedStep minutes must be a positive int, got minutes={self.minutes!r}')
-        if not isinstance(self.origin, datetime) or self.origin.utcoffset() != timedelta(0):
-            raise ValueError(
-                f'FixedStep origin must be tz-aware with a zero UTC offset, '
-                f'got origin={self.origin!r}',
-            )
-
-    @property
-    def length(self) -> timedelta:
-        return timedelta(minutes=self.minutes)
-
-
-@dataclass(frozen=True)
-class CalendarStep:
-    """A step of whole calendar months, aligned to day 1 at 00:00Z.
-
-    Boundaries fall where ``(year * 12 + month - 1) % months == 0``: a quarter
-    on Jan/Apr/Jul/Oct, two months on odd months, six on Jan/Jul.
-    """
-
-    unit: CalendarUnit
-    count: int = 1
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, 'unit', _parse_enum(CalendarUnit, 'unit', self.unit))
-        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
-            raise ValueError(f'CalendarStep count must be an int >= 1, got count={self.count!r}')
-
-    @property
-    def months(self) -> int:
-        return _MONTHS_PER_UNIT[self.unit] * self.count
-
-
-TimeStep = FixedStep | CalendarStep
-
-
-def _nominal_seconds(step: TimeStep) -> float:
-    """A step's length for ordering steps against each other (see ``_NOMINAL_MONTH_SECONDS``)."""
-    if isinstance(step, FixedStep):
-        return step.minutes * 60.0
-    return step.months * _NOMINAL_MONTH_SECONDS
-
-
-def _month_index(t: datetime) -> int:
-    return t.year * 12 + t.month - 1
-
-
-def _from_month_index(index: int) -> datetime:
-    return datetime(index // 12, index % 12 + 1, 1, tzinfo=UTC)
-
-
-def align_floor(t: datetime, step: TimeStep) -> datetime:
-    """The latest *step* boundary at or before *t*, in UTC.
-
-    Floors (never truncates), so an instant before the step's origin aligns
-    downward too. Raises ValueError naming ``t`` when *t* is naive.
-    """
-    t = _require_aware('t', t)
-    if isinstance(step, FixedStep):
-        return step.origin + ((t - step.origin) // step.length) * step.length
-    index = _month_index(t)
-    return _from_month_index(index - index % step.months)
-
-
-def _next_boundary(boundary: datetime, step: TimeStep) -> datetime:
-    """The boundary after *boundary*, which must itself be aligned to *step*."""
-    if isinstance(step, FixedStep):
-        return boundary + step.length
-    return _from_month_index(_month_index(boundary) + step.months)
-
-
-def align_ceil(t: datetime, step: TimeStep) -> datetime:
-    """The earliest *step* boundary at or after *t*, in UTC (see :func:`align_floor`)."""
-    floor = align_floor(t, step)
-    return floor if floor == t else _next_boundary(floor, step)
-
-
-def _boundaries(start: datetime, end: datetime, step: TimeStep) -> list[datetime]:
-    """Every *step* boundary in ``[start, end]``, ascending."""
-    found: list[datetime] = []
-    boundary = align_ceil(start, step)
-    while boundary <= end:
-        found.append(boundary)
-        boundary = _next_boundary(boundary, step)
-    return found
-
-
-def _boundary_count(start: datetime, end: datetime, step: TimeStep) -> int:
-    """``len(_boundaries(start, end, step))``, computed without generating them."""
-    first = align_ceil(start, step)
-    if first > end:
-        return 0
-    if isinstance(step, FixedStep):
-        return (end - first) // step.length + 1
-    return (_month_index(align_floor(end, step)) - _month_index(first)) // step.months + 1
-
-
-MAX_SMOOTH_POINTS = 525
-MAX_BINS = 125
-MAX_TICKS = 13
+# --- Section 2: inputs normalised into per-key tracks ------------------------
 
 
 class SourceKind(enum.StrEnum):
     WEIGHTED_INSTANTS = 'weighted_instants'
     HOURLY_COUNTS = 'hourly_counts'
     CUMULATIVE_SAMPLES = 'cumulative_samples'
-
-
-class TickLabel(enum.StrEnum):
-    """How a tick's instant is rendered; each value spells its format."""
-
-    MINUTE = 'HH:MM'
-    HOUR = 'HH:00'  # 'MM-DD' on a 00:00Z tick
-    WEEKDAY = 'Wkd D'
-    DAY = 'MM-DD'
-    MONTH = 'YYYY-MM'
-    YEAR = 'YYYY'
-
-
-# English and fixed, never locale strftime('%a'), so labels are host-independent.
-_WEEKDAY_NAMES = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
-
-
-def _render_tick_label(at: datetime, label: TickLabel) -> str:
-    if label is TickLabel.MINUTE:
-        return f'{at.hour:02d}:{at.minute:02d}'
-    if label is TickLabel.HOUR:
-        midnight = at.hour == 0 and at.minute == 0
-        return f'{at.month:02d}-{at.day:02d}' if midnight else f'{at.hour:02d}:00'
-    if label is TickLabel.WEEKDAY:
-        return f'{_WEEKDAY_NAMES[at.weekday()]} {at.day}'
-    if label is TickLabel.DAY:
-        return f'{at.month:02d}-{at.day:02d}'
-    if label is TickLabel.MONTH:
-        return f'{at.year:04d}-{at.month:02d}'
-    return f'{at.year:04d}'
-
-
-@dataclass(frozen=True)
-class RateTick:
-    at: datetime
-    label: str
-
-    def to_wire(self) -> dict[str, object]:
-        return {'at': _iso(self.at), 'label': self.label}
-
-
-def _require(condition: bool, field: str, value: object, rule: str) -> None:
-    """Raise ValueError naming *field*, its *value* and the *rule* it breaks."""
-    if not condition:
-        raise ValueError(f'RateWindowSpec {field}={value!r} breaks the rule: {rule}')
-
-
-@dataclass(frozen=True)
-class RateWindowSpec:
-    """One rung of the ladder: how a window is stepped, smoothed, binned and ticked.
-
-    ``window`` is None only for a resolved ``all`` spec, which is built per
-    call from the observed span and so checks only the step invariants (a
-    1-hour-old store cannot hold four trailing windows; a calendar-month bin
-    is no multiple of a 7d step). The hard bounds are re-checked on every
-    generated series regardless.
-    """
-
-    window_key: str
-    window: timedelta | None
-    smooth_step: FixedStep
-    trailing_minutes: int
-    bin_step: TimeStep
-    tick_step: TimeStep
-    tick_label: TickLabel
-
-    def __post_init__(self) -> None:
-        step = self.smooth_step.minutes
-        trailing = self.trailing_minutes
-        _require(trailing % step == 0, 'trailing_minutes', trailing,
-                 f'a multiple of the {step}m smooth step')
-        _require(trailing >= 4 * step, 'trailing_minutes', trailing,
-                 f'at least 4 smooth steps ({4 * step}m)')
-        if isinstance(self.bin_step, FixedStep):
-            _require(self.bin_step.minutes % step == 0, 'bin_step', self.bin_step,
-                     f'a multiple of the {step}m smooth step')
-        if self.window is None:
-            return
-        bin_seconds = _nominal_seconds(self.bin_step)
-        tick_seconds = _nominal_seconds(self.tick_step)
-        window_seconds = self.window.total_seconds()
-        _require(tick_seconds >= bin_seconds, 'tick_step', self.tick_step,
-                 'at least the bin step')
-        if isinstance(self.tick_step, FixedStep) and isinstance(self.bin_step, FixedStep):
-            _require(self.tick_step.minutes % self.bin_step.minutes == 0, 'tick_step',
-                     self.tick_step, 'a multiple of the bin step')
-        _require(self.window >= timedelta(minutes=4 * trailing), 'window', self.window,
-                 f'at least 4 trailing windows ({4 * trailing}m)')
-        _require(window_seconds // tick_seconds + 1 <= MAX_TICKS, 'tick_step', self.tick_step,
-                 f'at most {MAX_TICKS} ticks per window')
-        _require(window_seconds // (step * 60) + 1 <= MAX_SMOOTH_POINTS, 'smooth_step',
-                 self.smooth_step, f'at most {MAX_SMOOTH_POINTS} smooth points per window')
-        _require(window_seconds // bin_seconds + 2 <= MAX_BINS, 'bin_step', self.bin_step,
-                 f'at most {MAX_BINS} bins per window')
-
-
-_QUARTER_HOUR = FixedStep(15)
-_HOUR = FixedStep(60)
-_SIX_HOURS = FixedStep(360)
-_DAY = FixedStep(1440)
-_THREE_DAYS = FixedStep(3 * 1440)
-_WEEK = FixedStep(7 * 1440, origin=MONDAY_1970_EPOCH)
-_MONTH = CalendarStep(unit=CalendarUnit.MONTH)
-
-RATE_WINDOW_SPEC: Mapping[str, RateWindowSpec] = MappingProxyType({
-    spec.window_key: spec
-    for spec in (
-        RateWindowSpec('24h', timedelta(hours=24), _QUARTER_HOUR, 360, _HOUR, FixedStep(180),
-                       TickLabel.HOUR),
-        RateWindowSpec('7d', timedelta(days=7), _HOUR, 1440, _SIX_HOURS, _DAY, TickLabel.WEEKDAY),
-        RateWindowSpec('28d', timedelta(days=28), _SIX_HOURS, 10080, _DAY, _THREE_DAYS,
-                       TickLabel.DAY),
-        RateWindowSpec('30d', timedelta(days=30), _SIX_HOURS, 10080, _DAY, _THREE_DAYS,
-                       TickLabel.DAY),
-        RateWindowSpec('90d', timedelta(days=90), _DAY, 10080, _DAY, _WEEK, TickLabel.DAY),
-    )
-})
-"""The five fixed windows of the §5 C1 ladder table; ``all`` is resolved per call."""
-
-ALL_WINDOW_KEY = 'all'
-
-# The C1 `all` bands: (inclusive upper bound in days, or None for the rest, value).
-_ALL_SMOOTH_STEP_BANDS: tuple[tuple[int | None, FixedStep], ...] = (
-    (3, _HOUR), (30, _SIX_HOURS), (400, _DAY), (None, _WEEK),
-)
-_ALL_TRAILING_BANDS: tuple[tuple[int | None, int], ...] = (
-    (3, 360), (14, 1440), (400, 10080), (None, 4 * 10080),
-)
-_ALL_BIN_BANDS: tuple[tuple[int | None, TimeStep], ...] = (
-    (2, _HOUR), (14, _SIX_HOURS), (120, _DAY), (400, _WEEK), (None, _MONTH),
-)
-_ALL_TICK_CANDIDATES: tuple[TimeStep, ...] = (
-    _QUARTER_HOUR, FixedStep(30), _HOUR, FixedStep(180), _SIX_HOURS, FixedStep(720), _DAY,
-    FixedStep(2 * 1440), _THREE_DAYS, _WEEK, FixedStep(14 * 1440, origin=MONDAY_1970_EPOCH),
-    _MONTH, CalendarStep(unit=CalendarUnit.MONTH, count=2),
-    CalendarStep(unit=CalendarUnit.QUARTER), CalendarStep(unit=CalendarUnit.MONTH, count=6),
-    CalendarStep(unit=CalendarUnit.YEAR),
-)
-# At or below this span the `all` tick search ignores the bin step (the PRD's
-# short-span fallback), so a 2h store still gets a readable 15-minute axis.
-_SHORT_SPAN = timedelta(hours=3)
-
-_V = TypeVar('_V')
-
-
-def _band(bands: tuple[tuple[int | None, _V], ...], span: timedelta) -> _V:
-    for bound, value in bands:
-        if bound is None or span <= timedelta(days=bound):
-            return value
-    raise AssertionError('every band table ends with an unbounded row')
-
-
-def _all_tick_step(start: datetime, end: datetime, bin_step: TimeStep) -> TimeStep:
-    """The smallest candidate at least the bin step that yields at most 13 ticks."""
-    short = end - start <= _SHORT_SPAN
-    for candidate in _ALL_TICK_CANDIDATES:
-        if not short and _nominal_seconds(candidate) < _nominal_seconds(bin_step):
-            continue
-        if _boundary_count(start, end, candidate) <= MAX_TICKS:
-            return candidate
-    raise ValueError(
-        f'no tick step yields at most {MAX_TICKS} ticks over the span '
-        f'start={start.isoformat()}, end={end.isoformat()}',
-    )
-
-
-def _tick_label_for(step: TimeStep) -> TickLabel:
-    if isinstance(step, CalendarStep):
-        return TickLabel.YEAR if step.months % 12 == 0 else TickLabel.MONTH
-    if step.minutes < 60:
-        return TickLabel.MINUTE
-    return TickLabel.HOUR if step.minutes < 1440 else TickLabel.DAY
-
-
-def _resolve_all_spec(start: datetime, end: datetime) -> RateWindowSpec:
-    """The ``all`` rung for the observed span ``[start, end]`` (C1 band table)."""
-    span = end - start
-    bin_step = _band(_ALL_BIN_BANDS, span)
-    tick_step = _all_tick_step(start, end, bin_step)
-    return RateWindowSpec(
-        window_key=ALL_WINDOW_KEY,
-        window=None,
-        smooth_step=_band(_ALL_SMOOTH_STEP_BANDS, span),
-        trailing_minutes=_band(_ALL_TRAILING_BANDS, span),
-        bin_step=bin_step,
-        tick_step=tick_step,
-        tick_label=_tick_label_for(tick_step),
-    )
-
-
-def _fixed_spec(window_key: str) -> RateWindowSpec | None:
-    """The fixed rung for *window_key*, None for ``all``, ValueError for anything else."""
-    if window_key == ALL_WINDOW_KEY:
-        return None
-    spec = RATE_WINDOW_SPEC.get(window_key)
-    if spec is None:
-        raise ValueError(
-            f'window_key must be one of {[*RATE_WINDOW_SPEC, ALL_WINDOW_KEY]}, '
-            f'got window_key={window_key!r}',
-        )
-    return spec
-
-
-def _smooth_step_for(spec: RateWindowSpec, source_kind: SourceKind) -> FixedStep:
-    """Hourly counters have no sub-hour timestamps, so they smooth on at least 1h (D5)."""
-    if source_kind is SourceKind.HOURLY_COUNTS and spec.smooth_step.minutes < 60:
-        return _HOUR
-    return spec.smooth_step
-
-
-def _ticks(start: datetime, end: datetime, spec: RateWindowSpec) -> tuple[RateTick, ...]:
-    return tuple(
-        RateTick(at, _render_tick_label(at, spec.tick_label))
-        for at in _boundaries(start, end, spec.tick_step)
-    )
-
-
-
-class SpanKind(enum.StrEnum):
-    WINDOW = 'window'
-    OBSERVED = 'observed'
-    TRUNCATED = 'truncated'
-
-
-@dataclass(frozen=True)
-class RateSpan:
-    """The exact span a series measures: never aligned to a step or tick (D6)."""
-
-    start: datetime
-    end: datetime
-    kind: SpanKind
-    requested_hours: float | None
-    truncated: bool
-    truncated_at: datetime | None
-
-    @property
-    def is_zero(self) -> bool:
-        return self.start >= self.end
-
-    def to_wire(self) -> dict[str, object]:
-        return {
-            'start': _iso(self.start), 'end': _iso(self.end), 'kind': self.kind.value,
-            'requested_hours': self.requested_hours, 'truncated': self.truncated,
-            'truncated_at': _iso(self.truncated_at),
-        }
-
-
-def _resolve_span(
-    spec: RateWindowSpec | None, now: datetime, store_epoch: datetime | None, has_evidence: bool,
-) -> RateSpan:
-    """C1 item 1: ``[now - window, now]``, or ``[min(store_epoch, now), now]`` capped on ``all``."""
-    if spec is not None and spec.window is not None:
-        return RateSpan(now - spec.window, now, SpanKind.WINDOW,
-                        spec.window.total_seconds() / 3600, False, None)
-    if store_epoch is None:
-        if has_evidence:
-            raise ValueError(
-                'store_epoch is required on window_key=\'all\' when any source carries '
-                'evidence: without it the observed span has no start (got store_epoch=None)',
-            )
-        return RateSpan(now, now, SpanKind.OBSERVED, None, False, None)
-    floor = now - timedelta(days=MAX_ALL_DAYS)
-    epoch = min(store_epoch, now)
-    if epoch < floor:
-        return RateSpan(floor, now, SpanKind.TRUNCATED, None, True, floor)
-    return RateSpan(epoch, now, SpanKind.OBSERVED, None, False, None)
-
-
-@dataclass(frozen=True)
-class BinEdge:
-    """One discrete bin and its exposure to the span (shared by every key)."""
-
-    start: datetime
-    end: datetime
-    covered_seconds: float
-    covered_fraction: float
-    partial: bool
-    insufficient_exposure: bool
-
-    def to_wire(self) -> dict[str, object]:
-        return {
-            'start': _iso(self.start), 'end': _iso(self.end), 'covered_seconds': self.covered_seconds,
-            'covered_fraction': round(self.covered_fraction, 4), 'partial': self.partial,
-            'insufficient_exposure': self.insufficient_exposure,
-        }
-
-
-def _micros(delta: timedelta) -> int:
-    return delta // _ONE_MICROSECOND
-
-
-def _edges(span: RateSpan, bin_step: TimeStep, exposure_floor: float) -> list[BinEdge]:
-    """Bins from ``align_floor(span.start)`` while a bin still starts before now."""
-    edges: list[BinEdge] = []
-    start = align_floor(span.start, bin_step)
-    while start < span.end:
-        end = _next_boundary(start, bin_step)
-        covered = _micros(min(end, span.end) - max(start, span.start))
-        width = _micros(end - start)
-        fraction = covered / width
-        edges.append(BinEdge(start, end, covered / _MICROSECONDS_PER_SECOND, fraction,
-                             covered < width, fraction < exposure_floor))
-        start = end
-    return edges
-
-
-def _check_hard_bound(what: str, count: int, bound: int) -> None:
-    if count > bound:
-        raise ValueError(f'generated {count} {what}, over the hard bound of {bound}')
-
-
-@dataclass(frozen=True)
-class _Grid:
-    """Where a series is evaluated: its span, rung and generated axes."""
-
-    span: RateSpan
-    spec: RateWindowSpec
-    smooth_step: FixedStep
-    instants: tuple[datetime, ...]
-    edges: tuple[BinEdge, ...]
-    ticks: tuple[RateTick, ...]
-
-    @property
-    def trailing(self) -> timedelta:
-        return timedelta(minutes=self.spec.trailing_minutes)
-
-
-def _build_grid(
-    span: RateSpan, spec: RateWindowSpec, source_kind: SourceKind, exposure_floor: float,
-) -> _Grid:
-    step = _smooth_step_for(spec, source_kind)
-    if span.is_zero:
-        return _Grid(span, spec, step, (), (), ())
-    grid = _Grid(
-        span, spec, step,
-        instants=tuple(_boundaries(span.start, span.end, step)),
-        edges=tuple(_edges(span, spec.bin_step, exposure_floor)),
-        ticks=_ticks(span.start, span.end, spec),
-    )
-    _check_hard_bound('smooth instants', len(grid.instants), MAX_SMOOTH_POINTS)
-    _check_hard_bound('bins', len(grid.edges), MAX_BINS)
-    _check_hard_bound('ticks', len(grid.ticks), MAX_TICKS)
-    return grid
-
-
-# --- Section 2: inputs normalised into per-key tracks ------------------------
 
 
 class HoleReason(enum.StrEnum):
@@ -654,7 +184,7 @@ class WeightedInstant:
     weight: float = 1.0
 
     def __post_init__(self) -> None:
-        _require_aware('at', self.at)
+        require_aware('at', self.at)
         _require_number('WeightedInstant', 'weight', self.weight)
 
 
@@ -670,8 +200,8 @@ class HourlyCount:
     covered_seconds: float
 
     def __post_init__(self) -> None:
-        start = _require_aware('hour_start', self.hour_start)
-        if align_floor(start, _HOUR) != start:
+        start = require_aware('hour_start', self.hour_start)
+        if align_floor(start, HOUR_STEP) != start:
             raise ValueError(
                 f'HourlyCount hour_start must fall on a UTC hour boundary, '
                 f'got hour_start={self.hour_start.isoformat()}',
@@ -694,7 +224,7 @@ class CumulativeSample:
     value: float
 
     def __post_init__(self) -> None:
-        _require_aware('at', self.at)
+        require_aware('at', self.at)
         _require_number('CumulativeSample', 'value', self.value)
 
 
@@ -725,10 +255,10 @@ class RateMark:
         _require_text('RateMark', 'kind', self.kind)
         if not isinstance(self.label, str):
             raise ValueError(f'RateMark label must be a string, got label={self.label!r}')
-        _require_aware('at', self.at)
+        require_aware('at', self.at)
 
     def to_wire(self) -> dict[str, object]:
-        return {'key': self.key, 'kind': self.kind, 'label': self.label, 'at': _iso(self.at)}
+        return {'key': self.key, 'kind': self.kind, 'label': self.label, 'at': iso_utc(self.at)}
 
 
 DEFAULT_BURNDOWN_CADENCE: tuple[tuple[timedelta | None, float], ...] = (
@@ -745,7 +275,7 @@ class CumulativeMode(enum.StrEnum):
 
 def _to_us(t: datetime) -> int:
     """*t* as integer microseconds since 1970-01-01Z, so interval edges compare exactly."""
-    return _micros(t - DEFAULT_FIXED_ORIGIN)
+    return micros(t - DEFAULT_FIXED_ORIGIN)
 
 
 def _from_us(us: int) -> datetime:
@@ -864,7 +394,7 @@ def _weighted_track(key: str, items: Sequence[object], frame: _Frame, ctx: _Trac
     return _make_track(points)
 
 
-_HOUR_US = _micros(timedelta(hours=1))
+_HOUR_US = micros(timedelta(hours=1))
 
 
 def _hours_by_start(key: str, items: Sequence[object], ctx: _TrackContext) -> dict[int, HourlyCount]:
@@ -911,7 +441,7 @@ def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackC
                 f'source {key!r} carries a negative count on an unsigned series (signed=False): '
                 f'hour_start={item.hour_start.astimezone(UTC).isoformat()}, count={item.count!r}',
             )
-        covered_end = start + min(_micros(timedelta(seconds=item.covered_seconds)), ctx.now - start)
+        covered_end = start + min(micros(timedelta(seconds=item.covered_seconds)), ctx.now - start)
         if covered_end > start:
             uniform.append((start, covered_end, count))
         if covered_end < end:
@@ -922,7 +452,7 @@ def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackC
 def _cadence_seconds(cadence: Sequence[tuple[timedelta | None, float]], age: int) -> float:
     """The expected spacing of a sample *age* microseconds old (the last tier past every bound)."""
     for bound, seconds in cadence:
-        if bound is None or age <= _micros(bound):
+        if bound is None or age <= micros(bound):
             return seconds
     return cadence[-1][1]
 
@@ -933,7 +463,7 @@ def _gap_limit(ctx: _TrackContext, older: int) -> float:
     Judged at the OLDER sample's age, so a pair straddling the raw/hourly
     retention boundary is held to the hourly cadence (§6 row 5).
     """
-    return 2.0 * _cadence_seconds(ctx.cadence, ctx.now - older) * _MICROSECONDS_PER_SECOND
+    return 2.0 * _cadence_seconds(ctx.cadence, ctx.now - older) * MICROSECONDS_PER_SECOND
 
 
 def _cumulative_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
@@ -1016,7 +546,7 @@ class Hole:
     reason: HoleReason
 
     def to_wire(self) -> dict[str, object]:
-        return {'start': _iso(self.start), 'end': _iso(self.end), 'reason': self.reason.value}
+        return {'start': iso_utc(self.start), 'end': iso_utc(self.end), 'reason': self.reason.value}
 
 
 @dataclass(frozen=True)
@@ -1039,7 +569,7 @@ class SmoothSeries:
     def to_wire(self) -> dict[str, object]:
         return {
             'step_minutes': self.step_minutes, 'trailing_minutes': self.trailing_minutes,
-            'instants': [_iso(t) for t in self.instants],
+            'instants': [iso_utc(t) for t in self.instants],
             'series': [line.to_wire() for line in self.series],
         }
 
@@ -1089,8 +619,8 @@ class KeyHeadline:
     def to_wire(self) -> dict[str, object]:
         return {
             'now': self.now, 'mean': self.mean, 'total': self.total,
-            'coverage_start': _iso(self.coverage_start),
-            'coverage_through': _iso(self.coverage_through), 'state': self.state.value,
+            'coverage_start': iso_utc(self.coverage_start),
+            'coverage_through': iso_utc(self.coverage_through), 'state': self.state.value,
         }
 
 
@@ -1111,7 +641,7 @@ class Headline:
         return {
             'primary_keys': list(self.primary_keys), 'now': self.now, 'mean': self.mean,
             'total': self.total, 'trailing_minutes': self.trailing_minutes,
-            'now_basis': self.now_basis.value, 'now_as_of': _iso(self.now_as_of),
+            'now_basis': self.now_basis.value, 'now_as_of': iso_utc(self.now_as_of),
             'mean_span_seconds': self.mean_span_seconds,
             'coverage_state': self.coverage_state.value,
             'by_key': {key: entry.to_wire() for key, entry in self.by_key.items()},
@@ -1225,7 +755,7 @@ def _mass(track: _Track, start: int, end: int, *, closed_left: bool) -> float:
 
 
 def _rate(mass: float, covered_us: int, rate_scale_seconds: float) -> float:
-    return mass * rate_scale_seconds * _MICROSECONDS_PER_SECOND / covered_us
+    return mass * rate_scale_seconds * MICROSECONDS_PER_SECOND / covered_us
 
 
 def _trailing(
@@ -1338,11 +868,11 @@ class _KeyFigures:
 
 
 def _key_figures(
-    model: _KeyModel, grid: _Grid, now_point: int, rate_scale_seconds: float,
+    model: _KeyModel, grid: RateGrid, now_point: int, rate_scale_seconds: float,
     exposure_floor: float,
 ) -> _KeyFigures:
     span_start, now = _to_us(grid.span.start), _to_us(grid.span.end)
-    trailing = _micros(grid.trailing)
+    trailing = micros(grid.trailing)
     smooth = tuple(
         _trailing(model, _to_us(instant), trailing, rate_scale_seconds) for instant in grid.instants
     )
@@ -1367,7 +897,7 @@ def _key_figures(
     return _KeyFigures(smooth, bins, headline, covered, (effective_start, effective_end))
 
 
-def _smooth_line(key: str, figures: _KeyFigures, grid: _Grid) -> SmoothLine:
+def _smooth_line(key: str, figures: _KeyFigures, grid: RateGrid) -> SmoothLine:
     extents = [(instant, instant) for instant in grid.instants]
     return SmoothLine(
         key,
@@ -1376,7 +906,7 @@ def _smooth_line(key: str, figures: _KeyFigures, grid: _Grid) -> SmoothLine:
     )
 
 
-def _bin_line(key: str, figures: _KeyFigures, grid: _Grid) -> BinLine:
+def _bin_line(key: str, figures: _KeyFigures, grid: RateGrid) -> BinLine:
     extents = [(edge.start, edge.end) for edge in grid.edges]
     return BinLine(
         key,
@@ -1461,7 +991,7 @@ def _coverage_state(
         return CoverageState.SOURCE_UNAVAILABLE
     if any(not figures[model.key].covered_us for model in models):
         return CoverageState.NO_PRODUCER
-    span_us = _micros(span.end - span.start)
+    span_us = micros(span.end - span.start)
     if any(figures[model.key].covered_us < span_us for model in models):
         return CoverageState.PARTIAL_PRODUCER
     return CoverageState.FULL
@@ -1472,7 +1002,7 @@ def _mean_span_seconds(figures: Iterable[_KeyFigures]) -> float | None:
     if not extents:
         return None
     hull = max(end for _, end in extents) - min(start for start, _ in extents)
-    return hull / _MICROSECONDS_PER_SECOND
+    return hull / MICROSECONDS_PER_SECOND
 
 
 def _check_parameters(
@@ -1511,7 +1041,7 @@ def _per_key(
     if value is None:
         return dict.fromkeys(keys)
     if isinstance(value, datetime):
-        return dict.fromkeys(keys, _require_aware(parameter, value))
+        return dict.fromkeys(keys, require_aware(parameter, value))
     if not isinstance(value, Mapping):
         raise ValueError(
             f'{parameter} must be an instant or a mapping of source key to instant, '
@@ -1521,7 +1051,7 @@ def _per_key(
     resolved: dict[str, datetime | None] = {}
     for key in keys:
         instant = value.get(key)
-        resolved[key] = None if instant is None else _require_aware(f'{parameter}[{key!r}]', instant)
+        resolved[key] = None if instant is None else require_aware(f'{parameter}[{key!r}]', instant)
     return resolved
 
 
@@ -1631,7 +1161,7 @@ def _resolve_cumulative_mode(signed: bool, cumulative_mode: CumulativeMode | str
     derived = CumulativeMode.NET_SIGNED if signed else CumulativeMode.NET_CLAMPED
     if cumulative_mode is None:
         return derived
-    mode = _parse_enum(CumulativeMode, 'cumulative_mode', cumulative_mode)
+    mode = parse_enum(CumulativeMode, 'cumulative_mode', cumulative_mode)
     if mode is not derived:
         raise ValueError(
             f'cumulative_mode={mode.value!r} contradicts signed={signed!r}: a signed series '
@@ -1715,17 +1245,18 @@ def build_rate_series(
         ValueError: naming the parameter and value, for any input that breaks
             the builder's contract.
     """
-    kind = _parse_enum(SourceKind, 'source_kind', source_kind)
-    fixed = _fixed_spec(window_key)
-    now = _require_aware('now', now)
-    store_epoch = None if store_epoch is None else _require_aware('store_epoch', store_epoch)
+    kind = parse_enum(SourceKind, 'source_kind', source_kind)
+    fixed = fixed_spec(window_key)
+    now = require_aware('now', now)
+    store_epoch = None if store_epoch is None else require_aware('store_epoch', store_epoch)
     _check_parameters(unit, rate_scale_seconds, min_coverage_fraction, min_partial_exposure)
     mode = _resolve_cumulative_mode(signed, cumulative_mode)
     cadence = _validate_cadence(sample_cadence)
     keys = _source_keys(sources)
-    span = _resolve_span(fixed, now, store_epoch, any(len(sources[key]) for key in keys))
-    spec = fixed if fixed is not None else _resolve_all_spec(span.start, span.end)
-    grid = _build_grid(span, spec, kind, min_partial_exposure)
+    span = resolve_span(fixed, now, store_epoch, any(len(sources[key]) for key in keys))
+    spec = fixed if fixed is not None else resolve_all_spec(span.start, span.end)
+    grid = build_grid(span, spec, hourly=kind is SourceKind.HOURLY_COUNTS,
+                       exposure_floor=min_partial_exposure)
     frames = _frames(keys, now, store_epoch, coverage_start, coverage_through, unavailable_keys,
                      retention_horizon)
     tally = _Tally()
@@ -1745,7 +1276,7 @@ def build_rate_series(
         for key in keys
     }
     hourly = kind is SourceKind.HOURLY_COUNTS
-    now_as_of = align_floor(now, _HOUR) if hourly else now
+    now_as_of = align_floor(now, HOUR_STEP) if hourly else now
     figures = {
         key: _key_figures(model, grid, _to_us(now_as_of), rate_scale_seconds, min_partial_exposure)
         for key, model in models.items()
@@ -2133,3 +1664,60 @@ def validate_rate_series(payload: Mapping[str, Any]) -> None:
                   _check_edges, _check_holes, _check_headline, _check_sign, _check_conservation,
                   _check_nulls):
         check(wire)
+
+
+def _compose_reason(reason: str | None, bound_notes: Sequence[str]) -> str | None:
+    parts = [part.strip() for part in (reason, *bound_notes) if part is not None and part.strip()]
+    return '; '.join(parts) or None
+
+
+def rate_series_datum(
+    *,
+    series: RateSeries | None,
+    as_of: datetime | None,
+    freshness_bound_seconds: int,
+    reason: str | None = None,
+    state_override: DatumState | None = None,
+    bound_notes: Sequence[str] = (),
+) -> Datum[dict[str, Any]]:
+    """Wrap a built series in the ``Datum`` envelope, validated (§5 C1).
+
+    *freshness_bound_seconds* is the caller's own producer bound (``Datum``
+    requires one and the PRD signature lacked it). *as_of* defaults to the
+    series' span end. The reason joins *reason* and *bound_notes* with
+    ``'; '`` and is required for every state but ``fresh``.
+
+    - No series, or an ``unknown`` override: the unknown triad.
+    - A zero-span series (``all`` over an empty store): unknown, since there
+      is no observed history to measure (INV-13).
+    - Otherwise the series' wire, validated by :func:`validate_rate_series`
+      before it is wrapped, under *state_override* or ``fresh``.
+
+    Raises:
+        ValueError: a non-fresh state without a reason.
+        RateSeriesContractError: the series' wire breaks a C1 rule.
+    """
+    composed = _compose_reason(reason, bound_notes)
+    if series is None or state_override is DatumState.UNKNOWN:
+        if composed is None:
+            raise ValueError(
+                f'an unknown rate series must carry a non-empty reason, got reason={reason!r}, '
+                f'bound_notes={tuple(bound_notes)!r}',
+            )
+        return unknown_datum(composed, freshness_bound_seconds)
+    if series.span.is_zero:
+        return unknown_datum(
+            composed or f'zero span: the store holds no history before {iso_utc(series.span.end)}, '
+                        f'so span start equals span end and there is no rate to measure',
+            freshness_bound_seconds,
+        )
+    state = state_override or DatumState.FRESH
+    if state is not DatumState.FRESH and composed is None:
+        raise ValueError(
+            f'a {state.value} rate series must carry a non-empty reason, got reason={reason!r}, '
+            f'bound_notes={tuple(bound_notes)!r}',
+        )
+    wire = series.to_wire()
+    validate_rate_series(wire)
+    measured_at = series.span.end if as_of is None else require_aware('as_of', as_of)
+    return Datum(wire, measured_at, state, composed, freshness_bound_seconds)
