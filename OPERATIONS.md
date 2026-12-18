@@ -5931,16 +5931,31 @@ To act on one project without waiting for the next pass, call the
   `skills/prd/references/decompose-mode.md` Step 5.5: the sidecar, its `.md`
   twin, and the task's complete `metadata.delivered_checks` list via
   `update_task`. The same line at INFO reports the other kinds.
-  `fast_forward` was written, unless the producer is terminal.
-  `metadata_ahead` is a task-record repair the
+  `fast_forward` was written. `metadata_ahead` is a task-record repair the
   sidecar has not caught up with, so it needs the same three writes.
   `awaiting_landing` needs nothing: the branch holding the stamped sidecar
   has not landed on `main` yet.
+- The same line ending `(skipped: terminal)`, always INFO whatever the kind:
+  the producer is `done` or `cancelled`, and the re-sync never writes one.
+  Every restart reports each such block once more, so the line asks for
+  nothing on its own. Repair one by hand only when a pending dependent still
+  waits on that producer's checks. A diverged line at WARNING is therefore
+  always a producer the re-sync could have written.
+- `resync_sidecars: ... binds task <id>, which does not exist (skipped:
+  task_not_found)`, WARNING: the sidecar's `task_id` names no task. Fix the
+  binding in the sidecar.
+- `resync_sidecars: task <id> carries a delivered_checks_stamp that does not
+  validate`, WARNING: the block was decided as if it had no stamp, and its
+  report entry names the fault under `invalid_stamp`. A write by the
+  re-sync replaces the stamp with a valid one.
 - `resync_sidecars: refusing delivered_check`, WARNING: a new or changed
   sidecar check failed the polarity lint and was left out of the write.
   Fix the sidecar descriptor.
 - `resync_sidecars: update_task rejected the write`, WARNING: the write was
   refused, and the sidecar is retried on the next pass.
+- `resync_sidecars: task <id> changed while ... was screened`, INFO: the
+  task was written by someone else during the pass, so nothing was written,
+  and the sidecar is retried on the next pass.
 
 ### A project's pre-done hook (fused-memory drop-in)
 

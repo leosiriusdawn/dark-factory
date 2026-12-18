@@ -9,6 +9,8 @@ on main, with the PRD-family arrange of _manifest_resync_fixtures.py.
 
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -30,7 +32,13 @@ from _manifest_resync_fixtures import (
 from shared.capability_manifest import DeliveredCheckMeta, DeliveredChecksStamp, checks_digest
 
 from fused_memory.reconciliation import cli_stage_runner
-from fused_memory.server.manifest_resync import ResyncKind, decide_resync
+from fused_memory.server.manifest_resync import (
+    EntryReport,
+    ResyncKind,
+    SidecarReport,
+    SkipReason,
+    decide_resync,
+)
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -181,6 +189,41 @@ def test_kinds_are_their_report_strings():
     assert [kind.value for kind in ResyncKind] == [
         'in_sync', 'fast_forward', 'metadata_ahead', 'awaiting_landing', 'diverged',
     ]
+
+
+def test_skip_reasons_are_their_report_strings():
+    assert [reason.value for reason in SkipReason] == [
+        'multiply_bound', 'task_not_found', 'binding_mismatch', 'terminal',
+    ]
+
+
+def _entry(**fields):
+    return EntryReport(sidecar=SIDECAR, label=LABEL, task_id='7', **fields)
+
+
+@pytest.mark.parametrize(('report', 'clean'), [
+    pytest.param(SidecarReport(path=SIDECAR), True, id='no-entries'),
+    pytest.param(SidecarReport(path=SIDECAR, entries=(_entry(kind=ResyncKind.DIVERGED),)), True,
+                 id='reported-only'),
+    pytest.param(SidecarReport(path=SIDECAR, entries=(_entry(skipped=SkipReason.TERMINAL),)), True,
+                 id='skipped'),
+    pytest.param(SidecarReport(path=SIDECAR, entries=(_entry(), _entry(errors=('rejected',)))), False,
+                 id='one-entry-errored'),
+    pytest.param(SidecarReport(path=SIDECAR, errors=('failed to load',)), False, id='sidecar-errored'),
+])
+def test_a_sidecar_is_clean_when_nothing_in_it_errored(report, clean):
+    assert report.clean is clean
+
+
+def test_an_entry_dict_carries_only_the_keys_that_say_something():
+    assert _entry(kind=ResyncKind.FAST_FORWARD, added=('cap-a',)).to_dict() == {
+        'sidecar': SIDECAR, 'label': LABEL, 'task_id': '7', 'kind': 'fast_forward',
+        'added': ['cap-a'], 'removed': [], 'changed': [], 'written': False,
+    }
+    skipped = _entry(skipped=SkipReason.BINDING_MISMATCH, invalid_stamp='main_at_stamp: missing').to_dict()
+    assert (skipped['kind'], skipped['skipped'], skipped['invalid_stamp']) == (
+        None, 'binding_mismatch', 'main_at_stamp: missing',
+    )
 
 
 
@@ -439,6 +482,108 @@ async def test_a_stamp_main_has_not_received_yet_is_awaiting_landing(tmp_path: P
         entry = _sole_entry(await _resync(stack, main))
 
         assert (entry['kind'], entry['written']) == ('in_sync', False)
+
+
+_RESYNC_LOGGER = 'fused_memory.server.manifest_resync'
+
+
+async def _repair(stack, root, task_id, entries):
+    updated = await stack.call('update_task', {
+        'id': task_id, 'project_root': str(root), 'metadata': {'delivered_checks': entries},
+    })
+    assert updated.get('success', True) is not False and 'error' not in updated, updated
+
+
+@pytest.mark.asyncio
+async def test_a_block_bound_to_a_missing_task_is_skipped_not_errored(main_repo: Path) -> None:
+    async with hermetic_task_stack(main_repo) as stack:
+        write_prd_family(main_repo, 'foo', [('alpha', 999999, [FIRST])])
+        commit_all(main_repo, 'bind a task that does not exist')
+
+        entry = _sole_entry(await _resync(stack, main_repo))
+
+        assert (entry['kind'], entry['written'], entry['skipped']) == (None, False, 'task_not_found')
+        assert 'errors' not in entry
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_stamp_is_reported_and_the_unstamped_rule_applies(
+    main_repo: Path, monkeypatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with hermetic_task_stack(main_repo) as stack:
+        task_id = await stamped_producer(stack, main_repo, 'foo', [FIRST])
+        _append(main_repo, 'foo', task_id, [FIRST, SECOND])
+        real_get = stack.interceptor.get_task
+
+        async def with_a_broken_stamp(task_id, project_root, *args, **kwargs):
+            task = await real_get(task_id, project_root, *args, **kwargs)
+            stamp = dict(task['metadata']['delivered_checks_stamp'])
+            del stamp['main_at_stamp']
+            return {**task, 'metadata': {**task['metadata'], 'delivered_checks_stamp': stamp}}
+
+        monkeypatch.setattr(stack.interceptor, 'get_task', with_a_broken_stamp)
+        caplog.set_level(logging.WARNING, logger=_RESYNC_LOGGER)
+
+        entry = _sole_entry(await _resync(stack, main_repo, dry_run=True))
+
+        assert (entry['kind'], entry['added']) == ('fast_forward', ['second_cap'])
+        assert 'main_at_stamp' in entry['invalid_stamp']
+        assert any('does not validate' in r.getMessage() for r in caplog.records), caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_repair_landing_during_the_pass_is_never_overwritten(main_repo: Path, monkeypatch) -> None:
+    async with hermetic_task_stack(main_repo) as stack:
+        task_id = await stamped_producer(stack, main_repo, 'foo', [FIRST])
+        _append(main_repo, 'foo', task_id, [FIRST, SECOND])
+        repaired = {**_grep_entry(FIRST), 'pattern': 'RepairedFutureSymbol'}
+        real_get = stack.interceptor.get_task
+        landed: list[bool] = []
+
+        async def read_then_repair(task_id, project_root, *args, **kwargs):
+            """The pass's first read, then a repair lands before the pass writes."""
+            task = await real_get(task_id, project_root, *args, **kwargs)
+            if not landed:
+                landed.append(True)
+                await stack.interceptor.update_task(
+                    task_id, project_root, metadata=json.dumps({'delivered_checks': [repaired]}),
+                )
+            return task
+
+        monkeypatch.setattr(stack.interceptor, 'get_task', read_then_repair)
+
+        entry = _sole_entry({'errors': [], 'sidecars': [
+            {**s, 'errors': []} for s in (await _resync(stack, main_repo))['sidecars']
+        ]})
+
+        assert (entry['kind'], entry['written']) == ('fast_forward', False)
+        assert len(entry['errors']) == 1 and 'changed between the read and the write' in entry['errors'][0]
+        assert (await task_metadata(stack, main_repo, task_id))['delivered_checks'] == [repaired]
+        assert _sole_entry(await _resync(stack, main_repo))['kind'] == 'diverged'
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_diverged_block_is_logged_at_info_naming_the_skip(
+    main_repo: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with hermetic_task_stack(main_repo) as stack:
+        task_id = await stamped_producer(stack, main_repo, 'foo', [FIRST])
+        await _repair(stack, main_repo, task_id, [{**_grep_entry(FIRST), 'pattern': 'RepairedFutureSymbol'}])
+        cancelled = await stack.call('set_task_status', {
+            'id': task_id, 'status': 'cancelled', 'project_root': str(main_repo),
+            'cancel_reason': {'kind': 'moot', 'note': 'superseded in a test'},
+        })
+        assert 'error' not in cancelled, cancelled
+        _append(main_repo, 'foo', task_id, [FIRST, SECOND])
+        caplog.set_level(logging.INFO, logger=_RESYNC_LOGGER)
+
+        entry = _sole_entry(await _resync(stack, main_repo))
+
+        assert (entry['kind'], entry['skipped']) == ('diverged', 'terminal')
+        lines = [(r.levelno, r.getMessage()) for r in caplog.records if r.name == _RESYNC_LOGGER]
+        assert (logging.INFO, f'resync_sidecars: {_FOO} label alpha (task {task_id}) is diverged '
+                '(skipped: terminal)') in lines
+        assert not [line for level, line in lines if level >= logging.WARNING], lines
 
 
 @pytest.mark.parametrize('stage_list', ['STAGE1_DISALLOWED', 'STAGE2_DISALLOWED', 'STAGE3_DISALLOWED'])

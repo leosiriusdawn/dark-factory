@@ -15,7 +15,9 @@ sidecar at ``main``. Only one side moving is decidable: a moved sidecar with
 untouched metadata fast-forwards, and moved metadata with an untouched
 sidecar is a task-record repair, reported and kept. Both moving is diverged
 unless they now agree. A block with no stamp fast-forwards only when the
-sidecar merely adds capabilities, since adding cannot undo a repair.
+sidecar merely adds capabilities, since adding cannot undo a repair. A stamp
+that does not validate counts as no stamp, and the report names it
+(``invalid_stamp``).
 
 A sidecar at ``main`` that differs from the stamp, but still equals that block
 at the stamp's ``main_at_stamp`` commit, is ``awaiting_landing``, not an edit:
@@ -27,7 +29,9 @@ The driver, :func:`resync_sidecars`, reads every sidecar at ONE resolved
 ``main`` commit, never the working tree, and writes only task metadata, never
 a sidecar. It writes a block only when its task's own binding agrees, never a
 terminal producer, and polarity-screens only the entries the write introduces
-or changes. Like the stamper it never raises: every failure is reported.
+or changes. It re-reads the task after that screen and writes only if what
+the decision was taken from has not moved meanwhile. Like the stamper it
+never raises: every failure is reported.
 """
 
 from __future__ import annotations
@@ -37,9 +41,9 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 import yaml
 from pydantic import ValidationError
@@ -60,6 +64,7 @@ from shared.capability_manifest import (
 from shared.delivered_check_polarity import GATE_REF
 from shared.task_statuses import TERMINAL
 
+from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
 from fused_memory.server.manifest_check_screen import ScreenedChecks, screen_label_checks
 
@@ -67,11 +72,15 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     'SWEEP_AGENT_ID',
+    'EntryReport',
     'ManifestResyncSweeper',
     'ResyncDecision',
     'ResyncKind',
     'ResyncReport',
+    'ResyncTaskStore',
     'SidecarListing',
+    'SidecarReport',
+    'SkipReason',
     'decide_resync',
     'list_sidecars',
     'resync_sidecars',
@@ -216,6 +225,104 @@ _REPORT_BOTH_SIDES = frozenset(
 )
 
 
+class SkipReason(StrEnum):
+    """Why a bound block's producer was not written; the report's ``skipped``.
+
+    The first three stop a block before it is decided, so its ``kind`` is
+    ``None``. ``terminal`` is decided and reported, never written.
+    """
+
+    MULTIPLY_BOUND = 'multiply_bound'
+    TASK_NOT_FOUND = 'task_not_found'
+    BINDING_MISMATCH = 'binding_mismatch'
+    TERMINAL = 'terminal'
+
+
+class ResyncTaskStore(Protocol):
+    """What the re-sync calls on the task interceptor."""
+
+    async def get_task(self, task_id: str, project_root: str) -> Mapping[str, Any]: ...
+
+    async def update_task(
+        self, task_id: str, project_root: str, *, agent_id: str | None = None, metadata: str,
+    ) -> object: ...
+
+
+@dataclass(frozen=True)
+class EntryReport:
+    """One bound block's report; :meth:`to_dict` is the form the tool returns.
+
+    ``sidecar_checks`` and ``metadata_checks`` are carried only for the kinds
+    that need the three writes. ``invalid_stamp`` says why a stamp the task
+    carries was disregarded. ``errors`` is non-empty only for a block the
+    pass failed on, a rejected write included.
+    """
+
+    sidecar: str
+    label: str
+    task_id: str
+    kind: ResyncKind | None = None
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    written: bool = False
+    skipped: SkipReason | None = None
+    sidecar_checks: tuple[Mapping[str, Any], ...] = ()
+    metadata_checks: tuple[Mapping[str, Any], ...] = ()
+    refused: tuple[Mapping[str, str], ...] = ()
+    substitutions: tuple[Mapping[str, Any], ...] = ()
+    invalid_stamp: str | None = None
+    errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """The eight keys every entry has, then each other key only when it says something."""
+        out: dict[str, Any] = {
+            'sidecar': self.sidecar,
+            'label': self.label,
+            'task_id': self.task_id,
+            'kind': None if self.kind is None else self.kind.value,
+            'added': list(self.added),
+            'removed': list(self.removed),
+            'changed': list(self.changed),
+            'written': self.written,
+        }
+        if self.skipped is not None:
+            out['skipped'] = self.skipped.value
+        if self.invalid_stamp is not None:
+            out['invalid_stamp'] = self.invalid_stamp
+        records = {
+            'sidecar_checks': self.sidecar_checks,
+            'metadata_checks': self.metadata_checks,
+            'refused': self.refused,
+            'substitutions': self.substitutions,
+        }
+        out.update({key: [dict(item) for item in items] for key, items in records.items() if items})
+        if self.errors:
+            out['errors'] = list(self.errors)
+        return out
+
+
+@dataclass(frozen=True)
+class SidecarReport:
+    """One sidecar's report: its blocks' entries, and a failure to load the sidecar itself."""
+
+    path: str
+    entries: tuple[EntryReport, ...] = ()
+    errors: tuple[str, ...] = ()
+
+    @property
+    def clean(self) -> bool:
+        """No error on the sidecar or any of its entries, a rejected write included."""
+        return not self.errors and not any(entry.errors for entry in self.entries)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'path': self.path,
+            'entries': [entry.to_dict() for entry in self.entries],
+            'errors': list(self.errors),
+        }
+
+
 @dataclass(frozen=True)
 class SidecarListing:
     """Every sidecar tracked at one resolved ``main`` commit: ``{rel path: blob sha}``."""
@@ -229,23 +336,45 @@ class ResyncReport:
     """One pass's report: per-sidecar reports, and what belongs to no single sidecar."""
 
     commit: str | None
-    sidecars: tuple[dict[str, Any], ...] = ()
+    sidecars: tuple[SidecarReport, ...] = ()
     errors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {'sidecars': list(self.sidecars), 'errors': list(self.errors), 'commit': self.commit}
+        return {
+            'sidecars': [sidecar.to_dict() for sidecar in self.sidecars],
+            'errors': list(self.errors),
+            'commit': self.commit,
+        }
 
 
 @dataclass
 class _Pass:
-    """What every block of one pass shares; ``bases`` caches blocks read at older commits."""
+    """What every block of one pass shares, and its two read caches.
+
+    ``trees`` holds each commit's sidecar listing, seeded with the pass's own;
+    ``docs`` each parsed sidecar blob. So the blocks of N moved sidecars that
+    share one ``main_at_stamp`` list that commit's tree once.
+    """
 
     project_root: str
-    task_interceptor: Any
+    tasks: ResyncTaskStore
     commit: str
     dry_run: bool
     agent_id: str | None
-    bases: dict[tuple[str, str], CapabilityManifestDoc | None] = field(default_factory=dict)
+    trees: dict[str, Mapping[str, str]] = field(default_factory=dict)
+    docs: dict[str, CapabilityManifestDoc] = field(default_factory=dict)
+
+    async def doc(self, blob: str) -> CapabilityManifestDoc:
+        """Sidecar blob *blob*, parsed; a failure is raised, never cached."""
+        if blob not in self.docs:
+            self.docs[blob] = await asyncio.to_thread(_load_blob, self.project_root, blob)
+        return self.docs[blob]
+
+    async def blob_at(self, commit: str, rel: str) -> str | None:
+        """The blob of sidecar *rel* at *commit*; ``None`` when it was not tracked there."""
+        if commit not in self.trees:
+            self.trees[commit] = await asyncio.to_thread(tracked_sidecar_blobs, self.project_root, commit)
+        return self.trees[commit].get(rel)
 
 
 def list_sidecars(project_root: str) -> SidecarListing:
@@ -261,7 +390,7 @@ def list_sidecars(project_root: str) -> SidecarListing:
 async def resync_sidecars(
     *,
     project_root: str,
-    task_interceptor: Any,
+    task_interceptor: ResyncTaskStore,
     sidecar_paths: Sequence[str] | None = None,
     dry_run: bool = False,
     agent_id: str | None = None,
@@ -290,7 +419,7 @@ async def resync_sidecars(
 async def _resync_sidecars_impl(
     *,
     project_root: str,
-    task_interceptor: Any,
+    task_interceptor: ResyncTaskStore,
     sidecar_paths: Sequence[str] | None,
     dry_run: bool,
     agent_id: str | None,
@@ -309,94 +438,116 @@ async def _resync_sidecars_impl(
             f'{path}: not a sidecar tracked at {GATE_REF} ({listing.commit})'
             for path in dict.fromkeys(sidecar_paths) if path not in listing.blobs
         )
-    run = _Pass(project_root, task_interceptor, listing.commit, dry_run, agent_id)
+    run = _Pass(
+        project_root, task_interceptor, listing.commit, dry_run, agent_id,
+        trees={listing.commit: listing.blobs},
+    )
     reports = [await _resync_sidecar(run, rel, listing.blobs[rel]) for rel in selected]
     return ResyncReport(commit=listing.commit, sidecars=tuple(reports), errors=tuple(errors))
 
 
-async def _resync_sidecar(run: _Pass, rel: str, blob: str) -> dict[str, Any]:
-    """One sidecar's report: ``{path, entries, errors}``."""
+async def _resync_sidecar(run: _Pass, rel: str, blob: str) -> SidecarReport:
     try:
-        doc = await asyncio.to_thread(_load_blob, run.project_root, blob)
+        doc = await run.doc(blob)
     except (ManifestDiscoveryUnavailable, yaml.YAMLError, ValidationError) as exc:
         logger.warning('resync_sidecars: failed to load %s at %s', rel, run.commit, exc_info=True)
-        return {'path': rel, 'entries': [], 'errors': [f'{rel}: failed to load/validate at {run.commit} — {exc}']}
+        return SidecarReport(path=rel, errors=(f'{rel}: failed to load/validate at {run.commit} — {exc}',))
     blocks = [b for b in doc.tasks if b.external_task_id is None and b.task_id is not None]
     bound = Counter(str(block.task_id) for block in blocks)
     entries = [await _resync_block_isolated(run, rel, block, bound) for block in blocks]
-    return {'path': rel, 'entries': entries, 'errors': []}
+    return SidecarReport(path=rel, entries=tuple(entries))
 
 
 async def _resync_block_isolated(
     run: _Pass, rel: str, block: ManifestTask, bound: Counter[str],
-) -> dict[str, Any]:
+) -> EntryReport:
     """:func:`_resync_block`, with any failure kept to this block's entry."""
     try:
         return await _resync_block(run, rel, block, bound)
     except Exception as exc:
         logger.warning('resync_sidecars: failed on %s label %s', rel, block.label, exc_info=True)
-        return {**_undecided(rel, block), 'errors': [f'{rel}: label {block.label!r} — {exc}']}
+        return EntryReport(
+            sidecar=rel, label=block.label, task_id=str(block.task_id),
+            errors=(f'{rel}: label {block.label!r} — {exc}',),
+        )
 
 
 async def _resync_block(
     run: _Pass, rel: str, block: ManifestTask, bound: Counter[str],
-) -> dict[str, Any]:
+) -> EntryReport:
     """Decide one bound block, and write its producer when the decision says so."""
-    tid = str(block.task_id)
-    if bound[tid] > 1:
-        return {**_undecided(rel, block), 'skipped': 'multiply_bound'}
-    task = await run.task_interceptor.get_task(tid, run.project_root)
-    meta = task.get('metadata') if isinstance(task, dict) else None
-    meta = meta if isinstance(meta, dict) else {}
+    entry = EntryReport(sidecar=rel, label=block.label, task_id=str(block.task_id))
+    if bound[entry.task_id] > 1:
+        return replace(entry, skipped=SkipReason.MULTIPLY_BOUND)
+    try:
+        task = await run.tasks.get_task(entry.task_id, run.project_root)
+    except TaskNotFoundError:
+        logger.warning(
+            'resync_sidecars: %s label %s binds task %s, which does not exist (skipped: task_not_found)',
+            rel, block.label, entry.task_id,
+        )
+        return replace(entry, skipped=SkipReason.TASK_NOT_FOUND)
+    meta = _metadata_of(task)
     if not _binding_agrees(meta, rel, block.label):
-        return {**_undecided(rel, block), 'skipped': 'binding_mismatch'}
+        return replace(entry, skipped=SkipReason.BINDING_MISMATCH)
 
     sidecar_entries = mechanical_check_entries(block)
-    stamp = _stamp_of(meta)
+    stamp, invalid_stamp = _stamp_of(meta)
+    if invalid_stamp is not None:
+        logger.warning(
+            'resync_sidecars: task %s carries a delivered_checks_stamp that does not validate, '
+            'so %s label %s follows the unstamped rule — %s',
+            entry.task_id, rel, block.label, invalid_stamp,
+        )
     base_entries = await _base_entries(run, rel, block.label, sidecar_entries, stamp)
     metadata_entries = meta.get('delivered_checks') or []
     decision = decide_resync(
         sidecar=rel, label=block.label, sidecar_entries=sidecar_entries,
         metadata_entries=metadata_entries, stamp=stamp, base_entries=base_entries,
     )
-    entry = _decided(rel, block, decision, metadata_entries)
-    if task.get('status') in TERMINAL:
-        entry['skipped'] = 'terminal'
-        return entry
-    if decision.writes and not run.dry_run:
-        await _write(run, entry, meta, sidecar_entries, decision)
+    both_sides = decision.kind in _REPORT_BOTH_SIDES
+    entry = replace(
+        entry,
+        kind=decision.kind,
+        added=decision.added,
+        removed=decision.removed,
+        changed=decision.changed,
+        skipped=SkipReason.TERMINAL if task.get('status') in TERMINAL else None,
+        sidecar_checks=decision.target if both_sides else (),
+        metadata_checks=tuple(metadata_entries) if both_sides else (),
+        invalid_stamp=invalid_stamp,
+    )
+    _log_decision(entry)
+    if entry.skipped is None and decision.writes and not run.dry_run:
+        entry = await _write(run, entry, task, sidecar_entries, decision)
     return entry
 
 
-def _undecided(rel: str, block: ManifestTask) -> dict[str, Any]:
-    return {
-        'sidecar': rel, 'label': block.label, 'task_id': str(block.task_id), 'kind': None,
-        'added': [], 'removed': [], 'changed': [], 'written': False,
-    }
+def _log_decision(entry: EntryReport) -> None:
+    """One line per decided block that is not in sync.
 
-
-def _decided(
-    rel: str, block: ManifestTask, decision: ResyncDecision, metadata_entries: Sequence[Any],
-) -> dict[str, Any]:
-    entry = {
-        **_undecided(rel, block),
-        'kind': decision.kind.value,
-        'added': list(decision.added),
-        'removed': list(decision.removed),
-        'changed': list(decision.changed),
-    }
-    if decision.kind in _REPORT_BOTH_SIDES:
-        if decision.target:
-            entry['sidecar_checks'] = list(decision.target)
-        if metadata_entries:
-            entry['metadata_checks'] = list(metadata_entries)
-    log = logger.warning if decision.kind is ResyncKind.DIVERGED else logger.info
-    if decision.kind is not ResyncKind.IN_SYNC:
-        log(
-            'resync_sidecars: %s label %s (task %s) is %s', rel, block.label,
-            block.task_id, decision.kind.value,
+    WARNING only for a diverged block of a producer the re-sync may write. A
+    terminal producer's line says so and is INFO whatever its kind: the
+    re-sync never writes one, and every restart reports it again.
+    """
+    if entry.kind is None or entry.kind is ResyncKind.IN_SYNC:
+        return
+    if entry.skipped is SkipReason.TERMINAL:
+        logger.info(
+            'resync_sidecars: %s label %s (task %s) is %s (skipped: terminal)',
+            entry.sidecar, entry.label, entry.task_id, entry.kind.value,
         )
-    return entry
+        return
+    log = logger.warning if entry.kind is ResyncKind.DIVERGED else logger.info
+    log(
+        'resync_sidecars: %s label %s (task %s) is %s',
+        entry.sidecar, entry.label, entry.task_id, entry.kind.value,
+    )
+
+
+def _metadata_of(task: Mapping[str, Any]) -> Mapping[str, Any]:
+    meta = task.get('metadata')
+    return meta if isinstance(meta, Mapping) else {}
 
 
 def _binding_agrees(meta: Mapping[str, Any], rel: str, label: str) -> bool:
@@ -409,15 +560,17 @@ def _binding_agrees(meta: Mapping[str, Any], rel: str, label: str) -> bool:
     )
 
 
-def _stamp_of(meta: Mapping[str, Any]) -> DeliveredChecksStamp | None:
-    """The task's stamp; an invalid one counts as absent."""
+def _stamp_of(meta: Mapping[str, Any]) -> tuple[DeliveredChecksStamp | None, str | None]:
+    """The task's stamp, or ``None`` and why the one it carries does not validate."""
     raw = meta.get('delivered_checks_stamp')
     if raw is None:
-        return None
+        return None, None
     try:
-        return DeliveredChecksStamp.model_validate(raw)
-    except ValidationError:
-        return None
+        return DeliveredChecksStamp.model_validate(raw), None
+    except ValidationError as exc:
+        return None, '; '.join(
+            f"{'.'.join(map(str, error['loc'])) or '<stamp>'}: {error['msg']}" for error in exc.errors()
+        )
 
 
 async def _base_entries(
@@ -433,42 +586,69 @@ async def _base_entries(
         or checks_digest(sidecar_entries) == stamp.sidecar_digest
     ):
         return None
-    key = (stamp.main_at_stamp, rel)
-    if key not in run.bases:
-        run.bases[key] = await asyncio.to_thread(_load_at, run.project_root, *key)
-    doc = run.bases[key]
-    block = None if doc is None else next((b for b in doc.tasks if b.label == label), None)
+    blob = await run.blob_at(stamp.main_at_stamp, rel)
+    if blob is None:
+        return None
+    block = next((b for b in (await run.doc(blob)).tasks if b.label == label), None)
     return None if block is None else mechanical_check_entries(block)
+
+
+def _decision_inputs(task: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What a block's decision and its write are taken from."""
+    meta = _metadata_of(task)
+    return (
+        task.get('status') in TERMINAL,
+        meta.get('prd_path'),
+        meta.get('prd_task_label'),
+        meta.get('delivered_checks'),
+        meta.get('delivered_checks_stamp'),
+    )
 
 
 async def _write(
     run: _Pass,
-    entry: dict[str, Any],
-    meta: Mapping[str, Any],
+    entry: EntryReport,
+    task: Mapping[str, Any],
     sidecar_entries: Sequence[dict[str, Any]],
     decision: ResyncDecision,
-) -> None:
-    """Screen what the write introduces or changes, then write the checks and a fresh stamp."""
+) -> EntryReport:
+    """Screen what the write introduces or changes, then write the checks and a fresh stamp.
+
+    The task is read again after the screen, the slow step, and written only
+    if what the decision was taken from has not moved: a task-record repair
+    that lands during the pass is kept, and the block is retried on the next
+    pass. That narrows the read-to-write window to the second read's own
+    await; it does not close it, since ``update_task`` takes no expected
+    value for metadata.
+    """
+    meta = _metadata_of(task)
     to_screen = [check for check in decision.target if check['name'] in decision.to_screen]
     files = meta.get('files')
     screened = await asyncio.to_thread(
         screen_label_checks,
         to_screen,
         files=[f for f in files if isinstance(f, str)] if isinstance(files, list) else [],
-        sidecar_rel=entry['sidecar'],
+        sidecar_rel=entry.sidecar,
         project_root=run.project_root,
     )
-    _report_screen(entry, screened)
+    entry = _with_screen(entry, screened)
     written = _written_list(decision, meta.get('delivered_checks') or [], screened)
     stamp = DeliveredChecksStamp(
-        sidecar=entry['sidecar'],
-        label=entry['label'],
+        sidecar=entry.sidecar,
+        label=entry.label,
         sidecar_digest=checks_digest(sidecar_entries),
         copied_digest=checks_digest(written),
         main_at_stamp=run.commit,
     )
-    resp = await run.task_interceptor.update_task(
-        entry['task_id'],
+    if _decision_inputs(await run.tasks.get_task(entry.task_id, run.project_root)) != _decision_inputs(task):
+        logger.info(
+            'resync_sidecars: task %s changed while %s label %s was screened; not written, '
+            'retried on the next pass',
+            entry.task_id, entry.sidecar, entry.label,
+        )
+        return replace(entry, errors=('the task changed between the read and the write; not written',))
+    resp = await run.tasks.update_task(
+        entry.task_id,
         run.project_root,
         metadata=json.dumps({'delivered_checks': written, 'delivered_checks_stamp': stamp.model_dump()}),
         agent_id=run.agent_id,
@@ -476,38 +656,34 @@ async def _write(
     if not interceptor_write_succeeded(resp):
         logger.warning(
             'resync_sidecars: update_task rejected the write for %s label %s (task %s): %r',
-            entry['sidecar'], entry['label'], entry['task_id'], resp,
+            entry.sidecar, entry.label, entry.task_id, resp,
         )
-        entry['errors'] = [f'update_task rejected the delivered_checks write — {resp!r}']
-        return
-    entry['written'] = True
+        return replace(entry, errors=(f'update_task rejected the delivered_checks write — {resp!r}',))
     logger.info(
         'resync_sidecars: wrote %d delivered_checks for %s label %s (task %s)',
-        len(written), entry['sidecar'], entry['label'], entry['task_id'],
+        len(written), entry.sidecar, entry.label, entry.task_id,
     )
+    return replace(entry, written=True)
 
 
-def _report_screen(entry: dict[str, Any], screened: ScreenedChecks) -> None:
-    """Attach the screen's refusals and substitutions to *entry*, and log what needs a look."""
-    refused = [
+def _with_screen(entry: EntryReport, screened: ScreenedChecks) -> EntryReport:
+    """*entry* with the screen's refusals and substitutions; logs what needs a look."""
+    refused = tuple(
         {'name': r.finding.check_name, 'code': r.finding.code, 'reason': r.reason}
         for r in screened.refused
-    ]
+    )
     for item in refused:
         logger.warning(
             'resync_sidecars: refusing delivered_check %r for %s label %s (task %s) — %s',
-            item['name'], entry['sidecar'], entry['label'], entry['task_id'], item['reason'],
+            item['name'], entry.sidecar, entry.label, entry.task_id, item['reason'],
         )
     for finding in screened.errored:
         logger.warning(
             'resync_sidecars: could not evaluate delivered_check %r for %s label %s — '
             'copying it unvalidated: %s',
-            finding.check_name, entry['sidecar'], entry['label'], finding.message,
+            finding.check_name, entry.sidecar, entry.label, finding.message,
         )
-    if refused:
-        entry['refused'] = refused
-    if screened.substitutions:
-        entry['substitutions'] = list(screened.substitutions)
+    return replace(entry, refused=refused, substitutions=screened.substitutions)
 
 
 def _written_list(
@@ -531,12 +707,6 @@ def _load_blob(project_root: str, blob: str) -> CapabilityManifestDoc:
     return parse_capability_manifest(yaml.safe_load(read_blob_text(project_root, blob)))
 
 
-def _load_at(project_root: str, commit: str, rel: str) -> CapabilityManifestDoc | None:
-    """Synchronous: sidecar *rel* as it stood at *commit*; ``None`` when it was not tracked there."""
-    blob = tracked_sidecar_blobs(project_root, commit).get(rel)
-    return None if blob is None else _load_blob(project_root, blob)
-
-
 # ---------------------------------------------------------------------------
 # The periodic sweep: one pass per project root, unchanged sidecars skipped.
 # ---------------------------------------------------------------------------
@@ -549,17 +719,17 @@ class ManifestResyncSweeper:
     """One re-sync pass per project root, over the sidecars whose blob at ``main`` changed.
 
     Its one piece of state is, per (root, sidecar), the blob sha of that
-    sidecar's last CLEAN pass: no error and no rejected write. So a failed
-    sidecar is retried on the next pass, while a reported-only one
-    (diverged, awaiting_landing, a terminal producer) waits for its blob to
-    change. The state is in memory: a restart re-reads every sidecar once,
-    which the idempotent decision makes safe. *resync* is the pass itself,
-    injectable so a test can count its calls.
+    sidecar's last :attr:`SidecarReport.clean` pass. So a failed sidecar is
+    retried on the next pass, while a reported-only one (diverged,
+    awaiting_landing, a skipped block) waits for its blob to change. The
+    state is in memory: a restart re-reads every sidecar once, which the
+    idempotent decision makes safe. *resync* is the pass itself, injectable
+    so a test can count its calls.
     """
 
     def __init__(
         self,
-        task_interceptor: Any,
+        task_interceptor: ResyncTaskStore,
         *,
         resync: Callable[..., Awaitable[ResyncReport]] = resync_sidecars,
     ) -> None:
@@ -585,16 +755,9 @@ class ManifestResyncSweeper:
             listing=listing,
         )
         for sidecar in report.sidecars:
-            if _clean(sidecar):
-                self._clean[(project_root, sidecar['path'])] = listing.blobs[sidecar['path']]
+            if sidecar.clean:
+                self._clean[(project_root, sidecar.path)] = listing.blobs[sidecar.path]
         logger.info(
             'manifest_resync: swept %d changed sidecar(s) of %s at %s',
             len(changed), project_root, listing.commit,
         )
-
-
-def _clean(sidecar_report: Mapping[str, Any]) -> bool:
-    """No error on the sidecar or any of its entries, a rejected write included."""
-    return not sidecar_report['errors'] and not any(
-        entry.get('errors') for entry in sidecar_report['entries']
-    )

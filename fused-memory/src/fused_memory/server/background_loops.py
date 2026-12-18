@@ -19,7 +19,7 @@ from fused_memory.middleware.recurrence_mint import (
     run_remint_sweep_loop,
 )
 from fused_memory.models.scope import is_phantom_project_root
-from fused_memory.server.manifest_resync import ManifestResyncSweeper
+from fused_memory.server.manifest_resync import ManifestResyncSweeper, ResyncTaskStore
 from fused_memory.server.tools import _checkpoint_overrides_db_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
@@ -555,7 +555,7 @@ def start_followup_repromote_sweep(
 
 def start_manifest_resync_sweep(
     config: FusedMemoryConfig,
-    task_interceptor: object,
+    task_interceptor: ResyncTaskStore,
     project_roots: Iterable[str],
 ) -> asyncio.Task[None] | None:
     """Spawn the capability-manifest re-sync sweep, and RETURN its handle for teardown.

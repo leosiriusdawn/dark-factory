@@ -190,8 +190,13 @@ async def _awaiting_landing(stack: HermeticTaskStack, main: Path, tmp_path: Path
     return 'awaiting_landing'
 
 
+async def _missing_task(stack: HermeticTaskStack, main: Path, tmp_path: Path) -> None:
+    write_prd_family(main, 'foo', [('alpha', 999999, [FIRST])])
+    commit_all(main, 'bind a task that does not exist')
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('arrange', [_diverged, _terminal, _awaiting_landing])
+@pytest.mark.parametrize('arrange', [_diverged, _terminal, _awaiting_landing, _missing_task])
 async def test_a_report_only_entry_is_remembered_as_clean(tmp_path: Path, main_repo: Path, arrange) -> None:
     async with hermetic_task_stack(main_repo) as stack:
         kind = await arrange(stack, main_repo, tmp_path)
