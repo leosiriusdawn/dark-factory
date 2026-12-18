@@ -21,6 +21,8 @@ import pytest
 import yaml
 from _usage_gate_test_helpers import (
     SCOPE,
+    cap_banner,
+    cap_result,
     make_mock_cost_store,
     ok_result,
     scripted_invoke,
@@ -34,12 +36,12 @@ from shared.account_reserve import (
     WorkClassSource,
     WorkKind,
 )
-from shared.account_state import AccountLease, AccountState, PoolFrozen
+from shared.account_state import AccountLease, AccountPhase, AccountState, PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
 from shared.invocation_outcome import OK, AuthFailed, CapHit
-from shared.testing import make_gate_mock
+from shared.testing import drive_to, make_gate_mock, observe_alone
 from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.usage_gate import InvokeSlot, UsageGate
@@ -150,21 +152,37 @@ def lease_only(gate: UsageGate, name: str) -> AccountLease:
     return lease
 
 
-def cap(
-    gate: UsageGate, name: str, *, resets_at: datetime | None = None, scope: str | None = None
-) -> None:
-    slot = InvokeSlot(gate, lease_only(gate, name), scope=scope)
-    slot.report(CapHit(reason='test cap', resets_at=resets_at))
+def cap(gate: UsageGate, name: str, *, resets_at: datetime | None = None) -> None:
+    """Cap account *name* until *resets_at* (None: no known reset) through the public seam."""
+    drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
+
+
+def reopen(gate: UsageGate, name: str) -> None:
+    """Reopen capped account *name* for its probe, as the clock reaching its reset does."""
+    drive_to(gate, name, AccountPhase.PROBING)
+
+
+def cap_scope(gate: UsageGate, name: str, resets_in: timedelta) -> None:
+    """Cap only account *name*'s SCOPE, resetting *resets_in* from now (whole minutes)."""
+    observe_alone(
+        gate, name, cap_result(cap_banner(resets_in)), scope=SCOPE, work_class=ESSENTIAL,
+    )
 
 
 def auth_fail(gate: UsageGate, name: str) -> None:
-    InvokeSlot(gate, lease_only(gate, name)).report(AuthFailed(status=401))
+    drive_to(gate, name, AccountPhase.AUTH_FAILED)
 
 
 def cap_all_but(gate: UsageGate, *keep: str) -> None:
     for name in ACCOUNTS:
         if name not in keep:
             cap(gate, name)
+
+
+def whole_minutes_until(instant: datetime) -> timedelta:
+    """The whole minutes from now to *instant*: a relative banner reset that lands within a
+    minute before it."""
+    return (instant - datetime.now(UTC)) // timedelta(minutes=1) * timedelta(minutes=1)
 
 
 def leased_name(gate: UsageGate, *, work_class: WorkClassSource | None = None) -> str | None:
@@ -563,11 +581,11 @@ class TestScheduleDrift:
         ]
         assert await events(store, 'reserve_schedule_drift') == expected
 
-        assert await gate.wait_for_open(timeout=0) is True
+        reopen(gate, RESERVE)
         cap(gate, RESERVE, resets_at=NEXT_RESET + timedelta(minutes=50))
         assert await events(store, 'reserve_schedule_drift') == expected
 
-        assert await gate.wait_for_open(timeout=0) is True
+        reopen(gate, RESERVE)
         refused = gate.reserve_refusal(LOW)
         assert refused is not None
         assert refused.release_at == RELEASE_AT
@@ -588,7 +606,7 @@ class TestScheduleDrift:
         store = make_mock_cost_store()
         gate = make_reserve_gate(tmp_path, clock=FakeClock(), cost_store=store)
 
-        cap(gate, RESERVE, scope=SCOPE, resets_at=NEXT_RESET + timedelta(hours=1))
+        cap_scope(gate, RESERVE, whole_minutes_until(NEXT_RESET + timedelta(hours=1)))
 
         assert len(await events(store, 'cap_hit')) == 1
         assert await events(store, 'reserve_schedule_drift') == []
@@ -602,7 +620,7 @@ class TestWithoutAStore:
 
         cap(gate, RESERVE, resets_at=NEXT_RESET + timedelta(hours=1))
         cap_all_but(gate, RESERVE)
-        assert await gate.wait_for_open(timeout=0) is True
+        reopen(gate, RESERVE)
         auth_fail(gate, RESERVE)
 
         assert gate.capped_account_names == ACCOUNTS[:-1]
