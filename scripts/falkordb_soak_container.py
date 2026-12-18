@@ -57,6 +57,10 @@ EXPIRES_AT_LABEL = "dark-factory.soak.expires-at"
 # A pair member's config file: redis-server reads a leading non-option REDIS_ARGS token as its config file.
 # It sits outside the data dir, so 6.4's run.sh still sees a data dir holding redis files alone.
 SOAK_CONFIG_IN_CONTAINER = "/var/lib/falkordb/soak-replica.conf"
+REPLICA_PORT = "6379"
+# Run by `sh -c SCRIPT sh ARGS...`: names arrive as positional args, never spliced into the script text.
+WRITE_REPLICAOF_SCRIPT = 'printf "replicaof %s ' + REPLICA_PORT + '\\n" "$1" > "$2"'
+CLEAR_CONFIG_SCRIPT = ': > "$1"'
 
 
 class NotAPrivateContainer(ValueError):
@@ -199,6 +203,100 @@ class Harness:
         return wait_until_served(self.run, name, deadline_secs, clock=self.clock, sleep=self.sleep,
                                  poll_secs=self.poll_secs)
 
+    def wait_until_linked(self, name: str, deadline_secs: float) -> "LinkWait":
+        return wait_until_linked(self, name, deadline_secs)
+
+
+def _optional_int(fields: dict[str, str], key: str) -> int | None:
+    return int(fields[key]) if key in fields else None
+
+
+@dataclass(frozen=True)
+class ReplicationState:
+    """One server's INFO replication, as the fields replicate, promote and force-full-resync judge."""
+
+    role: str
+    master_host: str | None
+    master_link_status: str | None
+    master_sync_in_progress: int | None
+    master_repl_offset: int
+    slave_repl_offset: int | None
+    connected_slaves: int
+
+    @classmethod
+    def parse(cls, info_text: str) -> "ReplicationState":
+        fields = parse_info_fields(info_text)
+        return cls(
+            role=fields["role"],
+            master_host=fields.get("master_host"),
+            master_link_status=fields.get("master_link_status"),
+            master_sync_in_progress=_optional_int(fields, "master_sync_in_progress"),
+            master_repl_offset=int(fields["master_repl_offset"]),
+            slave_repl_offset=_optional_int(fields, "slave_repl_offset"),
+            connected_slaves=int(fields.get("connected_slaves", "0")),
+        )
+
+    @classmethod
+    def read(cls, harness: "Harness", name: str) -> "ReplicationState":
+        return cls.parse(harness.check(redis_cli(name, "INFO", "replication")))
+
+    @property
+    def linked(self) -> bool:
+        return self.role == "slave" and self.master_link_status == "up" and self.master_sync_in_progress == 0
+
+    def is_linked_replica_of(self, master: str) -> bool:
+        return self.linked and self.master_host == master
+
+
+@dataclass(frozen=True)
+class SyncCounters:
+    """A master's INFO stats resync counters: how many full and accepted partial resyncs it has served."""
+
+    sync_full: int
+    sync_partial_ok: int
+
+    @classmethod
+    def parse(cls, info_text: str) -> "SyncCounters":
+        fields = parse_info_fields(info_text)
+        return cls(int(fields["sync_full"]), int(fields["sync_partial_ok"]))
+
+    @classmethod
+    def read(cls, harness: "Harness", name: str) -> "SyncCounters":
+        return cls.parse(harness.check(redis_cli(name, "INFO", "stats")))
+
+
+class LinkOutcome(enum.Enum):
+    LINKED = "linked"
+    TIMED_OUT = "timed_out"
+    EXITED = "exited"
+
+
+@dataclass(frozen=True)
+class LinkWait:
+    outcome: LinkOutcome
+    seconds: float
+    state: ReplicationState | None
+    exit_code: int | None = None
+
+
+def wait_until_linked(harness: "Harness", name: str, deadline_secs: float) -> LinkWait:
+    """Poll INFO replication until ``name`` is a replica whose link is up and whose sync has finished."""
+    started = harness.clock()
+    last: ReplicationState | None = None
+    while True:
+        container = ContainerState.read(harness.run, name)
+        if container.status != "running":
+            return LinkWait(LinkOutcome.EXITED, harness.clock() - started, last, container.exit_code)
+        reply = harness.run(redis_cli(name, "INFO", "replication"))
+        if reply.returncode == 0:
+            last = ReplicationState.parse(reply.stdout)
+        elapsed = harness.clock() - started
+        if last is not None and last.linked:
+            return LinkWait(LinkOutcome.LINKED, elapsed, last)
+        if elapsed >= deadline_secs:
+            return LinkWait(LinkOutcome.TIMED_OUT, elapsed, last)
+        harness.sleep(harness.poll_secs)
+
 
 def outcome_record(outcome: StartOutcome) -> dict[str, Any]:
     return {
@@ -270,6 +368,74 @@ def _copy_empty_soak_config(harness: Harness, name: str) -> None:
 
 def _config_file(harness: Harness, name: str) -> str:
     return parse_info_fields(harness.check(redis_cli(name, "INFO", "server"))).get("config_file", "")
+
+
+def _require_pair_member(harness: Harness, name: str) -> None:
+    config_file = _config_file(harness, name)
+    if config_file != SOAK_CONFIG_IN_CONTAINER:
+        raise HarnessFailed(f"{name} reads config file {config_file!r}, not {SOAK_CONFIG_IN_CONTAINER!r}: it was "
+                            "not started as a pair member (start --network), so a replicaof would not persist")
+
+
+def _write_replica_config(harness: Harness, name: str, master: str | None) -> None:
+    """Persist ``replicaof <master>`` in ``name``'s soak config, or clear it when ``master`` is None."""
+    if master is None:
+        harness.check(["docker", "exec", name, "sh", "-c", CLEAR_CONFIG_SCRIPT, "sh", SOAK_CONFIG_IN_CONTAINER])
+    else:
+        harness.check(["docker", "exec", name, "sh", "-c", WRITE_REPLICAOF_SCRIPT, "sh", master,
+                       SOAK_CONFIG_IN_CONTAINER])
+
+
+def _read_replica_config(harness: Harness, name: str) -> str:
+    return harness.check(["docker", "exec", name, "cat", SOAK_CONFIG_IN_CONTAINER])
+
+
+def _replicaof(harness: Harness, name: str, master: str | None) -> None:
+    """redis-cli prints an error reply on stdout and exits 0, so anything but OK is a failure."""
+    target = [master, REPLICA_PORT] if master is not None else ["NO", "ONE"]
+    reply = harness.check(redis_cli(name, "REPLICAOF", *target)).strip()
+    if reply != "OK":
+        raise HarnessFailed(f"REPLICAOF {' '.join(target)} on {name} answered {reply!r}")
+
+
+def _pair_names(args: argparse.Namespace) -> tuple[str, str]:
+    replica, master = require_private_name(args.replica), require_private_name(args.master)
+    if replica == master:
+        raise HarnessFailed(f"--replica and --master are both {replica!r}")
+    return replica, master
+
+
+def _link_record(wait: LinkWait) -> dict[str, Any]:
+    return {
+        "outcome": wait.outcome.value,
+        "seconds": round(wait.seconds, 3),
+        "exit_code": wait.exit_code,
+        "replica": dataclasses.asdict(wait.state) if wait.state is not None else None,
+    }
+
+
+def _master_state(harness: Harness, master: str) -> dict[str, Any] | None:
+    reply = harness.run(redis_cli(master, "INFO", "replication"))
+    return dataclasses.asdict(ReplicationState.parse(reply.stdout)) if reply.returncode == 0 else None
+
+
+def replicate(args: argparse.Namespace, harness: Harness) -> int:
+    """Make --replica a persistent replica of --master and wait until its first sync has finished."""
+    replica, master = _pair_names(args)
+    _require_pair_member(harness, replica)
+    _write_replica_config(harness, replica, master)
+    _replicaof(harness, replica, master)
+    wait = harness.wait_until_linked(replica, args.deadline_secs)
+    record = {
+        "replica_name": replica,
+        "master_name": master,
+        **_link_record(wait),
+        "config_text": _read_replica_config(harness, replica) if wait.outcome is not LinkOutcome.EXITED else None,
+        "master": _master_state(harness, master),
+    }
+    write_record(args.out, record)
+    log(f"{replica} -> {master}: {wait.outcome.value} after {wait.seconds:.1f}s")
+    return 0 if wait.outcome is LinkOutcome.LINKED else 1
 
 
 def create_network(args: argparse.Namespace, harness: Harness) -> int:
@@ -555,6 +721,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     remove_cmd = commands.add_parser("remove", help="force-remove a private container")
     remove_cmd.add_argument("--name", required=True)
     remove_cmd.set_defaults(handler=remove)
+
+    pair = argparse.ArgumentParser(add_help=False)
+    pair.add_argument("--replica", required=True, help="private pair member to act on as the replica")
+    pair.add_argument("--master", required=True, help="private pair member, addressed by its container name")
+
+    replicate_cmd = commands.add_parser("replicate", parents=[polling, pair],
+                                        help="persistently make --replica a replica of --master")
+    replicate_cmd.set_defaults(handler=replicate)
 
     expired_cmd = commands.add_parser("expired", help="list private containers past their expiry label")
     expired_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
