@@ -97,10 +97,14 @@ BUCKET_LADDER: tuple[tuple[int | None, int], ...] = (
 )
 
 TRAILING_WINDOW_LADDER: tuple[tuple[int | None, int], ...] = (
+    (24, 6 * 60),          # ≤ 24 h → each point counts the trailing 6 h
     (14 * 24, 24 * 60),    # ≤ 14 d → each point counts the trailing day
     (None, 7 * 24 * 60),   # > 14 d → each point counts the trailing week
 )
-"""(max_window_hours | None, trailing_minutes): how far back each landing-rate point counts."""
+"""(max_window_hours | None, trailing_minutes): how far back each landing-rate point counts.
+
+Each tier's trailing window is shorter than the windows it serves, so the newest point is not the window mean.
+"""
 
 
 def _cutoff_iso(hours: int, *, now: datetime | None = None) -> str:
