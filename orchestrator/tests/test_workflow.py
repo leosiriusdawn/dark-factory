@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
+import sqlite3
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,9 +46,10 @@ from shared.task_statuses import TaskStatus
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
-from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
+from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, MergeRequest
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.rebase_drops import DroppedCommit
 from orchestrator.verify import VerifyResult
@@ -1363,6 +1366,66 @@ def _merge_phase_ready_workflow(
     return wf
 
 
+async def _submit_with_a_resolving_consumer(
+    tmp_path: Path,
+    *,
+    scheduler: MagicMock | None = None,
+    merge_worker: object | None = None,
+    event_store: EventStore | None = None,
+) -> WorkflowOutcome:
+    """Task B's ``_submit_to_merge_queue`` outcome over a real queue and registry.
+
+    One consumer takes the request off the queue and resolves it ``done``. The
+    plan is empty, so the plan-files gate is skipped.
+    """
+    real_queue: asyncio.Queue = asyncio.Queue()
+
+    assignment = MagicMock()
+    assignment.task_id = 'B'
+    assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
+    assignment.modules = []
+
+    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
+    config.fused_memory.project_id = 'dark_factory'
+    config.fused_memory.url = 'http://localhost:8002'
+    config.max_review_cycles = 2
+    config.max_amendment_rounds = 1
+    config.lock_depth = 2
+    config.steward_completion_timeout = 300.0
+    config.project_root = tmp_path
+
+    wt = tmp_path / 'wt'
+    wt.mkdir(parents=True, exist_ok=True)
+
+    wf = TaskWorkflow(
+        assignment=assignment,
+        config=config,
+        git_ops=MagicMock(),
+        scheduler=scheduler if scheduler is not None else MagicMock(),
+        briefing=MagicMock(),
+        mcp=MagicMock(),
+        merge_queue=real_queue,
+        merge_inflight_registry=InFlightMergeRegistry(),
+        merge_worker=merge_worker,
+        event_store=event_store,
+    )
+    wf.worktree = wt
+    wf.plan = {}          # empty → _task_files=None → gate skipped
+    wf._base_commit = None
+    wf._module_configs = []
+    wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)  # task-1923
+
+    async def _consumer():
+        req = await real_queue.get()
+        req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
+
+    consumer_task = asyncio.create_task(_consumer())
+    outcome = await wf._submit_to_merge_queue('B')
+    await consumer_task
+    return outcome
+
+
 @pytest.mark.asyncio
 class TestMergePhaseGraceStampLifecycle:
     """task 2753: TaskWorkflow drives the Scheduler merge-phase grace stamp —
@@ -1376,55 +1439,9 @@ class TestMergePhaseGraceStampLifecycle:
         """_submit_to_merge_queue calls scheduler.clear_merge_phase(task_id)
         once the durable enqueue/attach resolves (the merge_queued durability
         line)."""
-        import asyncio
-
-        from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome
-
-        real_queue: asyncio.Queue = asyncio.Queue()
-        registry = InFlightMergeRegistry()
-
-        assignment = MagicMock()
-        assignment.task_id = 'B'
-        assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
-        assignment.modules = []
-
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
-        config.fused_memory.project_id = 'dark_factory'
-        config.fused_memory.url = 'http://localhost:8002'
-        config.max_review_cycles = 2
-        config.max_amendment_rounds = 1
-        config.lock_depth = 2
-        config.steward_completion_timeout = 300.0
-        config.project_root = tmp_path
-
-        wt = tmp_path / 'wt'
-        wt.mkdir(parents=True, exist_ok=True)
-
         scheduler = MagicMock()
-        wf = TaskWorkflow(
-            assignment=assignment,
-            config=config,
-            git_ops=MagicMock(),
-            scheduler=scheduler,
-            briefing=MagicMock(),
-            mcp=MagicMock(),
-            merge_queue=real_queue,
-            merge_inflight_registry=registry,
-        )
-        wf.worktree = wt
-        wf.plan = {}          # empty → _task_files=None → gate skipped
-        wf._base_commit = None
-        wf._module_configs = []
-        wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)  # task-1923
 
-        async def _worker():
-            req = await real_queue.get()
-            req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
-
-        worker_task = asyncio.create_task(_worker())
-        outcome = await wf._submit_to_merge_queue('B')
-        await worker_task
+        outcome = await _submit_with_a_resolving_consumer(tmp_path, scheduler=scheduler)
 
         assert outcome == WorkflowOutcome.DONE
         scheduler.clear_merge_phase.assert_called_once_with('B')
@@ -1474,56 +1491,10 @@ class TestSubmitRecordsTheWorkersPipelineDepth:
 
     @staticmethod
     async def _submit(tmp_path: Path, merge_worker: object | None) -> list[dict]:
-        import json
-        import sqlite3
-
-        from orchestrator.event_store import EventStore
-        from orchestrator.merge_lane.worker import InFlightMergeRegistry
-
-        real_queue: asyncio.Queue = asyncio.Queue()
-        assignment = MagicMock()
-        assignment.task_id = 'B'
-        assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
-        assignment.modules = []
-
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.git.branch_prefix = 'task/'
-        config.fused_memory.project_id = 'dark_factory'
-        config.fused_memory.url = 'http://localhost:8002'
-        config.max_review_cycles = 2
-        config.max_amendment_rounds = 1
-        config.lock_depth = 2
-        config.steward_completion_timeout = 300.0
-        config.project_root = tmp_path
-
-        wt = tmp_path / 'wt'
-        wt.mkdir(parents=True, exist_ok=True)
         db_path = tmp_path / 'events.db'
-        wf = TaskWorkflow(
-            assignment=assignment,
-            config=config,
-            git_ops=MagicMock(),
-            scheduler=MagicMock(),
-            briefing=MagicMock(),
-            mcp=MagicMock(),
-            merge_queue=real_queue,
-            merge_inflight_registry=InFlightMergeRegistry(),
-            merge_worker=merge_worker,
-            event_store=EventStore(db_path, 'run-5622'),
+        outcome = await _submit_with_a_resolving_consumer(
+            tmp_path, merge_worker=merge_worker, event_store=EventStore(db_path, 'run-5622'),
         )
-        wf.worktree = wt
-        wf.plan = {}
-        wf._base_commit = None
-        wf._module_configs = []
-        wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)
-
-        async def _worker():
-            req = await real_queue.get()
-            req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
-
-        worker_task = asyncio.create_task(_worker())
-        outcome = await wf._submit_to_merge_queue('B')
-        await worker_task
         assert outcome == WorkflowOutcome.DONE
 
         conn = sqlite3.connect(str(db_path))

@@ -1590,7 +1590,7 @@ class TestSubmitVerifiedGreenMergeRequest:
         event_store: EventStore | None = None,
         merge_queue: asyncio.Queue | None = None,
         config: Any = None,
-        **forwarded: Any,
+        pipeline_depth: Callable[[], int] | None = None,
     ):
         from orchestrator.merge_lane.types import QueuedBranch
 
@@ -1612,7 +1612,7 @@ class TestSubmitVerifiedGreenMergeRequest:
             marker_key=marker_key,
             done_callback=done_callback or (lambda fut: None),
             update_task=update_task or AsyncMock(return_value=True),
-            **forwarded,
+            pipeline_depth=pipeline_depth,
         )
         return req, queue
 
