@@ -11,7 +11,9 @@ exactly as the code under test does not. Property tests are seeded
 
 from __future__ import annotations
 
+import dataclasses
 import random
+import re
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -19,11 +21,15 @@ import pytest
 from dashboard.data.rate_series import (
     DEFAULT_FIXED_ORIGIN,
     MONDAY_1970_EPOCH,
+    RATE_WINDOW_SPEC,
     CalendarStep,
     CalendarUnit,
     FixedStep,
+    RateWindowSpec,
+    TickLabel,
     align_ceil,
     align_floor,
+    build_rate_series,
 )
 
 # The PRD §5 C1 item 1 example instant, and an hour-aligned sibling for the
@@ -51,6 +57,19 @@ ALL_TICK_CANDIDATES = (
     CalendarStep(unit=CalendarUnit.MONTH, count=6),
     CalendarStep(unit=CalendarUnit.YEAR),
 )
+
+
+def _build(**overrides):
+    """build_rate_series with test defaults: one empty weighted key on 24h at NOW_1347."""
+    kwargs: dict = {
+        'sources': {'landings': ()},
+        'source_kind': 'weighted_instants',
+        'window_key': '24h',
+        'now': NOW_1347,
+        'unit': 'landings/day',
+    }
+    kwargs.update(overrides)
+    return build_rate_series(**kwargs)
 
 
 # --- Section 1: UTC time grid ------------------------------------------------
@@ -183,3 +202,136 @@ def test_alignment_properties(seed):
             else:
                 # ceil is the very next boundary: nothing aligned lies strictly between.
                 assert align_floor(ceil - timedelta(microseconds=1), step) == floor
+
+
+# --- Section 1: window ladder ------------------------------------------------
+
+
+_EXPECTED_LADDER = {
+    '24h': (timedelta(hours=24), FixedStep(15), 360, FixedStep(60), FixedStep(180), TickLabel.HOUR),
+    '7d': (timedelta(days=7), FixedStep(60), 1440, FixedStep(360), FixedStep(1440), TickLabel.WEEKDAY),
+    '28d': (timedelta(days=28), FixedStep(360), 10080, FixedStep(1440), FixedStep(4320), TickLabel.DAY),
+    '30d': (timedelta(days=30), FixedStep(360), 10080, FixedStep(1440), FixedStep(4320), TickLabel.DAY),
+    '90d': (
+        timedelta(days=90), FixedStep(1440), 10080, FixedStep(1440),
+        FixedStep(10080, origin=MONDAY_1970_EPOCH), TickLabel.DAY,
+    ),
+}
+
+
+class TestRateWindowSpecTable:
+    def test_exactly_the_five_fixed_windows(self):
+        assert set(RATE_WINDOW_SPEC) == set(_EXPECTED_LADDER)
+
+    @pytest.mark.parametrize('window_key', sorted(_EXPECTED_LADDER))
+    def test_table_values(self, window_key):
+        spec = RATE_WINDOW_SPEC[window_key]
+        window, smooth_step, trailing, bin_step, tick_step, tick_label = _EXPECTED_LADDER[window_key]
+        assert spec.window_key == window_key
+        assert spec.window == window
+        assert spec.smooth_step == smooth_step
+        assert spec.trailing_minutes == trailing
+        assert spec.bin_step == bin_step
+        assert spec.tick_step == tick_step
+        assert spec.tick_label is tick_label
+
+    def test_tick_origins(self):
+        assert RATE_WINDOW_SPEC['90d'].tick_step.origin == MONDAY_1970_EPOCH  # pyright: ignore[reportAttributeAccessIssue]
+        assert RATE_WINDOW_SPEC['28d'].tick_step.origin == DEFAULT_FIXED_ORIGIN  # pyright: ignore[reportAttributeAccessIssue]
+        assert RATE_WINDOW_SPEC['30d'].tick_step.origin == DEFAULT_FIXED_ORIGIN  # pyright: ignore[reportAttributeAccessIssue]
+
+    def test_mapping_is_read_only(self):
+        with pytest.raises(TypeError):
+            RATE_WINDOW_SPEC['24h'] = RATE_WINDOW_SPEC['7d']  # pyright: ignore[reportIndexIssue]
+
+
+# Each case changes the valid 24h spec so that exactly ONE structural invariant
+# breaks; the error must name the field it blames and that field's value.
+_INVALID_SPECS = [
+    pytest.param({'trailing_minutes': 350}, 'trailing_minutes', id='trailing-not-multiple-of-step'),
+    pytest.param({'trailing_minutes': 45}, 'trailing_minutes', id='trailing-under-4-steps'),
+    pytest.param({'bin_step': FixedStep(36)}, 'bin_step', id='bin-not-multiple-of-step'),
+    pytest.param({'tick_step': FixedStep(30)}, 'tick_step', id='tick-under-bin'),
+    pytest.param({'tick_step': FixedStep(150)}, 'tick_step', id='tick-not-multiple-of-bin'),
+    pytest.param({'window': timedelta(hours=20)}, 'window', id='window-under-4-trailing'),
+    pytest.param({'window': timedelta(days=3)}, 'tick_step', id='over-13-ticks'),
+    pytest.param({'smooth_step': FixedStep(1)}, 'smooth_step', id='over-525-points'),
+    pytest.param(
+        {'smooth_step': FixedStep(5), 'bin_step': FixedStep(10)}, 'bin_step', id='over-125-bins',
+    ),
+]
+
+
+@pytest.mark.parametrize(('changes', 'field'), _INVALID_SPECS)
+def test_rate_window_spec_rejects_structural_violations(changes, field):
+    with pytest.raises(ValueError) as caught:
+        dataclasses.replace(RATE_WINDOW_SPEC['24h'], **changes)
+    message = str(caught.value)
+    assert f'{field}=' in message
+    assert repr(changes[field]) in message
+
+
+def test_unknown_window_key_names_the_key_and_the_offer():
+    with pytest.raises(ValueError, match="'5d'") as caught:
+        _build(window_key='5d')
+    for offered in ('24h', '7d', '28d', '30d', '90d', 'all'):
+        assert offered in str(caught.value)
+
+
+def test_unknown_source_kind_names_the_parameter():
+    with pytest.raises(ValueError, match="source_kind.*'pings'"):
+        _build(source_kind='pings')
+
+
+def _bin_width(series) -> tuple[int | None, int | None]:
+    return series.bins.width_minutes, series.bins.width_months
+
+
+# (span length, smooth step, trailing, bin width minutes, bin width months), at and
+# just past every band boundary of the C1 `all` table (upper bounds inclusive).
+_ALL_BANDS = [
+    pytest.param(timedelta(days=1), 60, 360, 60, None, id='1d'),
+    pytest.param(timedelta(days=2), 60, 360, 60, None, id='2d'),
+    pytest.param(timedelta(days=2, hours=1), 60, 360, 360, None, id='2d+1h'),
+    pytest.param(timedelta(days=3), 60, 360, 360, None, id='3d'),
+    pytest.param(timedelta(days=3, hours=1), 360, 1440, 360, None, id='3d+1h'),
+    pytest.param(timedelta(days=14), 360, 1440, 360, None, id='14d'),
+    pytest.param(timedelta(days=14, hours=1), 360, 10080, 1440, None, id='14d+1h'),
+    pytest.param(timedelta(days=30), 360, 10080, 1440, None, id='30d'),
+    pytest.param(timedelta(days=30, hours=1), 1440, 10080, 1440, None, id='30d+1h'),
+    pytest.param(timedelta(days=120), 1440, 10080, 1440, None, id='120d'),
+    pytest.param(timedelta(days=120, hours=1), 1440, 10080, 10080, None, id='120d+1h'),
+    pytest.param(timedelta(days=400), 1440, 10080, 10080, None, id='400d'),
+    pytest.param(timedelta(days=400, hours=1), 10080, 40320, None, 1, id='400d+1h'),
+    pytest.param(timedelta(days=3650), 10080, 40320, None, 1, id='3650d'),
+    pytest.param(timedelta(days=4000), 10080, 40320, None, 1, id='4000d-truncated'),
+]
+
+
+@pytest.mark.parametrize(('age', 'step', 'trailing', 'bin_minutes', 'bin_months'), _ALL_BANDS)
+def test_all_window_resolves_its_band(age, step, trailing, bin_minutes, bin_months):
+    series = _build(window_key='all', store_epoch=NOW_1347 - age)
+    assert series.smooth.step_minutes == step
+    assert series.smooth.trailing_minutes == trailing
+    assert _bin_width(series) == (bin_minutes, bin_months)
+    assert 1 <= len(series.ticks) <= 13
+    if len(series.ticks) >= 2:
+        spacing = series.ticks[1].at - series.ticks[0].at
+        bin_length = (
+            timedelta(minutes=bin_minutes) if bin_minutes is not None else timedelta(days=28)
+        )
+        assert spacing >= bin_length
+
+
+def test_all_window_on_a_two_hour_span_uses_quarter_hour_minute_ticks():
+    series = _build(window_key='all', store_epoch=NOW_1347 - timedelta(hours=2))
+    ats = [tick.at for tick in series.ticks]
+    assert ats[0] == datetime(2026, 12, 18, 12, tzinfo=UTC)
+    assert all(later - earlier == timedelta(minutes=15) for earlier, later in zip(ats, ats[1:]))
+    assert [tick.label for tick in series.ticks][:2] == ['12:00', '12:15']
+    assert all(re.fullmatch(r'\d\d:\d\d', tick.label) for tick in series.ticks)
+
+
+def test_hourly_counts_derive_an_hourly_smooth_step_on_24h():
+    assert _build().smooth.step_minutes == 15
+    assert _build(source_kind='hourly_counts', unit='ops/hour').smooth.step_minutes == 60
