@@ -30,6 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from shared.asyncio_tasks import abandon_task, track_task
+from shared.task_priorities import PRIORITY_TIERS
 
 from dashboard.api import burndown as api_burndown_routes
 from dashboard.api import escalations as api_escalations_routes
@@ -1390,7 +1391,6 @@ async def api_scheduler(request: Request) -> JSONResponse:
     )
 
 
-_VALID_BOOST_TIERS = frozenset({'critical', 'high', 'medium', 'low', 'polish'})
 # Dashboard boundary uses 'ttl_until' (matching the row/override shape).
 # The MCP tool expects 'ttl' — translation happens in api_scheduler_clear_override.
 _VALID_CLEAR_FIELDS = frozenset({'boost_tier', 'pinned', 'reserve_now', 'ttl_until'})
@@ -1416,11 +1416,11 @@ async def api_scheduler_override(request: Request) -> JSONResponse:
         return JSONResponse({'error': 'invalid_project_root'}, status_code=400)
 
     boost_tier = body.get('boost_tier')
-    if boost_tier is not None and boost_tier not in _VALID_BOOST_TIERS:
+    if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
         return JSONResponse(
             {
                 'error': 'invalid_boost_tier',
-                'detail': f'must be one of {sorted(_VALID_BOOST_TIERS)}',
+                'detail': f'must be one of {sorted(PRIORITY_TIERS)}',
             },
             status_code=400,
         )
