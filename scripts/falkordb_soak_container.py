@@ -23,7 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -98,8 +98,13 @@ class Ownership:
         return {"owner_task": self.owner_task, "expires_at": self.expires_at.isoformat()}
 
 
+def is_private_name(name: str) -> bool:
+    """The one prefix rule: guards every command, filters `expired`'s listing."""
+    return name.startswith(PRIVATE_NAME_PREFIX) and name != PRIVATE_NAME_PREFIX
+
+
 def require_private_name(name: str) -> str:
-    if not name.startswith(PRIVATE_NAME_PREFIX) or name == PRIVATE_NAME_PREFIX:
+    if not is_private_name(name):
         raise NotAPrivateContainer(
             f"refusing {name!r}: this harness acts only on container and network names starting {PRIVATE_NAME_PREFIX!r}, "
             "never on production or the shared scratch instance"
@@ -182,6 +187,7 @@ class Harness:
     clock: Callable[[], float]
     sleep: Callable[[float], None]
     poll_secs: float
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     def check(self, argv: Sequence[str]) -> str:
         result = self.run(argv)
@@ -457,6 +463,58 @@ def _copy_restore_set(host_dir: Path, config: ServerAofConfig, dest: Path) -> tu
     return manifest_bytes.decode(), files
 
 
+class ExpiryState(enum.Enum):
+    EXPIRED = "expired"
+    UNLABELLED = "unlabelled"
+    UNREADABLE = "unreadable"
+
+
+@dataclass(frozen=True)
+class ExpiryVerdict:
+    name: str
+    state: ExpiryState | None
+    owner_task: int | None
+    expires_at: str | None
+
+    @classmethod
+    def judge(cls, name: str, labels: dict[str, str] | None, now: datetime) -> "ExpiryVerdict":
+        """``state`` is None for a container still inside its expiry."""
+        labels = labels or {}
+        raw_owner = labels.get(OWNER_TASK_LABEL)
+        owner_task = int(raw_owner) if raw_owner is not None and raw_owner.isdigit() else None
+        expires_at = labels.get(EXPIRES_AT_LABEL)
+        if expires_at is None:
+            return cls(name, ExpiryState.UNLABELLED, owner_task, None)
+        try:
+            when = Ownership.parse(owner_task or 0, expires_at).expires_at
+        except InvalidOwnership:
+            return cls(name, ExpiryState.UNREADABLE, owner_task, expires_at)
+        return cls(name, ExpiryState.EXPIRED if when < now else None, owner_task, expires_at)
+
+    def record(self) -> dict[str, Any]:
+        assert self.state is not None
+        return {"name": self.name, "state": self.state.value, "owner_task": self.owner_task,
+                "expires_at": self.expires_at}
+
+
+def expired(args: argparse.Namespace, harness: Harness) -> int:
+    """List private containers past their expiry label, or with none that reads; removes nothing."""
+    now = harness.now()
+    listing = harness.check(["docker", "ps", "-a", "--filter", f"name={PRIVATE_NAME_PREFIX}",
+                             "--format", "{{.Names}}"])
+    verdicts = []
+    for name in (line.strip() for line in listing.splitlines()):
+        if not is_private_name(name):
+            continue
+        labels = json.loads(harness.check(["docker", "inspect", "--format", "{{json .Config.Labels}}", name]))
+        verdicts.append(ExpiryVerdict.judge(name, labels, now))
+    listed = [verdict.record() for verdict in verdicts if verdict.state is not None]
+    write_record(args.out, {"now": now.isoformat(), "containers": listed})
+    for entry in listed:
+        log(f"{entry['name']}: {entry['state']} (owner task {entry['owner_task']}, expires {entry['expires_at']})")
+    return 1 if listed else 0
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run private FalkorDB containers and networks for the FalkorDB "
                                                  "soaks (tasks 12459 and 14521).")
@@ -498,6 +556,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     remove_cmd.add_argument("--name", required=True)
     remove_cmd.set_defaults(handler=remove)
 
+    expired_cmd = commands.add_parser("expired", help="list private containers past their expiry label")
+    expired_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
+    expired_cmd.set_defaults(handler=expired)
+
     network_cmd = commands.add_parser("create-network", parents=[owned], help="create a private network")
     network_cmd.add_argument("--name", required=True)
     network_cmd.set_defaults(handler=create_network)
@@ -514,9 +576,10 @@ def main(
     run: Runner = run_soak_command,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> int:
     args = parse_args(argv)
-    harness = Harness(run, clock, sleep, args.poll_secs)
+    harness = Harness(run, clock, sleep, args.poll_secs, now)
     try:
         if getattr(args, "expires_at", None) is not None:
             args.ownership = Ownership.parse(args.owner_task, args.expires_at)
