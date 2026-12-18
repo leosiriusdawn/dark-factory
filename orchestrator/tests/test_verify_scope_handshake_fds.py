@@ -36,8 +36,15 @@ def no_op_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PATH', f'{bindir}{os.pathsep}' + os.environ['PATH'])
 
 
-def _open_fds() -> list[str]:
-    return sorted(os.listdir('/proc/self/fd'))
+def _open_fd_identities() -> frozenset[tuple[str, str]]:
+    """This process's open fds as (number, link target) pairs: an fd that closes simply drops out, while a new open is seen even at a reused number, because its link target (e.g. ``pipe:[<inode>]``) is new."""
+    identities = set()
+    for name in os.listdir('/proc/self/fd'):
+        try:
+            identities.add((name, os.readlink(f'/proc/self/fd/{name}')))
+        except FileNotFoundError:  # the listing's own directory fd, or one closed since
+            continue
+    return frozenset(identities)
 
 
 # A tag of the shape shared.verify_scope_tag builds; _run_cmd refuses any other.
@@ -87,9 +94,9 @@ async def _spawn_fails(cwd: Path, argv_dir: Path) -> None:
 async def test_scoped_leg_leaves_no_fd_open(
     arm: Callable[[Path, Path], Awaitable[None]], tmp_path: Path, fake_systemd_run: Path,
 ):
-    before = _open_fds()
+    before = _open_fd_identities()
     await arm(tmp_path, fake_systemd_run)
-    assert _open_fds() == before
+    assert _open_fd_identities() - before == frozenset()
 
 
 def test_an_fd_closed_inside_the_window_is_not_reported():
