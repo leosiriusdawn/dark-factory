@@ -1,9 +1,11 @@
-"""TaskWorkflow hands every agent a prompt BUILDER, re-gathered before each retry (task 5730).
+"""TaskWorkflow hands every agent a prompt BUILDER, re-gathered before each dispatch (tasks 5730, 6657).
 
-``TaskWorkflow._invoke`` awaits its builder for the first dispatch and passes
-the same object down as ``invoke_with_cap_retry``'s ``build_prompt``, so a
-retry after a cap wait is briefed from the plan as it is THEN, not as it was
-when the first attempt started.  The execute-loop implementer builder declines
+``TaskWorkflow._invoke`` never awaits its builder for the first dispatch: it
+hands the builder down as ``invoke_with_cap_retry``'s ``build_prompt``, the
+call's only prompt source, and the loop builds the first dispatch inside its
+acquired slot and rebuilds before every retry.  So the first dispatch after a
+slot park, and a retry after a cap wait, are briefed from the plan as it is
+THEN, not as it was when the call started.  The execute-loop implementer builder declines
 (``None``) once no step is pending, which cancels a retry of finished work.
 
 The end-to-end tests drive the REAL ``_invoke`` and the REAL
@@ -251,26 +253,60 @@ class TestInvokeTakesABuilder:
         ):
             await wf._invoke(IMPLEMENTER, builder, tmp_path)
 
-        builder.assert_awaited_once_with()
         kwargs = iwcr.call_args.kwargs
-        assert kwargs['prompt'] == 'BUILT'
         assert kwargs['build_prompt'] is builder
+        assert 'prompt' not in kwargs
+        builder.assert_not_awaited()
+
+    async def test_the_first_dispatch_is_briefed_from_the_plan_as_it_is_after_the_park(
+        self, tmp_path,
+    ):
+        wf = _make_workflow(tmp_path)
+        _write_two_step_plan(wf)
+        _stub_loop_collaborators(wf)
+        artifacts = wf.artifacts
+        assert artifacts is not None
+        acquisitions = 0
+
+        async def acquire(**_kw):
+            nonlocal acquisitions
+            acquisitions += 1
+            if acquisitions == 1:
+                plan = artifacts.read_plan()
+                plan['analysis'] = 'MUTATED-ANALYSIS'
+                artifacts.write_plan(plan)
+            return f'tok-{acquisitions}'
+
+        wf.usage_gate = make_gate_mock(
+            before_invoke=AsyncMock(side_effect=acquire),
+            scope_capacity_snapshot=MagicMock(return_value={}),
+        )
+        prompts: list[str] = []
+
+        async def agent(**kwargs):
+            prompts.append(kwargs['prompt'])
+            _mark_done(wf, 'step-1', 'step-2')
+            return _success()
+
+        outcome, _inv = await _run_execute_loop(wf, agent)
+
+        assert outcome == WorkflowOutcome.DONE
+        assert 'MUTATED-ANALYSIS' in prompts[0]
+        assert 'ORIGINAL-ANALYSIS' not in prompts[0]
 
     async def test_builder_declining_the_first_dispatch_is_a_loud_error(self, tmp_path):
         wf = _make_workflow(tmp_path)
-        wf.artifacts = MagicMock()
+        _write_two_step_plan(wf)
+        _stub_loop_collaborators(wf)
+        wf.usage_gate = make_gate_mock(scope_capacity_snapshot=MagicMock(return_value={}))
         builder = AsyncMock(return_value=None)
         with (
-            patch(
-                'orchestrator.workflow.invoke_with_cap_retry', new=AsyncMock(),
-            ) as iwcr,
-            patch.object(wf, '_build_agent_env', return_value=None),
+            patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as inv,
             pytest.raises(ValueError, match=IMPLEMENTER.name),
         ):
             await wf._invoke(IMPLEMENTER, builder, tmp_path)
 
-        iwcr.assert_not_awaited()
-        wf.artifacts.write_agent_session.assert_not_called()
+        inv.assert_not_awaited()
 
 
 class _BuiltTwice(Exception):
