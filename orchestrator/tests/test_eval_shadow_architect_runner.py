@@ -20,7 +20,8 @@ from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 
 from orchestrator.agents.token_pricing import TokenUsage

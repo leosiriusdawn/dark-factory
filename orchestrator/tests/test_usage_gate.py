@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import build_usage_gate
-from shared.account_state import AccountLease, AccountPhase, PoolFrozen
+from shared.account_state import AccountLease, AccountPhase, PoolFrozen, SessionBudgetExhausted
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.testing import (
@@ -36,7 +36,6 @@ from shared.testing import (
 from shared.usage_gate import (
     AccountVerdict,
     InvokeSlot,
-    SessionBudgetExhausted,
     SlotAlreadySettled,
     UsageGate,
 )

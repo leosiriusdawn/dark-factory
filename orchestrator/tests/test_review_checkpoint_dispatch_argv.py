@@ -11,7 +11,7 @@ from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint

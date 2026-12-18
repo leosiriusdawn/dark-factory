@@ -14,7 +14,7 @@ from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _review_fixtures import review_aggregation, review_issue
 from _terminal_report_doubles import ended
 from _zcode_fixture import refused_stderr
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.agents.zcode_backend import parse_zcode_output

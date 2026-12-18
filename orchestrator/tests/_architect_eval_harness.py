@@ -12,7 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _campaign_gate_helpers import NO_INJECTED_GATE
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.config_models import UsageCapConfig
 
 from orchestrator.agents.briefing import BriefingAssembler

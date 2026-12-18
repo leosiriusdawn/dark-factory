@@ -40,7 +40,7 @@ from _workflow_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentFailureKind, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cli_result import AgentResult
 from shared.mcp_connect_status import FailedMcpServer
 

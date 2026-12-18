@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _venv_fixtures import make_venv
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport

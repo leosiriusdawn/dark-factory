@@ -27,7 +27,7 @@ from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.token_pricing import TokenUsage

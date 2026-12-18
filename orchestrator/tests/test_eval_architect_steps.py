@@ -24,11 +24,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-)
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
 

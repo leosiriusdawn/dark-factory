@@ -72,6 +72,9 @@ class CliSubtype(StrEnum):
     ERROR_CLI_INPUT_REJECTED = 'error_cli_input_rejected'
     ERROR_TIMEOUT_KILLED_WITH_PROGRESS = 'error_timeout_killed_with_progress'
     TEXT_OUTPUT = 'text_output'
+    # Minted by non-claude backends when the session store has no usable session.
+    ERROR_NO_SESSION = 'error_no_session'
+    ERROR_NO_ROOT_SESSION = 'error_no_root_session'
 
     def __repr__(self) -> str:
         return repr(self.value)

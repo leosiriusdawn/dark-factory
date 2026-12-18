@@ -27,7 +27,7 @@ from _workflow_run import WorkflowRun as _WorkflowRun
 from escalation.models import Escalation
 from escalation.note_to_file import file_note_to_file
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from test_plan_revalidation_skip import (
     _A,
     _beta_fixture,

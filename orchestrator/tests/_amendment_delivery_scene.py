@@ -49,7 +49,7 @@ from _workflow_helpers import (
     _make_git_ops,
     wire_metadata_backend,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.briefing import BriefingAssembler

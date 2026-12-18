@@ -33,7 +33,7 @@ from _workflow_helpers import (
     _make_transcript_workflow,
     fixed_prompt,
 )
-from shared.cli_invoke import read_transcript_records
+from shared.transcript import read_transcript_records
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK

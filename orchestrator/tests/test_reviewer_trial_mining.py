@@ -23,7 +23,7 @@ from _reviewer_trial_mining_fixtures import (
     write_sample_escalations,
 )
 from click.testing import CliRunner
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.evals.measurement import MeasurementStage, Scored, Unmeasured, UnmeasuredCause
 from orchestrator.evals.reviewer_trial.__main__ import cli

@@ -22,7 +22,7 @@ from _landed_test_rig import (
     TEST_MUL,
     TEST_PATH,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.landed_test_llm import (

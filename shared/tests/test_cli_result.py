@@ -48,6 +48,8 @@ _MINTED = {
     'ERROR_CLI_INPUT_REJECTED': 'error_cli_input_rejected',
     'ERROR_TIMEOUT_KILLED_WITH_PROGRESS': 'error_timeout_killed_with_progress',
     'TEXT_OUTPUT': 'text_output',
+    'ERROR_NO_SESSION': 'error_no_session',
+    'ERROR_NO_ROOT_SESSION': 'error_no_root_session',
 }
 
 

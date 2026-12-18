@@ -21,7 +21,8 @@ from unittest.mock import patch
 import pytest
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
-from shared.cli_invoke import SubprocessResult, TranscriptWatch, run_cli_subprocess
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult
 from shared.process_cost import ProcessCostBasis
 from shared.sandbox import landlock
 from shared.testing_cli_runner import (
