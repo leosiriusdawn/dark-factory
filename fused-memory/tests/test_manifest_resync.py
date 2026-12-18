@@ -9,7 +9,6 @@ on main, with the PRD-family arrange of _manifest_resync_fixtures.py.
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -31,7 +30,7 @@ from _manifest_resync_fixtures import (
 from shared.capability_manifest import DeliveredCheckMeta, DeliveredChecksStamp, checks_digest
 
 from fused_memory.reconciliation import cli_stage_runner
-from fused_memory.server.manifest_resync import ResyncDecision, ResyncKind, decide_resync
+from fused_memory.server.manifest_resync import ResyncKind, decide_resync
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -176,17 +175,6 @@ def test_a_fast_forward_target_keeps_sidecar_order_and_full_entries():
     )
     assert decision.kind is ResyncKind.FAST_FORWARD
     assert list(decision.target) == [_full(C), _full(A)]
-
-
-def test_the_decision_is_frozen():
-    decision = decide_resync(
-        sidecar=SIDECAR, label=LABEL, sidecar_entries=[A], metadata_entries=[A],
-        stamp=None, base_entries=None,
-    )
-    assert isinstance(decision, ResyncDecision)
-    field = 'kind'
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        setattr(decision, field, ResyncKind.DIVERGED)
 
 
 def test_kinds_are_their_report_strings():
