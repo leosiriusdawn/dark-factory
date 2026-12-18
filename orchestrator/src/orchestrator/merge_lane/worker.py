@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from escalation.models import Escalation
+from shared.asyncio_tasks import CancelRounds, cancel_all_within_rounds
 from shared.branch_names import queued_branch_ref_candidates
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_evidence import Evidence
@@ -5080,6 +5081,10 @@ class SpeculativeMergeWorker:
     # deterministic eviction coverage. Mirrors the RESOURCE_AUDIT_*/MAX_*
     # monkeypatch convention above.
     RECENT_VERIFY_OUTCOME_WINDOW: int = 20
+    # How long stop() waits in all for its detached tasks once it cancels them,
+    # split 2/3 then 1/3 between two cancels by cancel_all_within_rounds;
+    # overridable per instance (task 5817).
+    DETACHED_TASK_DRAIN_SECS: float = 4.0
 
     def __init__(
         self,
@@ -10517,9 +10522,9 @@ class SpeculativeMergeWorker:
         # are registered from the very first iteration.
         self._spawn_loop('merger')
         self._spawn_loop('verifier')
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name='merge-lane-heartbeat')
         self._host_quarantine.clear_bench_alarms_of_an_earlier_process()
-        self._reprobe_task = asyncio.create_task(self._reprobe_loop())
+        self._reprobe_task = asyncio.create_task(self._reprobe_loop(), name='merge-lane-reprobe')
         try:
             await self._loops_finished.wait()
         except BaseException:
@@ -10881,39 +10886,41 @@ class SpeculativeMergeWorker:
         # a local variable.)
         self._resolve_merging_requests(shutdown)
 
-        # Cancel background tasks that loop independently (no sentinel path).
-        # _running is already False so the loops will not re-enter after
-        # cancellation; we await each to ensure they are done before stop() returns.
-        if self._heartbeat_task is not None and not self._heartbeat_task.done():
-            self._heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._heartbeat_task
-        if self._reprobe_task is not None and not self._reprobe_task.done():
-            self._reprobe_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reprobe_task
+        # Loops, probes and investigations with no sentinel path end by cancel.
+        await self._drain_detached_tasks()
 
-        # Cancel a running drift leg so its lane removes its throwaway tree and
-        # its slot is released while unwinding; the leg stays owed.
+    async def _drain_detached_tasks(self) -> None:
+        """Cancel the heartbeat, reprobe and background tasks within DETACHED_TASK_DRAIN_SECS, logging any wedge.
+
+        Every task is cancelled before any is awaited: a cancelled deferred
+        main-health probe hands its turn on as it unwinds
+        (main_probe_turns.py::MainProbeTurns), so a one-at-a-time drain would
+        start the next queued probe before reaching it (task 5139).
+        """
+        # A running drift leg is cancelled so its lane removes its throwaway
+        # tree and releases its slot while unwinding; the leg stays owed.
         await self._drift.stop()
+        # The unpack snapshots the set, which a done-callback mutates.
+        own = [*filter(None, (self._heartbeat_task, self._reprobe_task)), *self._background_tasks]
+        rounds = await cancel_all_within_rounds(own, timeout_secs=self.DETACHED_TASK_DRAIN_SECS)
+        self._log_unended_detached_tasks(rounds)
 
-        # η: cancel any still-in-flight merge-verify dry-run investigations
-        # (spawned by spawn_merge_verify_dry_run and tracked in
-        # self._background_tasks) so a detached run_dry_run_unblock — which
-        # does git subprocess work and an LLM agent invocation — is not left
-        # running after shutdown has been requested (task 2141 amendment
-        # pass, review finding `resource_cleanup`). Mirrors the
-        # drift check's stop immediately above and
-        # workflow.TaskWorkflow's own background_tasks cleanup. Take a
-        # snapshot before iterating: the done-callback mutates the set.
-        # Cancel every one before awaiting any: a cancelled deferred
-        # main-health probe hands its turn on as it unwinds
-        # (main_probe_turns.py::MainProbeTurns), so a one-at-a-time drain would
-        # start the next queued probe before reaching it (task 5139).
-        background = [_bt for _bt in self._background_tasks if not _bt.done()]
-        for _bt in background:
-            _bt.cancel()
-        await asyncio.gather(*background, return_exceptions=True)
+    def _log_unended_detached_tasks(self, rounds: CancelRounds) -> None:
+        """Name the detached tasks that outlived the first shutdown cancel, and those that outlived both."""
+        recancelled = sorted(t.get_name() for t in rounds.recancelled)
+        still_running = sorted(t.get_name() for t in rounds.still_running)
+        if recancelled:
+            logger.warning(
+                'merge lane stop: %d detached task(s) outlived their first shutdown cancel '
+                'and were cancelled again: %s',
+                len(recancelled), recancelled,
+            )
+        if still_running:
+            logger.error(
+                'merge lane stop: %d detached task(s) outlived both shutdown cancels within '
+                'DETACHED_TASK_DRAIN_SECS=%ss; stop() returns without them: %s',
+                len(still_running), self.DETACHED_TASK_DRAIN_SECS, still_running,
+            )
 
     # ------------------------------------------------------------------
     # Event helpers
