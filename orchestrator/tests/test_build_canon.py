@@ -67,7 +67,18 @@ class TestResolution:
     @pytest.mark.asyncio
     async def test_root_and_primitive_give_the_primitive_prefix(self, wt, primitive):
         launcher = await _prefixed(wt)
-        assert launcher.prefix == (sys.executable, '-I', str(primitive), 'exec', '--')
+        assert launcher.prefix == (str(primitive), 'exec', '--')
+
+    @pytest.mark.asyncio
+    async def test_the_primitive_runs_under_its_own_shebang_interpreter(self, wt, primitive):
+        primitive.write_text('#!/bin/sh\necho "shebang-ran: $*"\n')
+        primitive.chmod(0o755)
+        launcher = await _prefixed(wt)
+        proc = await asyncio.create_subprocess_exec(
+            *launcher.argv(['leg', 'arg'], nice=[]), stdout=asyncio.subprocess.PIPE,
+        )
+        out, _ = await proc.communicate()
+        assert (proc.returncode, out.decode()) == (0, 'shebang-ran: exec -- leg arg\n')
 
     @pytest.mark.asyncio
     async def test_root_without_primitive_is_unprefixed(self, wt):
@@ -93,7 +104,7 @@ class TestShellCommand:
     async def test_prefixed_without_nice_runs_bash_under_the_primitive(self, wt, primitive):
         launcher = await _prefixed(wt)
         assert shlex.split(launcher.shell_command(self.CMD, nice=[])) == [
-            sys.executable, '-I', str(primitive), 'exec', '--', '/bin/bash', '-c', self.CMD,
+            str(primitive), 'exec', '--', '/bin/bash', '-c', self.CMD,
         ]
 
     @pytest.mark.asyncio
@@ -101,7 +112,7 @@ class TestShellCommand:
         launcher = await _prefixed(wt)
         nice = ['nice', '-n', '10']
         assert shlex.split(launcher.shell_command(self.CMD, nice=nice)) == [
-            *nice, sys.executable, '-I', str(primitive), 'exec', '--', '/bin/bash', '-c', self.CMD,
+            *nice, str(primitive), 'exec', '--', '/bin/bash', '-c', self.CMD,
         ]
 
 
