@@ -62,6 +62,7 @@ merge worktree that dispatch swaps through ``_acquire_warm_verify_worktree``.
 from __future__ import annotations
 
 import logging
+import signal
 import socket
 from collections import deque
 from collections.abc import Callable
@@ -132,6 +133,11 @@ class WarmShortfall:
 
     reason: ShortfallReason
     detail: str = ''
+    # The seed script's exit code when ``reason`` is SEED_FAILED; a signal death is negative.
+    exit_code: int | None = None
+
+    def killed_by_sigterm(self) -> bool:
+        return self.reason is ShortfallReason.SEED_FAILED and self.exit_code == -signal.SIGTERM
 
     def render(self) -> str:
         return self.detail or self.reason.value
@@ -232,6 +238,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _never_stopping() -> bool:
+    return False
+
+
 def reporter_or_log_only(
     reporter: ColdFallbackReporter | None, *, project_root: Path,
 ) -> ColdFallbackReporter:
@@ -264,6 +274,7 @@ class ColdFallbackReporter:
         self._queue: EscalationQueue | None = None
         self._event_store: EventStore | None = None
         self._filing_claimant_run_id: str | None = None
+        self._stopping: Callable[[], bool] = _never_stopping
         self._windows: dict[tuple[ColdFallbackSite, ShortfallReason], _OccurrenceWindow] = {}
 
     def bind(
@@ -272,7 +283,11 @@ class ColdFallbackReporter:
         escalation_queue: EscalationQueue,
         event_store: EventStore | None,
         filing_claimant_run_id: str | None,
+        stopping: Callable[[], bool] | None = None,
     ) -> None:
+        """Bind the stores; *stopping* answers whether this orchestrator process is shutting down."""
+        if stopping is not None:
+            self._stopping = stopping
         self._queue = escalation_queue
         self._event_store = event_store
         self._filing_claimant_run_id = filing_claimant_run_id
@@ -298,6 +313,13 @@ class ColdFallbackReporter:
             pool_census=pool_census,
             occurred_at=self._clock(),
         )
+        if shortfall.killed_by_sigterm() and self._safe_stopping():
+            logger.info(
+                'cold build fallback not reported: site=%s commit=%s wanted_lane=%s: the warm '
+                'seed was killed by SIGTERM while this orchestrator is shutting down (%s)',
+                site.value, commit, wanted_lane, record.detail,
+            )
+            return record
         logger.warning(
             'cold build fallback: site=%s reason=%s commit=%s host=%s wanted_lane=%s: %s',
             site.value, record.reason.value, commit, record.host, wanted_lane, record.detail,
@@ -305,6 +327,13 @@ class ColdFallbackReporter:
         self._emit(record)
         self._file(record)
         return record
+
+    def _safe_stopping(self) -> bool:
+        try:
+            return bool(self._stopping())
+        except Exception:
+            logger.warning('cold_fallback: stopping probe raised', exc_info=True)
+            return False
 
     def _emit(self, record: ColdFallback) -> None:
         if self._event_store is None:

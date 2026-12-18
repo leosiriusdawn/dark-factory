@@ -3853,7 +3853,9 @@ class GitOps:
             )
         if seed_rc == 0:
             return None
-        return WarmShortfall(ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})')
+        return WarmShortfall(
+            ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})', exit_code=seed_rc,
+        )
 
     async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
@@ -7444,7 +7446,9 @@ class GitOps:
         if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
             return await _spec_lane_lock_timeout(lane, lock_wait_secs)
         if rc != 0:
-            return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
+            return WarmShortfall(
+                ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})', exit_code=rc,
+            )
         return None
 
     async def _spec_lane_registered(self, lane: Path) -> bool:
