@@ -16,8 +16,11 @@ from typing import Any
 import pytest
 from _falkor_index_doubles import LIVE_HEADER, rows_for
 from _fm_helpers import load_script_module
+from graphiti_core.driver.falkordb import STOPWORDS
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 
-from fused_memory.backends.falkor_indices import expected_index_set
+from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_probes.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_probes')
@@ -177,6 +180,8 @@ def _reach(endpoint: Any) -> Any:
 #: Each subcommand that connects, with its arguments after --host/--port. Later steps add theirs.
 CONNECTING_COMMANDS: dict[str, list[str]] = {
     'stopwords': ['stopwords'],
+    'in-list fresh': ['in-list', '--fresh'],
+    'in-list migrated': ['in-list', '--graph', GRAPH],
 }
 
 
@@ -237,3 +242,208 @@ class TestStopwordsCommand:
 
         assert list(json.loads(out.read_text())['graphs']) == [GRAPH]
         assert graphs['other'].reads == []
+
+
+PLANNED_STATEMENTS = [statement for statement, _ in plan_index_statements(expected_index_set())]
+APPLIED = {'Entity': list(STOPWORDS)}
+
+
+class InListGraph(ProbeGraph):
+    """A graph the in-list probe provisions and queries: index statements and the insert go through query(),
+    the control and the IN-list read through ro_query(); ``in_list`` is the IN-list's count or its exception."""
+
+    def __init__(self, *, stopwords: Mapping[str, list[str]] = APPLIED, refuse: str | None = None,
+                 control: int | Exception = 0, in_list: int | Exception = 1,
+                 evidence: Mapping[tuple[str, str], int] | None = None) -> None:
+        super().__init__(catalog_rows(stopwords), evidence={('Entity', 'the'): 1} if evidence is None else evidence)
+        self.refuse = refuse
+        self.control = control
+        self.in_list = in_list
+        self.written: list[tuple[str, dict]] = []
+        self.deleted = False
+
+    async def query(self, query: str, params: dict | None = None, timeout: int | None = None) -> FakeResult:
+        self.written.append((query, dict(params or {})))
+        if query == self.refuse:
+            raise ResponseError('Attribute uuid is already indexed')
+        return FakeResult([])
+
+    async def ro_query(self, query: str, params: dict | None = None, timeout: int | None = None) -> FakeResult:
+        if 'WHERE n.uuid IN' not in query:
+            return await super().ro_query(query, params, timeout)
+        self.reads.append((query, dict(params or {})))
+        answer = self.in_list if f"['{STOPWORDS[0]}'," in query else self.control
+        if isinstance(answer, Exception):
+            raise answer
+        return FakeResult([[answer]])
+
+    async def delete(self) -> None:
+        self.deleted = True
+
+    def in_list_reads(self) -> list[str]:
+        return [query for query, _ in self.reads if 'WHERE n.uuid IN' in query]
+
+
+class FakeConnection:
+    def __init__(self, ping: Exception | None) -> None:
+        self.ping_error = ping
+        self.pings = 0
+
+    async def ping(self) -> bool:
+        self.pings += 1
+        if self.ping_error is not None:
+            raise self.ping_error
+        return True
+
+
+class InListClient:
+    def __init__(self, graph: InListGraph, *, listed: list[str] | None = None, ping: Exception | None = None) -> None:
+        self.graph = graph
+        self.listed = listed or []
+        self.selected: list[str] = []
+        self.connection = FakeConnection(ping)
+        self.closed = False
+
+    async def list_graphs(self) -> list[str]:
+        return list(self.listed)
+
+    def select_graph(self, name: str) -> InListGraph:
+        self.selected.append(name)
+        return self.graph
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _in_list(tmp_path: Path, client: InListClient, *mode: str) -> tuple[int, Any]:
+    out = tmp_path / 'in-list.json'
+    rc = _mod.main(['in-list', '--host', '127.0.0.1', '--port', PRIVATE_PORT, *(mode or ('--fresh',)),
+                    '--out', str(out)], connect=lambda endpoint: client)
+    return rc, json.loads(out.read_text()) if out.exists() else None
+
+
+class TestInListFresh:
+    def test_an_existing_scratch_graph_name_is_refused_before_any_write(self, tmp_path: Path) -> None:
+        graph = InListGraph()
+        client = InListClient(graph, listed=[_mod.INLIST_GRAPH])
+
+        rc, record = _in_list(tmp_path, client)
+
+        assert rc != 0
+        assert record is None
+        assert graph.written == [] and not graph.deleted
+
+    def test_the_graph_is_provisioned_with_productions_own_index_statements_then_one_entity(
+            self, tmp_path: Path) -> None:
+        graph = InListGraph()
+        client = InListClient(graph)
+
+        _in_list(tmp_path, client)
+
+        statements = [query for query, _ in graph.written]
+        assert statements[:len(PLANNED_STATEMENTS)] == PLANNED_STATEMENTS
+        entity_fulltext = next(i for i, s in enumerate(PLANNED_STATEMENTS)
+                               if s.startswith('CREATE FULLTEXT INDEX FOR (n:Entity)'))
+        entity_uuid_range = next(i for i, s in enumerate(PLANNED_STATEMENTS)
+                                 if s.startswith('CREATE INDEX') and ':Entity)' in s and '.uuid' in s)
+        assert 'stopwords' in PLANNED_STATEMENTS[entity_fulltext] and entity_fulltext < entity_uuid_range
+        inserts = graph.written[len(PLANNED_STATEMENTS):]
+        assert len(inserts) == 1
+        assert ':Entity' in inserts[0][0] and inserts[0][1]['name'] == 'the zebra'
+        assert set(client.selected) == {_mod.INLIST_GRAPH}
+
+    def test_the_answered_in_list_is_recorded_with_its_count_after_the_control(self, tmp_path: Path) -> None:
+        graph = InListGraph(control=1, in_list=1)
+
+        rc, record = _in_list(tmp_path, InListClient(graph))
+
+        assert rc == 0
+        assert (record['outcome'], record['count']) == ('answered', 1)
+        control, in_list = graph.in_list_reads()
+        assert f"['{STOPWORDS[0]}'," not in control
+        assert in_list.startswith('MATCH (n:Entity) WHERE n.uuid IN') and in_list.endswith('RETURN count(n)')
+        assert in_list.index(f"'{STOPWORDS[0]}'") < in_list.index(f"'{_mod.INLIST_ENTITY_UUID}'")
+        assert record['stopwords']['state'] == 'applied'
+
+    def test_an_error_reply_is_recorded_with_the_server_message(self, tmp_path: Path) -> None:
+        graph = InListGraph(in_list=ResponseError('Invalid input'))
+
+        rc, record = _in_list(tmp_path, InListClient(graph))
+
+        assert rc == 0
+        assert (record['outcome'], record['message']) == ('error reply', 'Invalid input')
+        assert record['deleted'] is True and graph.deleted
+
+    def test_a_dropped_connection_with_a_failing_ping_is_server_lost_as_a_result(self, tmp_path: Path) -> None:
+        graph = InListGraph(in_list=RedisConnectionError('Connection closed by server.'))
+        client = InListClient(graph, ping=RedisConnectionError('Connection refused'))
+
+        rc, record = _in_list(tmp_path, client)
+
+        assert rc == 0
+        assert record['outcome'] == 'server lost'
+        assert client.connection.pings == 1
+        assert record['deleted'] is False and not graph.deleted
+
+    def test_a_dropped_connection_while_ping_answers_is_not_measured(self, tmp_path: Path) -> None:
+        graph = InListGraph(in_list=RedisConnectionError('Connection reset by peer'))
+
+        rc, record = _in_list(tmp_path, InListClient(graph))
+
+        assert rc == 0
+        assert record['outcome'] == 'not measured'
+        assert 'PING' in record['reason']
+        assert graph.deleted
+
+    def test_a_refused_index_statement_is_not_measured_naming_it_and_the_reply(self, tmp_path: Path) -> None:
+        refused = PLANNED_STATEMENTS[-1]
+        graph = InListGraph(refuse=refused)
+
+        _, record = _in_list(tmp_path, InListClient(graph))
+
+        assert record['outcome'] == 'not measured'
+        assert refused in record['reason'] and 'already indexed' in record['reason']
+        assert graph.in_list_reads() == []
+
+    def test_stopwords_not_applied_on_the_fresh_graph_is_not_measured(self, tmp_path: Path) -> None:
+        graph = InListGraph(stopwords={})
+
+        _, record = _in_list(tmp_path, InListClient(graph))
+
+        assert record['outcome'] == 'not measured'
+        assert 'stopword' in record['reason']
+        assert graph.in_list_reads() == []
+        assert graph.deleted
+
+    def test_a_failed_control_is_not_measured_and_the_in_list_never_runs(self, tmp_path: Path) -> None:
+        graph = InListGraph(control=ResponseError('Query timed out'))
+
+        _, record = _in_list(tmp_path, InListClient(graph))
+
+        assert record['outcome'] == 'not measured'
+        assert 'control' in record['reason']
+        assert len(graph.in_list_reads()) == 1
+
+    def test_any_other_exception_is_a_tool_error(self, tmp_path: Path) -> None:
+        graph = InListGraph(in_list=ValueError('not a redis error'))
+
+        with pytest.raises(ValueError, match='not a redis error'):
+            _in_list(tmp_path, InListClient(graph))
+
+    def test_the_outcomes_are_a_str_enum(self) -> None:
+        assert {str(o) for o in _mod.InListOutcome} == {'answered', 'error reply', 'server lost', 'not measured'}
+
+
+class TestInListMigrated:
+    def test_a_named_graph_gets_no_write_and_runs_control_then_in_list(self, tmp_path: Path) -> None:
+        graph = InListGraph(in_list=ResponseError('Invalid input'))
+        client = InListClient(graph, listed=[GRAPH])
+
+        rc, record = _in_list(tmp_path, client, '--graph', GRAPH)
+
+        assert rc == 0
+        assert graph.written == [] and not graph.deleted
+        assert client.selected == [GRAPH]
+        assert [f"['{STOPWORDS[0]}'," in q for q in graph.in_list_reads()] == [False, True]
+        assert (record['graph'], record['mode'], record['outcome']) == (GRAPH, 'migrated', 'error reply')
+        assert record['deleted'] is None
