@@ -709,12 +709,11 @@ def matrix_pairs(
 
 # Official Anthropic-format base URLs (public; safe to commit). DeepSeek
 # matches the literal already load-bearing in task 2460's test_workflow_e2e.py
-# / this PRD's reuse notes; MiniMax and Moonshot/Kimi are this module's own
-# best-effort literal (operator-adjustable, like the GPU/quantization choices
-# in VLLM_EVAL_CONFIGS above).
+# / this PRD's reuse notes; MiniMax is this module's own best-effort literal
+# (operator-adjustable, like the GPU/quantization choices in VLLM_EVAL_CONFIGS
+# above).
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com/anthropic'
 MINIMAX_BASE_URL = 'https://api.minimax.io/anthropic'
-KIMI_BASE_URL = 'https://api.moonshot.ai/anthropic'
 
 # Z.ai GLM access is a GLM Coding Plan (Leo, 2026-09-11), and a Coding Plan key
 # answers ONLY on the Plan's two coding endpoints: GLM_BASE_URL, the Anthropic
@@ -741,7 +740,6 @@ MIMO_BASE_URL_ENV = 'MIMO_ANTHROPIC_BASE_URL'
 GLM_AUTH_TOKEN_ENV = 'ZAI_API_KEY'
 DEEPSEEK_AUTH_TOKEN_ENV = 'DEEPSEEK_API_KEY'
 MINIMAX_AUTH_TOKEN_ENV = 'MINIMAX_API_KEY'
-KIMI_AUTH_TOKEN_ENV = 'MOONSHOT_API_KEY'
 MIMO_AUTH_TOKEN_ENV = 'MIMO_API_KEY'
 
 # Provider model ids, used verbatim as the Claude Code ``model`` value AND
@@ -753,7 +751,6 @@ GLM_MODEL = 'glm-5.4'
 # 'glm-5.3-flash-endpoint' is a running campaign arm).
 GLM_FLASH_MODEL = 'glm-5.3-flash'
 DEEPSEEK_MODEL = 'deepseek-flash'
-KIMI_MODEL = 'kimi-latest'
 MIMO_PRO_MODEL = 'mimo-v2.6-pro'
 MIMO_FLASH_MODEL = 'mimo-v2.6-flash'
 
@@ -830,7 +827,7 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
     """Incumbents (native cloud Opus/Sonnet) + the non-incumbent endpoint bundles.
 
     Each non-incumbent bundle is a (harness, model) candidate — Claude Code
-    driving MiniMax M3.1 Flash / GLM-5.4 / GLM-5.3-Flash / DeepSeek V4.1 Flash / Kimi /
+    driving MiniMax M3.1 Flash / GLM-5.4 / GLM-5.3-Flash / DeepSeek V4.1 Flash /
     MiMo V2.6 Pro / MiMo V2.6 Flash via their official Anthropic-format
     endpoint (PRD C5). ADDITIVE to
     :func:`ofat_candidates`:
@@ -861,10 +858,6 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
         _claude_endpoint_config(
             'deepseek-v4.1-flash-endpoint', DEEPSEEK_MODEL,
             base_url=DEEPSEEK_BASE_URL, auth_token_env=DEEPSEEK_AUTH_TOKEN_ENV,
-        ),
-        _claude_endpoint_config(
-            'kimi-endpoint', KIMI_MODEL,
-            base_url=KIMI_BASE_URL, auth_token_env=KIMI_AUTH_TOKEN_ENV,
         ),
         _mimo_endpoint_config('mimo-v2.6-pro-endpoint', MIMO_PRO_MODEL),
         _mimo_endpoint_config('mimo-v2.6-flash-endpoint', MIMO_FLASH_MODEL),
@@ -925,7 +918,6 @@ CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
     DEEPSEEK_MODEL: CandidateEndpointPrice(
         0.30, 1.20, CostBasis.METERED, cached_input_per_1m=0.006, cache_write_per_1m=0.30,
     ),
-    KIMI_MODEL: CandidateEndpointPrice(0.60, 2.50, CostBasis.METERED),
     # Imputed list prices from https://mimo.mi.com/docs/en-US/pricing, retrieved
     # 2026-10-31; the Token Plan bills credits (PRD decision 16).
     MIMO_PRO_MODEL: CandidateEndpointPrice(0.435, 0.87, CostBasis.SUBSCRIPTION),
