@@ -457,6 +457,63 @@ class TestInputTypes:
             RateMark('m', '', 'cutover', NOW_1347)
 
 
+_NOON = datetime(2026, 12, 18, 12, tzinfo=UTC)
+
+# (overrides to _build, the field the error names, the value as the error shows it).
+_INVALID_BUILDS = [
+    pytest.param({'unit': ''}, 'unit', "unit=''", id='empty-unit'),
+    pytest.param({'rate_scale_seconds': 0}, 'rate_scale_seconds', 'rate_scale_seconds=0', id='zero-scale'),
+    pytest.param({'rate_scale_seconds': -86400.0}, 'rate_scale_seconds', 'rate_scale_seconds=-86400.0',
+                 id='negative-scale'),
+    pytest.param({'rate_scale_seconds': math.inf}, 'rate_scale_seconds', 'rate_scale_seconds=inf',
+                 id='infinite-scale'),
+    pytest.param({'rate_scale_seconds': '86400'}, 'rate_scale_seconds', "rate_scale_seconds='86400'",
+                 id='string-scale'),
+    pytest.param({'min_coverage_fraction': 0}, 'min_coverage_fraction', 'min_coverage_fraction=0',
+                 id='zero-coverage-fraction'),
+    pytest.param({'min_coverage_fraction': 1.5}, 'min_coverage_fraction', 'min_coverage_fraction=1.5',
+                 id='over-one-coverage-fraction'),
+    pytest.param({'min_partial_exposure': -0.1}, 'min_partial_exposure', 'min_partial_exposure=-0.1',
+                 id='negative-exposure'),
+    pytest.param({'min_partial_exposure': 1.1}, 'min_partial_exposure', 'min_partial_exposure=1.1',
+                 id='over-one-exposure'),
+    pytest.param({'signed': 'yes'}, 'signed', "signed='yes'", id='string-signed'),
+    pytest.param({'cumulative_mode': 'net'}, 'cumulative_mode', "cumulative_mode='net'",
+                 id='unknown-cumulative-mode'),
+    pytest.param({'store_epoch': datetime(2026, 12, 1)}, 'store_epoch', 'store_epoch=', id='naive-store-epoch'),
+    pytest.param({'sources': {}}, 'sources', 'sources={}', id='no-sources'),
+    pytest.param({'sources': {'': ()}}, 'sources key', "sources key=''", id='empty-source-key'),
+    pytest.param({'sources': {'landings': (HourlyCount(_NOON, 1.0, 3600.0),)}}, "sources['landings'][0]",
+                 'got HourlyCount(', id='hourly-item-on-weighted-kind'),
+    pytest.param({'source_kind': 'hourly_counts', 'sources': {'landings': (HourlyCount(_NOON, -1.0, 3600.0),)}},
+                 "'landings'", 'count=-1.0', id='negative-count-on-unsigned'),
+    pytest.param({'coverage_start': 5}, 'coverage_start', 'coverage_start=5', id='int-coverage-start'),
+    pytest.param({'retention_horizon': timedelta(0)}, 'retention_horizon',
+                 f'retention_horizon={timedelta(0)!r}', id='zero-retention'),
+    pytest.param({'retention_horizon': 90}, 'retention_horizon', 'retention_horizon=90', id='int-retention'),
+    pytest.param({'unavailable_keys': 'landings'}, 'unavailable_keys', "unavailable_keys='landings'",
+                 id='string-unavailable-keys'),
+    pytest.param({'unavailable_keys': ['landings']}, 'unavailable_keys', "unavailable_keys=['landings']",
+                 id='list-unavailable-keys'),
+    pytest.param({'primary_keys': 'landings'}, 'primary_keys', "primary_keys='landings'",
+                 id='string-primary-keys'),
+    pytest.param({'primary_keys': []}, 'primary_keys', 'primary_keys=[]', id='empty-primary-keys'),
+    pytest.param({'primary_keys': ['landings', 'landings']}, 'primary_keys',
+                 "primary_keys=['landings', 'landings']", id='duplicate-primary-keys'),
+    pytest.param({'ratios': ['landings/2']}, 'ratios[0]', "got 'landings/2'", id='non-ratio-spec'),
+    pytest.param({'marks': ['deploy']}, 'marks[0]', "got 'deploy'", id='non-rate-mark'),
+]
+
+
+@pytest.mark.parametrize(('overrides', 'field', 'shown'), _INVALID_BUILDS)
+def test_invalid_build_inputs_name_the_field_and_the_value(overrides, field, shown):
+    with pytest.raises(ValueError) as caught:
+        _build(**overrides)
+    message = str(caught.value)
+    assert field in message
+    assert shown in message
+
+
 # --- Section 3: partial bins, the exposure floor and hourly_counts (D5, D6, §6 row 3)
 
 
