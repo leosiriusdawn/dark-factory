@@ -36,6 +36,7 @@ from _shadow_coordinator_doubles import (
     calm_sample,
     completed,
     glm_subscription_config,
+    incumbent_implementer_config,
     make_task,
     metered_native_config,
     minimax_metered_config,
@@ -1059,29 +1060,73 @@ async def test_a_planned_leg_one_opens_leg_two_on_the_candidate_plan(tmp_path, c
     assert leg_two_request.plan == _CANDIDATE_PLAN
 
 
-@pytest.mark.asyncio
-async def test_a_subscription_architect_opens_no_leg_two(tmp_path, costs, caplog):
-    subscription_architect = dataclasses.replace(
+def _subscription_architect() -> EvalConfig:
+    architect = dataclasses.replace(
         glm_subscription_config(), name='glm-architect-endpoint', role=RoleUnderTest.ARCHITECT,
     )
-    assert cost_basis_of(subscription_architect) is CostBasis.SUBSCRIPTION
+    assert cost_basis_of(architect) is CostBasis.SUBSCRIPTION
+    return architect
+
+
+def _planned_subscription_architect_rig(
+    tmp_path, costs, candidates: dict[str, EvalConfig], **kwargs,
+) -> CoordinatorRig:
+    architect = _subscription_architect()
     rig = build_coordinator(
         tmp_path, costs,
-        config=shadow_config(
-            shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], candidates=[subscription_architect.name],
-        ),
-        candidates={subscription_architect.name: subscription_architect},
+        config=shadow_config(shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], candidates=[architect.name]),
+        candidates=candidates,
+        **kwargs,
     )
     rig.runner.script(
-        ShadowShape.ARCHITECT, subscription_architect.name,
+        ShadowShape.ARCHITECT, architect.name,
         outcome=completed(plan=_CANDIDATE_PLAN, terminal_kind='planned', plan_steps=3),
     )
+    return rig
 
-    with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
-        await _plan_entry(rig, make_task('5387'))
 
-    assert [cell.shape for cell in _cells(rig)] == [ShadowShape.ARCHITECT]
-    assert 'subscription' in caplog.text
+@pytest.mark.asyncio
+async def test_a_subscription_architect_opens_leg_two_on_the_incumbents_basis(tmp_path, costs):
+    architect, incumbent = _subscription_architect(), incumbent_implementer_config()
+    windows: list[set[str]] = []
+
+    def recording_pricer(cells) -> BudgetSpend:
+        windows.append({cell.cell_id for cell in cells})
+        return BudgetSpend.all_at_list(cells, 'recording pricer: no price sheet')
+
+    rig = _planned_subscription_architect_rig(
+        tmp_path, costs, {architect.name: architect, incumbent.name: incumbent},
+        budget_spend=recording_pricer,
+    )
+
+    [leg_one_id] = await _plan_entry(rig, make_task('5387'))
+
+    leg_one = rig.store.get_shadow_cell(leg_one_id)
+    assert leg_one is not None
+    assert leg_one.cost_basis is CostBasis.SUBSCRIPTION
+    [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
+    assert (leg_two.parent_cell_id, leg_two.candidate, leg_two.configured_model) == (
+        leg_one_id, architect.name, architect.model,
+    )
+    assert leg_two.cost_basis is cost_basis_of(incumbent) is CostBasis.METERED
+
+    windows.clear()
+    await _plan_entry(rig, make_task('5388'))
+
+    assert any({leg_one_id, leg_two.cell_id} <= window for window in windows), windows
+
+
+@pytest.mark.asyncio
+async def test_an_unresolvable_incumbent_opens_no_leg_two_and_says_so(tmp_path, costs):
+    architect = _subscription_architect()
+    rig = _planned_subscription_architect_rig(tmp_path, costs, {architect.name: architect})
+
+    await _plan_entry(rig, make_task('5387'))
+
+    assert _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'incumbent') == [
+        ('architect-consequence', architect.name, 'unknown_candidate', 'implementer-opus-xhigh-control'),
+    ]
 
 
 @pytest.mark.asyncio

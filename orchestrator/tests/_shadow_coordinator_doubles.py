@@ -29,6 +29,7 @@ from orchestrator.evals.configs import (
     GLM_MODEL,
     MINIMAX_BASE_URL,
     MINIMAX_MODEL,
+    NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS,
     EvalConfig,
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
@@ -370,6 +371,15 @@ class CoordinatorRig:
         return self.events.fetch_events_by_type_all_runs(event_type)
 
 
+INCUMBENT_IMPLEMENTER = 'implementer-opus-xhigh-control'
+"""The default ``shadow_eval.consequence_implementer``, which ``default_candidates`` resolves."""
+
+
+def incumbent_implementer_config() -> EvalConfig:
+    [incumbent] = [c for c in NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS if c.name == INCUMBENT_IMPLEMENTER]
+    return incumbent
+
+
 def default_candidates() -> dict[str, EvalConfig]:
     return {
         config.name: config
@@ -378,6 +388,7 @@ def default_candidates() -> dict[str, EvalConfig]:
             glm_subscription_config(),
             minimax_metered_config(),
             architect_role_config(),
+            incumbent_implementer_config(),
         )
     }
 
