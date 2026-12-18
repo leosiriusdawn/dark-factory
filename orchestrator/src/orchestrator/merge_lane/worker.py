@@ -5081,8 +5081,8 @@ class SpeculativeMergeWorker:
     # deterministic eviction coverage. Mirrors the RESOURCE_AUDIT_*/MAX_*
     # monkeypatch convention above.
     RECENT_VERIFY_OUTCOME_WINDOW: int = 20
-    # How long stop() waits in all for its detached tasks once it cancels them,
-    # split 2/3 then 1/3 between two cancels by cancel_all_within_rounds;
+    # How long stop() and run()'s exit wait in all for their detached tasks once
+    # they cancel them, split 2/3 then 1/3 between two cancels by cancel_all_within_rounds;
     # overridable per instance (task 5817).
     DETACHED_TASK_DRAIN_SECS: float = 4.0
 
@@ -5417,6 +5417,7 @@ class SpeculativeMergeWorker:
         self._verifier_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._reprobe_task: asyncio.Task | None = None
+        self._lane_loops_drain: asyncio.Task[None] | None = None
         # MQ-reliability kappa (task 2169): single source of truth for every
         # in-flight item's lifecycle state, keyed by request_id (see
         # ItemLifecycle's docstring above). Wired at every put/pop chokepoint
@@ -10505,7 +10506,8 @@ class SpeculativeMergeWorker:
         terminal-halt path (so the healthy sibling of a cap-exceeded loop does
         not leak).  On either exit it then ends the verifies the loops left in
         flight (:meth:`_end_inflight_verifies`), since no loop is left to own
-        them (task 12348), before the heartbeat/reprobe cleanup.
+        them (task 12348), before draining the heartbeat and reprobe tasks
+        through the drain it shares with stop() (:meth:`_drain_lane_loops`).
 
         Both arms' raw ``cancel()`` + ``gather()`` shutdown is safe against a
         ``_verifier_loop`` parked on its reused persistent getter as of task 4306:
@@ -10525,23 +10527,15 @@ class SpeculativeMergeWorker:
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name='merge-lane-heartbeat')
         self._host_quarantine.clear_bench_alarms_of_an_earlier_process()
         self._reprobe_task = asyncio.create_task(self._reprobe_loop(), name='merge-lane-reprobe')
+        self._lane_loops_drain = None
         try:
             await self._loops_finished.wait()
         except BaseException:
-            for t in (
-                self._merger_task, self._verifier_task,
-                self._heartbeat_task, self._reprobe_task,
-            ):
+            for t in (self._merger_task, self._verifier_task):
                 if t and not t.done():
                     t.cancel()
             await asyncio.gather(
-                *[
-                    t for t in (
-                        self._merger_task, self._verifier_task,
-                        self._heartbeat_task, self._reprobe_task,
-                    )
-                    if t is not None
-                ],
+                *[t for t in (self._merger_task, self._verifier_task) if t is not None],
                 return_exceptions=True,
             )
             raise
@@ -10554,12 +10548,7 @@ class SpeculativeMergeWorker:
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
             await self._end_inflight_verifies()
-            if self._heartbeat_task and not self._heartbeat_task.done():
-                self._heartbeat_task.cancel()
-                await asyncio.gather(self._heartbeat_task, return_exceptions=True)
-            if self._reprobe_task and not self._reprobe_task.done():
-                self._reprobe_task.cancel()
-                await asyncio.gather(self._reprobe_task, return_exceptions=True)
+            await asyncio.shield(self._drain_lane_loops())
 
     async def _end_inflight_verifies(self) -> None:
         """End every in-flight entry's still-running verify, the way stop()'s
@@ -10890,7 +10879,7 @@ class SpeculativeMergeWorker:
         await self._drain_detached_tasks()
 
     async def _drain_detached_tasks(self) -> None:
-        """Cancel the heartbeat, reprobe, background and drift-check tasks within DETACHED_TASK_DRAIN_SECS, logging any wedge.
+        """Cancel the background, drift-check, heartbeat and reprobe tasks within DETACHED_TASK_DRAIN_SECS, logging any wedge.
 
         Every task is cancelled before any is awaited: a cancelled deferred
         main-health probe hands its turn on as it unwinds
@@ -10898,19 +10887,39 @@ class SpeculativeMergeWorker:
         start the next queued probe before reaching it (task 5139). The drift
         check's drain runs alongside, on the same budget: a cancelled leg
         removes its throwaway tree and releases its slot while unwinding, and
-        stays owed.
+        stays owed. So does the heartbeat and reprobe drain run()'s exit
+        shares (:meth:`_drain_lane_loops`).
         """
         budget = self.DETACHED_TASK_DRAIN_SECS
         # The unpack snapshots the set, which a done-callback mutates.
-        own = [*filter(None, (self._heartbeat_task, self._reprobe_task)), *self._background_tasks]
-        drift_rounds, own_rounds = await asyncio.gather(
+        drift_rounds, background_rounds, _ = await asyncio.gather(
             self._drift.stop(timeout_secs=budget),
-            cancel_all_within_rounds(own, timeout_secs=budget),
+            cancel_all_within_rounds([*self._background_tasks], timeout_secs=budget),
+            asyncio.shield(self._drain_lane_loops()),
         )
-        self._log_unended_detached_tasks(CancelRounds(
-            recancelled=drift_rounds.recancelled | own_rounds.recancelled,
-            still_running=drift_rounds.still_running | own_rounds.still_running,
-        ))
+        self._log_unended_detached_tasks(drift_rounds | background_rounds)
+
+    def _drain_lane_loops(self) -> asyncio.Task[None]:
+        """The one bounded drain of the heartbeat and reprobe tasks, shared by run()'s exit and stop().
+
+        The first to reach them starts it and the other awaits the same drain,
+        so each task's cancels are counted once: two drains sending one cancel
+        each would end a task between them with neither seeing it absorb the
+        first, and the wedge would go unlogged. Await it under
+        ``asyncio.shield``, so a caller cancelled mid-drain does not cut it
+        short for the other. run() resets it when it starts new loops.
+        """
+        if self._lane_loops_drain is None:
+            loops = [t for t in (self._heartbeat_task, self._reprobe_task) if t is not None]
+            self._lane_loops_drain = asyncio.create_task(
+                self._cancel_and_log(loops), name='merge-lane-loops-drain',
+            )
+        return self._lane_loops_drain
+
+    async def _cancel_and_log(self, tasks: list[asyncio.Task]) -> None:
+        self._log_unended_detached_tasks(
+            await cancel_all_within_rounds(tasks, timeout_secs=self.DETACHED_TASK_DRAIN_SECS),
+        )
 
     def _log_unended_detached_tasks(self, rounds: CancelRounds) -> None:
         """Name the detached tasks that outlived the first shutdown cancel, and those that outlived both."""
@@ -10918,14 +10927,14 @@ class SpeculativeMergeWorker:
         still_running = sorted(t.get_name() for t in rounds.still_running)
         if recancelled:
             logger.warning(
-                'merge lane stop: %d detached task(s) outlived their first shutdown cancel '
+                'merge lane shutdown: %d detached task(s) outlived their first cancel '
                 'and were cancelled again: %s',
                 len(recancelled), recancelled,
             )
         if still_running:
             logger.error(
-                'merge lane stop: %d detached task(s) outlived both shutdown cancels within '
-                'DETACHED_TASK_DRAIN_SECS=%ss; stop() returns without them: %s',
+                'merge lane shutdown: %d detached task(s) outlived both cancels within '
+                'DETACHED_TASK_DRAIN_SECS=%ss; shutdown goes on without them: %s',
                 len(still_running), self.DETACHED_TASK_DRAIN_SECS, still_running,
             )
 
