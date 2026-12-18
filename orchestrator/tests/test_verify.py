@@ -9186,7 +9186,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9232,7 +9232,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         # No orchestrator.yaml in tmp_path → discovery returns {} → global fallback fires
         passing = self._make_passing_result()
@@ -9267,7 +9267,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         # Pass a different root → resolved paths differ → must re-discover
         other_root = tmp_path / 'other_root'
@@ -9311,7 +9311,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9371,7 +9371,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9442,7 +9442,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)

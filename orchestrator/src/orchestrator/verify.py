@@ -94,7 +94,13 @@ from orchestrator.cargo_scope import (
     read_workspace_crates,
 )
 from orchestrator.command_resources_event import emit_command_resources_off_loop
-from orchestrator.config import LOCAL_VERIFY_HOST_NAME, ModuleConfig, OrchestratorConfig
+from orchestrator.config import (
+    LOCAL_VERIFY_HOST_NAME,
+    ModuleConfig,
+    OrchestratorConfig,
+    _discover_module_configs,
+)
+from orchestrator.event_store import EventType
 
 # The discriminator's VOCABULARY only (flake-ledger PRD task β). Deliberately
 # NOT record_flake_occurrence / open_debt: `confirm_isolated_rerun_verdict` is
@@ -10232,8 +10238,6 @@ async def run_full_verification(
     snapshot path.  The ``force_rediscover`` parameter is keyword-only so call
     sites that opt in must state the intent explicitly.
     """
-    from orchestrator.config import _discover_module_configs
-
     resolved = project_root.resolve()
     if not force_rediscover and config._module_configs is not None and resolved == config.project_root:
         module_configs = config._module_configs
@@ -13902,10 +13906,7 @@ async def _sweep_failure_reproduces_in_isolation(
             return None
 
         # Discover module configs on the SWEEP worktree (never config's
-        # snapshot — that is for a different worktree/SHA). Lazy import
-        # mirrors confirm_main_tip_failure_is_real.
-        from orchestrator.config import _discover_module_configs
-
+        # snapshot — that is for a different worktree/SHA).
         module_configs = _discover_module_configs(worktree)
 
         groups = _group_node_ids_by_subproject(
@@ -14031,8 +14032,6 @@ async def confirm_main_tip_failure_is_real(
     discovery order) is used and a WARNING is logged — this is a low-
     likelihood, non-fatal ambiguity, not a fail-safe-to-alarm path.
     """
-    import uuid  # noqa: PLC0415, I001 — lazy, mirrors run_main_tip_sweep/verify_failure_is_preexisting_on_main
-    from orchestrator.config import _discover_module_configs
     from orchestrator.git_ops import _run
 
     _sha_prefix = main_sha[:12] if main_sha else '?'
@@ -15202,17 +15201,14 @@ def _emit_trivial_pass_escalated(
     (``resolution='full_gate'``) or FAILs loud (``resolution='loud_fail'``).
     ``reason`` ∈ {no_source_files, empty_existing_files, empty_command_set}.
 
-    ``EventType`` is imported lazily to avoid any import-order coupling on this
-    central module (mirrors ``flake_recorder._emit_merge_flake_suppressed``,
-    which task ε moved out of this module onto the dispatcher).  The remote
+    It mirrors ``flake_recorder._emit_merge_flake_suppressed``, which task ε
+    moved out of this module onto the dispatcher.  The remote
     in-worktree LocalRunner leaves *event_store* None (it cannot reach the
     dispatching store), so only the dispatch-side event is local — the
     correctness fix still applies remotely.
     """
     if event_store is None:
         return
-    from orchestrator.event_store import EventType  # lazy, avoid cycle
-
     event_store.emit(
         EventType.trivial_pass_escalated,
         task_id=task_id,
