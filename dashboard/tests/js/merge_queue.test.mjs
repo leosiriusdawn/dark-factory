@@ -369,6 +369,7 @@ test('latencyCaption: a latency block without the split states nothing rather th
 // ── landingRateCaption / landingRateReading: the throughput panel's words ──
 
 test('landingRateCaption: names the trailing window the server counted each point over', () => {
+  assert.equal(landingRateCaption({ trailing_minutes: 360 }), 'landings/day · 6-h trailing');
   assert.equal(landingRateCaption({ trailing_minutes: 1440 }), 'landings/day · 1-day trailing');
   assert.equal(landingRateCaption({ trailing_minutes: 10080 }), 'landings/day · 7-day trailing');
   assert.equal(landingRateCaption({ trailing_minutes: 60 }), 'landings/day · 1-h trailing');
