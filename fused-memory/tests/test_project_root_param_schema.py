@@ -38,3 +38,16 @@ def test_every_project_root_tool_publishes_the_shared_description():
         'these tools declare project_root without the shared ProjectRoot type '
         f'(fused_memory.server.tools::ProjectRoot): {offenders}'
     )
+
+
+def test_no_project_root_tool_also_declares_project_id():
+    """The shared description says "this tool declares no project_id"; keep that true."""
+    both = sorted(
+        name
+        for name, tool in registered_fused_memory_tools().items()
+        if {'project_root', 'project_id'} <= set(tool.inputSchema.get('properties', {}))
+    )
+    assert not both, (
+        'these tools declare both project_root and project_id, so the shared ProjectRoot '
+        f'description (PROJECT_ROOT_PARAM_DESCRIPTION) is false for them: {both}'
+    )

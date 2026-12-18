@@ -693,8 +693,8 @@ Fused Memory is one MCP interface over Graphiti (temporal knowledge graph), Mem0
 store) and the project's task store, with reconciliation between memory and tasks. Each
 tool's own description is its full contract; this text carries only cross-tool conventions.
 
-- Memory tools take project_id (data isolation); task tools take project_root (absolute path)
-  and refuse project_id. Pass agent_id (e.g. "claude-task-7") only where a tool declares it.
+- Memory tools, get_task_facts and reconciliation controls take project_id; other task tools
+  take project_root (absolute path), refusing project_id. Pass agent_id only where declared.
 - Prefer add_memory over add_episode for distilled facts: only a Mem0-primary category is
   cheap (0-3 LLM calls); a Graphiti-primary one, or dual_write=True, runs full graph
   extraction (5-15).

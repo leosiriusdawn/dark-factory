@@ -1,11 +1,13 @@
-"""The description each heavy fused-memory tool is listed with, as an agent reads it.
+"""Agent-facing call-contract text: each heavy fused-memory tool's description, and shared parameter descriptions.
 
 A tool registered with ``@mcp.tool(description=...)`` serves this text instead
 of its docstring. The docstring stays the maintainer's account (rationale,
 history, consumers); the text here is the call contract only: when to use the
-tool, its arguments, its refusals and their fix, and what to do next. Its
-served size is held by
+tool, its arguments, its refusals and their fix, and what to do next. Tool
+descriptions' served size is held by
 ``fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET``.
+Parameter descriptions (``PROJECT_ROOT_PARAM_DESCRIPTION``) are published in
+each tool's inputSchema and are not budgeted.
 
 Each constant is written at column 0, so its served size does not depend on
 docstring dedenting. A figure the text cites (a cap, a bound, a safe page
