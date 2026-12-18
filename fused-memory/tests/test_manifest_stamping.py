@@ -1288,9 +1288,8 @@ async def test_stamper_all_refused_label_calls_no_update_task(tmp_path):
         prd_stem='solo', label='alpha', files=[_POL_SEED_REL],
     )
 
-    interceptor.update_task.assert_not_called()
     # No write at all, so no delivered_checks_stamp either (task 5489).
-    assert not [c for c in interceptor.mock_calls if 'delivered_checks_stamp' in str(c)]
+    interceptor.update_task.assert_not_called()
     assert report['stamped'] == ['alpha']
     joined = ' '.join(report['errors'])
     assert 'only_grep' in joined

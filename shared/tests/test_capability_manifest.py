@@ -1881,9 +1881,12 @@ class TestDeliveredChecksStamp:
         with pytest.raises(ValidationError):
             DeliveredChecksStamp(**fields)
 
-    def test_registered_under_delivered_checks_stamp_with_dict_cardinality(self):
-        assert task_metadata_module._SUBMODEL_REGISTRY['delivered_checks_stamp'] is DeliveredChecksStamp
-        assert task_metadata_module._SUBMODEL_CARDINALITY['delivered_checks_stamp'] == 'dict'
+    def test_a_list_valued_stamp_is_the_wrong_cardinality(self):
+        """Registered as ONE object: a list of stamps warns on read and is refused on write."""
+        _model, warnings = parse_metadata({'delivered_checks_stamp': [_stamp_fields()]}, direction='read')
+        assert [(w.field, w.code) for w in warnings] == [('delivered_checks_stamp', 'wrong_cardinality')]
+        with pytest.raises(TypeError, match='cardinality'):
+            parse_metadata({'delivered_checks_stamp': [_stamp_fields()]}, direction='write', enforce=True)
 
     def test_parse_metadata_accepts_a_well_formed_stamp_without_warnings(self):
         model, warnings = parse_metadata(
