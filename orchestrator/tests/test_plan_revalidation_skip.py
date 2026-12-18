@@ -56,6 +56,7 @@ class _Fixture:
     event_emit: MagicMock
     build_architect_prompt: AsyncMock
     build_revalidation_prompt: AsyncMock
+    build_plan_completion_prompt: AsyncMock
     git_ops: MagicMock
     # Opt-in merge-faithful backend (task 3579); None unless the test passed one.
     metadata_backend: FakeMetadataBackend | None = None
@@ -104,6 +105,7 @@ def _make(
     plan_steps: list[dict] | None = None,
     git_head: bool = False,
     plan_base_commit: str | None = None,
+    plan_confirmed: bool = True,
 ) -> _Fixture:
     if plan_files is None:
         plan_files = ['mod_a/file.py']
@@ -130,6 +132,7 @@ def _make(
     artifacts = TaskArtifacts(worktree)
     artifacts.init(task_id, 'T', 'd', base_commit=old_main_sha)
 
+    stamped_at = (datetime.now(UTC) - timedelta(hours=plan_age_hours)).isoformat()
     plan = {
         'task_id': task_id,
         'title': 'T',
@@ -138,11 +141,12 @@ def _make(
         'prerequisites': [],
         'steps': plan_steps,
         '_session_id': plan_session_id,
-        '_created_at': (
-            datetime.now(UTC) - timedelta(hours=plan_age_hours)
-        ).isoformat(),
+        '_created_at': stamped_at,
         '_schema_version': schema_version,
     }
+    if plan_confirmed:
+        # A stamped plan was confirmed before it was stamped, so it reads STAMPED.
+        plan['_finalized_at'] = stamped_at
     if plan_text_fp is not None:
         plan['_task_text_fp'] = plan_text_fp
     if plan_base_commit is not None:
@@ -204,6 +208,7 @@ def _make(
     briefing = MagicMock()
     briefing.build_revalidation_prompt = AsyncMock(return_value='revalidate-prompt')
     briefing.build_architect_prompt = AsyncMock(return_value='architect-prompt')
+    briefing.build_plan_completion_prompt = AsyncMock(return_value='completion-prompt')
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -244,6 +249,7 @@ def _make(
         event_emit=event_emit,
         build_architect_prompt=briefing.build_architect_prompt,
         build_revalidation_prompt=briefing.build_revalidation_prompt,
+        build_plan_completion_prompt=briefing.build_plan_completion_prompt,
         git_ops=git_ops,
         metadata_backend=metadata_backend,
     )
@@ -293,6 +299,19 @@ async def test_overlap_zero_short_circuits(tmp_path: Path):
     # Task 4031: a current fingerprint is silent and the skip re-stamps nothing.
     assert _drift_events(f) == []
     assert _mirror_writes(f) == []
+
+
+@pytest.mark.asyncio
+async def test_an_owned_but_unconfirmed_plan_is_never_skipped_it_takes_the_completion_pass(tmp_path: Path):
+    """A session id is not a confirmation: the plan reads PARTIAL, so ``_plan`` finishes it rather than revalidating it."""
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', plan_confirmed=False)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_plan_completion_prompt.assert_awaited_once()
+    f.build_revalidation_prompt.assert_not_awaited()
+    assert _events(f, EventType.phase_skipped) == []
+    assert '_revalidated_at' not in f.artifacts.read_plan()
 
 
 @pytest.mark.asyncio
@@ -708,6 +727,7 @@ async def test_kwargless_stamp_keeps_the_fingerprint_so_an_amendment_still_decli
     mid-EXECUTE amendment would self-clear before the next dispatch."""
     f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
     stamped = task_text_fingerprint('d', None)
+    f.artifacts.confirm_injected_plan()
     f.artifacts.stamp_plan_provenance('prior-session-aaa', task_text_fp=stamped)
     f.wf.task['description'] = 'd, amended mid-execute'
 
@@ -848,13 +868,6 @@ async def test_mirror_failure_never_fails_the_plan(
     )
 
 
-def _finalize_fixture_plan(f: _Fixture) -> None:
-    plan_path = f.artifacts.artifact_path('plan.json')
-    plan = json.loads(plan_path.read_text())
-    plan['_finalized_at'] = '2026-10-01T00:00:00+00:00'
-    plan_path.write_text(json.dumps(plan))
-
-
 def _untouching_architect(
     f: _Fixture, monkeypatch: pytest.MonkeyPatch, *, success: bool,
 ) -> None:
@@ -883,7 +896,6 @@ async def test_unconfirmed_revalidation_never_mints_a_fingerprint(
         task_description='d, amended',
         plan_text_fp=stale_fp,
     )
-    _finalize_fixture_plan(f)
     _untouching_architect(f, monkeypatch, success=success)
 
     outcome = await f.wf._plan()
@@ -1227,12 +1239,14 @@ async def test_unconfirmed_create_plan_wipe_is_restored_and_the_next_dispatch_re
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     f = _beta_fixture(tmp_path, _STEP_1_DONE_STEP_2_PENDING)
-    _scripted_architect(f, monkeypatch, [[_wipe_to('step-1', 'step-2')], [_confirm]])
+    # The unconfirmed wipe gets its in-process completion pass, which adds nothing.
+    _scripted_architect(f, monkeypatch, [[_wipe_to('step-1', 'step-2')], [], [_confirm]])
     before = f.artifacts.read_plan()
 
     first = await f.wf._plan()
 
     assert first == WorkflowOutcome.BLOCKED
+    f.build_plan_completion_prompt.assert_awaited_once()
     assert _no_plan_counter_writes(f) == [1]
     _assert_restored(f, before)
 
@@ -1322,7 +1336,8 @@ async def test_a_failed_restore_is_logged_and_does_not_replace_the_propagating_e
 
 @pytest.mark.parametrize('remedy_passes', [
     pytest.param(
-        [[_wipe_to('step-9'), _record_drop('step-1', _A, 'esc-4032-1')]],
+        # The unconfirmed remedy gets its completion pass, which adds nothing.
+        [[_wipe_to('step-9'), _record_drop('step-1', _A, 'esc-4032-1')], []],
         id='unconfirmed',
     ),
     pytest.param(

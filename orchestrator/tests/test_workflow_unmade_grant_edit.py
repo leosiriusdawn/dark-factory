@@ -319,6 +319,7 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False, branch_co
             *census,
         ],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     artifacts.update_step_status('step-1', 'done', step_shas[0])
     if step_2_done:

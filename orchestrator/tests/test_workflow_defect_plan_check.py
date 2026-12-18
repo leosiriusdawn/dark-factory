@@ -48,7 +48,7 @@ from shared.defects import (
 from shared.execution_path import ExecutionPath
 from shared.governed_exceptions import Debt, TicketRef
 
-from orchestrator.artifacts import PlanConfirmation, TaskArtifacts
+from orchestrator.artifacts import Plan, PlanConfirmation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
 from orchestrator.event_store import EventStore, EventType
@@ -514,7 +514,7 @@ class TestRevalidationSkipSite:
         f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE)
         plan = _stamped_missing_plan(f.artifacts)
 
-        assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is None
+        assert await f.wf._apply_revalidation_skip(Plan.from_json(plan), 'currentmain') is None
 
         assert f.artifacts.read_plan() == plan
         assert not f.artifacts.is_plan_locked()
@@ -527,7 +527,7 @@ class TestRevalidationSkipSite:
         f = _make(tmp_path, monkeypatch, DefectTestsMode.SHADOW)
         plan = _stamped_missing_plan(f.artifacts)
 
-        assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is WorkflowOutcome.PLANNED
+        assert await f.wf._apply_revalidation_skip(Plan.from_json(plan), 'currentmain') is WorkflowOutcome.PLANNED
 
         assert [(record['site'], record['action']) for record in f.plan_checks()] == [
             ('revalidation_skip', 'proceed'),

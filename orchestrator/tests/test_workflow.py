@@ -42,7 +42,7 @@ from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
@@ -60,7 +60,6 @@ from orchestrator.workflow import (
     WorkflowCancelled,
     WorkflowOutcome,
     WorkflowState,
-    _meta_root_for_worktree,
 )
 from orchestrator.workflow_types import PublishedStewardOutcome
 
@@ -2664,6 +2663,7 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
     wf.artifacts = MagicMock()
     wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
     wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
+    wf.artifacts.read_plan = MagicMock(return_value={})
     wf.plan = {'task_id': task_id, 'steps': []}
     wf.initial_plan = {'task_id': task_id, 'steps': []}
 
@@ -3064,7 +3064,7 @@ def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
 class TestSetupWiresLanePlanSymlink:
     """`_setup_worktree_and_artifacts` single-sources plan.json: after setup,
     the lane copy `<worktree>/.task/plan.json` is a symlink into the durable
-    meta-root plan.json (`_meta_root_for_worktree(worktree)/plan.json`). This
+    meta-root plan.json (`meta_root_for_worktree(worktree)/plan.json`). This
     drives the REAL method via the external-worktree branch (every other test
     fully mocks `_setup_worktree_and_artifacts`).
     """
@@ -3091,7 +3091,7 @@ class TestSetupWiresLanePlanSymlink:
 
         lane_plan = worktree / '.task' / 'plan.json'
         assert lane_plan.is_symlink()
-        expected_meta = _meta_root_for_worktree(worktree)
+        expected_meta = meta_root_for_worktree(worktree)
         assert lane_plan.resolve() == (expected_meta / 'plan.json').resolve()
         # It resolves under the durable meta-root sibling, not the worktree.
         assert str(expected_meta) in str(os.readlink(lane_plan))

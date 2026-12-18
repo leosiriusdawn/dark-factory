@@ -114,7 +114,7 @@ from orchestrator.already_landed_tick_view import (
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import RESUMED_PLAN_STATES, Plan, TaskArtifacts
 from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
     AutoEvalPairGate,
@@ -1933,14 +1933,14 @@ class Harness:
         self._pool_storage_absent_maybe_pending: bool = True
         self.briefing = BriefingAssembler(config)
         self.report = HarnessReport()
+        # Plans with completed steps, handed to the next workflow as its
+        # initial_plan (origin 'recovered', so they keep their own lifecycle).
         self._recovered_plans: dict[str, dict] = {}
-        # Worktrees that survived crash recovery with a stamped pre-EXECUTE
-        # plan (no completed steps) but were NOT pre-loaded into
-        # _recovered_plans — we want _plan() to re-run revalidation against
-        # the existing stamped plan rather than skipping straight to EXECUTE
-        # via initial_plan.  Membership protects them from the
-        # _reconcile_stranded_in_progress sweep, which otherwise wipes any
-        # worktree not in _recovered_plans.
+        # Worktrees that survived crash recovery with a zero-done plan in a
+        # state _plan() resumes (RESUMED_PLAN_STATES) and were deliberately
+        # NOT pre-loaded into _recovered_plans, which would skip _plan().
+        # Membership protects them from the _reconcile_stranded_in_progress
+        # sweep, which otherwise wipes any worktree not in _recovered_plans.
         self._preserved_worktrees: set[str] = set()
         # Worktrees whose agent_session.json sidecar survived a crash with
         # no plan.json — the next workflow for that task resumes the prior
@@ -4833,7 +4833,9 @@ class Harness:
                     if rec_plan_path is not None and rec_plan_path.exists():
                         try:
                             rec_plan = json.loads(rec_plan_path.read_text())
-                        except (json.JSONDecodeError, OSError) as e:
+                            if not isinstance(rec_plan, dict):
+                                raise ValueError(f'plan.json holds a {type(rec_plan).__name__}, not an object')
+                        except (json.JSONDecodeError, OSError, ValueError) as e:
                             rec_plan = None
                             logger.warning(
                                 'Recovery: lane %s record-adopted for task '
@@ -4841,21 +4843,13 @@ class Harness:
                                 entry.name, rec.task_id, e,
                             )
                         if rec_plan is not None:
-                            # Mirror the heuristic path's completed-steps /
-                            # stamped-preservation decision (~2394-2434
-                            # below): only pre-load a plan that already
-                            # has completed work into _recovered_plans —
-                            # workflow.py treats a pre-loaded plan as
-                            # initial_plan and SKIPS _plan() entirely, so
-                            # a stale plan would never get revalidated
-                            # against a possibly-advanced main. A stamped
-                            # plan with zero completed steps (e.g. the
-                            # blast-radius lock-conflict requeue) is
-                            # preserved instead, so _plan() still takes
-                            # its revalidation-against-current-main
-                            # branch. An unstamped, zero-completed plan
-                            # has nothing usable to recover — leave both
-                            # dicts untouched, same as a missing plan.json.
+                            # The heuristic path's rule, applied to an
+                            # adopted lane: a plan with completed work is
+                            # pre-loaded into _recovered_plans; a zero-done
+                            # plan in a state _plan() resumes
+                            # (RESUMED_PLAN_STATES) is preserved for it;
+                            # any other zero-done plan leaves both dicts
+                            # untouched, as a missing plan.json does.
                             rec_completed = [
                                 s for col in ('prerequisites', 'steps')
                                 for s in rec_plan.get(col, [])
@@ -4864,13 +4858,13 @@ class Harness:
                             if rec_completed:
                                 self._recovered_plans[rec.task_id] = rec_plan
                                 self._adopt_recovered_session(entry, rec.task_id)
-                            elif rec_plan.get('_session_id'):
+                            elif (rec_state := Plan.from_json(rec_plan).state) in RESUMED_PLAN_STATES:
                                 logger.info(
                                     'Recovery: lane %s record-adopted for '
-                                    'task %s has stamped plan with no '
-                                    'completed steps — preserving for '
-                                    'revalidation instead of pre-loading',
-                                    entry.name, rec.task_id,
+                                    'task %s has a %s plan with no '
+                                    'completed steps — preserving it for '
+                                    '_plan() instead of pre-loading',
+                                    entry.name, rec.task_id, rec_state.value,
                                 )
                                 self._preserved_worktrees.add(rec.task_id)
                     rec_lock_path = self._task_recovery_artifact(
@@ -5083,24 +5077,17 @@ class Harness:
         ]
 
         if not completed:
-            # Provenance-stamped plans deserve preservation: the architect
-            # ran successfully and wrote a plan that subsequently got the
-            # session_id stamp.  A common path here is the blast-radius
-            # lock-conflict requeue (workflow.py:1071-1088), which leaves
-            # a stamped pre-EXECUTE plan behind.  Wiping the worktree
-            # forces the next acquisition to call the architect again —
-            # 17-20 wasted Opus calls per 14d.  Keep the worktree, unlink
-            # plan.lock, and add to _preserved_worktrees so the next
-            # acquisition reuses it; _plan() will then take the
-            # revalidation branch via the plan's own _base_commit
-            # (falling back to the lane's prior base for unstamped
-            # plans).  We deliberately
-            # do NOT pre-load into _recovered_plans because that bypasses
-            # _plan() entirely.
-            if plan.get('_session_id'):
+            # A zero-done plan that _plan() resumes (RESUMED_PLAN_STATES)
+            # is preserved: the worktree is kept, plan.lock unlinked, and the
+            # task added to _preserved_worktrees, so the next acquisition
+            # hands it to _plan() rather than to a fresh architect. It is
+            # NOT pre-loaded into _recovered_plans, which would skip _plan()
+            # entirely. Any other zero-done plan is cleaned up.
+            state = Plan.from_json(plan).state
+            if state in RESUMED_PLAN_STATES:
                 logger.info(
-                    f'Recovery: worktree {recovery_id} has stamped plan with '
-                    f'no completed steps — preserving for revalidation'
+                    f'Recovery: worktree {recovery_id} has a {state.value} plan '
+                    f'with no completed steps — preserving it for _plan()'
                 )
                 lock_path = self._task_recovery_artifact(entry, recovery_id, 'plan.lock')
                 if lock_path is not None and lock_path.exists():
@@ -5109,15 +5096,15 @@ class Harness:
                         f'Recovery: cleared stale plan.lock for '
                         f'preserved task {recovery_id}'
                     )
-                # The architect already produced a stamped plan; any
-                # sidecar present is from a later (post-plan) invocation
-                # that crashed and isn't meaningful here — clear it to
-                # avoid confusing the next workflow on this task.
+                # The architect already wrote this plan; any sidecar present
+                # is from a later (post-plan) invocation that crashed and
+                # isn't meaningful here — clear it to avoid confusing the
+                # next workflow on this task.
                 self._clear_recovery_artifact(entry, 'agent_session.json')
                 self._preserved_worktrees.add(recovery_id)
                 return _WorktreeRecovery.RECOVERED
             logger.info(
-                f'Recovery: worktree {task_id} has unstamped plan with no '
+                f'Recovery: worktree {task_id} has a {state.value} plan with no '
                 f'completed steps — cleaning up'
             )
             # For lanes, pass recovery_id (the real task branch name) so
@@ -11202,6 +11189,7 @@ class Harness:
                 escalation_event=esc_event,
                 usage_gate=self.usage_gate,
                 initial_plan=recovered_plan,
+                initial_plan_origin='recovered',
                 steward_factory=steward_factory,
                 merge_queue=self._merge_queue,
                 merge_worker=self._merge_worker,
@@ -19258,7 +19246,8 @@ class Harness:
             # plan_mutex spans the whole read-modify-write: a live workflow's
             # _set_task_scope can be writing this same plan.json.
             with arts.plan_mutex():
-                plan = arts.read_plan()
+                model = arts.read_plan_model()
+                plan = model.to_json() if model is not None else {}
                 current = plan.get('files') or []
                 union = current + grants.to_fold(plan)
                 if union == current:
@@ -19276,12 +19265,8 @@ class Harness:
                     return GrantDelivery.NEEDS_UNHELD_LOCK
 
                 # Pass the plan's OWN owner id back — see "Ownership" above.
-                arts.set_plan_files(
-                    union,
-                    plan.get('_session_id')
-                    or plan.get('_revalidated_by_session')
-                    or f'harness-repend:{task_id}',
-                )
+                owner = model and (model.lifecycle.session_id or model.lifecycle.revalidated_by_session)
+                arts.set_plan_files(union, owner or f'harness-repend:{task_id}')
             # metadata.files takes only the FILE-LEVEL entries — see "The two
             # halves are written differently" above. plan.json keeps the raw
             # union written just now.

@@ -441,7 +441,8 @@ async def _briefed_rulings(
 
 @pytest.mark.asyncio
 class TestEachDispatchSiteBriefsTheRulings:
-    @pytest.mark.parametrize('site', ['completion', 'revalidation', 'debugger', 'amender'])
+    # Revalidation takes only a STAMPED plan, so an unconfirmed one reaches the completion pass instead.
+    @pytest.mark.parametrize('site', ['completion', 'debugger', 'amender'])
     async def test_an_unconfirmed_plan_briefs_every_ruling(self, tmp_path, site):
         ruling, briefed = await _briefed_rulings(tmp_path, site, finalized_at=None)
 

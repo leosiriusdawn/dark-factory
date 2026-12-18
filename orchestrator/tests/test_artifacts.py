@@ -36,6 +36,7 @@ from orchestrator.artifacts import (
     LanePlanOccupant,
     PlanConfirmation,
     PlanMutexNotHeld,
+    PlanNotConfirmed,
     PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
@@ -44,7 +45,7 @@ from orchestrator.artifacts import (
     _normalize_plan,
     format_issue_section,
     iteration_entry_written_by_orchestrator,
-    plan_task_text_fp,
+    meta_root_for_worktree,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
@@ -510,19 +511,16 @@ class TestPlanProvenance:
         assert updated['_session_id'] == 'session-abc123'
         assert '_created_at' in updated
 
-    def test_stamping_an_unconfirmed_plan_confirms_it_injected_and_warns(
-        self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
-    ):
+    def test_stamping_an_unconfirmed_plan_raises_and_leaves_plan_json_unchanged(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
-        with caplog.at_level('WARNING', logger='orchestrator.artifacts'):
+        path = artifacts.artifact_path('plan.json')
+        before = path.read_bytes()
+        assert read_model(artifacts).state is PlanState.PARTIAL
+        with pytest.raises(PlanNotConfirmed) as excinfo:
             artifacts.stamp_plan_provenance('session-abc123')
-        plan = read_model(artifacts)
-        assert plan.state is PlanState.STAMPED
-        assert plan.lifecycle.confirmation is PlanConfirmation.INJECTED
-        assert artifacts.read_plan()['_confirmed_by'] == 'injected'
-        (warning,) = _artifacts_warnings(caplog)
-        assert 'task-1' in warning
-        assert 'partial' in warning
+        assert 'task-1' in str(excinfo.value)
+        assert 'partial' in str(excinfo.value)
+        assert path.read_bytes() == before
 
     def test_stamping_a_confirmed_plan_keeps_its_confirmation_silently_and_returns_the_plan(
         self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
@@ -596,14 +594,34 @@ class TestPlanProvenance:
         artifacts.stamp_plan_provenance('session-abc123')
         assert PLAN_TASK_TEXT_FP_KEY not in artifacts.read_plan()
 
-    def test_plan_task_text_fp_reads_a_stamped_fingerprint(self):
-        assert plan_task_text_fp({PLAN_TASK_TEXT_FP_KEY: 'tfp:x'}) == 'tfp:x'
+    def test_confirm_injected_plan_confirms_a_partial_plan_injected(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        confirmed = artifacts.confirm_injected_plan()
+        on_disk = artifacts.read_plan()
+        assert on_disk['_confirmed_by'] == 'injected'
+        assert isinstance(on_disk['_finalized_at'], str) and on_disk['_finalized_at']
+        assert confirmed.state is PlanState.CONFIRMED
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.INJECTED
+        assert confirmed == read_model(artifacts)
 
-    @pytest.mark.parametrize('plan', [
-        {}, {PLAN_TASK_TEXT_FP_KEY: ''}, {PLAN_TASK_TEXT_FP_KEY: None}, {PLAN_TASK_TEXT_FP_KEY: 7},
-    ], ids=['absent', 'empty', 'none', 'int'])
-    def test_plan_task_text_fp_is_none_for_an_absent_or_malformed_stamp(self, plan: dict):
-        assert plan_task_text_fp(plan) is None
+    def test_confirm_injected_plan_leaves_an_architect_confirmed_plan_byte_for_byte(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, '_confirmed_by': 'architect'})
+        before = artifacts.artifact_path('plan.json').read_bytes()
+        confirmed = artifacts.confirm_injected_plan()
+        assert artifacts.artifact_path('plan.json').read_bytes() == before
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.ARCHITECT
+        assert confirmed.state is PlanState.CONFIRMED
+
+    @pytest.mark.parametrize('plan', [None, {'task_id': 'task-1', 'steps': []}], ids=['no-plan', 'stepless'])
+    def test_confirm_injected_plan_refuses_a_missing_or_stepless_plan(
+        self, artifacts: TaskArtifacts, plan: dict | None,
+    ):
+        if plan is not None:
+            artifacts.write_plan(plan)
+        with pytest.raises(ValueError, match='steps'):
+            artifacts.confirm_injected_plan()
 
     def test_validate_plan_owner_true_for_matching_session(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
@@ -2340,6 +2358,13 @@ class TestMetaRootDerivation:
         assert TaskArtifacts.meta_root_for(Path('/other/base'), 'task-42') == (
             Path('/other/base/.task-meta/task-42')
         )
+
+    def test_meta_root_for_worktree_is_the_sibling_task_meta_root(self):
+        worktree = Path('/repo/.worktrees/9175')
+        root = meta_root_for_worktree(worktree)
+        assert root == TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+        assert root == Path('/repo/.worktrees/.task-meta/9175')
+        assert root != worktree / '.task'
 
 
 class TestTaskRootFor:

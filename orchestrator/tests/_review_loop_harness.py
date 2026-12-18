@@ -106,5 +106,6 @@ def _artifacts_with_a_done_plan(worktree: Path, task_id: str, session_id: str) -
         'steps': [{'id': 'step-1', 'type': 'impl', 'description': 'd', 'status': 'done',
                    'commit': 'abc123', 'prerequisites': [], 'files': []}],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(session_id)
     return artifacts

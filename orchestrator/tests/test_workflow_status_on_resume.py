@@ -1082,6 +1082,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = ['lib.py']
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         return workflow, scheduler
@@ -1172,6 +1173,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = [f1]
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         workflow.modules = files_to_modules([f1], config.lock_depth)

@@ -123,14 +123,15 @@ from orchestrator.architect_phase_verdict import (
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
     Plan,
+    PlanNotConfirmed,
+    PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
     TaskRootArtifacts,
     ZeroOutputEvidencePhase,
     iteration_entry_written_by_orchestrator,
-    plan_base_commit,
-    plan_task_text_fp,
+    meta_root_for_worktree,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
@@ -295,6 +296,7 @@ from orchestrator.plan_descope import (
     done_step_items,
     done_step_records,
 )
+from orchestrator.plan_restamp import PlanRestamp, restamp_after_agent_edit
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
     Blocked,
@@ -499,20 +501,6 @@ _ORCH_PROJECT_DIR = Path(__file__).resolve().parents[2]
 # AgentRole's import-time assertion raises, so the two can no longer drift.
 
 
-def _meta_root_for_worktree(worktree: Path) -> Path:
-    """Derive the lane `.task-meta` root for *worktree* — the single DRY seam
-    used by both the orchestrator-side roots (``TaskWorkflow._artifact_roots``)
-    and the agent-side MCP injections (``_inject_plan_tools_mcp`` /
-    ``_inject_verdict_tools_mcp``), so both sides compute the IDENTICAL lane
-    root for a given worktree (worktree-lane-lifecycle PRD task ε1).
-
-    Thin wrapper around ``TaskArtifacts.meta_root_for`` — the single owner of
-    the `.task-meta` path shape — so callers here never hand-join ``.task``
-    or ``.task-meta`` themselves.
-    """
-    return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
-
-
 def _inject_plan_tools_mcp(
     mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
     markup_outbox: bool,
@@ -546,7 +534,7 @@ def _inject_plan_tools_mcp(
     - Task 1776 (this): ``python_executable=sys.executable`` eliminates ``uv``
       from the hot path entirely, collapsing the proc tree to ``claude → python3``.
     - Task 2258 (W11-ε1) and task 3155: the lane root
-      (``_meta_root_for_worktree(cwd)``) and *task_root* pass through as
+      (``artifacts.meta_root_for_worktree(cwd)``) and *task_root* pass through as
       ``--meta-root`` / ``--task-root``, so the agent-side plan-tools server
       writes each artifact to the root the orchestrator's own
       ``TaskArtifacts`` reads it from. *task_root* is required so a call site
@@ -559,7 +547,7 @@ def _inject_plan_tools_mcp(
         mcp_config = {'mcpServers': {}}
     mcp_config.setdefault('mcpServers', {})[PLAN_TOOLS_MCP_SERVER] = plan_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
-        meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
         granted_tools=role.plan_tools_grants, caller_role=role.name,
         markup_outbox=markup_outbox,
     )
@@ -610,7 +598,7 @@ def _inject_verdict_tools_mcp(
         mcp_config = {'mcpServers': {}}
     mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
-        meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
         markup_outbox=markup_outbox,
     )
     return mcp_config
@@ -684,6 +672,13 @@ _ESCALATION_CAPABLE_ROLES: frozenset[str] = frozenset(
 # by ``_warn_orphan_halt_no_queue``.  Referenced by tests so wording changes are
 # caught at the constant definition rather than silently diverging across assertions.
 _ORPHAN_HALT_NO_QUEUE_TOKENS: tuple[str, ...] = ('orphan halt', 'unhalt_merge_queue')
+
+# The failure kinds that cut an architect run off mid-plan, so a PARTIAL plan it
+# left gets the completion pass a run that ended without confirm_plan gets.
+_CUT_OFF_FAILURE_KINDS = frozenset({
+    AgentFailureKind.MAX_TURNS, AgentFailureKind.BUDGET, AgentFailureKind.TIMED_OUT,
+})
+
 
 def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -> bool:
     """Return True when an architect run shows the anomalous-premature-exit shape.
@@ -1723,6 +1718,10 @@ def _routing_inputs_digest(
     return hashlib.sha256(basis).hexdigest()[:16]
 
 
+InitialPlanOrigin = Literal['injected', 'recovered']
+"""Where a workflow's ``initial_plan`` came from; ``TaskWorkflow._adopt_initial_plan`` confirms only an injected one."""
+
+
 def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
     if charter_class is None:
         return detail
@@ -1776,6 +1775,7 @@ class TaskWorkflow:
         cancel_event: asyncio.Event | None = None,
         resume_session_id: dict | None = None,
         *,
+        initial_plan_origin: InitialPlanOrigin = 'injected',
         run_id: str | None = None,
         prompt_store: PromptArtifactStore | None = None,
         resume_outcome_sink: ResumeOutcomeSink | None = None,
@@ -1841,6 +1841,11 @@ class TaskWorkflow:
         self.artifacts: TaskArtifacts | None = None
         self.plan: dict = {}
         self.initial_plan = initial_plan
+        # 'injected': the orchestrator handed the plan in (eval mode), so it is
+        # confirmed INJECTED. 'recovered': crash recovery read it off a prior
+        # dispatch's worktree, so it keeps whatever lifecycle it carries (PRD
+        # S9 D3, plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md).
+        self.initial_plan_origin: InitialPlanOrigin = initial_plan_origin
         self.metrics = WorkflowMetrics()
 
         # Per-module configs for scoped verification
@@ -3173,7 +3178,7 @@ class TaskWorkflow:
         also opens.
         """
         if self._worktree_external:
-            lane_root = _meta_root_for_worktree(worktree)
+            lane_root = meta_root_for_worktree(worktree)
             return lane_root, lane_root
         dual = TaskArtifacts.for_task(worktree, self.task_id)
         return dual.lane_root, dual.task_root
@@ -3614,11 +3619,7 @@ class TaskWorkflow:
                 # SIMPLE_TASK already populated self.plan — skip the
                 # initial_plan / _plan() branch entirely.
                 pass
-            elif self.initial_plan:
-                self.artifacts.write_plan(self.initial_plan)
-                self.artifacts.stamp_plan_provenance(self.session_id)
-                self.artifacts.lock_plan(self.session_id)
-                self.plan = self.artifacts.read_plan()
+            elif self.initial_plan and self._adopt_initial_plan():
                 logger.info(
                     f'Task {self.task_id}: using provided plan '
                     f'({len(self.plan.get("steps", []))} steps)'
@@ -6496,172 +6497,138 @@ class TaskWorkflow:
                 )
                 await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
                 return WorkflowOutcome.REQUEUED
-            # Lock was stale and cleared.  Decide what to keep:
-            #  - provenance-stamped or finalized → a complete plan from a prior
-            #    session (e.g. blast-radius requeue) → keep for revalidation.
-            #  - has steps but not finalized → a prior session was interrupted
-            #    mid-build → keep the partial; the completion pass below finishes
-            #    it instead of re-planning from scratch.
-            #  - no steps, no provenance, not finalized → nothing recoverable →
-            #    delete.
-            existing = self.artifacts.read_plan()
-            if (
-                existing
-                and not existing.get('_session_id')
-                and not existing.get('_finalized_at')
-                and not existing.get('steps')
-            ):
-                plan_path = self.artifacts.artifact_path('plan.json')
-                if plan_path.exists():
-                    plan_path.unlink()
+            # Lock was stale and cleared.  A plan with steps is kept: the
+            # state dispatch below finishes a PARTIAL one, revalidates a
+            # STAMPED one and re-plans over anything else.  A SHELL plan has
+            # nothing recoverable, so it is deleted.
+            stale = self.artifacts.read_plan_model()
+            if stale is not None and stale.state is PlanState.SHELL:
+                self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
 
-        # ── Revalidation vs. fresh planning ──────────────────────────
-        # If a provenance-stamped plan already exists (blast-radius requeue),
-        # build a revalidation prompt with the diff of what changed on main
-        # so the architect can confirm, update, or recreate the plan.
+        # ── Dispatch on the plan's state (PRD S9 D2) ─────────────────
+        # PARTIAL: a prior session wrote steps but never confirmed them (cut
+        # off by a cap or a crash), so the completion pass finishes it.
+        # STAMPED with a base on main: revalidation, briefed with the diff of
+        # what changed on main since.  Anything else is planned afresh.
+        # *pre* is the plan before any architect pass of this phase.
         revalidation = False
         revalidation_changed_files: list[str] = []
         before_plan: dict | None = None
         text_drift: TaskTextDrift | None = None
         build_prompt: PromptBuilder
-        existing_plan = self.artifacts.read_plan()
-        finalized_before_invoke = existing_plan.get('_finalized_at')
-        if (
-            existing_plan
-            and existing_plan.get('steps')
-            and not existing_plan.get('_finalized_at')
-            and not existing_plan.get('_session_id')
-        ):
-            # ── Completion pass ───────────────────────────────────────
-            # A prior session wrote steps but never finalized the plan
-            # (it was cut off mid-build by a budget/turn cap or crash).
-            # Hand the partial back to the architect to finish rather than
-            # discard the work and re-plan from scratch.
-            logger.info(
-                'Task %s: resuming a partial plan (%d steps, not finalized) '
-                'via the completion pass',
-                self.task_id, len(existing_plan.get('steps', [])),
-            )
-            async def build_completion_prompt() -> str:
-                return await self.briefing.build_plan_completion_prompt(
-                    self.task, self._live_plan() or existing_plan,
-                    worktree=self.worktree,
-                    rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
+        completion_spent = False
+        existing = self.artifacts.read_plan_model()
+        pre = existing
+        match existing:
+            case Plan(state=PlanState.PARTIAL):
+                completion_spent = True
+                logger.info(
+                    'Task %s: resuming a partial plan (%d steps, not confirmed) '
+                    'via the completion pass',
+                    self.task_id, len(existing.steps),
                 )
-
-            build_prompt = build_completion_prompt
-        elif (
-            existing_plan
-            and existing_plan.get('steps')
-            and existing_plan.get('_session_id')
-            and (revalidation_base := await self._revalidation_base(existing_plan))
-        ):
-            # Done-step commits a rebase orphaned are remapped before either
-            # the skip or the architect trusts them (task 4032).
-            existing_plan = await self._reconciled_plan()
-            before_plan = existing_plan
-            current_main = await self.git_ops.get_main_sha()
-            revalidation_changed_files = await self.git_ops.get_changed_files(
-                revalidation_base, current_main,
-            )
-            plan_file_set = set(existing_plan.get('files', []))
-            overlap = [f for f in revalidation_changed_files if f in plan_file_set]
-            logger.info(
-                'Task %s: revalidating existing plan from %s '
-                '(%d changed files, %d overlap with plan)',
-                self.task_id, revalidation_base[:12],
-                len(revalidation_changed_files), len(overlap),
-            )
-            text_drift = self._check_plan_text_drift(existing_plan)
-
-            # ── Lever B: revalidation skip ────────────────────────────
-            # When main has gained no changes that touch the plan's files,
-            # the architect's revalidation pass is a near-certain no-op.
-            # Short-circuit by stamping _revalidated_at and advancing the
-            # plan's _base_commit ourselves, then return PLANNED. Falls through to
-            # the existing architect path on any pre-flight failure.
-            if (
-                self.config.revalidation_skip_enabled
-                and not overlap
-                and text_drift is None
-                and await self._can_skip_revalidation(existing_plan)
+                build_prompt = self._completion_prompt_builder()
+            case Plan(state=PlanState.STAMPED) if (
+                revalidation_base := await self._revalidation_base(existing)
             ):
-                skipped = await self._apply_revalidation_skip(
-                    existing_plan, current_main,
+                # Done-step commits a rebase orphaned are remapped before either
+                # the skip or the architect trusts them (task 4032).
+                existing_plan = await self._reconciled_plan()
+                before_plan = existing_plan
+                reconciled = Plan.from_json(existing_plan)
+                current_main = await self.git_ops.get_main_sha()
+                revalidation_changed_files = await self.git_ops.get_changed_files(
+                    revalidation_base, current_main,
                 )
-                if skipped is not None:
-                    return skipped
-                # Pre-flight check failed inside _apply_revalidation_skip
-                # (e.g. blast-radius lock denied) — fall through.
-
-            changed_files = revalidation_changed_files
-            confirmed_at = plan_confirmed_at(existing_plan)
-
-            async def build_revalidation_prompt() -> str:
-                return await self.briefing.build_revalidation_prompt(
-                    self.task, self._live_plan() or existing_plan, changed_files,
-                    worktree=self.worktree, text_drift=text_drift,
-                    rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
-                    retired_reviews=self._retired_reviews_since(confirmed_at),
+                plan_file_set = set(existing_plan.get('files', []))
+                overlap = [f for f in revalidation_changed_files if f in plan_file_set]
+                logger.info(
+                    'Task %s: revalidating existing plan from %s '
+                    '(%d changed files, %d overlap with plan)',
+                    self.task_id, revalidation_base[:12],
+                    len(revalidation_changed_files), len(overlap),
                 )
+                text_drift = self._check_plan_text_drift(reconciled)
 
-            build_prompt = build_revalidation_prompt
-            revalidation = True
-        else:
-            # include_prior_proposals=True only when an existing_plan fell
-            # through both the completion-pass and revalidation branches
-            # above (a genuine re-plan) — both of those branches require a
-            # truthy existing_plan, so bool(existing_plan) is False ONLY for
-            # a truly-fresh no-plan dispatch, keeping C-A1 anti-anchoring
-            # intact for first dispatch.
-            # bool(...), not `is not None`, is the correct discriminator:
-            # existing_plan is self.artifacts.read_plan() (line ~3071), which
-            # returns {} — never None — when plan.json is absent, so an
-            # `is not None` check would always be True and defeat the flag
-            # entirely. A present-but-empty {} plan carries no steps/session
-            # data to re-plan from either, so it is semantically equivalent
-            # to "no plan" and correctly falls to fresh-dispatch here too.
-            #
-            # committed_work (task 3033 / PRD §A1): surface every commit this
-            # branch already carries so a re-invoked architect can pre-satisfy
-            # already-implemented steps via mark_step_committed instead of
-            # re-planning them as pending.  Scoped to THIS branch of _plan by
-            # design decision — the completion-pass and revalidation branches
-            # above are deliberately left unchanged (both already show the
-            # architect its done steps, and the revalidation branch enforces
-            # their integrity via plan_descope.check_done_step_integrity,
-            # task 4032).  Inert on the common path: on a
-            # truly-fresh first dispatch HEAD == base_commit, so the detector
-            # returns [] and the briefing is byte-identical to today's.
-            #
-            # Belt-and-braces best-effort: the detector already swallows its own
-            # exceptions and returns [], but a failure here must NEVER sink
-            # PLAN, so the call site falls back to [] too.
-            include_prior_proposals = bool(existing_plan)
-
-            async def build_fresh_prompt() -> str:
-                try:
-                    committed_work = await self._detect_committed_branch_work()
-                except Exception:
-                    logger.warning(
-                        'Task %s: committed-branch-work detection raised at the '
-                        '_plan call site; briefing without it (task 3033)',
-                        self.task_id, exc_info=True,
+                # ── Lever B: revalidation skip ────────────────────────────
+                # When main has gained no changes that touch the plan's files,
+                # the architect's revalidation pass is a near-certain no-op.
+                # Short-circuit by stamping _revalidated_at and advancing the
+                # plan's _base_commit ourselves, then return PLANNED. Falls through to
+                # the existing architect path on any pre-flight failure.
+                if (
+                    self.config.revalidation_skip_enabled
+                    and not overlap
+                    and text_drift is None
+                    and await self._can_skip_revalidation(reconciled)
+                ):
+                    skipped = await self._apply_revalidation_skip(
+                        reconciled, current_main,
                     )
-                    committed_work = []
-                return await self.briefing.build_architect_prompt(
-                    self.task, worktree=self.worktree,
-                    include_prior_proposals=include_prior_proposals,
-                    committed_work=committed_work,
-                    rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
-                    retired_reviews=self._retired_reviews_since(None),
-                )
+                    if skipped is not None:
+                        return skipped
+                    # Pre-flight check failed inside _apply_revalidation_skip
+                    # (e.g. blast-radius lock denied) — fall through.
 
-            build_prompt = build_fresh_prompt
+                changed_files = revalidation_changed_files
+                confirmed_at = plan_confirmed_at(existing_plan)
+
+                async def build_revalidation_prompt() -> str:
+                    return await self.briefing.build_revalidation_prompt(
+                        self.task, self._live_plan() or existing_plan, changed_files,
+                        worktree=self.worktree, text_drift=text_drift,
+                        rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
+                        retired_reviews=self._retired_reviews_since(confirmed_at),
+                    )
+
+                build_prompt = build_revalidation_prompt
+                revalidation = True
+            case _:
+                # include_prior_proposals=True only when a plan fell through
+                # the completion-pass and revalidation cases above (a genuine
+                # re-plan); a truly-fresh no-plan dispatch keeps C-A1
+                # anti-anchoring intact.
+                #
+                # committed_work (task 3033 / PRD §A1): surface every commit this
+                # branch already carries so a re-invoked architect can pre-satisfy
+                # already-implemented steps via mark_step_committed instead of
+                # re-planning them as pending.  Scoped to THIS branch of _plan by
+                # design decision — the completion-pass and revalidation branches
+                # above are deliberately left unchanged (both already show the
+                # architect its done steps, and the revalidation branch enforces
+                # their integrity via plan_descope.check_done_step_integrity,
+                # task 4032).  Inert on the common path: on a
+                # truly-fresh first dispatch HEAD == base_commit, so the detector
+                # returns [] and the briefing is byte-identical to today's.
+                #
+                # Belt-and-braces best-effort: the detector already swallows its own
+                # exceptions and returns [], but a failure here must NEVER sink
+                # PLAN, so the call site falls back to [] too.
+                include_prior_proposals = existing is not None
+
+                async def build_fresh_prompt() -> str:
+                    try:
+                        committed_work = await self._detect_committed_branch_work()
+                    except Exception:
+                        logger.warning(
+                            'Task %s: committed-branch-work detection raised at the '
+                            '_plan call site; briefing without it (task 3033)',
+                            self.task_id, exc_info=True,
+                        )
+                        committed_work = []
+                    return await self.briefing.build_architect_prompt(
+                        self.task, worktree=self.worktree,
+                        include_prior_proposals=include_prior_proposals,
+                        committed_work=committed_work,
+                        rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
+                        retired_reviews=self._retired_reviews_since(None),
+                    )
+
+                build_prompt = build_fresh_prompt
 
         if before_plan is None:
             check = partial(self._validate_prerequisites_or_block, 'initial plan')
-            if outcome := await self._run_architect_for_plan(build_prompt):
+            if outcome := await self._run_architect_for_plan(build_prompt, completion_spent=completion_spent):
                 return outcome
             if outcome := await check():
                 return outcome
@@ -6676,7 +6643,7 @@ class TaskWorkflow:
 
         # Stamp provenance and acquire lock
         applied = await self._write_back_premise_corrections()
-        await self._stamp_architect_plan(finalized_before_invoke, applied=applied)
+        await self._stamp_architect_plan(pre, applied=applied)
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
@@ -6733,6 +6700,24 @@ class TaskWorkflow:
         )
         return WorkflowOutcome.PLANNED
 
+    def _completion_prompt_builder(self) -> PromptBuilder:
+        """The completion pass's prompt builder: the architect finishes the PARTIAL plan on disk.
+
+        Each build renders the live plan; a plan that vanished from disk is
+        briefed as it stood when the builder was made.
+        """
+        began_with = self._live_plan()
+
+        async def build_completion_prompt() -> str:
+            assert self.worktree is not None
+            return await self.briefing.build_plan_completion_prompt(
+                self.task, self._live_plan() or began_with,
+                worktree=self.worktree,
+                rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
+            )
+
+        return build_completion_prompt
+
     async def _architect_prompt_unless_confirmed(
         self, build_prompt: PromptBuilder, plan_before_invoke: Plan | None,
     ) -> str | None:
@@ -6776,9 +6761,14 @@ class TaskWorkflow:
         return outcome
 
     async def _run_architect_for_plan(
-        self, build_prompt: PromptBuilder,
+        self, build_prompt: PromptBuilder, *, completion_spent: bool = False,
     ) -> WorkflowOutcome | None:
-        """Invoke the architect; ``None`` once a finalized plan with steps is in ``self.plan``."""
+        """Invoke the architect; ``None`` once a confirmed plan with steps is in ``self.plan``.
+
+        A pass that leaves the plan PARTIAL goes to :meth:`_route_partial_plan`:
+        one completion pass unless *completion_spent*, else a planning_stalled
+        block (PRD S9 OQ-2).
+        """
         assert self.worktree is not None and self.artifacts is not None
 
         # Snapshot pre-architect open L0 ids so the post-loop check can
@@ -6823,8 +6813,8 @@ class TaskWorkflow:
                     # still apply.  A re-dispatch declined by
                     # _architect_prompt_unless_confirmed lands here too, since
                     # newly_confirmed implies is_confirmed.  Without the marker
-                    # the plan is an unfinished partial; block and let the next
-                    # session's completion pass finish it.
+                    # the plan is an unfinished partial: a cut-off run gets its
+                    # completion pass below, any other failure blocks.
                     salvaged_plan = self.artifacts.read_plan_model()
                     salvaged = salvaged_plan.to_json() if salvaged_plan is not None else {}
                     if is_confirmed(salvaged_plan) and (
@@ -6905,6 +6895,14 @@ class TaskWorkflow:
                         'Task %s: architect failed (%s): %s',
                         self.task_id, cls.kind.value, cls.summary,
                     )
+                    if (
+                        cls.kind in _CUT_OFF_FAILURE_KINDS
+                        and salvaged_plan is not None
+                        and salvaged_plan.state is PlanState.PARTIAL
+                    ):
+                        return await self._route_partial_plan(
+                            salvaged_plan, completion_spent=completion_spent,
+                        )
                     return await self._mark_blocked(
                         f'Planning failed: {cls.summary}',
                         detail=cls.diagnostic_detail,
@@ -7016,29 +7014,39 @@ class TaskWorkflow:
                 detail=f'Plan content:\n{clip_document(plan_dump)}',
             )
 
-        # Hard-require the completeness marker.  The architect must call
-        # confirm_plan() as its final action; a plan with steps but no
-        # _finalized_at is an unfinished partial — either the run was cut off
-        # mid-build, or the architect skipped the final call.  Route it through
-        # the no-plan failure handler (which has cycle detection).  The partial
-        # is left on disk, so the next session's completion pass can resume it,
+        # Hard-require confirmation.  The architect must call confirm_plan()
+        # as its final action; a plan with steps that reads PARTIAL is
+        # unfinished — either the run was cut off mid-build, or the architect
+        # skipped the final call.  It gets one completion pass, then blocks
+        # planning_stalled through the no-plan handler (which has cycle
+        # detection).  A blocked partial is left on disk for the next session,
         # except on the revalidation path, where the caller restores the
         # pre-revision plan (task 4032).
-        #
-        # This runs BEFORE stamp_plan_provenance so a missing confirm_plan is
-        # caught here rather than masked by the marker that stamping backfills.
-        if not self.plan.get('_finalized_at'):
-            return await self._handle_no_plan_failure(
-                'Planning failed: plan not finalized '
-                '(architect did not call confirm_plan)',
-                detail=(
-                    'The plan on disk has steps but no _finalized_at marker. '
-                    'The architect must call confirm_plan() as its final action '
-                    'to mark the plan complete. Treating as an incomplete plan; '
-                    'a later session will resume and finish it.'
-                ),
-            )
+        plan = self.artifacts.read_plan_model()
+        if plan is not None and plan.state is PlanState.PARTIAL:
+            return await self._route_partial_plan(plan, completion_spent=completion_spent)
         return None
+
+    async def _route_partial_plan(self, plan: Plan, *, completion_spent: bool) -> WorkflowOutcome | None:
+        """One in-process completion pass for a PARTIAL *plan*, or a planning_stalled block once it is spent."""
+        if not completion_spent:
+            logger.info(
+                'Task %s: the architect left a partial plan (%d steps, not confirmed); '
+                'running its completion pass',
+                self.task_id, len(plan.steps),
+            )
+            return await self._run_architect_for_plan(
+                self._completion_prompt_builder(), completion_spent=True,
+            )
+        return await self._handle_no_plan_failure(
+            'Planning stalled: the plan is still partial after its completion pass '
+            '(architect did not call confirm_plan)',
+            detail=(
+                f'PlanState {plan.state.value}; lifecycle markers present: '
+                f'{list(plan.lifecycle.markers_present())}; steps: {len(plan.steps)}'
+            ),
+            category='planning_stalled',
+        )
 
     async def _revise_plan_keeping_done_steps(
         self, before: dict, build_prompt: PromptBuilder,
@@ -7133,12 +7141,12 @@ class TaskWorkflow:
     def _current_task_text_fp(self) -> str:
         return task_text_fingerprint(self.task.get('description'), self.task.get('details'))
 
-    def _check_plan_text_drift(self, plan: dict) -> TaskTextDrift | None:
+    def _check_plan_text_drift(self, plan: Plan) -> TaskTextDrift | None:
         """The plan's task-text drift, or None when current or the gate is off; a drift is emitted."""
         if not self.config.plan_text_fp_gate_enabled:
             return None
         current_fp = self._current_task_text_fp()
-        plan_fp = plan_task_text_fp(plan)
+        plan_fp = plan.lifecycle.task_text_fp
         drift = task_text_drift(plan_fp, current_fp)
         if drift is TaskTextDrift.CURRENT:
             return None
@@ -7153,27 +7161,28 @@ class TaskWorkflow:
                     'drift': drift.value,
                     'plan_text_fp': plan_fp,
                     'task_text_fp': current_fp,
-                    'plan_session_id': str(plan.get('_session_id') or ''),
+                    'plan_session_id': plan.lifecycle.session_id or '',
                 },
             )
         return drift
 
     async def _stamp_architect_plan(
-        self, finalized_before_invoke: object, *,
+        self, pre: Plan | None, *,
         applied: premise_correction.TaskTextAmendment | None,
     ) -> None:
         """Re-mint only the provenance this pass makes truthful.
 
-        A pass that confirmed (confirm_plan() rewrites ``_finalized_at``) is
-        authored against this dispatch's text and base, *applied* being that
-        plan's own correction. A pass that did not confirm, but whose *applied*
+        A pass that confirmed (the plan carries a confirmation *pre*, the plan
+        before this phase's first architect pass, did not) is authored against
+        this dispatch's text and base, *applied* being that plan's own
+        correction. A pass that did not confirm, but whose *applied*
         correction was composed on the very text the plan is stamped against,
         re-mints the text fingerprint alone and keeps the base. Any other pass
         keeps the plan's fingerprint and base, so the next dispatch still sees
         the drift no architect confirmed against.
         """
         assert self.artifacts is not None
-        if self.plan.get('_finalized_at') != finalized_before_invoke:
+        if newly_confirmed(self.artifacts.read_plan_model(), pre):
             await self._stamp_authored_plan()
         elif applied is not None and self._stamped_task_text_fp() == applied.expected_text_fp:
             await self._stamp_task_text(base_commit=None)
@@ -7231,7 +7240,26 @@ class TaskWorkflow:
 
     def _stamped_task_text_fp(self) -> str | None:
         assert self.artifacts is not None
-        return plan_task_text_fp(self.artifacts.read_plan())
+        plan = self.artifacts.read_plan_model()
+        return plan.lifecycle.task_text_fp if plan is not None else None
+
+    def _adopt_initial_plan(self) -> bool:
+        """Write ``initial_plan`` and adopt it when it is confirmed; False leaves it on disk for ``_plan()``.
+
+        An injected plan is confirmed INJECTED first. A recovered plan keeps
+        its own lifecycle: a PARTIAL one is never confirmed here, so it reaches
+        ``_plan()``'s completion pass (PRD S9 D3, boundary row 5b).
+        """
+        assert self.artifacts is not None and self.initial_plan is not None
+        self.artifacts.write_plan(self.initial_plan)
+        if self.initial_plan_origin == 'injected':
+            self.artifacts.confirm_injected_plan()
+        if not is_confirmed(self.artifacts.read_plan_model()):
+            return False
+        self.artifacts.stamp_plan_provenance(self.session_id)
+        self.artifacts.lock_plan(self.session_id)
+        self.plan = self.artifacts.read_plan()
+        return True
 
     async def _stamp_authored_plan(self) -> None:
         """Provenance-stamp a plan just authored against ``self.task`` and the dispatch base, and mirror its text fingerprint."""
@@ -7242,10 +7270,10 @@ class TaskWorkflow:
         """Stamp ``self.task``'s text fingerprint, and *base_commit* unless None, then mirror the fingerprint."""
         assert self.artifacts is not None
         fp = self._current_task_text_fp()
-        self.artifacts.stamp_plan_provenance(
+        stamped = self.artifacts.stamp_plan_provenance(
             self.session_id, task_text_fp=fp, base_commit=base_commit,
         )
-        await self._mirror_plan_text_fp(fp, self.artifacts.read_plan().get('_created_at'))
+        await self._mirror_plan_text_fp(fp, stamped.lifecycle.created_at)
 
     async def _mirror_plan_text_fp(self, fp: str, authored_at: object) -> None:
         mirror = {'plan_text_fp': fp, 'plan_authored_at': authored_at}
@@ -7258,9 +7286,9 @@ class TaskWorkflow:
             logger.warning('Task %s: plan_text_fp mirror write failed: %s', self.task_id, exc)
         self._mutable_task_metadata().update(mirror)
 
-    async def _revalidation_base(self, plan: dict) -> str | None:
+    async def _revalidation_base(self, plan: Plan) -> str | None:
         """The main SHA *plan* was last validated against, corroborated on main's history, else the prior dispatch's fork point (PRD task-meta-task-keying §M2)."""
-        stamped = plan_base_commit(plan)
+        stamped = plan.lifecycle.base_commit
         if stamped is None:
             return self._old_plan_base
         on_main = await self.git_ops.is_ancestor_checked(stamped, self.config.git.main_branch)
@@ -7280,7 +7308,7 @@ class TaskWorkflow:
             )
         return self._old_plan_base
 
-    async def _can_skip_revalidation(self, plan: dict) -> bool:
+    async def _can_skip_revalidation(self, plan: Plan) -> bool:
         """Lever B pre-flight checks for the revalidation skip.
 
         All checks must pass for the optimisation to apply. Conservative —
@@ -7290,17 +7318,17 @@ class TaskWorkflow:
         assert self.worktree is not None
         # Schema version must match — bumped schemas mean the architect
         # may need to refresh fields the orchestrator can't synthesise.
-        if plan.get('_schema_version') != PLAN_SCHEMA_VERSION:
+        if plan.lifecycle.schema_version != PLAN_SCHEMA_VERSION:
             logger.info(
                 'Task %s: revalidation skip declined — schema mismatch '
                 '(plan=%r, current=%r)',
                 self.task_id,
-                plan.get('_schema_version'),
+                plan.lifecycle.schema_version,
                 PLAN_SCHEMA_VERSION,
             )
             return False
         # Every plan file must still exist in the worktree.
-        for f in plan.get('files', []):
+        for f in plan.body.get('files', ()):
             if not (self.worktree / f).exists():
                 logger.info(
                     'Task %s: revalidation skip declined — plan file %r '
@@ -7309,7 +7337,7 @@ class TaskWorkflow:
                 )
                 return False
         # Plan provenance age bound.
-        created_at = plan.get('_created_at') or plan.get('_revalidated_at')
+        created_at = plan.lifecycle.created_at or plan.lifecycle.revalidated_at
         if created_at:
             try:
                 stamped = datetime.fromisoformat(str(created_at))
@@ -7346,7 +7374,7 @@ class TaskWorkflow:
                 self.task_id,
             )
             return False
-        if self._retired_reviews_since(plan_confirmed_at(plan)):
+        if self._retired_reviews_since(plan.lifecycle.confirmed_at_utc()):
             logger.info(
                 'Task %s: revalidation skip declined — review rounds retired '
                 'by a quarantine await the architect',
@@ -7381,7 +7409,7 @@ class TaskWorkflow:
         return replace(review, suggestions=tuple(in_scope))
 
     async def _apply_revalidation_skip(
-        self, plan: dict, current_main: str,
+        self, plan: Plan, current_main: str,
     ) -> WorkflowOutcome | None:
         """Lever B side-effect path. Returns PLANNED on success, or None to
         signal the caller should fall through to the architect path."""
@@ -7402,7 +7430,7 @@ class TaskWorkflow:
         # to expand the lock. Denial means a sibling task holds an
         # overlapping module — fall through to the architect path which
         # already handles the requeue case.
-        plan_files = plan.get('files', [])
+        plan_files: list[str] = list(plan.body.get('files', ()))
         if not (scope := await self._reconcile_plan_scope(plan_files)).applied:
             logger.info(
                 'Task %s: revalidation skip declined — blast-radius '
@@ -7448,7 +7476,7 @@ class TaskWorkflow:
                 phase='plan',
                 data={
                     'reason': 'revalidation_skipped_no_overlap',
-                    'plan_session_id': str(plan.get('_session_id') or ''),
+                    'plan_session_id': plan.lifecycle.session_id or '',
                     'plan_files': plan_files,
                     'main_sha': current_main,
                 },
@@ -7605,9 +7633,14 @@ class TaskWorkflow:
             )
             return None
 
-        # Stamp provenance + acquire plan lock (same shape as _plan()).
+        # Stamp provenance + acquire plan lock (same shape as _plan()). The
+        # session never calls confirm_plan, so its plan is confirmed INJECTED
+        # here: the single-session path is the orchestrator's own (PRD S9 D3).
         try:
+            self.artifacts.confirm_injected_plan()
             await self._stamp_authored_plan()
+        except PlanNotConfirmed:
+            raise
         except ValueError as exc:
             logger.warning(
                 'Task %s: %s provenance stamp failed (%s) — '
@@ -7840,8 +7873,8 @@ class TaskWorkflow:
         """One-shot architect pass that restructures a plan missing ``steps``.
 
         The architect reads the plan from ``.task/plan.json``. Completeness is
-        attested only by its own ``confirm_plan``, enforced by the
-        ``_finalized_at`` gate in :meth:`_plan` — this method never stamps it.
+        attested only by its own ``confirm_plan``, enforced by the PlanState
+        gate in :meth:`_run_architect_for_plan` — this method never confirms it.
         """
         assert self.artifacts is not None  # caller guarantees
         assert self.worktree is not None
@@ -7859,17 +7892,17 @@ class TaskWorkflow:
             )
             return False
 
-        repaired_plan = self.artifacts.read_plan()
-        if repaired_plan.get('steps'):
+        repaired_plan = self.artifacts.read_plan_model()
+        if repaired_plan is not None and repaired_plan.steps:
             logger.info(
                 'Task %s: repair prompt succeeded — plan now has %d steps',
-                self.task_id, len(repaired_plan['steps']),
+                self.task_id, len(repaired_plan.steps),
             )
-            if not repaired_plan.get('_finalized_at'):
+            if repaired_plan.state is PlanState.PARTIAL:
                 logger.warning(
                     'Task %s: repaired plan has steps but the architect did '
-                    'not call confirm_plan — it is not finalized',
-                    self.task_id,
+                    'not call confirm_plan — it reads %s',
+                    self.task_id, repaired_plan.state.value,
                 )
             return True
 
@@ -8164,7 +8197,7 @@ class TaskWorkflow:
         return {**in_memory_metadata, **(backend or {})}
 
     async def _handle_no_plan_failure(
-        self, reason: str, *, detail: str,
+        self, reason: str, *, detail: str, category: str = 'task_failure',
     ) -> WorkflowOutcome:
         """Block on a no-plan / malformed-plan failure with cycle detection.
 
@@ -8236,10 +8269,10 @@ class TaskWorkflow:
                 f'via {verdict.trigger}: {reason}'
             )
             return await self._mark_blocked(
-                full_reason, detail=detail, escalate_to_human=True,
+                full_reason, detail=detail, escalate_to_human=True, category=category,
             )
 
-        return await self._mark_blocked(reason, detail=detail)
+        return await self._mark_blocked(reason, detail=detail, category=category)
 
     async def _block_on_architect_escalations(
         self, filed: list[Escalation],
@@ -10678,34 +10711,8 @@ class TaskWorkflow:
                 f'Task {self.task_id}: review cycle {review_cycle}, '
                 f'{len(reviews.blocking_issues)} blocking issues'
             )
-            stamped_fp = self._stamped_task_text_fp()
-            assert self.artifacts is not None
-            stamped_base = plan_base_commit(self.artifacts.read_plan())
-            await self._replan(reviews)
-            # Re-stamp provenance — architect may have overwritten plan.json.
-            # A review replan is not a validation against main: restore the
-            # prior _base_commit rather than stamping the dispatch base.
-            self.plan = self.artifacts.read_plan()
-            if not self.plan or not self.plan.get('steps'):
-                plan_dump = json.dumps(self.plan, indent=2) if self.plan else 'None'
-                logger.error(
-                    f'Task {self.task_id}: replan produced plan.json with '
-                    f'missing/empty "steps" — full plan content: {plan_dump}'
-                )
-                return await self._mark_blocked(
-                    'Architect replan produced no valid steps',
-                    detail=f'Replan content:\n{clip_document(plan_dump)}',
-                )
-            check = partial(self._validate_prerequisites_or_block, 'replan')
-            if outcome := await check():
+            if outcome := await self._apply_review_replan(reviews):
                 return outcome
-            if outcome := await self._gate_plan_on_declared_defects(
-                PlanCheckSite.REPLAN, 'replan', revalidate=check,
-            ):
-                return outcome
-            self.artifacts.stamp_plan_provenance(
-                self.session_id, task_text_fp=stamped_fp, base_commit=stamped_base,
-            )
             # Task 2874: the architect may have WIDENED plan.files while
             # addressing review feedback ("you may add new steps"), so route
             # the possibly-widened files through the same scope-
@@ -10736,6 +10743,113 @@ class TaskWorkflow:
                     'Replan expansion',
                 )
             self.metrics.review_cycles += 1
+
+    async def _apply_review_replan(self, reviews) -> WorkflowOutcome | None:
+        """Re-plan from *reviews*; an outcome when the replan blocks, None once its plan is stamped.
+
+        The replan is a step-set pass like any other: a plan it leaves PARTIAL
+        gets one completion pass, then blocks planning_stalled. The stamp keeps
+        the fingerprint and base the plan carried before the replan: a review
+        replan is neither authored against the current task text nor
+        validated against main (tasks 3157 and 4031). Stamping a plan that is
+        not confirmed raises PlanNotConfirmed, uncaught (PRD S9 D3).
+        """
+        assert self.artifacts is not None
+        pre = self.artifacts.read_plan_model()
+        await self._replan(reviews)
+        plan = self.artifacts.read_plan_model()
+        if (
+            plan is not None and plan.state is PlanState.PARTIAL
+            and (outcome := await self._route_partial_plan(plan, completion_spent=False))
+        ):
+            return outcome
+        self.plan = self.artifacts.read_plan()
+        if not self.plan or not self.plan.get('steps'):
+            plan_dump = json.dumps(self.plan, indent=2) if self.plan else 'None'
+            logger.error(
+                f'Task {self.task_id}: replan produced plan.json with '
+                f'missing/empty "steps" — full plan content: {plan_dump}'
+            )
+            return await self._mark_blocked(
+                'Architect replan produced no valid steps',
+                detail=f'Replan content:\n{clip_document(plan_dump)}',
+            )
+        check = partial(self._validate_prerequisites_or_block, 'replan')
+        if outcome := await check():
+            return outcome
+        if outcome := await self._gate_plan_on_declared_defects(
+            PlanCheckSite.REPLAN, 'replan', revalidate=check,
+        ):
+            return outcome
+        self.artifacts.stamp_plan_provenance(
+            self.session_id,
+            task_text_fp=pre.lifecycle.task_text_fp if pre is not None else None,
+            base_commit=pre.lifecycle.base_commit if pre is not None else None,
+        )
+        self.plan = self.artifacts.read_plan()
+        return None
+
+    async def _restamp_after_implementer(self, pre: Plan | None) -> WorkflowOutcome | None:
+        """Re-stamp the plan an implementer iteration left, *pre* being the plan before it (PRD S9 D3).
+
+        A stripped lifecycle put back is logged and emitted as
+        ``plan_lifecycle_restored``. A plan a raw edit left unconfirmed is
+        logged and left as it is, and stays unconfirmed for the rest of this
+        EXECUTE: an architect confirms it only at the next post-review
+        replan, or at ``_plan()``'s completion pass on a re-dispatch.
+
+        A confirmed *pre* the iteration left missing or without steps
+        blocks the task (the returned outcome): an empty plan has no
+        pending steps, so EXECUTE would otherwise end quietly as if every
+        step were done.
+        """
+        assert self.artifacts is not None
+        match restamp_after_agent_edit(self.artifacts, pre, session_id=self.session_id):
+            case PlanRestamp.RESTORED:
+                assert pre is not None  # RESTORED puts back pre's lifecycle
+                restored = list(pre.lifecycle.markers_present())
+                logger.warning(
+                    'Task %s: the implementer left plan.json without its lifecycle; '
+                    'restored the markers captured before the iteration: %s',
+                    self.task_id, restored,
+                )
+                if self.event_store:
+                    self.event_store.emit(
+                        EventType.plan_lifecycle_restored,
+                        task_id=self.task_id, phase='execute',
+                        data={'restored_markers': restored},
+                    )
+            case PlanRestamp.UNCONFIRMED:
+                logger.warning(
+                    'Task %s: the implementer left plan.json unconfirmed (a raw edit dropped '
+                    '_finalized_at); not stamping it',
+                    self.task_id,
+                )
+            case PlanRestamp.NOT_STAMPED if is_confirmed(pre):
+                return await self._block_on_a_lost_plan(pre)
+            case PlanRestamp.STAMPED | PlanRestamp.NOT_STAMPED:
+                pass
+        return None
+
+    async def _block_on_a_lost_plan(self, pre: Plan) -> WorkflowOutcome:
+        """Block a task whose implementer iteration left no steps where the confirmed *pre* was."""
+        assert self.artifacts is not None
+        left = self.artifacts.peek_plan_model()
+        found = 'no plan.json' if left is None else f'a plan.json in PlanState {left.state.value}'
+        logger.warning(
+            'Task %s: the implementer iteration left %s where a confirmed plan of %d steps was; '
+            'blocking rather than ending EXECUTE on an empty plan',
+            self.task_id, found, len(pre.steps),
+        )
+        return await self._mark_blocked(
+            'Implementer iteration left no confirmed plan',
+            detail=(
+                f'Before the implementer iteration plan.json read PlanState {pre.state.value} '
+                f'with {len(pre.steps)} steps; after it there is {found}. A plan with no steps '
+                'has no pending steps, so EXECUTE would have ended as if every step were done. '
+                f'Lifecycle markers before the iteration: {list(pre.lifecycle.markers_present())}'
+            ),
+        )
 
     def _execute_iteration_cap(self) -> int:
         """The EXECUTE loop's bound under ``config.implementer_brief_variant``."""
@@ -11058,6 +11172,9 @@ class TaskWorkflow:
                 if isinstance(s, dict) and s.get('status') == 'done'
             }
 
+            # The lifecycle the per-iteration re-stamp puts back if the
+            # implementer strips it by editing plan.json itself (PRD S9 D3).
+            pre = self.artifacts.read_plan_model()
             pre_head = await self._get_head_commit()
             result = await self._invoke_writer(
                 IMPLEMENTER,
@@ -11113,16 +11230,11 @@ class TaskWorkflow:
                 'source': 'orchestrator',
             })
 
-            # Defense-in-depth: re-stamp _session_id after each implementer
-            # iteration.  The plan-tools MCP server preserves it, but if the
-            # model also edited plan.json directly (dropping _session_id),
-            # this recovers gracefully instead of blocking.
-            if not self.artifacts.validate_plan_owner(self.session_id):
-                logger.warning(
-                    'Task %s: _session_id mismatch after implementer — re-stamping',
-                    self.task_id,
-                )
-            self.artifacts.stamp_plan_provenance(self.session_id)
+            # Defense-in-depth: re-stamp after each implementer iteration.
+            # The plan-tools MCP server preserves the lifecycle, but a model
+            # that also edited plan.json directly may have stripped it.
+            if outcome := await self._restamp_after_implementer(pre):
+                return outcome
             # The boundary kept any request off the unowned plan; it is ours now.
             await self._apply_scope_requests(
                 role=IMPLEMENTER.name, boundary=ScopeBoundary.EXECUTE,
@@ -18833,9 +18945,8 @@ class TaskWorkflow:
         foreign_session = ''
         if self.artifacts is not None:
             try:
-                plan_path = self.artifacts.artifact_path('plan.json')
-                data = json.loads(plan_path.read_text())
-                foreign_session = data.get('_session_id') or ''
+                on_disk = self.artifacts.peek_plan_model()
+                foreign_session = (on_disk.lifecycle.session_id if on_disk is not None else None) or ''
             except Exception:
                 pass
 
@@ -22106,6 +22217,7 @@ def build_workflow(
     escalation_event: asyncio.Event | None = None,
     usage_gate: UsageGate | None = None,
     initial_plan: dict | None = None,
+    initial_plan_origin: InitialPlanOrigin = 'injected',
     steward_factory=None,
     merge_queue: asyncio.Queue | None = None,
     merge_worker=None,
@@ -22147,6 +22259,7 @@ def build_workflow(
         escalation_event=escalation_event,
         usage_gate=usage_gate,
         initial_plan=initial_plan,
+        initial_plan_origin=initial_plan_origin,
         steward_factory=steward_factory,
         merge_queue=merge_queue,
         merge_worker=merge_worker,

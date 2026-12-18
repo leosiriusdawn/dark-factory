@@ -301,6 +301,14 @@ class PlanState(StrEnum):
     STAMPED = 'stamped'
 
 
+# The states workflow.py::TaskWorkflow._plan resumes rather than plans afresh:
+# PARTIAL through its completion pass, STAMPED through revalidation. Crash
+# recovery (harness.py) preserves a zero-done plan in one of them and cleans
+# any other (PRD S9 open question 1). test_workflow_plan_lifecycle.py ties
+# this set to what _plan does with each state.
+RESUMED_PLAN_STATES: frozenset[PlanState] = frozenset({PlanState.PARTIAL, PlanState.STAMPED})
+
+
 class PlanConfirmation(StrEnum):
     ARCHITECT = 'architect'
     INJECTED = 'injected'
@@ -372,6 +380,20 @@ class PlanLifecycle:
             return None
         return self.confirmed_by or PlanConfirmation.ARCHITECT
 
+    def confirmed_at_utc(self) -> datetime | None:
+        """When the plan was last confirmed, as an aware datetime; None if unconfirmed or not ISO 8601.
+
+        A naive stamp reads as UTC, as
+        ``escalation_rulings.py::plan_confirmed_at`` reads the raw marker.
+        """
+        if self.confirmed_at is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(self.confirmed_at)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
     def owned_by(self, session_id: str) -> bool:
         """Whether *session_id* planned this plan or last revalidated it."""
         return session_id in (self.session_id, self.revalidated_by_session)
@@ -403,16 +425,6 @@ def _parse_lifecycle(data: Mapping[str, object]) -> tuple[PlanLifecycle, frozens
         del fields['confirmed_by']
         malformed.add(_LIFECYCLE_KEYS['confirmed_by'])
     return PlanLifecycle(**fields), frozenset(malformed)
-
-
-def plan_base_commit(plan: Mapping[str, object]) -> str | None:
-    """The main SHA *plan* was last validated against (plans/task-meta-task-keying-prd.md §M2); None when unstamped or malformed."""
-    return _parse_lifecycle(plan)[0].base_commit
-
-
-def plan_task_text_fp(plan: Mapping[str, object]) -> str | None:
-    """The task-text fingerprint *plan* was authored against; None when unstamped or malformed."""
-    return _parse_lifecycle(plan)[0].task_text_fp
 
 
 def _frozen(value: Any) -> Any:
@@ -2106,6 +2118,12 @@ class TaskArtifacts:
     ) -> Plan:
         """Stamp _session_id and _created_at into plan.json, and return the Plan written.
 
+        Only a confirmed plan (CONFIRMED or STAMPED) is stamped: finalization
+        is a precondition of every stamp site, never something a stamp supplies
+        (plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3).
+        An orchestrator-injected plan is confirmed first by
+        :meth:`confirm_injected_plan`.
+
         A falsy ``task_text_fp`` leaves an existing fingerprint untouched (the
         per-iteration and recovered-plan stamps rely on this); a falsy
         ``base_commit`` likewise leaves an existing ``_base_commit`` untouched.
@@ -2114,6 +2132,7 @@ class TaskArtifacts:
             ValueError: if plan.json is missing or does not contain a 'steps' list.
                 This prevents silently creating a provenance-only stub that passes
                 bool() checks but has no actual plan content.
+            PlanNotConfirmed: if the plan is PARTIAL; plan.json is left unchanged.
         """
         now = datetime.now(UTC).isoformat()
         with self.plan_mutex():
@@ -2124,19 +2143,39 @@ class TaskArtifacts:
                     '(missing or empty steps). '
                     'Ensure the architect has written a complete plan before stamping provenance.'
                 )
-            if plan.state is PlanState.PARTIAL:
-                # Transitional until beta: plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3.
-                logger.warning(
-                    'stamp_plan_provenance: confirming the %s plan of task %r as %s before stamping '
-                    '(lifecycle markers present: %s)',
-                    plan.state.value, plan.body.get('task_id'), PlanConfirmation.INJECTED.value,
-                    list(plan.lifecycle.markers_present()),
-                )
-                plan = plan.confirmed(at=now, by=PlanConfirmation.INJECTED)
             stamped = plan.stamped(
                 session_id=session_id, at=now, task_text_fp=task_text_fp, base_commit=base_commit,
             )
             return self.write_plan_model(stamped, mutex_held=True)
+
+    def confirm_injected_plan(self) -> Plan:
+        """Confirm a PARTIAL plan.json as INJECTED, and return the confirmed Plan.
+
+        The single INJECTED confirmer: a plan the orchestrator handed in
+        rather than one an architect confirmed (plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3).
+        A plan that is already confirmed is returned unwritten, so its
+        confirmer and every byte on disk stay as they were.
+
+        Raises:
+            ValueError: if plan.json is missing or does not contain a 'steps' list.
+        """
+        with self.plan_mutex():
+            plan = self.read_plan_model()
+            if plan is None or not plan.steps:
+                raise ValueError(
+                    'confirm_injected_plan called before plan.json contains a valid plan '
+                    '(missing or empty steps). '
+                    'Ensure a complete plan is written before confirming it.'
+                )
+            if plan.state is not PlanState.PARTIAL:
+                return plan
+            confirmed = plan.confirmed(at=datetime.now(UTC).isoformat(), by=PlanConfirmation.INJECTED)
+            logger.info(
+                'confirm_injected_plan: confirmed the %s plan of task %r as %s (lifecycle markers present: %s)',
+                plan.state.value, plan.body.get('task_id'), PlanConfirmation.INJECTED.value,
+                list(plan.lifecycle.markers_present()),
+            )
+            return self.write_plan_model(confirmed, mutex_held=True)
 
     def validate_plan_owner(self, session_id: str) -> bool:
         """Return True if *session_id* owns plan.json.
@@ -2615,6 +2654,11 @@ class TaskArtifacts:
                 'TaskArtifacts: skipping _write_json to %s — root %s no longer exists',
                 path, root,
             )
+
+
+def meta_root_for_worktree(worktree: Path) -> Path:
+    """The lane `.task-meta` root that both the orchestrator-side roots and the agent-side MCP injections use."""
+    return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
 
 
 class TaskRootArtifacts(TaskArtifacts):
