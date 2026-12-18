@@ -22,6 +22,12 @@ from escalation.ruling_target import ruled_task_ids
 from escalation.server import create_server
 from fastmcp import Client
 
+from orchestrator.recovery_emission import (
+    RECOVERY_VETO_STREAK_SENTINEL_PREFIX,
+    LeaveReason,
+    RecoverySite,
+    emit_recovery_veto_streak_escalation,
+)
 from orchestrator.zero_progress_requeue import (
     ZERO_PROGRESS_SENTINEL_PREFIX,
     emit_zero_progress_requeue_alert,
@@ -57,7 +63,30 @@ def _file_zero_progress(queue: EscalationQueue, task_id: str) -> str:
 
 ZERO_PROGRESS = _Filer('zero_progress', _file_zero_progress)
 
-FILERS = [ZERO_PROGRESS]
+
+
+def _file_recovery_veto_streak(queue: EscalationQueue, task_id: str) -> str:
+    filed = emit_recovery_veto_streak_escalation(
+        escalation_queue=queue,
+        task_id=task_id,
+        site=RecoverySite.reconcile_sweep,
+        streak=3,
+        threshold=3,
+        span_seconds=1800.0,
+        min_span_seconds=1500.0,
+        reason=LeaveReason.escalation_pinned,
+        shape='in-progress|false|on_main|true|-',
+        escalation_ids={'queue_handoff': [f'esc-{task_id}-1'], 'dead_l0': [], 'non_pinning': []},
+        human_parked=False,
+        suppress_human_parked=True,
+    )
+    assert filed is True, 'rig fault: the recovery-veto-streak alarm was not filed'
+    return f'{RECOVERY_VETO_STREAK_SENTINEL_PREFIX}{task_id}'
+
+
+RECOVERY_VETO_STREAK = _Filer('recovery_veto_streak', _file_recovery_veto_streak)
+
+FILERS = [ZERO_PROGRESS, RECOVERY_VETO_STREAK]
 
 
 @pytest.fixture(params=FILERS, ids=lambda f: f.name)
