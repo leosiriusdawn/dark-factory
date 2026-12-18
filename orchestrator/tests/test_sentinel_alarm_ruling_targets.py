@@ -179,22 +179,36 @@ async def test_an_abandon_ruled_on_it_reaches_the_real_task(queue, filer):
 async def test_a_restart_on_an_l2_over_two_alarms_is_applied(queue, filer):
     first = _filed(queue, filer, '42')
     second = _filed(queue, filer, '43')
-    # The head goes under the first sentinel: escalation-watcher-auto is in
-    # escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES.
-    head = Escalation(
-        id=queue.make_id(first.task_id),
-        task_id=first.task_id,
-        agent_role='escalation-watcher-auto',
-        severity='blocking',
-        category='risk_identified',
-        summary='two alarms',
-        level=2,
-        members=[first.id, second.id],
-    )
-    queue.submit(head)
+    # promote_to_l2 mints the head under the first sentinel: every member is
+    # filed under a role in escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES.
+    server = create_server(queue, startup_sweep=False)
+    async with Client(server) as client:
+        promoted = await client.call_tool(
+            'promote_to_l2',
+            {
+                'task_id': first.task_id,
+                'agent_role': 'escalation-watcher-auto',
+                'member_ids': [first.id, second.id],
+                'root_cause': f'{filer.name}:42+43',
+                'evidence': 'two alarms',
+                'options': ['restart'],
+                'summary': 'two alarms',
+                'category': 'risk_identified',
+            },
+        )
+    assert promoted.structured_content is not None
+    assert promoted.structured_content.get('status') == 'created', promoted.structured_content
+    head = queue.get(promoted.structured_content['id'])
+    assert head is not None and head.level == 2 and head.members == [first.id, second.id]
 
     assert ruled_task_ids(WORKFLOW_RESTART, head, [head, first, second]) == ['42', '43']
 
     result = await _rule(queue, head.id, 'restart')
 
     assert 'code' not in result, result
+    assert result['status'] == 'resolved', result
+    assert result['resolution_action'] == 'restart', result
+    for member in (first, second):
+        archived = queue.get(member.id)
+        assert archived is not None
+        assert archived.status == 'resolved', archived
