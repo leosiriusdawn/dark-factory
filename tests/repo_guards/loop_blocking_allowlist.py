@@ -313,7 +313,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
-        'create_mcp_server.get_external_statuses',
+        'create_mcp_server.get_external_statuses._read_statuses',
         '81d0d2709341',
         'filed',
         TaskRef(9822),
