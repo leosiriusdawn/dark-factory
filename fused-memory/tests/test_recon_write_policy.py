@@ -36,6 +36,7 @@ import fused_memory.services.live_workflow_detector as detector_module
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import recon_write_policy
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.recon_state.event_buffer import EventBuffer
 
@@ -2697,6 +2698,78 @@ class TestGate2PendingAwaitingDependency:
         assert claim_result.get('error') == 'terminal_exit_rejected'
         assert written == ['cancelled']
 
+    # --- cross-project external_deps at the interceptor seam (task 8599) ---
+
+    @staticmethod
+    def _arrange_external(taskmaster, monkeypatch, external_status: str) -> None:
+        task = _task_8162(
+            dependencies=[], metadata={'task_kind': 'normal', 'external_deps': ['reify:5613']},
+        )
+        taskmaster.get_task = AsyncMock(return_value=task)
+
+        async def statuses(project_root, tag=None, ids=None):
+            if ids is None:
+                return {}  # the cancel-children gate's project-wide read
+            if project_root == '/reify':
+                return {'5613': external_status}
+            return {}
+
+        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
+        TestGate2PendingAwaitingDependency._force_orchestrator_live(monkeypatch)
+
+    @staticmethod
+    def _reify_interceptor(taskmaster, reconciler, event_buffer) -> TaskInterceptor:
+        return TaskInterceptor(
+            taskmaster, reconciler, event_buffer,
+            prefix_registry=ProjectPrefixRegistry(project_to_root={'reify': '/reify'}),
+        )
+
+    @staticmethod
+    def _foreign_reads(taskmaster) -> list:
+        return [
+            (call.args[0] if call.args else call.kwargs.get('project_root'), call.kwargs.get('ids'))
+            for call in taskmaster.get_statuses_raw.await_args_list
+            if (call.args[0] if call.args else call.kwargs.get('project_root')) == '/reify'
+        ]
+
+    @pytest.mark.asyncio
+    async def test_unmet_external_dependency_drops_the_lock(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        self._arrange_external(taskmaster, monkeypatch, 'pending')
+        interceptor = self._reify_interceptor(taskmaster, reconciler, event_buffer)
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_awaited_once()
+        assert self._foreign_reads(taskmaster) == [('/reify', ['5613'])]
+
+    @pytest.mark.asyncio
+    async def test_satisfied_external_dependency_keeps_the_lock(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        self._arrange_external(taskmaster, monkeypatch, 'done')
+        interceptor = self._reify_interceptor(taskmaster, reconciler, event_buffer)
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_external_dependency_of_an_unregistered_project_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        """The default registry knows only dark_factory: 'reify:5613' resolves to
+        'unknown_project', which is no evidence, so the lock holds (fail-safe)."""
+        self._arrange_external(taskmaster, monkeypatch, 'pending')
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
 
 class _FakeStatusReader:
     """A DependencyStatusReader recording each read and answering with *result*."""
@@ -2714,6 +2787,26 @@ class _FakeStatusReader:
         return self.result
 
 
+class _PerRootStatusReader:
+    """A DependencyStatusReader answering per project_root and recording each read.
+
+    A root mapped to an Exception raises it.
+    """
+
+    def __init__(self, answers: dict[str, dict[str, str] | Exception]):
+        self.answers = answers
+        self.calls: list[tuple[str, str | None, list[str] | None]] = []
+
+    async def get_statuses_raw(
+        self, project_root: str, tag: str | None = None, ids: list[str] | None = None,
+    ) -> dict[str, str]:
+        self.calls.append((project_root, tag, ids))
+        answer = self.answers.get(project_root, {})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
 class TestReadDependencyStatuses:
     """read_dependency_statuses: one batch read of a task's dependency statuses,
     returning None (rule 6 inert) whenever there is nothing to read or the read fails."""
@@ -2728,7 +2821,7 @@ class TestReadDependencyStatuses:
         reader = _FakeStatusReader({'9739': 'pending'})
 
         result = await recon_write_policy.read_dependency_statuses(
-            reader, snapshot, project_root='/p', tag=None,
+            reader, snapshot, project_root='/p', tag=None, root_for_project={}.get,
         )
 
         assert result is None
@@ -2739,7 +2832,7 @@ class TestReadDependencyStatuses:
         reader = _FakeStatusReader({'9739': 'pending'})
 
         result = await recon_write_policy.read_dependency_statuses(
-            reader, _task_8162(), project_root='/p', tag='master',
+            reader, _task_8162(), project_root='/p', tag='master', root_for_project={}.get,
         )
 
         assert result == {'9739': 'pending'}
@@ -2751,12 +2844,85 @@ class TestReadDependencyStatuses:
 
         with caplog.at_level(logging.WARNING, logger=recon_write_policy.__name__):
             result = await recon_write_policy.read_dependency_statuses(
-                reader, _task_8162(), project_root='/p', tag=None,
+                reader, _task_8162(), project_root='/p', tag=None, root_for_project={}.get,
             )
 
         assert result is None
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert any('8162' in r.getMessage() for r in warnings)
+
+    # --- cross-project external_deps (task 8599) ---
+
+    @staticmethod
+    def _externally_gated(**overrides) -> dict:
+        fields: dict = {
+            'dependencies': [9739],
+            'metadata': {'task_kind': 'normal', 'external_deps': ['reify:5613']},
+        }
+        fields.update(overrides)
+        return _task_8162(**fields)
+
+    @pytest.mark.asyncio
+    async def test_local_and_external_dependencies_are_both_read(self):
+        reader = _PerRootStatusReader({'/p': {'9739': 'done'}, '/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(), project_root='/p', tag='master',
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result == {'9739': 'done', 'reify:5613': 'pending'}
+        assert reader.calls == [('/p', 'master', ['9739']), ('/reify', None, ['5613'])]
+
+    @pytest.mark.asyncio
+    async def test_external_only_snapshot_reads_only_the_foreign_root(self):
+        reader = _PerRootStatusReader({'/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(dependencies=[]), project_root='/p', tag=None,
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result == {'reify:5613': 'pending'}
+        assert reader.calls == [('/reify', None, ['5613'])]
+
+    @pytest.mark.asyncio
+    async def test_external_dep_of_an_unknown_project_is_not_read(self):
+        reader = _PerRootStatusReader({})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(dependencies=[]), project_root='/p', tag=None,
+            root_for_project={}.get,
+        )
+
+        assert result == {'reify:5613': 'unknown_project'}
+        assert reader.calls == []
+
+    @pytest.mark.asyncio
+    async def test_raising_foreign_read_returns_none_and_warns(self, caplog):
+        reader = _PerRootStatusReader({'/p': {'9739': 'done'}, '/reify': RuntimeError('db locked')})
+
+        with caplog.at_level(logging.WARNING, logger=recon_write_policy.__name__):
+            result = await recon_write_policy.read_dependency_statuses(
+                reader, self._externally_gated(), project_root='/p', tag=None,
+                root_for_project={'reify': '/reify'}.get,
+            )
+
+        assert result is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('8162' in r.getMessage() for r in warnings)
+
+    @pytest.mark.asyncio
+    async def test_neither_local_nor_external_dependencies_reads_nothing(self):
+        reader = _PerRootStatusReader({'/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, _task_8162(dependencies=[]), project_root='/p', tag=None,
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result is None
+        assert reader.calls == []
 
 
 # ---------------------------------------------------------------------------
