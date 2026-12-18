@@ -26,6 +26,7 @@ from _workflow_helpers import (
     FakeScheduler,
     _make_resolving_steward,
     _make_status_setting_steward,
+    built_prompt,
     fixed_prompt,
     same_module_siblings,
 )
@@ -1580,7 +1581,9 @@ class TestRealPromptPassedToCliInvokeOnResume:
     async def test_invoke_passes_real_prompt_when_resuming_via_sidecar(
         self, config, git_ops, task_assignment,
     ):
-        """_invoke forwards the real task prompt to invoke_with_cap_retry alongside resume_session_id."""
+        """_invoke hands invoke_with_cap_retry the real task prompt's builder alongside
+        resume_session_id, so a fresh fallback is briefed with the real prompt, not the
+        continuation string (task 6657: the builder is the only prompt source)."""
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         cwd = wt_info.path
 
@@ -1606,9 +1609,10 @@ class TestRealPromptPassedToCliInvokeOnResume:
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must not be None'
         call_kwargs = mock_cap_retry.await_args.kwargs
-        assert call_kwargs.get('prompt') == 'REAL TASK PROMPT', (
-            f"Expected prompt='REAL TASK PROMPT' but got {call_kwargs.get('prompt')!r}. "
-            'workflow._invoke must pass the real task prompt, not the continuation string.'
+        assert 'prompt' not in call_kwargs
+        assert await built_prompt(call_kwargs) == 'REAL TASK PROMPT', (
+            'workflow._invoke must hand down a builder of the real task prompt, '
+            'not the continuation string.'
         )
         assert call_kwargs.get('resume_session_id') == 'sid-1', (
             f"Expected resume_session_id='sid-1' but got {call_kwargs.get('resume_session_id')!r}."

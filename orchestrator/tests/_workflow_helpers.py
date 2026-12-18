@@ -517,6 +517,19 @@ def start_session(iwcr_kwargs: dict[str, Any]) -> str:
     return session_id
 
 
+async def built_prompt(iwcr_kwargs: dict[str, Any]) -> str:
+    """The first dispatch's prompt, built the way ``invoke_with_cap_retry`` builds it.
+
+    ``TaskWorkflow._invoke`` hands its prompt builder down as the call's only
+    prompt source (task 6657); the real loop awaits it inside the acquired slot.
+    The one way a test double of ``invoke_with_cap_retry`` reads the prompt the
+    agent would get.
+    """
+    prompt = await iwcr_kwargs['build_prompt']()
+    assert prompt is not None, 'the prompt builder declined the first dispatch'
+    return prompt
+
+
 def _invoke_gate_attrs() -> dict[str, Any]:
     """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
     return {'scope_capacity_snapshot': MagicMock(return_value={})}
