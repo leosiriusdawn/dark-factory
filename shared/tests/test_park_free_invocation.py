@@ -231,7 +231,11 @@ async def test_invoke_slot_forwards_the_allowance(gates):
 
 
 async def _until_parked(caplog, park: asyncio.Task) -> None:
-    """Wait, within the suite bound, until *park* emits its first fleet-park heartbeat."""
+    """Wait, within the suite bound, until *park* emits its first fleet-park heartbeat.
+
+    The park logs that heartbeat on its first pass through the park loop, before
+    any timed wait, so the poll only has to yield to it, never sleep real time.
+    """
 
     def _parked() -> bool:
         return any(
@@ -241,7 +245,7 @@ async def _until_parked(caplog, park: asyncio.Task) -> None:
 
     async def _poll() -> None:
         while not park.done() and not _parked():
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0)
 
     await asyncio.wait_for(_poll(), _BOUND_SECS)
     assert not park.done(), f'before_invoke returned before it parked: {park!r}'
