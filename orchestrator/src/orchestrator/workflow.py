@@ -114,6 +114,7 @@ from orchestrator.agents.write_set import (
     sandbox_tool_env,
 )
 from orchestrator.architect_phase_verdict import (
+    ExitReport,
     clear_exit_reports,
     discard_reports_written_since,
     discarded_reports_detail,
@@ -3480,6 +3481,9 @@ class TaskWorkflow:
         # first-ever dispatch (`_old_plan_base is None`) are left untouched so
         # in-flight progress survives; external (eval-mode) worktrees are
         # never wiped since their lifecycle is caller-owned.
+        # A report written against the old base must not win a dispatch on
+        # the new one, so every architect exit report goes too (SCP task 202,
+        # esc-202-5).
         if (
             not self._worktree_external
             and self._old_plan_base is not None
@@ -3488,10 +3492,11 @@ class TaskWorkflow:
         ):
             logger.warning(
                 'Task %s: re-dispatch onto new base (%s→%s) — '
-                'clearing stale iterations.jsonl from prior dispatch',
+                'clearing stale iterations.jsonl and architect exit reports from prior dispatch',
                 self.task_id, self._old_plan_base[:8], base_commit[:8],
             )
             self.artifacts.clear_iteration_log()
+            clear_exit_reports(self.artifacts, ExitReport)
 
         # A branch-swapping quarantine stamped since the last dispatch ended
         # the review record's lineage; retire it before PLAN and the loop seed.
