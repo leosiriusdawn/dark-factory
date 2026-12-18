@@ -47,6 +47,7 @@ from orchestrator.merge_lane.queue_store import (
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
+    MergeRoute,
     QueuedBranch,
     TerminalOutcomeRecord,
 )
@@ -2706,3 +2707,89 @@ class TestJournalLoadToleratesNonDictEntries:
         assert store.journal_corrupt is False, (
             'one malformed entry value is a per-entry skip, not a corrupt journal'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 10214 — the journal carries the lock keys taken at intake, and a
+# recovered request says it entered by restart recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestJournalCarriesHeldLockKeys:
+    """``held_lock_keys`` survive record -> load -> reconstruct; a bad value reads as none."""
+
+    async def test_held_lock_keys_round_trip(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        req = _make_req('10214', '10214', tmp_path, config)
+        req.held_lock_keys = ('a.py', 'b.py')
+        store = MergeQueueStore(tmp_path / 'merge_queue.json')
+        store.record(req)
+
+        [persisted] = MergeQueueStore(tmp_path / 'merge_queue.json').load()
+
+        assert _reconstruct(persisted, config).held_lock_keys == ('a.py', 'b.py')
+
+    async def test_a_legacy_entry_reconstructs_with_no_held_keys(self, tmp_path: Path) -> None:
+        config = _real_config(tmp_path)
+        store = _write_journal(tmp_path / 'merge_queue.json', _legacy_journal_entry('mr-legacy'))
+
+        [persisted] = store.load()
+
+        assert _reconstruct(persisted, config).held_lock_keys == ()
+
+    @pytest.mark.parametrize('malformed', ['a.py', ['a.py', 7]])
+    async def test_a_malformed_value_reconstructs_with_no_held_keys(
+        self, tmp_path: Path, malformed: object,
+    ) -> None:
+        config = _real_config(tmp_path)
+        entry = {**_legacy_journal_entry('mr-bad-keys'), 'held_lock_keys': malformed}
+        store = _write_journal(tmp_path / 'merge_queue.json', entry)
+
+        [persisted] = store.load()
+
+        assert _reconstruct(persisted, config).held_lock_keys == ()
+
+
+@pytest.mark.asyncio
+class TestRecoveredRequestRoute:
+    """A request rebuilt from the journal entered by restart recovery, and says so."""
+
+    async def test_a_reconstructed_request_carries_the_restart_recovery_route(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _real_config(tmp_path)
+        store = _write_journal(tmp_path / 'merge_queue.json', _legacy_journal_entry('mr-r'))
+
+        [persisted] = store.load()
+
+        assert _reconstruct(persisted, config).route == 'restart-recovery'
+        assert _reconstruct(persisted, config).route is MergeRoute.RESTART_RECOVERY
+
+    async def test_recovery_re_enqueue_tags_merge_queued_with_its_route(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _real_config(tmp_path)
+        store = MergeQueueStore(tmp_path / 'merge_queue.json')
+        store.record(_make_req('a', 'a', tmp_path, config))
+        git_ops = MagicMock()
+
+        async def resolve(branch: str) -> str | None:
+            return 'sha-a'
+
+        async def is_ancestor(ancestor: str, descendant: str) -> bool:
+            return False
+
+        git_ops.resolve_branch_sha = resolve
+        git_ops.is_ancestor = is_ancestor
+        events = EventStore(tmp_path / 'runs.db', 'run-recover')
+
+        await recover_pending_merges(
+            store, asyncio.Queue(), git_ops, config,
+            event_store=events, main_branch='main', branch_prefix='task/',
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+        )
+
+        [queued] = events.fetch_events_by_type(EventType.merge_queued)
+        assert queued['data']['source'] == 'restart-recovery'

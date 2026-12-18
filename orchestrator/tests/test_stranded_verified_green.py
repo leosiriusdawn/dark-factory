@@ -34,6 +34,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
+from orchestrator.merge_lane.types import MergeRoute
 from orchestrator.recovery_emission import RecoverySweepTally
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.stranded_verified_green import (
@@ -1542,7 +1543,7 @@ class TestSubmitVerifiedGreenMergeRequest:
     async def _submit(
         self, tmp_path: Path,
         *,
-        source: str = 'architect-desync',
+        route: MergeRoute = MergeRoute.ARCHITECT_DESYNC,
         marker_key: str = 'architect_merge_request',
         done_callback: Callable[[asyncio.Future], None] | None = None,
         update_task: Any = None,
@@ -1566,7 +1567,7 @@ class TestSubmitVerifiedGreenMergeRequest:
             module_configs=[],
             merge_queue=queue,
             event_store=event_store,
-            source=source,
+            route=route,
             marker_key=marker_key,
             done_callback=done_callback or (lambda fut: None),
             update_task=update_task or AsyncMock(return_value=True),
@@ -1606,10 +1607,10 @@ class TestSubmitVerifiedGreenMergeRequest:
     async def test_threads_source_to_merge_queued_event(
         self, tmp_path: Path,
     ) -> None:
-        """The submission's merge_queued event carries data.source=<source>,
+        """The submission's merge_queued event carries data.source=<route>,
         so the two callers stay distinguishable in the event stream."""
         store = EventStore(tmp_path / 'submit-runs.db', 'run-1')
-        await self._submit(tmp_path, source='architect-desync', event_store=store)
+        await self._submit(tmp_path, route=MergeRoute.ARCHITECT_DESYNC, event_store=store)
 
         rows = store.fetch_events_by_type_all_runs(
             EventType.merge_queued, task_id=_TID,

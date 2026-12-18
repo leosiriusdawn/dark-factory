@@ -40,6 +40,7 @@ from orchestrator.merge_lane.types import (
     MergeDispatchResult,
     MergeOutcome,
     MergeRequest,
+    MergeRoute,
     QueuedBranch,
     TerminalOutcomeRetention,
 )
@@ -143,10 +144,13 @@ def merge_request(
     *,
     request_id: str | None = None,
     snapshot_tip: str | None = None,
+    route: MergeRoute | None = None,
 ) -> MergeRequest:
     identity: dict[str, Any] = {}
     if request_id is not None:
         identity['request_id'] = request_id
+    if route is not None:
+        identity['route'] = route
     return MergeRequest(
         task_id=f'task-{branch}',
         branch=QueuedBranch.parse(branch, 'task/'),
@@ -571,3 +575,30 @@ async def test_a_re_enqueued_task_times_each_request_from_its_own_enqueue(
 
     assert first.task_id == second.task_id
     assert queue_to_land_of(events, 'mr-second') < queue_to_land_of(events, 'mr-first')
+
+
+# ---------------------------------------------------------------------------
+# The route a request entered by tags its merge_queued event (task 10214)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_request_s_route_tags_its_merge_queued_source(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    await intake.enqueue_merge_request(
+        asyncio.Queue(), merge_request(config, route=MergeRoute.MCP), events,
+    )
+
+    [queued] = events.data_of(EventType.merge_queued)
+    assert queued['source'] == 'mcp'
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_no_route_emits_no_source(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    await intake.enqueue_merge_request(asyncio.Queue(), merge_request(config), events)
+
+    [queued] = events.data_of(EventType.merge_queued)
+    assert 'source' not in queued
