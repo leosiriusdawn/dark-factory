@@ -31,6 +31,10 @@ from graphiti_core.edges import EntityEdge, EpisodicEdge
 from graphiti_core.nodes import EntityNode, EpisodicNode
 from redis.exceptions import ResponseError
 
+# whole_tree_guard: the op-table tests read each op's production caller file
+# from the repo root, which no import reaches.
+pytestmark = pytest.mark.whole_tree_guard
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_workload.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_workload')
 

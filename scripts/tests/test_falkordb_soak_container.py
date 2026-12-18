@@ -199,8 +199,8 @@ class FakeDocker:
 
     def _create(self, command: tuple[str, ...]) -> CommandResult:
         name = command[command.index("--name") + 1]
-        env = dict(command[i + 1].partition("=")[::2] for i, word in enumerate(command) if word == "-e")
-        labels = dict(command[i + 1].partition("=")[::2] for i, word in enumerate(command) if word == "--label")
+        env = _flag_pairs(command, "-e")
+        labels = _flag_pairs(command, "--label")
         network = command[command.index("--network") + 1] if "--network" in command else None
         if network is not None and network not in self.networks:
             return CommandResult(1, "", f"Error response from daemon: network {network} not found")
@@ -1060,8 +1060,18 @@ def _load_docker() -> FakeDocker:
     return docker
 
 
+def _flag_pairs(command: tuple[str, ...], flag: str) -> dict[str, str]:
+    """The KEY=VALUE words following each *flag* in a docker argv, as a dict."""
+    pairs: dict[str, str] = {}
+    for i, word in enumerate(command):
+        if word == flag:
+            key, _, value = command[i + 1].partition("=")
+            pairs[key] = value
+    return pairs
+
+
 def _env(create: tuple[str, ...]) -> dict[str, str]:
-    return dict(create[i + 1].partition("=")[::2] for i, word in enumerate(create) if word == "-e")
+    return _flag_pairs(create, "-e")
 
 
 class TestStartLoad:

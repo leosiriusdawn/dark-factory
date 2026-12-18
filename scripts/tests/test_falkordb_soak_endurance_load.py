@@ -15,8 +15,9 @@ from pathlib import Path
 
 import pytest
 
-# medium: each test runs the first-party sh script once.
-pytestmark = pytest.mark.medium
+# whole_tree_guard: the module anchors on the scripts dir to run the sh script,
+# which no import reaches. medium: each test runs that script once.
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).resolve().parents[1] / "falkordb_soak_endurance_load.sh"
 MASTER = "falkordb-soak-14521-m"
