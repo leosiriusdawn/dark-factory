@@ -44,14 +44,13 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
     DeliveredChecksStamp,
     ManifestDiscoveryUnavailable,
     ManifestTask,
     canonical_check_entries,
     checks_digest,
-    metadata_check_entry,
+    mechanical_check_entries,
     parse_capability_manifest,
     read_blob_text,
     resolve_ref_commit,
@@ -352,7 +351,7 @@ async def _resync_block(
     if not _binding_agrees(meta, rel, block.label):
         return {**_undecided(rel, block), 'skipped': 'binding_mismatch'}
 
-    sidecar_entries = _mechanical(block)
+    sidecar_entries = mechanical_check_entries(block)
     stamp = _stamp_of(meta)
     base_entries = await _base_entries(run, rel, block.label, sidecar_entries, stamp)
     metadata_entries = meta.get('delivered_checks') or []
@@ -439,7 +438,7 @@ async def _base_entries(
         run.bases[key] = await asyncio.to_thread(_load_at, run.project_root, *key)
     doc = run.bases[key]
     block = None if doc is None else next((b for b in doc.tasks if b.label == label), None)
-    return None if block is None else _mechanical(block)
+    return None if block is None else mechanical_check_entries(block)
 
 
 async def _write(
@@ -525,15 +524,6 @@ def _written_list(
         elif name in copied:
             written.append(copied[name])
     return written
-
-
-def _mechanical(block: ManifestTask) -> list[dict[str, Any]]:
-    """The block's mechanical checks as metadata entries: the stamper's one copy rule."""
-    return [
-        metadata_check_entry(cap.name, cap.delivered_check)
-        for cap in block.capabilities
-        if cap.delivered_check is not None and cap.delivered_check.kind in MECHANICAL_CHECK_KINDS
-    ]
 
 
 def _load_blob(project_root: str, blob: str) -> CapabilityManifestDoc:

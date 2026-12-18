@@ -125,13 +125,12 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
     DeliveredChecksStamp,
     ManifestDiscoveryUnavailable,
     ManifestTask,
     checks_digest,
-    metadata_check_entry,
+    mechanical_check_entries,
     parse_capability_manifest,
     resolve_ref_commit,
     sidecar_path,
@@ -480,10 +479,12 @@ async def _copy_delivered_checks(
 
     Mechanical is not an enumeration kept here — it is every
     DeliveredCheckMeta kind, since a metadata entry IS a copied check; only
-    'manual' is dropped. The rule is imported as MECHANICAL_CHECK_KINDS
-    rather than restated, so a new kind cannot be added to the schema and
-    silently missed here (a dropped check is one the δ gate never sees, which
-    reads as ungated rather than as failing). A manual-only (or checkless)
+    'manual' is dropped. The rule is
+    shared.capability_manifest.mechanical_check_entries, the list the re-sync
+    also compares against, rather than restated, so a new kind cannot be
+    added to the schema and silently missed here (a dropped check is one the
+    δ gate never sees, which reads as ungated rather than as failing). A
+    manual-only (or checkless)
     label collects an empty list and is skipped, leaving the δ gate a
     status-only no-op for it.
 
@@ -513,12 +514,7 @@ async def _copy_delivered_checks(
         # sidecar stamp already committed to disk, nor blocking sibling
         # labels.
         try:
-            mechanical: list[dict[str, Any]] = []
-            for cap in task.capabilities:
-                check = cap.delivered_check
-                if check is None or check.kind not in MECHANICAL_CHECK_KINDS:
-                    continue
-                mechanical.append(metadata_check_entry(cap.name, check))
+            mechanical = mechanical_check_entries(task)
             if not mechanical:
                 continue
             tid = bound[task.label]

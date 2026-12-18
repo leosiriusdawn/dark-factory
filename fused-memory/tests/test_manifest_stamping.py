@@ -21,11 +21,10 @@ import pytest
 import yaml
 from _manifest_stamping_envelope import sole_sidecar_report
 from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
     DeliveredCheckMeta,
     checks_digest,
     load_capability_manifest,
-    metadata_check_entry,
+    mechanical_check_entries,
 )
 
 from fused_memory.server.manifest_stamping import (
@@ -2117,15 +2116,10 @@ def _main_sha(root):
     ).stdout.strip()
 
 
-def _sidecar_mechanical(sidecar_path, label):
-    """The label's raw mechanical entries, built with the one copy rule."""
-    doc = load_capability_manifest(sidecar_path)
-    (block,) = [task for task in doc.tasks if task.label == label]
-    return [
-        metadata_check_entry(cap.name, cap.delivered_check)
-        for cap in block.capabilities
-        if cap.delivered_check is not None and cap.delivered_check.kind in MECHANICAL_CHECK_KINDS
-    ]
+def _sidecar_block(sidecar_path, label):
+    """The one block with *label* in the sidecar at *sidecar_path*."""
+    (block,) = [task for task in load_capability_manifest(sidecar_path).tasks if task.label == label]
+    return block
 
 
 @pytest.mark.asyncio
@@ -2141,7 +2135,7 @@ async def test_stamper_writes_the_stamp_with_delivered_checks(tmp_path):
 
     interceptor.update_task.assert_called_once()
     payload = _write_payload(interceptor)
-    raw = _sidecar_mechanical(sidecar_path, 'alpha')
+    raw = mechanical_check_entries(_sidecar_block(sidecar_path, 'alpha'))
     assert payload['delivered_checks'] == raw
     assert payload['delivered_checks_stamp'] == {
         'sidecar': 'plans/stamp-prd.capability-manifest.yaml',
@@ -2180,7 +2174,7 @@ async def test_stamp_copied_digest_covers_only_the_copied_sibling(tmp_path):
     )
 
     payload = _write_payload(interceptor)
-    raw = _sidecar_mechanical(sidecar_path, 'alpha')
+    raw = mechanical_check_entries(_sidecar_block(sidecar_path, 'alpha'))
     [clean] = [entry for entry in raw if entry['name'] == 'clean_grep']
     assert payload['delivered_checks'] == [clean]
     assert payload['delivered_checks_stamp']['copied_digest'] == checks_digest([clean])
