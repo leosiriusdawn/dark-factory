@@ -50,7 +50,7 @@ from escalation.queue import EscalationQueue
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
-from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, configured_adjudicator
+from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.link_heal import RunCounts, Verdict
 from fused_memory.maintenance.link_heal_calibration import load_soak_population
 from fused_memory.maintenance.link_heal_executor import (
@@ -857,24 +857,17 @@ async def plan_adjudicated(env: Any, workspace: Workspace, capsys, *argv: str) -
 
 
 def ledgered_adjudicator(answer: Verdict):
-    """An ``adjudicator_for`` building the production adjudicator over the run's ledger,
-    with only the CLI subprocess replaced: every one-pair shard is answered *answer*."""
+    """The production ``adjudicator_for``, over the run's ledger and pool gate, with only
+    the CLI subprocess replaced: every one-pair shard is answered *answer*."""
     served = agent_result_with_tokens(
         success=True,
         structured_output={'verdicts': [{'id': 'p1', 'verdict': answer.value, 'reason': 'r'}]},
         cost_usd=0.1,
     )
-
-    def adjudicator_for(config, ledger, gate):
-        return configured_adjudicator(
-            config.link_heal,
-            brief_text='Judge each pair.',
-            invoke=partial(invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served)),
-            ledger=ledger,
-            usage_gate=gate,
-        )
-
-    return adjudicator_for
+    return partial(
+        cli.config_adjudicator,
+        invoke=partial(invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served)),
+    )
 
 
 class TestPlanFromAdjudicator:

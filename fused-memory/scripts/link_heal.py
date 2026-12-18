@@ -95,6 +95,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cost_store import CostStore
 from shared.safe_io import atomic_write_text
 
@@ -173,6 +174,8 @@ from fused_memory.models.scope import resolve_project_id
 if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
+    from fused_memory.maintenance.link_adjudicator import Invoke
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
@@ -228,9 +231,20 @@ async def qdrant_census(config: FusedMemoryConfig) -> AsyncIterator[LinkCensus]:
 
 
 def config_adjudicator(
-    config: FusedMemoryConfig, ledger: InvocationLedger, gate: UsageGate,
+    config: FusedMemoryConfig,
+    ledger: InvocationLedger,
+    gate: UsageGate,
+    *,
+    invoke: Invoke = invoke_with_cap_retry,
 ) -> LinkAdjudicator:
-    return configured_adjudicator(config.link_heal, ledger=ledger, usage_gate=gate)
+    """The production adjudicator, its CLI calls on the pool *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return configured_adjudicator(
+        config.link_heal, ledger=ledger, usage_gate=gate, invoke=invoke,
+    )
 
 
 @dataclass(frozen=True)

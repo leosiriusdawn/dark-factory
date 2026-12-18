@@ -224,13 +224,11 @@ class TestThePool:
         served = agent_result_with_tokens(success=True, structured_output={'verdicts': [
             {'id': 'c1', 'verdict': 'holds', 'sentence': 'It holds.'},
         ]})
+        # The production adjudicator_for, with only the CLI subprocess replaced.
         env = dataclasses.replace(
             rig.env(_config(rig.roster, shard_size=1)),
-            adjudicator_for=lambda loaded, ledger, gate: configured_claim_adjudicator(
-                loaded.overtaken_claims,
-                brief_text='Judge each claim.',
-                ledger=ledger,
-                usage_gate=gate,
+            adjudicator_for=functools.partial(
+                cli.config_adjudicator,
                 invoke=functools.partial(
                     invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served),
                 ),

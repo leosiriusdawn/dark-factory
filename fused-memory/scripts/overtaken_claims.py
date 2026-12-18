@@ -49,6 +49,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cost_store import CostStore
 
 from fused_memory.backends.mem0_client import Mem0Backend
@@ -109,6 +110,8 @@ from fused_memory.models.scope import build_known_projects_map, resolve_project_
 if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
+    from fused_memory.maintenance.overtaken_claim_adjudicator import Invoke
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
@@ -125,9 +128,20 @@ async def declaring_notes_census(config: FusedMemoryConfig) -> AsyncIterator[Dec
 
 
 def config_adjudicator(
-    config: FusedMemoryConfig, ledger: InvocationLedger, gate: UsageGate,
+    config: FusedMemoryConfig,
+    ledger: InvocationLedger,
+    gate: UsageGate,
+    *,
+    invoke: Invoke = invoke_with_cap_retry,
 ) -> ClaimAdjudicator:
-    return configured_claim_adjudicator(config.overtaken_claims, ledger=ledger, usage_gate=gate)
+    """The production judge, its CLI calls on the pool *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return configured_claim_adjudicator(
+        config.overtaken_claims, ledger=ledger, usage_gate=gate, invoke=invoke,
+    )
 
 
 def config_report_path(config: FusedMemoryConfig) -> Path:

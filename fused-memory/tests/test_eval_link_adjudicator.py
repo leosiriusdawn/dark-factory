@@ -31,11 +31,7 @@ from shared.config_models import UsageCapConfig
 from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
 from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
-from fused_memory.maintenance.link_adjudicator import (
-    AdjudicationFailure,
-    ClaudeShardAsker,
-    LinkVerdict,
-)
+from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, LinkVerdict
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.grouped_read import SIGHTING_KIND
@@ -556,8 +552,9 @@ class TestTheAccountPool:
 
         code = await ev.run(_triage_argv('sonnet', out), ev.EvalEnv(
             config_loader=lambda _path: config,
-            ask_for=lambda _arm, gate: ClaudeShardAsker(
-                usage_gate=gate, invoke=functools.partial(invoke_with_cap_retry, invoke_fn=mock),
+            # The production ask_for, with only the CLI subprocess replaced.
+            ask_for=functools.partial(
+                ev.default_ask_for, invoke=functools.partial(invoke_with_cap_retry, invoke_fn=mock),
             ),
         ))
 

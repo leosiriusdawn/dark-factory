@@ -68,6 +68,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.safe_io import atomic_write_text
 
 from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
@@ -80,6 +81,7 @@ from fused_memory.maintenance.adjudicator_pool import (
 from fused_memory.maintenance.link_adjudicator import (
     RATER_BRIEF_PATH,
     ClaudeShardAsker,
+    Invoke,
     LinkPair,
     LinkVerdict,
     Shard,
@@ -427,9 +429,15 @@ def _fake_word(item: ShardItem) -> str:
     return _FAKE_WORDS[digest[0] % len(_FAKE_WORDS)].value
 
 
-def default_ask_for(arm: str, gate: UsageGate) -> ShardAsker:
-    """A real arm's asker, on the pool's *gate*."""
-    return ClaudeShardAsker(usage_gate=gate)
+def default_ask_for(
+    arm: str, gate: UsageGate, *, invoke: Invoke = invoke_with_cap_retry,
+) -> ShardAsker:
+    """A real arm's asker, its CLI calls on the pool's *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return ClaudeShardAsker(usage_gate=gate, invoke=invoke)
 
 
 class _CostMeter:
