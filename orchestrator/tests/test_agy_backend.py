@@ -368,13 +368,19 @@ def _run(stdout: str, *, returncode: int = 0, stderr: str = '', timed_out: bool 
 
 def _quota(*, gemini_5h: float | None = 0.66, gemini_weekly: float | None = 0.66,
            third_party_5h: float | None = 1.0) -> AgyQuota:
-    return parse_agy_usage(json.dumps(_usage_document(
+    return _parsed_usage(_usage_document(
         gemini_5h=gemini_5h, gemini_weekly=gemini_weekly, third_party_5h=third_party_5h,
-    )))
+    ))
+
+
+def _parsed_usage(document: dict) -> AgyQuota:
+    quota = parse_agy_usage(json.dumps(document))
+    assert quota is not None
+    return quota
 
 
 def _bucket(bucket_id: str, window: str, remaining: float | None) -> dict:
-    bucket = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window,
+    bucket: dict[str, object] = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window,
               'reset_time': RESET}
     if remaining is not None:
         bucket['remaining_fraction'] = remaining
@@ -559,8 +565,7 @@ class TestParseAgyStreamQuota:
 class TestParseAgyUsage:
 
     def test_the_measured_document_lists_every_bucket(self):
-        quota = parse_agy_usage(json.dumps(_usage_document()))
-        assert quota is not None
+        quota = _parsed_usage(_usage_document())
         assert {(bucket.group, bucket.id, bucket.window) for bucket in quota.buckets} == {
             ('Gemini Models', 'gemini-weekly', 'weekly'),
             ('Gemini Models', 'gemini-5h', '5h'),
@@ -570,24 +575,24 @@ class TestParseAgyUsage:
         assert quota.exhausted_buckets() == ()
 
     def test_the_exhausted_buckets_are_the_gemini_ones_at_zero(self):
-        quota = parse_agy_usage(json.dumps(_usage_document(gemini_5h=0.0, third_party_5h=0.0)))
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, third_party_5h=0.0))
         assert [(bucket.id, bucket.remaining_fraction, bucket.reset_time)
                 for bucket in quota.exhausted_buckets()] == [('gemini-5h', 0.0, RESET)]
 
     def test_a_bucket_without_a_remaining_fraction_is_not_exhausted(self):
-        quota = parse_agy_usage(json.dumps(_usage_document(gemini_5h=None)))
+        quota = _parsed_usage(_usage_document(gemini_5h=None))
         assert quota.exhausted_buckets() == ()
 
     def test_a_document_without_the_command_wrapper_parses(self):
-        quota = parse_agy_usage(json.dumps(_usage_document(gemini_weekly=0)['command']['data']))
+        quota = _parsed_usage(_usage_document(gemini_weekly=0)['command']['data'])
         assert [bucket.id for bucket in quota.exhausted_buckets()] == ['gemini-weekly']
 
     def test_the_quota_value_is_frozen(self):
-        quota = parse_agy_usage(json.dumps(_usage_document()))
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            quota.buckets = ()
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            quota.buckets[0].remaining_fraction = 0.0
+        quota = _parsed_usage(_usage_document())
+        for value in (quota, quota.buckets[0]):
+            for field in dataclasses.fields(value):
+                with pytest.raises(dataclasses.FrozenInstanceError):
+                    setattr(value, field.name, None)
 
     @pytest.mark.parametrize('stdout', ['', 'not json', '[1, 2]', '{"command": {}}'])
     def test_an_unusable_document_is_none(self, stdout):

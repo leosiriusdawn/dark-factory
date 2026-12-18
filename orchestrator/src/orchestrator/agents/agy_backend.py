@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult
+from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agent_run_home import (
     private_run_home,
@@ -34,6 +37,20 @@ AGY_EFFORTS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
 SCRUBBED_ENV_NAMES = frozenset({'DBUS_SESSION_BUS_ADDRESS'})
 # No API key, project or alternate agy home reaches the child: the arm runs on the plan sign-in only.
 SCRUBBED_ENV_PREFIXES = ('GEMINI_', 'GOOGLE_', 'AGY_')
+USAGE_READ_TIMEOUT_SECS = 60
+# The `agy usage` group whose buckets meter the Gemini models (probe note (g)).
+GEMINI_QUOTA_GROUP = 'Gemini Models'
+# agy's own quota texts, from its changelog and binary; no real refusal was reached (probe note (g)).
+QUOTA_MARKERS = (
+    '5-hour usage limit reached',
+    'exhausted your quota',
+    'NON_RETRYABLE_QUOTA_EXCEEDED',
+    'RESOURCE_EXHAUSTED',
+)
+SUCCESS_STATUS = 'SUCCESS'
+PRINT_TIMEOUT_REASON = 'print_timeout'
+
+CostOf = Callable[[int, int, int], float]
 
 
 class AgySigninMissing(ValueError):
@@ -161,3 +178,229 @@ def refuse_workspace_mcp(worktree: Path) -> None:
             f'the gemini backend refuses a worktree carrying {workspace_config}: agy adds its MCP '
             f"servers to the run, so the run would not hold only the eval's servers ({PROBE_NOTE} (d))",
         )
+
+
+def agy_usage_argv() -> list[str]:
+    """The quota read: no model call (probe note (g))."""
+    return ['agy', 'usage', '--output-format', 'json']
+
+
+@dataclass(frozen=True)
+class AgyBucket:
+    group: str
+    id: str
+    window: str
+    remaining_fraction: float | None
+    reset_time: str | None
+
+
+@dataclass(frozen=True)
+class AgyQuota:
+    buckets: tuple[AgyBucket, ...] = field(default=())
+
+    def exhausted_buckets(self) -> tuple[AgyBucket, ...]:
+        """The Gemini buckets at no remaining quota; a bucket agy reports no fraction for is not one."""
+        return tuple(
+            bucket for bucket in self.buckets
+            if bucket.group.casefold() == GEMINI_QUOTA_GROUP.casefold()
+            and bucket.remaining_fraction is not None and bucket.remaining_fraction <= 0
+        )
+
+
+def parse_agy_usage(stdout: str) -> AgyQuota | None:
+    """The buckets of one `agy usage --output-format json` document; None when it is unusable."""
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    groups = _usage_groups(document)
+    if groups is None:
+        return None
+    return AgyQuota(buckets=tuple(
+        AgyBucket(
+            group=str(group.get('name') or ''),
+            id=str(bucket.get('id') or ''),
+            window=str(bucket.get('window') or ''),
+            remaining_fraction=_fraction(bucket.get('remaining_fraction')),
+            reset_time=str(bucket['reset_time']) if bucket.get('reset_time') else None,
+        )
+        for group in groups if isinstance(group, dict)
+        for bucket in group.get('buckets') or [] if isinstance(bucket, dict)
+    ))
+
+
+def _usage_groups(document: Any) -> list[Any] | None:
+    """The groups list at command.data.groups (probe note (g)), at data.groups, or at the top level."""
+    for path in (('command', 'data'), ('data',), ()):
+        node = document
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        groups = node.get('groups') if isinstance(node, dict) else None
+        if isinstance(groups, list):
+            return groups
+    return None
+
+
+def _fraction(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+@dataclass(frozen=True)
+class _Usage:
+    input: int = 0
+    output: int = 0
+    cache_read: int = 0
+
+    @classmethod
+    def of(cls, usage: Any) -> _Usage:
+        """agy's input_tokens exclude cache reads and its output_tokens include thinking (probe note (c))."""
+        usage = usage if isinstance(usage, dict) else {}
+        return cls(
+            input=int(usage.get('input_tokens') or 0),
+            output=int(usage.get('output_tokens') or 0),
+            cache_read=int(usage.get('cache_read_tokens') or 0),
+        )
+
+    def __add__(self, other: _Usage) -> _Usage:
+        return _Usage(
+            input=self.input + other.input,
+            output=self.output + other.output,
+            cache_read=self.cache_read + other.cache_read,
+        )
+
+
+@dataclass
+class _Stream:
+    conversation_id: str = ''
+    model: str | None = None
+    answered: dict[Any, _Usage] = field(default_factory=dict)
+    result: dict[str, Any] | None = None
+
+    @property
+    def step_usage(self) -> _Usage:
+        return sum(self.answered.values(), _Usage())
+
+
+def _read_stream(stdout: str) -> _Stream:
+    """The init, answered steps and last result of agy's NDJSON; a line that is not an event is skipped.
+
+    An event names its kind in ``event``, and its payload sits under that kind's key or, failing that,
+    at the event's top level.
+    """
+    stream = _Stream()
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get('event') or event.get('type')
+        nested = event.get(kind) if isinstance(kind, str) else None
+        payload = nested if isinstance(nested, dict) else event
+        stream.conversation_id = str(
+            event.get('conversation_id') or payload.get('conversation_id') or stream.conversation_id,
+        )
+        if kind == 'init':
+            stream.model = str(payload.get('model') or '') or stream.model
+        elif kind == 'step_update' and _is_answered(payload):
+            key = payload.get('step_index', len(stream.answered))
+            stream.answered[key] = _Usage.of(payload.get('usage'))
+        elif kind == 'result':
+            stream.result = payload
+    return stream
+
+
+def _is_answered(step: Mapping[str, Any]) -> bool:
+    return (
+        str(step.get('state') or '').upper() == 'DONE'
+        and step.get('step_type') == 'agent_response'
+    )
+
+
+def parse_agy_stream(
+    result: SubprocessResult, *, cost_of: CostOf, quota: AgyQuota | None,
+) -> AgentResult:
+    """One agy stream-json run; *cost_of* prices (uncached input, output, cached input) tokens in dollars.
+
+    *quota* is the run home's `agy usage` read after a failure, or None. A failure it shows
+    exhausted, or whose error carries one of agy's quota texts, reads as a RESOURCE_EXHAUSTED 429.
+    """
+    stream = _read_stream(result.stdout)
+    final = stream.result
+    usage = _Usage.of(final.get('usage')) if final is not None else stream.step_usage
+    timed_out = result.timed_out or (final or {}).get('finished_reason') == PRINT_TIMEOUT_REASON
+    empty = not result.stdout.strip()
+    success = (
+        not empty and not timed_out and result.returncode == 0
+        and final is not None and final.get('status') == SUCCESS_STATUS
+    )
+    refusal = None if success else _quota_refusal(result, final, quota)
+    if success:
+        output = str(final.get('response') or '') if final is not None else ''
+    else:
+        detail = 'agy produced no output' if empty else _failure_detail(result, final)
+        output = f'{refusal}\n{detail}' if refusal else detail
+    return AgentResult(
+        success=success,
+        output=output,
+        cost_usd=cost_of(usage.input, usage.output, usage.cache_read),
+        cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
+        duration_ms=result.duration_ms,
+        turns=len(stream.answered),
+        transcript_turns=len(stream.answered),
+        session_id=stream.conversation_id,
+        model_id=stream.model,
+        subtype=_subtype(success, empty),
+        stderr=result.stderr,
+        timed_out=timed_out,
+        api_error_status=429 if refusal else None,
+        input_tokens=usage.input,
+        output_tokens=usage.output,
+        cache_read_tokens=usage.cache_read,
+        cache_create_tokens=0,
+    )
+
+
+def _subtype(success: bool, empty: bool) -> CliSubtype:
+    if success:
+        return CliSubtype.SUCCESS
+    return CliSubtype.ERROR_EMPTY_OUTPUT if empty else CliSubtype.ERROR
+
+
+def _exit_line(result: SubprocessResult) -> str:
+    return f'agy exited rc={result.returncode}' + (' (timed out)' if result.timed_out else '')
+
+
+def _failure_detail(result: SubprocessResult, final: Mapping[str, Any] | None) -> str:
+    if final is None:
+        return f'{_exit_line(result)} without a result event'
+    reason = final.get('finished_reason')
+    head = f'{_exit_line(result)}, status {final.get("status")!r}' + (
+        f', finished {reason}' if reason else ''
+    )
+    error = str(final.get('error') or '').strip()
+    return f'{head}: {error}' if error else head
+
+
+def _quota_refusal(
+    result: SubprocessResult, final: Mapping[str, Any] | None, quota: AgyQuota | None,
+) -> str | None:
+    """The leading RESOURCE_EXHAUSTED line of a plan-quota refusal, or None.
+
+    Only agy's own error text and stderr are searched, never the agent's streamed text, which
+    can quote a marker from the code it reads.
+    """
+    exhausted = quota.exhausted_buckets() if quota is not None else ()
+    if exhausted:
+        buckets = ', '.join(
+            f'{bucket.id} at 0, resets {bucket.reset_time or "unknown"}' for bucket in exhausted
+        )
+        return f'RESOURCE_EXHAUSTED: the Antigravity plan refused ({buckets})'
+    error_text = f'{(final or {}).get("error") or ""}\n{result.stderr}'.casefold()
+    marker = next((m for m in QUOTA_MARKERS if m.casefold() in error_text), None)
+    if marker is not None:
+        return f'RESOURCE_EXHAUSTED: the Antigravity plan refused (agy reported {marker!r})'
+    return None
