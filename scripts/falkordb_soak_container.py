@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Run private FalkorDB containers for the 6.2.1-redis soak and classify how each boot ends (task 12459).
+"""Run private FalkorDB containers for the FalkorDB soaks and classify how each boot ends.
 
-Every container this harness creates, starts, stops or removes carries the
+Serves the 6.2.1-redis soak (task 12459) and the replica-route re-soak
+(task 14521, plans/falkordb-replica-route-resoak-prd.md). Every container and
+network this harness creates, starts, stops or removes carries the
 ``falkordb-soak-`` name prefix, checked before any docker command is issued,
 so it never acts on production (docker-falkordb-1) or the shared scratch
-instance. The single exception is ``copy-out``, which only READS a running
+instance. Each container and network it creates is labelled with its owner
+task and expiry time. The single exception is ``copy-out``, which only READS a running
 server: INFO and CONFIG GET through redis-cli, and the host files its data
 mount holds. Sits beside falkordb_aof_gate.py, whose helpers it reuses.
 """
@@ -16,9 +19,11 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +36,7 @@ from falkordb_aof_gate import (
     Runner,
     ServerAofConfig,
     loaded_aof_file_names,
+    parse_info_fields,
     redis_cli,
     run_command,
 )
@@ -46,6 +52,11 @@ COPY_TIMEOUT_SECS = 3600
 RESTART_STOP_TIMEOUT_SECS = "10"
 AOF_MANIFEST_IN_CONTAINER = f"{DATA_DIR_IN_CONTAINER}/appendonlydir/appendonly.aof.manifest"
 CRASH_LOG_MARKER = "crashed by signal"
+OWNER_TASK_LABEL = "dark-factory.soak.owner-task"
+EXPIRES_AT_LABEL = "dark-factory.soak.expires-at"
+# A pair member's config file: redis-server reads a leading non-option REDIS_ARGS token as its config file.
+# It sits outside the data dir, so 6.4's run.sh still sees a data dir holding redis files alone.
+SOAK_CONFIG_IN_CONTAINER = "/var/lib/falkordb/soak-replica.conf"
 
 
 class NotAPrivateContainer(ValueError):
@@ -56,10 +67,41 @@ class HarnessFailed(Exception):
     pass
 
 
+class InvalidOwnership(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Ownership:
+    """Who created a private container or network, and when it may be removed."""
+
+    owner_task: int
+    expires_at: datetime
+
+    @classmethod
+    def parse(cls, owner_task: int, expires_at: str) -> "Ownership":
+        try:
+            when = datetime.fromisoformat(expires_at)
+        except ValueError as exc:
+            raise InvalidOwnership(f"--expires-at {expires_at!r} is not an ISO-8601 time") from exc
+        if when.tzinfo is None or when.utcoffset() is None:
+            raise InvalidOwnership(f"--expires-at {expires_at!r} has no UTC offset")
+        return cls(owner_task, when)
+
+    def labels(self) -> dict[str, str]:
+        return {OWNER_TASK_LABEL: str(self.owner_task), EXPIRES_AT_LABEL: self.expires_at.isoformat()}
+
+    def docker_label_args(self) -> list[str]:
+        return [word for key, value in self.labels().items() for word in ("--label", f"{key}={value}")]
+
+    def record(self) -> dict[str, Any]:
+        return {"owner_task": self.owner_task, "expires_at": self.expires_at.isoformat()}
+
+
 def require_private_name(name: str) -> str:
     if not name.startswith(PRIVATE_NAME_PREFIX) or name == PRIVATE_NAME_PREFIX:
         raise NotAPrivateContainer(
-            f"refusing container {name!r}: this harness acts only on names starting {PRIVATE_NAME_PREFIX!r}, "
+            f"refusing {name!r}: this harness acts only on container and network names starting {PRIVATE_NAME_PREFIX!r}, "
             "never on production or the shared scratch instance"
         )
     return name
@@ -172,31 +214,70 @@ def log(message: str) -> None:
 
 
 def start(args: argparse.Namespace, harness: Harness) -> int:
+    """Create and start one private server; with --network it is a pair member booting from the soak config."""
     name = require_private_name(args.name)
+    network = require_private_name(args.network) if args.network is not None else None
+    redis_args = f"{SOAK_CONFIG_IN_CONTAINER} {args.redis_args}" if network is not None else args.redis_args
     harness.check([
         "docker", "create", "--name", name, "--restart", "no", "--memory", args.memory,
-        "-p", "127.0.0.1::6379", "-e", f"REDIS_ARGS={args.redis_args}", "-e", f"FALKORDB_ARGS={args.falkordb_args}",
+        *args.ownership.docker_label_args(), *(["--network", network] if network is not None else []),
+        "-p", "127.0.0.1::6379", "-e", f"REDIS_ARGS={redis_args}", "-e", f"FALKORDB_ARGS={args.falkordb_args}",
         args.image,
     ])
+    if network is not None:
+        _copy_empty_soak_config(harness, name)
     if args.data is not None:
         harness.check(["docker", "cp", f"{args.data}/.", f"{name}:{DATA_DIR_IN_CONTAINER}/"])
     harness.check(["docker", "start", name])
     outcome = harness.wait_until_served(name, args.deadline_secs)
     served = outcome.kind is OutcomeKind.SERVED
+    config_file = _config_file(harness, name) if served and network is not None else None
     record = {
         "name": name,
         "image": args.image,
         "image_id": harness.check(["docker", "inspect", "--format", "{{.Image}}", name]).strip(),
         "host_port": _host_port(harness.check(["docker", "port", name, REDIS_PORT])) if served else None,
+        **args.ownership.record(),
+        "network": network,
         "redis_args": args.redis_args,
         "falkordb_args": args.falkordb_args,
+        "config_file": config_file,
         "data": str(args.data) if args.data is not None else None,
         "outcome": outcome_record(outcome),
         "seconds": round(outcome.seconds, 3),
     }
     write_record(args.out, record)
     log(f"{name}: {outcome.kind.value} after {outcome.seconds:.1f}s, port {record['host_port']}")
+    if network is not None and served and config_file != SOAK_CONFIG_IN_CONTAINER:
+        log(f"{name}: INFO server config_file is {config_file!r}, not {SOAK_CONFIG_IN_CONTAINER!r}, so a "
+            "replicaof written there would not survive a restart")
+        return 1
     return 0 if served else 1
+
+
+def _copy_empty_soak_config(harness: Harness, name: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="falkordb-soak-config-") as host_dir:
+        empty = Path(host_dir) / "soak-replica.conf"
+        empty.write_text("")
+        harness.check(["docker", "cp", str(empty), f"{name}:{SOAK_CONFIG_IN_CONTAINER}"])
+
+
+def _config_file(harness: Harness, name: str) -> str:
+    return parse_info_fields(harness.check(redis_cli(name, "INFO", "server"))).get("config_file", "")
+
+
+def create_network(args: argparse.Namespace, harness: Harness) -> int:
+    name = require_private_name(args.name)
+    harness.check(["docker", "network", "create", *args.ownership.docker_label_args(), name])
+    log(f"created network {name} for task {args.ownership.owner_task}")
+    return 0
+
+
+def remove_network(args: argparse.Namespace, harness: Harness) -> int:
+    name = require_private_name(args.name)
+    result = harness.run(["docker", "network", "rm", name])
+    log(f"docker network rm {name}: exit {result.returncode} {(result.stdout + result.stderr).strip()}")
+    return result.returncode
 
 
 def _host_port(port_reply: str) -> int:
@@ -377,7 +458,8 @@ def _copy_restore_set(host_dir: Path, config: ServerAofConfig, dest: Path) -> tu
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run private FalkorDB containers for the 6.2.1-redis soak.")
+    parser = argparse.ArgumentParser(description="Run private FalkorDB containers and networks for the FalkorDB "
+                                                 "soaks (tasks 12459 and 14521).")
     parser.set_defaults(poll_secs=DEFAULT_POLL_SECS)
     commands = parser.add_subparsers(dest="command", required=True)
     polling = argparse.ArgumentParser(add_help=False)
@@ -385,14 +467,19 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     polling.add_argument("--deadline-secs", type=float, required=True,
                          help="a boot still not answering PONG after this long is STALLED")
     polling.add_argument("--out", type=Path, required=True, help="JSON record to write")
+    owned = argparse.ArgumentParser(add_help=False)
+    owned.add_argument("--owner-task", type=int, required=True, help="task id that owns what is created")
+    owned.add_argument("--expires-at", required=True, help="ISO-8601 time with a UTC offset after which "
+                                                           "what is created may be removed")
 
-    start_cmd = commands.add_parser("start", parents=[polling], help="create and start a private container")
+    start_cmd = commands.add_parser("start", parents=[polling, owned], help="create and start a private container")
     start_cmd.add_argument("--name", required=True)
     start_cmd.add_argument("--image", required=True)
     start_cmd.add_argument("--data", type=Path, help="host dir whose contents are copied into the data dir")
     start_cmd.add_argument("--redis-args", required=True)
     start_cmd.add_argument("--falkordb-args", required=True)
     start_cmd.add_argument("--memory", default=DEFAULT_MEMORY)
+    start_cmd.add_argument("--network", help="private network to join; makes the container a replica-pair member")
     start_cmd.set_defaults(handler=start)
 
     soak_cmd = commands.add_parser("restart-soak", parents=[polling], help="restart a private container N times")
@@ -410,6 +497,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     remove_cmd = commands.add_parser("remove", help="force-remove a private container")
     remove_cmd.add_argument("--name", required=True)
     remove_cmd.set_defaults(handler=remove)
+
+    network_cmd = commands.add_parser("create-network", parents=[owned], help="create a private network")
+    network_cmd.add_argument("--name", required=True)
+    network_cmd.set_defaults(handler=create_network)
+
+    remove_network_cmd = commands.add_parser("remove-network", help="remove a private network")
+    remove_network_cmd.add_argument("--name", required=True)
+    remove_network_cmd.set_defaults(handler=remove_network)
     return parser.parse_args(argv)
 
 
@@ -423,8 +518,10 @@ def main(
     args = parse_args(argv)
     harness = Harness(run, clock, sleep, args.poll_secs)
     try:
+        if getattr(args, "expires_at", None) is not None:
+            args.ownership = Ownership.parse(args.owner_task, args.expires_at)
         return args.handler(args, harness)
-    except (NotAPrivateContainer, HarnessFailed) as exc:
+    except (NotAPrivateContainer, HarnessFailed, InvalidOwnership) as exc:
         log(f"FAILED: {exc}")
         return 2
     except (ValueError, LookupError, TypeError) as exc:
