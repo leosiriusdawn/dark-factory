@@ -20,7 +20,13 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from _manifest_stamping_envelope import sole_sidecar_report
-from shared.capability_manifest import DeliveredCheckMeta, load_capability_manifest
+from shared.capability_manifest import (
+    MECHANICAL_CHECK_KINDS,
+    DeliveredCheckMeta,
+    checks_digest,
+    load_capability_manifest,
+    metadata_check_entry,
+)
 
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -1284,6 +1290,8 @@ async def test_stamper_all_refused_label_calls_no_update_task(tmp_path):
     )
 
     interceptor.update_task.assert_not_called()
+    # No write at all, so no delivered_checks_stamp either (task 5489).
+    assert not [c for c in interceptor.mock_calls if 'delivered_checks_stamp' in str(c)]
     assert report['stamped'] == ['alpha']
     joined = ' '.join(report['errors'])
     assert 'only_grep' in joined
@@ -2089,3 +2097,133 @@ async def test_clean_stamp_logs_no_warning(tmp_path, caplog):
         r for r in caplog.records
         if r.name == 'fused_memory.server.manifest_stamping' and r.levelno == logging.WARNING
     ] == []
+
+
+# ---------------------------------------------------------------------------
+# delivered_checks_stamp (task 5489): the manifest re-sync's base record,
+# written in the SAME update_task call as delivered_checks, and only when
+# main resolves (fused_memory/server/manifest_resync.py owns the rule).
+# ---------------------------------------------------------------------------
+
+
+def _write_payload(task_interceptor):
+    return json.loads(task_interceptor.update_task.call_args.kwargs['metadata'])
+
+
+def _main_sha(root):
+    return subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', 'main'],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _sidecar_mechanical(sidecar_path, label):
+    """The label's raw mechanical entries, built with the one copy rule."""
+    doc = load_capability_manifest(sidecar_path)
+    (block,) = [task for task in doc.tasks if task.label == label]
+    return [
+        metadata_check_entry(cap.name, cap.delivered_check)
+        for cap in block.capabilities
+        if cap.delivered_check is not None and cap.delivered_check.kind in MECHANICAL_CHECK_KINDS
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stamper_writes_the_stamp_with_delivered_checks(tmp_path):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    _report, interceptor, sidecar_path = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('stamp', 'alpha', [
+            ('clean_grep', _POL_FUTURE, 'present', [_POL_SEED_REL]),
+        ]),
+        prd_stem='stamp', label='alpha', files=[_POL_SEED_REL],
+    )
+
+    interceptor.update_task.assert_called_once()
+    payload = _write_payload(interceptor)
+    raw = _sidecar_mechanical(sidecar_path, 'alpha')
+    assert payload['delivered_checks'] == raw
+    assert payload['delivered_checks_stamp'] == {
+        'sidecar': 'plans/stamp-prd.capability-manifest.yaml',
+        'label': 'alpha',
+        'sidecar_digest': checks_digest(raw),
+        'copied_digest': checks_digest(raw),
+        'main_at_stamp': _main_sha(root),
+    }
+
+
+@pytest.mark.asyncio
+async def test_stamp_digests_the_original_grep_and_the_written_substitute_apart(tmp_path):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    _report, interceptor, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('substamp', 'alpha', [_POL_STRAND_CHECK]),
+        prd_stem='substamp', label='alpha', files=[_POL_STRAND_REL],
+    )
+
+    stamp = _write_payload(interceptor)['delivered_checks_stamp']
+    assert stamp['sidecar_digest'] == checks_digest([_STRAND_REPLACED])
+    assert stamp['copied_digest'] == checks_digest([_STRAND_SUBSTITUTE])
+    assert stamp['sidecar_digest'] != stamp['copied_digest']
+
+
+@pytest.mark.asyncio
+async def test_stamp_copied_digest_covers_only_the_copied_sibling(tmp_path):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    _report, interceptor, sidecar_path = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('refstamp', 'alpha', [
+            ('vacuous_grep', _POL_LANDED, 'present', [_POL_SEED_REL]),
+            ('clean_grep', _POL_FUTURE, 'present', [_POL_SEED_REL]),
+        ]),
+        prd_stem='refstamp', label='alpha', files=[_POL_SEED_REL],
+    )
+
+    payload = _write_payload(interceptor)
+    raw = _sidecar_mechanical(sidecar_path, 'alpha')
+    [clean] = [entry for entry in raw if entry['name'] == 'clean_grep']
+    assert payload['delivered_checks'] == [clean]
+    assert payload['delivered_checks_stamp']['copied_digest'] == checks_digest([clean])
+    assert payload['delivered_checks_stamp']['sidecar_digest'] == checks_digest(raw)
+
+
+@pytest.mark.asyncio
+async def test_manual_only_label_in_a_git_repo_writes_no_stamp(tmp_path):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    plans_dir = root / 'plans'
+    plans_dir.mkdir()
+    (plans_dir / 'manual-prd.capability-manifest.yaml').write_text(
+        _mechanical_sidecar_yaml('manual', [], manual_labels=['alpha']), encoding='utf-8',
+    )
+    interceptor = AsyncMock()
+    interceptor.update_task = AsyncMock(return_value={'success': True})
+
+    report = await stamp_capability_manifests(
+        project_root=str(root),
+        ids=['401'],
+        tasks_data=[{
+            'id': '401',
+            'metadata': {'prd_path': 'plans/manual-prd.md', 'prd_task_label': 'alpha'},
+        }],
+        task_interceptor=interceptor,
+    )
+
+    assert sole_sidecar_report(report)['stamped'] == ['alpha']
+    interceptor.update_task.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_main_writes_delivered_checks_without_a_stamp(tmp_path):
+    root = tmp_path / 'proj'  # deliberately NOT a git repo, so main cannot resolve
+    _report, interceptor, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('nomain', 'alpha', [
+            ('clean_grep', _POL_FUTURE, 'present', [_POL_SEED_REL]),
+        ]),
+        prd_stem='nomain', label='alpha', files=[_POL_SEED_REL],
+    )
+
+    interceptor.update_task.assert_called_once()
+    payload = _write_payload(interceptor)
+    assert set(payload) == {'delivered_checks'}
+    assert [c['name'] for c in payload['delivered_checks']] == ['clean_grep']
