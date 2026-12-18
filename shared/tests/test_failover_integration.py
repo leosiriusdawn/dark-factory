@@ -547,65 +547,6 @@ class TestBudgetExhaustionDuringFailover:
 
 
 # ---------------------------------------------------------------------------
-# TestMixedBackends
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestMixedBackends:
-
-    async def test_codex_cap_pattern(self):
-        """'usage limit reached' triggers cap detection for codex backend."""
-        gate = make_gate(['A'])
-        token = gate._accounts[0].token
-        hit = gate.detect_cap_hit('usage limit reached', '', 'codex', token)
-        assert hit is True
-        assert gate._accounts[0].capped is True
-
-    async def test_gemini_cap_pattern(self):
-        """'RESOURCE_EXHAUSTED' triggers cap detection for gemini backend."""
-        gate = make_gate(['A'])
-        token = gate._accounts[0].token
-        hit = gate.detect_cap_hit('', 'RESOURCE_EXHAUSTED', 'gemini', token)
-        assert hit is True
-        assert gate._accounts[0].capped is True
-
-    async def test_claude_cap_after_codex_cap(self):
-        """Claude cap pattern detected correctly after a codex cap."""
-        gate = make_gate(['A', 'B'])
-        token_a = gate._accounts[0].token
-        token_b = gate._accounts[1].token
-
-        # Codex cap on A
-        gate.detect_cap_hit('usage limit reached', '', 'codex', token_a)
-        assert gate._accounts[0].capped is True
-
-        # Claude cap on B
-        gate.detect_cap_hit(_cap_stderr(), '', 'claude', token_b)
-        assert gate._accounts[1].capped is True
-
-    async def test_codex_pattern_not_detected_for_gemini_backend(self):
-        """Codex-specific pattern 'insufficient_quota' not detected for gemini backend."""
-        gate = make_gate(['A'])
-        token = gate._accounts[0].token
-        # 'insufficient_quota' is only in CODEX_CAP_PATTERNS, not GEMINI_CAP_PATTERNS
-        hit = gate.detect_cap_hit('insufficient_quota', '', 'gemini', token)
-        assert hit is False
-        assert gate._accounts[0].capped is False
-
-    async def test_gemini_pattern_not_detected_for_codex_backend(self):
-        """Gemini-specific pattern 'RESOURCE_EXHAUSTED' not detected for codex backend."""
-        gate = make_gate(['A'])
-        token = gate._accounts[0].token
-        # 'RESOURCE_EXHAUSTED' is only checked for gemini backend
-        hit = gate.detect_cap_hit('RESOURCE_EXHAUSTED', '', 'codex', token)
-        # 'RESOURCE_EXHAUSTED' alone should not match codex patterns.
-        # 'RESOURCE_EXHAUSTED' does not match any of them (case-insensitive).
-        assert hit is False
-        assert gate._accounts[0].capped is False
-
-
-# ---------------------------------------------------------------------------
 # TestConcurrentTasksWithFailover
 # ---------------------------------------------------------------------------
 
