@@ -36,15 +36,16 @@ from shared.account_reserve import (
     WorkClassSource,
     WorkKind,
 )
-from shared.account_state import AccountLease, AccountPhase, AccountState, PoolFrozen
+from shared.account_state import AccountPhase, AccountState, PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
-from shared.invocation_outcome import OK, AuthFailed, CapHit
+from shared.invocation_outcome import OK
 from shared.testing import drive_to, make_gate_mock, observe_alone
 from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
-from shared.usage_gate import InvokeSlot, UsageGate
+from shared.usage_gate import AccountVerdict, Decision, InvokeSlot, SlotAlreadySettled, UsageGate
 from shared.wait_ledger import TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
@@ -157,14 +158,6 @@ def make_reopening_gate(
     )
     stub_probe(gate, lambda acct: acct.name == reopens)
     return gate
-
-
-def lease_only(gate: UsageGate, name: str) -> AccountLease:
-    lease = gate.try_lease(
-        exclude=[other for other in ACCOUNTS if other != name], work_class=ESSENTIAL
-    )
-    assert lease is not None and lease.name == name, f'{name} is not open: {lease!r}'
-    return lease
 
 
 def cap(gate: UsageGate, name: str, *, resets_at: datetime | None = None) -> None:
@@ -336,8 +329,7 @@ class TestProbingReserve:
     async def test_only_an_admitted_caller_claims_the_probe_slot(self, tmp_path: Path) -> None:
         gate = make_reserve_gate(tmp_path, clock=FakeClock())
         cap_all_but(gate, RESERVE)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        reopen(gate, RESERVE)
 
         assert gate.try_lease(work_class=LOW) is None
         assert gate.probe_in_flight_account_names == ()
@@ -882,8 +874,7 @@ class TestReserveWaitRouting:
         self, tmp_path: Path
     ) -> None:
         gate, _ = refused_state(tmp_path)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        reopen(gate, RESERVE)
 
         with pytest.raises(PoolFrozen) as raised:
             await asyncio.wait_for(gate.before_invoke(work_class=LOW, park=False), timeout=1)
@@ -912,7 +903,7 @@ class TestReserveWaitRouting:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path)
-        cap(gate, RESERVE, scope=SCOPE, resets_at=datetime.now(UTC) + timedelta(hours=1))
+        cap_scope(gate, RESERVE, timedelta(hours=1))
 
         with pytest.raises(PoolFrozen) as raised:
             await asyncio.wait_for(
@@ -1005,8 +996,7 @@ class TestReserveWaitWakes:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path, probe_slot_hold_secs=3600)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        reopen(gate, RESERVE)
         waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
         await let_run()
 
@@ -1106,15 +1096,14 @@ class TestTransitionsWakeTheWait:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        reopen(gate, RESERVE)
 
         waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
         await let_run()
         lease = await asyncio.wait_for(gate.before_invoke(work_class=HIGH), timeout=1)
         assert lease is not None and lease.name == RESERVE
         await let_run()
-        InvokeSlot(gate, lease).confirm()
+        InvokeSlot(gate, lease).observe(ok_result())
         await let_run()
 
         assert not waiter.done()
@@ -1130,7 +1119,7 @@ class TestTransitionsWakeTheWait:
         store = make_mock_cost_store()
         gate = make_reopening_gate(tmp_path, 'max-d', cost_store=store)
         cap_all_but(gate, 'max-d', RESERVE)
-        cap(gate, 'max-d', scope=SCOPE, resets_at=datetime.now(UTC) + timedelta(hours=1))
+        cap_scope(gate, 'max-d', timedelta(hours=1))
         cap(gate, 'max-d')
 
         waiter = asyncio.create_task(gate.before_invoke(SCOPE, work_class=LOW))
@@ -1179,7 +1168,7 @@ class TestTransitionsWakeTheWait:
 
         lease = await asyncio.wait_for(high, timeout=3)
         assert lease is not None and lease.name == RESERVE
-        InvokeSlot(gate, lease).confirm()
+        InvokeSlot(gate, lease).observe(ok_result())
         await eventually(lambda: gate.reserve_waiters == 1)
 
         assert not low.done()
@@ -1192,6 +1181,11 @@ class TestTransitionsWakeTheWait:
 
 
 CAP_BANNER = "You've hit your usage limit for Claude Pro. Your plan resets in 3 hours."
+def succeeded(cost_usd: float) -> AgentResult:
+    """A successful attempt costing *cost_usd*."""
+    return AgentResult(success=True, output='done', cost_usd=cost_usd)
+
+
 HIGH_SERVED: dict[str, object] = {
     'kind': 'task',
     'role': 'implementer',
@@ -1210,7 +1204,7 @@ class TestReserveServed:
         async with gate.invoke_slot(work_class=HIGH) as slot:
             assert slot.account_name == RESERVE
             assert slot.work_class is HIGH
-            slot.confirm(1.25)
+            slot.observe(succeeded(1.25))
 
         assert await events(store, 'reserve_served') == [
             (RESERVE, {**HIGH_SERVED, 'cost_usd': 1.25})
@@ -1220,7 +1214,7 @@ class TestReserveServed:
         gate, store = refused_state(tmp_path)
 
         async with gate.invoke_slot(work_class=ESSENTIAL) as slot:
-            slot.confirm(0.75)
+            slot.observe(succeeded(0.75))
 
         [(_, served)] = await events(store, 'reserve_served')
         assert served['kind'] == 'essential'
@@ -1233,7 +1227,7 @@ class TestReserveServed:
 
         async with gate.invoke_slot(work_class=LOW) as slot:
             assert slot.account_name == RESERVE
-            slot.confirm(0.5)
+            slot.observe(succeeded(0.5))
 
         assert await events(store, 'reserve_served') == []
 
@@ -1243,19 +1237,20 @@ class TestReserveServed:
 
         async with gate.invoke_slot(work_class=LOW) as slot:
             assert slot.account_name == 'max-d'
-            slot.confirm(0.5)
+            slot.observe(succeeded(0.5))
 
         assert await events(store, 'reserve_served') == []
 
-    async def test_one_verdict_one_row_and_a_report_has_no_cost(self, tmp_path: Path) -> None:
+    async def test_one_observe_per_slot_writes_one_row(self, tmp_path: Path) -> None:
         gate, store = refused_state(tmp_path)
 
         async with gate.invoke_slot(work_class=HIGH) as slot:
-            slot.report(OK())
-            slot.confirm(2.0)
+            slot.observe(succeeded(2.0))
+            with pytest.raises(SlotAlreadySettled):
+                slot.observe(succeeded(3.0))
 
         assert await events(store, 'reserve_served') == [
-            (RESERVE, {**HIGH_SERVED, 'cost_usd': None})
+            (RESERVE, {**HIGH_SERVED, 'cost_usd': 2.0})
         ]
 
     async def test_a_slot_left_without_a_verdict_is_not_recorded(self, tmp_path: Path) -> None:
@@ -1266,14 +1261,15 @@ class TestReserveServed:
 
         assert await events(store, 'reserve_served') == []
 
-    async def test_a_detected_cap_is_recorded_without_a_cost(self, tmp_path: Path) -> None:
+    async def test_a_cap_is_recorded_with_its_cost(self, tmp_path: Path) -> None:
         gate, store = refused_state(tmp_path)
 
         async with gate.invoke_slot(work_class=HIGH) as slot:
-            assert slot.detect_cap_hit('', CAP_BANNER) is True
+            decision = slot.observe(AgentResult(success=False, output=CAP_BANNER, cost_usd=0.4))
 
+        assert decision.verdict is AccountVerdict.CAPPED
         assert await events(store, 'reserve_served') == [
-            (RESERVE, {**HIGH_SERVED, 'cost_usd': None})
+            (RESERVE, {**HIGH_SERVED, 'cost_usd': 0.4})
         ]
 
     async def test_the_keyword_reaches_selection(self, tmp_path: Path) -> None:
@@ -1290,7 +1286,7 @@ def double_slot() -> MagicMock:
     slot = MagicMock()
     slot.account_name = 'double'
     slot.token = None
-    slot.detect_cap_hit = MagicMock(return_value=False)
+    slot.observe = MagicMock(return_value=Decision(OK(), AccountVerdict.SERVED, 'double', None))
     return slot
 
 
