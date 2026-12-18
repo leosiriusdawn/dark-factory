@@ -21,6 +21,7 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.architect_phase_verdict import ExitReport
@@ -79,7 +80,7 @@ def _make_workflow(
     monkeypatch.setattr(wf, '_build_agent_env', MagicMock(return_value=None))
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(side_effect=[True, False]),
+        verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
     return wf
