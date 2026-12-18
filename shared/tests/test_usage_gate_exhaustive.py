@@ -1,14 +1,20 @@
 """Exhaustive unit tests for UsageGate, through its public seam.
 
-Covers: cap and near-cap detection (patterns, the confirm-keyword guard,
-which account a detection lands on, the pause it starts, the resume loop it
-starts, its cost rows), the clock's reopen of expired caps, before_invoke
-(selection, the probe claim, the session budget, blocking, failover rows),
-confirm_account_ok and release_probe_slot, shutdown, construction fallbacks,
-the auth re-probe's demote on a cap banner, leases and their staleness, and
-the public properties. State is set with shared.testing.drive_to /
-claim_probe and read with account_snapshot; a probe the gate starts runs a
-fake CLI pinned through CLAUDE_BINARY.
+Covers: caps and near-caps observed on a slot (which account one lands on,
+the pause it starts, the resume loop it starts, its cost rows), the clock's
+reopen of expired caps, before_invoke (selection, the probe claim, the
+session budget, blocking, failover rows), confirm_account_ok and
+release_probe_slot, shutdown, construction fallbacks, the auth re-probe's
+demote on a cap banner, leases and their staleness, and the public
+properties. State is set with shared.testing.drive_to / claim_probe /
+observe_alone, a late verdict on a capped account arrives on a held_lease
+taken before the cap, and state is read with account_snapshot; a probe the
+gate starts runs a fake CLI pinned through CLAUDE_BINARY.
+
+Which texts are caps or near-caps (the prefixes, the confirm-keyword guard,
+the backends) is the classifier's, pinned in
+shared/tests/test_invocation_outcome.py; the verdict each outcome amounts to
+is pinned in shared/tests/test_slot_observe.py.
 
 Reset-time parsing and cap-message extraction are deliberately NOT here: task
 4357 retired usage_gate.py's `_parse_resets_at` / `_extract_cap_message` forks,
@@ -693,10 +699,12 @@ class TestReopenExpiredCaps:
 
     def test_clears_near_cap_on_uncap(self):
         # near_cap AND capped: when reset time passes, uncap should also clear near_cap.
+        # The near-cap lands on the capped account from a lease held since before the cap.
         gate = make_gate(['a'])
+        held = held_lease(gate, 'a')
         reset = reset_ahead(timedelta(hours=1))
         drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset)
-        gate.detect_cap_hit('', "You're close to your usage limit", oauth_token=token_for('a'))
+        InvokeSlot(gate, held).observe(failed_attempt("You're close to your usage limit"))
         assert account(gate, 'a').near_cap is True
         assert gate.reopen_expired_caps(now=reset) is True
         snap = account(gate, 'a')
@@ -706,8 +714,9 @@ class TestReopenExpiredCaps:
     def test_does_not_clear_near_cap_when_still_capped(self):
         # Regression guard: near_cap must NOT be touched when account stays capped.
         gate = make_gate(['a'])
+        held = held_lease(gate, 'a')
         drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=2)))
-        gate.detect_cap_hit('', "You're close to your usage limit", oauth_token=token_for('a'))
+        InvokeSlot(gate, held).observe(failed_attempt("You're close to your usage limit"))
         assert gate.reopen_expired_caps() is False
         snap = account(gate, 'a')
         assert snap.phase is AccountPhase.CAPPED
@@ -900,30 +909,22 @@ class TestConfirmAccountOk:
 
     # --- near_cap clearing ---
 
-    def test_clears_near_cap_with_probe_in_flight(self):
-        gate = make_gate(['a'])
-        lease = claim_probe(gate, 'a')
-        gate.detect_cap_hit('', self._NEAR, oauth_token=lease.token)
-        assert account(gate, 'a').near_cap is True
-        gate.confirm_account_ok(lease.token)
-        assert account(gate, 'a').near_cap is False
-
     def test_clears_near_cap_without_probe_in_flight(self):
         # Happy-path bug guard: near_cap clears when billing resets and the probe never ran.
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt(self._NEAR))
         gate.confirm_account_ok(token_for('a'))
         assert account(gate, 'a').near_cap is False
 
     def test_does_not_clear_near_cap_with_none_token(self):
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt(self._NEAR))
         gate.confirm_account_ok(None)
         assert account(gate, 'a').near_cap is True
 
     def test_does_not_clear_near_cap_with_unknown_token(self):
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt(self._NEAR))
         gate.confirm_account_ok('completely-unknown-token')
         assert account(gate, 'a').near_cap is True
 
@@ -938,7 +939,7 @@ class TestConfirmAccountOk:
         """
         gate = make_gate(['a'])
         # Step 1: trigger a NEAR_CAP warning — near_cap should become True
-        gate.detect_cap_hit('', self._NEAR)
+        observe_alone(gate, 'a', failed_attempt(self._NEAR))
         assert account(gate, 'a').near_cap is True
 
         # Step 2: a successful invocation clears near_cap
@@ -946,7 +947,7 @@ class TestConfirmAccountOk:
         assert account(gate, 'a').near_cap is False
 
         # Step 3: the same NEAR_CAP warning fires again — near_cap must be re-set to True
-        gate.detect_cap_hit('', self._NEAR)
+        observe_alone(gate, 'a', failed_attempt(self._NEAR))
         assert account(gate, 'a').near_cap is True
 
     def test_confirm_account_ok_on_capped_account_behavior(self):
@@ -955,10 +956,12 @@ class TestConfirmAccountOk:
         Regression guard: a successful invocation proves the account is healthy, so
         near_cap must be cleared unconditionally on any token-matched account — the
         method does not guard against the capped state, and capped remains unchanged.
+        The near-cap lands on the capped account from a lease held since before the cap.
         """
         gate = make_gate(['a'])
+        held = held_lease(gate, 'a')
         drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+        InvokeSlot(gate, held).observe(failed_attempt(self._NEAR))
         assert account(gate, 'a').near_cap is True
         gate.confirm_account_ok(token_for('a'))
         snap = account(gate, 'a')
@@ -1000,7 +1003,7 @@ class TestProperties:
     def test_paused_reason_names_the_cap_that_paused_the_gate(self):
         gate = make_gate(['a'])
         assert gate.paused_reason == ''
-        gate.detect_cap_hit('', "You've hit your usage limit for Claude Pro", oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt("You've hit your usage limit for Claude Pro"))
         assert 'usage limit for Claude Pro' in gate.paused_reason
 
     # --- cumulative_cost ---
@@ -1104,7 +1107,7 @@ class TestShutdownExhaustive:
         store = _BlockingCostStore()
         watch = TaskWatch()
         gate = make_gate(['a'], cost_store=store)
-        gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
+        drive_to(gate, 'a', AccountPhase.CAPPED)
         await store.started.wait()
         assert watch.live()
 
@@ -1121,9 +1124,7 @@ class TestShutdownExhaustive:
         fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
-        gate.detect_cap_hit(
-            '', "You've hit your usage limit · resets in 0m", oauth_token=token_for('a'),
-        )
+        observe_alone(gate, 'a', failed_attempt(cap_banner(timedelta(0))))
         await store.wait_for('resumed')
         (run,) = fake.runs()
         assert run.config_dir is not None
@@ -1142,9 +1143,7 @@ class TestShutdownExhaustive:
         install_probe_cli(tmp_path, monkeypatch, [SERVED])
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
-        gate.detect_cap_hit(
-            '', "You've hit your usage limit · resets in 0m", oauth_token=token_for('a'),
-        )
+        observe_alone(gate, 'a', failed_attempt(cap_banner(timedelta(0))))
         await store.wait_for('resumed')  # the loop's served probe ended it
         await gate.shutdown()
 
@@ -1162,12 +1161,10 @@ class TestShutdownExhaustive:
         await gate.shutdown()
         watch = TaskWatch()
 
-        hit = gate.detect_cap_hit(
-            '', "You've hit your usage limit · resets in 1h", oauth_token=token_for('a'),
-        )
+        decision = observe_alone(gate, 'a', failed_attempt(cap_banner(timedelta(hours=1))))
         await asyncio.sleep(0)  # one real yield: a started loop would record its first wait
 
-        assert hit is True
+        assert decision.verdict is AccountVerdict.CAPPED
         assert account(gate, 'a').phase is AccountPhase.CAPPED
         # Gate refused to start a new resume loop after shutdown. With no cost
         # store, a task it started could only be that loop.
@@ -1330,14 +1327,14 @@ class TestPropertySetters:
 
 
 class TestCapWithoutRunningLoop:
-    """A cap detected outside an event loop starts no loop, writes no row, and does not crash."""
+    """A cap observed outside an event loop starts no loop, writes no row, and does not crash."""
 
     def test_no_event_loop_does_not_crash(self, caplog):
         store = RecordingCostStore()
         gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            hit = gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
-        assert hit is True
+            decision = observe_alone(gate, 'a', failed_attempt("You've hit your usage limit"))
+        assert decision.verdict is AccountVerdict.CAPPED
         assert gate.capped_account_names == ('a',)
         assert store.rows == []
         assert any('No running event loop' in r.message for r in caplog.records)
@@ -1355,7 +1352,7 @@ class TestCostStoreWriteErrors:
         store = RecordingCostStore(fail_with=RuntimeError('db error'))
         gate = make_gate(['a'], cost_store=store)
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
+            observe_alone(gate, 'a', failed_attempt("You've hit your usage limit"))
             await gate.flush_events()
         assert store.attempts == 1
         assert gate.capped_account_names == ('a',)
@@ -1448,12 +1445,14 @@ class TestReleaseProbeSlot:
         assert gate.try_lease() is None
 
     def test_does_not_touch_near_cap_flag(self):
+        """A near-cap observed on the claim's slot: observe's own release_probe_slot
+        hands the claim back and leaves the near-cap flag set."""
         gate = make_gate(['a'])
         lease = claim_probe(gate, 'a')
-        gate.detect_cap_hit('', self._NEAR, oauth_token=lease.token)
 
-        gate.release_probe_slot(lease.token)
+        decision = InvokeSlot(gate, lease).observe(failed_attempt(self._NEAR))
 
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
         snap = account(gate, 'a')
         assert snap.phase is AccountPhase.AVAILABLE  # claim released
         assert snap.near_cap is True  # untouched
@@ -1470,7 +1469,7 @@ class TestReleaseProbeSlot:
         """
         gate = make_gate(['a'])
         lease = claim_probe(gate, 'a')
-        gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=lease.token)
+        InvokeSlot(gate, lease).observe(failed_attempt("You've hit your usage limit"))
         assert gate.capped_account_names == ('a',)
         assert gate.is_paused is True
 
