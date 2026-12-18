@@ -1,6 +1,7 @@
 """Tests for ν's Claude-format-endpoint candidate bundles (task 2479).
 
-Non-incumbent (MiniMax M3.1 Flash, GLM-5.4, GLM-5.3-Flash, DeepSeek V4.1 Flash) +
+Non-incumbent (MiniMax M3.1 Flash, GLM-5.4, GLM-5.3-Flash, DeepSeek V4.1 Flash,
+MiMo V2.6 Pro, MiMo V2.6 Flash) +
 native-cloud incumbent (Opus/Sonnet) bundles, each a (harness, model) ``EvalConfig``
 dispatched via Claude Code against a provider's official Anthropic-format
 endpoint (PRD C5: per-role ``ANTHROPIC_BASE_URL``/``ANTHROPIC_AUTH_TOKEN``).
@@ -95,7 +96,9 @@ class TestClaudeEndpointCandidatesRoster:
         assert non_incumbents
         assert all(c.role == 'implementer' for c in non_incumbents)
 
-    def test_includes_the_four_non_incumbent_models(self):
+    def test_includes_the_minimax_glm_and_deepseek_models(self):
+        """The exact roster, MiMo included, is pinned by
+        ``TestEndpointSlatePin::test_roster_is_exactly_the_incumbents_plus_the_pinned_slate``."""
         from orchestrator.evals.configs import (
             DEEPSEEK_MODEL,
             GLM_FLASH_MODEL,
