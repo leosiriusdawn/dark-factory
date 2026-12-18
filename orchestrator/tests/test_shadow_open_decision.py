@@ -356,13 +356,13 @@ _MIMO_BASE_URL = 'https://token-plan-sgp.xiaomimimo.com/anthropic'
 class TestCandidateFacts:
     def test_a_blank_endpoint_token_is_no_credentials(self, monkeypatch):
         monkeypatch.setenv('ZAI_API_KEY', '')
-        config = get_config_by_name('glm-5.3-endpoint')
+        config = get_config_by_name('glm-5.4-endpoint')
         assert config is not None
         assert candidate_has_credentials(config) is False
 
     def test_a_populated_endpoint_token_is_credentials(self, monkeypatch):
         monkeypatch.setenv('ZAI_API_KEY', 'zai-test-key')
-        config = get_config_by_name('glm-5.3-endpoint')
+        config = get_config_by_name('glm-5.4-endpoint')
         assert config is not None
         assert candidate_has_credentials(config) is True
 
@@ -376,7 +376,7 @@ class TestCandidateFacts:
         assert config is not None
         assert candidate_has_credentials(config) is True
 
-    @pytest.mark.parametrize('name', ['glm-5.3-endpoint', 'glm-5.3-flash-endpoint'])
+    @pytest.mark.parametrize('name', ['glm-5.4-endpoint', 'glm-5.3-flash-endpoint'])
     def test_glm_endpoint_candidates_are_subscription(self, name):
         config = get_config_by_name(name)
         assert config is not None

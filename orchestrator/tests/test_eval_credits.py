@@ -49,8 +49,8 @@ def test_mimo_flash_charges_its_own_token_plan_rate() -> None:
 
 
 def test_glm_inside_peak_hours_charges_the_full_rate() -> None:
-    charge = _charge('glm-5.3', _at(7, 7), _at(7, 8))
-    assert charge.credits == pytest.approx(2.398)
+    charge = _charge('glm-5.4', _at(7, 7), _at(7, 8))
+    assert charge.credits == pytest.approx(1.582)
     assert charge.coefficient == 1.0
 
 
@@ -59,8 +59,8 @@ def test_glm_inside_peak_hours_charges_the_full_rate() -> None:
     pytest.param((_at(12, 7), _at(12, 8)), id='saturday-peak-clock'),
 ])
 def test_glm_wholly_off_peak_charges_half(window) -> None:
-    charge = _charge('glm-5.3', *window)
-    assert charge.credits == pytest.approx(1.199)
+    charge = _charge('glm-5.4', *window)
+    assert charge.credits == pytest.approx(0.791)
     assert charge.coefficient == 0.5
 
 
@@ -69,8 +69,8 @@ def test_glm_wholly_off_peak_charges_half(window) -> None:
     pytest.param((_at(6, 20), _at(8, 1)), id='sunday-evening-to-tuesday'),
 ])
 def test_glm_touching_peak_hours_charges_the_full_rate(window) -> None:
-    charge = _charge('glm-5.3', *window)
-    assert charge.credits == pytest.approx(2.398)
+    charge = _charge('glm-5.4', *window)
+    assert charge.credits == pytest.approx(1.582)
     assert charge.coefficient == 1.0
 
 
@@ -80,7 +80,7 @@ def test_glm_flash_at_peak_charges_its_list_rate() -> None:
     assert charge.coefficient == 1.0
 
 
-@pytest.mark.parametrize('model', ['sonnet', 'kimi-latest'])
+@pytest.mark.parametrize('model', ['sonnet', 'kimi-latest', 'glm-5.3'])
 def test_an_unrated_model_has_no_credit_tariff(model) -> None:
     with pytest.raises(NoCreditTariff, match=model) as raised:
         _charge(model, _at(7, 7), _at(7, 8))
@@ -101,7 +101,7 @@ def test_every_subscription_price_row_has_a_credit_tariff_and_no_other() -> None
         if price.cost_basis is CostBasis.SUBSCRIPTION
     }
     assert subscription == set(CREDIT_TARIFFS)
-    assert set(CREDIT_TARIFFS) == {'glm-5.3', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash'}
+    assert set(CREDIT_TARIFFS) == {'glm-5.4', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash'}
 
 
 def test_the_running_campaigns_tariffs_are_unchanged() -> None:

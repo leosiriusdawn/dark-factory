@@ -1,6 +1,6 @@
 """Tests for ν's Claude-format-endpoint candidate bundles (task 2479).
 
-Non-incumbent (MiniMax M3.1 Flash, GLM-5.3, GLM-5.3-Flash, DeepSeek V4.1 Flash, Kimi) +
+Non-incumbent (MiniMax M3.1 Flash, GLM-5.4, GLM-5.3-Flash, DeepSeek V4.1 Flash, Kimi) +
 native-cloud incumbent (Opus/Sonnet) bundles, each a (harness, model) ``EvalConfig``
 dispatched via Claude Code against a provider's official Anthropic-format
 endpoint (PRD C5: per-role ``ANTHROPIC_BASE_URL``/``ANTHROPIC_AUTH_TOKEN``).
@@ -22,12 +22,12 @@ from __future__ import annotations
 import pytest
 
 # The endpoint slate as LITERALS, pinned by task 5384, extended by task 7991,
-# moved to the 2026-11-01 frontier by task 8086 and refreshed by task 11726,
-# deliberately not read from the ``*_MODEL`` constants: a pin that reads what
+# moved to the 2026-11-01 frontier by task 8086, refreshed by task 11726
+# and moved to the 2026-12-17 frontier by task 14532, deliberately not read from the ``*_MODEL`` constants: a pin that reads what
 # it protects guards nothing (INV-10).
 _SLATE_MODELS_BY_NAME = {
     'minimax-m3.1-flash-endpoint': 'MiniMax-M3.1-Flash',
-    'glm-5.3-endpoint': 'glm-5.3',
+    'glm-5.4-endpoint': 'glm-5.4',
     'glm-5.3-flash-endpoint': 'glm-5.3-flash',
     'deepseek-v4.1-flash-endpoint': 'deepseek-flash',
     'kimi-endpoint': 'kimi-latest',
@@ -38,7 +38,7 @@ _SLATE_MODELS_BY_NAME = {
 # list prices, USD per 1M tokens. None: the provider published no such rate.
 _SLATE_LIST_PRICES = [
     ('MiniMax-M3.1-Flash', 0.15, 0.60, None, None),
-    ('glm-5.3', 1.40, 4.40, 0.26, 1.40),
+    ('glm-5.4', 1.40, 4.40, 0.26, 1.40),
     ('glm-5.3-flash', 0.15, 0.50, 0.03, 0.15),
     ('deepseek-flash', 0.30, 1.20, 0.006, 0.30),
     ('kimi-latest', 0.60, 2.50, None, None),
@@ -371,7 +371,7 @@ class TestGetConfigByNameAndPropagation:
     def test_get_config_by_name_resolves_a_non_incumbent_bundle(self):
         from orchestrator.evals.configs import GLM_MODEL, get_config_by_name
 
-        cfg = get_config_by_name('glm-5.3-endpoint')
+        cfg = get_config_by_name('glm-5.4-endpoint')
         assert cfg is not None
         assert cfg.model == GLM_MODEL
 
@@ -387,7 +387,7 @@ class TestGetConfigByNameAndPropagation:
         cfg_path.write_text(f'project_root: {tmp_path}\n')
         base = load_config(cfg_path)
 
-        bundle = get_config_by_name('glm-5.3-endpoint')
+        bundle = get_config_by_name('glm-5.4-endpoint')
         assert bundle is not None
 
         orch_config = build_eval_orch_config(bundle, {}, base)
@@ -401,7 +401,8 @@ class TestCacheAwareCandidatePricing:
     """A candidate's cache reads and writes reach its eval cost_usd.
 
     The usage is the measured endpoint__46074e01 glm-5.3 cell, whose recorded
-    cost_usd of 0.056833 priced only its uncached input and output.
+    cost_usd of 0.056833 priced only its uncached input and output. It is
+    priced here at GLM_MODEL's rates: glm-5.4 lists the same 1.40/0.26/4.40.
     """
 
     @staticmethod
@@ -450,13 +451,13 @@ class TestCacheAwareCandidatePricing:
 
         cfg_path = tmp_path / 'orchestrator.yaml'
         cfg_path.write_text(f'project_root: {tmp_path}\n')
-        bundle = get_config_by_name('glm-5.3-endpoint')
+        bundle = get_config_by_name('glm-5.4-endpoint')
         assert bundle is not None
 
         cfg = build_eval_orch_config(bundle, {}, load_config(cfg_path))
 
-        assert cfg.prices['glm-5.3'].cached_input_per_1m == 0.26
-        assert cfg.prices['glm-5.3'].cache_write_per_1m == 1.40
+        assert cfg.prices['glm-5.4'].cached_input_per_1m == 0.26
+        assert cfg.prices['glm-5.4'].cache_write_per_1m == 1.40
 
 
 class TestCandidatePriceCostBasis:
@@ -490,7 +491,7 @@ class TestCandidatePriceCostBasis:
             assert isinstance(price.cost_basis, CostBasis)
 
     @pytest.mark.parametrize(('model', 'basis', 'imputed'), [
-        ('glm-5.3', 'subscription', True),
+        ('glm-5.4', 'subscription', True),
         ('glm-5.3-flash', 'subscription', True),
         ('MiniMax-M3.1-Flash', 'metered', False),
         ('deepseek-flash', 'metered', False),
@@ -511,7 +512,7 @@ class TestCandidatePriceCostBasis:
 
         from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES
 
-        price = CANDIDATE_ENDPOINT_PRICES['glm-5.3']
+        price = CANDIDATE_ENDPOINT_PRICES['glm-5.4']
         with pytest.raises(dataclasses.FrozenInstanceError):
             price.input_per_1m = 0.0  # type: ignore[misc]
 
@@ -570,7 +571,7 @@ class TestEndpointSlatePin:
 
         by_name = {c.name: c for c in claude_endpoint_candidates()}
         expected_base_url = {
-            'glm-5.3-endpoint': 'https://api.z.ai/api/anthropic',
+            'glm-5.4-endpoint': 'https://api.z.ai/api/anthropic',
             'glm-5.3-flash-endpoint': 'https://api.z.ai/api/anthropic',
             'minimax-m3.1-flash-endpoint': 'https://api.minimax.io/anthropic',
             'deepseek-v4.1-flash-endpoint': 'https://api.deepseek.com/anthropic',
@@ -586,6 +587,24 @@ class TestEndpointSlatePin:
             assert cfg is not None
             assert cfg.model == model
             assert cfg.backend == 'claude'
+
+    def test_the_glm_zcode_arm_carries_the_literal_id(self):
+        from orchestrator.evals.configs import get_config_by_name
+
+        cfg = get_config_by_name('glm-5.4-zcode')
+        assert cfg is not None
+        assert cfg.model == 'glm-5.4'
+        assert cfg.backend == 'zcode'
+        assert cfg.effort == 'high'
+        assert cfg.role == 'implementer'
+        assert cfg.env_overrides['ANTHROPIC_BASE_URL'] == 'https://api.z.ai/api/anthropic'
+
+    def test_retired_glm_names_resolve_to_none(self):
+        """A retired candidate name never resolves to its line's newer model."""
+        from orchestrator.evals.configs import get_config_by_name
+
+        assert get_config_by_name('glm-5.3-endpoint') is None
+        assert get_config_by_name('glm-5.3-zcode') is None
 
     def test_retired_minimax_name_resolves_to_none(self):
         """A retired candidate name never resolves to its line's newer model."""
@@ -630,7 +649,7 @@ class TestEndpointBundlesReachTheVendorDirectly:
         assert bridge_upstream(self._bundle(name).env_overrides) is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('name', ['glm-5.3-endpoint', 'mimo-v2.6-pro-endpoint'])
+    @pytest.mark.parametrize('name', ['glm-5.4-endpoint', 'mimo-v2.6-pro-endpoint'])
     async def test_the_cli_is_spawned_against_the_vendor_url(self, name, tmp_path, monkeypatch):
         from shared.testing_cli_runner import (
             RecordingRunner,
