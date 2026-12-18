@@ -2710,6 +2710,7 @@
     "orchestrator/tests/test_merge_lane_pool_order.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_pool_recording.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_post_merge_verify.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_lane_queue_depth.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_rebased_head.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_red_outcome.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_relane.py": {"patch_targets": [], "private_reads": 0},
