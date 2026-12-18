@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import shared.task_priorities as task_priorities
 import yaml
 from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
@@ -19,8 +20,10 @@ from shared.project_id import project_id_for_root
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
     DEFAULT_TIER,
+    PRIORITY_RANK,
     PRIORITY_TIERS,
     RELOADABLE_FIELDS,
+    TIER_BASE,
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
@@ -4522,6 +4525,27 @@ class TestMainTipSweepColdIntervalSecs:
     def test_not_in_reloadable_fields(self):
         """Restart-only, the same tier as the rest of the main_tip_sweep family."""
         assert 'main_tip_sweep_cold_interval_secs' not in RELOADABLE_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# task 6642: the priority tier vocabulary has one home, shared.task_priorities
+# ---------------------------------------------------------------------------
+
+
+class TestPriorityVocabularyIsShared:
+    """config's tier rank and default are shared.task_priorities' own, and its
+    per-tier scoring table is keyed by exactly that vocabulary, in tier order."""
+
+    def test_config_priority_rank_is_the_shared_mapping(self):
+        assert PRIORITY_RANK is task_priorities.PRIORITY_RANK
+        assert task_priorities.DEFAULT_TIER == DEFAULT_TIER
+
+    def test_tier_base_covers_the_shared_tiers_in_tier_order(self):
+        assert list(TIER_BASE) == list(task_priorities.PRIORITY_TIERS)
+
+    def test_tier_base_is_read_only(self):
+        with pytest.raises(TypeError):
+            cast(Any, TIER_BASE)['critical'] = 0
 
 
 # ---------------------------------------------------------------------------
