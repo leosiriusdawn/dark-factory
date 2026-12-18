@@ -92,6 +92,9 @@ class SweepRunView:
     of the links its own window examined.
 
     *apply_actions* are the heal rows the apply run itself executed, in any state.
+
+    *revisited* are the earlier sweep heals that ended withheld, stale or failed
+    whose link this run re-read whatever its window admitted (task 9602).
     """
 
     plan: LedgerRun
@@ -103,11 +106,13 @@ class SweepRunView:
     ledger_path: Path
     carried: tuple[CandidateRecord, ...] = ()
     apply_actions: tuple[ActionRow, ...] = ()
+    revisited: tuple[ActionRow, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'records', tuple(self.records))
         object.__setattr__(self, 'carried', tuple(self.carried))
         object.__setattr__(self, 'apply_actions', tuple(self.apply_actions))
+        object.__setattr__(self, 'revisited', tuple(self.revisited))
         if (self.apply is None) == (self.withheld is None):
             raise ValueError('a sweep run has an apply run exactly when no write was withheld')
         if self.apply is None:
@@ -194,6 +199,7 @@ def run_headline(view: SweepRunView) -> dict[str, Any]:
             'withheld': None if view.withheld is None else view.withheld.value,
         },
         'withheld_heals': view.withheld_heals(),
+        'revisited': _revisited(view),
     }
 
 
@@ -227,6 +233,19 @@ def _document(view: SweepRunView) -> dict[str, Any]:
 
 
 _ACTION_KEYS = ('project', 'action', 'state')
+_REVISIT_KEYS = ('project', 'state')
+
+
+def _revisited(view: SweepRunView) -> dict[str, Any]:
+    """The heals whose link the run revisited, by project and state."""
+    cells = Counter((row.planned.project_id, row.state.value) for row in view.revisited)
+    return {
+        'count': len(view.revisited),
+        'rows': [
+            {**dict(zip(_REVISIT_KEYS, cell, strict=True)), 'count': cells[cell]}
+            for cell in sorted(cells)
+        ],
+    }
 
 
 def _actions_taken(view: SweepRunView) -> dict[str, Any] | None:
@@ -303,6 +322,7 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
         ]),
         f'- records: ledger `{view.ledger_path}`, plan run `{view.plan.run_id}`'
         + ('' if view.apply is None else f', apply run `{view.apply.run_id}`'),
+        *_revisited_lines(document['revisited']),
         *([] if not view.carried else [
             f'- carried: {len(view.carried)} heal(s) staged by earlier plan runs that this '
             'run applied, withheld or superseded; the tables count them too',
@@ -316,6 +336,17 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
         *_project_tables(document['counts']['cross_tab']),
     ]
     return '\n'.join(lines)
+
+
+def _revisited_lines(revisited: Mapping[str, Any]) -> list[str]:
+    if not revisited['count']:
+        return []
+    named = ', '.join(
+        f'{row["project"]} {row["state"]} {row["count"]}' for row in revisited['rows']
+    )
+    return [
+        f'- revisited: {revisited["count"]} heal(s) whose link this run re-examined: {named}',
+    ]
 
 
 def _calibration_line(calibration: CalibrationStatus) -> str:
