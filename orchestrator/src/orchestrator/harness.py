@@ -218,6 +218,7 @@ from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedM
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
 from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
+from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
@@ -247,6 +248,7 @@ from orchestrator.merge_lane.screen import MergeScreen
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
+    IntakeHold,
     LaneTimingBudgets,
     MergeOutcome,
     MergeRoute,
@@ -2299,8 +2301,11 @@ class Harness:
         )
         self._merge_worker: SpeculativeMergeWorker | None = None
         self._merge_worker_task: asyncio.Task | None = None
-        # Built at startup step 1c0a; the rejoin-wait pass reads it.
+        # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
+        # merge_request and the stranded reaper take merge holds through the intake.
         self._recovered_merge_holds: RecoveredMergeHolds | None = None
+        self._recovered_merge_owner: RecoveredMergeOwner | None = None
+        self._merge_hold_intake: MergeHoldIntake | None = None
         self._rejoin_wait: RejoinWaitPass | None = None
         # Remote verify host health for the PROCESS lifetime (task 6670, PRD
         # plans/remote-task-leg-verify-prd.md §5.6): one quarantine set, shared
@@ -13934,6 +13939,7 @@ class Harness:
             task_status_lookup=self._build_task_status_lookup(),
             task_claimant_lookup=self._build_task_claimant_lookup(),
             merge_inflight_registry=self._merge_inflight_registry,
+            merge_hold=self.prepare_merge_hold,
             store_identity=StoreIdentity(  # type: ignore[possibly-unbound]
                 kind='project',
                 queue_dir=self._escalation_queue.queue_dir,
@@ -14413,6 +14419,7 @@ class Harness:
         left (plans/one-merge-request-per-task-prd.md D19): the stamp, not a
         request, owns that hold until the task is dispatched.
         """
+        holds, owner = self._build_unawaited_merge_owners()
         report = await recover_pending_merges(
             self._merge_store,
             self._merge_queue,
@@ -14427,23 +14434,7 @@ class Harness:
             landed_lookup=MergeProvenance.lookup,
         )
         requests = report.get('requests', [])
-        holds = RecoveredMergeHolds(
-            self.scheduler, lock_depth=self.config.lock_depth, event_store=self.event_store,
-        )
-        self._recovered_merge_holds = holds
-        RecoveredMergeOwner(
-            tasks=self.scheduler,
-            escalations=self._escalation_queue,
-            reconcile_landing=self._reconcile_landing,
-            merge_halt=self._merge_worker,
-            in_flight=self._merge_inflight_registry,
-            event_store=self.event_store,
-            holds=holds,
-            stopping=lambda: self.draining,
-            branch_tip=lambda request: self.git_ops.resolve_branch_sha(
-                f'{self.config.git.branch_prefix}{request.task_id}',
-            ),
-        ).adopt(requests, schedule=self._schedule_coro_threadsafe)
+        owner.adopt(requests, schedule=self._schedule_coro_threadsafe)
         await holds.restore(requests)
         stamped, unread = await SchedulerChronicFlakeTaskClient(
             self.scheduler, self.config.project_root,
@@ -14460,6 +14451,51 @@ class Harness:
             report.get('journal_corrupt', False),
         )
         return report
+
+    def _build_unawaited_merge_owners(self) -> tuple[RecoveredMergeHolds, RecoveredMergeOwner]:
+        """Build, once per start, the holds, owner and intake of merges no workflow awaits.
+
+        Step 1c0a builds them before it recovers the journal, so a recovery
+        failure still leaves ``merge_request`` an intake (task 10214). The
+        recovered requests and every submission that takes a hold share them.
+        """
+        holds = RecoveredMergeHolds(
+            self.scheduler, lock_depth=self.config.lock_depth, event_store=self.event_store,
+        )
+        owner = RecoveredMergeOwner(
+            tasks=self.scheduler,
+            escalations=self._escalation_queue,
+            reconcile_landing=self._reconcile_landing,
+            merge_halt=self._merge_worker,
+            in_flight=self._merge_inflight_registry,
+            event_store=self.event_store,
+            holds=holds,
+            stopping=lambda: self.draining,
+            branch_tip=lambda request: self.git_ops.resolve_branch_sha(
+                f'{self.config.git.branch_prefix}{request.task_id}',
+            ),
+        )
+        self._recovered_merge_holds = holds
+        self._recovered_merge_owner = owner
+        self._merge_hold_intake = MergeHoldIntake(
+            tasks=self.scheduler,
+            branch_files=self.git_ops,
+            holds=holds,
+            owner=owner,
+            schedule=self._schedule_coro_threadsafe,
+        )
+        return holds, owner
+
+    async def prepare_merge_hold(self, task_id: str, branch: QueuedBranch) -> IntakeHold | None:
+        """The file hold a merge of *branch* for task *task_id* takes at intake, if any (task 10214).
+
+        ``merge_hold_intake.py::MergeHoldIntake.prepare``; None until step
+        1c0a has built the intake.
+        """
+        if self._merge_hold_intake is None:
+            logger.debug('No merge hold intake before step 1c0a: task %s takes no hold', task_id)
+            return None
+        return await self._merge_hold_intake.prepare(task_id, branch)
 
     async def _reap_orphaned_merge_worktrees(self, recovered_requests) -> None:
         """Reap aged orphaned ``_merge-*`` worktrees at startup (task 2060, I6).

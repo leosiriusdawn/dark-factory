@@ -1,0 +1,170 @@
+"""At a merge request's intake, takes the free files of a task no workflow holds (task 10214).
+
+A merge submitted through the ``merge_request`` MCP tool or by the stranded
+verified-green reaper has no workflow holding its task's files, so another task
+could take them while the merge waits. :meth:`MergeHoldIntake.prepare` does the
+slow part before the lane's coalesce gate: it reads the task and the branch's
+changed files and derives the lock keys. The lane then calls the returned
+:class:`PreparedMergeHold`'s ``take`` synchronously, right before it journals
+the request (``merge_lane/intake.py::enqueue_merge_request``), so the
+journalled request records the keys it took and a restart restores them.
+
+The take goes through
+``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds.take_for_merge``:
+the free keys are held by a sealed hand-carry attempt, and a key another task
+holds or parks is named in the receipt, never waited for.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Coroutine, Iterable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol
+
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
+from shared.task_submit import looks_like_task_id
+
+from orchestrator.merge_lane import HeldElsewhere, MergeHold, MergeRequest, QueuedBranch
+
+if TYPE_CHECKING:
+    from orchestrator.lock_table import UncontestedAcquisition
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    'BranchFiles',
+    'IntakeHolds',
+    'IntakeTasks',
+    'MergeHoldIntake',
+    'PreparedMergeHold',
+    'RequestOwner',
+]
+
+
+class IntakeTasks(Protocol):
+    """What the intake needs of the task store; the Scheduler is one."""
+
+    async def read_task(self, task_id: str, /) -> TaskRead: ...
+    def held_lock_keys(self, tid: str, /) -> frozenset[str]: ...
+    async def flush_state_snapshot(self) -> None: ...
+
+
+class BranchFiles(Protocol):
+    """The files a branch changed; ``git_ops.py::GitOps`` is one."""
+
+    async def get_branch_changed_files(self, ref: str, /) -> tuple[list[str], Exception | None]: ...
+
+
+class IntakeHolds(Protocol):
+    """The holds of tasks no workflow runs; ``recovered_merge_holds.py::RecoveredMergeHolds`` is one."""
+
+    def keys_for(self, task_id: str, files: list[str], /) -> list[str]: ...
+    def no_workflow_holds(self, task_id: str, /) -> bool: ...
+    def take_for_merge(self, request: MergeRequest, keys: list[str], /) -> UncontestedAcquisition: ...
+    def release(self, task_id: str, request_id: str, /) -> None: ...
+
+
+class ScheduleCoro(Protocol):
+    """Runs a coroutine in the background; ``Harness._schedule_coro_threadsafe`` is one."""
+
+    def __call__(self, coro: Coroutine[Any, Any, Any], *, label: str) -> None: ...
+
+
+class RequestOwner(Protocol):
+    """Owns the outcome of a request no workflow awaits; ``recovered_merge_owner.py::RecoveredMergeOwner`` is one."""
+
+    def adopt(self, requests: Iterable[MergeRequest], *, schedule: ScheduleCoro) -> None: ...
+
+
+def _declared_files(task: Mapping[str, Any]) -> list[str]:
+    """*task*'s ``metadata.files``: its string entries, empty when it declares none."""
+    metadata = task.get('metadata') or {}
+    files = metadata.get('files') if isinstance(metadata, Mapping) else None
+    return [f for f in files if isinstance(f, str)] if isinstance(files, list) else []
+
+
+@dataclass(frozen=True)
+class PreparedMergeHold:
+    """The hold of one submission, its keys derived: taken once, at the request's enqueue."""
+
+    task_id: str
+    keys: tuple[str, ...]
+    tasks: IntakeTasks
+    holds: IntakeHolds
+    schedule: ScheduleCoro
+
+    def take(self, req: MergeRequest) -> MergeHold | None:
+        """Take the free keys for *req*; None when a workflow came to hold the task meanwhile."""
+        tid = self.task_id
+        if not self.holds.no_workflow_holds(tid):
+            logger.info(
+                'Task %s is held by a workflow since its merge request %s was prepared: '
+                'no file hold taken', tid, req.request_id,
+            )
+            return None
+        acquisition = self.holds.take_for_merge(req, list(self.keys))
+        self.schedule(self._flush(), label=f'merge-hold-snapshot-{tid}')
+        return MergeHold(
+            held=tuple(sorted(self.tasks.held_lock_keys(tid))),
+            held_by_others=tuple(
+                HeldElsewhere(key=blocker.module, holder=blocker.owner, kind=blocker.kind.value)
+                for blocker in acquisition.contested
+            ),
+        )
+
+    def abandon(self, req: MergeRequest) -> None:
+        """Give back what :meth:`take` took for *req*, whose put failed."""
+        self.holds.release(self.task_id, req.request_id)
+
+    async def _flush(self) -> None:
+        try:
+            await self.tasks.flush_state_snapshot()
+        except Exception:
+            logger.warning(
+                'Flushing the scheduler snapshot after task %s took its merge hold raised',
+                self.task_id, exc_info=True,
+            )
+
+
+@dataclass(frozen=True)
+class MergeHoldIntake:
+    """Prepares the file hold of each merge submitted for a task no workflow holds."""
+
+    tasks: IntakeTasks
+    branch_files: BranchFiles
+    holds: IntakeHolds
+    owner: RequestOwner
+    schedule: ScheduleCoro
+
+    async def prepare(self, task_id: str, branch: QueuedBranch) -> PreparedMergeHold | None:
+        """The hold *branch*'s merge would take for task *task_id*; None when it takes none."""
+        if not looks_like_task_id(task_id):
+            logger.debug('Merge of %s: %r is not a task id, no file hold', branch.full_name, task_id)
+            return None
+        tid = task_id
+        read = await self.tasks.read_task(tid)
+        if isinstance(read, TaskAbsent):
+            logger.info('Merge of %s: task %s does not exist, no file hold', branch.full_name, tid)
+            return None
+        if isinstance(read, TaskFound):
+            declared = _declared_files(read.task)
+        else:
+            logger.warning(
+                'Merge of %s: task %s could not be read (%s); holding its changed files only',
+                branch.full_name, tid, read.reason,
+            )
+            declared = []
+        if not self.holds.no_workflow_holds(tid):
+            return None
+        changed, error = await self.branch_files.get_branch_changed_files(branch.full_name)
+        if error is not None:
+            logger.warning(
+                'Merge of %s: its changed files could not be read (%r); holding task %s\'s '
+                'declared files only', branch.full_name, error, tid,
+            )
+            changed = []
+        keys = self.holds.keys_for(tid, list(dict.fromkeys([*declared, *changed])))
+        if not keys:
+            return None
+        return PreparedMergeHold(tid, tuple(keys), self.tasks, self.holds, self.schedule)
