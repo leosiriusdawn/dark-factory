@@ -1477,9 +1477,10 @@ class TestFulltextCreateStatement:
             ([('Entity', 'EDGE', 'name', 'FULLTEXT')], ()),
             ([ENTITY_NAME_FT], ["don't"]),
             ([ENTITY_NAME_FT], ['two words']),
+            ([ENTITY_NAME_FT], 'the'),
         ],
         ids=['no-specs', 'two-labels', 'range-spec', 'unknown-entity-type',
-             'quoted-stopword', 'spaced-stopword'],
+             'quoted-stopword', 'spaced-stopword', 'bare-string'],
     )
     def test_a_statement_it_cannot_build_exactly_raises(self, specs, stopwords):
         with pytest.raises(ValueError):
@@ -1490,11 +1491,22 @@ def _trap_missing() -> set:
     return expected_index_set() - TRAP_PRESENT
 
 
-def _missing_sets() -> list[set]:
-    """Virgin, trap, and every single fulltext spec missing on an otherwise full graph."""
+def _missing_sets() -> list:
+    """Virgin, trap, and every single fulltext spec missing on an otherwise full graph.
+
+    Each case's id names it (``virgin``, ``trap``, ``<label>.<field>``), so a
+    failure says which label or property broke.
+    """
     expected = expected_index_set()
-    one_fulltext_missing = [{spec} for spec in sorted(expected) if spec[3] == 'FULLTEXT']
-    return [expected, _trap_missing(), *one_fulltext_missing]
+    one_fulltext_missing = [
+        pytest.param({spec}, id=f'{spec[0]}.{spec[2]}')
+        for spec in sorted(expected) if spec[3] == 'FULLTEXT'
+    ]
+    return [
+        pytest.param(expected, id='virgin'),
+        pytest.param(_trap_missing(), id='trap'),
+        *one_fulltext_missing,
+    ]
 
 
 class TestPlanIndexStatements:
@@ -1550,13 +1562,13 @@ class TestPlanIndexStatements:
         for _statement, specs in plan_index_statements(missing):
             assert set(specs) <= missing
 
-    @pytest.mark.parametrize('missing', _missing_sets(), ids=lambda m: f'{len(m)}-missing')
+    @pytest.mark.parametrize('missing', _missing_sets())
     def test_the_create_node_index_procedure_is_never_planned(self, missing):
         """FalkorDB 6.x refuses it (FalkorDB#2540); the DDL runs on every version."""
         for statement, _covered in plan_index_statements(missing):
             assert 'createNodeIndex' not in statement
 
-    @pytest.mark.parametrize('missing', _missing_sets(), ids=lambda m: f'{len(m)}-missing')
+    @pytest.mark.parametrize('missing', _missing_sets())
     def test_every_planned_statement_parses_back_to_exactly_what_it_covers(self, missing):
         for statement, covered in plan_index_statements(missing):
             assert sorted(parse_index_statement(statement)) == sorted(covered)

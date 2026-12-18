@@ -475,7 +475,15 @@ def index_records_from_rows(header, rows) -> list[dict]:
 #: "why the two sides differ in strictness".
 _REPRESENTABLE_INDEX_TYPES = frozenset({'RANGE', 'FULLTEXT'})
 
-_VALID_ENTITY_TYPES = frozenset({'NODE', 'RELATIONSHIP'})
+#: How each entity type is written in a CREATE INDEX statement: its variable and
+#: pattern.  Its keys are the single home of the valid entity types, read by the
+#: record reader (:data:`_VALID_ENTITY_TYPES`) and the statement builders alike.
+_INDEX_TARGETS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    'NODE': ('n', '(n:{label})'),
+    'RELATIONSHIP': ('e', '()-[e:{label}]-()'),
+})
+
+_VALID_ENTITY_TYPES = frozenset(_INDEX_TARGETS)
 
 
 class IndexRecordShapeError(ValueError):
@@ -941,20 +949,13 @@ class IndexProvisionResult:
         return bool(self.created or self.failed)
 
 
-#: How each entity type is written in a CREATE INDEX statement: its variable and pattern.
-_INDEX_TARGETS: Mapping[str, tuple[str, str]] = MappingProxyType({
-    'NODE': ('n', '(n:{label})'),
-    'RELATIONSHIP': ('e', '()-[e:{label}]-()'),
-})
-
-
 def _index_target(spec: IndexSpec, builder: str) -> tuple[str, str]:
     """``(variable, pattern)`` for *spec*'s label, for the statement *builder* is writing."""
     label, entity_type, _field, _index_type = spec
     if entity_type not in _INDEX_TARGETS:
         raise ValueError(
             f'{builder}() got entity_type {entity_type!r} for {spec!r}, '
-            f'expected one of {sorted(_INDEX_TARGETS)}. Refusing to guess the '
+            f'expected one of {sorted(_VALID_ENTITY_TYPES)}. Refusing to guess the '
             'statement shape: a wrong guess creates an index on the wrong thing, '
             'which the diff then reports as permanently missing.'
         )
@@ -1017,14 +1018,21 @@ def fulltext_create_statement(specs: Sequence[IndexSpec], *, stopwords: Sequence
 
     Raises:
         ValueError: *specs* is empty, spans more than one label, holds a
-            non-FULLTEXT spec or an unknown entity type, or a stopword is not a
-            single word.
+            non-FULLTEXT spec or an unknown entity type, *stopwords* is a bare
+            string, or a stopword is not a single word.
     """
     targets = {(label, entity_type, index_type) for label, entity_type, _field, index_type in specs}
     if len(targets) != 1 or next(iter(targets))[2] != 'FULLTEXT':
         raise ValueError(
             'fulltext_create_statement() needs FULLTEXT specs of exactly one '
             f'label, got {list(specs)!r}'
+        )
+    # A str is a Sequence[str] of its characters: 'the' would pass the word
+    # check one letter at a time and write OPTIONS {stopwords: ['t', 'h', 'e']}.
+    if isinstance(stopwords, str):
+        raise ValueError(
+            f'fulltext_create_statement() got stopwords {stopwords!r}, a bare '
+            'string; pass a sequence of words, e.g. [word] or ().'
         )
     not_words = [word for word in stopwords if not _STOPWORD_RE.fullmatch(word)]
     if not_words:
