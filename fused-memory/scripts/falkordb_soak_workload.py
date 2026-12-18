@@ -140,12 +140,32 @@ class OpKind(StrEnum):
 
 
 @dataclass(frozen=True)
+class ProductionCaller:
+    """Where fused-memory production code makes an op's call: a repo-relative path and a dotted symbol."""
+
+    path: str
+    symbol: str
+
+
+MEMORY_READS = 'fused-memory/src/fused_memory/services/memory_reads.py'
+GRAPHITI_CLIENT = 'fused-memory/src/fused_memory/backends/graphiti_client.py'
+
+
+@dataclass(frozen=True)
 class Op:
-    """One workload operation; ``call(i)`` runs it on the i-th sample item (items cycle)."""
+    """One workload operation; ``call(i)`` runs it on the i-th sample item (items cycle).
+
+    ``production_caller`` is None for an op no fused-memory production code makes.
+    """
 
     name: str
     kind: OpKind
     call: Callable[[int], Awaitable[object]]
+    production_caller: ProductionCaller | None = None
+
+    @property
+    def production(self) -> bool:
+        return self.production_caller is not None
 
 
 @dataclass(frozen=True)
@@ -357,23 +377,30 @@ def build_ops(backend: GraphitiBackend, graphiti: Graphiti, sample: Sample, roun
         return Op(f'edge_bfs_d{depth}', OpKind.TRAVERSAL,
                   lambda i: edge_bfs_search(driver, [edge(i).source_uuid], depth, active_edge_filter(), groups))
 
+    # entity_by_uuid and edges_by_node have no fused-memory production caller; search_centered and the BFS
+    # depths are non-production by the re-soak PRD's Background.
     return (
         Op('search_edges', OpKind.READ,
-           lambda i: backend.search(edge(i).fact, group_ids=groups, num_results=SEARCH_RESULTS)),
+           lambda i: backend.search(edge(i).fact, group_ids=groups, num_results=SEARCH_RESULTS),
+           ProductionCaller(MEMORY_READS, 'MemoryReads._search_graphiti')),
         Op('search_nodes', OpKind.READ,
-           lambda i: backend.search_nodes(entity(i).name, group_ids=groups, max_nodes=SEARCH_RESULTS)),
+           lambda i: backend.search_nodes(entity(i).name, group_ids=groups, max_nodes=SEARCH_RESULTS),
+           ProductionCaller(MEMORY_READS, 'MemoryReads.get_entity')),
         Op('search_centered', OpKind.TRAVERSAL,
            lambda i: backend.search(edge(i).fact, group_ids=groups, num_results=SEARCH_RESULTS,
                                     center_node_uuid=edge(i).source_uuid)),
-        Op('retrieve_episodes', OpKind.READ, lambda i: backend.retrieve_episodes(groups, last_n=EPISODE_WINDOW)),
+        Op('retrieve_episodes', OpKind.READ, lambda i: backend.retrieve_episodes(groups, last_n=EPISODE_WINDOW),
+           ProductionCaller(MEMORY_READS, 'MemoryReads.get_episodes')),
         Op('entity_by_uuid', OpKind.READ, lambda i: EntityNode.get_by_uuid(driver, entity(i).uuid)),
         Op('valid_edges_for_node', OpKind.TRAVERSAL,
-           lambda i: backend.get_valid_edges_for_node(edge(i).source_uuid, group_id=graph)),
+           lambda i: backend.get_valid_edges_for_node(edge(i).source_uuid, group_id=graph),
+           ProductionCaller(MEMORY_READS, 'MemoryReads.valid_edges_for_node')),
         Op('connected_entities', OpKind.TRAVERSAL,
-           lambda i: backend.get_connected_entity_uuids(edge(i).source_uuid, group_id=graph)),
+           lambda i: backend.get_connected_entity_uuids(edge(i).source_uuid, group_id=graph),
+           ProductionCaller(GRAPHITI_CLIENT, 'GraphitiBackend.delete_entity')),
         Op('edges_by_node', OpKind.TRAVERSAL, lambda i: EntityEdge.get_by_node_uuid(driver, edge(i).source_uuid)),
         *(bfs(depth) for depth in BFS_DEPTHS),
-        Op('episode_write', OpKind.WRITE, episode_write),
+        Op('episode_write', OpKind.WRITE, episode_write, ProductionCaller(GRAPHITI_CLIENT, 'GraphitiBackend.add_episode')),
     )
 
 
@@ -406,7 +433,9 @@ async def run_sequential(ops: Sequence[Op], shape: WorkloadShape, recorder: Cyph
             raise CypherNotCaptured(f'op {op.name!r} ran its warm-up call cleanly but no Cypher was recorded: '
                                     'RecordingGraph no longer sees the queries the client issues')
         timed = await run_op_iterations(op, shape.iterations(op), clock, start=1)
-        record[op.name] = {'kind': str(op.kind), 'warm_up_errors': warm_up.errors, **_summary_record(timed, op.name)}
+        record[op.name] = {'kind': str(op.kind), 'production': op.production,
+                           'production_caller': asdict(op.production_caller) if op.production_caller else None,
+                           'warm_up_errors': warm_up.errors, **_summary_record(timed, op.name)}
     return record
 
 
