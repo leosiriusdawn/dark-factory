@@ -108,6 +108,11 @@ class ActionState(StrEnum):
 
 
 PENDING_STATES = frozenset({ActionState.PLANNED, ActionState.SKIPPED_CAP})
+#: The terminal states of a heal that left its link unwritten for a reason a later
+#: examination can change: a sweep re-reads such a heal's link (task 9602).
+REVISIT_STATES = frozenset({
+    ActionState.WITHHELD_UNCALIBRATED, ActionState.SKIPPED_STALE, ActionState.FAILED,
+})
 #: The states of a heal that applied: an undo marks a heal undone only after it applied,
 #: and keeps the run that applied it and the after-state that run read.
 APPLIED_STATES = frozenset({ActionState.APPLIED, ActionState.UNDONE})
@@ -129,6 +134,7 @@ _DECISIONS: Mapping[str, HealAction | Report] = MappingProxyType({
     **{report.value: report for report in Report},
 })
 _PENDING_VALUES = tuple(sorted(state.value for state in PENDING_STATES))
+_REVISIT_VALUES = tuple(sorted(state.value for state in REVISIT_STATES))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -846,6 +852,22 @@ class LinkHealLedger:
             f'WHERE runs.source = ? AND state IN (?, ?) AND {_HEALS_ONLY}{scope} '
             'ORDER BY actions.id',
             (source.value, *_PENDING_VALUES, *scope_params),
+        )
+
+    def sweep_revisits(self, projects: Collection[str]) -> list[ActionRow]:
+        """The heals sweep runs staged in *projects* that ended withheld, stale or
+        failed (:data:`REVISIT_STATES`), oldest first: the links a sweep re-reads
+        whatever its window admits."""
+        wanted = tuple(projects)
+        if not wanted:
+            return []
+        return self._action_rows(
+            f'SELECT {_ACTION_COLUMNS} FROM actions '
+            'JOIN runs AS staged_by ON staged_by.run_id = actions.run_id '
+            f"WHERE staged_by.source = ? AND state IN ({', '.join('?' for _ in REVISIT_STATES)}) "
+            f"AND {_HEALS_ONLY} AND project_id IN ({', '.join('?' for _ in wanted)}) "
+            'ORDER BY actions.id',
+            (RunSource.SWEEP.value, *_REVISIT_VALUES, *wanted),
         )
 
     def executed_actions(self, executed_run_id: str) -> list[ActionRow]:

@@ -51,7 +51,7 @@ import json
 import logging
 import shlex
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -909,10 +909,13 @@ async def run_adjudicator_plan(
     presence_projects: Sequence[str] = (),
     max_adjudications: int | None = None,
     dry_run: bool = False,
+    revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> RunReport:
     """A non-writing run of *source* planning heals from the link adjudicator's verdicts.
 
-    Only the links whose child *created_in* admits are read, when it is given.
+    Only the links whose child *created_in* admits are read, when it is given,
+    plus the children *revisit* names per project, which are read whatever
+    *created_in* admits (see :func:`read_links`).
     A parent is looked for in *presence_projects* as well as *projects*.
     The adjudicator is asked only about the links the verdict rows decide and
     that this adjudicator (model and prompt version) has not judged at their
@@ -936,6 +939,7 @@ async def run_adjudicator_plan(
     """
     reads = await read_links(
         store, census, projects, created_in, presence_projects=presence_projects,
+        revisit=revisit,
     )
     adjudicated = await _adjudicate(
         _candidates(reads), ledger, adjudicate, max_asked=max_adjudications,
