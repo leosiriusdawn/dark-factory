@@ -11,7 +11,9 @@ exactly as the code under test does not. Property tests are seeded
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import json
 import math
 import random
 import re
@@ -20,6 +22,7 @@ from itertools import pairwise
 
 import pytest
 
+from dashboard.data.datum import DatumContractError, DatumInvariant
 from dashboard.data.rate_series import (
     DEFAULT_FIXED_ORIGIN,
     HOLE_PRECEDENCE,
@@ -31,12 +34,15 @@ from dashboard.data.rate_series import (
     FixedStep,
     HourlyCount,
     RateMark,
+    RateSeriesContractError,
+    RateSeriesInvariant,
     RatioSpec,
     TickLabel,
     WeightedInstant,
     align_ceil,
     align_floor,
     build_rate_series,
+    validate_rate_series,
 )
 
 # The PRD §5 C1 item 1 example instant, and an hour-aligned sibling for the
@@ -1337,3 +1343,251 @@ class TestRatioErrors:
     def test_a_primary_set_mixing_ratio_and_rate_keys_is_refused(self):
         with pytest.raises(ValueError, match='primary_keys'):
             _escalations(primary_keys=['esc_per_done', 'filings'])
+
+
+# --- Section 4: the wire and its validator (C1 items 6, 7 and 10) ------------
+
+
+WIRE_KEYS = {
+    '': {'schema_version', 'span', 'unit', 'signed', 'ticks', 'smooth', 'bins', 'headline', 'marks',
+         'diagnostics'},
+    'span': {'start', 'end', 'kind', 'requested_hours', 'truncated', 'truncated_at'},
+    'tick': {'at', 'label'},
+    'smooth': {'step_minutes', 'trailing_minutes', 'instants', 'series'},
+    'smooth.series': {'key', 'values', 'holes'},
+    'hole': {'start', 'end', 'reason'},
+    'bins': {'width_minutes', 'width_months', 'edges', 'series'},
+    'edge': {'start', 'end', 'covered_seconds', 'covered_fraction', 'partial', 'insufficient_exposure'},
+    'bins.series': {'key', 'values', 'counts', 'projected_values', 'holes'},
+    'headline': {'primary_keys', 'now', 'mean', 'total', 'trailing_minutes', 'now_basis', 'now_as_of',
+                 'mean_span_seconds', 'coverage_state', 'by_key'},
+    'by_key': {'now', 'mean', 'total', 'coverage_start', 'coverage_through', 'state'},
+    'mark': {'key', 'kind', 'label', 'at'},
+    'diagnostics': {'future_excluded', 'non_finite_excluded', 'reopens'},
+}
+
+WIRE_MARKS = (
+    RateMark('cutover', 'regime', 'journal cutover', T0),
+    RateMark('deploy', 'deploy', 'old deploy', datetime(2026, 11, 1, tzinfo=UTC)),
+    RateMark('alpha', 'deploy', 'same instant', T0),
+)
+
+
+def _wire_example(**overrides) -> dict:
+    """The C1 item 7 example: 7d, three pin keys covered from T0, two of them primary."""
+    kwargs = {'coverage_start': T0, 'marks': WIRE_MARKS}
+    kwargs.update(overrides)
+    return _pins(**kwargs).to_wire()
+
+
+def _instants_in(wire: dict) -> list[str]:
+    found = [wire['span']['start'], wire['span']['end'], wire['headline']['now_as_of']]
+    found += [tick['at'] for tick in wire['ticks']] + list(wire['smooth']['instants'])
+    found += [mark['at'] for mark in wire['marks']]
+    for edge in wire['bins']['edges']:
+        found += [edge['start'], edge['end']]
+    for line in (*wire['smooth']['series'], *wire['bins']['series']):
+        for hole in line['holes']:
+            found += [hole['start'], hole['end']]
+    for entry in wire['headline']['by_key'].values():
+        found += [entry['coverage_start'], entry['coverage_through']]
+    return found
+
+
+class TestWireShape:
+    def test_key_sets_at_every_level(self):
+        wire = _wire_example()
+        assert set(wire) == WIRE_KEYS['']
+        assert set(wire['span']) == WIRE_KEYS['span']
+        assert all(set(tick) == WIRE_KEYS['tick'] for tick in wire['ticks'])
+        assert set(wire['smooth']) == WIRE_KEYS['smooth']
+        assert all(set(line) == WIRE_KEYS['smooth.series'] for line in wire['smooth']['series'])
+        assert set(wire['bins']) == WIRE_KEYS['bins']
+        assert all(set(edge) == WIRE_KEYS['edge'] for edge in wire['bins']['edges'])
+        assert all(set(line) == WIRE_KEYS['bins.series'] for line in wire['bins']['series'])
+        holes = [hole for line in (*wire['smooth']['series'], *wire['bins']['series']) for hole in line['holes']]
+        assert holes and all(set(hole) == WIRE_KEYS['hole'] for hole in holes)
+        assert set(wire['headline']) == WIRE_KEYS['headline']
+        assert all(set(entry) == WIRE_KEYS['by_key'] for entry in wire['headline']['by_key'].values())
+        assert all(set(mark) == WIRE_KEYS['mark'] for mark in wire['marks'])
+        assert set(wire['diagnostics']) == WIRE_KEYS['diagnostics']
+
+    def test_values_match_the_example(self):
+        wire = _wire_example()
+        assert wire['schema_version'] == 1
+        assert wire['span']['kind'] == 'window'
+        assert wire['span']['requested_hours'] == 168.0
+        assert wire['bins']['width_minutes'] == 360
+        assert wire['bins']['width_months'] is None
+        assert wire['bins']['edges'][0]['covered_fraction'] == 0.6667
+        assert wire['ticks'][0] == {'at': '2026-12-12T00:00:00+00:00', 'label': 'Sat 12'}
+        assert wire['headline']['primary_keys'] == ['operator', 'main_health_fix']
+        assert wire['headline']['coverage_state'] == 'partial_producer'
+        assert wire['headline']['by_key']['operator']['state'] == 'fresh'
+        assert wire['smooth']['series'][0]['holes'][0]['reason'] == 'trailing_warmup'
+        assert wire['diagnostics'] == {'future_excluded': 0, 'non_finite_excluded': 0, 'reopens': 0.0}
+
+    def test_every_instant_is_iso_utc(self):
+        instants = [at for at in _instants_in(_wire_example()) if at is not None]
+        assert instants and all(isinstance(at, str) and at.endswith('+00:00') for at in instants)
+
+    def test_marks_are_sorted_by_instant_then_key_and_kept_out_of_window(self):
+        marks = _wire_example()['marks']
+        assert [mark['key'] for mark in marks] == ['deploy', 'alpha', 'cutover']
+        assert marks[0] == {'key': 'deploy', 'kind': 'deploy', 'label': 'old deploy',
+                            'at': '2026-11-01T00:00:00+00:00'}
+
+    def test_the_wire_is_json(self):
+        json.dumps(_wire_example(), allow_nan=False)
+
+    def test_calendar_bins_carry_months(self):
+        wire = _build(window_key='all', store_epoch=NOW_1347 - timedelta(days=1000)).to_wire()
+        assert wire['bins']['width_minutes'] is None
+        assert wire['bins']['width_months'] == 1
+
+
+def _random_series(rng: random.Random):
+    """A random build along one of the four source paths."""
+    now = _random_now(rng)
+    path = rng.choice(['weighted', 'hourly', 'cumulative', 'ratio'])
+    window = _random_window(rng, now)
+    extra: dict = {}
+    if rng.random() < 0.3:
+        extra['coverage_start'] = now - timedelta(hours=rng.uniform(0, 24 * 40))
+    if rng.random() < 0.2:
+        extra['coverage_through'] = now - timedelta(hours=rng.uniform(0, 30))
+    if path == 'hourly':
+        window = {'window_key': rng.choice(['24h', '7d'])}
+        hours = [align_floor(now, FixedStep(60)) - i * HOUR for i in range(0, 24 * 8 + 8)]
+        buckets = [
+            HourlyCount(hour, rng.choice([None, float(rng.randrange(0, 90))]) if rng.random() < 0.1
+                        else float(rng.randrange(0, 90)), 3600.0)
+            for hour in hours if rng.random() < 0.97
+        ]
+        return _build(sources={'ops': buckets}, source_kind='hourly_counts', unit='ops/hour',
+                      rate_scale_seconds=3600.0, now=now, **window, **extra)
+    if path == 'cumulative':
+        signed = rng.random() < 0.5
+        samples, value, at = [], 0.0, now - timedelta(days=rng.choice([2, 10, 40]))
+        while at <= now:
+            value += rng.choice([-1.0, 0.0, 1.0, 2.0]) if signed or rng.random() < 0.9 else -1.0
+            samples.append(CumulativeSample(at, value))
+            at += timedelta(seconds=rng.choice([600, 600, 600, 3600, 9000]))
+        if 'store_epoch' in window:
+            window['store_epoch'] = min(window['store_epoch'], samples[0].at)
+        return _build(sources={'done': samples}, source_kind='cumulative_samples', unit='tasks/day',
+                      signed=signed, now=now, **window, **extra)
+    reach = timedelta(days=rng.choice([2, 10, 120]))
+    events = {
+        key: [WeightedInstant(now - rng.random() * reach) for _ in range(rng.randrange(0, 80))]
+        for key in ('filings', 'done')
+    }
+    if path == 'ratio':
+        extra['ratios'] = [RatioSpec('per_done', 'filings', 'done')]
+    if rng.random() < 0.2:
+        extra['unavailable_keys'] = {'filings'}
+    return _build(sources=events, unit='filings/day', now=now, **window, **extra)
+
+
+@pytest.mark.parametrize('seed', range(40))
+def test_validator_accepts_every_built_series(seed):
+    rng = random.Random(seed)
+    for _ in range(3):
+        wire = _random_series(rng).to_wire()
+        validate_rate_series(wire)
+        json.dumps(wire, allow_nan=False)
+
+
+def _first_value_index(values, wanted):
+    return next(i for i, value in enumerate(values) if wanted(value))
+
+
+def _mutate_now_basis(wire):
+    wire['headline']['now_basis'] = 'whenever'
+
+
+def _swap_instants(wire):
+    instants = wire['smooth']['instants']
+    instants[3], instants[4] = instants[4], instants[3]
+
+
+def _instant_outside_span(wire):
+    wire['smooth']['instants'][0] = '2026-12-01T00:00:00+00:00'
+
+
+def _unknown_hole_reason(wire):
+    wire['smooth']['series'][0]['holes'][0]['reason'] = 'gremlins'
+
+
+def _negative_value(wire):
+    values = wire['smooth']['series'][1]['values']
+    values[_first_value_index(values, lambda v: v is not None and v > 0)] = -1.0
+
+
+def _broken_conservation(wire):
+    counts = wire['bins']['series'][0]['counts']
+    counts[_first_value_index(counts, lambda c: c is not None)] += 1.0
+
+
+def _too_many_instants(wire):
+    wire['smooth']['instants'] = [wire['smooth']['instants'][0]] * 526
+
+
+def _unexplained_null(wire):
+    wire['smooth']['series'][1]['values'][5] = None
+
+
+def _non_contiguous_edges(wire):
+    edge = wire['bins']['edges'][2]
+    edge['end'] = '2026-12-12T01:00:00+00:00'
+
+
+def _shorter_values(wire):
+    wire['smooth']['series'][0]['values'].pop()
+
+
+def _over_full_edge(wire):
+    wire['bins']['edges'][3]['covered_fraction'] = 1.2
+
+
+def _ghost_primary(wire):
+    wire['headline']['primary_keys'] = ['operator', 'ghost']
+
+
+def _schema_two(wire):
+    wire['schema_version'] = 2
+
+
+def _no_headline(wire):
+    del wire['headline']
+
+
+_MUTATIONS = [
+    pytest.param(_schema_two, RateSeriesInvariant.SCHEMA, id='schema-version-2'),
+    pytest.param(_no_headline, RateSeriesInvariant.SCHEMA, id='missing-headline'),
+    pytest.param(_shorter_values, RateSeriesInvariant.ARRAY_LENGTH, id='values-one-short'),
+    pytest.param(_swap_instants, RateSeriesInvariant.INSTANT_ORDER, id='instants-out-of-order'),
+    pytest.param(_instant_outside_span, RateSeriesInvariant.INSTANT_ORDER, id='instant-outside-span'),
+    pytest.param(_unknown_hole_reason, RateSeriesInvariant.HOLES, id='unknown-hole-reason'),
+    pytest.param(_negative_value, RateSeriesInvariant.SIGN, id='negative-unsigned-value'),
+    pytest.param(_broken_conservation, RateSeriesInvariant.CONSERVATION, id='broken-conservation'),
+    pytest.param(_too_many_instants, RateSeriesInvariant.BOUNDS, id='526-instants'),
+    pytest.param(_unexplained_null, RateSeriesInvariant.NULL_EXPLAINED, id='unexplained-null'),
+    pytest.param(_mutate_now_basis, RateSeriesInvariant.HEADLINE, id='now-basis-whenever'),
+    pytest.param(_ghost_primary, RateSeriesInvariant.HEADLINE, id='primary-key-absent'),
+    pytest.param(_over_full_edge, RateSeriesInvariant.EDGES, id='covered-fraction-1.2'),
+    pytest.param(_non_contiguous_edges, RateSeriesInvariant.EDGES, id='non-contiguous-edges'),
+]
+
+
+@pytest.mark.parametrize(('mutate', 'rule'), _MUTATIONS)
+def test_validator_rejects_each_broken_rule(mutate, rule):
+    wire = copy.deepcopy(_wire_example())
+    validate_rate_series(wire)
+    mutate(wire)
+    with pytest.raises(RateSeriesContractError) as caught:
+        validate_rate_series(wire)
+    assert isinstance(caught.value, DatumContractError)
+    assert caught.value.invariant is DatumInvariant.VALUE_CONTRACT
+    assert caught.value.rule is rule
+    assert str(caught.value).startswith(f'{rule.value}: ')
