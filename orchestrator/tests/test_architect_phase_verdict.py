@@ -12,6 +12,7 @@ from orchestrator.architect_phase_verdict import (
     PlanExitConflict,
     clear_exit_reports,
     discard_reports_written_since,
+    discarded_reports_detail,
     find_plan_exit_conflict,
     is_confirmed,
     newly_confirmed,
@@ -214,3 +215,28 @@ class TestDiscardReportsWrittenSince:
 
     def test_empty_when_nothing_before_and_nothing_on_disk(self, artifacts: TaskArtifacts) -> None:
         assert discard_reports_written_since(artifacts, read_exit_reports(artifacts)) == {}
+
+
+class TestDiscardedReportsDetail:
+    """The block-detail suffix that quotes a timed-out run's discarded reports, so its verdict is not lost (task 5763)."""
+
+    def test_empty_when_nothing_was_discarded(self) -> None:
+        assert discarded_reports_detail({}) == ''
+
+    def test_quotes_each_report_on_a_line_led_by_its_kind(self) -> None:
+        payload = {'reason': 'spec unworkable', 'evidence': 'ev-u'}
+
+        detail = discarded_reports_detail({ExitReport.UNACTIONABLE_TASK: payload})
+
+        assert detail.startswith('\n')
+        line = detail.splitlines()[-1]
+        assert line.startswith('unactionable_task: ')
+        assert '"spec unworkable"' in line
+
+    def test_clips_a_long_payload(self) -> None:
+        detail = discarded_reports_detail({ExitReport.FALSE_PREMISE: {'reason': 'x' * 2000}})
+
+        line = detail.splitlines()[-1]
+        assert line.startswith('false_premise: ')
+        assert len(line) == 500
+        assert line.endswith('…')
