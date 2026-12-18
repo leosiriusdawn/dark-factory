@@ -174,6 +174,41 @@ async def test_scenario_25_scenario_22as_numeric_passes_write_their_own_rows(tmp
     ]
 
 
+# reify's confirm contract, spelled literally (reify scripts/reify_verify/confirm.py
+# module docstring, reify task 12226): the outcome record a confirm exiting 0 or 100
+# leaves in the worktree, and the line an exit-64 refusal prints.
+REIFY_OUTCOME_RECORD = 'target/reify-confirm-failed-outcome.json'
+REIFY_REFUSED_LINE = (
+    'verify.sh: ERROR — confirm refused: unnamed red — the detect run exited 1 and recorded no test ids: '
+    'step 5 (gui_node, scripts/gui-vitest-run.sh) exited 1'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_scenario_25_reifys_named_numeric_clear_owes_debt_and_a_refusal_is_counted(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC)
+    detect = Run(exit=1, printed=('numeric suite: 2 failures',), complete=False, junit=False)
+    record = json.dumps({
+        'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': [NUMERIC_IDS[0]], 'inconclusive': [],
+    })
+
+    await lane.advance(
+        detect, Run(exit=0, complete=False, junit=False, writes={REIFY_OUTCOME_RECORD: record}),
+    )
+
+    assert [row.verdict for row in lane.rows(NUMERIC_IDS[0])] == ['passes_in_isolation']
+    assert lane.rows(UNKNOWN_TEST_ID) == []
+    [item] = lane.due()
+    assert (item.test_id, item.call_site) == (NUMERIC_IDS[0], 'offline_lane')
+
+    await lane.advance(detect, Run(printed=(REIFY_REFUSED_LINE,), exit=64, complete=False, junit=False))
+
+    assert [(row.verdict, detail_of(row)['unconfirmable_reason']) for row in lane.rows(UNKNOWN_TEST_ID)] == [
+        ('unconfirmable', 'confirm_refused'),
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(lane_test_timeout(drives=2))
 async def test_scenario_25_the_lanes_rows_leave_the_merge_gates_report_counters_unchanged(tmp_path, monkeypatch):

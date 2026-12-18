@@ -236,6 +236,18 @@ async def test_scenario_25_the_legacy_numeric_leg_is_recorded(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_scenario_25_a_numeric_clear_reifys_record_names_writes_a_passes_in_isolation_row(tmp_path: Path):
+    lane = Lane(tmp_path)
+
+    await _numeric(lane, Confirmed(ConfirmMode.LEG_NATIVE, (), (B,), ()))
+
+    assert [(r.test_id, r.verdict, _detail(r).get('unconfirmable_reason')) for r in _rows(lane)] == [
+        (B, 'passes_in_isolation', None),
+    ]
+    assert _rows(lane, UNKNOWN_TEST_ID) == []
+
+
+@pytest.mark.asyncio
 async def test_scenario_25_a_refused_numeric_confirm_is_counted_under_its_own_reason(tmp_path: Path):
     lane = Lane(tmp_path)
 

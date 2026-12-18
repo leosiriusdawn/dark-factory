@@ -223,6 +223,26 @@ class TestNumericLeg:
 
         assert [(s.verdict, s.test_ids) for s in suppressions] == [(FlakeVerdict.fails_in_isolation, (A,))]
 
+    def test_a_clear_reifys_record_names_passes_in_isolation_and_adds_no_unnamed_clear(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (B,), ())))
+
+        assert [(s.verdict, s.test_ids) for s in suppressions] == [(FlakeVerdict.passes_in_isolation, (B,))]
+
+    def test_an_inconclusive_test_reifys_record_names_is_unconfirmable_by_name(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (), (C,))))
+
+        assert [(s.verdict, s.test_ids, s.unconfirmable_reason) for s in suppressions] == [
+            (FlakeVerdict.unconfirmable, (C,), INCONCLUSIVE_UNEXPLAINED),
+        ]
+
+    def test_a_reproduction_and_a_named_clear_are_one_suppression_each(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (A,), (B,), ())))
+
+        assert [(s.verdict, s.test_ids) for s in suppressions] == [
+            (FlakeVerdict.fails_in_isolation, (A,)),
+            (FlakeVerdict.passes_in_isolation, (B,)),
+        ]
+
     def test_a_numeric_exit_is_one_id_less_suppression(self) -> None:
         (suppression,) = _suppressions(_numeric(Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')))
 
