@@ -159,6 +159,7 @@ from orchestrator.merge_lane.intake import (
     SUBMITTER_LANES,
     enqueue_merge_request,
     normalize_lane,
+    read_pipeline_depth,
 )
 from orchestrator.merge_lane.intake_buffers import (
     IntakeLifecycle,
@@ -11981,7 +11982,10 @@ class SpeculativeMergeWorker:
                         phase='merge',
                         data={
                             **self._intake.take_pick_record(req.request_id),
-                            'branch': req.branch.bare_id, 'queue_depth': self._queue.qsize(),
+                            'branch': req.branch.bare_id,
+                            'queue_depth': read_pipeline_depth(
+                                self.pipeline_depth, request_id=req.request_id,
+                            ),
                         },
                     )
                 t0 = self._clock.monotonic()

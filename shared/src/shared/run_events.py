@@ -382,7 +382,9 @@ class EventType(StrEnum):
     # PLUS the merge-pool facts of task 9908, always present and null when
     # unknown: orchestrator/src/orchestrator/merge_pool_facts.py::queued_request_fields.
     merge_queued = 'merge_queued'
-    # data.queue_depth = remaining depth AFTER removal (excludes the dequeued item)
+    # data.queue_depth = the same merge pipeline depth as merge_queued's, read
+    # at the pick, INCLUDING the picked request, which is now merging (task
+    # 5622); null when the read failed.
     # PLUS the pick record of task 9908 (absent if recording failed): the
     # picked request's id, lane, tier and pin and what still waited, from
     # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords; the pick
