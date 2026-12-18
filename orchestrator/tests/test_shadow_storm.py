@@ -85,15 +85,6 @@ def _causes(rig: CoordinatorRig) -> list[ShadowStormCause]:
 
 _ESCALATION_ID = 'esc-shadow-eval-storm-dark_factory-1'
 
-# A held store write's hang guard: the test always releases the hold in a
-# `finally`, so this bound only stops a broken test from wedging its thread.
-_HELD_WRITE_HANG_GUARD_S = 5.0
-# How long a cancelled-resume test gives an evaluation to run while the lift is
-# held. A correct coordinator parks the evaluation on the storm lock, so the
-# window always elapses and the verdict never depends on it; it only gives a
-# regressed coordinator (one that lets the evaluation through) time to show it.
-_UNLOCKED_EVALUATION_WINDOW_S = 0.5
-
 
 async def _resume(rig: CoordinatorRig) -> ShadowStormRecord | None:
     return await rig.coordinator.resume(lifted_by='interactive', escalation_id=_ESCALATION_ID)
@@ -562,20 +553,25 @@ class TestConcurrentStormEvaluations:
 
     @staticmethod
     async def _cancel_a_held_resume(rig: CoordinatorRig, monkeypatch, *, cancels: int) -> None:
-        """Hold resume's store write in its thread, cancel the resume *cancels* times, run an evaluation, release.
+        """Hold resume's store write in its thread, cancel the resume *cancels* times, release, wait for the landing.
 
-        An evaluation the storm lock does not hold back finishes while the write
-        is held; it is given a bounded wait to do so before the release.
+        While the write is held, the cancelled resume must still be waiting for
+        it: a resume that finished on the cancel would release the storm lock
+        with its write in flight (task 8535).
         """
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
+        landed = asyncio.Event()
         release = threading.Event()
         lift = rig.store.resume_shadow_storm
 
         def held_lift(project_id: str, at) -> bool:
             loop.call_soon_threadsafe(entered.set)
-            release.wait(timeout=_HELD_WRITE_HANG_GUARD_S)
-            return lift(project_id, at)
+            release.wait()
+            try:
+                return lift(project_id, at)
+            finally:
+                loop.call_soon_threadsafe(landed.set)
 
         monkeypatch.setattr(rig.store, 'resume_shadow_storm', held_lift)
         rig.clock.advance(timedelta(minutes=5))
@@ -587,13 +583,12 @@ class TestConcurrentStormEvaluations:
                 resuming.cancel()
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
-            evaluation = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
-            await asyncio.wait({evaluation}, timeout=_UNLOCKED_EVALUATION_WINDOW_S)
+            assert not resuming.done()
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):
             await resuming
-        await evaluation
+        await wait_responsive(landed.wait(), label='the held resume write has landed')
 
     @staticmethod
     def _assert_the_lift_landed_and_agrees(rig: CoordinatorRig) -> None:
@@ -603,7 +598,7 @@ class TestConcurrentStormEvaluations:
         assert len(rig.escalator.trips) == 1
 
     @pytest.mark.asyncio
-    async def test_a_cancelled_resume_holds_the_storm_lock_until_its_write_lands(
+    async def test_a_cancelled_resume_waits_for_its_write_and_resyncs_the_storm_state(
         self, tmp_path, costs, monkeypatch,
     ):
         rig = await _tripped_streak(tmp_path, costs)
