@@ -234,6 +234,7 @@ from fused_memory.server.grouped_read import (
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
+from fused_memory.server.manifest_resync import resync_sidecars
 from fused_memory.server.manifest_root import resolve_manifest_root
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -11802,6 +11803,53 @@ def create_mcp_server(
                 if action_required:
                     result['manifest_stamping_action_required'] = action_required
         return with_polarity_warnings(result, PolarityVerdict(warnings=tuple(polarity_warnings)))
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def resync_capability_manifests(
+        project_root: str,
+        sidecar_paths: list[str] | None = None,
+        dry_run: bool = False,
+        agent_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Carry capability-manifest sidecar edits on main into their producers' metadata.delivered_checks.
+
+        Call it after a post-stamp sidecar edit lands on main, for a producer
+        that is not pending in your own decompose (re-run commit_planning for
+        those). A background sweep does the same hourly. Reads each sidecar
+        at main, never the working tree; writes task metadata only, never a
+        sidecar, and never a done or cancelled producer.
+
+        Args:
+            project_root: Absolute project root.
+            sidecar_paths: Root-relative sidecars to re-sync; default all
+                tracked at main.
+            dry_run: Decide and report, write nothing.
+            agent_id: Attribution for the writes.
+
+        Returns ``{commit, sidecars: [{path, entries, errors}], errors}``.
+        Each entry names {sidecar, label, task_id, kind, added, removed,
+        changed, written}. kind ``fast_forward`` was written (new entries
+        polarity-screened; ``refused`` names the ones dropped);
+        ``diverged`` and ``metadata_ahead`` need the three writes (sidecar,
+        .md twin, the complete list via update_task); ``awaiting_landing``
+        needs nothing: land the branch that holds the stamped sidecar.
+        ``skipped`` says why a block was not written. The rule is the
+        ``fused_memory.server.manifest_resync`` module docstring.
+        """
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        report = await resync_sidecars(
+            project_root=_normalized,
+            task_interceptor=task_interceptor,
+            sidecar_paths=sidecar_paths,
+            dry_run=dry_run,
+            agent_id=agent_id,
+        )
+        return report.to_dict()
 
     @mcp.tool(description=UPDATE_TASK_DESCRIPTION)
     @mcp_tool_errors()

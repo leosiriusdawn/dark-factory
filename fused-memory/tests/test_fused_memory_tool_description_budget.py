@@ -84,6 +84,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'replay_to_graphiti': 500,
         'request_park_eviction': 1500,
         'resolve_ticket': 2250,
+        'resync_capability_manifests': 1250,
         'scan_memory_content': 4000,
         'search': 2500,
         'search_tasks': 2250,
