@@ -138,7 +138,7 @@ def _path_substitute(entry: Mapping[str, Any], finding: CheckFinding) -> dict[st
         ).model_dump()
     except ValidationError:
         logger.warning(
-            'stamp_capability_manifests: the path substitute for delivered_check %r '
+            'screen_label_checks: the path substitute for delivered_check %r '
             'does not validate; refusing the original instead',
             finding.check_name, exc_info=True,
         )

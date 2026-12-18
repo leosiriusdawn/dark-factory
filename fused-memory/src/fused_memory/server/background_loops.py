@@ -509,7 +509,7 @@ async def backfill_followup_holds_at_startup(
     if not config.followup_hold.backfill_enabled:
         logger.info('  Follow-up hold backfill: disabled (followup_hold.backfill_enabled)')
         return
-    real_roots = await _real_project_roots(project_roots)
+    real_roots = await _real_project_roots(project_roots, label='Follow-up hold backfill')
     for root in real_roots:
         try:
             held = await interceptor.backfill_followup_holds(root, known_roots=real_roots)
@@ -536,7 +536,7 @@ def start_followup_repromote_sweep(
     roots = tuple(project_roots)
 
     async def sweep_real_roots() -> None:
-        real_roots = await _real_project_roots(roots)
+        real_roots = await _real_project_roots(roots, label='Follow-up repromote sweep')
         logger.info(
             '  Follow-up repromote sweep: at startup, then every %.0fs, %d project root(s)',
             interval_secs,
@@ -571,7 +571,7 @@ def start_manifest_resync_sweep(
     sweeper = ManifestResyncSweeper(task_interceptor)
 
     async def sweep_real_roots() -> None:
-        real_roots = await _real_project_roots(roots)
+        real_roots = await _real_project_roots(roots, label='Manifest re-sync sweep')
         logger.info(
             '  Manifest re-sync sweep: at startup, then every %.0fs, %d project root(s)',
             interval_secs,
@@ -588,11 +588,12 @@ def start_manifest_resync_sweep(
     return asyncio.create_task(sweep_real_roots(), name='manifest_resync_sweep')
 
 
-async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:
+async def _real_project_roots(project_roots: Iterable[str], *, label: str) -> tuple[str, ...]:
+    """*project_roots* minus the phantom ones; *label* names the caller in each skip line."""
     real_roots: list[str] = []
     for root in project_roots:
         if await asyncio.to_thread(is_phantom_project_root, root):
-            logger.warning('  Follow-up hold: skipping %s, not a directory', root)
+            logger.warning('  %s: skipping %s, not a directory', label, root)
         else:
             real_roots.append(root)
     return tuple(real_roots)
