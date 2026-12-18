@@ -10,6 +10,7 @@ is refused rather than worked around.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
@@ -56,7 +57,7 @@ async def maintenance_pool(
     gate = UsageGate(usage_cap.model_copy(update={'fallback_to_default_credential': False}))
     try:
         if gate.account_count == 0:
-            raise NoPoolAccount(_empty_pool_message(usage_cap))
+            raise NoPoolAccount(await asyncio.to_thread(_empty_pool_message, usage_cap))
         if ledger is not None:
             attach_recording_store(gate, ledger.cost_store, ledger.run_id)
         yield gate
