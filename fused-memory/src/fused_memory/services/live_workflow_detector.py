@@ -274,11 +274,13 @@ DETERMINISTIC_TASK_KIND: str = 'deterministic'
 # bare-orchestrator suppression.
 NORMAL_TASK_KIND: str = 'normal'
 
-# Dependency statuses that are positive evidence the scheduler will not dispatch
-# the dependent: a strict subset of what both
-# orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict and
+# Dependency statuses that leave the dependency unmet: a strict subset of what
+# both orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict and
 # ::_external_verdict count unsatisfied. Terminal satisfies a local dep, and a
 # same-train merge-deferred one may too; an external dep is satisfied only on 'done'.
+# An unmet dep does not stop a dispatch: the scheduler may start the dependent
+# on a sealed one (task 12586), which is why recon_write_policy.check applies
+# rule 6 only to a terminal recon target.
 UNMET_DEPENDENCY_STATUSES: frozenset[str] = ACTIVE - {TaskStatus.MERGE_DEFERRED}
 
 
@@ -428,9 +430,10 @@ async def detect_live_workflow(
             still ``is_live``.
         unclaimed_awaiting_dependency: The caller's
             :func:`is_unclaimed_awaiting_dependency` verdict, which keys rule 6
-            of :func:`_orchestrator_signal_ineligible` (task 8330): the
-            scheduler will not dispatch such a task. ``None`` (the default) and
-            ``False`` leave the rule inert.
+            of :func:`_orchestrator_signal_ineligible` (task 8330). The
+            scheduler may still start such a task on a sealed dependency (task
+            12586), so the caller passes it only for a terminal recon write.
+            ``None`` (the default) and ``False`` leave the rule inert.
         corroborated: Per-task corroboration verdict for the in-progress
             liveness gate (task 2963). Only an explicit ``False`` downgrades:
             when ``status == 'in-progress'`` AND there is no ``recent_commit``
