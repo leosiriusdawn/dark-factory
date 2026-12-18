@@ -1556,10 +1556,8 @@ role_env_overrides:
     MCP_TIMEOUT: "90000"
   implementer:
     MCP_TIMEOUT: "90000"
-  # leaf_owner starts a per-session plan-tools server like the roles above, so it
-  # takes the same 90 s connect limit; without it the leaf-owner trial arm would
-  # run on the 60 s code default while the pipeline arm gets 90 s. It takes no
-  # CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: gate 10453's ruling names the roles.
+  # No CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL here: gate 10453's ruling names its
+  # roles, and leaf_owner is not one of them.
   leaf_owner:
     MCP_TIMEOUT: "90000"
 
