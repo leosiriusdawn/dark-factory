@@ -289,14 +289,18 @@ class _Track:
     """One key's evidence, whatever its source kind.
 
     ``points`` are point masses at an instant; ``uniform`` masses spread evenly
-    over ``[start, end)``; ``gaps`` are stretches the source itself reports as
-    unmeasured, each tagged with its reason. All instants are microseconds.
+    over ``[start, end)`` and never overlap one another (one per hour); ``gaps``
+    are stretches the source itself reports as unmeasured, each tagged with its
+    reason. Both kinds of mass carry a prefix sum, so a query costs two
+    bisections however long the track. All instants are microseconds.
     """
 
     point_at: tuple[int, ...] = ()
     point_prefix: tuple[float, ...] = (0.0,)
     uniform: tuple[tuple[int, int, float], ...] = ()
+    uniform_starts: tuple[int, ...] = ()
     uniform_ends: tuple[int, ...] = ()
+    uniform_prefix: tuple[float, ...] = (0.0,)
     gaps: tuple[tuple[int, int, HoleReason], ...] = ()
     gap_ends: tuple[int, ...] = ()
 
@@ -313,7 +317,9 @@ def _make_track(
         point_at=tuple(at for at, _ in ordered),
         point_prefix=tuple(accumulate((weight for _, weight in ordered), initial=0.0)),
         uniform=spread,
+        uniform_starts=tuple(start for start, _, _ in spread),
         uniform_ends=tuple(end for _, end, _ in spread),
+        uniform_prefix=tuple(accumulate((amount for _, _, amount in spread), initial=0.0)),
         gaps=holes,
         gap_ends=tuple(end for _, end, _ in holes),
     )
@@ -727,7 +733,8 @@ def _gap_overlap(track: _Track, start: int, end: int) -> tuple[int, set[HoleReas
     """Microseconds of ``[start, end]`` inside the track's own gaps, and their reasons."""
     total = 0
     reasons: set[HoleReason] = set()
-    for gap_start, gap_end, reason in track.gaps[bisect_right(track.gap_ends, start):]:
+    for index in range(bisect_right(track.gap_ends, start), len(track.gaps)):
+        gap_start, gap_end, reason = track.gaps[index]
         if gap_start >= end:
             break
         overlap = min(gap_end, end) - max(gap_start, start)
@@ -749,20 +756,32 @@ def _covered(model: _KeyModel, start: int, end: int) -> int:
     return high - low - _gap_overlap(model.track, low, high)[0]
 
 
+def _spread_share(spread: tuple[int, int, float], start: int, end: int) -> float:
+    """The part of one uniform mass that falls inside ``[start, end]``, pro rata."""
+    mass_start, mass_end, amount = spread
+    overlap = min(mass_end, end) - max(mass_start, start)
+    return amount * overlap / (mass_end - mass_start) if overlap > 0 else 0.0
+
+
 def _mass(track: _Track, start: int, end: int, *, closed_left: bool) -> float:
     """Evidence in ``(start, end]``, or ``[start, end]`` when *closed_left* (C1 item 1).
 
-    Uniform masses contribute pro rata to their overlap, so the edge rule is moot for them.
+    Uniform masses contribute pro rata to their overlap, so the edge rule is
+    moot for them. Of the uniform masses that overlap, only the first and the
+    last can stick out of the interval, since they never overlap one another;
+    every one between them lies wholly inside and comes from the prefix sum.
     """
     low = (bisect_left if closed_left else bisect_right)(track.point_at, start)
     high = bisect_right(track.point_at, end)
     mass = track.point_prefix[high] - track.point_prefix[low] if high > low else 0.0
-    for mass_start, mass_end, amount in track.uniform[bisect_right(track.uniform_ends, start):]:
-        if mass_start >= end:
-            break
-        overlap = min(mass_end, end) - max(mass_start, start)
-        if overlap > 0:
-            mass += amount * overlap / (mass_end - mass_start)
+    first = bisect_right(track.uniform_ends, start)
+    last = bisect_left(track.uniform_starts, end) - 1
+    if last >= first:
+        mass += _spread_share(track.uniform[first], start, end)
+    if last > first:
+        mass += _spread_share(track.uniform[last], start, end)
+    if last > first + 1:
+        mass += track.uniform_prefix[last] - track.uniform_prefix[first + 1]
     return mass
 
 
