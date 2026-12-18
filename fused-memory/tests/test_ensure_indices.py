@@ -59,6 +59,7 @@ from fused_memory.backends.falkor_indices import (
     StopwordGraphNameError,
     expected_index_set,
     plan_index_statements,
+    reject_stopword_graph_name,
 )
 from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
 
@@ -374,6 +375,18 @@ class TestStopwordGraphRefused:
         assert statements_read(graph) == []
         assert statements_written(graph) == []
         assert access.requested_group_ids == ()
+
+    def test_the_predicate_matches_a_non_canonical_id_case_insensitively(self):
+        # Every backend path lowercases the id before the guard sees it, so only
+        # a direct call proves the guard itself folds case, as RediSearch does,
+        # for a caller that bypasses canonicalization.
+        with pytest.raises(StopwordGraphNameError) as info:
+            reject_stopword_graph_name('IT')
+
+        assert info.value.group_id == 'IT'
+
+    def test_the_predicate_passes_a_near_miss_of_a_stopword(self):
+        reject_stopword_graph_name('its')
 
 
 class TestAbsentGraph:
