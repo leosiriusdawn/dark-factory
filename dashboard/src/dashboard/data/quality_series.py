@@ -238,11 +238,23 @@ class AxisPoint:
                    landing.unit_id, landing.git_first_parent, landing.late_claim)
 
     def to_wire(self) -> dict[str, object]:
-        return {
+        """The point, carrying unit_id, git_first_parent and late_claim only where they depart.
+
+        An absent unit_id means merge_sha, an absent git_first_parent means true and an absent
+        late_claim means false: plans/quality-dashboard-prd.md §Contract → Wire shape,
+        Correction (task 12325).
+        """
+        wire: dict[str, object] = {
             'ordinal': self.ordinal, 'merge_sha': self.merge_sha, 'task_id': self.task_id,
-            'landed_at': _iso(self.landed_at), 'unit_id': self.unit_id,
-            'git_first_parent': self.git_first_parent, 'late_claim': self.late_claim,
+            'landed_at': _iso(self.landed_at),
         }
+        if self.unit_id != self.merge_sha:
+            wire['unit_id'] = self.unit_id
+        if not self.git_first_parent:
+            wire['git_first_parent'] = False
+        if self.late_claim:
+            wire['late_claim'] = True
+        return wire
 
 
 @dataclass(frozen=True)
