@@ -35,9 +35,16 @@ from orchestrator.merge_lane.intake import (
     coalesce_or_enqueue_merge_request,
     register_and_enqueue_merge_request,
 )
+from orchestrator.merge_lane.queue_store import (
+    JournaledMergeQueue,
+    MergeQueueStore,
+    reconstruct_merge_request,
+)
 from orchestrator.merge_lane.types import (
+    HeldElsewhere,
     InFlightMergeRegistry,
     MergeDispatchResult,
+    MergeHold,
     MergeOutcome,
     MergeRequest,
     MergeRoute,
@@ -602,3 +609,175 @@ async def test_a_request_with_no_route_emits_no_source(
 
     [queued] = events.data_of(EventType.merge_queued)
     assert 'source' not in queued
+
+
+# ---------------------------------------------------------------------------
+# (F) The intake hold seam: taken once per enqueue, before the journal record
+# (task 10214)
+# ---------------------------------------------------------------------------
+
+RECEIPT = MergeHold(
+    held=('a.py',),
+    held_by_others=(HeldElsewhere(key='b.py', holder='7', kind='held'),),
+)
+RECEIPT_PAYLOAD = {
+    'held_for_merge': ['a.py'],
+    'held_by_others': [{'key': 'b.py', 'holders': [{'task_id': '7', 'kind': 'held'}]}],
+}
+
+
+class RecordingHold:
+    """An ``IntakeHold`` that records every take and abandon.
+
+    *receipt* is what each take answers; *raises*, when set, is raised instead.
+    """
+
+    def __init__(
+        self, receipt: MergeHold | None = RECEIPT, *, raises: Exception | None = None,
+    ) -> None:
+        self.receipt = receipt
+        self.raises = raises
+        self.taken: list[MergeRequest] = []
+        self.abandoned: list[MergeRequest] = []
+
+    def take(self, req: MergeRequest) -> MergeHold | None:
+        self.taken.append(req)
+        if self.raises is not None:
+            raise self.raises
+        return self.receipt
+
+    def abandon(self, req: MergeRequest) -> None:
+        self.abandoned.append(req)
+
+
+class RefusingPutQueue(asyncio.Queue):
+    """A queue whose put refuses every request at the put itself."""
+
+    def put_nowait(self, item: Any) -> None:
+        raise RuntimeError('queue closed')
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_takes_its_hold_once_before_the_journal_records_it(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    registry: InFlightMergeRegistry,
+    tmp_path: Path,
+) -> None:
+    journal = tmp_path / 'j.json'
+    queue = JournaledMergeQueue(MergeQueueStore(journal))
+    hold = RecordingHold()
+    req = merge_request(config, route=MergeRoute.MCP)
+
+    result = await coalesce_or_enqueue_merge_request(queue, req, events, registry, hold=hold)
+
+    assert hold.taken == [req]
+    [persisted] = MergeQueueStore(journal).load()
+    assert persisted.held_lock_keys == ['a.py']
+    rebuilt = reconstruct_merge_request(
+        persisted, config, branch=QueuedBranch.parse(persisted.branch, 'task/'),
+    )
+    assert rebuilt.held_lock_keys == ('a.py',)
+    [queued] = events.data_of(EventType.merge_queued)
+    assert queued['held_for_merge'] == RECEIPT_PAYLOAD['held_for_merge']
+    assert queued['held_by_others'] == RECEIPT_PAYLOAD['held_by_others']
+    assert result.dispatched is True
+    assert result.merge_hold == RECEIPT
+    assert req.held_lock_keys == ('a.py',)
+
+
+@pytest.mark.asyncio
+async def test_a_request_coalesced_onto_a_live_slot_takes_no_hold(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> None:
+    first = merge_request(config, request_id='mr-first')
+    registry.acquire('900', first.task_id, first.result, request_id=first.request_id)
+    hold = RecordingHold()
+
+    result = await coalesce_or_enqueue_merge_request(
+        asyncio.Queue(), merge_request(config), events, registry, hold=hold,
+    )
+
+    assert result.in_flight is True
+    assert result.merge_hold is None
+    assert hold.taken == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_rejected_while_its_branch_verifies_takes_no_hold(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    registry: InFlightMergeRegistry,
+    history: tuple[GitOps, str, str],
+) -> None:
+    classifier, older, newer = history
+    verifying = merge_request(config, request_id='mr-verifying', snapshot_tip=older)
+    registry.acquire(
+        '900', verifying.task_id, verifying.result,
+        request_id=verifying.request_id, snapshot_tip=older,
+    )
+    registry.set_verifying('900')
+    hold = RecordingHold()
+
+    result = await coalesce_or_enqueue_merge_request(
+        asyncio.Queue(), merge_request(config, snapshot_tip=newer), events, registry,
+        classifier_git_ops=classifier, hold=hold,
+    )
+
+    assert result.reject_code == 'duplicate_in_verify'
+    assert hold.taken == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'hold',
+    [RecordingHold(raises=RuntimeError('lock table unreadable')), RecordingHold(None)],
+    ids=['take-raises', 'take-answers-none'],
+)
+async def test_a_hold_that_takes_nothing_still_enqueues_without_the_hold_keys(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    registry: InFlightMergeRegistry,
+    hold: RecordingHold,
+) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    req = merge_request(config)
+
+    result = await coalesce_or_enqueue_merge_request(queue, req, events, registry, hold=hold)
+
+    assert result.dispatched is True
+    assert result.merge_hold is None
+    assert queue.get_nowait() is req
+    assert req.held_lock_keys == ()
+    [queued] = events.data_of(EventType.merge_queued)
+    assert 'held_for_merge' not in queued
+    assert 'held_by_others' not in queued
+
+
+@pytest.mark.asyncio
+async def test_a_put_that_raises_abandons_the_hold_and_emits_nothing(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    hold = RecordingHold()
+    req = merge_request(config)
+
+    with pytest.raises(RuntimeError, match='queue closed'):
+        await intake.enqueue_merge_request(RefusingPutQueue(), req, events, hold=hold)
+
+    assert hold.taken == [req]
+    assert hold.abandoned == [req]
+    assert events.data_of(EventType.merge_queued) == []
+
+
+@pytest.mark.asyncio
+async def test_a_direct_enqueue_takes_its_hold_once_and_returns_the_receipt(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    hold = RecordingHold()
+    req = merge_request(config, route=MergeRoute.STRANDED_REAPER)
+
+    receipt = await intake.enqueue_merge_request(asyncio.Queue(), req, events, hold=hold)
+
+    assert receipt == RECEIPT
+    assert hold.taken == [req]
+    assert hold.abandoned == []
