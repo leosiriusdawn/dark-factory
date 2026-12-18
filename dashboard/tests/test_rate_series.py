@@ -15,6 +15,7 @@ import dataclasses
 import random
 import re
 from datetime import UTC, datetime, timedelta, timezone
+from itertools import pairwise
 
 import pytest
 
@@ -25,7 +26,6 @@ from dashboard.data.rate_series import (
     CalendarStep,
     CalendarUnit,
     FixedStep,
-    RateWindowSpec,
     TickLabel,
     align_ceil,
     align_floor,
@@ -267,8 +267,8 @@ def test_rate_window_spec_rejects_structural_violations(changes, field):
     with pytest.raises(ValueError) as caught:
         dataclasses.replace(RATE_WINDOW_SPEC['24h'], **changes)
     message = str(caught.value)
-    assert f'{field}=' in message
-    assert repr(changes[field]) in message
+    blamed_value = changes.get(field, getattr(RATE_WINDOW_SPEC['24h'], field))
+    assert f'{field}={blamed_value!r}' in message
 
 
 def test_unknown_window_key_names_the_key_and_the_offer():
@@ -327,7 +327,7 @@ def test_all_window_on_a_two_hour_span_uses_quarter_hour_minute_ticks():
     series = _build(window_key='all', store_epoch=NOW_1347 - timedelta(hours=2))
     ats = [tick.at for tick in series.ticks]
     assert ats[0] == datetime(2026, 12, 18, 12, tzinfo=UTC)
-    assert all(later - earlier == timedelta(minutes=15) for earlier, later in zip(ats, ats[1:]))
+    assert all(later - earlier == timedelta(minutes=15) for earlier, later in pairwise(ats))
     assert [tick.label for tick in series.ticks][:2] == ['12:00', '12:15']
     assert all(re.fullmatch(r'\d\d:\d\d', tick.label) for tick in series.ticks)
 

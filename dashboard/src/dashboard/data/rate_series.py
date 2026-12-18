@@ -21,19 +21,29 @@ Four sections, each depending only on those above it:
 from __future__ import annotations
 
 import enum
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
+from typing import TypeVar
 
 __all__ = [
     'DEFAULT_FIXED_ORIGIN',
     'MAX_ALL_DAYS',
     'MIN_PARTIAL_COVERAGE_FRACTION',
     'MONDAY_1970_EPOCH',
+    'RATE_WINDOW_SPEC',
     'CalendarStep',
     'CalendarUnit',
     'FixedStep',
+    'RateTick',
+    'RateWindowSpec',
+    'SourceKind',
+    'TickLabel',
     'align_ceil',
     'align_floor',
+    'build_rate_series',
 ]
 
 
@@ -53,6 +63,20 @@ MIN_PARTIAL_COVERAGE_FRACTION = 0.10
 
 _ONE_MICROSECOND = timedelta(microseconds=1)
 _MICROSECONDS_PER_SECOND = 1_000_000
+
+
+_E = TypeVar('_E', bound=enum.StrEnum)
+
+
+def _parse_enum(enum_type: type[_E], field: str, value: object) -> _E:
+    """*value* as a member of *enum_type*; it may be a member or the PRD's plain string."""
+    try:
+        return enum_type(value)
+    except ValueError:
+        raise ValueError(
+            f'{field} must be one of {[member.value for member in enum_type]}, '
+            f'got {field}={value!r}',
+        ) from None
 
 
 class CalendarUnit(enum.StrEnum):
@@ -110,14 +134,7 @@ class CalendarStep:
     count: int = 1
 
     def __post_init__(self) -> None:
-        try:
-            unit = CalendarUnit(self.unit)
-        except ValueError:
-            raise ValueError(
-                f'CalendarStep unit must be one of {[u.value for u in CalendarUnit]}, '
-                f'got unit={self.unit!r}',
-            ) from None
-        object.__setattr__(self, 'unit', unit)
+        object.__setattr__(self, 'unit', _parse_enum(CalendarUnit, 'unit', self.unit))
         if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
             raise ValueError(f'CalendarStep count must be an int >= 1, got count={self.count!r}')
 
@@ -168,3 +185,274 @@ def align_ceil(t: datetime, step: TimeStep) -> datetime:
     """The earliest *step* boundary at or after *t*, in UTC (see :func:`align_floor`)."""
     floor = align_floor(t, step)
     return floor if floor == t else _next_boundary(floor, step)
+
+
+def _boundaries(start: datetime, end: datetime, step: TimeStep) -> list[datetime]:
+    """Every *step* boundary in ``[start, end]``, ascending."""
+    found: list[datetime] = []
+    boundary = align_ceil(start, step)
+    while boundary <= end:
+        found.append(boundary)
+        boundary = _next_boundary(boundary, step)
+    return found
+
+
+def _boundary_count(start: datetime, end: datetime, step: TimeStep) -> int:
+    """``len(_boundaries(start, end, step))``, computed without generating them."""
+    first = align_ceil(start, step)
+    if first > end:
+        return 0
+    if isinstance(step, FixedStep):
+        return (end - first) // step.length + 1
+    return (_month_index(align_floor(end, step)) - _month_index(first)) // step.months + 1
+
+
+MAX_SMOOTH_POINTS = 525
+MAX_BINS = 125
+MAX_TICKS = 13
+
+
+class SourceKind(enum.StrEnum):
+    WEIGHTED_INSTANTS = 'weighted_instants'
+    HOURLY_COUNTS = 'hourly_counts'
+    CUMULATIVE_SAMPLES = 'cumulative_samples'
+
+
+class TickLabel(enum.StrEnum):
+    """How a tick's instant is rendered; each value spells its format."""
+
+    MINUTE = 'HH:MM'
+    HOUR = 'HH:00'  # 'MM-DD' on a 00:00Z tick
+    WEEKDAY = 'Wkd D'
+    DAY = 'MM-DD'
+    MONTH = 'YYYY-MM'
+    YEAR = 'YYYY'
+
+
+# English and fixed, never locale strftime('%a'), so labels are host-independent.
+_WEEKDAY_NAMES = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+
+
+def _render_tick_label(at: datetime, label: TickLabel) -> str:
+    if label is TickLabel.MINUTE:
+        return f'{at.hour:02d}:{at.minute:02d}'
+    if label is TickLabel.HOUR:
+        midnight = at.hour == 0 and at.minute == 0
+        return f'{at.month:02d}-{at.day:02d}' if midnight else f'{at.hour:02d}:00'
+    if label is TickLabel.WEEKDAY:
+        return f'{_WEEKDAY_NAMES[at.weekday()]} {at.day}'
+    if label is TickLabel.DAY:
+        return f'{at.month:02d}-{at.day:02d}'
+    if label is TickLabel.MONTH:
+        return f'{at.year:04d}-{at.month:02d}'
+    return f'{at.year:04d}'
+
+
+@dataclass(frozen=True)
+class RateTick:
+    at: datetime
+    label: str
+
+
+def _require(condition: bool, field: str, value: object, rule: str) -> None:
+    """Raise ValueError naming *field*, its *value* and the *rule* it breaks."""
+    if not condition:
+        raise ValueError(f'RateWindowSpec {field}={value!r} breaks the rule: {rule}')
+
+
+@dataclass(frozen=True)
+class RateWindowSpec:
+    """One rung of the ladder: how a window is stepped, smoothed, binned and ticked.
+
+    ``window`` is None only for a resolved ``all`` spec, which is built per
+    call from the observed span and so checks only the step invariants (a
+    1-hour-old store cannot hold four trailing windows; a calendar-month bin
+    is no multiple of a 7d step). The hard bounds are re-checked on every
+    generated series regardless.
+    """
+
+    window_key: str
+    window: timedelta | None
+    smooth_step: FixedStep
+    trailing_minutes: int
+    bin_step: TimeStep
+    tick_step: TimeStep
+    tick_label: TickLabel
+
+    def __post_init__(self) -> None:
+        step = self.smooth_step.minutes
+        trailing = self.trailing_minutes
+        _require(trailing % step == 0, 'trailing_minutes', trailing,
+                 f'a multiple of the {step}m smooth step')
+        _require(trailing >= 4 * step, 'trailing_minutes', trailing,
+                 f'at least 4 smooth steps ({4 * step}m)')
+        if isinstance(self.bin_step, FixedStep):
+            _require(self.bin_step.minutes % step == 0, 'bin_step', self.bin_step,
+                     f'a multiple of the {step}m smooth step')
+        if self.window is None:
+            return
+        bin_seconds = _nominal_seconds(self.bin_step)
+        tick_seconds = _nominal_seconds(self.tick_step)
+        window_seconds = self.window.total_seconds()
+        _require(tick_seconds >= bin_seconds, 'tick_step', self.tick_step,
+                 'at least the bin step')
+        if isinstance(self.tick_step, FixedStep) and isinstance(self.bin_step, FixedStep):
+            _require(self.tick_step.minutes % self.bin_step.minutes == 0, 'tick_step',
+                     self.tick_step, 'a multiple of the bin step')
+        _require(self.window >= timedelta(minutes=4 * trailing), 'window', self.window,
+                 f'at least 4 trailing windows ({4 * trailing}m)')
+        _require(window_seconds // tick_seconds + 1 <= MAX_TICKS, 'tick_step', self.tick_step,
+                 f'at most {MAX_TICKS} ticks per window')
+        _require(window_seconds // (step * 60) + 1 <= MAX_SMOOTH_POINTS, 'smooth_step',
+                 self.smooth_step, f'at most {MAX_SMOOTH_POINTS} smooth points per window')
+        _require(window_seconds // bin_seconds + 2 <= MAX_BINS, 'bin_step', self.bin_step,
+                 f'at most {MAX_BINS} bins per window')
+
+
+_QUARTER_HOUR = FixedStep(15)
+_HOUR = FixedStep(60)
+_SIX_HOURS = FixedStep(360)
+_DAY = FixedStep(1440)
+_THREE_DAYS = FixedStep(3 * 1440)
+_WEEK = FixedStep(7 * 1440, origin=MONDAY_1970_EPOCH)
+_MONTH = CalendarStep(unit=CalendarUnit.MONTH)
+
+RATE_WINDOW_SPEC: Mapping[str, RateWindowSpec] = MappingProxyType({
+    spec.window_key: spec
+    for spec in (
+        RateWindowSpec('24h', timedelta(hours=24), _QUARTER_HOUR, 360, _HOUR, FixedStep(180),
+                       TickLabel.HOUR),
+        RateWindowSpec('7d', timedelta(days=7), _HOUR, 1440, _SIX_HOURS, _DAY, TickLabel.WEEKDAY),
+        RateWindowSpec('28d', timedelta(days=28), _SIX_HOURS, 10080, _DAY, _THREE_DAYS,
+                       TickLabel.DAY),
+        RateWindowSpec('30d', timedelta(days=30), _SIX_HOURS, 10080, _DAY, _THREE_DAYS,
+                       TickLabel.DAY),
+        RateWindowSpec('90d', timedelta(days=90), _DAY, 10080, _DAY, _WEEK, TickLabel.DAY),
+    )
+})
+"""The five fixed windows of the §5 C1 ladder table; ``all`` is resolved per call."""
+
+ALL_WINDOW_KEY = 'all'
+
+# The C1 `all` bands: (inclusive upper bound in days, or None for the rest, value).
+_ALL_SMOOTH_STEP_BANDS: tuple[tuple[int | None, FixedStep], ...] = (
+    (3, _HOUR), (30, _SIX_HOURS), (400, _DAY), (None, _WEEK),
+)
+_ALL_TRAILING_BANDS: tuple[tuple[int | None, int], ...] = (
+    (3, 360), (14, 1440), (400, 10080), (None, 4 * 10080),
+)
+_ALL_BIN_BANDS: tuple[tuple[int | None, TimeStep], ...] = (
+    (2, _HOUR), (14, _SIX_HOURS), (120, _DAY), (400, _WEEK), (None, _MONTH),
+)
+_ALL_TICK_CANDIDATES: tuple[TimeStep, ...] = (
+    _QUARTER_HOUR, FixedStep(30), _HOUR, FixedStep(180), _SIX_HOURS, FixedStep(720), _DAY,
+    FixedStep(2 * 1440), _THREE_DAYS, _WEEK, FixedStep(14 * 1440, origin=MONDAY_1970_EPOCH),
+    _MONTH, CalendarStep(unit=CalendarUnit.MONTH, count=2),
+    CalendarStep(unit=CalendarUnit.QUARTER), CalendarStep(unit=CalendarUnit.MONTH, count=6),
+    CalendarStep(unit=CalendarUnit.YEAR),
+)
+# At or below this span the `all` tick search ignores the bin step (the PRD's
+# short-span fallback), so a 2h store still gets a readable 15-minute axis.
+_SHORT_SPAN = timedelta(hours=3)
+
+_V = TypeVar('_V')
+
+
+def _band(bands: tuple[tuple[int | None, _V], ...], span: timedelta) -> _V:
+    for bound, value in bands:
+        if bound is None or span <= timedelta(days=bound):
+            return value
+    raise AssertionError('every band table ends with an unbounded row')
+
+
+def _all_tick_step(start: datetime, end: datetime, bin_step: TimeStep) -> TimeStep:
+    """The smallest candidate at least the bin step that yields at most 13 ticks."""
+    short = end - start <= _SHORT_SPAN
+    for candidate in _ALL_TICK_CANDIDATES:
+        if not short and _nominal_seconds(candidate) < _nominal_seconds(bin_step):
+            continue
+        if _boundary_count(start, end, candidate) <= MAX_TICKS:
+            return candidate
+    raise ValueError(
+        f'no tick step yields at most {MAX_TICKS} ticks over the span '
+        f'start={start.isoformat()}, end={end.isoformat()}',
+    )
+
+
+def _tick_label_for(step: TimeStep) -> TickLabel:
+    if isinstance(step, CalendarStep):
+        return TickLabel.YEAR if step.months % 12 == 0 else TickLabel.MONTH
+    if step.minutes < 60:
+        return TickLabel.MINUTE
+    return TickLabel.HOUR if step.minutes < 1440 else TickLabel.DAY
+
+
+def _resolve_all_spec(start: datetime, end: datetime) -> RateWindowSpec:
+    """The ``all`` rung for the observed span ``[start, end]`` (C1 band table)."""
+    span = end - start
+    bin_step = _band(_ALL_BIN_BANDS, span)
+    tick_step = _all_tick_step(start, end, bin_step)
+    return RateWindowSpec(
+        window_key=ALL_WINDOW_KEY,
+        window=None,
+        smooth_step=_band(_ALL_SMOOTH_STEP_BANDS, span),
+        trailing_minutes=_band(_ALL_TRAILING_BANDS, span),
+        bin_step=bin_step,
+        tick_step=tick_step,
+        tick_label=_tick_label_for(tick_step),
+    )
+
+
+def _fixed_spec(window_key: str) -> RateWindowSpec | None:
+    """The fixed rung for *window_key*, None for ``all``, ValueError for anything else."""
+    if window_key == ALL_WINDOW_KEY:
+        return None
+    spec = RATE_WINDOW_SPEC.get(window_key)
+    if spec is None:
+        raise ValueError(
+            f'window_key must be one of {[*RATE_WINDOW_SPEC, ALL_WINDOW_KEY]}, '
+            f'got window_key={window_key!r}',
+        )
+    return spec
+
+
+def _smooth_step_for(spec: RateWindowSpec, source_kind: SourceKind) -> FixedStep:
+    """Hourly counters have no sub-hour timestamps, so they smooth on at least 1h (D5)."""
+    if source_kind is SourceKind.HOURLY_COUNTS and spec.smooth_step.minutes < 60:
+        return _HOUR
+    return spec.smooth_step
+
+
+def _ticks(start: datetime, end: datetime, spec: RateWindowSpec) -> tuple[RateTick, ...]:
+    return tuple(
+        RateTick(at, _render_tick_label(at, spec.tick_label))
+        for at in _boundaries(start, end, spec.tick_step)
+    )
+
+
+def build_rate_series(
+    *,
+    sources: Mapping[str, Sequence[object]],
+    source_kind: SourceKind | str,
+    window_key: str,
+    now: datetime,
+    unit: str,
+    rate_scale_seconds: float = 86400.0,
+    primary_keys: Sequence[str] | None = None,
+    store_epoch: datetime | None = None,
+    coverage_start: datetime | Mapping[str, datetime | None] | None = None,
+    coverage_through: datetime | Mapping[str, datetime | None] | None = None,
+    unavailable_keys: AbstractSet[str] = frozenset(),
+    signed: bool = False,
+    cumulative_mode: str | None = None,
+    ratios: Sequence[object] = (),
+    marks: Sequence[object] = (),
+    sample_cadence: Sequence[tuple[timedelta | None, float]] = (),
+    min_coverage_fraction: float = 0.5,
+    min_partial_exposure: float = MIN_PARTIAL_COVERAGE_FRACTION,
+    retention_horizon: timedelta | None = None,
+) -> object:
+    """Build one rate series (§5 C1). Span and grid arrive in task 14545 step-6."""
+    kind = _parse_enum(SourceKind, 'source_kind', source_kind)
+    spec = _fixed_spec(window_key)
+    raise NotImplementedError(f'span and grid for {kind.value} on {spec}')
