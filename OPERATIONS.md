@@ -5279,6 +5279,30 @@ the `EvalResult` JSON is missing or unreadable;
 `evals/shadow_report.py::MissingResult`). It is the one line tag that makes the
 command exit 1.
 
+**Antigravity (agy) sign-in.** The `gemini-4-neon-high-antigravity` arm runs
+Gemini 4 Neon through the Antigravity CLI on the Antigravity plan (task 14533).
+It signs in from ONE provisioned token file, which each run copies into its own
+home: `$ORCH_ANTIGRAVITY_HOME`, else `<operator config dir>/antigravity`
+(`~/.config/orchestrator/antigravity` unless `XDG_CONFIG_HOME` is set), at
+`.gemini/antigravity-cli/antigravity-oauth-token`
+(`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`).
+Until that file exists the arm skips as `no_credentials`. The evidence is in
+[plans/antigravity-harness-probe-2026-12.md](plans/antigravity-harness-probe-2026-12.md).
+
+- **Provision** (browser OAuth, so only Leo can do it):
+  `HOME=~/.config/orchestrator/antigravity env -u DBUS_SESSION_BUS_ADDRESS agy login --no-browser`.
+  D-Bus must be unset. With it set, agy copies the token into the desktop
+  keyring, and from then on every `agy` on the host is signed in, whatever its
+  `HOME` (probe note (a)). The arm's own child env drops it for the same reason.
+- **Check**: the same env with `agy login --status` (rc 0 means signed in) and
+  `agy usage`, which reads the plan's `gemini-weekly` and `gemini-5h` quota
+  without a model call.
+- **Renewal**: re-run the login when `agy login --status` turns rc 1. No
+  orchestrator restart is needed: the arm reads the file at every run, and agy
+  refreshes an expired access token from the copy itself.
+- **Never run `agy logout` against T3's profile.** It holds Leo's interactive
+  sign-in, and the orchestrator's sign-in is kept separate from it on purpose.
+
 ---
 
 ## 8. Fleet redeploy & watchdog

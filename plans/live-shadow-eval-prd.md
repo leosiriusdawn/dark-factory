@@ -951,6 +951,23 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     change behind a Codex id is detectable only by OpenAI's announcement. A vendor-announced
     change to an id during a trial ends that trial; the report splits that candidate's cells at
     the change date on `running_at` and by `served_model`.
+
+    **Amended 2026-12-18 (task 14533): Gemini 4 Neon on the Antigravity plan.** Leo's gate-5393
+    ruling (esc-5393-1) admits Google's Gemini 4 Neon only, and only on the Antigravity plan
+    sign-in, never the metered Gemini API key. The candidate is `gemini-4-neon-high-antigravity`:
+    backend `gemini` (the Antigravity CLI, `agy`, decision 15), model `gemini-4-neon`, effort
+    `high`, implementer role, vendor cloud
+    (`orchestrator/src/orchestrator/evals/configs.py::antigravity_candidates`). agy resolves the
+    model and effort to its listed variant `gemini-4-neon-high`. The list price is $3.00 input /
+    $0.15 cached input / $15.00 output per 1M tokens, from
+    `https://ai.google.dev/gemini-api/docs/pricing`, retrieved 2026-12-17. Google caches
+    implicitly only, cache writes bill at 1.25x input from 2027-01-12, and agy reports no
+    cache-write class, so the row sets no cache-write rate. The row is `subscription`
+    (decision 16). The arm is not enabled by this task; it is added at the gate, once operator
+    task 14568 has provisioned the sign-in (Pre-conditions). Its `served_model` is agy's
+    `init.model`, the id agy was asked for after alias resolution, so a change behind
+    `gemini-4-neon` is detectable only by Google's announcement, as for the Codex arms
+    (`plans/antigravity-harness-probe-2026-12.md` (c)).
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
@@ -982,6 +999,21 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     same rule applies. The MiMo Code arm is probe-gated (task 7993, following the ZCode arm's
     precedent in leaf ω, task 5399), and its mandatory same-model Claude-harness controls are
     the two `-endpoint` bundles named in decision 12.
+
+    **Amended 2026-12-18 (task 14533).** The Antigravity CLI (`agy`) is Gemini 4 Neon's vendor
+    harness, and backend `gemini` now drives it: the retired `gemini` CLI arm is gone, and the
+    agy knowledge lives in `orchestrator/src/orchestrator/agents/agy_backend.py`. The arm was
+    probe-gated like ZCode and MiMo Code, and the probe passes
+    (`plans/antigravity-harness-probe-2026-12.md`): a provisioned sign-in file signs a child in
+    with no browser, MCP loads from the run home, writes stay inside the harness's own landlock,
+    and `agy usage` reads the plan quota without a model call. **EXCEPTION to the mandatory
+    control:** no Claude-harness control is possible, because Google serves no Anthropic-format
+    endpoint, so Gemini 4 Neon cannot run under the Claude harness. The arm is therefore compared
+    with production only, and its result cannot separate the model from its harness. Residuals:
+    agy enforces no tool allow or deny list (the arm logs and ignores them); the sign-in token
+    copy sits in the run home, readable by the agent's own shell, as the MiMo arm's key file is;
+    and the isolation probe (`orchestrator/src/orchestrator/evals/shadow_isolation.py`) builds its
+    legs from the base Claude config, so a clean probe does not certify an agy leg.
 16. **A subscription-metered arm gets two cost columns, and the modelled one is tagged (Leo).**
     A GLM Coding Plan bills **credits** against a weekly and rolling-5h allowance, not tokens, so
     a GLM cell meters no dollars. Writing `0` would make the cheapest-looking arm appear free and
@@ -1029,6 +1061,25 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     `orchestrator/src/orchestrator/evals/credit_exhaustion.py`, keyed by credit plan, where task
     7530 adds GLM.
 
+    **Amended 2026-12-18 (task 14533): the Antigravity plan.** An Antigravity cell is
+    `subscription` with imputed list dollars (decision 12's row) and **0 credits**: the plan
+    bills an opaque quota, not credits, so
+    `orchestrator/src/orchestrator/evals/shadow_cell.py::charged_credits` records 0.0 for an
+    Antigravity-plan model rather than raising for a missing tariff. Its plan-basis price is its
+    list dollars times the private price sheet's `antigravity_plan` rate: the weekly price over
+    the measured weekly capacity in list dollars, the same shape as the ChatGPT login
+    (`orchestrator/src/orchestrator/evals/price_sheet.py::WeeklyCapacityPlan`). The capacity is
+    measured as the summed imputed list dollars of Antigravity cells over the drop they caused in
+    the `gemini-weekly` bucket's `remaining_fraction` (`agy usage`). Until it is measured the
+    section's capacity is null and the cell is unpriced on the plan basis, never zero. A quota
+    refusal ends `cap_excluded`, never `failed`: the arm stamps it as a `RESOURCE_EXHAUSTED` 429
+    when `agy usage` shows a `Gemini Models` bucket at 0 or agy prints a quota text. The
+    cap-retry layer then waits out the window (`shared/src/shared/cli_invoke.py`, a backend cap
+    on a call that spends no pool account), and spent patience ends the cell `cap_excluded` with
+    reason `usage_cap`; a run that otherwise ends blocked on the 429 ends `cap_excluded` with
+    reason `provider_limit` (`orchestrator/src/orchestrator/evals/cell_run_limit.py`). The
+    failure streak counts neither.
+
 ## Pre-conditions for activating
 
 - Tasks **4757** and **3096** landed (isolation). Phase 1 leaves may proceed; Phase 2's
@@ -1044,6 +1095,12 @@ are asked the same question, so a family's bias toward its own kind shows as a g
   `no_credentials`. A missing credential is a per-candidate
   `shadow_cell_skipped reason=no_credentials`, never a run that 401s; a Coding Plan whose
   allowance is spent settles the cell `cap_excluded` with reason `credits_exhausted`.
+- The orchestrator's own Antigravity sign-in file must exist before
+  `gemini-4-neon-high-antigravity` can open a cell: `$ORCH_ANTIGRAVITY_HOME`, else
+  `~/.config/orchestrator/antigravity`, at `.gemini/antigravity-cli/antigravity-oauth-token`
+  (`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`). Only Leo can
+  create it (browser OAuth); operator task 14568 provisions it, by the recipe in `OPERATIONS.md`.
+  Until it exists the arm skips as `no_credentials`.
 - Nothing else is novel: every substrate item in §Premise exists on main.
 
 ## Cross-PRD relationship
