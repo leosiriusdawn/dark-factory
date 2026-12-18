@@ -38,7 +38,9 @@ class EvalConfig:
     """One model/backend configuration for evaluation."""
 
     name: str
-    backend: str          # 'claude' | 'codex' | 'gemini' | 'pi' | 'zcode' | 'mimo'
+    # 'claude' | 'codex' | 'gemini' | 'pi' | 'zcode' | 'mimo'. 'gemini' is
+    # Google's Gemini models through the Antigravity CLI (agy).
+    backend: str
     model: str            # model name for that backend
     effort: str | None    # backend-specific effort/reasoning level
     # Which ROLE this candidate puts under test (eval-revival θ / C4 OFAT
@@ -523,7 +525,8 @@ def get_config_by_name(name: str) -> EvalConfig | None:
     """Look up an eval config by name (implementer, architect, named native implementer candidates, OR ν/ξ candidates).
 
     ν's ``claude_endpoint_candidates()``, ξ's ``codex_pi_candidates()``,
-    ω's ``zcode_candidates()`` and ``mimo_code_candidates()`` bundles are searched LAST, and built only when no static config matched:
+    ω's ``zcode_candidates()`` and ``mimo_code_candidates()``, and
+    ``antigravity_candidates()`` bundles are searched LAST, and built only when no static config matched:
     they are built fresh per call, and building a ν bundle logs a WARNING for
     each missing credential or base URL, which a static lookup must not emit.
     This stays the single by-name resolver for every eval config family
@@ -584,6 +587,7 @@ def registered_configs() -> Iterator[EvalConfig]:
     yield from codex_pi_candidates()
     yield from zcode_candidates()
     yield from mimo_code_candidates()
+    yield from antigravity_candidates()
 
 
 def _find_registered(name: str) -> EvalConfig | None:
@@ -753,6 +757,10 @@ GLM_FLASH_MODEL = 'glm-5.3-flash'
 DEEPSEEK_MODEL = 'deepseek-flash'
 MIMO_PRO_MODEL = 'mimo-v2.6-pro'
 MIMO_FLASH_MODEL = 'mimo-v2.6-flash'
+# Gemini 4 Neon, admitted at gate 5393 by Leo's ruling only on the Antigravity
+# plan sign-in, never the metered key. agy resolves this id with --effort to a
+# listed variant (gemini-4-neon-high): plans/antigravity-harness-probe-2026-12.md.
+GEMINI_NEON_MODEL = 'gemini-4-neon'
 
 
 def _mimo_base_url() -> str:
@@ -922,6 +930,14 @@ CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
     # 2026-10-31; the Token Plan bills credits (PRD decision 16).
     MIMO_PRO_MODEL: CandidateEndpointPrice(0.435, 0.87, CostBasis.SUBSCRIPTION),
     MIMO_FLASH_MODEL: CandidateEndpointPrice(0.14, 0.28, CostBasis.SUBSCRIPTION),
+    # Gemini 4 Neon's list rates from https://ai.google.dev/gemini-api/docs/pricing,
+    # retrieved 2026-12-17. Google caches implicitly only; cache writes bill at
+    # 1.25x input from 2027-01-12, and agy reports no cache-write class, so no
+    # cache-write rate is set. The Antigravity plan bills an opaque quota, not
+    # these dollars, so the cell's dollars are imputed (PRD decision 16).
+    GEMINI_NEON_MODEL: CandidateEndpointPrice(
+        3.00, 15.00, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.15,
+    ),
 }
 
 
@@ -1016,3 +1032,24 @@ def mimo_code_candidates() -> list[EvalConfig]:
         replace(_mimo_endpoint_config(f'{stem}-endpoint', model), name=f'{stem}-mimocode', backend='mimo')
         for stem, model in (('mimo-v2.6-pro', MIMO_PRO_MODEL), ('mimo-v2.6-flash', MIMO_FLASH_MODEL))
     ]
+
+
+def antigravity_candidates() -> list[EvalConfig]:
+    """Gemini 4 Neon on the Antigravity CLI (agy), signed in to the Antigravity plan.
+
+    No Claude-harness control exists: Google serves no Anthropic-format
+    endpoint, so the arm is compared with production only (PRD decision 15).
+    The sign-in, not an env credential, is what the open policy checks
+    (shadow_open_policy.py::candidate_has_credentials).
+    """
+    return [
+        EvalConfig(
+            'gemini-4-neon-high-antigravity', 'gemini', GEMINI_NEON_MODEL, 'high',
+            role=RoleUnderTest.IMPLEMENTER, endpoint_kind=EndpointKind.VENDOR_CLOUD,
+        ),
+    ]
+
+
+def antigravity_plan_models() -> frozenset[str]:
+    """The models an Antigravity-plan sign-in buys: they bill the plan's quota, never credits."""
+    return frozenset(c.model for c in antigravity_candidates())

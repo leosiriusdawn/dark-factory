@@ -10,7 +10,7 @@ from datetime import UTC, datetime, time
 import pytest
 
 from orchestrator.agents.token_pricing import TokenUsage
-from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES
+from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, antigravity_plan_models
 from orchestrator.evals.credits import (
     CREDIT_TARIFFS,
     CreditCharge,
@@ -95,12 +95,14 @@ def test_an_inverted_window_is_refused_naming_both_instants() -> None:
     assert ended_at.isoformat() in str(raised.value)
 
 
-def test_every_subscription_price_row_has_a_credit_tariff_and_no_other() -> None:
+def test_every_subscription_price_row_has_one_plan_billing_and_no_other() -> None:
+    """A subscription row bills a credit tariff or the Antigravity plan's quota, never both, never neither."""
     subscription = {
         model for model, price in CANDIDATE_ENDPOINT_PRICES.items()
         if price.cost_basis is CostBasis.SUBSCRIPTION
     }
-    assert subscription == set(CREDIT_TARIFFS)
+    assert subscription == set(CREDIT_TARIFFS) | antigravity_plan_models()
+    assert not set(CREDIT_TARIFFS) & antigravity_plan_models()
     assert set(CREDIT_TARIFFS) == {'glm-5.4', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash'}
 
 
