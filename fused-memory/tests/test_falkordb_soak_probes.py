@@ -8,6 +8,7 @@ shape, built from production's expected index set by the shared
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Mapping
@@ -610,19 +611,29 @@ VECTORF32, VALUE_NULL = 12, 1
 class CypherCapture:
     """A GraphHandle that records the Cypher production's two reads issue, answering each with an empty shape."""
 
-    name = GRAPH
-
     def __init__(self) -> None:
         self.compact: list[str] = []
         self.ro: list[tuple[str, dict]] = []
 
-    async def ro_query_compact(self, cypher: str, *, op: str) -> list:
+    @property
+    def name(self) -> str:
+        return GRAPH
+
+    async def query(self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
+                    server_timeout_ms: int | None = None) -> Any:
+        raise AssertionError('a read issued a write')
+
+    async def ro_query(self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
+                       server_timeout_ms: int | None = None) -> Any:
+        self.ro.append((cypher, dict(params or {})))
+        return FakeResult([])
+
+    async def ro_query_compact(self, cypher: str, *, op: str) -> Any:
         self.compact.append(cypher)
         return [[], [[[VALUE_NULL, None]]], []]
 
-    async def ro_query(self, cypher: str, params: dict | None = None, *, op: str) -> FakeResult:
-        self.ro.append((cypher, dict(params or {})))
-        return FakeResult([])
+    async def delete(self, *, op: str) -> None:
+        raise AssertionError('a read deleted the graph')
 
 
 async def _production_cypher(edge_uuid: str) -> tuple[str, tuple[str, dict]]:
@@ -692,13 +703,12 @@ class TestRelationshipReads:
                         '--sample', str(sample_file), '--out', str(out)], connect=lambda endpoint: client)
         return rc, json.loads(out.read_text()) if out.exists() else None, client
 
-    @pytest.mark.asyncio
-    async def test_the_issued_cypher_is_production_own(self, tmp_path: Path) -> None:
+    def test_the_issued_cypher_is_production_own(self, tmp_path: Path) -> None:
         raw = RawGraph({'edge-0': TOKENS}, {'edge-0'})
 
         self._run(tmp_path, raw)
 
-        compact, presence = await _production_cypher('edge-0')
+        compact, presence = asyncio.run(_production_cypher('edge-0'))
         assert ('GRAPH.RO_QUERY', GRAPH, compact, '--compact') == raw.commands[0]
         assert presence == raw.ro[0]
         assert len(raw.commands) == len(raw.ro) == 4

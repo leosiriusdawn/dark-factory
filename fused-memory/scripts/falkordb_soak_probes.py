@@ -27,6 +27,14 @@ connecting: per item the intersection, union and Jaccard of the two lists, and
 per kind the mean and minimum Jaccard, the identical lists and the changed top
 results. An item that errored on either side is counted, not scored.
 
+``relationship-reads`` (R9) runs, per sampled edge uuid, production's own two
+undirected RELATES_TO reads, imported from cross_graph_move so a renamed or
+changed statement is measured as production issues it: the ``--compact``
+fact_embedding read and the presence probe, through a BudgetedGraph. It
+records presence, and the embedding reply's length, width and sha256, never
+its text. ``compare-reads`` lists the uuids whose presence, digest or errors
+differ between two such files, without connecting.
+
 Every subcommand that connects refuses production and the shared scratch
 server through _falkordb_soak_common.require_soak_endpoint before it connects.
 """
@@ -35,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -58,7 +67,12 @@ from fused_memory.backends.falkor_indices import (
     plan_index_statements,
     resolve_header_positions,
 )
+from fused_memory.backends.graph_access import BudgetedGraph
 from fused_memory.config.falkordb_endpoints import FalkorEndpoint
+from fused_memory.maintenance.cross_graph_move import (
+    _read_edge_fact_embedding,
+    _relates_to_edge_already_in_target,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
@@ -382,6 +396,81 @@ def overlap(control: Mapping[str, Any], candidate: Mapping[str, Any]) -> tuple[K
     return tuple(kinds)
 
 
+#: Generous: each read is a one-row lookup by uuid, and relationship-reads issues no write.
+RELATIONSHIP_READ_BUDGET_S = 300.0
+RELATIONSHIP_WRITE_BUDGET_S = 300.0
+RELATIONSHIP_READS_OP = 'soak_relationship_reads'
+COMPARED_READ_FIELDS = ('edge_present', 'embedding_present', 'embedding_sha256', 'errors')
+
+
+def _embedding_facts(reply: str | None) -> dict[str, Any]:
+    """What is recorded of a ``--compact`` fact_embedding reply: never its text, only its size and digest."""
+    if reply is None:
+        return {'embedding_present': False}
+    inner = reply[1:-1].strip()
+    return {'embedding_present': True, 'embedding_length': len(reply),
+            'embedding_width': len(inner.split(',')) if inner else 0,
+            'embedding_sha256': hashlib.sha256(reply.encode()).hexdigest()}
+
+
+def _read_error(read: str, exc: Exception) -> dict[str, str]:
+    return {'read': read, 'type': type(exc).__name__, 'message': str(exc)}
+
+
+async def read_relationship_reads(raw_graph: Any, sample: Sample) -> list[dict[str, Any]]:
+    """Per sampled edge uuid, production's undirected fact_embedding read and RELATES_TO presence probe."""
+    graph = BudgetedGraph(raw_graph, name=sample.graph, read_budget_s=RELATIONSHIP_READ_BUDGET_S,
+                          write_budget_s=RELATIONSHIP_WRITE_BUDGET_S)
+    edges = []
+    for edge in sample.edges:
+        entry: dict[str, Any] = {'uuid': edge.uuid, 'edge_present': None, 'embedding_present': None,
+                                 'embedding_length': None, 'embedding_width': None, 'embedding_sha256': None,
+                                 'errors': []}
+        try:
+            entry.update(_embedding_facts(
+                await _read_edge_fact_embedding(graph, edge.uuid, op=RELATIONSHIP_READS_OP)))
+        except Exception as exc:
+            entry['errors'].append(_read_error('fact_embedding', exc))
+        try:
+            entry['edge_present'] = await _relates_to_edge_already_in_target(graph, edge.uuid,
+                                                                             op=RELATIONSHIP_READS_OP)
+        except Exception as exc:
+            entry['errors'].append(_read_error('presence', exc))
+        edges.append(entry)
+    return edges
+
+
+async def _relationship_reads_and_close(client: Any, sample: Sample) -> dict[str, Any]:
+    try:
+        edges = await read_relationship_reads(client.select_graph(sample.graph), sample)
+    finally:
+        await client.aclose()
+    return {'graph': sample.graph, 'seed': sample.seed, 'edges': edges}
+
+
+@dataclass(frozen=True)
+class ReadDifference:
+    uuid: str
+    fields: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReadsComparison:
+    differing: tuple[ReadDifference, ...]
+    equal: int
+
+
+def compare_reads(control: Mapping[str, Any], candidate: Mapping[str, Any]) -> ReadsComparison:
+    """The uuids whose presence, embedding digest or errors differ between two relationship-reads files."""
+    _same_sample(control, candidate, ('edges',))
+    differing = []
+    for left, right in zip(control['edges'], candidate['edges'], strict=True):
+        fields = tuple(field for field in COMPARED_READ_FIELDS if left[field] != right[field])
+        if fields:
+            differing.append(ReadDifference(left['uuid'], fields))
+    return ReadsComparison(tuple(differing), len(control['edges']) - len(differing))
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = LoudArgumentParser(description='Probes of the FalkorDB re-soak against one private soak server.')
     endpoint = LoudArgumentParser(add_help=False)
@@ -401,10 +490,15 @@ def _build_parser() -> argparse.ArgumentParser:
                                  help="each sampled item's search / search_nodes result uuids (R1)")
     search.add_argument('--graph', required=True)
     search.add_argument('--sample', type=Path, required=True, help="a falkordb_soak_workload.py 'sample' file")
-    compare = commands.add_parser('overlap', help='compare two search-results files; connects to nothing')
-    compare.add_argument('control', type=Path)
-    compare.add_argument('candidate', type=Path)
-    compare.add_argument('--out', type=Path, required=True)
+    reads = commands.add_parser('relationship-reads', parents=[endpoint],
+                                help="production's two undirected RELATES_TO reads per sampled edge (R9)")
+    reads.add_argument('--graph', required=True)
+    reads.add_argument('--sample', type=Path, required=True, help="a falkordb_soak_workload.py 'sample' file")
+    for name, compared in (('overlap', 'search-results'), ('compare-reads', 'relationship-reads')):
+        compare = commands.add_parser(name, help=f'compare two {compared} files; connects to nothing')
+        compare.add_argument('control', type=Path)
+        compare.add_argument('candidate', type=Path)
+        compare.add_argument('--out', type=Path, required=True)
     return parser
 
 
@@ -430,15 +524,35 @@ def _overlap_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _compare_reads_command(args: argparse.Namespace) -> int:
+    control, candidate = (json.loads(path.read_text()) for path in (args.control, args.candidate))
+    try:
+        comparison = compare_reads(control, candidate)
+    except SampleMismatch as exc:
+        return _refused(exc)
+    _write_json(args.out, {'control': str(args.control), 'candidate': str(args.candidate),
+                           'graph': control['graph'], 'seed': control['seed'], **asdict(comparison)})
+    print(f'{len(comparison.differing)} differing, {comparison.equal} equal: written to {args.out}')
+    return 0
+
+
+def _read_sample(args: argparse.Namespace) -> Sample | None:
+    sample = Sample.from_json(json.loads(args.sample.read_text()))
+    return sample if sample.graph == args.graph else None
+
+
 def _connected_command(args: argparse.Namespace, endpoint: FalkorEndpoint, connect: Callable[[FalkorEndpoint], Any],
                        backend_factory: BackendFactory) -> int:
     record: dict[str, Any] = {'endpoint': endpoint.uri, 'read_at': datetime.now(UTC).isoformat(timespec='seconds')}
-    if args.command == 'search-results':
-        sample = Sample.from_json(json.loads(args.sample.read_text()))
-        if sample.graph != args.graph:
-            return _refused(f'sample is of graph {sample.graph!r}, not {args.graph!r}')
-        os.environ.setdefault('GRAPHITI_TELEMETRY_ENABLED', 'false')
-        record.update(asyncio.run(_search_and_close(backend_factory(connect(endpoint), sample), sample)))
+    if args.command in ('search-results', 'relationship-reads'):
+        sample = _read_sample(args)
+        if sample is None:
+            return _refused(f'the sample in {args.sample} is not of graph {args.graph!r}')
+        if args.command == 'relationship-reads':
+            record.update(asyncio.run(_relationship_reads_and_close(connect(endpoint), sample)))
+        else:
+            os.environ.setdefault('GRAPHITI_TELEMETRY_ENABLED', 'false')
+            record.update(asyncio.run(_search_and_close(backend_factory(connect(endpoint), sample), sample)))
     elif args.command == 'in-list':
         try:
             record.update(asyncio.run(_in_list_and_close(connect(endpoint), args.graph)))
@@ -456,6 +570,8 @@ def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], A
     args = _build_parser().parse_args(argv)
     if args.command == 'overlap':
         return _overlap_command(args)
+    if args.command == 'compare-reads':
+        return _compare_reads_command(args)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
     except REFUSED_TARGETS as exc:
