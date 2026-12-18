@@ -661,6 +661,20 @@ def _rate_at(series: LandingRateSeries, instant: datetime) -> float:
     return series['values'][series['labels'].index(instant.isoformat())]
 
 
+def _trailing_span(hours: int) -> timedelta:
+    """How far back each landing-rate point of an *hours* window counts, as the producer serves it.
+
+    The counting tests place landings relative to this span and leave the span's value to
+    ``TestTrailingLandingRates::test_trailing_window_ladder_tiers``.
+    """
+    return timedelta(minutes=trailing_landing_rates((), now=RATE_NOW, hours=hours)['trailing_minutes'])
+
+
+def _per_day(landings: int, series: LandingRateSeries) -> float:
+    """*landings* in one point's trailing window, as the landings/day *series* serves for that point."""
+    return round(landings * 1440 / series['trailing_minutes'], 2)
+
+
 class TestTrailingLandingRates:
     @pytest.mark.parametrize('hours,expected', [
         (24, 360),
@@ -693,7 +707,7 @@ class TestTrailingLandingRates:
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][-1] == 4.0
+        assert series['values'][-1] == _per_day(1, series)
         assert series['window_mean_per_day'] == 2.0
         assert series['values'][-1] != series['window_mean_per_day']
 
@@ -712,12 +726,17 @@ class TestTrailingLandingRates:
         assert series['values'] == [0] * len(series['labels'])
 
     def test_the_rate_does_not_drop_to_zero_between_landings(self):
-        landed = [RATE_NOW - timedelta(hours=5), RATE_NOW - timedelta(hours=2)]
+        trailing = _trailing_span(24)
+        landed = [RATE_NOW - trailing * 5 / 6, RATE_NOW - trailing / 3]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][-1] == 8.0
-        assert _rate_at(series, RATE_NOW - timedelta(hours=3)) == 4.0
+        assert series['values'][-1] == _per_day(2, series)
+        between = {
+            value for label, value in zip(series['labels'], series['values'], strict=True)
+            if landed[0] <= datetime.fromisoformat(label) < landed[1]
+        }
+        assert between == {_per_day(1, series)}
         since_first = [
             value for label, value in zip(series['labels'], series['values'], strict=True)
             if datetime.fromisoformat(label) >= landed[0]
@@ -726,11 +745,11 @@ class TestTrailingLandingRates:
         assert 0 not in since_first
 
     def test_the_first_point_counts_its_whole_trailing_window(self):
-        landed = [RATE_NOW - timedelta(hours=24 + 3)]
+        landed = [RATE_NOW - timedelta(hours=24) - _trailing_span(24) / 2]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][0] == 4.0
+        assert series['values'][0] == _per_day(1, series)
 
     def test_a_seven_day_trailing_window_divides_by_seven(self):
         week = [RATE_NOW - timedelta(days=day, hours=1) for day in range(6, -1, -1)]
@@ -739,13 +758,13 @@ class TestTrailingLandingRates:
         assert trailing_landing_rates(week[-1:], now=RATE_NOW, hours=720)['values'][-1] == 0.14
 
     def test_each_point_counts_the_half_open_trailing_window_ending_there(self):
-        trailing = timedelta(hours=6)
+        trailing = _trailing_span(24)
         landed = [RATE_NOW - trailing, RATE_NOW]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][-1] == 4.0
-        assert _rate_at(series, RATE_NOW - trailing) == 4.0
+        assert series['values'][-1] == _per_day(1, series)
+        assert _rate_at(series, RATE_NOW - trailing) == _per_day(1, series)
 
     def test_the_window_mean_is_per_day_of_the_window_not_an_average_of_points(self):
         landed = [RATE_NOW - timedelta(hours=49), RATE_NOW - timedelta(hours=1)]
@@ -756,11 +775,11 @@ class TestTrailingLandingRates:
         assert series['values'][0] == 0
 
     def test_a_landing_in_the_trailing_lead_in_is_outside_the_window_mean(self):
-        landed = [RATE_NOW - timedelta(hours=24 + 3)]
+        landed = [RATE_NOW - timedelta(hours=24) - _trailing_span(24) / 2]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][0] == 4.0
+        assert series['values'][0] == _per_day(1, series)
         assert series['window_mean_per_day'] == 0
 
     def test_the_window_mean_counts_the_half_open_window_ending_now(self):
@@ -812,9 +831,9 @@ class TestLandingRate:
 
         series = fresh_read(await landing_rate(store, hours=24, now=RATE_NOW), RATE_NOW)
 
-        assert series['values'][-1] == 16.0
+        assert series['values'][-1] == _per_day(4, series)
         assert series['window_mean_per_day'] == 4.0
-        assert series['trailing_minutes'] == 360
+        assert series['trailing_minutes'] == _trailing_span(24) // timedelta(minutes=1)
 
     async def test_no_open_runs_db_is_unknown(self):
         assert_unread(await landing_rate(None, hours=24, now=RATE_NOW), RATE_NOW, 'no runs.db is open')
@@ -1797,7 +1816,8 @@ class TestBuildPerProjectMergeQueue:
                 [ProjectRunsDb('not/a/root', conn, store)], hours=24, now=RATE_NOW,
             )
 
-        assert fresh_read(result['not/a/root']['landing_rate'], RATE_NOW)['values'][-1] == 12.0
+        series = fresh_read(result['not/a/root']['landing_rate'], RATE_NOW)
+        assert series['values'][-1] == _per_day(3, series)
 
     async def test_the_outcome_total_is_the_latency_attempt_total(self, tmp_path):
         """Sketch #9, second half: one row set behind the donut and the latency."""

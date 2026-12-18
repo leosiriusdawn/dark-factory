@@ -329,12 +329,12 @@ def test_the_served_depth_labels_are_spaced_at_the_windows_width(served_bodies, 
     assert gaps == {timedelta(minutes=bucket_minutes)}
 
 
-@pytest.mark.parametrize('window, bucket_minutes, trailing_minutes, now_rate', [
-    ('24h', 15, 360, 4.0),
-    ('7d', 60, 1440, 2.0),
+@pytest.mark.parametrize('window, bucket_minutes, trailing_minutes, now_rate, window_mean', [
+    ('24h', 15, 360, 4.0, 2.0),
+    ('7d', 60, 1440, 2.0, 4 / 7),
 ])
 def test_the_served_landing_rate_is_a_trailing_rate_ending_at_the_request_instant(
-    served_bodies, window, bucket_minutes, trailing_minutes, now_rate,
+    served_bodies, window, bucket_minutes, trailing_minutes, now_rate, window_mean,
 ):
     rate = served_bodies[f'merge_{window}']['MERGE_QUEUE']['dark-factory']['landing_rate']
     assert rate['state'] == 'fresh', 'a readable runs.db landing rate is measured'
@@ -351,7 +351,7 @@ def test_the_served_landing_rate_is_a_trailing_rate_ending_at_the_request_instan
         'of the done merges 2h, 20h, 30h and 70h before T0, only the 2h one lands in the trailing 6 h, '
         'and the 2h and 20h ones land in the trailing day'
     )
-    assert series['window_mean_per_day'] == pytest.approx({'24h': 2.0, '7d': 4 / 7}[window])
+    assert series['window_mean_per_day'] == pytest.approx(window_mean)
 
 
 @pytest.mark.parametrize('generation', sorted(CORPUS_TTL_GENERATIONS))
