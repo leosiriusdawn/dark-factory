@@ -162,7 +162,11 @@ if TYPE_CHECKING:
         MergeQueueStore,
         PersistedMergeRequest,
     )
-    from orchestrator.merge_lane.types import LaneMetadataWrite
+    from orchestrator.merge_lane.types import (
+        IntakeHold,
+        LaneMetadataWrite,
+        QueuedBranch,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1489,7 +1493,7 @@ def create_server(
     task_status_lookup: Callable[[str], Awaitable[str | None]] | None = None,
     task_claimant_lookup: Callable[[str], Awaitable[str | None]] | None = None,
     merge_inflight_registry: Any = None,
-    merge_hold: Callable[[str, Any], Awaitable[Any]] | None = None,
+    merge_hold: Callable[[str, QueuedBranch], Awaitable[IntakeHold | None]] | None = None,
     startup_sweep: bool = True,
     startup_sweep_now: datetime | None = None,
     store_identity: StoreIdentity | None = None,
@@ -5118,7 +5122,7 @@ def create_server(
         # behaving exactly as before until that ring is actually mounted.
         # The file hold of a task no workflow holds (task 10214): prepared here,
         # taken by the lane only if this submission is really enqueued.
-        intake_hold: Any = None
+        intake_hold: IntakeHold | None = None
         if merge_hold is not None:
             try:
                 intake_hold = await merge_hold(merge_req.task_id, queued)
