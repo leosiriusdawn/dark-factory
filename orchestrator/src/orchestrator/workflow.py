@@ -7270,10 +7270,10 @@ class TaskWorkflow:
         """Stamp ``self.task``'s text fingerprint, and *base_commit* unless None, then mirror the fingerprint."""
         assert self.artifacts is not None
         fp = self._current_task_text_fp()
-        self.artifacts.stamp_plan_provenance(
+        stamped = self.artifacts.stamp_plan_provenance(
             self.session_id, task_text_fp=fp, base_commit=base_commit,
         )
-        await self._mirror_plan_text_fp(fp, self.artifacts.read_plan().get('_created_at'))
+        await self._mirror_plan_text_fp(fp, stamped.lifecycle.created_at)
 
     async def _mirror_plan_text_fp(self, fp: str, authored_at: object) -> None:
         mirror = {'plan_text_fp': fp, 'plan_authored_at': authored_at}
@@ -7374,7 +7374,7 @@ class TaskWorkflow:
                 self.task_id,
             )
             return False
-        if self._retired_reviews_since(plan_confirmed_at(plan.to_json())):
+        if self._retired_reviews_since(plan.lifecycle.confirmed_at_utc()):
             logger.info(
                 'Task %s: revalidation skip declined — review rounds retired '
                 'by a quarantine await the architect',

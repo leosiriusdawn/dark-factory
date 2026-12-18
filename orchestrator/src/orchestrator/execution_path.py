@@ -148,16 +148,17 @@ def is_finished_session_plan(plan: Mapping[str, object]) -> bool:
     INJECTED and stamps them, so it is exactly the state ``_plan()``
     revalidates.
     """
-    if Plan.from_json(plan).state is not PlanState.STAMPED:
+    model = Plan.from_json(plan)
+    if model.state is not PlanState.STAMPED:
         return False
-    steps = [
-        step
-        for column in ('prerequisites', 'steps')
-        if isinstance(items := plan.get(column), list)
-        for step in items
+    # STAMPED has steps, so this is never vacuously true.
+    prerequisites = model.body.get('prerequisites')
+    return all(
+        step.get('status') == StepStatus.DONE
+        for column in (prerequisites if isinstance(prerequisites, tuple) else (), model.steps)
+        for step in column
         if isinstance(step, Mapping)
-    ]
-    return bool(steps) and all(step.get('status') == StepStatus.DONE for step in steps)
+    )
 
 
 def _declared_single_session_path(

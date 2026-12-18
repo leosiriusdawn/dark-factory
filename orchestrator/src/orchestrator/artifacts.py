@@ -380,6 +380,20 @@ class PlanLifecycle:
             return None
         return self.confirmed_by or PlanConfirmation.ARCHITECT
 
+    def confirmed_at_utc(self) -> datetime | None:
+        """When the plan was last confirmed, as an aware datetime; None if unconfirmed or not ISO 8601.
+
+        A naive stamp reads as UTC, as
+        ``escalation_rulings.py::plan_confirmed_at`` reads the raw marker.
+        """
+        if self.confirmed_at is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(self.confirmed_at)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
     def owned_by(self, session_id: str) -> bool:
         """Whether *session_id* planned this plan or last revalidated it."""
         return session_id in (self.session_id, self.revalidated_by_session)

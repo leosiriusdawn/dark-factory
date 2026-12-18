@@ -8,6 +8,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +212,17 @@ class TestConfirmation:
         plan = Plan.from_json(document)
         assert plan.lifecycle.confirmed_by is None
         assert plan.body['_confirmed_by'] == 'nobody'
+
+    @pytest.mark.parametrize(('confirmed_at', 'expected'), [
+        pytest.param(None, None, id='unconfirmed'),
+        pytest.param('2026-12-01T05:00:00+02:00', datetime(2026, 12, 1, 3, tzinfo=UTC), id='aware'),
+        pytest.param('2026-12-01T03:00:00', datetime(2026, 12, 1, 3, tzinfo=UTC), id='naive-reads-as-utc'),
+        pytest.param('yesterday', None, id='not-iso-8601'),
+    ])
+    def test_the_confirmation_time_reads_as_an_aware_datetime(
+        self, confirmed_at: str | None, expected: datetime | None,
+    ):
+        assert PlanLifecycle(confirmed_at=confirmed_at).confirmed_at_utc() == expected
 
 
 class TestLifecycleConstruction:
