@@ -713,6 +713,18 @@ class TestOtherCoverageSources:
         assert _build(sources={'k': (), 'other': ()}, unavailable_keys={'k'},
                       primary_keys=['other']).headline.coverage_state == 'full'
 
+    def test_an_unavailable_key_reports_no_count_even_with_evidence(self):
+        # A source declared unreadable shows no raw count, whatever rows reached
+        # the builder, so the bins agree with its unknown total (INV-11).
+        evidence = (WeightedInstant(NOW_1347 - timedelta(hours=3)),)
+        series = _build(sources={'k': evidence, 'other': ()}, unavailable_keys={'k'})
+        line = _bin_line(series, 'k')
+        assert all(count is None for count in line.counts)
+        assert all(projected is None for projected in line.projected_values)
+        assert all(value is None for value in line.values)
+        assert series.headline.by_key['k'].total is None
+        validate_rate_series(series.to_wire())
+
     def test_all_window_warms_up_for_one_trailing_window(self):
         epoch = NOW_1347 - timedelta(days=30)
         series = _build(window_key='all', store_epoch=epoch)

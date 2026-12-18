@@ -826,8 +826,13 @@ def _bin_point(
     ``count`` is the raw partition sum whenever the key covers any of the bin
     or the bin holds evidence (an increment landing exactly on the
     left-closed effective start can sit in a bin with no covered seconds), so
-    ``Σ counts == total`` holds even where ``value`` is withheld.
+    ``Σ counts == total`` holds even where ``value`` is withheld. An
+    unavailable key reports nothing, not even rows that reached the builder,
+    so its bins agree with its unknown total (INV-11).
     """
+    if model.frame.unavailable:
+        return _BinPoint(None, None, None,
+                         None if edge.insufficient_exposure else HoleReason.SOURCE_UNAVAILABLE)
     edge_start, edge_end = _to_us(edge.start), _to_us(edge.end)
     effective_start = _effective_start(model, span_start)
     low, high = max(edge_start, effective_start), min(edge_end, model.frame.end)
