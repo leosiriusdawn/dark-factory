@@ -281,6 +281,7 @@ class TestFailureStreakEscape:
         assert cleared.paused_at is not None
         row = rig.store.get_shadow_storm(PROJECT_ID)
         assert row.paused is False
+        assert row.resumed_at is not None
         assert rig.coordinator.storm_state().paused is False
         [event] = rig.events_of(EventType.shadow_storm_resumed)
         assert event['data'] == {
