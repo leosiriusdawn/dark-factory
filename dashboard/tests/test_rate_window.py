@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import dataclasses
 import random
+from collections.abc import Mapping, MutableMapping
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
 
 import pytest
 
@@ -26,6 +26,7 @@ from dashboard.data.rate_window import (
     TickLabel,
     align_ceil,
     align_floor,
+    parse_enum,
 )
 
 NOW_1347 = datetime(2026, 12, 18, 13, 47, tzinfo=UTC)
@@ -65,9 +66,12 @@ class TestStepConstructors:
         with pytest.raises(ValueError, match='origin'):
             FixedStep(minutes=60, origin=datetime(1970, 1, 1))
 
-    def test_calendar_step_rejects_unknown_unit(self):
+    def test_parse_enum_rejects_an_unknown_calendar_unit(self):
         with pytest.raises(ValueError, match="unit.*'fortnight'"):
-            CalendarStep(unit=cast(Any, 'fortnight'))
+            parse_enum(CalendarUnit, 'unit', 'fortnight')
+
+    def test_parse_enum_accepts_the_prd_plain_string(self):
+        assert parse_enum(CalendarUnit, 'unit', 'quarter') is CalendarUnit.QUARTER
 
     def test_calendar_step_rejects_zero_count(self):
         with pytest.raises(ValueError, match='count.*0'):
@@ -77,9 +81,6 @@ class TestStepConstructors:
         assert CalendarStep(unit=CalendarUnit.QUARTER).months == 3
         assert CalendarStep(unit=CalendarUnit.YEAR, count=1).months == 12
         assert CalendarStep(unit=CalendarUnit.MONTH, count=2).months == 2
-
-    def test_calendar_step_accepts_the_prd_plain_string(self):
-        assert CalendarStep(unit=cast(Any, 'quarter')).unit is CalendarUnit.QUARTER
 
 
 class TestAlignFixed:
@@ -227,8 +228,8 @@ class TestRateWindowSpecTable:
             assert tick_step.origin == origin
 
     def test_mapping_is_read_only(self):
-        with pytest.raises(TypeError):
-            cast(Any, RATE_WINDOW_SPEC)['24h'] = RATE_WINDOW_SPEC['7d']
+        assert isinstance(RATE_WINDOW_SPEC, Mapping)
+        assert not isinstance(RATE_WINDOW_SPEC, MutableMapping)
 
 
 # Each case changes the valid 24h spec so that exactly ONE structural invariant
