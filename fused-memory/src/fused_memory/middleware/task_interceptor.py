@@ -3247,15 +3247,23 @@ class TaskInterceptor:
         to a ``CandidateTask`` via :meth:`_build_candidate`; entries with no
         title are skipped (the curator cannot embed a candidate it cannot
         read a title from) as are non-dict entries and entries with no
-        usable id. Every ``record_task`` call is independently guarded — a
-        single failure is logged and does not prevent the remaining tasks in
-        the batch from being recorded. This method never raises: if the
+        usable id.
+
+        The ``record_task`` calls run concurrently, because ``commit_planning``
+        blocks on this method: its latency tracks the slowest single record
+        rather than the sum of them (task 4141). Each call is still
+        independently guarded — a single failure is logged and does not
+        prevent the remaining tasks in the batch from being recorded. A
+        project's first indexed batch cannot race its own collection
+        creation; ``task_curator.py::TaskCurator._ensure_collection`` makes
+        concurrent first writers safe. This method never raises: if the
         curator is disabled/unavailable, it is a no-op.
         """
         curator = await self._get_curator()
         if curator is None:
             return
         project_id = resolve_project_id(project_root)
+        entries: list[tuple[str, CandidateTask]] = []
         for task in tasks:
             if not isinstance(task, dict):
                 continue
@@ -3265,27 +3273,38 @@ class TaskInterceptor:
             task_id = str(task.get('id') or '')
             if not task_id:
                 continue
-            # Unlike the ticket path (_dispatch_ticket_decision, which pairs
-            # note_created + record_task under _curator_lock(project_id) to
-            # preserve the R3 in-memory dedup invariant — see the
-            # _curator_locks note in __init__), this seam intentionally
-            # skips both the lock and note_created. record_task is an
-            # idempotent UUID5-keyed upsert (task_curator.py), so corpus
-            # visibility — the goal here — is achieved regardless. The
-            # trade-off: these committed tasks never land in the curator's
-            # in-memory recent-created snapshot, so a concurrent add_task
-            # for a near-duplicate falls back to the (now up to date)
-            # corpus search instead of the in-memory pre-LLM check. A minor
-            # consistency gap, not a correctness break — deliberate, not an
-            # oversight.
-            try:
-                await curator.record_task(task_id, candidate, project_id)
-            except Exception:
-                logger.warning(
-                    'index_committed_tasks: record_task failed for %s',
-                    task_id,
-                    exc_info=True,
-                )
+            entries.append((task_id, candidate))
+        # Unlike the ticket path (_dispatch_ticket_decision, which pairs
+        # note_created + record_task under _curator_lock(project_id) to
+        # preserve the R3 in-memory dedup invariant — see the
+        # _curator_locks note in __init__), this seam intentionally
+        # skips both the lock and note_created. record_task is an
+        # idempotent UUID5-keyed upsert (task_curator.py), so corpus
+        # visibility — the goal here — is achieved regardless. The
+        # trade-off: these committed tasks never land in the curator's
+        # in-memory recent-created snapshot, so a concurrent add_task
+        # for a near-duplicate falls back to the (now up to date)
+        # corpus search instead of the in-memory pre-LLM check. A minor
+        # consistency gap, not a correctness break — deliberate, not an
+        # oversight.
+        await asyncio.gather(*(
+            self._record_committed_task(curator, task_id, candidate, project_id)
+            for task_id, candidate in entries
+        ))
+
+    @staticmethod
+    async def _record_committed_task(
+        curator: TaskCurator, task_id: str, candidate: CandidateTask, project_id: str,
+    ) -> None:
+        """Record one committed task in the curator corpus; a failure is logged, never raised."""
+        try:
+            await curator.record_task(task_id, candidate, project_id)
+        except Exception:
+            logger.warning(
+                'index_committed_tasks: record_task failed for %s',
+                task_id,
+                exc_info=True,
+            )
 
     @staticmethod
     def _parse_metadata(kwargs: dict[str, Any]) -> dict:
