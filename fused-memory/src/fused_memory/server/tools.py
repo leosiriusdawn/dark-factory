@@ -26,6 +26,7 @@ from shared.delivered_check_polarity import extract_delivered_checks
 from shared.project_id import normalize_project_id
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
+from shared.task_priorities import PRIORITY_TIERS
 from shared.task_statuses import ACTIVE
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_submit import is_ticket_id, looks_like_task_id
@@ -407,11 +408,11 @@ class _CascadePreflightOutcome(NamedTuple):
 # ---------------------------------------------------------------------------
 # Scheduler-override constants
 #
-# These are intentional duplicates of orchestrator.overrides._SCHEMA and
-# orchestrator.config.PRIORITY_RANK.  fused-memory has no orchestrator
-# dependency in pyproject.toml; adding one would invert the dependency graph.
-# (TERMINAL_STATUSES and ACTIVE_TASK_STATUSES are imported directly from their
-# canonical homes rather than duplicated here — see _VALID_TASK_STATUSES below.)
+# _OVERRIDE_SCHEMA is an intentional duplicate of orchestrator.overrides._SCHEMA.
+# fused-memory has no orchestrator dependency in pyproject.toml; adding one
+# would invert the dependency graph.  (The priority tiers, TERMINAL_STATUSES
+# and ACTIVE_TASK_STATUSES are imported from their canonical homes in shared
+# rather than duplicated here — see _VALID_TASK_STATUSES below.)
 # ---------------------------------------------------------------------------
 
 _OVERRIDE_SCHEMA = """\
@@ -457,10 +458,6 @@ async def _migrate_overrides_source_column(db: aiosqlite.Connection) -> None:
     except aiosqlite.OperationalError as exc:
         if 'duplicate column name' not in str(exc):
             raise
-
-# Mirrors orchestrator/src/orchestrator/config.py PRIORITY_RANK keys.
-# Source of truth: orchestrator/src/orchestrator/config.py:27.
-_PRIORITY_TIERS: tuple[str, ...] = ('critical', 'high', 'medium', 'low', 'polish')
 
 # Valid field names for clear_task_priority_override.
 # Mirrors orchestrator.overrides.OverrideStore.clear_override validation at
@@ -12336,9 +12333,9 @@ def create_mcp_server(
             return _normalized
         project_root = _normalized
 
-        if boost_tier is not None and boost_tier not in _PRIORITY_TIERS:
+        if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
             return {
-                'error': f'boost_tier must be one of {list(_PRIORITY_TIERS)}; got {boost_tier!r}',
+                'error': f'boost_tier must be one of {list(PRIORITY_TIERS)}; got {boost_tier!r}',
                 'error_type': 'ValidationError',
             }
 
