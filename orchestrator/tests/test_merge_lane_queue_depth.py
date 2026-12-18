@@ -30,7 +30,7 @@ from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     MergeLane,
     MergeOutcome,
@@ -153,4 +153,41 @@ class TestPipelineDepthIsTheSnapshotDepth:
             outcomes = await _outcomes([head, *followers])
         assert {t: o.status for t, o in outcomes.items()} == dict.fromkeys(
             ('bh', *_FOLLOWERS), 'done',
+        )
+
+
+class TestTheEventsReportThePipelineDepth:
+
+    async def test_the_events_report_the_pipeline_depth(self, tmp_path: Path) -> None:
+        scene = _Scene(tmp_path)
+        head = await scene.request('bh')
+        followers = [await scene.request(t) for t in _FOLLOWERS]
+        release, entered = asyncio.Event(), asyncio.Event()
+        lane = scene.lane(FakeVerifier(sequence=[hangs_until(release, entered=entered)]))
+        async with running_lane(lane):
+            try:
+                await scene.submit(head, lane)
+                await wait_responsive(entered.wait(), label='head verify entry')
+                for req in followers:
+                    await scene.submit(req, lane)
+                await poll_responsive(
+                    lambda: any(t in _FOLLOWERS for t, _ in scene.rows('merge_dequeued')),
+                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='a follower to be dequeued',
+                )
+            finally:
+                release.set()
+            outcomes = await _outcomes([head, *followers])
+        assert {t: o.status for t, o in outcomes.items()} == dict.fromkeys(
+            ('bh', *_FOLLOWERS), 'done',
+        )
+
+        queued = scene.rows('merge_queued')
+        assert [(t, row['queue_depth']) for t, row in queued] == [
+            ('bh', 1), ('b1', 2), ('b2', 3), ('b3', 4),
+        ]
+        dequeued = scene.rows('merge_dequeued')
+        assert [row['queue_depth'] for t, row in dequeued if t == 'bh'] == [1]
+        first_follower = next(row for t, row in dequeued if t in _FOLLOWERS)
+        assert first_follower['queue_depth'] == 4, (
+            'the head in verify, the picked follower and the two still waiting'
         )
