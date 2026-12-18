@@ -272,3 +272,36 @@ class TestSourceModules:
     def test_an_unparseable_member_src_record_re_raises_its_syntax_error(self) -> None:
         with pytest.raises(SyntaxError, match='invalid syntax'):
             scan.source_modules((_unparseable('shared/src/shared/broken.py'),))
+
+
+@pytest.fixture(scope='module')
+def live_modules(first_party_tree: tuple[ParsedFile, ...]) -> tuple[scan.SourceModule, ...]:
+    return scan.source_modules(first_party_tree)
+
+
+@pytest.fixture(scope='module')
+def live_deferrals(live_modules: tuple[scan.SourceModule, ...]) -> tuple[scan.Deferral, ...]:
+    return scan.classify_deferrals(live_modules)
+
+
+class TestWholeTreeGate:
+    def test_no_member_source_defers_an_import_it_already_loads(
+        self, live_deferrals: tuple[scan.Deferral, ...]
+    ) -> None:
+        offenders = [d for d in live_deferrals if d.kind is ALREADY_LOADED]
+        assert not offenders, '\n'.join(
+            f'{d.path}:{d.line} {d.importer} defers {", ".join(d.targets)}, which it already '
+            'loads at import time; import it at module level (or, where a test patches the '
+            'source module, through a module binding)'
+            for d in offenders
+        )
+
+    def test_the_sweep_is_not_vacuous(
+        self,
+        live_modules: tuple[scan.SourceModule, ...],
+        live_deferrals: tuple[scan.Deferral, ...],
+    ) -> None:
+        assert len(live_modules) > 1000
+        kinds = {d.kind for d in live_deferrals}
+        assert LAZY in kinds
+        assert CLOSES_CYCLE in kinds
