@@ -2,7 +2,7 @@
 
 ``seed-aof-shape`` writes the shape behind FalkorDB #3483 into a server's AOF:
 on ``soak_shape_<n>`` graphs, production's own index-creation statements
-(falkor_indices.plan_index_statements: per-property RANGE, verbatim FULLTEXT),
+(falkor_indices.plan_index_statements: CREATE FULLTEXT INDEX per label, per-property RANGE),
 a few Entity/RELATES_TO writes carrying the indexed properties, and a
 GRAPH.DELETE on alternate cycles, so a deleted name is re-created and at least
 one indexed graph survives. The restart soak then reloads that AOF. A statement

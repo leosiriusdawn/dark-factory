@@ -6425,7 +6425,11 @@ silently while the logs read as success. Measured on a replica of the trap
 graphs' starting state, Entity's composite would lose all 4 of its range
 properties and RELATES_TO's all 7 (PRD §"The crux"). The fix is one range statement per property
 (`fused-memory/src/fused_memory/backends/falkor_indices.py::range_create_statement`),
-with fulltext statements issued as upstream emits them. Per-property
+with one `CREATE FULLTEXT INDEX` per label over its missing fulltext
+properties, which carries graphiti's stopwords when a node label has no
+fulltext index yet
+(`fused-memory/src/fused_memory/backends/falkor_indices.py::fulltext_create_statement`).
+Per-property
 statements converge to the same index state the composite builds on a virgin
 graph (PRD D1). So:
 
