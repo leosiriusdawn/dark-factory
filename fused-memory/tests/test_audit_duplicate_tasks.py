@@ -537,6 +537,15 @@ class TestPickSurvivorMissingPriority:
         survivor, losers = pick_survivor(group)
         assert survivor['id'] == '261'
 
+    def test_unknown_priority_ranks_below_polish(self):
+        """A non-tier priority string ranks below 'polish', even from the lower id."""
+        group = [
+            _task('280', 'Task U', priority='urgent'),
+            _task('281', 'Task U', priority='polish'),
+        ]
+        survivor, losers = pick_survivor(group)
+        assert survivor['id'] == '281'
+
     @pytest.mark.parametrize(
         'better,worse', list(zip(PRIORITY_TIERS, PRIORITY_TIERS[1:], strict=False)),
     )

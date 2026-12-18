@@ -4534,12 +4534,11 @@ class TestMainTipSweepColdIntervalSecs:
 
 
 class TestPriorityVocabularyIsShared:
-    """config's tier rank and default are shared.task_priorities' own, and its
+    """config's tier rank is shared.task_priorities' own object, and its
     per-tier scoring table is keyed by exactly that vocabulary, in tier order."""
 
     def test_config_priority_rank_is_the_shared_mapping(self):
         assert PRIORITY_RANK is task_priorities.PRIORITY_RANK
-        assert task_priorities.DEFAULT_TIER == DEFAULT_TIER
 
     def test_tier_base_covers_the_shared_tiers_in_tier_order(self):
         assert list(TIER_BASE) == list(task_priorities.PRIORITY_TIERS)
