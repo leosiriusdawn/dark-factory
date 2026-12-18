@@ -5488,6 +5488,7 @@ class GraphitiBackend:
         Raises:
             PathShapedProjectIdError: *group_id* is path-shaped — raised by
                 ``@_canonicalize_group_args`` before any DB call.
+            StopwordGraphNameError: *group_id* is a FalkorDB stopword (FalkorDB#3348) — raised before any DB call.
             IndexHeaderShapeError: ``CALL db.indexes()`` came back with columns α
                 cannot resolve by name (FalkorDB changed its result shape).  α
                 fails closed on purpose and β must NOT re-read that as "absent":
@@ -5504,7 +5505,7 @@ class GraphitiBackend:
             Exception: whatever the driver raises when it is unreachable, from
                 either the diff read or the ``list_graphs()`` existence probe.
 
-            All five are DELIBERATE fail-closed raises, distinct from the
+            All seven are DELIBERATE fail-closed raises, distinct from the
             per-statement failures absorbed into ``failed``.  A caller wiring this
             into a write path (task γ) must guard for them; a caller that treats
             "it returned" as "indices exist" is reading the contract wrong either
@@ -5523,6 +5524,9 @@ class GraphitiBackend:
         without the lock held.  *group_id* is already canonical — the caller is
         decorated, this is not.
         """
+        # The one place CREATE statements are issued, so the one guard every
+        # caller passes, registry-gated or not (FalkorDB#3348).
+        reject_stopword_graph_name(group_id)
         try:
             records = await self.list_indices(group_id=group_id)
         except (IndexHeaderShapeError, IndexRecordShapeError):
