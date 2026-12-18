@@ -795,6 +795,37 @@ async def test_a_failed_child_write_leaves_the_parent_live_and_a_retry_converges
 
 
 @pytest.mark.asyncio
+async def test_a_repoint_whose_add_fails_leaves_the_dependent_on_its_parent_edge(
+    build_stack: StackBuilder,
+) -> None:
+    """PRD §4.5 step 3: a repoint adds the new edge before removing the old one.
+
+    So a run stopped at the add leaves the dependent still blocked on its parent:
+    it is never dep-free, and cannot be released early.
+    """
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    backend = scripted(stack)
+    family = await _family(stack)
+    backend.fail_for.add(family.dependent)
+
+    result = await _cancel(
+        stack, family.parent,
+        children=_keep_and_repoint(family),
+        superseded_by=[int(family.superseder)],
+        agent_id=_CANCELLER,
+    )
+
+    _assert_refusal(result, 'cancel_children_execution_failed', family.parent)
+    assert (result['failed']['child'], result['failed']['step']) == (
+        family.dependent, 'add_dependency',
+    )
+    # .get(): a task with no edges is absent from the map, and that must read as a mismatch.
+    edges = await stack.backend.get_dependency_edges(stack.root)
+    assert edges.get(int(family.dependent)) == [int(family.parent)]
+    assert (await stack.read(family.parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
 async def test_a_failed_child_read_stops_the_run_at_the_read_step(
     build_stack: StackBuilder,
 ) -> None:
