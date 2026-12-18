@@ -6850,6 +6850,17 @@ class TaskWorkflow:
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
 
+                    # An exit report on disk is the architect's verdict, so it
+                    # is routed rather than discarded: ranked below salvage and
+                    # above the requeue, retry, completion pass and block.
+                    if reports_on_disk := read_exit_reports(self.artifacts):
+                        logger.warning(
+                            'Task %s: architect run failed (%s) but exit report(s) %s '
+                            'are on disk; routing instead of discarding (task 5763)',
+                            self.task_id, cls.kind.value, [report.value for report in reports_on_disk],
+                        )
+                        break  # into the exit-report ladder below
+
                     if is_server_error_failure(result):
                         outcome = await self._requeue_on_server_error(
                             result, activity='Planning', iteration=attempt + 1,
@@ -6939,6 +6950,7 @@ class TaskWorkflow:
             # re-looping blocking_dependency); blocking_dependency may re-loop
             # the architect.  A plan confirmed in this same phase turns any of
             # them into a conflict, held for a ruling before routing (task 6814).
+            # A failed run reaches this ladder too when a report is on disk (task 5763).
             if outcome := await self._hold_on_plan_exit_conflict(plan_before_phase):
                 return outcome
             verdict = await self._route_task_verdict_report()
