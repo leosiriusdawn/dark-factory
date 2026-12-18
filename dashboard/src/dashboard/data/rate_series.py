@@ -1287,6 +1287,63 @@ def _bin_line(key: str, figures: _KeyFigures, grid: _Grid) -> BinLine:
     )
 
 
+def _ratio_point(
+    numerator: float | None, numerator_reason: HoleReason | None,
+    denominator: float | None, denominator_reason: HoleReason | None,
+) -> tuple[float | None, HoleReason | None]:
+    """One ratio point from its components' values at the same point (C1 item 5).
+
+    Both components are normalised over the same interval, so this is exactly
+    the ratio of their sums there. A missing component passes its reason on
+    (the higher-precedence of the two); a zero denominator is its own hole.
+    """
+    if numerator is None or denominator is None:
+        reasons = [reason for reason in (numerator_reason, denominator_reason) if reason is not None]
+        return None, _top_reason(reasons) if reasons else None
+    if denominator == 0:
+        return None, HoleReason.ZERO_DENOMINATOR
+    return numerator / denominator, None
+
+
+def _quotient(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator == 0:
+        return None
+    return numerator / denominator
+
+
+def _ratio_figures(numerator: _KeyFigures, denominator: _KeyFigures) -> _KeyFigures:
+    """A RatioSpec's points and headline, derived from its components' (D3)."""
+    smooth = tuple(
+        _ratio_point(n_value, n_reason, d_value, d_reason)
+        for (n_value, n_reason), (d_value, d_reason) in zip(
+            numerator.smooth, denominator.smooth, strict=True,
+        )
+    )
+    bins: list[_BinPoint] = []
+    for n_point, d_point in zip(numerator.bins, denominator.bins, strict=True):
+        value, reason = _ratio_point(n_point.value, n_point.reason, d_point.value, d_point.reason)
+        bins.append(_BinPoint(value, None, _quotient(n_point.projected, d_point.projected), reason))
+    n_head, d_head = numerator.headline, denominator.headline
+    effective = None
+    if numerator.effective is not None and denominator.effective is not None:
+        start = max(numerator.effective[0], denominator.effective[0])
+        end = min(numerator.effective[1], denominator.effective[1])
+        effective = (start, end) if start <= end else None
+    known = n_head.state is DatumState.FRESH and d_head.state is DatumState.FRESH
+    headline = KeyHeadline(
+        now=_quotient(n_head.now, d_head.now),
+        mean=_quotient(n_head.total, d_head.total),
+        total=None,
+        coverage_start=None if effective is None else _from_us(effective[0]),
+        coverage_through=None if effective is None else _from_us(effective[1]),
+        state=DatumState.FRESH if known else DatumState.UNKNOWN,
+    )
+    return _KeyFigures(
+        tuple(smooth), tuple(bins), headline,
+        min(numerator.covered_us, denominator.covered_us), effective,
+    )
+
+
 def _rollup(figures: Iterable[float | None]) -> float | None:
     """The sum over primary keys, or None when any of them is unknown (INV-11)."""
     values = list(figures)
@@ -1414,10 +1471,40 @@ def _frames(
     return frames
 
 
+def _validate_ratios(ratios: Sequence[RatioSpec], source_keys: Sequence[str]) -> tuple[RatioSpec, ...]:
+    """Each ratio names two distinct source keys and a key of its own (C1 item 5)."""
+    specs = tuple(ratios)
+    declared: set[str] = set()
+    for index, ratio in enumerate(specs):
+        if not isinstance(ratio, RatioSpec):
+            raise ValueError(f'ratios[{index}] must be a RatioSpec, got {ratio!r}')
+        if ratio.key in source_keys or ratio.key in declared:
+            raise ValueError(
+                f'ratios[{index}] key={ratio.key!r} collides with a source key or an earlier ratio; '
+                f'sources are {list(source_keys)}',
+            )
+        declared.add(ratio.key)
+        for field in ('numerator_key', 'denominator_key'):
+            if getattr(ratio, field) not in source_keys:
+                raise ValueError(
+                    f'ratios[{index}] {field}={getattr(ratio, field)!r} names no source key; '
+                    f'sources are {list(source_keys)}',
+                )
+        if ratio.numerator_key == ratio.denominator_key:
+            raise ValueError(
+                f'ratios[{index}] numerator_key and denominator_key must differ, got '
+                f'denominator_key={ratio.denominator_key!r}',
+            )
+    return specs
+
+
 def _primary_keys(
     primary_keys: Sequence[str] | None, source_keys: Sequence[str], ratio_keys: Sequence[str],
 ) -> tuple[str, ...]:
-    """C1 item 2: the keys the headline rolls up; ratio keys by default when any exist."""
+    """C1 item 2: the keys the headline rolls up; ratio keys by default when any exist.
+
+    A ratio cannot be summed with anything, so a primary ratio key stands alone.
+    """
     if primary_keys is None:
         return tuple(ratio_keys) if ratio_keys else tuple(source_keys)
     if isinstance(primary_keys, str):
@@ -1429,6 +1516,10 @@ def _primary_keys(
         raise ValueError(
             f'primary_keys must name distinct output keys {list(outputs)}, got '
             f'primary_keys={list(primary)} (unknown: {unknown})',
+        )
+    if any(key in ratio_keys for key in primary) and len(primary) > 1:
+        raise ValueError(
+            f'primary_keys may name one ratio key and nothing else, got primary_keys={list(primary)}',
         )
     return primary
 
@@ -1559,8 +1650,16 @@ def build_rate_series(
         key: _key_figures(model, grid, _to_us(now_as_of), rate_scale_seconds, min_partial_exposure)
         for key, model in models.items()
     }
-    primary = _primary_keys(primary_keys, keys, ())
-    by_key = MappingProxyType({key: figures[key].headline for key in keys})
+    ratio_specs = _validate_ratios(ratios, keys)
+    for ratio in ratio_specs:
+        figures[ratio.key] = _ratio_figures(figures[ratio.numerator_key], figures[ratio.denominator_key])
+    outputs = (*keys, *(ratio.key for ratio in ratio_specs))
+    primary = _primary_keys(primary_keys, keys, outputs[len(keys):])
+    components = {ratio.key: (ratio.numerator_key, ratio.denominator_key) for ratio in ratio_specs}
+    measured = tuple(dict.fromkeys(
+        component for key in primary for component in components.get(key, (key,))
+    ))
+    by_key = MappingProxyType({key: figures[key].headline for key in outputs})
     width_minutes, width_months = _bin_widths(spec.bin_step)
     return RateSeries(
         span=span,
@@ -1568,9 +1667,9 @@ def build_rate_series(
         signed=signed,
         ticks=grid.ticks,
         smooth=SmoothSeries(grid.smooth_step.minutes, spec.trailing_minutes, grid.instants,
-                            tuple(_smooth_line(key, figures[key], grid) for key in keys)),
+                            tuple(_smooth_line(key, figures[key], grid) for key in outputs)),
         bins=BinSeries(width_minutes, width_months, grid.edges,
-                       tuple(_bin_line(key, figures[key], grid) for key in keys)),
+                       tuple(_bin_line(key, figures[key], grid) for key in outputs)),
         headline=Headline(
             primary_keys=primary,
             now=_rollup(by_key[key].now for key in primary),
@@ -1579,8 +1678,8 @@ def build_rate_series(
             trailing_minutes=spec.trailing_minutes,
             now_basis=NowBasis.LAST_COMPLETE_HOUR if hourly else NowBasis.EXACT_NOW,
             now_as_of=now_as_of,
-            mean_span_seconds=_mean_span_seconds(figures[key] for key in primary),
-            coverage_state=_coverage_state(span, [models[key] for key in primary], figures),
+            mean_span_seconds=_mean_span_seconds(figures[key] for key in measured),
+            coverage_state=_coverage_state(span, [models[key] for key in measured], figures),
             by_key=by_key,
         ),
         marks=_sorted_marks(marks),
