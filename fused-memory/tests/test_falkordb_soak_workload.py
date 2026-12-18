@@ -660,3 +660,188 @@ class TestEndpointGuard:
                        str(tmp_path / 'r.json')], connect=_reach)
 
         assert reached.value.args[0].port == 32801
+
+
+JUDGED_OPS = ('search_edges', 'episode_write')
+UNJUDGED_OP = 'edge_bfs_d1'
+SUMMARY_SHAPE = {'read_iterations': 20, 'write_iterations': 5, 'concurrency': 4, 'concurrent_ops': 40}
+
+
+def _latency(p95: float | None) -> dict[str, Any] | None:
+    return None if p95 is None else {'n': 20, 'p50_ms': p95 / 2, 'p95_ms': p95, 'max_ms': p95 * 2}
+
+
+def _op_block(server_p95: float | None, production: bool) -> dict[str, Any]:
+    return {'kind': 'read', 'production': production, 'production_caller': None, 'warm_up_errors': {},
+            'wall': _latency(None if server_p95 is None else server_p95 * 3), 'server': _latency(server_p95),
+            'statements': 0 if server_p95 is None else 20, 'errors': {}}
+
+
+def _run_record(round_no: int, minute: int, server_p95: dict[str, float | None], **overrides: Any) -> dict[str, Any]:
+    production = overrides.pop('production', {})
+    ops = {op: _op_block(p95, production.get(op, op != UNJUDGED_OP)) for op, p95 in server_p95.items()}
+    record = {'label': f'r{round_no}', 'round': round_no, 'graph': GRAPH, 'seed': 7, 'shape': dict(SUMMARY_SHAPE),
+              'started_at': f'2026-12-18T10:{minute:02d}:00+00:00',
+              'sequential': ops,
+              'concurrent': {'wall_s': 1.0, 'ops_per_s': 40.0,
+                             'ops': {op: _op_block(None if p95 is None else p95 * 4, block['production'])
+                                     for (op, p95), block in zip(server_p95.items(), ops.values(), strict=True)}}}
+    record.update(overrides)
+    return record
+
+
+BASE_P95 = {'search_edges': 10.0, 'episode_write': 20.0, UNJUDGED_OP: 5.0}
+
+
+def _scaled(factors: dict[str, float]) -> dict[str, float]:
+    return {op: p95 * factors.get(op, 1.0) for op, p95 in BASE_P95.items()}
+
+
+class TestSummarize:
+    @staticmethod
+    def _summarize(tmp_path: Path, control: list[dict], candidate: list[dict]) -> tuple[int, dict | None]:
+        def written(side: str, records: list[dict]) -> list[str]:
+            paths = []
+            for n, record in enumerate(records):
+                path = tmp_path / f'{side}-{n}.json'
+                path.write_text(json.dumps(record))
+                paths.append(str(path))
+            return paths
+
+        out = tmp_path / 'k5.json'
+        rc = _mod.main(['summarize', '--control', *written('control', control),
+                        '--candidate', *written('candidate', candidate), '--out', str(out)], connect=_reach)
+        return rc, json.loads(out.read_text()) if out.exists() else None
+
+    @staticmethod
+    def _rounds(factors_by_round: list[dict[str, float]], *, candidate_overrides: dict | None = None,
+                control_overrides: dict | None = None) -> tuple[list[dict], list[dict]]:
+        control = [_run_record(r, 10 * r, dict(BASE_P95), **dict(control_overrides or {}))
+                   for r in range(1, len(factors_by_round) + 1)]
+        candidate = [_run_record(r, 10 * r + 5, _scaled(f), **dict(candidate_overrides or {}))
+                     for r, f in enumerate(factors_by_round, start=1)]
+        return control, candidate
+
+    def test_an_op_over_the_bound_in_every_one_of_three_rounds_fails_k5(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.6}] * 3)
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc == 0
+        assert out['verdict'] == 'fail'
+        assert out['ops']['search_edges']['verdict'] == 'fail'
+        assert [r['server_p95_ratio'] for r in out['ops']['search_edges']['rounds']] == pytest.approx([1.6] * 3)
+        assert out['ops']['episode_write']['verdict'] == 'pass'
+        assert out['rounds'] == [1, 2, 3]
+
+    def test_one_round_under_the_bound_passes(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.6}, {'search_edges': 1.4}, {'search_edges': 1.6}])
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc == 0
+        assert out['ops']['search_edges']['verdict'] == 'pass'
+        assert out['verdict'] == 'pass'
+
+    def test_fewer_than_three_rounds_is_not_measured_naming_the_count(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.6}] * 2)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert '2' in out['reason']
+
+    def test_a_duplicate_round_is_not_measured(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3)
+        control.append(_run_record(3, 40, dict(BASE_P95)))
+        candidate.append(_run_record(4, 45, dict(BASE_P95)))
+        control.append(_run_record(4, 50, dict(BASE_P95)))
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert 'duplicate' in out['reason']
+
+    def test_a_round_on_one_side_only_is_not_measured(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3)
+        control.append(_run_record(4, 40, dict(BASE_P95)))
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert '4' in out['reason']
+
+    def test_a_production_op_with_no_server_samples_in_a_round_is_not_measured(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3)
+        unsampled = {**BASE_P95, 'episode_write': None}
+        control[1] = _run_record(2, 20, unsampled)
+        candidate[1] = _run_record(2, 25, unsampled)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['ops']['episode_write']['verdict'] == 'not measured'
+        assert out['ops']['search_edges']['verdict'] == 'pass'
+        assert out['verdict'] == 'not measured'
+
+    def test_rounds_that_do_not_alternate_sides_are_not_measured(self, tmp_path: Path) -> None:
+        control = [_run_record(r, r, dict(BASE_P95)) for r in (1, 2, 3)]
+        candidate = [_run_record(r, 10 + r, dict(BASE_P95)) for r in (1, 2, 3)]
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert 'interleaved' in out['reason']
+
+    @pytest.mark.parametrize('field, value', [('graph', 'other_graph'), ('seed', 8),
+                                              ('shape', {**SUMMARY_SHAPE, 'concurrency': 8})])
+    def test_records_of_a_different_graph_seed_or_shape_are_refused(self, tmp_path: Path, field: str,
+                                                                    value: Any) -> None:
+        control, candidate = self._rounds([{}] * 3, candidate_overrides={field: value})
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc != 0
+        assert out is None
+
+    def test_a_failing_op_outranks_an_unmeasured_one(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 2.0}] * 3)
+        for side, minute in ((control, 20), (candidate, 25)):
+            side[1] = _run_record(2, minute, {**(_scaled({'search_edges': 2.0}) if side is candidate else BASE_P95),
+                                              'episode_write': None})
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['ops']['episode_write']['verdict'] == 'not measured'
+        assert out['ops']['search_edges']['verdict'] == 'fail'
+        assert out['verdict'] == 'fail'
+
+    def test_non_production_ops_are_reported_but_never_judged(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{UNJUDGED_OP: 3.0}] * 3)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'pass'
+        assert UNJUDGED_OP not in out['ops']
+        assert [r['server_p95_ratio'] for r in out['not_judged'][UNJUDGED_OP]['rounds']] == pytest.approx([3.0] * 3)
+        assert 'verdict' not in out['not_judged'][UNJUDGED_OP]
+
+    def test_a_production_flag_that_differs_between_sides_is_refused(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3, candidate_overrides={'production': {UNJUDGED_OP: True}})
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc != 0
+        assert out is None
+
+    def test_wall_and_concurrent_server_ratios_are_reported_as_context(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.2}] * 3)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        first = out['ops']['search_edges']['rounds'][0]
+        assert first['round'] == 1
+        assert (first['wall_p95_ratio'], first['concurrent_server_p95_ratio']) == pytest.approx((1.2, 1.2))
+
+    def test_the_verdict_vocabulary_is_a_str_enum(self) -> None:
+        assert {str(v) for v in _mod.Verdict} == {'pass', 'fail', 'not measured'}
+        assert (_mod.K5_RATIO_BOUND, _mod.K5_MIN_ROUNDS) == (1.5, 3)
