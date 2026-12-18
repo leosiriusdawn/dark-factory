@@ -384,7 +384,7 @@ class EventType(StrEnum):
     merge_queued = 'merge_queued'
     # data.queue_depth = the same merge pipeline depth as merge_queued's, read
     # at the pick, INCLUDING the picked request, which is now merging (task
-    # 5622); null when the read failed.
+    # 5622); absent when the read failed.
     # PLUS the pick record of task 9908 (absent if recording failed): the
     # picked request's id, lane, tier and pin and what still waited, from
     # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords; the pick

@@ -76,7 +76,7 @@ def _emit_merge_queued(
     req: MergeRequest,
     reason: str | None = None,
     *,
-    queue_depth: int | None = None,
+    pipeline_depth: Callable[[], object] | None = None,
     position: int | None = None,
     priority: TaskPriority = UNKNOWN_PRIORITY,
     hold: MergeHold | None = None,
@@ -89,10 +89,10 @@ def _emit_merge_queued(
     (see :class:`_TrainMergeHost`).  If
     *reason* is provided (e.g. ``'cas_retry'``) it is stored in ``data``.
 
-    *queue_depth* (when provided) records the merge pipeline's depth
-    (``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.pipeline_depth``)
-    right after the put, including this request; it is omitted when unknown
-    (:func:`read_pipeline_depth`).  *position* (when
+    ``data['queue_depth']`` is *pipeline_depth*'s count of the merge pipeline
+    (``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.pipeline_depth``),
+    read here, after the put, so it includes this request; it is omitted when
+    unknown (:func:`pipeline_depth_field`).  *position* (when
     provided) records the front-of-line position for urgent re-inserts (0 ==
     head).  ``data['source']`` is *req*'s ``route``, the door it entered by
     (:class:`orchestrator.merge_lane.types.MergeRoute`) — e.g.
@@ -114,11 +114,10 @@ def _emit_merge_queued(
         **queued_request_fields(req, priority, now=datetime.now(UTC)),
         'lane_assigned_by': lane_assigned_by(req.lane),
         'submitted_lane': assignment.submitted if assignment is not None else req.lane,
+        **pipeline_depth_field(pipeline_depth, request_id=req.request_id),
     }
     if reason is not None:
         data['reason'] = reason
-    if queue_depth is not None:
-        data['queue_depth'] = queue_depth
     if position is not None:
         data['position'] = position
     if req.route is not None:
@@ -147,8 +146,8 @@ async def enqueue_merge_request(
     """Enqueue a MergeRequest and emit a merge_queued event; the hold's receipt.
 
     *pipeline_depth* (task 5622), the merge worker's depth accessor, is read
-    once right after the put, so the count includes *req*; merge_queued
-    records it as ``queue_depth``. With no provider, or a failed read
+    once right after the put, so the count includes *req*, and only when
+    *event_store* is set; merge_queued records it as ``queue_depth``. With no provider, or a failed read
     (:func:`read_pipeline_depth`), the key is omitted.
 
     *hold* (task 10214), when given, takes the request's file hold once,
@@ -255,7 +254,7 @@ async def enqueue_merge_request(
     receipt = await _put_holding(queue, req, hold)
     _emit_merge_queued(
         event_store, req,
-        queue_depth=read_pipeline_depth(pipeline_depth, request_id=req.request_id),
+        pipeline_depth=pipeline_depth,
         priority=read_task_priority(task_priority, req.task_id),
         hold=receipt,
     )
@@ -293,6 +292,18 @@ def read_pipeline_depth(
         request_id, depth,
     )
     return None
+
+
+def pipeline_depth_field(
+    pipeline_depth: Callable[[], object] | None, *, request_id: str,
+) -> dict[str, int]:
+    """``{'queue_depth': n}`` from :func:`read_pipeline_depth`, or ``{}`` when it is unknown.
+
+    For an event payload built as a literal, so an unknown depth is absent,
+    as on merge_queued, never null.
+    """
+    depth = read_pipeline_depth(pipeline_depth, request_id=request_id)
+    return {} if depth is None else {'queue_depth': depth}
 
 
 async def _put_holding(

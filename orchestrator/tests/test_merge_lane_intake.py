@@ -819,12 +819,18 @@ async def test_the_pipeline_depth_is_read_once_after_each_put(
     config: OrchestratorConfig, stored: EventStore,
 ) -> None:
     queue: asyncio.Queue = asyncio.Queue()
+    reads: list[int] = []
+
+    def depth() -> int:
+        reads.append(queue.qsize())
+        return 40 + queue.qsize()
+
     for branch in ('901', '902', '903'):
         await intake.enqueue_merge_request(
-            queue, merge_request(config, branch), stored,
-            pipeline_depth=lambda: 40 + queue.qsize(),
+            queue, merge_request(config, branch), stored, pipeline_depth=depth,
         )
 
+    assert reads == [1, 2, 3], 'one read per enqueue, each after its put'
     assert [row['queue_depth'] for row in queued_rows(stored)] == [41, 42, 43]
 
 

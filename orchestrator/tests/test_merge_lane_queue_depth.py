@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,7 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     enqueue_merge_request,
 )
+from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -55,13 +58,20 @@ class _Scene:
         self.config = lane_scene_config(
             self.repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=0),
             merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
+            # The gate stays off, whatever its default: with it off,
+            # enqueue_merge_request never suspends (assign_queue_lane awaits no
+            # docs classification), so back-to-back submits all land before
+            # the merger can pick one. The busy-lane depths rely on that.
+            narrow_merge_gate=NarrowMergeGateConfig(enabled=False),
         )
         self.db_path = root / 'events.db'
         self.store = EventStore(self.db_path, 'run-5622')
         self.queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
 
-    def lane(self, verifier: FakeVerifier | None = None) -> MergeLane:
-        return MergeLane(
+    def lane(
+        self, verifier: FakeVerifier | None = None, lane_type: type[MergeLane] = MergeLane,
+    ) -> MergeLane:
+        return lane_type(
             self.git_ops, self.queue, event_store=self.store,
             verifier=verifier if verifier is not None else FakeVerifier(),
             merge_evidence=pinned_batch_size(1),
@@ -86,6 +96,37 @@ class _Scene:
         await enqueue_merge_request(
             self.queue, req, self.store,
             pipeline_depth=lane.pipeline_depth if lane is not None else None,
+        )
+
+    @asynccontextmanager
+    async def held_head_burst(self, *, report_depth: bool) -> AsyncIterator[MergeLane]:
+        """A running lane whose head is held in verify while three followers queue.
+
+        Yields once a follower has been dequeued. On exit the head is released
+        and all four requests must land. With *report_depth* the submits hand
+        the lane's accessor to merge_queued.
+        """
+        head = await self.request('bh')
+        followers = [await self.request(t) for t in _FOLLOWERS]
+        release, entered = asyncio.Event(), asyncio.Event()
+        lane = self.lane(FakeVerifier(sequence=[hangs_until(release, entered=entered)]))
+        provider = lane if report_depth else None
+        async with running_lane(lane):
+            try:
+                await self.submit(head, provider)
+                await wait_responsive(entered.wait(), label='head verify entry')
+                for req in followers:
+                    await self.submit(req, provider)
+                await poll_responsive(
+                    lambda: any(t in _FOLLOWERS for t, _ in self.rows('merge_dequeued')),
+                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='a follower to be dequeued',
+                )
+                yield lane
+            finally:
+                release.set()
+            outcomes = await _outcomes([head, *followers])
+        assert {t: o.status for t, o in outcomes.items()} == dict.fromkeys(
+            ('bh', *_FOLLOWERS), 'done',
         )
 
     def rows(self, event_type: str) -> list[tuple[str, dict[str, Any]]]:
@@ -131,55 +172,18 @@ class TestPipelineDepthIsTheSnapshotDepth:
 
     async def test_a_busy_lane_counts_every_stage_as_snapshot_does(self, tmp_path: Path) -> None:
         scene = _Scene(tmp_path)
-        head = await scene.request('bh')
-        followers = [await scene.request(t) for t in _FOLLOWERS]
-        release, entered = asyncio.Event(), asyncio.Event()
-        lane = scene.lane(FakeVerifier(sequence=[hangs_until(release, entered=entered)]))
-        async with running_lane(lane):
-            try:
-                await scene.submit(head)
-                await wait_responsive(entered.wait(), label='head verify entry')
-                for req in followers:
-                    await scene.submit(req)
-                await poll_responsive(
-                    lambda: any(t in _FOLLOWERS for t, _ in scene.rows('merge_dequeued')),
-                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='a follower to be dequeued',
-                )
-                # One synchronous block: no await between the two reads.
-                depth, snapshot_depth = lane.pipeline_depth(), lane.snapshot()['depth']
-                assert depth == snapshot_depth == 4
-            finally:
-                release.set()
-            outcomes = await _outcomes([head, *followers])
-        assert {t: o.status for t, o in outcomes.items()} == dict.fromkeys(
-            ('bh', *_FOLLOWERS), 'done',
-        )
+        async with scene.held_head_burst(report_depth=False) as lane:
+            # One synchronous block: no await between the two reads.
+            depth, snapshot_depth = lane.pipeline_depth(), lane.snapshot()['depth']
+        assert depth == snapshot_depth == 4
 
 
 class TestTheEventsReportThePipelineDepth:
 
     async def test_the_events_report_the_pipeline_depth(self, tmp_path: Path) -> None:
         scene = _Scene(tmp_path)
-        head = await scene.request('bh')
-        followers = [await scene.request(t) for t in _FOLLOWERS]
-        release, entered = asyncio.Event(), asyncio.Event()
-        lane = scene.lane(FakeVerifier(sequence=[hangs_until(release, entered=entered)]))
-        async with running_lane(lane):
-            try:
-                await scene.submit(head, lane)
-                await wait_responsive(entered.wait(), label='head verify entry')
-                for req in followers:
-                    await scene.submit(req, lane)
-                await poll_responsive(
-                    lambda: any(t in _FOLLOWERS for t, _ in scene.rows('merge_dequeued')),
-                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='a follower to be dequeued',
-                )
-            finally:
-                release.set()
-            outcomes = await _outcomes([head, *followers])
-        assert {t: o.status for t, o in outcomes.items()} == dict.fromkeys(
-            ('bh', *_FOLLOWERS), 'done',
-        )
+        async with scene.held_head_burst(report_depth=True):
+            pass
 
         queued = scene.rows('merge_queued')
         assert [(t, row['queue_depth']) for t, row in queued] == [
@@ -191,3 +195,25 @@ class TestTheEventsReportThePipelineDepth:
         assert first_follower['queue_depth'] == 4, (
             'the head in verify, the picked follower and the two still waiting'
         )
+
+    async def test_merge_dequeued_omits_a_depth_it_could_not_read(self, tmp_path: Path) -> None:
+        scene = _Scene(tmp_path)
+        lane = scene.lane(lane_type=_UnreadableDepthLane)
+        req = await scene.request('u1')
+        async with running_lane(lane):
+            await scene.submit(req)
+            outcomes = await _outcomes([req])
+        assert outcomes['u1'].status == 'done'
+
+        dequeued = [row for t, row in scene.rows('merge_dequeued') if t == 'u1']
+        assert len(dequeued) == 1
+        assert 'queue_depth' not in dequeued[0], (
+            'an unknown depth is absent, as on merge_queued, never null'
+        )
+
+
+class _UnreadableDepthLane(MergeLane):
+    """A lane whose depth accessor always fails, as a broken census would."""
+
+    def pipeline_depth(self) -> int:
+        raise RuntimeError('census unavailable')

@@ -159,7 +159,7 @@ from orchestrator.merge_lane.intake import (
     SUBMITTER_LANES,
     enqueue_merge_request,
     normalize_lane,
-    read_pipeline_depth,
+    pipeline_depth_field,
 )
 from orchestrator.merge_lane.intake_buffers import (
     IntakeLifecycle,
@@ -1299,23 +1299,25 @@ def _occupancy_suffix(rows: Sequence[LeaseRow], *, hosts_total: int) -> str:
 
 
 class _DuplicateRenderLog:
-    """WARNs about a request_id ``snapshot()`` rendered more than once, once
-    per episode: snapshot() runs on every heartbeat and MCP poll, so a
-    duplicate that persists is named when it appears, not on every call
-    (task 4582).
+    """WARNs about a request_id the pipeline census rendered more than once,
+    once per episode. The census (``SpeculativeMergeWorker._pipeline_entries``)
+    runs for snapshot() on every heartbeat and MCP poll, and for
+    pipeline_depth() on every enqueue and dequeue, so a duplicate that
+    persists is named when it appears, not on every call (task 4582).
     """
 
     def __init__(self) -> None:
         self._duplicated: frozenset[str] = frozenset()
 
     def report(self, duplicate_rids: list[str]) -> None:
-        """Record this snapshot's duplicates; WARN about those new since the last."""
+        """Record this census's duplicates; WARN about those new since the last."""
         duplicated = frozenset(duplicate_rids)
         fresh = sorted(duplicated - self._duplicated)
         self._duplicated = duplicated
         if fresh:
             logger.warning(
-                'snapshot(): request_id(s) %s rendered more than once — a '
+                'merge pipeline census (snapshot()/pipeline_depth()): '
+                'request_id(s) %s rendered more than once — a '
                 'pipeline container holds a stale reference to a request '
                 'already rendered at a deeper stage; keeping the head-of-line copy',
                 fresh,
@@ -9329,10 +9331,10 @@ class SpeculativeMergeWorker:
         occupying in-flight entries, the redispatch park, the verifier queue,
         the lane buffers and the not-yet-drained *arrivals*."""
         # Pre-scan container membership (task 2435 kappa-b) — computed BEFORE
-        # any entries are built so the registry-sourced section below can
-        # skip request_ids already surfaced by a container section further
-        # down (double-count avoidance), while still running in its original
-        # position right after the _inflight loop. Independent of emission
+        # any entries are built so :meth:`_append_registry_entries` can skip
+        # request_ids a container section of :meth:`_pipeline_entries` lists
+        # after it (double-count avoidance), while the registry section still
+        # runs right after the in-flight entries. Independent of emission
         # order because it reads the containers directly rather than the
         # `entries` list built so far. The finalize head and the occupying
         # entries come from _rendered_inflight(), which the heartbeat's
@@ -9435,7 +9437,6 @@ class SpeculativeMergeWorker:
             entries.append(self._infl_census_entry(now, _infl, len(entries)))
 
         self._append_registry_entries(entries, now, _excluded_ids)
-
 
         # 1c. Redispatch window: an item popped from the verifier queue —
         # either a speculative item bounced back because no host was free
@@ -11983,7 +11984,7 @@ class SpeculativeMergeWorker:
                         data={
                             **self._intake.take_pick_record(req.request_id),
                             'branch': req.branch.bare_id,
-                            'queue_depth': read_pipeline_depth(
+                            **pipeline_depth_field(
                                 self.pipeline_depth, request_id=req.request_id,
                             ),
                         },
