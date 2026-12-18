@@ -12,8 +12,17 @@ from pathlib import Path
 
 import pytest
 from _plan_tools_mcp_fixture import plan_tools_mcp
+from shared.cli_result import (
+    CliSubtype,
+    SubprocessResult,
+    is_timed_out_with_progress,
+    is_zero_output_timeout,
+)
+from shared.invocation_outcome import CapHit, classify_invocation
+from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agy_backend import (
+    AgyQuota,
     AgyRunHome,
     AgySigninMissing,
     agy_argv,
@@ -21,6 +30,9 @@ from orchestrator.agents.agy_backend import (
     agy_signin_token_path,
     agy_spawn_env,
     agy_stdin,
+    agy_usage_argv,
+    parse_agy_stream,
+    parse_agy_usage,
     refuse_workspace_mcp,
 )
 
@@ -274,3 +286,312 @@ class TestRefuseWorkspaceMcp:
     def test_a_worktree_without_one_passes(self, tmp_path):
         (tmp_path / '.agents' / 'skills').mkdir(parents=True)
         assert refuse_workspace_mcp(tmp_path) is None
+
+
+# --- stream parsing and the quota read (shapes: probe note (c) and (g)) ---------------------
+
+CONVERSATION = 'conv-7f3a'
+SERVED_MODEL = 'gemini-4-neon'
+# Measured probe usage: a run whose second response hit the cache (probe note (c)).
+RESULT_USAGE = {
+    'input_tokens': 2331, 'output_tokens': 56, 'thinking_tokens': 54,
+    'cache_read_tokens': 7059, 'total_tokens': 2387,
+}
+RESET = '2026-12-18T21:41:08Z'
+
+
+def _cost_of(uncached_input: int, output: int, cached_input: int) -> float:
+    return 0.001 * uncached_input + 0.01 * output + 0.0001 * cached_input
+
+
+def _init_event(model: str = SERVED_MODEL) -> dict:
+    return {'event': 'init', 'conversation_id': CONVERSATION, 'init': {
+        'model': model, 'cwd': '/w', 'tools': ['call_mcp_tool', 'run_command'],
+        'permission_mode': 'always-proceed',
+    }}
+
+
+def _step_event(index: int, *, state: str = 'DONE', step_type: str = 'agent_response',
+                usage: dict | None = None) -> dict:
+    payload: dict = {'step_index': index, 'state': state, 'step_type': step_type}
+    if usage is not None:
+        payload['usage'] = usage
+    return {'event': 'step_update', 'conversation_id': CONVERSATION, 'step_update': payload}
+
+
+def _result_event(*, status: str = 'SUCCESS', response: str = 'all done',
+                  usage: dict | None = None, error: str | None = None,
+                  finished_reason: str | None = None) -> dict:
+    payload: dict = {
+        'conversation_id': CONVERSATION, 'status': status, 'response': response,
+        'duration_seconds': 12.5, 'num_turns': 2,
+        'usage': RESULT_USAGE if usage is None else usage,
+    }
+    if error is not None:
+        payload['error'] = error
+    if finished_reason is not None:
+        payload['finished_reason'] = finished_reason
+    return {'event': 'result', 'result': payload}
+
+
+STEP_ONE_USAGE = {'input_tokens': 2000, 'output_tokens': 30, 'thinking_tokens': 20,
+                  'cache_read_tokens': 0, 'total_tokens': 2030}
+STEP_TWO_USAGE = {'input_tokens': 331, 'output_tokens': 26, 'thinking_tokens': 24,
+                  'cache_read_tokens': 7059, 'total_tokens': 357}
+
+
+def _steps() -> list[dict]:
+    """Two answered responses (each seen ACTIVE, then DONE), a tool step and the user input."""
+    return [
+        _step_event(0, step_type='user_input'),
+        _step_event(1, state='ACTIVE'),
+        _step_event(1, usage=STEP_ONE_USAGE),
+        _step_event(2, step_type='tool', state='DONE'),
+        _step_event(3, state='ACTIVE'),
+        _step_event(3, usage=STEP_TWO_USAGE),
+    ]
+
+
+def _stream(*events: dict, noise: bool = True) -> str:
+    lines = [json.dumps(event) for event in events]
+    if noise:
+        lines.insert(1, 'not json at all')
+    return '\n'.join(lines) + '\n'
+
+
+def _run(stdout: str, *, returncode: int = 0, stderr: str = '', timed_out: bool = False):
+    return SubprocessResult(
+        stdout=stdout, stderr=stderr, returncode=returncode, duration_ms=4321,
+        timed_out=timed_out,
+    )
+
+
+def _quota(*, gemini_5h: float | None = 0.66, gemini_weekly: float | None = 0.66,
+           third_party_5h: float | None = 1.0) -> AgyQuota:
+    return parse_agy_usage(json.dumps(_usage_document(
+        gemini_5h=gemini_5h, gemini_weekly=gemini_weekly, third_party_5h=third_party_5h,
+    )))
+
+
+def _bucket(bucket_id: str, window: str, remaining: float | None) -> dict:
+    bucket = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window,
+              'reset_time': RESET}
+    if remaining is not None:
+        bucket['remaining_fraction'] = remaining
+    return bucket
+
+
+def _usage_document(*, gemini_5h: float | None = 0.66, gemini_weekly: float | None = 0.66,
+                    third_party_5h: float | None = 1.0) -> dict:
+    return {'command': {'data': {'groups': [
+        {'name': 'Gemini Models',
+         'description': 'Quota is consumed proportionally to the cost of the tokens.',
+         'buckets': [_bucket('gemini-weekly', 'weekly', gemini_weekly),
+                     _bucket('gemini-5h', '5h', gemini_5h)]},
+        {'name': 'Claude and GPT models', 'description': '',
+         'buckets': [_bucket('3p-weekly', 'weekly', 1.0),
+                     _bucket('3p-5h', '5h', third_party_5h)]},
+    ]}}}
+
+
+def _parse(run, *, quota=None):
+    return parse_agy_stream(run, cost_of=_cost_of, quota=quota)
+
+
+class TestParseAgyStreamSuccess:
+
+    def test_a_successful_run_reports_its_response_usage_and_cost(self):
+        result = _parse(_run(_stream(_init_event(), *_steps(), _result_event())))
+        assert result.success is True
+        assert result.subtype is CliSubtype.SUCCESS
+        assert result.output == 'all done'
+        assert result.input_tokens == 2331
+        assert result.cache_read_tokens == 7059
+        assert result.output_tokens == 56
+        assert result.cache_create_tokens == 0
+        assert result.cost_usd == pytest.approx(_cost_of(2331, 56, 7059))
+        assert result.cost_basis is ProcessCostBasis.USAGE_ESTIMATE
+        assert result.session_id == CONVERSATION
+        assert result.model_id == SERVED_MODEL
+        assert result.duration_ms == 4321
+        assert result.api_error_status is None
+        assert result.timed_out is False
+
+    def test_turns_count_the_answered_agent_responses(self):
+        result = _parse(_run(_stream(_init_event(), *_steps(), _result_event())))
+        assert result.turns == 2
+        assert result.transcript_turns == 2
+
+    def test_the_last_result_event_wins(self):
+        stdout = _stream(
+            _init_event(), _result_event(response='first'), _result_event(response='second'),
+        )
+        assert _parse(_run(stdout)).output == 'second'
+
+    def test_a_success_ignores_an_exhausted_quota(self):
+        result = _parse(_run(_stream(_init_event(), _result_event())), quota=_quota(gemini_5h=0))
+        assert result.success is True
+        assert result.api_error_status is None
+
+    def test_a_flat_result_event_parses_the_same(self):
+        nested = _result_event()
+        flat = {'event': 'result', **nested['result']}
+        result = _parse(_run(_stream(_init_event(), flat)))
+        assert result.success is True
+        assert result.output == 'all done'
+        assert result.input_tokens == 2331
+
+
+class TestParseAgyStreamFailure:
+
+    def test_an_error_status_fails_naming_the_error_and_keeps_the_usage(self):
+        stdout = _stream(_init_event(), _result_event(
+            status='ERROR', response='', error='invalid model selection: conflicts with --effort=low',
+            finished_reason='error',
+        ))
+        result = _parse(_run(stdout, returncode=1))
+        assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
+        assert 'invalid model selection' in result.output
+        assert result.input_tokens == 2331
+        assert result.output_tokens == 56
+        assert result.cost_usd == pytest.approx(_cost_of(2331, 56, 7059))
+        assert result.api_error_status is None
+
+    def test_a_nonzero_exit_with_a_success_status_still_fails(self):
+        result = _parse(_run(_stream(_init_event(), _result_event()), returncode=3))
+        assert result.success is False
+
+    def test_a_print_timeout_is_a_timed_out_failure_keeping_its_partial_usage(self):
+        stdout = _stream(_init_event(), *_steps(), _result_event(
+            status='ERROR', response='half an answer', finished_reason='print_timeout',
+        ))
+        result = _parse(_run(stdout, returncode=3))
+        assert result.success is False
+        assert result.timed_out is True
+        assert result.input_tokens == 2331
+        assert result.transcript_turns == 2
+        assert is_timed_out_with_progress(result)
+
+    def test_a_watchdog_kill_sums_the_answered_steps(self):
+        stdout = _stream(_init_event(), *_steps(), noise=False)
+        result = _parse(_run(stdout, returncode=-9, timed_out=True))
+        assert result.success is False
+        assert result.timed_out is True
+        assert result.input_tokens == 2331
+        assert result.output_tokens == 56
+        assert result.cache_read_tokens == 7059
+        assert result.cost_usd == pytest.approx(_cost_of(2331, 56, 7059))
+        assert result.transcript_turns == 2
+        assert result.session_id == CONVERSATION
+        assert result.model_id == SERVED_MODEL
+        assert is_timed_out_with_progress(result)
+
+    def test_a_watchdog_kill_before_any_answer_is_a_wedge(self):
+        stdout = _stream(_init_event(), _step_event(0, step_type='user_input'), noise=False)
+        result = _parse(_run(stdout, returncode=-9, timed_out=True))
+        assert result.transcript_turns == 0
+        assert is_zero_output_timeout(result)
+
+    def test_empty_stdout_is_an_empty_output_failure(self):
+        result = _parse(_run('', returncode=0, stderr='agy: boom'))
+        assert result.success is False
+        assert result.subtype is CliSubtype.ERROR_EMPTY_OUTPUT
+        assert result.stderr == 'agy: boom'
+
+    def test_a_stream_without_a_result_and_no_timeout_fails(self):
+        result = _parse(_run(_stream(_init_event(), *_steps()), returncode=1))
+        assert result.success is False
+        assert result.input_tokens == 2331
+
+
+class TestParseAgyStreamQuota:
+
+    def _failed_run(self, error: str = 'model request failed', stderr: str = ''):
+        stdout = _stream(_init_event(), _result_event(
+            status='ERROR', response='', error=error, finished_reason='error',
+        ))
+        return _run(stdout, returncode=3, stderr=stderr)
+
+    def test_an_exhausted_gemini_bucket_is_a_resource_exhausted_429(self):
+        result = _parse(self._failed_run(), quota=_quota(gemini_5h=0))
+        assert result.api_error_status == 429
+        assert result.output.startswith('RESOURCE_EXHAUSTED: the Antigravity plan refused')
+        assert 'gemini-5h' in result.output
+        assert RESET in result.output
+        assert 'model request failed' in result.output
+        assert isinstance(classify_invocation(result, strict_confirm=True, backend='gemini'), CapHit)
+
+    def test_an_exhausted_third_party_bucket_is_not_a_gemini_refusal(self):
+        result = _parse(self._failed_run(), quota=_quota(third_party_5h=0))
+        assert result.api_error_status is None
+
+    @pytest.mark.parametrize('marker', [
+        '5-hour usage limit reached',
+        'You have exhausted your quota on this model.',
+        'NON_RETRYABLE_QUOTA_EXCEEDED',
+        'RESOURCE_EXHAUSTED',
+    ])
+    def test_a_quota_text_without_a_usage_read_is_a_429(self, marker):
+        result = _parse(self._failed_run(error=f'request failed: {marker}'), quota=None)
+        assert result.api_error_status == 429
+        assert result.output.startswith('RESOURCE_EXHAUSTED: the Antigravity plan refused')
+        assert isinstance(classify_invocation(result, strict_confirm=True, backend='gemini'), CapHit)
+
+    def test_a_quota_text_on_stderr_is_a_429(self):
+        result = _parse(self._failed_run(stderr='AGY_ERROR: 5-hour usage limit reached'))
+        assert result.api_error_status == 429
+
+    def test_a_failure_with_no_quota_sign_keeps_no_status(self):
+        result = _parse(self._failed_run(), quota=_quota())
+        assert result.api_error_status is None
+        assert not isinstance(
+            classify_invocation(result, strict_confirm=True, backend='gemini'), CapHit,
+        )
+
+    def test_an_exhausted_quota_marks_an_empty_output_failure_too(self):
+        result = _parse(_run('', returncode=3), quota=_quota(gemini_weekly=0))
+        assert result.subtype is CliSubtype.ERROR_EMPTY_OUTPUT
+        assert result.api_error_status == 429
+        assert 'gemini-weekly' in result.output
+
+
+class TestParseAgyUsage:
+
+    def test_the_measured_document_lists_every_bucket(self):
+        quota = parse_agy_usage(json.dumps(_usage_document()))
+        assert quota is not None
+        assert {(bucket.group, bucket.id, bucket.window) for bucket in quota.buckets} == {
+            ('Gemini Models', 'gemini-weekly', 'weekly'),
+            ('Gemini Models', 'gemini-5h', '5h'),
+            ('Claude and GPT models', '3p-weekly', 'weekly'),
+            ('Claude and GPT models', '3p-5h', '5h'),
+        }
+        assert quota.exhausted_buckets() == ()
+
+    def test_the_exhausted_buckets_are_the_gemini_ones_at_zero(self):
+        quota = parse_agy_usage(json.dumps(_usage_document(gemini_5h=0.0, third_party_5h=0.0)))
+        assert [(bucket.id, bucket.remaining_fraction, bucket.reset_time)
+                for bucket in quota.exhausted_buckets()] == [('gemini-5h', 0.0, RESET)]
+
+    def test_a_bucket_without_a_remaining_fraction_is_not_exhausted(self):
+        quota = parse_agy_usage(json.dumps(_usage_document(gemini_5h=None)))
+        assert quota.exhausted_buckets() == ()
+
+    def test_a_document_without_the_command_wrapper_parses(self):
+        quota = parse_agy_usage(json.dumps(_usage_document(gemini_weekly=0)['command']['data']))
+        assert [bucket.id for bucket in quota.exhausted_buckets()] == ['gemini-weekly']
+
+    def test_the_quota_value_is_frozen(self):
+        quota = parse_agy_usage(json.dumps(_usage_document()))
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            quota.buckets = ()
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            quota.buckets[0].remaining_fraction = 0.0
+
+    @pytest.mark.parametrize('stdout', ['', 'not json', '[1, 2]', '{"command": {}}'])
+    def test_an_unusable_document_is_none(self, stdout):
+        assert parse_agy_usage(stdout) is None
+
+    def test_the_usage_argv(self):
+        assert agy_usage_argv() == ['agy', 'usage', '--output-format', 'json']
