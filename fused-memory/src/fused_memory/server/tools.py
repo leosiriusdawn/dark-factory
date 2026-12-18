@@ -14,12 +14,12 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 import aiosqlite
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
-from pydantic import StrictBool
+from pydantic import Field, StrictBool
 from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
@@ -190,6 +190,7 @@ from fused_memory.server.agent_tool_descriptions import (
     ADD_MEMORY_DESCRIPTION,
     COMMIT_PLANNING_DESCRIPTION,
     GET_STATUSES_DESCRIPTION,
+    PROJECT_ROOT_PARAM_DESCRIPTION,
     SEARCH_DESCRIPTION,
     SET_TASK_STATUS_DESCRIPTION,
     SUBMIT_TASK_DESCRIPTION,
@@ -680,14 +681,20 @@ def _category_lines(primary_categories: frozenset[MemoryCategory], store_name: s
     )
 
 
+# Every task tool's ``project_root`` parameter. The description reaches the agent in the
+# tool's inputSchema; module-level because FastMCP resolves the postponed annotation
+# against this module's globals.
+ProjectRoot = Annotated[str, Field(description=PROJECT_ROOT_PARAM_DESCRIPTION)]
+
+
 FUSED_MEMORY_INSTRUCTIONS = (
     """\
 Fused Memory is one MCP interface over Graphiti (temporal knowledge graph), Mem0 (vector
 store) and the project's task store, with reconciliation between memory and tasks. Each
 tool's own description is its full contract; this text carries only cross-tool conventions.
 
-- Pass project_id on every call (it scopes data isolation) and agent_id for attribution
-  (e.g. "claude-task-7").
+- Memory tools, get_task_facts and reconciliation controls take project_id; other task tools
+  take project_root (absolute path), refusing project_id. Pass agent_id only where declared.
 - Prefer add_memory over add_episode for distilled facts: only a Mem0-primary category is
   cheap (0-3 LLM calls); a Graphiti-primary one, or dual_write=True, runs full graph
   extraction (5-15).
@@ -9481,7 +9488,7 @@ def create_mcp_server(
 
     @mcp.tool()
     @mcp_tool_errors()
-    async def rebuild_candidate_key_index(project_root: str) -> dict[str, Any]:
+    async def rebuild_candidate_key_index(project_root: ProjectRoot) -> dict[str, Any]:
         """Re-audit residual ``candidate_key`` duplicates and, once clean,
         (re)build the ``ux_tasks_candidate_key`` partial UNIQUE index --
         on the LIVE cached connection, with no server restart required.
@@ -9571,7 +9578,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def get_tasks(
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
         page_size: int | None = None,
         offset: int = 0,
@@ -9677,7 +9684,7 @@ def create_mcp_server(
     @mcp.tool(description=GET_STATUSES_DESCRIPTION)
     @mcp_tool_errors()
     async def get_statuses(
-        project_root: str,
+        project_root: ProjectRoot,
         ids: list[str] | None = None,
         tag: str | None = None,
         page_size: int | None = None,
@@ -9936,7 +9943,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def get_status_counts(
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
     ) -> dict[str, Any]:
         """Return per-status task counts: ``{'counts': {status: n}, 'total': n}``.
@@ -10033,7 +10040,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def get_task(
         id: str,
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
     ) -> dict[str, Any]:
         """Get a single task by ID.
@@ -10083,7 +10090,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def get_cancel_children(
         id: str,
-        project_root: str,
+        project_root: ProjectRoot,
         superseded_by: list[int] | None = None,
         tag: str | None = None,
         agent_id: str | None = None,
@@ -10126,7 +10133,7 @@ def create_mcp_server(
     async def set_task_status(
         id: str,
         status: str,
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
         done_provenance: dict | None = None,
         reopen_reason: str | None = None,
@@ -10340,7 +10347,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def set_task_claimant(
         id: str,
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
         claimant_run_id: str | None = _CLAIMANT_WIRE_UNSET,  # type: ignore[assignment]
         heartbeat_at: str | None = _CLAIMANT_WIRE_UNSET,  # type: ignore[assignment]
@@ -10385,7 +10392,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def stamp_legacy_cancel_reason(
         id: str,
-        project_root: str,
+        project_root: ProjectRoot,
         agent_id: str | None = None,
         tag: str | None = None,
     ) -> dict[str, Any]:
@@ -10411,7 +10418,7 @@ def create_mcp_server(
     @mcp.tool(description=SUBMIT_TASK_DESCRIPTION)
     @mcp_tool_errors()
     async def submit_task(
-        project_root: str,
+        project_root: ProjectRoot,
         prompt: str | None = None,
         title: str | None = None,
         description: str | None = None,
@@ -10938,7 +10945,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def resolve_ticket(
         ticket: str,
-        project_root: str,
+        project_root: ProjectRoot,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Phase-2 of two-phase task creation: answer a ticket, waiting while it is pending.
@@ -11011,7 +11018,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def list_tickets(
-        project_root: str,
+        project_root: ProjectRoot,
         status: str | None = None,
         since: str | None = None,
         limit: int = 500,
@@ -11145,7 +11152,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def search_tasks(
-        project_root: str,
+        project_root: ProjectRoot,
         query: str | None = None,
         limit: int = 10,
         score_threshold: float = 0.3,
@@ -11230,7 +11237,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def find_tasks_by_metadata(
-        project_root: str,
+        project_root: ProjectRoot,
         key: str,
         value: Any = None,
         statuses: Any = None,
@@ -11332,7 +11339,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def find_tasks_by_landed_files(
         paths: list[str],
-        project_root: str,
+        project_root: ProjectRoot,
         since: str | None = None,
         exclude_task_ids: list[str | int] | None = None,
         limit: int = DEFAULT_LANDED_FILES_LIMIT,
@@ -11415,7 +11422,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def declare_defect(
-        project_root: str,
+        project_root: ProjectRoot,
         task_id: str,
         event: dict[str, Any],
         tag: str | None = None,
@@ -11456,7 +11463,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def record_defect_outcome(
-        project_root: str,
+        project_root: ProjectRoot,
         task_id: str,
         ref: str,
         event: dict[str, Any],
@@ -11502,7 +11509,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def lookup_defect_ref(
-        project_root: str,
+        project_root: ProjectRoot,
         ref: str,
         tag: str | None = None,
     ) -> dict[str, Any]:
@@ -11559,7 +11566,7 @@ def create_mcp_server(
     @mcp.tool(description=COMMIT_PLANNING_DESCRIPTION)
     @mcp_tool_errors()
     async def commit_planning(
-        project_root: str,
+        project_root: ProjectRoot,
         task_ids: str,
         target_status: str = 'pending',
         deferral: dict | None = None,
@@ -11807,7 +11814,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def resync_capability_manifests(
-        project_root: str,
+        project_root: ProjectRoot,
         sidecar_paths: list[str] | None = None,
         dry_run: bool = False,
         agent_id: str | None = None,
@@ -11855,7 +11862,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def update_task(
         id: str,
-        project_root: str,
+        project_root: ProjectRoot,
         prompt: str | None = None,
         metadata: str | dict | None = None,
         append: bool | None = None,
@@ -12112,7 +12119,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def remove_task(
         id: str,
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
     ) -> dict[str, Any]:
         """Remove a task or subtask.
@@ -12172,7 +12179,7 @@ def create_mcp_server(
     async def add_dependency(
         id: str,
         depends_on: str,
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
         client_op_id: str | None = None,
     ) -> dict[str, Any]:
@@ -12234,7 +12241,7 @@ def create_mcp_server(
     async def remove_dependency(
         id: str,
         depends_on: str,
-        project_root: str,
+        project_root: ProjectRoot,
         tag: str | None = None,
         client_op_id: str | None = None,
     ) -> dict[str, Any]:
@@ -12306,7 +12313,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def set_task_priority_override(
-        project_root: str,
+        project_root: ProjectRoot,
         task_id: str,
         boost_tier: str | None = None,
         pinned: bool | None = None,
@@ -12474,7 +12481,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def clear_task_priority_override(
-        project_root: str,
+        project_root: ProjectRoot,
         task_id: str,
         field: str | None = None,
     ) -> dict[str, Any]:
@@ -12545,7 +12552,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def reorder_pin_queue(
-        project_root: str,
+        project_root: ProjectRoot,
         ordered_task_ids: list[str] | str,
     ) -> dict[str, Any]:
         """Rewrite pin_order values to match the supplied ordering.
@@ -12641,7 +12648,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def get_pin_queue(
-        project_root: str,
+        project_root: ProjectRoot,
     ) -> dict[str, Any]:
         """Return the current pinned-task queue in ascending pin_order.
 
@@ -12692,7 +12699,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def get_scheduler_state(
-        project_root: str,
+        project_root: ProjectRoot,
     ) -> dict[str, Any]:
         """Return the latest scheduler state snapshot, its pause verdict cross-checked.
 
@@ -12724,7 +12731,7 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def get_scheduler_events(
-        project_root: str,
+        project_root: ProjectRoot,
         since: str | None = None,
         limit: int = 200,
         event_types: list[str] | None = None,
@@ -12763,7 +12770,7 @@ def create_mcp_server(
     @mcp_tool_errors()
     async def request_park_eviction(
         task_id: str,
-        project_root: str,
+        project_root: ProjectRoot,
     ) -> dict[str, Any]:
         """Enqueue a park-eviction request for a stranded module-lock owner.
 
