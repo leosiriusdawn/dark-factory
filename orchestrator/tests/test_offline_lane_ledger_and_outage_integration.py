@@ -46,6 +46,7 @@ from _offline_lane_red_path_fixtures import (
     stall_episode_saves,
     sync_storm_window,
 )
+from _reify_confirm_contract import REIFY_OUTCOME_RECORD, REIFY_REFUSED_LINE
 from escalation.categories import EscalationCategory
 from shared.lane_probe import OUTAGE_EXIT_STATUS
 
@@ -171,6 +172,31 @@ async def test_scenario_25_scenario_22as_numeric_passes_write_their_own_rows(tmp
     unnamed = lane.rows(UNKNOWN_TEST_ID)
     assert [(row.verdict, detail_of(row)['unconfirmable_reason']) for row in unnamed] == [
         ('unconfirmable', NUMERIC_UNNAMED_CLEAR), ('unconfirmable', 'numeric_exit'),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_scenario_25_reifys_named_numeric_clear_owes_debt_and_a_refusal_is_counted(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC)
+    detect = Run(exit=1, printed=('numeric suite: 2 failures',), complete=False, junit=False)
+    record = json.dumps({
+        'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': [NUMERIC_IDS[0]], 'inconclusive': [],
+    })
+
+    await lane.advance(
+        detect, Run(exit=0, complete=False, junit=False, writes={REIFY_OUTCOME_RECORD: record}),
+    )
+
+    assert [row.verdict for row in lane.rows(NUMERIC_IDS[0])] == ['passes_in_isolation']
+    assert lane.rows(UNKNOWN_TEST_ID) == []
+    [item] = lane.due()
+    assert (item.test_id, item.call_site) == (NUMERIC_IDS[0], 'offline_lane')
+
+    await lane.advance(detect, Run(printed=(REIFY_REFUSED_LINE,), exit=64, complete=False, junit=False))
+
+    assert [(row.verdict, detail_of(row)['unconfirmable_reason']) for row in lane.rows(UNKNOWN_TEST_ID)] == [
+        ('unconfirmable', 'confirm_refused'),
     ]
 
 
