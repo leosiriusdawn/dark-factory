@@ -31,6 +31,7 @@ from dashboard.data.rate_series import (
     FixedStep,
     HourlyCount,
     RateMark,
+    RatioSpec,
     TickLabel,
     WeightedInstant,
     align_ceil,
@@ -1206,3 +1207,132 @@ class TestPerProjectIndependence:
         assert series.headline.by_key['proj_a'].now is None
         assert series.headline.by_key['proj_b'].now == pytest.approx(144.0)
         assert series.headline.now is None
+
+
+# --- Section 3: derived ratios (C1 item 5, D3) -------------------------------
+
+
+DONE_GAP = (datetime(2026, 12, 14, tzinfo=UTC), datetime(2026, 12, 15, 12, tzinfo=UTC))
+
+
+def _every(start: datetime, step: timedelta, until: datetime, skip=None) -> tuple[WeightedInstant, ...]:
+    events = []
+    at = start
+    while at <= until:
+        if skip is None or not skip[0] <= at <= skip[1]:
+            events.append(WeightedInstant(at))
+        at += step
+    return tuple(events)
+
+
+ESCALATION_SOURCES = {
+    'filings': _every(datetime(2026, 12, 10, 1, tzinfo=UTC), timedelta(hours=6), NOW_ALIGNED),
+    'done': _every(datetime(2026, 12, 10, tzinfo=UTC), timedelta(hours=2), NOW_ALIGNED, skip=DONE_GAP),
+}
+ESC_PER_DONE = RatioSpec('esc_per_done', 'filings', 'done')
+
+
+def _escalations(**overrides):
+    kwargs = {
+        'sources': ESCALATION_SOURCES, 'window_key': '7d', 'now': NOW_ALIGNED, 'unit': 'ratio',
+        'ratios': [ESC_PER_DONE],
+    }
+    kwargs.update(overrides)
+    return _build(**kwargs)
+
+
+def _trailing_count(events, t: datetime, trailing: timedelta = timedelta(days=1)) -> int:
+    return sum(1 for event in events if t - trailing < event.at <= t)
+
+
+class TestRatioValues:
+    def test_ratio_keys_are_the_default_primary_and_come_last(self):
+        series = _escalations()
+        assert series.headline.primary_keys == ('esc_per_done',)
+        assert [line.key for line in series.smooth.series] == ['filings', 'done', 'esc_per_done']
+        assert [line.key for line in series.bins.series] == ['filings', 'done', 'esc_per_done']
+        assert list(series.headline.by_key) == ['filings', 'done', 'esc_per_done']
+
+    def test_smooth_values_are_ratios_of_trailing_sums(self):
+        series = _escalations()
+        ratio = _smooth_line(series, 'esc_per_done')
+        checked = 0
+        for t, value in zip(series.smooth.instants, ratio.values, strict=True):
+            done = _trailing_count(ESCALATION_SOURCES['done'], t)
+            if done == 0:
+                assert value is None
+                continue
+            assert value == pytest.approx(_trailing_count(ESCALATION_SOURCES['filings'], t) / done)
+            checked += 1
+        assert checked > 100
+
+    def test_bin_values_are_ratios_of_bin_sums(self):
+        series = _escalations()
+        filings, done, ratio = (_bin_line(series, key) for key in ('filings', 'done', 'esc_per_done'))
+        for f, d, value in zip(filings.counts, done.counts, ratio.values, strict=True):
+            if d:
+                assert value == pytest.approx(f / d)
+            else:
+                assert value is None
+        assert all(count is None for count in ratio.counts)
+
+    def test_headline_mean_is_the_ratio_of_totals_not_the_mean_of_bin_ratios(self):
+        series = _escalations()
+        by_key = series.headline.by_key
+        filings_total, done_total = by_key['filings'].total, by_key['done'].total
+        assert filings_total is not None and done_total is not None
+        assert series.headline.mean == pytest.approx(filings_total / done_total)
+        bin_ratios = [v for v in _bin_line(series, 'esc_per_done').values if v is not None]
+        assert series.headline.mean != pytest.approx(math.fsum(bin_ratios) / len(bin_ratios))
+
+    def test_headline_now_is_the_trailing_sum_ratio(self):
+        series = _escalations()
+        expected = (_trailing_count(ESCALATION_SOURCES['filings'], NOW_ALIGNED)
+                    / _trailing_count(ESCALATION_SOURCES['done'], NOW_ALIGNED))
+        assert series.headline.now == pytest.approx(expected)
+
+    def test_a_ratio_has_no_total(self):
+        series = _escalations()
+        assert series.headline.by_key['esc_per_done'].total is None
+        assert series.headline.total is None
+
+    def test_fractions_are_not_rounded(self):
+        values = [v for v in _bin_line(_escalations(), 'esc_per_done').values if v is not None]
+        assert any(v == pytest.approx(1 / 3, rel=1e-12) for v in values)
+
+
+class TestRatioHoles:
+    def test_a_zero_denominator_is_a_hole(self):
+        series = _escalations()
+        reasons = {hole.reason for hole in _smooth_line(series, 'esc_per_done').holes}
+        assert reasons == {'zero_denominator'}
+        assert {hole.reason for hole in _bin_line(series, 'esc_per_done').holes} == {'zero_denominator'}
+
+    def test_an_unavailable_component_outranks_a_zero_denominator(self):
+        series = _escalations(unavailable_keys={'filings'})
+        ratio = _smooth_line(series, 'esc_per_done')
+        assert all(value is None for value in ratio.values)
+        assert _hole_tuples(ratio) == [
+            (series.smooth.instants[0], series.smooth.instants[-1], 'source_unavailable'),
+        ]
+        assert series.headline.by_key['esc_per_done'].state == 'unknown'
+        assert series.headline.coverage_state == 'source_unavailable'
+
+
+class TestRatioErrors:
+    @pytest.mark.parametrize(('ratio', 'field'), [
+        pytest.param(RatioSpec('done', 'filings', 'done'), 'key', id='collides-with-source'),
+        pytest.param(RatioSpec('esc_per_done', 'filingz', 'done'), 'numerator_key', id='unknown-numerator'),
+        pytest.param(RatioSpec('esc_per_done', 'done', 'done'), 'denominator_key', id='same-components'),
+    ])
+    def test_malformed_ratios_are_refused(self, ratio, field):
+        with pytest.raises(ValueError, match=field):
+            _escalations(ratios=[ratio])
+
+    def test_two_ratios_with_one_key_are_refused(self):
+        with pytest.raises(ValueError, match="'esc_per_done'"):
+            _escalations(ratios=[ESC_PER_DONE, ESC_PER_DONE])
+
+    def test_a_primary_set_mixing_ratio_and_rate_keys_is_refused(self):
+        with pytest.raises(ValueError, match='primary_keys'):
+            _escalations(primary_keys=['esc_per_done', 'filings'])
