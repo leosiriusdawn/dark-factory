@@ -854,6 +854,75 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     cost no evidence. The literal slate pins cover the new ids and prices, and the retired names
     (`codex-gpt6.1-sol`, `codex-gpt6-astra`, `deepseek-v4-endpoint`) resolve to `None`.
 
+    **Amended 2026-12-18 (Leo, gate 5393, task 14532). Frontier refresh and the value bar.**
+    The value bar, in Leo's words: "Models need to be plausibly better value under the
+    circumstances we're using them." A model bought on a subsidised plan competes at what the plan
+    costs. An unsubsidised model whose per-task cost at API prices is broadly similar to Opus's list
+    cost is "wildly uneconomical in practice, regardless of how good it is".
+
+    Astra: "Readmit 6.3 as architect and implementer candidates." Leo's reason, verbatim: "Astra is
+    about the same price per task as Opus for many tasks, because it's more token efficient. It may
+    win out, especially for the hardest implementation tasks. Astra is available on subscription
+    with similar subsidization as Opus." This supersedes the 2026-11-25 removal. The new candidate
+    is `codex-gpt6.3-astra`, model `gpt-6.3-astra` (released 2026-12-11), an implementer arm at
+    effort xhigh like the Sol arm. It costs $8 / $0.40 cached / $40 per 1M in / cached-in / out,
+    with a 30-minute cache write of $10, at up to 272K input
+    (`https://developers.openai.com/api/docs/models/gpt-6.3-astra`). Above 272,000 input tokens the
+    whole request bills at the long-context rates: $16 input, $0.80 cached input and $60 output
+    (2x input and cached input, 1.5x output), with cache writes at $20 (30 min) or $40 (12 h). That
+    tier is recorded here and not modelled. The architect-role Astra arm is a separate task. The old
+    `codex-gpt6-astra` name stays retired, and the `gpt-6-astra` price row is still kept for
+    `VARIANT_CROSS_FAMILY`.
+
+    Terra is dropped. `codex-gpt6.1-terra` is retired and resolves to `None`, and its
+    `gpt-6.1-terra` price row is removed, because nothing else read it. `codex-gpt6.2-sol` stays:
+    `gpt-6.2-sol` is still the newest Sol.
+
+    Kimi goes entirely. `kimi-endpoint`, its model `kimi-latest` (deprecated by Moonshot), its base
+    URL, its key variable and its price row are removed. DeepSeek V4 Pro is not added, and Muse
+    Ember is not added.
+
+    GLM: the flagship line moves from `glm-5.3` to `glm-5.4` (Z.ai model code `glm-5.4`; $1.40 /
+    $0.26 cached / $4.40 per 1M, cached storage limited-time free; no cache-write price is listed,
+    so writes bill at the input rate; `https://docs.z.ai/guides/overview/pricing`). The GLM Coding
+    Plan covers it at 4.6 cache-miss / 1.1 cache-hit / 16 output credits per 10,000 tokens, against
+    GLM-5.3's 6.9 / 1.7 / 24 (`https://docs.z.ai/devpack/overview`). Peak hours are unchanged:
+    Mon-Fri 14:00-18:00 UTC+8, which is 06:00-10:00 UTC. The new candidates are `glm-5.4-endpoint`
+    (Claude harness) and `glm-5.4-zcode` (ZCode, its paired vendor-harness arm, decision 15). Its
+    price row is `subscription`, and its tariff lives in
+    `orchestrator/src/orchestrator/evals/credits.py::CREDIT_TARIFFS`. No glm-5.3 trial had started,
+    so `glm-5.3-endpoint` and `glm-5.3-zcode` are retired and resolve to `None`.
+    `glm-5.3-flash-endpoint` stays exactly as it is, because there is no GLM-5.4 Flash. Its tariff
+    stays at list 2.3 / 0.56 / 8: the devpack page shows 1.15 / 0.28 / 4 under the 2026-11-24 to
+    2026-12-24 promotion, which decision 16 does not apply.
+
+    Google: Gemini 4 Neon only ("multiple reports of it outperforming Carbon and Argon in practice,
+    and it's substantially cheaper"), on the Antigravity plan. Its arm needs a backend and is a
+    separate task.
+
+    The MiniMax and DeepSeek rows are unchanged here; Leo's call on each is still open at gate 5393.
+
+    Sources were read from each vendor's own page on 2026-12-17, and re-read unchanged on
+    2026-12-18 by task 14532.
+
+    Codex CLI: codex-cli 0.177.4 is installed on this host (`codex --version`, 2026-12-18), which
+    meets OpenAI's 0.177.1 minimum for `gpt-6.3-astra` on a ChatGPT sign-in.
+    `codex exec -m gpt-6.3-astra` was NOT measured. From a dispatched agent session codex exits 1
+    at init ("failed to initialize in-process app-server client: Permission denied (os error
+    13)"), because the agent sandbox denies writes to `~/.codex`. Serving must be measured in an
+    unsandboxed session before the arm is enabled; the Codex arms wait for task 14423.
+
+    The first campaign started 2026-12-18 with shadow_eval enabled in dark-factory and reify, on
+    five arms: `implementer-opus-xhigh-control`, `implementer-fable52-high`,
+    `mimo-v2.6-flash-endpoint`, `mimo-v2.6-pro-endpoint` and `glm-5.3-flash-endpoint`. This
+    amendment leaves their names, models, effort, base URLs and price rows unchanged. They are
+    pinned by `orchestrator/tests/test_eval_configs.py::TestRunningCampaignArmsAreFrozen` and by
+    `orchestrator/tests/test_eval_credits.py::test_the_running_campaigns_tariffs_are_unchanged`.
+    Any new arm is enabled at the gate, not here.
+
+    The literal slate pins cover the new ids and prices. The retired names (`glm-5.3-endpoint`,
+    `glm-5.3-zcode`, `codex-gpt6.1-terra`, `kimi-endpoint`) resolve to `None`.
+
     **Standing rule (Leo, 2026-11-01): keep the slate on the frontier.** In Leo's words: "keep
     the slate on the frontier: always use the newest model in each line, frozen at the start of
     that model's trial." The mechanics:
@@ -965,7 +1034,8 @@ are asked the same question, so a family's bias toward its own kind shows as a g
 - Provider credentials present in the orchestrator's environment for any endpoint bundle to be
   sampled — a **GLM Coding Plan** key for the GLM arms (paired with the coding endpoint, not the
   general one), `MINIMAX_API_KEY`, and a Codex CLI that serves the Codex arms (codex-cli 0.170.0
-  is measured to serve `gpt-6.2-sol`, and 0.164.0 `gpt-6.1-terra`), … DeepSeek is
+  is measured to serve `gpt-6.2-sol`; `gpt-6.3-astra` needs 0.177.1 or later on a ChatGPT
+  sign-in, and 0.177.4 is installed but its serving is not yet measured — decision 12), … DeepSeek is
   pay-as-you-go only and the orchestrator's `.env` has no `DEEPSEEK_API_KEY`, so before the
   DeepSeek arm can open a cell, gate 5393 must have Leo create a DeepSeek API account, top it
   up, and put `DEEPSEEK_API_KEY` in the orchestrator's environment; until then the arm skips as
