@@ -236,6 +236,17 @@ async def test_scenario_25_the_legacy_numeric_leg_is_recorded(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_scenario_25_a_refused_numeric_confirm_is_counted_under_its_own_reason(tmp_path: Path):
+    lane = Lane(tmp_path)
+
+    await _numeric(lane, Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, 'unnamed red — step 5 exited 1'))
+
+    assert [(r.test_id, r.verdict, _detail(r).get('unconfirmable_reason')) for r in _rows(lane)] == [
+        (UNKNOWN_TEST_ID, 'unconfirmable', 'confirm_refused'),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_green_pass_and_an_outage_pass_write_no_row(tmp_path: Path):
     lane = Lane(tmp_path)
     await lane.green()

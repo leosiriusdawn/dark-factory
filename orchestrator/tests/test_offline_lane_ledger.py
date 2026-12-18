@@ -228,6 +228,15 @@ class TestNumericLeg:
 
         assert (suppression.test_ids, suppression.unconfirmable_reason) == ((), 'numeric_exit')
 
+    def test_a_refused_confirm_is_one_id_less_suppression_under_its_own_reason(self) -> None:
+        refused = Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, 'unnamed red — step 5 (gui_node) exited 1')
+
+        (suppression,) = _suppressions(_numeric(refused))
+
+        assert (suppression.verdict, suppression.test_ids, suppression.unconfirmable_reason) == (
+            FlakeVerdict.unconfirmable, (), 'confirm_refused',
+        )
+
 
 class TestNothingToRecord:
     def test_a_green_pass_records_nothing(self) -> None:

@@ -120,6 +120,15 @@ _TRACEBACK_IMPORT_ERROR = (
     "ImportError: cannot import name 'X' from 'y' (/p/y.py)",
 )
 
+# reify's confirm contract, spelled literally so a Dark Factory constant that
+# disagrees with reify fails here (reify scripts/reify_verify/confirm.py module
+# docstring and ::_refuse, reify task 12226).
+REIFY_REFUSED_PREFIX = 'verify.sh: ERROR — confirm refused: '
+UNNAMED_RED = (
+    'unnamed red — the detect run exited 1 and recorded no test ids: '
+    'step 5 (gui_node, scripts/gui-vitest-run.sh) exited 1'
+)
+
 
 def _run(
     *failures: tuple[str, str],
@@ -671,6 +680,28 @@ class TestConfirmUnconfirmable:
         outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
         assert outcome == Unconfirmable(UnconfirmableReason.USAGE_TEXT, line.strip())
 
+    @pytest.mark.asyncio
+    async def test_a_numeric_refusal_is_confirm_refused_naming_what_reify_refused(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(_rerun(returncode=64), text=f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}\n')
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, UNNAMED_RED)
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_reason_in_the_detail_is_capped(self, tmp_path: Path) -> None:
+        reason = f'unnamed red — {"step 5 exited 1; " * 80}'
+        runner = _FakeRunner(_rerun(returncode=64), text=f'{REIFY_REFUSED_PREFIX}{reason}\n')
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+        assert len(reason.strip()) > FIRST_LINE_MAX_CHARS
+        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, reason[:FIRST_LINE_MAX_CHARS])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('returncode', [1, NUMERIC_CONFIRM_IDS_EXIT])
+    async def test_a_refusal_line_on_another_exit_is_not_a_refusal(self, tmp_path: Path, returncode: int) -> None:
+        line = f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}'
+        runner = _FakeRunner(_rerun(returncode=returncode), text=f'{line}\n')
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+        assert outcome == Unconfirmable(UnconfirmableReason.USAGE_TEXT, line.strip())
+
     def test_every_reason_is_covered_here(self) -> None:
         covered = {
             UnconfirmableReason.NO_DETECT_RECORD,
@@ -684,6 +715,7 @@ class TestConfirmUnconfirmable:
             UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST,
             UnconfirmableReason.NUMERIC_EXIT,
             UnconfirmableReason.USAGE_TEXT,
+            UnconfirmableReason.CONFIRM_REFUSED,
         }
         assert covered == set(UnconfirmableReason)
 
@@ -1427,8 +1459,13 @@ class TestRealPytestLegacyLegs:
             ),
             (0, '', Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())),
             (64, '', Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')),
+            (
+                64,
+                f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}\n',
+                Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, UNNAMED_RED),
+            ),
         ],
-        ids=['ids', 'green', 'other-exit'],
+        ids=['ids', 'green', 'other-exit', 'refused'],
     )
     async def test_22_the_numeric_confirm_exit_decides(
         self, tmp_path: Path, store: RunRecordStore, confirm_exit: int, printed: str, expected: PassOutcome,
