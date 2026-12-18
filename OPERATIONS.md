@@ -8328,11 +8328,13 @@ check.
 
 Agent subprocesses inherit no secret-bearing variable except the credentials
 their backend names (`shared/src/shared/secret_env.py::agent_subprocess_env`).
-A Claude child keeps only its own `CLAUDE_CODE_OAUTH_TOKEN`. codex, gemini and
-pi keep only their provider keys
+A Claude child keeps only its own `CLAUDE_CODE_OAUTH_TOKEN`. codex and pi
+keep only their provider keys
 (`orchestrator/src/orchestrator/agents/invoke.py::CODEX_CREDENTIAL_VARS`,
-`GEMINI_CREDENTIAL_VARS`, `PI_CREDENTIAL_VARS`). The `CLAUDE_OAUTH_TOKEN_*`
-pool never reaches any agent child. Verify and
+`PI_CREDENTIAL_VARS`). A gemini (agy) child keeps none: it signs in from the
+copy of the Antigravity sign-in file in its run home
+(`orchestrator/src/orchestrator/agents/agy_backend.py::agy_spawn_env`). The
+`CLAUDE_OAUTH_TOKEN_*` pool never reaches any agent child. Verify and
 offline-lane children, a target project's build and test runs, inherit every
 credential except the `CLAUDE_OAUTH_TOKEN_*` account pool
 (`shared/src/shared/secret_env.py::without_account_pool`, task 6828); that

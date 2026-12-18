@@ -42,7 +42,7 @@ Measured:
 | run | env | result |
 |---|---|---|
 | `agy models` | `HOME=<tmp>` holding a copy of that token at `.gemini/antigravity-cli/antigravity-oauth-token` | rc 0, model list |
-| the same, `agy login --status` | same | rc 0, `Signed in as leo.dearden@gmail.com (Google OAuth).` |
+| the same, `agy login --status` | same | rc 0, `Signed in as <operator account> (Google OAuth).` |
 | `agy login --status` | `HOME=<empty tmp>`, `DBUS_SESSION_BUS_ADDRESS` unset | rc 1, `Error: not signed in; run 'agy login' to sign in` |
 | `agy models` | `HOME=<tmp with token>`, `DBUS_SESSION_BUS_ADDRESS` unset | rc 0; the keyring held 0 antigravity items before and after |
 
