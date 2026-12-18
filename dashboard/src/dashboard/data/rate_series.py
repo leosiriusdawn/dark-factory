@@ -1294,11 +1294,90 @@ def _source_keys(sources: Mapping[str, Sequence[object]]) -> tuple[str, ...]:
     return tuple(sources)
 
 
+def _per_key(
+    parameter: str, value: datetime | Mapping[str, datetime | None] | None, keys: Sequence[str],
+) -> dict[str, datetime | None]:
+    """A shared instant or a per-key mapping, as one aware instant (or None) per source key."""
+    if value is None:
+        return dict.fromkeys(keys)
+    if isinstance(value, datetime):
+        return dict.fromkeys(keys, _require_aware(parameter, value))
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            f'{parameter} must be an instant or a mapping of source key to instant, '
+            f'got {parameter}={value!r}',
+        )
+    _require_known_keys(parameter, value, keys)
+    resolved: dict[str, datetime | None] = {}
+    for key in keys:
+        instant = value.get(key)
+        resolved[key] = None if instant is None else _require_aware(f'{parameter}[{key!r}]', instant)
+    return resolved
+
+
+def _require_known_keys(parameter: str, named: Iterable[str], keys: Sequence[str]) -> None:
+    unknown = sorted(set(named) - set(keys))
+    if unknown:
+        raise ValueError(f'{parameter} names keys that are not sources: {unknown}; sources are {list(keys)}')
+
+
 def _frames(
-    keys: Sequence[str], now: datetime, store_epoch: datetime | None,
+    keys: Sequence[str],
+    now: datetime,
+    store_epoch: datetime | None,
+    coverage_start: datetime | Mapping[str, datetime | None] | None,
+    coverage_through: datetime | Mapping[str, datetime | None] | None,
+    unavailable_keys: AbstractSet[str],
+    retention_horizon: timedelta | None,
 ) -> dict[str, _Frame]:
-    producer_floor = None if store_epoch is None else _to_us(store_epoch)
-    return {key: _Frame(False, producer_floor, None, _to_us(now)) for key in keys}
+    """Each key's support and end (C1 item 3, and the coverage design of task 14545).
+
+    The producer floor is the later of the key's coverage_start and the store
+    epoch, honoured on every window; the retention floor is ``now -
+    retention_horizon``; the end is coverage_through clamped to now.
+    """
+    starts = _per_key('coverage_start', coverage_start, keys)
+    throughs = _per_key('coverage_through', coverage_through, keys)
+    if isinstance(unavailable_keys, str) or not isinstance(unavailable_keys, AbstractSet):
+        raise ValueError(f'unavailable_keys must be a set of source keys, got unavailable_keys={unavailable_keys!r}')
+    _require_known_keys('unavailable_keys', unavailable_keys, keys)
+    if retention_horizon is not None and (
+        not isinstance(retention_horizon, timedelta) or retention_horizon <= timedelta(0)
+    ):
+        raise ValueError(
+            f'retention_horizon must be a positive timedelta, got retention_horizon={retention_horizon!r}',
+        )
+    retention_floor = None if retention_horizon is None else _to_us(now - retention_horizon)
+    frames: dict[str, _Frame] = {}
+    for key in keys:
+        floors = [instant for instant in (starts[key], store_epoch) if instant is not None]
+        through = throughs[key]
+        frames[key] = _Frame(
+            unavailable=key in unavailable_keys,
+            producer_floor=_to_us(max(floors)) if floors else None,
+            retention_floor=retention_floor,
+            end=_to_us(now if through is None else min(now, through)),
+        )
+    return frames
+
+
+def _primary_keys(
+    primary_keys: Sequence[str] | None, source_keys: Sequence[str], ratio_keys: Sequence[str],
+) -> tuple[str, ...]:
+    """C1 item 2: the keys the headline rolls up; ratio keys by default when any exist."""
+    if primary_keys is None:
+        return tuple(ratio_keys) if ratio_keys else tuple(source_keys)
+    if isinstance(primary_keys, str):
+        raise ValueError(f'primary_keys must be a sequence of keys, got primary_keys={primary_keys!r}')
+    primary = tuple(primary_keys)
+    outputs = (*source_keys, *ratio_keys)
+    unknown = [key for key in primary if key not in outputs]
+    if not primary or unknown or len(set(primary)) != len(primary):
+        raise ValueError(
+            f'primary_keys must name distinct output keys {list(outputs)}, got '
+            f'primary_keys={list(primary)} (unknown: {unknown})',
+        )
+    return primary
 
 
 def _sorted_marks(marks: Sequence[RateMark]) -> tuple[RateMark, ...]:
@@ -1351,7 +1430,8 @@ def build_rate_series(
     span = _resolve_span(fixed, now, store_epoch, any(len(sources[key]) for key in keys))
     spec = fixed if fixed is not None else _resolve_all_spec(span.start, span.end)
     grid = _build_grid(span, spec, kind, min_partial_exposure)
-    frames = _frames(keys, now, store_epoch)
+    frames = _frames(keys, now, store_epoch, coverage_start, coverage_through, unavailable_keys,
+                     retention_horizon)
     tally = _Tally()
     context = _TrackContext(
         now=_to_us(now),
@@ -1373,7 +1453,7 @@ def build_rate_series(
         key: _key_figures(model, grid, _to_us(now_as_of), rate_scale_seconds, min_partial_exposure)
         for key, model in models.items()
     }
-    primary = tuple(primary_keys) if primary_keys is not None else keys
+    primary = _primary_keys(primary_keys, keys, ())
     by_key = MappingProxyType({key: figures[key].headline for key in keys})
     width_minutes, width_months = _bin_widths(spec.bin_step)
     return RateSeries(
