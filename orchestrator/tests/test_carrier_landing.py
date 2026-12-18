@@ -259,6 +259,22 @@ class TestGates:
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert TASK_ID not in closing.sched.provenance
 
+    async def test_a_carrier_holding_only_its_merges_hold_is_marked_merged(
+        self, closing: _Closing,
+    ) -> None:
+        # Task 10214: a merge submitted for a parked carrier holds its files
+        # until it resolves. That hold is no workflow, so it does not stop the close.
+        sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
+        assert sc.landed_sha is not None
+        await closing.park(TASK_ID, sc.metadata)
+        closing.sched.merge_held.add(TASK_ID)
+
+        result = await closing.closer(_scene_git_ops(sc)).settle(landed(sc.landed_sha))
+
+        assert result is CarrierSettled.MARKED_DONE
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred', 'done']
+        assert closing.sched.provenance[TASK_ID]['kind'] == 'merged'
+
     async def test_an_unreadable_status_writes_nothing(self, closing: _Closing) -> None:
         sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
         assert sc.landed_sha is not None

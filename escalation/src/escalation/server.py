@@ -162,7 +162,11 @@ if TYPE_CHECKING:
         MergeQueueStore,
         PersistedMergeRequest,
     )
-    from orchestrator.merge_lane.types import LaneMetadataWrite
+    from orchestrator.merge_lane.types import (
+        IntakeHold,
+        LaneMetadataWrite,
+        QueuedBranch,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1489,6 +1493,7 @@ def create_server(
     task_status_lookup: Callable[[str], Awaitable[str | None]] | None = None,
     task_claimant_lookup: Callable[[str], Awaitable[str | None]] | None = None,
     merge_inflight_registry: Any = None,
+    merge_hold: Callable[[str, QueuedBranch], Awaitable[IntakeHold | None]] | None = None,
     startup_sweep: bool = True,
     startup_sweep_now: datetime | None = None,
     store_identity: StoreIdentity | None = None,
@@ -1537,6 +1542,13 @@ def create_server(
     the server.  When
     *merge_queue* is None (escalation standalone — orchestrator not wired) the
     registry is never imported, preserving the standalone import path.
+
+    *merge_hold* (default None; task 10214) is the orchestrator's
+    ``Harness.prepare_merge_hold``: an async ``(task_id, QueuedBranch)``
+    callable answering the file hold a merge of a task no workflow holds takes
+    at intake (an ``orchestrator.merge_lane.IntakeHold``), or None.
+    ``merge_request`` awaits it before the coalesce gate; when omitted, no
+    submission takes a hold.
 
     *startup_sweep* (default True) — when True, runs
     ``sweep.run_startup_sweep(queue.queue_dir)`` at construction time, before
@@ -4585,7 +4597,8 @@ def create_server(
 
         Response shapes:
         - Normal outcome: ``{status, request_id, reason, conflict_details,
-          push_status}`` (plus optional ``failure_diagnostic`` on failure).
+          push_status, held_for_merge, held_by_others}`` (plus optional
+          ``failure_diagnostic`` on failure).
           ``status`` is one of: ``done``, ``conflict``, ``blocked``,
           ``already_merged``, ``unknown_branch``, ``failed``.
           ``unknown_branch`` means the requested branch has no ref in the
@@ -4595,8 +4608,8 @@ def create_server(
           (e.g. ``'mr-a1b2c3d4'``).
         - Queued: ``{status='queued', request_id, snapshot_tip, generation,
           position, queue_depth, eta_seconds, lane, lane_source,
-          lane_assigned_by, lane_applied}``.  Branch was
-          freshly dispatched (or wait_secs timeout expired).  ``lane`` is the
+          lane_assigned_by, lane_applied, held_for_merge, held_by_others}``.
+          Branch was freshly dispatched (or wait_secs timeout expired).  ``lane`` is the
           lane the request was queued in; ``lane_assigned_by`` is
           ``'queue'`` when intake placed it in a queue-assigned lane
           (``'docs'``), else ``'submitter'``.  ``lane_source`` names which
@@ -4609,6 +4622,15 @@ def create_server(
           ``position`` is ``int | None``;
           ``None`` means the live merge-worker snapshot was unavailable, so
           render it as "unknown" — NEVER as front-of-queue (task 5368).
+        - ``held_for_merge`` and ``held_by_others`` (task 10214, on the queued
+          and normal-outcome shapes of a dispatched request): when no workflow
+          holds the task's files, the request takes the free ones at intake and
+          holds them until it resolves.  ``held_for_merge`` is the sorted lock
+          keys the task holds; ``held_by_others`` lists each key another task
+          holds or parks as ``{key, holders: [{task_id, kind}]}``.  The merge
+          proceeds either way.  Both are ``[]`` when no hold was taken: a
+          branch that is not a task's, a task a workflow holds, or one the
+          task store does not have.
         - Attached: ``{status='attached', request_id, snapshot_tip, generation,
           position, queue_depth, eta_seconds, lane, lane_source,
           lane_assigned_by, lane_applied, inflight_task_id, source,
@@ -4730,6 +4752,7 @@ def create_server(
         from orchestrator.merge_lane import (
             MergeOutcome,
             MergeRequest,
+            MergeRoute,
             QueuedBranch,
             WaiterRecord,
             coalesce_or_enqueue_merge_request,
@@ -5008,6 +5031,7 @@ def create_server(
             snapshot_tip=resolved_tip,
             retry_failed_only=retry_failed_only,
             lane=lane_choice.lane,
+            route=MergeRoute.MCP,
         )
 
         # Build a live_snapshot provider from the live worker handle so the
@@ -5084,6 +5108,20 @@ def create_server(
                 ),
             )
 
+        # The file hold of a task no workflow holds (task 10214): prepared here,
+        # taken by the lane only if this submission is really enqueued. The
+        # harness's prepare never raises; this guard keeps any injected
+        # callable from refusing the merge for its hold.
+        intake_hold: IntakeHold | None = None
+        if merge_hold is not None:
+            try:
+                intake_hold = await merge_hold(merge_req.task_id, queued)
+            except Exception:
+                logger.warning(
+                    'merge_request: preparing the file hold of task %s raised; '
+                    'submitting without one', merge_req.task_id, exc_info=True,
+                )
+
         # classifier_git_ops: the same harness GitOps handle is reused here so
         # the recency check (resolve_attach_action) can classify the tip relation
         # between req.snapshot_tip and the in-flight entry's snapshot_tip.  When
@@ -5105,6 +5143,11 @@ def create_server(
             live_snapshot=live_snapshot,
             classifier_git_ops=git_ops_for_scan,
             retention=_get_terminal_retention(harness),
+            hold=intake_hold,
+        )
+        held_payload: dict[str, list] = (
+            dispatch.merge_hold.as_payload() if dispatch.merge_hold is not None
+            else {'held_for_merge': [], 'held_by_others': []}
         )
 
         def _nonblocking_state_response(
@@ -5275,7 +5318,7 @@ def create_server(
         # Non-positive / None → immediate non-blocking return — 'queued' shape.
         # Handles: wait_secs==0 (default), and the retired None sentinel.
         if not wait_secs:
-            return _nonblocking_state_response('queued', merge_req)
+            return {**_nonblocking_state_response('queued', merge_req), **held_payload}
 
         # wait_secs > 0: bounded wait — clamp to _MAX_WAIT_SECS (module constant,
         # tests monkeypatch to a small value like 0.1 s to exercise this path fast).
@@ -5287,7 +5330,7 @@ def create_server(
         try:
             outcome = await asyncio.wait_for(asyncio.shield(future), clamp)
         except TimeoutError:
-            return _nonblocking_state_response('queued', merge_req)
+            return {**_nonblocking_state_response('queued', merge_req), **held_payload}
         # Resolved within clamp → fall through to terminal outcome shape below.
         # 'commit' (outcome.merge_sha) is included for shape convergence with the
         # fast-path already_merged response.  It is None for most statuses and for
@@ -5302,6 +5345,7 @@ def create_server(
             'conflict_details': outcome.conflict_details,
             'push_status': outcome.push_status,
             'commit': outcome.merge_sha,
+            **held_payload,
         }
         if outcome.failure_diagnostic is not None:
             result['failure_diagnostic'] = outcome.failure_diagnostic

@@ -50,7 +50,7 @@ import json
 import logging
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from shared import safe_io
 from shared.safe_io import load_json_or_warn
@@ -63,6 +63,7 @@ from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
+    MergeRoute,
     OperatorMergeCancel,
     QueuedBranch,
     TerminalOutcomeRecord,
@@ -190,6 +191,10 @@ class PersistedMergeRequest:
     * ``[]``  — the task genuinely had NO assigned modules; the empty set is
       correct and is deliberately not widened.
     """
+    held_lock_keys: list[str] | None = None
+    """Lock keys taken for the task at intake because no workflow held them
+    (task 10214); ``None`` when nothing was taken or the record predates the
+    field. A restart restores exactly these."""
 
 
 _PERSISTED_FIELDS = frozenset(f.name for f in fields(PersistedMergeRequest))
@@ -200,8 +205,9 @@ can never drift from the schema it is filtering against.
 """
 
 
-def _is_prefix_list(value: Any) -> bool:
-    """True when *value* is a well-formed ``module_prefixes`` payload.
+def _is_str_list(value: Any) -> TypeGuard[list[str]]:
+    """True when *value* is a well-formed list-of-str journal payload:
+    ``module_prefixes`` or ``held_lock_keys``.
 
     :meth:`MergeQueueStore.load` applies NO type checking to field VALUES — it
     hands whatever JSON held straight to the dataclass — so a hand-edited or
@@ -353,6 +359,7 @@ class MergeQueueStore:
             # whose module_configs WorkflowRunner._resolve_module_configs has
             # already populated, so no new plumbing is needed here.
             module_prefixes=self._prefixes_to_persist(req),
+            held_lock_keys=list(req.held_lock_keys) or None,
         )
 
         # Update in-memory mirror first; then flush atomically without re-reading.
@@ -390,7 +397,7 @@ class MergeQueueStore:
         if prefixes:
             return prefixes
         previous = self._cache.get(req.request_id)
-        if isinstance(previous, dict) and not _is_prefix_list(
+        if isinstance(previous, dict) and not _is_str_list(
             previous.get('module_prefixes')
         ):
             # Absent, explicitly null, or malformed — every shape
@@ -559,7 +566,7 @@ def _reconstruct_module_configs(
       Reproducing its grouping is what makes the reconstructed set equal the
       original's by construction rather than by coincidence.
     * ``module_prefixes is None`` (a record written before the field existed,
-      or one whose value failed the :func:`_is_prefix_list` shape check above)
+      or one whose value failed the :func:`_is_str_list` shape check above)
       -> the module set is UNKNOWN, so it is re-derived from the preserved
       ``task_files`` by :func:`_modules_from_task_files`.  ``None`` therefore
       does the OPPOSITE of ``[]`` here, which is why the two encodings must
@@ -594,7 +601,7 @@ def _reconstruct_module_configs(
     # empty string would silently take the re-derive path for the wrong
     # reason).  Demoting to the UNKNOWN sentinel keeps the task_files
     # re-derivation available rather than degrading to the file-scoped gate.
-    if prefixes is not None and not _is_prefix_list(prefixes):
+    if prefixes is not None and not _is_str_list(prefixes):
         logger.warning(
             'merge_queue_store: %s: persisted module_prefixes is not a list of'
             ' strings (got %s: %r); treating the module set as UNKNOWN and'
@@ -695,6 +702,9 @@ def reconstruct_merge_request(
       LIVE config by :func:`_reconstruct_module_configs` (task 5063).
     * ``pre_rebased=False`` — ensures the worker rebases before merging.
     * ``config`` from the live harness (current config is always correct).
+    * ``route`` :attr:`MergeRoute.RESTART_RECOVERY`, the door it re-entered by.
+    * ``held_lock_keys`` as journalled; a missing or malformed value (not a
+      list of str) reads as none taken.
     """
     loop = asyncio.get_running_loop()
     future: asyncio.Future[Any] = loop.create_future()
@@ -730,6 +740,10 @@ def reconstruct_merge_request(
         generation=persisted.generation,
         lane=persisted.lane,  # type: ignore[arg-type]
         enqueued_at=persisted.enqueued_at,
+        route=MergeRoute.RESTART_RECOVERY,
+        held_lock_keys=(
+            tuple(persisted.held_lock_keys) if _is_str_list(persisted.held_lock_keys) else ()
+        ),
     )
 
 
@@ -822,7 +836,7 @@ async def recover_pending_merges(
     branch_prefix: str,
     retention: Any = None,
     registry: InFlightMergeRegistry | None = None,
-    enqueue_merge_request: Callable[..., Awaitable[None]],
+    enqueue_merge_request: Callable[..., Awaitable[object]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
     landed_lookup: Callable[[str], LandedRow | None] | None = None,
 ) -> dict[str, Any]:

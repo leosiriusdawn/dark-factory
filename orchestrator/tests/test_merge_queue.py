@@ -6738,7 +6738,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_threads_source_into_merge_queued(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """source='stranded-reaper' surfaces as data['source'] on merge_queued.
+        """A request routed by the stranded reaper surfaces as data['source'] on merge_queued.
 
         PRD leaf α §6α acceptance signal: reaper-submitted merges carry a
         source marker distinguishing them from workflow/MCP submissions.
@@ -6746,6 +6746,7 @@ class TestEnqueueMergeRequest:
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
+        from orchestrator.merge_lane.types import MergeRoute
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs.db'
@@ -6754,10 +6755,9 @@ class TestEnqueueMergeRequest:
         wt = tmp_path / 'wt'
         wt.mkdir()
         req = _make_request('42', 'task/42', wt, config)
+        req.route = MergeRoute.STRANDED_REAPER
 
-        await enqueue_merge_request(
-            queue, req, event_store, source='stranded-reaper',
-        )
+        await enqueue_merge_request(queue, req, event_store)
 
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
@@ -6774,7 +6774,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_omits_source_key_when_unset(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """Existing callers (no source=) emit NO 'source' key — byte-identical."""
+        """A request with no route emits NO 'source' key — byte-identical."""
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request

@@ -168,6 +168,7 @@ from orchestrator.config import (
 )
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
+from orchestrator.declared_files import declared_files
 from orchestrator.declared_scope_outcome import declared_scope_outcome
 from orchestrator.defect_record_writes import send_defect_events
 from orchestrator.defect_records import awaits_a_ruling
@@ -291,6 +292,7 @@ from orchestrator.merge_lane.landing_evidence import (
 from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.types import (
     MergeOutcome,
+    MergeRoute,
     OperatorMergeCancel,
     OutcomeKind,
     QueuedBranch,
@@ -1096,21 +1098,6 @@ def _normalize_cause_hint(hint: str | None) -> str:
     this wrapper preserves every existing importer's behaviour byte-for-byte.
     """
     return RetryLedger.normalize_cause_hint(hint)
-
-
-def _declared_entries(metadata: Mapping[str, Any], key: str) -> list[Any]:
-    """``metadata[key]`` when it IS a list, else ``[]``.
-
-    A malformed scalar must read as "nothing declared", never iterate
-    character-wise.
-    """
-    value = metadata.get(key)
-    return value if isinstance(value, list) else []
-
-
-def _declared_files(metadata: Mapping[str, Any]) -> list[str]:
-    """The task's declared ``metadata.files``, path strings only."""
-    return [f for f in _declared_entries(metadata, 'files') if isinstance(f, str)]
 
 
 def _scope_basis(
@@ -3008,7 +2995,7 @@ class TaskWorkflow:
         # the stamp's record of what the write overwrites.
         merged = {**(self.task.get('metadata') or {}), **(backend or {})}
         if landed is not None:
-            recorded = None if backend is None else _declared_files(backend)
+            recorded = None if backend is None else declared_files(backend)
             self._stamp_landed_scope(landed, recorded=recorded)
             await self._stamp_declared_scope_outcome(landed, merged, recorded)
         persisted = await self._write_metadata_files(merged, files)
@@ -3065,7 +3052,7 @@ class TaskWorkflow:
         if self.event_store is None:
             return
         plan_declared = (
-            _declared_files(self.plan)
+            declared_files(self.plan)
             if isinstance(self.plan.get('files'), list) else None
         )
         self.event_store.emit(
@@ -9445,7 +9432,7 @@ class TaskWorkflow:
         verdict = await validate_reported_landing(
             self.git_ops, self.task_id, branch,
             reported_sha=commit,
-            declared_files=_declared_files(metadata),
+            declared_files=declared_files(metadata),
             delivered_checks=list(declared_checks(metadata).checks),
             delivered_checks_enabled=self.config.delivered_checks.enabled,
             review_parent_branch=(
@@ -9557,7 +9544,7 @@ class TaskWorkflow:
             return DependencySkip(dep_id, DependencySkipReason.no_landing_sha, status)
         metadata = dependency.get('metadata') or {}
         return DependencyLanding(
-            dep_id, landing, tuple(_declared_files(metadata)), declared_checks(metadata).checks,
+            dep_id, landing, tuple(declared_files(metadata)), declared_checks(metadata).checks,
         )
 
     async def _hold_unattributed_already_done(
@@ -9798,7 +9785,7 @@ class TaskWorkflow:
             module_configs=list(self.config.module_configs_or_empty.values()),
             merge_queue=self.merge_queue,
             event_store=self.event_store,
-            source='architect-desync',
+            route=MergeRoute.ARCHITECT_DESYNC,
             marker_key='architect_merge_request',
             done_callback=lambda fut: self._schedule_architect_merge_done(
                 fut, tip=tip, evidence=evidence,

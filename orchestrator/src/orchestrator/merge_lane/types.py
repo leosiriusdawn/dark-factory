@@ -801,6 +801,58 @@ class InFlightMergeRegistry:
     _release = release
 
 
+@dataclass(frozen=True)
+class HeldElsewhere:
+    """One lock key a merge's task could not take at intake: *holder* holds it as *kind*."""
+
+    key: str
+    holder: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class MergeHold:
+    """What an intake hold took for a merge's task (task 10214).
+
+    *held* are the lock keys taken for the task until its merge resolves;
+    *held_by_others* names each key another task holds, once per holder.
+    """
+
+    held: tuple[str, ...]
+    held_by_others: tuple[HeldElsewhere, ...]
+
+    def as_payload(self) -> dict[str, list]:
+        """The ``merge_queued`` event keys: sorted keys, holders grouped per key."""
+        holders: dict[str, list[dict[str, str]]] = {}
+        for other in self.held_by_others:
+            holders.setdefault(other.key, []).append(
+                {'task_id': other.holder, 'kind': other.kind},
+            )
+        return {
+            'held_for_merge': sorted(self.held),
+            'held_by_others': [
+                {'key': key, 'holders': holders[key]} for key in sorted(holders)
+            ],
+        }
+
+
+class IntakeHold(Protocol):
+    """Takes a merge's file hold at intake, synchronously, before the request is queued.
+
+    :func:`orchestrator.merge_lane.intake.enqueue_merge_request` calls
+    :meth:`take` once per enqueue, so the journal record written at the put
+    carries the keys, and :meth:`abandon` when the put itself raises.
+    """
+
+    def take(self, req: MergeRequest) -> MergeHold | None:
+        """Take what is free for *req*'s task; the receipt, or None when nothing was taken."""
+        ...
+
+    def abandon(self, req: MergeRequest) -> None:
+        """Give back what :meth:`take` took for *req*, whose put failed."""
+        ...
+
+
 @dataclass
 class MergeDispatchResult:
     """Structured return value from :func:`coalesce_or_enqueue_merge_request`.
@@ -847,6 +899,10 @@ class MergeDispatchResult:
     verify_age_secs: int | None = None
     """Age in seconds of the in-flight verify at reject time, sourced from the
     live worker snapshot entry.  Set on a C3 reject; None otherwise."""
+    merge_hold: MergeHold | None = None
+    """What the intake hold took for a dispatched request's task (task 10214);
+    None when no hold was given, it took nothing, or the request was
+    coalesced or rejected."""
 
 
 class MergeCancelRefusal(StrEnum):
@@ -1090,6 +1146,26 @@ SubmitterLane: TypeAlias = Literal['high', 'normal']
 """The lanes a submitter may name: every :data:`MergeLaneName` but the queue-assigned ``'docs'``."""
 
 
+class MergeRoute(StrEnum):
+    """The door a merge request entered the lane by, when not by a workflow's ordinary merge phase.
+
+    Read by :func:`orchestrator.merge_lane.intake._emit_merge_queued`, which
+    writes it as the ``merge_queued`` event's ``data['source']``, and by
+    ``orchestrator/src/orchestrator/recovered_merge_owner.py::RecoveredMergeOwner``,
+    whose log lines and L1 text name the door of a request it owns.
+    """
+
+    MCP = 'mcp'
+    """The ``merge_request`` MCP tool (a hand carry)."""
+    RESTART_RECOVERY = 'restart-recovery'
+    """Rebuilt from the journal at start-up
+    (``merge_lane/queue_store.py::reconstruct_merge_request``)."""
+    STRANDED_REAPER = 'stranded-reaper'
+    """The stranded verified-green reaper (``stranded_verified_green.py``)."""
+    ARCHITECT_DESYNC = 'architect-desync'
+    """The architect's ready-to-merge desync exit (``workflow.py``)."""
+
+
 @dataclass
 class MergeRequest:
     """A request to merge a task branch into main."""
@@ -1181,6 +1257,18 @@ class MergeRequest:
     says False and joins its lane at the back in recovery order, as every
     recovered request does. Owner: task 11062, the merge lane's register of
     restart state."""
+    route: MergeRoute | None = field(default=None, kw_only=True)
+    """The door this request entered by; None for an ordinary workflow merge phase.
+
+    Restart disposition (INV-15): replaced. The journal does not carry it; a
+    request rebuilt at start-up says :attr:`MergeRoute.RESTART_RECOVERY`."""
+    held_lock_keys: tuple[str, ...] = field(default=(), kw_only=True)
+    """Lock keys taken for this request's task at intake because no workflow
+    held them (task 10214); empty when nothing was taken.
+
+    Restart disposition (INV-15): kept. The journal
+    (``merge_lane/queue_store.py::PersistedMergeRequest.held_lock_keys``)
+    carries them, so a restart restores the hold its request had."""
 
     @property
     def first_enqueued_at(self) -> float:
