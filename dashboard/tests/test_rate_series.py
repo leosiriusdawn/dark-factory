@@ -27,6 +27,7 @@ from dashboard.data.rate_series import (
     RATE_WINDOW_SPEC,
     CalendarStep,
     CalendarUnit,
+    CumulativeSample,
     FixedStep,
     HourlyCount,
     RateMark,
@@ -1026,3 +1027,180 @@ class TestHeadlineRollup:
     def test_unavailable_keys_naming_unknown_keys_are_refused(self):
         with pytest.raises(ValueError, match="unavailable_keys.*'ghost'"):
             _pins(unavailable_keys={'ghost'})
+
+
+# --- Section 3: cumulative_samples (C1 item 4, §6 row 5) ---------------------
+
+
+RAW = timedelta(seconds=600)
+
+
+def _counter(start: datetime, values, step: timedelta = RAW) -> tuple[CumulativeSample, ...]:
+    return tuple(CumulativeSample(start + i * step, float(value)) for i, value in enumerate(values))
+
+
+def _steady(now: datetime, start: datetime, per_sample: float = 1.0, step: timedelta = RAW):
+    """A counter rising *per_sample* every *step* from *start* through *now*."""
+    count = (now - start) // step + 1
+    return _counter(start, [i * per_sample for i in range(count)], step)
+
+
+def _cumulative(**overrides):
+    kwargs = {'source_kind': 'cumulative_samples', 'unit': 'tasks/day', 'now': NOW_ALIGNED}
+    kwargs.update(overrides)
+    return _build(**kwargs)
+
+
+LEAD_IN = NOW_ALIGNED - timedelta(hours=31)
+
+
+class TestNetModes:
+    def test_net_clamped_drops_reopens_into_diagnostics(self):
+        values = [0] * (((NOW_ALIGNED - LEAD_IN) // RAW) - 3) + [2, 5, 4, 7]
+        series = _cumulative(sources={'done': _counter(LEAD_IN, values)})
+        assert series.diagnostics.reopens == 1.0
+        assert series.headline.by_key['done'].total == 8.0
+        figures = [*series.smooth.series[0].values, *_bin_line(series, 'done').values,
+                   *_bin_line(series, 'done').counts]
+        assert all(value is None or value >= 0 for value in figures)
+
+    def test_net_signed_carries_a_shrinking_backlog(self):
+        series = _cumulative(sources={'pending': _steady(NOW_ALIGNED, LEAD_IN, per_sample=-1.0)}, signed=True)
+        assert series.headline.total is not None and series.headline.total < 0
+        assert series.headline.now == pytest.approx(-144.0)
+        assert all(v is not None and v < 0 for v in series.smooth.series[0].values)
+        assert all(v is not None and v < 0 for v in _bin_line(series, 'pending').values)
+        assert series.diagnostics.reopens == 0.0
+
+    def test_an_unsigned_net_signed_mode_is_refused(self):
+        with pytest.raises(ValueError, match='signed.*cumulative_mode|cumulative_mode.*signed'):
+            _cumulative(sources={'done': ()}, cumulative_mode='net_signed')
+
+    def test_a_signed_net_clamped_mode_is_refused(self):
+        with pytest.raises(ValueError, match='cumulative_mode'):
+            _cumulative(sources={'done': ()}, signed=True, cumulative_mode='net_clamped')
+
+    def test_a_consistent_explicit_mode_is_accepted(self):
+        series = _cumulative(sources={'pending': ()}, signed=True, cumulative_mode='net_signed')
+        assert series.signed is True
+
+
+GAP_START = datetime(2026, 12, 18, 4, tzinfo=UTC)
+GAP_END = datetime(2026, 12, 18, 8, tzinfo=UTC)
+
+
+def _gapped_counter() -> tuple[CumulativeSample, ...]:
+    """Every 600 s from the lead-in to now, rising 1 per sample, with no samples strictly
+    inside [04:00, 08:00] today and a 100-task jump across that gap."""
+    samples = []
+    value = 0.0
+    at = LEAD_IN
+    while at <= NOW_ALIGNED:
+        if not GAP_START < at < GAP_END:
+            value += 100.0 if at == GAP_END else 1.0
+            samples.append(CumulativeSample(at, value))
+        at += RAW
+    return tuple(samples)
+
+
+class TestCollectorGaps:
+    def test_thin_trailing_windows_are_collector_gaps(self):
+        series = _cumulative(sources={'done': _gapped_counter()})
+        line = series.smooth.series[0]
+        nulls = [t for t, v in zip(series.smooth.instants, line.values, strict=True) if v is None]
+        assert nulls == [t for t in series.smooth.instants
+                         if datetime(2026, 12, 18, 7, tzinfo=UTC) < t < datetime(2026, 12, 18, 11, tzinfo=UTC)]
+        assert _hole_tuples(line) == [(nulls[0], nulls[-1], 'collector_gap')]
+
+    def test_partly_covered_windows_normalise_over_covered_seconds(self):
+        series = _cumulative(sources={'done': _gapped_counter()})
+        line = series.smooth.series[0]
+        for hour in (7, 11):
+            index = series.smooth.instants.index(datetime(2026, 12, 18, hour, tzinfo=UTC))
+            assert line.values[index] == pytest.approx(144.0)
+
+    def test_the_jump_across_a_gap_is_never_dumped_on_the_returning_point(self):
+        series = _cumulative(sources={'done': _gapped_counter()})
+        counts = _bin_line(series, 'done').counts
+        # Six increments per hour; the first bin is left-closed and also holds the one at 14:00y.
+        assert all(count is None or count <= 7.0 for count in counts)
+        assert series.headline.by_key['done'].total == pytest.approx(
+            math.fsum(count for count in counts if count is not None),
+        )
+        assert (series.headline.by_key['done'].total or 0) < 100
+
+    def test_a_lower_coverage_floor_admits_thin_windows(self):
+        series = _cumulative(sources={'done': _gapped_counter()}, min_coverage_fraction=0.2)
+        assert all(value is not None for value in series.smooth.series[0].values)
+
+    def test_no_predecessor_sample_is_a_gap_up_to_the_first_sample(self):
+        first = NOW_ALIGNED - timedelta(hours=12)
+        series = _cumulative(sources={'done': _steady(NOW_ALIGNED, first)})
+        smooth = series.smooth.series[0]
+        assert smooth.holes[0].start == series.smooth.instants[0]
+        assert smooth.holes[0].reason == 'collector_gap'
+        assert _bin_line(series, 'done').holes[0].reason == 'collector_gap'
+        assert series.headline.by_key['done'].coverage_start == series.span.start
+
+
+class TestAgeDependentCadence:
+    """§6 row 5: retention downsamples past 7d, which must not read as 1/6 coverage."""
+
+    def _retained(self) -> tuple[CumulativeSample, ...]:
+        boundary = NOW_ALIGNED - timedelta(days=7)
+        hourly = _steady(boundary - timedelta(minutes=30), NOW_ALIGNED - timedelta(days=38), step=HOUR)
+        raw_start = boundary + timedelta(minutes=20)
+        offset = hourly[-1].value
+        raw = tuple(CumulativeSample(s.at, s.value + offset + 1) for s in _steady(NOW_ALIGNED, raw_start))
+        return hourly + raw
+
+    def test_default_cadence_reads_hourly_history_as_covered(self):
+        series = _cumulative(sources={'done': self._retained()}, window_key='30d')
+        assert series.smooth.series[0].holes == ()
+        assert _bin_line(series, 'done').holes == ()
+
+    def test_a_raw_only_cadence_reads_hourly_history_as_gaps(self):
+        series = _cumulative(sources={'done': self._retained()}, window_key='30d',
+                             sample_cadence=((None, 600.0),))
+        reasons = {hole.reason for hole in series.smooth.series[0].holes}
+        assert reasons == {'collector_gap'}
+
+
+class TestCumulativeInputs:
+    @pytest.mark.parametrize('cadence', [
+        pytest.param(((timedelta(days=7), 600.0), (timedelta(days=1), 3600.0)), id='descending'),
+        pytest.param(((None, 600.0), (timedelta(days=7), 3600.0)), id='unbounded-not-last'),
+        pytest.param(((None, 0.0),), id='zero'),
+        pytest.param(((None, math.inf),), id='non-finite'),
+        pytest.param((), id='empty'),
+    ])
+    def test_sample_cadence_is_validated(self, cadence):
+        with pytest.raises(ValueError, match='sample_cadence'):
+            _cumulative(sources={'done': ()}, sample_cadence=cadence)
+
+    def test_a_naive_sample_is_refused(self):
+        with pytest.raises(ValueError, match=r'\bat\b'):
+            CumulativeSample(datetime(2026, 12, 18, 12), 1.0)
+
+    def test_a_non_finite_value_is_excluded_and_counted(self):
+        samples = list(_steady(NOW_ALIGNED, LEAD_IN))
+        samples[-5] = CumulativeSample(samples[-5].at, math.nan)
+        series = _cumulative(sources={'done': tuple(samples)})
+        assert series.diagnostics.non_finite_excluded == 1
+        assert series.headline.now is not None
+
+
+class TestPerProjectIndependence:
+    def test_a_project_joining_mid_window_never_reads_zero_before_it_joined(self):
+        joined = NOW_ALIGNED - timedelta(hours=2)
+        series = _cumulative(sources={
+            'proj_a': _steady(NOW_ALIGNED, joined),
+            'proj_b': _steady(NOW_ALIGNED, LEAD_IN),
+        })
+        proj_a = _smooth_line(series, 'proj_a')
+        before = [v for t, v in zip(series.smooth.instants, proj_a.values, strict=True) if t < joined]
+        assert before and all(value is None for value in before)
+        assert _smooth_line(series, 'proj_b').holes == ()
+        assert series.headline.by_key['proj_a'].now is None
+        assert series.headline.by_key['proj_b'].now == pytest.approx(144.0)
+        assert series.headline.now is None
