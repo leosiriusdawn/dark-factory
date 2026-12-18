@@ -626,6 +626,16 @@ class KeyHeadline:
 
 @dataclass(frozen=True)
 class Headline:
+    """The primary keys' rollup: ``now``, ``mean`` and ``total`` each sum the per-key figures.
+
+    ``mean`` adds each key's rate over its own covered seconds, as ``now``
+    adds trailing rates, so a key's unmeasured stretch never reads as zero
+    activity. ``mean_span_seconds`` is the hull of the primary keys' coverage,
+    the extent a caption names, not the mean's denominator: that is each
+    key's own covered seconds, which equal the hull only when the keys share
+    one coverage with no gaps.
+    """
+
     primary_keys: tuple[str, ...]
     now: float | None
     mean: float | None

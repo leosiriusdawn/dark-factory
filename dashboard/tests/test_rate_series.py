@@ -813,6 +813,21 @@ class TestHeadlineRollup:
         series = _pins(coverage_start=T0)
         assert series.headline.mean_span_seconds == (NOW_ALIGNED - T0).total_seconds()
 
+    def test_the_mean_sums_per_key_means_and_is_not_total_over_the_hull(self):
+        # The primary keys' coverage differs, so the two readings part: the
+        # mean adds each key's rate while it was measured (as `now` does),
+        # and never reads a key's unmeasured stretch as zero activity.
+        # mean_span_seconds is the caption's extent, not the mean's denominator.
+        series = _pins(coverage_start={'operator': T0})
+        headline, by_key = series.headline, series.headline.by_key
+        operator_mean, fix_mean = by_key['operator'].mean, by_key['main_health_fix'].mean
+        assert operator_mean is not None and fix_mean is not None
+        assert headline.mean == pytest.approx(operator_mean + fix_mean)
+        total, hull = headline.total, headline.mean_span_seconds
+        assert total is not None and hull is not None
+        assert (total, hull) == (4.0, 7 * 86400.0)
+        assert headline.mean != pytest.approx(total * 86400.0 / hull)
+
     def test_a_primary_key_naming_no_output_is_refused(self):
         with pytest.raises(ValueError, match="'operater'"):
             _pins(primary_keys=['operater'])
