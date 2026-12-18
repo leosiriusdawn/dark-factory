@@ -90,3 +90,26 @@ async def test_scoped_leg_leaves_no_fd_open(
     before = _open_fds()
     await arm(tmp_path, fake_systemd_run)
     assert _open_fds() == before
+
+
+def test_an_fd_closed_inside_the_window_is_not_reported():
+    r, w = os.pipe()
+    before = _open_fd_identities()
+    # What a GC pass collecting an earlier test's leaked event loop does mid-window.
+    os.close(r)
+    os.close(w)
+    assert _open_fd_identities() - before == frozenset()
+
+
+def test_a_pipe_reopened_at_a_closed_fd_number_is_reported():
+    a_r, a_w = os.pipe()
+    b_r = b_w = -1
+    try:
+        before = _open_fd_identities()
+        b_r, b_w = os.pipe()
+        os.dup2(b_r, a_r)  # closes A's read end and puts B's read end at A's number
+        assert (str(a_r), f'pipe:[{os.fstat(b_r).st_ino}]') in _open_fd_identities() - before
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
