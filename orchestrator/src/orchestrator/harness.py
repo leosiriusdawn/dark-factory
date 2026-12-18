@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 from escalation.abandon_children import AbandonDispositions, PreflightVerdict, TaskCancelArgs
+from escalation.action_effects import WORKFLOW_NONE, WORKFLOW_RESUME, effect_for
 from escalation.actionable_l1 import actionable_l1s
 from escalation.categories import EscalationCategory
 from escalation.disposition import ExitKind
@@ -84,6 +85,7 @@ from shared.usage_gate import UsageGate
 
 from orchestrator import (
     abandon_cascade,
+    critical_gate,
     cross_repo_gate,
     delivered_check_owner,
     pure_gate_resolution,
@@ -105,6 +107,7 @@ from orchestrator.agent_session_reaper import (
 )
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.sandbox_dispatch import set_backend
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.agents.watcher_rearm_outcome_guidance import WATCHER_REARM_OUTCOME_GUIDANCE
 from orchestrator.already_landed_abstain_memo import SilentAbstainMemo, silent_abstain_key
@@ -228,16 +231,32 @@ from orchestrator.merge_lane.landing_evidence import (
     is_valid_sha_40,
     validate_attributed_landing,
 )
+from orchestrator.merge_lane.liveness import (
+    MergeLivenessConfigError,
+    enforce_merge_liveness_margin,
+    enforce_persistent_worktree_serial_lane,
+)
+from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK
 from orchestrator.merge_lane.queue_store import (
     JournaledMergeQueue,
     MergeQueueStore,
     recover_pending_merges,
 )
 from orchestrator.merge_lane.scan_lane import CulpritScanRunner
+from orchestrator.merge_lane.screen import MergeScreen
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
-from orchestrator.merge_lane.types import LaneTimingBudgets
+from orchestrator.merge_lane.types import (
+    LaneTimingBudgets,
+    MergeOutcome,
+    QueuedBranch,
+    TrainCallbacks,
+)
 from orchestrator.merge_lane.worker import (
+    PRODUCTION_VERIFIER,
+    InFlightMergeRegistry,
+    NoLandingsCircuitBreaker,
+    SpeculativeMergeWorker,
     reconcile_landed_outbox,
     reconcile_landed_row,
     reconcile_landed_task,
@@ -435,13 +454,11 @@ from orchestrator.zero_progress_requeue import (
 )
 
 if TYPE_CHECKING:
-    from escalation.models import Escalation
     from shared.uuid_prefix_guard import PrefixResolver
 
     from orchestrator.merge_lane.halt import AdmissionHalt
     from orchestrator.merge_lane.worker import (
         BreakerTrip,
-        SpeculativeMergeWorker,
         TrainCallbackFactory,
     )
     from orchestrator.verify import VerifyScopeReapReport
@@ -1187,8 +1204,6 @@ def build_train_callback_factory(
     deliberately leaves unguarded, so even a permanently-ERRORing check
     descriptor cannot produce an infinite withhold/revert cycle.
     """
-    from orchestrator.merge_lane.types import TrainCallbacks
-
     async def _delivered_checks_withhold(
         mid: str, *, site: str,
     ) -> DeliveredChecksBlock | None:
@@ -1709,7 +1724,6 @@ class Harness:
         # Task 6565: the commit this process's wire path was imported from,
         # captured by cli.py::run around the import of this module.
         self._deployed_sha = deployed_sha
-        from orchestrator.agents.sandbox_dispatch import set_backend
         set_backend(config.sandbox.backend)
         self.mcp = McpLifecycle(config)
         # Size the warm-lane pool from every run slot, the main-health-fix reserve
@@ -2245,10 +2259,7 @@ class Harness:
         # Pure detection logic lives in merge_queue.NoLandingsCircuitBreaker;
         # I/O wiring (disk-stat, halt/resume, escalation file/resolve) lives
         # here, in a periodic loop mirroring the main-tip-sweep lifecycle.
-        from orchestrator.merge_lane.worker import (
-            NoLandingsCircuitBreaker as _NLCB,
-        )
-        self._no_landings_breaker: _NLCB = _NLCB(
+        self._no_landings_breaker: NoLandingsCircuitBreaker = NoLandingsCircuitBreaker(
             window_samples=config.no_landings_breaker_window_samples,
             disk_free_floor_bytes=config.no_landings_breaker_disk_free_floor_bytes,
         )
@@ -2281,7 +2292,6 @@ class Harness:
         self._merge_queue: asyncio.Queue = JournaledMergeQueue(self._merge_store)
         # Single shared registry injected into both the escalation server and
         # every TaskWorkflow so the MCP coalesce gate sees workflow-path merges.
-        from orchestrator.merge_lane.worker import InFlightMergeRegistry
         # Its entries opening and closing seal and reopen attempts (start on queued work, PRD 5.2).
         self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry(
             observer=MergeRequestAttempts(lambda: self.scheduler),
@@ -6339,8 +6349,6 @@ class Harness:
             )
             return True
 
-        from orchestrator.merge_lane.types import QueuedBranch
-
         # Build + enqueue + stamp the durable race-guard marker (PRD leaf α §7)
         # via the shared submit primitive — the architect-desync exit (task
         # 3031 β) is its second caller, and the two differ ONLY in the source
@@ -6383,8 +6391,6 @@ class Harness:
         # audit trail plus a zero-pending-escalation task is the honest state:
         # nothing here awaits a human.
         if self._escalation_queue is not None:
-            from escalation.models import Escalation
-
             esc = Escalation(
                 id=self._escalation_queue.make_id(tid),
                 task_id=tid,
@@ -6495,8 +6501,6 @@ class Harness:
         propagated (mirrors ``enqueue_merge_request._on_finalized``).
         """
         try:
-            from orchestrator.merge_lane.types import MergeOutcome
-
             if fut.cancelled():
                 return  # abandoned/superseded — transient, no-op
             exc = fut.exception()
@@ -6569,8 +6573,6 @@ class Harness:
                 'suppressing duplicate', tid,
             )
             return
-
-        from escalation.models import Escalation
 
         status = getattr(outcome, 'status', 'unknown')
         reason = getattr(outcome, 'reason', '') or ''
@@ -7357,8 +7359,6 @@ class Harness:
                         )
                     return None
 
-                from escalation.models import Escalation
-
                 esc = Escalation(
                     id=self._escalation_queue.make_id(tid),
                     task_id=tid,
@@ -7840,7 +7840,6 @@ class Harness:
         """
         if not self._escalation_queue:
             return
-        from escalation.models import Escalation
 
         esc = Escalation(
             id=self._escalation_queue.make_id(tid),
@@ -7939,8 +7938,6 @@ class Harness:
                     task_id, target_status, task_id, already[0].id,
                 )
                 return
-
-            from escalation.models import Escalation
 
             error_code = getattr(exc, 'error_code', type(exc).__name__)
             raw = getattr(exc, 'raw', str(exc))
@@ -8153,7 +8150,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._ARCHIVAL_STORM_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation
             ta = self.config.transcript_archive
             archive_root = Path(self.config.project_root) / ta.root
             labels = list(summary.get('labels') or ())
@@ -8251,7 +8247,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._CONFIG_DIR_AMBIGUOUS_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation
             shown = found[:20]
             more = len(found) - len(shown)
             candidates = '\n'.join(f'  - {p}' for p in shown)
@@ -8352,7 +8347,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._POOL_STORAGE_ABSENT_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._POOL_STORAGE_ABSENT_SENTINEL),
                 task_id=self._POOL_STORAGE_ABSENT_SENTINEL,
@@ -8606,7 +8600,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._SESSION_RESUME_STORM_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation
             threshold = self.config.session_resume.fallback_storm_threshold
             rendered = '\n'.join(
                 self._render_resume_failure(failure)
@@ -8740,7 +8733,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._SCHEDULER_PAUSE_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._SCHEDULER_PAUSE_SENTINEL),
                 task_id=self._SCHEDULER_PAUSE_SENTINEL,
@@ -9140,8 +9132,6 @@ class Harness:
             )
             return
 
-        from escalation.models import Escalation
-
         esc = Escalation(
             id=self._escalation_queue.make_id(task_id),
             task_id=task_id,
@@ -9244,7 +9234,6 @@ class Harness:
             ]
             if existing:
                 return  # dedup: one open notice at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._WARM_BASE_HARD_DOWN_SENTINEL),
                 task_id=self._WARM_BASE_HARD_DOWN_SENTINEL,
@@ -9294,7 +9283,6 @@ class Harness:
             ]
             if existing:
                 return  # dedup: one open L2 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._WARM_BASE_HARD_DOWN_SENTINEL),
                 task_id=self._WARM_BASE_HARD_DOWN_SENTINEL,
@@ -9391,7 +9379,6 @@ class Harness:
             ]
             if existing:
                 return  # dedup: one open INFO at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._NO_LANDINGS_SENTINEL),
                 task_id=self._NO_LANDINGS_SENTINEL,
@@ -10045,8 +10032,6 @@ class Harness:
                 task_id, category, summary,
             )
             return
-
-        from escalation.models import Escalation
 
         esc = Escalation(
             id=self._escalation_queue.make_id(task_id),
@@ -12911,14 +12896,6 @@ class Harness:
         Also builds and stores the StaleServiceRestartCoordinator and wires
         its note_merge method as the merge worker's on_merge_landed callback.
         """
-        from orchestrator.merge_lane.liveness import (
-            MergeLivenessConfigError,
-            enforce_merge_liveness_margin,
-            enforce_persistent_worktree_serial_lane,
-        )
-        from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK
-        from orchestrator.merge_lane.screen import MergeScreen
-        from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 
         # K = verify hosts + 1 counts the frontier and sizes the worker's
         # speculation cap (speculation_depth).  Leased verifies are bounded by
@@ -15126,7 +15103,6 @@ class Harness:
         # `dead_l0` and `queue_handoff` buckets, so the L0 liveness fork
         # cannot change this site's answer — and this hot per-dispatch-tick
         # path skips claimant resolution entirely for an identical result.
-        from escalation.pins import classify_pins
 
         pinned = classify_pins(task_id, rows, live_claimant=False)
 
@@ -16934,8 +16910,6 @@ class Harness:
         to re-run and the harness files it, failing closed as CATEGORY_POLICY
         does for a timeout; only the tip-advanced arm suppresses it.
         """
-        from orchestrator import critical_gate
-
         main_sha: str = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
         if not main_sha:
             return
@@ -16989,8 +16963,6 @@ class Harness:
                 swept_sha[:12], vr.category,
             )
             return
-
-        from escalation.models import Escalation
 
         task_id = f'main-sweep-{swept_sha[:12]}'
         # Dedup against a surviving L1 from a prior run: _last_swept_main_sha
@@ -17314,8 +17286,6 @@ class Harness:
                 f'before this task can be safely resumed or re-triaged.'
             )
 
-        from escalation.models import Escalation
-
         description = (task or {}).get('description', '')
         summary = clip_summary(
             f'Deterministic strand recovery: task {tid} blocked with '
@@ -17392,8 +17362,6 @@ class Harness:
         """
         if self._escalation_queue is None:
             return
-
-        from escalation.models import Escalation
 
         # The stamp is the original fire time, so a recovered review_due
         # carries the runner's fired_at.
@@ -17989,11 +17957,6 @@ class Harness:
         # (server.py:671). This replaces the harness's former independent
         # _ACTION_TARGETS copy and action-string routing, closing the Table B
         # drift (PRD task-status-authority C6, finding 10.0).
-        from escalation.action_effects import (
-            WORKFLOW_NONE,
-            WORKFLOW_RESUME,
-            effect_for,
-        )
 
         effect = effect_for(action, escalation.level, escalation.category)
         if effect is None:
@@ -19633,7 +19596,6 @@ class Harness:
         # Table B (ω3, task 2196): source the target from the same authority
         # _on_escalation_resolved / escalation.server.resolve_issue use, so
         # resume→pending cannot drift into a third independent copy.
-        from escalation.action_effects import effect_for
 
         _resume_effect = effect_for('resume', escalation.level, escalation.category)
         if _resume_effect is not None and _resume_effect.target_status is not None:

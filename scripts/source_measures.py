@@ -249,6 +249,22 @@ def import_statements_in_tree(tree: ast.Module) -> tuple[ImportStatement, ...]:
     return tuple(_statements_in(tree.body, runtime=True, deferred=False))
 
 
+def absolute_import_from(node: ast.ImportFrom, importer: str, *, is_package: bool) -> str | None:
+    """The absolute module *node* imports from, as written in module *importer*.
+
+    A relative import climbs from *importer*'s package (*importer* itself when
+    *is_package*). None when it climbs above the top package.
+    """
+    if node.level == 0:
+        return node.module
+    package = importer.split('.') if is_package else importer.split('.')[:-1]
+    keep = len(package) - (node.level - 1)
+    if keep <= 0:
+        return None
+    base = '.'.join(package[:keep])
+    return f'{base}.{node.module}' if node.module else base
+
+
 def function_local_imports(source: str, *, path: str) -> int:
     """Count import statements that live inside a function body.
 

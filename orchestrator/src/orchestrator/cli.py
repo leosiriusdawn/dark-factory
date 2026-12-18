@@ -18,16 +18,18 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
 from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
+from shared.project_layout import CheckoutRootError, escalation_queue_dir, main_checkout_of, runs_db
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
+from orchestrator import routing
 from orchestrator.cli_config import (
     CONFIG_OPTION_HELP_PREFIX,
     load_program_dotenv,
     pass_config,
     pass_config_loader,
 )
-from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig
-from orchestrator.config_census_ignore import audit_census_ignore_entries
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
+from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
@@ -679,8 +681,6 @@ def verify_cache_report_cmd(
     """
     from datetime import UTC, datetime
 
-    from shared.project_layout import CheckoutRootError, main_checkout_of, runs_db
-
     from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import say
@@ -748,8 +748,6 @@ def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None
 
     The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
     """
-    from shared.project_layout import CheckoutRootError, main_checkout_of
-
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
     from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
     from orchestrator.verify_cache.registry import Registry, registry_db_path
@@ -775,7 +773,6 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
     from datetime import UTC, datetime
 
     from escalation.queue import EscalationQueue
-    from shared.project_layout import escalation_queue_dir
 
     from orchestrator.verify_cache.audit import enable
     from orchestrator.verify_cache.audit_hook import resolve_ended_blockers
@@ -899,8 +896,6 @@ def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path
     """
     from datetime import UTC, datetime
 
-    from orchestrator import routing
-
     models = (
         [m.strip() for m in models_csv.split(',') if m.strip()] or None
         if models_csv
@@ -1000,9 +995,6 @@ def check_config(config_path: Path | None):
       2 — no unknown keys, but at least one HARD ignore-entry finding
           (self-refuting / missing-cite / orphaned).
     """
-    from orchestrator.config import census_config_keys
-    from orchestrator.config_census_ignore import HARD_KINDS
-
     # Resolve the config path (arg wins, then ORCH_CONFIG_PATH) without
     # constructing a validated config — census only needs the raw YAML path.
     if config_path is None:

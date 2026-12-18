@@ -1238,7 +1238,7 @@ async def _differential_leg(
     script check execs against the LIVE CHECKOUT, so running it three times
     would answer identically each time.
 
-    LAZY import (``# noqa: PLC0415``), mirroring
+    LAZY import, mirroring
     :func:`file_unattributed_landing_escalation`'s ``escalation.models``
     import: this module deliberately imports nothing from ``orchestrator`` at
     module level (see the module docstring) because

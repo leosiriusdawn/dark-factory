@@ -29,6 +29,7 @@ from typing import (
 )
 
 from escalation.abandon_children import ViewUnavailable, refusal_rows
+from escalation.models import Escalation, ParkStopTripFacts, RetryCapTripFacts
 from pydantic import ValidationError
 from shared import safe_io
 from shared.account_reserve import WorkClass
@@ -255,9 +256,7 @@ from orchestrator.work_product import (
 if TYPE_CHECKING:
     # Task 2408 mechanism 2: the scheduler only ever calls read-only methods
     # (get_by_task) on an injected EscalationQueue instance (harness.py wires
-    # the real one at startup) — no runtime import needed, avoiding a
-    # scheduler<->escalation module-load coupling.
-    from escalation.models import Escalation, ParkStopTripFacts
+    # the real one at startup), so it needs only the type.
     from escalation.queue import EscalationQueue
 
 # Geometric emission schedule for per-task diagnostics that can repeat every
@@ -6027,7 +6026,6 @@ class Scheduler:
         try:
             if self.escalation_queue.has_open_l1(self._FM_READ_STORM_SENTINEL):
                 return                          # dedup: one open L1 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self.escalation_queue.make_id(self._FM_READ_STORM_SENTINEL),
                 task_id=self._FM_READ_STORM_SENTINEL,
@@ -10489,8 +10487,6 @@ class Scheduler:
         try:
             if self.escalation_queue.has_open_l1(_BACKFILL_OVERSTAY_SENTINEL):
                 return  # dedup: one open L1 per episode
-            from escalation.models import Escalation
-
             factor = self.config.backfill_safety_factor
             esc = Escalation(
                 id=self.escalation_queue.make_id(_BACKFILL_OVERSTAY_SENTINEL),
@@ -10933,7 +10929,6 @@ class Scheduler:
 
         if escalation_queue is not None:
             try:
-                from escalation.models import Escalation, RetryCapTripFacts
                 outage_clause = (
                     f'provider outage: {outage.distribution()}; '
                     if outage is not None else ''

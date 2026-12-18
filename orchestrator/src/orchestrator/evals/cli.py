@@ -13,7 +13,7 @@ import click
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError, runs_db, tasks_db
 
 from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, pass_config
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, default_price_table
 from orchestrator.evals.paths import project_checkout
 from orchestrator.main_checkout_defaults import cli_default
 from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
@@ -480,8 +480,6 @@ def _eval_prices(base_config) -> dict[str, Any]:
     :func:`default_price_table` fallback. Single-sourced so every stage seeds its
     price table (individual or combined-name) from the same map.
     """
-    from orchestrator.config import default_price_table
-
     return base_config.prices or default_price_table()
 
 
