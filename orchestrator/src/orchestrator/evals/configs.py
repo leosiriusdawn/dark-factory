@@ -954,23 +954,24 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
 # dispatch an evaluate-only backend in every default `--matrix` run and
 # perturb the OFAT incumbent floor).
 #
-#   - codex: a two-arm price/capability ladder (Sol / Terra), effort held at
-#     'xhigh' on every arm so only the model varies.
+#   - codex: a two-arm slate (Sol / Astra), effort held at 'xhigh' on every
+#     arm so only the model varies.
 #   - pi + Sonnet: harness-isolating control — same model+effort as the
 #     claude-sonnet-max incumbent, only the backend varies, isolating
 #     harness effect from model effect.
 
-# Codex model ids from the 2026-11-25 frontier check (task 11726); list prices
+# Codex model ids from the 2026-12-17 frontier check (task 14532); list prices
 # live in config.py::_DEFAULT_PRICES.
 #   - Sol is the Rust implementer, evaluate-only (RUST CAUTION, PRD decision
 #     14 — Claude leads the only Rust-bearing public benchmarks and open-model
 #     Rust evidence is thin, so no architect-role variant and no production
 #     wiring).
-#   - Terra is the mid-price control.
+#   - Astra is readmitted at gate 5393 as an implementer arm; Leo's reason is
+#     recorded in plans/live-shadow-eval-prd.md decision 12.
 # A candidate name embeds its model id and is never re-pointed:
 # plans/live-shadow-eval-prd.md decision 12.
 CODEX_SOL_MODEL = 'gpt-6.2-sol'
-CODEX_TERRA_MODEL = 'gpt-6.1-terra'
+CODEX_ASTRA_MODEL = 'gpt-6.3-astra'
 
 # Mirrors the claude-sonnet-max incumbent's model literal EXACTLY so the pi
 # vs claude delta attributes cleanly to harness effect rather than a model
@@ -992,7 +993,7 @@ def codex_pi_candidates() -> list[EvalConfig]:
             endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
         EvalConfig(
-            'codex-gpt6.1-terra', 'codex', CODEX_TERRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+            'codex-gpt6.3-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
             endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
         # effort 'max' matches the claude-sonnet-max incumbent exactly (and is
