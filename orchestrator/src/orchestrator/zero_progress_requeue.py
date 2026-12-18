@@ -331,7 +331,7 @@ def emit_zero_progress_requeue_alert(
                 filed_at[task_id] = streak
             return False
 
-        from escalation.models import Escalation  # optional dep
+        from escalation.models import Escalation
 
         span_str = _fmt_duration(span_seconds)
         summary = (
