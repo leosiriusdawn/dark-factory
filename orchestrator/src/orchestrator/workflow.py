@@ -6858,28 +6858,10 @@ class TaskWorkflow:
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
 
-                    # A wall-clock kill can cut a verdict short, so the reports
-                    # this run wrote are cleared, not trusted (the task-4631
-                    # reviewer carve-out); older ones are routed below.
-                    discarded = (
-                        discard_reports_written_since(self.artifacts, reports_before_invoke)
-                        if result.timed_out else {}
+                    discarded_detail, route_report = self._failed_run_exit_reports(
+                        result, cls.kind, reports_before_invoke,
                     )
-                    if discarded:
-                        logger.warning(
-                            'Task %s: architect run timed out; discarding the exit report(s) %s it wrote',
-                            self.task_id, [report.value for report in discarded],
-                        )
-
-                    # An exit report on disk is the architect's verdict, so it
-                    # is routed rather than discarded: ranked below salvage and
-                    # above the requeue, retry, completion pass and block.
-                    if reports_on_disk := read_exit_reports(self.artifacts):
-                        logger.warning(
-                            'Task %s: architect run failed (%s) but exit report(s) %s '
-                            'are on disk; routing instead of discarding (task 5763)',
-                            self.task_id, cls.kind.value, [report.value for report in reports_on_disk],
-                        )
+                    if route_report:
                         break  # into the exit-report ladder below
 
                     if is_server_error_failure(result):
@@ -6936,10 +6918,11 @@ class TaskWorkflow:
                     ):
                         return await self._route_partial_plan(
                             salvaged_plan, completion_spent=completion_spent,
+                            detail_suffix=discarded_detail,
                         )
                     return await self._mark_blocked(
                         f'Planning failed: {cls.summary}',
-                        detail=cls.diagnostic_detail + discarded_reports_detail(discarded),
+                        detail=cls.diagnostic_detail + discarded_detail,
                     )
 
                 # Detect anomalous premature exit: succeeded but suspiciously
@@ -7062,8 +7045,41 @@ class TaskWorkflow:
             return await self._route_partial_plan(plan, completion_spent=completion_spent)
         return None
 
-    async def _route_partial_plan(self, plan: Plan, *, completion_spent: bool) -> WorkflowOutcome | None:
-        """One in-process completion pass for a PARTIAL *plan*, or a planning_stalled block once it is spent."""
+    def _failed_run_exit_reports(
+        self, result: AgentResult, failure_kind: AgentFailureKind,
+        before: Mapping[ExitReport, Mapping],
+    ) -> tuple[str, bool]:
+        """The exit-report rungs of a failed architect run, ranked below plan salvage (task 5763).
+
+        A timed-out run's own reports, those written since *before*, are
+        cleared rather than trusted, since a wall-clock kill can cut a verdict
+        short (the task-4631 reviewer carve-out). The first item quotes them for
+        a block detail, '' when none were. The second is whether a report is
+        still on disk: that is the architect's verdict, so the caller routes it
+        through the exit-report ladder ahead of the requeue, retry, completion
+        pass and block.
+        """
+        assert self.artifacts is not None
+        discarded = discard_reports_written_since(self.artifacts, before) if result.timed_out else {}
+        discarded_detail = discarded_reports_detail(discarded)
+        if discarded:
+            logger.warning('Task %s: architect run timed out%s', self.task_id, discarded_detail)
+        on_disk = read_exit_reports(self.artifacts)
+        if on_disk:
+            logger.warning(
+                'Task %s: architect run failed (%s) but exit report(s) %s '
+                'are on disk; routing instead of discarding (task 5763)',
+                self.task_id, failure_kind.value, [report.value for report in on_disk],
+            )
+        return discarded_detail, bool(on_disk)
+
+    async def _route_partial_plan(
+        self, plan: Plan, *, completion_spent: bool, detail_suffix: str = '',
+    ) -> WorkflowOutcome | None:
+        """One in-process completion pass for a PARTIAL *plan*, or a planning_stalled block once it is spent.
+
+        *detail_suffix* is appended to that block's detail.
+        """
         if not completion_spent:
             logger.info(
                 'Task %s: the architect left a partial plan (%d steps, not confirmed); '
@@ -7079,6 +7095,7 @@ class TaskWorkflow:
             detail=(
                 f'PlanState {plan.state.value}; lifecycle markers present: '
                 f'{list(plan.lifecycle.markers_present())}; steps: {len(plan.steps)}'
+                f'{detail_suffix}'
             ),
             category='planning_stalled',
         )

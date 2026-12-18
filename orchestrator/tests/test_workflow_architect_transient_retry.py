@@ -973,3 +973,95 @@ class TestExitReportOutranksTheFailureLadder:
         f.mark_blocked.assert_awaited_once()
         assert f.mark_blocked.await_args.args[0].startswith('Architect reported task unactionable')
         assert f.artifacts.read_unactionable_task() is None
+
+    async def test_a_timed_out_run_that_confirmed_and_reported_is_held_for_a_ruling(self, tmp_path: Path):
+        """Plan salvage outranks the timed-out discard, so a killed run that
+        both confirmed a plan and wrote a report reaches the task-6814
+        conflict hold: its report is not cleared ahead of the conflict check."""
+        def _confirms_and_reports(a: TaskArtifacts) -> None:
+            _write_finalized_plan(a)
+            a.write_unactionable_task('spec unworkable', 'ev')
+
+        f = self._make_writing(tmp_path, _confirms_and_reports, _productive_timeout())
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert not f.mark_blocked.await_args.args[0].startswith('Planning failed')
+        assert f.mark_blocked.await_args.kwargs['category'] == 'design_concern'
+        assert 'unactionable_task' in f.mark_blocked.await_args.kwargs['detail']
+
+    async def test_a_timed_out_runs_discarded_report_is_quoted_in_a_planning_stalled_block(
+        self, tmp_path: Path,
+    ):
+        """A killed completion pass over a partial plan blocks planning_stalled,
+        and that block quotes the verdict the run's discarded report carried."""
+        f = self._make_writing(
+            tmp_path,
+            lambda a: a.write_unactionable_task('spec unworkable', 'ev'),
+            _productive_timeout(),
+        )
+        _write_partial_plan(f.artifacts)
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_not_called()
+        f.handle_no_plan.assert_awaited_once()
+        assert f.handle_no_plan.await_args.kwargs['category'] == 'planning_stalled'
+        detail = f.handle_no_plan.await_args.kwargs['detail']
+        assert 'unactionable_task' in detail
+        assert 'spec unworkable' in detail
+        assert f.artifacts.read_unactionable_task() is None
+
+    async def test_a_failed_runs_blocking_dependency_requeues_behind_the_dependency(
+        self, tmp_path: Path,
+    ):
+        """The dependency is not terminal (the fixture reads every status as
+        in-progress), so the task re-pends behind it instead of blocking."""
+        f = self._make_writing(
+            tmp_path,
+            lambda a: a.write_blocking_dependency('202', 'needs it', 'oldbase'),
+            _max_turns_after_real_work(),
+        )
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.REQUEUED
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_not_called()
+        f.scheduler.set_task_status.assert_awaited_once_with(f.wf.task_id, 'pending')
+        assert f.artifacts.read_blocking_dependency() is None
+
+    async def test_a_failed_runs_blocking_dependency_on_a_landed_task_re_runs_the_architect_once(
+        self, tmp_path: Path,
+    ):
+        """The dependency has already landed: the branch is rebased and the
+        architect runs once more, whose plan then proceeds."""
+        calls = {'n': 0}
+
+        async def _reports_then_plans(*_args, **_kwargs) -> AgentResult:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                f.artifacts.write_blocking_dependency('202', 'needs it', 'oldbase')
+                return _max_turns_after_real_work()
+            _write_finalized_plan(f.artifacts)
+            return _succeeded()
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_reports_then_plans,
+        )
+        f.scheduler.get_status = AsyncMock(
+            side_effect=lambda task_id: 'done' if task_id == '202' else 'in-progress',
+        )
+        f.wf.git_ops.rebase_onto_main = AsyncMock(return_value=True)
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+        assert f.artifacts.read_blocking_dependency() is None
+        assert len(f.wf.plan.get('steps', [])) == 2
