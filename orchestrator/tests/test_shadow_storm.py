@@ -21,9 +21,8 @@ from _orch_helpers import wait_responsive
 from _shadow_all_in_seed import RULES, SHEET
 from _shadow_budget_seed import RoleSpend, write_roles_result
 from _shadow_coordinator_doubles import (
-    INCUMBENTS,
+    METERED_CANDIDATE,
     PROJECT_ID,
-    RUN_ID,
     START,
     CoordinatorRig,
     RecordingEscalator,
@@ -31,6 +30,7 @@ from _shadow_coordinator_doubles import (
     completed,
     make_task,
     restarted,
+    seed_cell,
     shadow_config,
 )
 from shared.cost_store import CostStore
@@ -44,8 +44,6 @@ from orchestrator.shadow_budget import BudgetPricer
 from orchestrator.shadow_storm_policy import COST_UNREADABLE_PAUSE, StormState, StormTrip
 from orchestrator.shadow_types import (
     CostBasis,
-    PlanSource,
-    ReferenceKind,
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
@@ -54,11 +52,9 @@ from orchestrator.workflow_types import WorkflowState
 
 _S = ShadowCellState
 
-_METERED_CANDIDATE = 'claude-sonnet-max'
 _SUBSCRIPTION_CANDIDATE = 'glm-5.3-endpoint'
 _STREAK_LENGTH = 5
 _STREAK_TASKS = tuple(f'streak-{i}' for i in range(_STREAK_LENGTH))
-_SEEDED_REASONS = {_S.FAILED: 'runner_raised:RuntimeError', _S.EXPIRED: 'settle_deadline'}
 
 
 @pytest_asyncio.fixture
@@ -92,7 +88,7 @@ async def _resume(rig: CoordinatorRig) -> ShadowStormRecord | None:
 
 def _fail_every_run(rig: CoordinatorRig) -> None:
     rig.runner.script(
-        ShadowShape.IMPLEMENTER, _METERED_CANDIDATE, run_raises=RuntimeError('runner broke'),
+        ShadowShape.IMPLEMENTER, METERED_CANDIDATE, run_raises=RuntimeError('runner broke'),
     )
 
 
@@ -112,42 +108,6 @@ async def _tripped_streak(tmp_path, costs) -> CoordinatorRig:
     opened = await _open_and_finish(rig, *_STREAK_TASKS)
     assert len(opened) == _STREAK_LENGTH
     return rig
-
-
-def _seed(
-    rig: CoordinatorRig,
-    state: ShadowCellState,
-    *,
-    task_id: str,
-    cost_usd: float = 0.0,
-    reason: str | None = None,
-) -> ShadowCell:
-    """Store a cell already in *state*, opened now; the clock then moves on a minute."""
-    now = rig.clock.now()
-    cell = ShadowCell(
-        cell_id=f'seed-{task_id}',
-        project_id=PROJECT_ID,
-        task_id=task_id,
-        shape=ShadowShape.IMPLEMENTER,
-        candidate=_METERED_CANDIDATE,
-        incumbent=INCUMBENTS[ShadowShape.IMPLEMENTER],
-        stratum=('df', 'feature', 'full'),
-        base_sha='a' * 40,
-        state=state,
-        cost_basis=CostBasis.METERED,
-        configured_model='sonnet',
-        plan_source=PlanSource.PRODUCTION,
-        reason=reason or _SEEDED_REASONS.get(state),
-        reference_kind=ReferenceKind.NONE if state is _S.SETTLED else None,
-        cost_usd=cost_usd,
-        run_id=RUN_ID,
-        opened_at=now,
-        settle_deadline=now + timedelta(hours=168),
-        settled_at=now if state.stamps_settled_at else None,
-    )
-    rig.store.insert_shadow_cell(cell)
-    rig.clock.advance(timedelta(minutes=1))
-    return cell
 
 
 _NO_SHEET = NoPlanBasis('no eval price sheet at /nowhere/eval-price-sheet.yaml')
@@ -225,7 +185,7 @@ class TestFailureStreakEscape:
     @pytest.mark.asyncio
     async def test_a_further_failure_while_paused_files_no_second_escalation(self, tmp_path, costs):
         rig = await _tripped_streak(tmp_path, costs)
-        _seed(rig, _S.FAILED, task_id='sixth-failure')
+        seed_cell(rig, _S.FAILED, task_id='sixth-failure')
 
         await rig.coordinator.expire(rig.clock.now())
 
@@ -326,9 +286,9 @@ class TestFailureStreakEscape:
     @pytest.mark.asyncio
     async def test_a_completed_run_breaks_the_streak(self, tmp_path, costs, breaker, expected):
         rig = _storm_rig(tmp_path, costs, failure_streak_pause=_STREAK_LENGTH)
-        _seed(rig, breaker, task_id='breaker')
+        seed_cell(rig, breaker, task_id='breaker')
         for i in range(_STREAK_LENGTH - 1):
-            _seed(rig, _S.FAILED, task_id=f'failed-{i}')
+            seed_cell(rig, _S.FAILED, task_id=f'failed-{i}')
 
         await rig.coordinator.expire(rig.clock.now())
 
@@ -342,8 +302,8 @@ class TestLostToRestartsIsOutsideTheStreak:
     @staticmethod
     def _real_then_lost(tmp_path, costs) -> CoordinatorRig:
         rig = _storm_rig(tmp_path, costs, failure_streak_pause=2)
-        _seed(rig, _S.FAILED, task_id='real-1')
-        _seed(rig, _S.FAILED, task_id='lost-1', reason='lost_to_restarts')
+        seed_cell(rig, _S.FAILED, task_id='real-1')
+        seed_cell(rig, _S.FAILED, task_id='lost-1', reason='lost_to_restarts')
         return rig
 
     @pytest.mark.asyncio
@@ -358,7 +318,7 @@ class TestLostToRestartsIsOutsideTheStreak:
     @pytest.mark.asyncio
     async def test_a_lost_cell_does_not_break_a_failure_streak(self, tmp_path, costs):
         rig = self._real_then_lost(tmp_path, costs)
-        _seed(rig, _S.FAILED, task_id='real-2')
+        seed_cell(rig, _S.FAILED, task_id='real-2')
 
         await rig.coordinator.expire(rig.clock.now())
 
@@ -372,8 +332,8 @@ class TestLostToRestartsIsOutsideTheStreak:
 class TestCostGuardsEscape:
     @pytest.mark.asyncio
     async def test_seat_cells_count_their_plan_basis_dollars_under_the_cap(self, tmp_path, costs):
-        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(SHEET))
-        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
+        rig = _budget_rig(tmp_path, costs, METERED_CANDIDATE, _priced_on(SHEET))
+        _runs_record(rig, tmp_path, METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         opened = await _open_and_finish(rig, 'budget-a', 'budget-b')
 
@@ -384,8 +344,8 @@ class TestCostGuardsEscape:
 
     @pytest.mark.asyncio
     async def test_without_a_sheet_the_same_cells_trip_at_list_dollars_naming_why(self, tmp_path, costs):
-        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, _priced_on(_NO_SHEET))
-        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
+        rig = _budget_rig(tmp_path, costs, METERED_CANDIDATE, _priced_on(_NO_SHEET))
+        _runs_record(rig, tmp_path, METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         await _open_and_finish(rig, 'budget-a', 'budget-b')
 
@@ -415,8 +375,8 @@ class TestCostGuardsEscape:
         def broken(cells):
             raise RuntimeError('pricer broke')
 
-        rig = _budget_rig(tmp_path, costs, _METERED_CANDIDATE, broken)
-        _runs_record(rig, tmp_path, _METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
+        rig = _budget_rig(tmp_path, costs, METERED_CANDIDATE, broken)
+        _runs_record(rig, tmp_path, METERED_CANDIDATE, _SEAT_ROLES, cost_usd=0.6)
 
         await _open_and_finish(rig, 'budget-a', 'budget-b')
 
@@ -427,7 +387,7 @@ class TestCostGuardsEscape:
     @pytest.mark.parametrize(
         'candidate,expected',
         [
-            (_METERED_CANDIDATE, [ShadowStormCause.COST_RATIO]),
+            (METERED_CANDIDATE, [ShadowStormCause.COST_RATIO]),
             (_SUBSCRIPTION_CANDIDATE, []),
         ],
         ids=['metered', 'subscription'],
@@ -488,7 +448,7 @@ class TestConcurrentStormEvaluations:
         rig = build_coordinator(
             tmp_path, costs, config=shadow_config(daily_budget_usd=1.0), escalator=escalator,
         )
-        _seed(rig, _S.AWAITING_REFERENCE, task_id='budget-a', cost_usd=0.6)
+        seed_cell(rig, _S.AWAITING_REFERENCE, task_id='budget-a', cost_usd=0.6)
         loop = asyncio.get_running_loop()
         snapshot_taken = asyncio.Event()
         held: list[bool] = []
@@ -508,7 +468,7 @@ class TestConcurrentStormEvaluations:
         try:
             evaluation_a = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
             await wait_responsive(snapshot_taken.wait(), label='the first storm snapshot is held')
-            _seed(rig, _S.AWAITING_REFERENCE, task_id='budget-b', cost_usd=0.6)
+            seed_cell(rig, _S.AWAITING_REFERENCE, task_id='budget-b', cost_usd=0.6)
             await rig.coordinator.expire(rig.clock.now())
             await evaluation_a
         finally:
@@ -618,6 +578,47 @@ class TestConcurrentStormEvaluations:
         self._assert_the_lift_landed_and_agrees(rig)
 
     @pytest.mark.asyncio
+    async def test_a_cancelled_storm_pause_waits_for_its_write_and_sets_the_storm_state(
+        self, tmp_path, costs, monkeypatch,
+    ):
+        """The evaluation side of task 8535: aclose() cancels triggers mid-_pause, not only resumes."""
+        rig = _storm_rig(tmp_path, costs, daily_budget_usd=1.0)
+        seed_cell(rig, _S.AWAITING_REFERENCE, task_id='over-budget', cost_usd=1.2)
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        landed = asyncio.Event()
+        release = threading.Event()
+        pause = rig.store.pause_shadow_storm
+
+        def held_pause(*args) -> bool:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait()
+            try:
+                return pause(*args)
+            finally:
+                loop.call_soon_threadsafe(landed.set)
+
+        monkeypatch.setattr(rig.store, 'pause_shadow_storm', held_pause)
+
+        evaluating = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
+        try:
+            await wait_responsive(entered.wait(), label='the storm pause write is held in its thread')
+            evaluating.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not evaluating.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await evaluating
+        await wait_responsive(landed.wait(), label='the held storm pause write has landed')
+
+        row = rig.store.get_shadow_storm(PROJECT_ID)
+        assert row.paused is True
+        assert row.cause is ShadowStormCause.DAILY_BUDGET
+        assert rig.coordinator.storm_state() == StormState.of(row)
+
+    @pytest.mark.asyncio
     async def test_a_hung_storm_escalation_does_not_hold_the_operators_resume(
         self, tmp_path, costs,
     ):
@@ -625,7 +626,7 @@ class TestConcurrentStormEvaluations:
         rig = build_coordinator(
             tmp_path, costs, config=shadow_config(daily_budget_usd=1.0), escalator=escalator,
         )
-        _seed(rig, _S.AWAITING_REFERENCE, task_id='over-budget', cost_usd=1.2)
+        seed_cell(rig, _S.AWAITING_REFERENCE, task_id='over-budget', cost_usd=1.2)
 
         evaluation = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
         try:
@@ -662,7 +663,7 @@ class TestUnreadableCostStore:
             failure_streak_pause=streak, cost_ratio_ceiling=3.0, daily_budget_usd=100.0,
         )
         await _seed_production_cost(costs, 'pricey', 1.0)
-        _seed(rig, _S.SETTLED, task_id='pricey', cost_usd=9.0)
+        seed_cell(rig, _S.SETTLED, task_id='pricey', cost_usd=9.0)
         monkeypatch.setattr(costs, 'tasks_invocation_cost', _unreadable_cost)
         _fail_every_run(rig)
 
@@ -679,7 +680,7 @@ class TestUnreadableCostStore:
         self, tmp_path, costs, monkeypatch,
     ):
         rig = _storm_rig(tmp_path, costs)
-        _seed(rig, _S.SETTLED, task_id='settled')
+        seed_cell(rig, _S.SETTLED, task_id='settled')
         monkeypatch.setattr(costs, 'tasks_invocation_cost', _unreadable_cost)
 
         for _ in range(COST_UNREADABLE_PAUSE - 1):
@@ -695,7 +696,7 @@ class TestUnreadableCostStore:
     @pytest.mark.asyncio
     async def test_a_resume_restarts_the_count(self, tmp_path, costs, monkeypatch):
         rig = _storm_rig(tmp_path, costs)
-        _seed(rig, _S.SETTLED, task_id='settled')
+        seed_cell(rig, _S.SETTLED, task_id='settled')
         monkeypatch.setattr(costs, 'tasks_invocation_cost', _unreadable_cost)
         for _ in range(COST_UNREADABLE_PAUSE):
             await rig.coordinator.expire(rig.clock.now())
@@ -703,7 +704,7 @@ class TestUnreadableCostStore:
         cleared = await _resume(rig)
         assert cleared is not None and cleared.cause is ShadowStormCause.COST_UNREADABLE
         rig.clock.advance(timedelta(minutes=1))
-        _seed(rig, _S.SETTLED, task_id='settled-after-resume')
+        seed_cell(rig, _S.SETTLED, task_id='settled-after-resume')
         await rig.coordinator.expire(rig.clock.now())
 
         assert rig.coordinator.storm_state().paused is False
@@ -712,7 +713,7 @@ class TestUnreadableCostStore:
     @pytest.mark.asyncio
     async def test_a_successful_read_restarts_the_count(self, tmp_path, costs, monkeypatch):
         rig = _storm_rig(tmp_path, costs)
-        _seed(rig, _S.SETTLED, task_id='settled')
+        seed_cell(rig, _S.SETTLED, task_id='settled')
         readable = [False] * (COST_UNREADABLE_PAUSE - 1) + [True] + [False] * (COST_UNREADABLE_PAUSE - 1)
 
         async def sometimes_unreadable(project_id: str, task_ids, **_: object) -> float:
