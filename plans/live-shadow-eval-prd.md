@@ -237,7 +237,7 @@ candidate (task 13285).
 brief and the default). Under `one-step` the implementer brief instructs the agent to
 complete **exactly the next pending step**, commit, call `mark_step_done`, and stop; the
 EXECUTE loop's iteration cap and the per-invocation turn/budget ceilings scale to the plan.
-Listing `glm-5.3-endpoint`, `glm-5.3-endpoint@one-step` and `sonnet@one-step` in
+Listing `glm-5.4-endpoint`, `glm-5.4-endpoint@one-step` and `claude-sonnet-max@one-step` in
 `shadow_eval.candidates` yields, per sampled task, a within-task set of production plus
 three cells, so the report reads model × variant as paired deltas. `architect` alone stays cheap and answers the decline
 question. `end-to-end` is the live confirm stage, opened only for a survivor candidate.
