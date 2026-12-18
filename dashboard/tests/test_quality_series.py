@@ -43,6 +43,7 @@ from shared.quality_series.stats import (
     content_seed,
     cost_fit,
     ewma_limits,
+    ewma_series,
     log_residuals,
     reference_cost,
     wilson_interval,
@@ -125,6 +126,14 @@ def _wire(
 
 def _metric(rows: list[LandingRow], metric: str, **kwargs) -> dict:
     return _wire(rows, **kwargs)['metrics'][metric]
+
+
+def _four_significant(x: float | None) -> float | None:
+    """The served precision of a rolling band or an EWMA line: 4 significant digits.
+
+    Restates the contract value on purpose, rather than importing the module's constant.
+    """
+    return None if x is None else float(f'{x:.4g}')
 
 
 def test_the_axis_serves_the_newest_window_newest_last() -> None:
@@ -292,7 +301,8 @@ def test_rolling_is_the_wilson_band_over_the_last_hundred_measured_landings() ->
         else:
             lo, hi = wilson_interval(sum(block), len(block))
             assert (rolling['center'][t], rolling['lo'][t], rolling['hi'][t]) == (
-                sum(block) / len(block), lo, hi,
+                _four_significant(sum(block) / len(block)), _four_significant(lo),
+                _four_significant(hi),
             )
 
 
@@ -305,7 +315,36 @@ def test_a_baseline_freezes_at_two_hundred_measured_landings() -> None:
     assert served['baseline'] == {'p0': 0.2, 'state': 'frozen', 'since_ordinal': 0}
     assert set(served['ewma']) == {'line', 'ucl'}
     assert len(served['ewma']['line']) == len(served['ewma']['ucl']) == 250
-    assert served['ewma']['ucl'][-1] == ewma_limits(0.2, 0.05, 3, 250).ucl
+    assert served['ewma']['ucl'][-1] == _four_significant(ewma_limits(0.2, 0.05, 3, 250).ucl)
+
+
+def test_bands_and_control_lines_are_served_at_four_significant_digits_while_points_and_headlines_are_not(
+) -> None:
+    xs = _every(5, 250)
+    rows = history(250, start=T0, outcome=_rejections(xs),
+                   cost=lambda i: _costed(2.0 + (i % 7) / 3))
+    expected = block_rate_datum(xs, [row.landing.task_id for row in rows])
+
+    metrics = _wire(rows)['metrics']
+
+    rejected = metrics['rejected']
+    assert rejected['baseline']['p0'] == 0.2
+    assert rejected['ewma']['line'] == [
+        _four_significant(z) for z in ewma_series(xs, 0.05, 0.2)
+    ]
+    for metric_id, served in metrics.items():
+        derived = [served['rolling'][band] for band in ('center', 'lo', 'hi')]
+        if served['ewma'] is not None:
+            derived += [served['ewma']['line'], served['ewma']['ucl']]
+        for values in derived:
+            assert values == [_four_significant(x) for x in values], metric_id
+    usd = [2.0 + (i % 7) / 3 for i in range(250)]
+    assert 2.3333333333333335 in usd
+    assert metrics['all_role_usd']['points'] == usd
+    headline = rejected['headline']['value']
+    assert (headline['value'], headline['lo'], headline['hi']) == (
+        expected.rate, expected.lo, expected.hi,
+    )
 
 
 def test_a_baseline_is_provisional_from_one_hundred_measured_landings() -> None:
