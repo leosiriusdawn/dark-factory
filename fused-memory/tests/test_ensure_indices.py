@@ -56,6 +56,7 @@ from _graph_access_fake import FakeGraphAccess, wait_forever, with_backend_budge
 from fused_memory.backends.falkor_indices import (
     IndexHeaderShapeError,
     IndexRecordShapeError,
+    StopwordGraphNameError,
     expected_index_set,
     plan_index_statements,
 )
@@ -348,6 +349,31 @@ class TestGroupArgCanonicalization:
             'ensure_indices resolved a non-canonical graph key: '
             f'{access.requested_group_ids!r}'
         )
+
+
+class TestStopwordGraphRefused:
+    """FalkorDB#3348: a stopword graph is never indexed, whoever asks.
+
+    ``ensure_indices`` is not registry-gated (the arm harness calls it directly),
+    so the registry filter alone cannot keep a stopword graph unindexed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_graph_named_after_a_stopword_is_refused_before_any_read_or_write(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = make_graph_mock([], header=LIVE_HEADER)
+        access = FakeGraphAccess({'it': graph})
+        backend = make_backend(mock_config, graph_access=access)
+
+        with pytest.raises(StopwordGraphNameError) as info:
+            await backend.ensure_indices(group_id='It')
+
+        assert info.value.group_id == 'it', 'the guard must see the canonical id'
+        assert 'FalkorDB#3348' in str(info.value)
+        assert statements_read(graph) == []
+        assert statements_written(graph) == []
+        assert access.requested_group_ids == ()
 
 
 class TestAbsentGraph:
