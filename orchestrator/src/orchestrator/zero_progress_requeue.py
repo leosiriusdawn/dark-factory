@@ -365,6 +365,7 @@ def emit_zero_progress_requeue_alert(
         esc = Escalation(
             id=escalation_queue.make_id(sentinel),
             task_id=sentinel,
+            target_task_id=task_id,
             agent_role=ZERO_PROGRESS_REQUEUE_ROLE,
             severity='blocking',
             level=1,

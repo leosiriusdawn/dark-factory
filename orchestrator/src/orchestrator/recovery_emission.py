@@ -1121,6 +1121,7 @@ def emit_recovery_veto_streak_escalation(
         esc = Escalation(
             id=escalation_queue.make_id(sentinel),
             task_id=sentinel,
+            target_task_id=task_id,
             agent_role=RECOVERY_VETO_STREAK_ROLE,
             severity='blocking',
             level=1,
