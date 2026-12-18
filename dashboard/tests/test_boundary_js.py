@@ -478,9 +478,16 @@ def test_quality_sketch_3_git_disagreement_is_served_not_dropped(served_bodies):
         'the axis is the stored landings, newest last: none dropped, none invented'
     )
     off_line, late = by_ordinal[QUALITY_OFF_LINE], by_ordinal[QUALITY_LATE_CLAIM]
-    assert (off_line['git_first_parent'], off_line['late_claim']) == (False, False)
-    assert (late['git_first_parent'], late['late_claim']) == (True, True)
+    assert off_line['git_first_parent'] is False
+    assert 'late_claim' not in off_line, 'an absent late_claim reads as false'
+    assert late['late_claim'] is True
+    assert late['unit_id'] != late['merge_sha'], 'a late claim is its own verify unit'
+    assert 'git_first_parent' not in late, 'an absent git_first_parent reads as true'
     assert late['merge_sha'] == by_ordinal[QUALITY_LATE_CLAIM - QUALITY_RECLAIMED_BACK]['merge_sha']
+    departing = {QUALITY_OFF_LINE, QUALITY_LATE_CLAIM}
+    for ordinal, point in by_ordinal.items():
+        if ordinal not in departing:
+            assert not {'unit_id', 'git_first_parent', 'late_claim'} & set(point), point
     assert series['git_check'] == {
         'off_first_parent': QUALITY_GIT_CHECK.off_first_parent,
         'merges_without_landing': QUALITY_GIT_CHECK.merges_without_landing,
@@ -553,7 +560,8 @@ def test_quality_sketch_12_main_ahead_of_the_cursor_is_stale_until_the_next_tick
     )
     newest = _quality(cleared)['axis'][-len(QUALITY_PENDING_TRAIN):]
     assert [point['task_id'] for point in newest] == list(QUALITY_PENDING_TRAIN)
-    assert len({point['unit_id'] for point in newest}) == 1, 'a train is one verify unit'
+    assert all('unit_id' not in point for point in newest), 'an absent unit_id is the merge_sha'
+    assert len({point['merge_sha'] for point in newest}) == 1, 'a train is one verify unit'
 
 
 def _alarm_and_marker(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

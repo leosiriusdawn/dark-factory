@@ -23,7 +23,7 @@ from _quality_rows import (
 from _runs_db_fixture import EventRow
 from shared.project_id import project_id_for_root
 from shared.quality_series.git_lines import ModuleLines
-from shared.quality_series.landings import GitCrossCheck, LinesBase
+from shared.quality_series.landings import GitCrossCheck, Landing, LinesBase
 from shared.quality_series.rows import (
     CharterClass,
     CharterClassSource,
@@ -70,9 +70,8 @@ AS_OF = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 FRESH = Provenance(as_of=AS_OF, state=DatumState.FRESH, reason=None, freshness_bound_seconds=1200,
                    served_at=AS_OF)
 
-AXIS_KEYS = {
-    'ordinal', 'merge_sha', 'task_id', 'landed_at', 'unit_id', 'git_first_parent', 'late_claim',
-}
+AXIS_KEYS = {'ordinal', 'merge_sha', 'task_id', 'landed_at'}
+"""What every axis point carries; unit_id, git_first_parent and late_claim only where they depart."""
 RATE_METRICS = (
     'rejected', 'reviewer_blocking', 'flakes_confirmed', 'flakes_real_red', 'review_rounds_ge2',
     'turns_capped',
@@ -148,25 +147,43 @@ def test_the_axis_serves_the_newest_window_newest_last() -> None:
     newest = rows[-1].landing
     assert windowed[-1] == {
         'ordinal': 149, 'merge_sha': newest.merge_sha, 'task_id': newest.task_id,
-        'landed_at': newest.landed_at.isoformat(), 'unit_id': newest.unit_id,
-        'git_first_parent': True, 'late_claim': False,
+        'landed_at': newest.landed_at.isoformat(),
     }
+
+
+def _base_point(landing: Landing) -> dict:
+    return {'ordinal': landing.ordinal, 'merge_sha': landing.merge_sha,
+            'task_id': landing.task_id, 'landed_at': landing.landed_at.isoformat()}
 
 
 def test_off_first_parent_and_late_claim_landings_stay_on_the_axis() -> None:
     rows = history(3, start=T0)
     side = replace(rows[1].landing, git_first_parent=False)
+    sha = rows[2].landing.merge_sha
     late = replace(
-        rows[2].landing, late_claim=True, unit_id=f'{rows[2].landing.merge_sha}:late',
+        rows[2].landing, late_claim=True, unit_id=f'{sha}:late',
         lines_base=LinesBase.UNMEASURABLE, base_sha=None,
     )
     rows = [rows[0], replace(rows[1], landing=side), replace(rows[2], landing=late)]
 
     axis = _wire(rows)['axis']
 
-    assert [(p['git_first_parent'], p['late_claim']) for p in axis] == [
-        (True, False), (False, False), (True, True),
+    assert axis == [
+        _base_point(rows[0].landing),
+        {**_base_point(side), 'git_first_parent': False},
+        {**_base_point(late), 'unit_id': f'{sha}:late', 'late_claim': True},
     ]
+
+
+def test_a_train_member_whose_unit_is_its_merge_sha_serves_no_unit_id() -> None:
+    rows = history(5, start=T0, units=[1, 3, 1])
+
+    axis = _wire(rows)['axis']
+
+    members = axis[1:4]
+    assert len({point['merge_sha'] for point in members}) == 1
+    assert all(row.landing.unit_id == row.landing.merge_sha for row in rows)
+    assert axis == [_base_point(row.landing) for row in rows]
 
 
 def test_every_metric_serves_one_point_per_axis_entry() -> None:
