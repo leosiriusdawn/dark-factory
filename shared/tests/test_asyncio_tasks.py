@@ -15,9 +15,11 @@ from collections.abc import Iterator
 import pytest
 
 from shared.asyncio_tasks import (
+    CancelRounds,
     abandon_task,
     await_all_through_cancels,
     cancel_all_within,
+    cancel_all_within_rounds,
     cancel_bounded,
     gather_unwound,
     track_task,
@@ -440,6 +442,46 @@ class TestCancelAllWithin:
 
     async def test_no_tasks_returns_an_empty_set(self):
         assert await cancel_all_within([], timeout_secs=1.0) == set()
+
+
+class TestCancelAllWithinRounds:
+    @virtual_clock_test
+    async def test_only_a_task_that_survived_the_first_cancel_is_reported_recancelled(self):
+        survivor = asyncio.create_task(_survives_cancels(1, asyncio.Event()))
+        sibling = asyncio.create_task(_survives_cancels(0, asyncio.Event()))
+        await asyncio.sleep(0)
+
+        rounds = await cancel_all_within_rounds([survivor, sibling], timeout_secs=3.0)
+
+        assert rounds == CancelRounds(recancelled=frozenset({survivor}), still_running=frozenset())
+        assert survivor.cancelled()
+        assert sibling.cancelled()
+
+    @virtual_clock_test
+    async def test_a_cancel_immune_task_is_reported_both_recancelled_and_still_running(self):
+        release = asyncio.Event()
+        sibling = asyncio.create_task(_survives_cancels(0, asyncio.Event()))
+        immune = asyncio.create_task(_survives_cancels(10**6, release))
+        await asyncio.sleep(0)
+        try:
+            rounds = await cancel_all_within_rounds([sibling, immune], timeout_secs=3.0)
+
+            assert rounds == CancelRounds(recancelled=frozenset({immune}), still_running=frozenset({immune}))
+            assert not immune.done()
+            assert sibling.cancelled()
+        finally:
+            release.set()
+            await _drain(immune)
+
+    async def test_no_tasks_and_already_done_tasks_report_no_rounds(self):
+        finished = asyncio.create_task(_survives_cancels(0, asyncio.Event()))
+        await asyncio.sleep(0)
+        finished.cancel()
+        await asyncio.wait({finished})
+        assert finished.done()
+
+        assert await cancel_all_within_rounds([], timeout_secs=1.0) == CancelRounds(frozenset(), frozenset())
+        assert await cancel_all_within_rounds([finished], timeout_secs=1.0) == CancelRounds(frozenset(), frozenset())
 
 
 async def _all_started(*started: asyncio.Event) -> None:
