@@ -340,10 +340,16 @@ add_memory(content="Task 3127 moved retries into the caller because they hid lat
 
 ## Write-Tagging Convention
 
-Always pass these parameters on write operations:
+Always pass these parameters on memory write operations (`add_memory` and the other memory tools that declare them):
 - **`project_id`**: `"dark_factory"`
 - **`agent_id`**: descriptive identifier, e.g. `"claude-interactive"`, `"claude-task-7"`, `"reconciliation-stage-1"`
 - **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected. A task entry may add a `relation` word and a note may declare the files it describes; when to use each is in `/memory` (`.claude/commands/memory.md`).
+
+`project_id` belongs to the fused-memory memory tools only. Task tools such as
+`get_task`, `get_tasks`, `submit_task` and `update_task` identify the project by
+`project_root` alone (see Task Routing below) and refuse `project_id` with
+`unknown_argument`, as they refuse any argument a tool does not declare, `agent_id`
+included on tools that lack it.
 
 ## Task Routing
 
