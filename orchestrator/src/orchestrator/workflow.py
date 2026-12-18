@@ -32,7 +32,13 @@ from escalation.classify import (
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
     closed_by_non_sweep_resolver,
 )
-from escalation.dedupe import submit_or_dedupe
+from escalation.dedupe import (
+    DedupeConfig,
+    compute_content_fingerprint,
+    content_fingerprint_key,
+    submit_or_dedupe,
+)
+from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
 from shared.billing_mode import BillingMode, invocation_billing_mode
@@ -106,6 +112,7 @@ from orchestrator.agents.roles import (
     AgentRole,
     reviewers_for,
 )
+from orchestrator.agents.sandbox_dispatch import SandboxUnavailable, resolve_backend_or_refuse
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.agents.write_set import (
     WriteSet,
@@ -254,6 +261,11 @@ from orchestrator.merge_halt_escalation import (
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
 )
+
+# merge_lane.worker, and the facade names merge_lane.main_health_probe and
+# merge_lane.verify_failure_outcome serve, are imported function-locally below:
+# main_health_probe imports this module at module level, and the other two import it.
+from orchestrator.merge_lane import gates as merge_gates
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import (
     PlanFilesTouchedResult,
@@ -274,7 +286,13 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_reported_landing,
 )
 from orchestrator.merge_lane.train_selection import select_train_members
-from orchestrator.merge_lane.types import OutcomeKind, QueuedBranch
+from orchestrator.merge_lane.types import (
+    MergeOutcome,
+    OperatorMergeCancel,
+    OutcomeKind,
+    QueuedBranch,
+    WaiterRecord,
+)
 from orchestrator.merge_lane.unmeasured_delivery import (
     UnmeasuredDelivery,
     diagnose_unmeasured_branch,
@@ -371,6 +389,14 @@ from orchestrator.review_suggestions.location import location_file
 from orchestrator.review_suggestions.not_filed import (
     NOT_FILED_METADATA_KEY,
     UnfiledSuggestion,
+)
+from orchestrator.review_suggestions.prior_round import (
+    INCONCLUSIVE,
+    NOT_SETTLED,
+    SETTLED,
+    build_resettled_adjudicator_prompt,
+    load_prior_round_suggestions,
+    partition_by_decisions,
 )
 from orchestrator.review_suggestions.target import (
     CommitStanding,
@@ -846,12 +872,11 @@ class _NoStewardApplicable(_HumanHandoff):
 
 if TYPE_CHECKING:
     from escalation.disposition import ExitKind
-    from escalation.models import Escalation, EvidenceEntry, TrainState, VerifyFailure
+    from escalation.models import EvidenceEntry, TrainState, VerifyFailure
     from escalation.queue import EscalationQueue
     from shared.usage_gate import UsageGate
 
-    from orchestrator.merge_lane.types import OperatorMergeCancel
-    from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, SoloVerifyResult
+    from orchestrator.merge_lane.worker import InFlightMergeRegistry, SoloVerifyResult
     from orchestrator.scheduler import SchedulerFacade
 
 
@@ -1147,7 +1172,6 @@ def compute_preexisting_main_break_fingerprint(
     the raw-submit path, not a crash).
     """
     try:
-        from escalation.dedupe import compute_content_fingerprint
         return compute_content_fingerprint(
             'preexisting_main_break',
             category or '',
@@ -8526,8 +8550,6 @@ class TaskWorkflow:
         if self.escalation_queue is None:
             return False
         assert self.artifacts is not None
-        from orchestrator.merge_lane.gates import _check_plan_files_touched_in_branch
-
         try:
             records = await asyncio.to_thread(self.escalation_queue.get_by_task, self.task_id)
             plan_files = set(self._live_plan().get('files') or [])
@@ -8537,7 +8559,7 @@ class TaskWorkflow:
             head = await self._head_commit_or_none('the granted-edit check')
             if head is None:
                 return False
-            check = await _check_plan_files_touched_in_branch(
+            check = await merge_gates._check_plan_files_touched_in_branch(
                 candidates, await self._own_work_base(), head, self.git_ops, task_id=self.task_id,
             )
             if check.touched_set_error is not None:
@@ -9714,7 +9736,6 @@ class TaskWorkflow:
             'verify is the gate)',
             self.task_id, tip[:12],
         )
-        from orchestrator.merge_lane.types import QueuedBranch
 
         req = await submit_verified_green_merge_request(
             task_id=self.task_id,
@@ -9881,8 +9902,6 @@ class TaskWorkflow:
         reconciler still marks it done on the next sweep.
         """
         try:
-            from orchestrator.merge_lane.types import MergeOutcome
-
             if fut.cancelled():
                 logger.info(
                     'Task %s: architect-desync merge future was cancelled at '
@@ -10098,8 +10117,6 @@ class TaskWorkflow:
                     self.task_id,
                 )
                 return
-
-            from escalation.models import Escalation
 
             esc = Escalation(
                 id=self.escalation_queue.make_id(self.task_id),
@@ -12068,8 +12085,6 @@ class TaskWorkflow:
             )
             return
 
-        from escalation.models import Escalation
-
         tip_desc = wip_tip_sha or '<none>'
         esc = Escalation(
             id=self.escalation_queue.make_id(self.task_id),
@@ -13167,13 +13182,6 @@ class TaskWorkflow:
         :func:`~orchestrator.review_suggestions.prior_round.partition_by_decisions`
         so neither layer can silently drop a suggestion on ambiguity or failure.
         """
-        from orchestrator.review_suggestions.prior_round import (
-            INCONCLUSIVE,
-            NOT_SETTLED,
-            SETTLED,
-            build_resettled_adjudicator_prompt,
-        )
-
         n = len(current_list)
         if n == 0:
             return []
@@ -13275,11 +13283,6 @@ class TaskWorkflow:
         untouched (blocking issues are the safety valve).  Fails SAFE: any
         adjudication error keeps every suggestion (loud-over-silent).
         """
-        from orchestrator.review_suggestions.prior_round import (
-            load_prior_round_suggestions,
-            partition_by_decisions,
-        )
-
         if not self.config.suppress_resettled_review_suggestions:
             return reviews
         if amendment_round < 1:
@@ -14225,14 +14228,6 @@ class TaskWorkflow:
         *submitted_by_settle* marks the first submission after the settle
         at merge entry (``MergeRequest.submitted_by_settle``).
         """
-        from orchestrator.merge_lane import (
-            OperatorMergeCancel,
-            WaiterRecord,
-        )
-        from orchestrator.merge_lane.gates import (
-            _check_plan_files_touched_in_branch,
-            plan_files_not_touched_reason,
-        )
         from orchestrator.merge_lane.intake import (
             emit_merge_coalesced,
             register_and_enqueue_merge_request,
@@ -14274,13 +14269,7 @@ class TaskWorkflow:
             # drag the architect through a dishonest narrowing pass, so recognise
             # it first and route to the honest ``plan_files_cross_repo`` terminal
             # outcome on the NORMAL ladder (no forced ``escalate_to_human``).
-            # Import directly from merge_gates (NOT the merge_queue shim) to keep
-            # hot merge_queue.py out of this task's lock scope.
-            from orchestrator.merge_lane.gates import (
-                CROSS_REPO_DELIVERABLE_REASON_PREFIX,
-                is_cross_repo_task,
-            )
-            if is_cross_repo_task(
+            if merge_gates.is_cross_repo_task(
                 list(self._task_files),
                 self.config.project_root,
                 self.task.get('metadata'),
@@ -14290,7 +14279,7 @@ class TaskWorkflow:
                     OutcomeKind.plan_files_cross_repo,
                 )
                 reason = (
-                    f'{CROSS_REPO_DELIVERABLE_REASON_PREFIX}: every declared '
+                    f'{merge_gates.CROSS_REPO_DELIVERABLE_REASON_PREFIX}: every declared '
                     f'plan file belongs to another project, so this task\'s '
                     f'branch is legitimately empty — the deliverable lands on '
                     f'the other project\'s branch.  Verify the external landing '
@@ -14321,7 +14310,7 @@ class TaskWorkflow:
             )
             if rc == 0 and branch_head.strip():
                 own_base = await self._own_work_base()
-                check = await _check_plan_files_touched_in_branch(
+                check = await merge_gates._check_plan_files_touched_in_branch(
                     list(self._task_files),
                     own_base,
                     branch_head.strip(),
@@ -14407,13 +14396,7 @@ class TaskWorkflow:
                     # must NOT be mapped to MERGE_VERIFY_RED, which would feed
                     # the b3 gate a red that does not exist — nothing failed
                     # verify here; the work is already on main.
-                    #
-                    # Imported directly from merge_gates (NOT the merge_queue
-                    # shim) for the same reason recorded on the cross-repo
-                    # import above: keep hot merge_queue.py out of this task's
-                    # lock scope.
-                    from orchestrator.merge_lane import gates as _merge_gates
-                    already_landed = await _merge_gates.resolve_already_landed_branch(
+                    already_landed = await merge_gates.resolve_already_landed_branch(
                         list(self._task_files),
                         own_base,
                         branch_head.strip(),
@@ -14427,7 +14410,7 @@ class TaskWorkflow:
                             OutcomeKind.plan_files_already_landed,
                         )
                         reason = (
-                            f'{_merge_gates.ALREADY_LANDED_REASON_PREFIX}: '
+                            f'{merge_gates.ALREADY_LANDED_REASON_PREFIX}: '
                             f'{", ".join(check.not_touched)}. '
                             f'This branch is 0 commits ahead of its base '
                             f'because the declared work ALREADY LANDED on '
@@ -14465,7 +14448,7 @@ class TaskWorkflow:
                             ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
                         )
                         if rc2 == 0 and branch_head2.strip():
-                            check = await _check_plan_files_touched_in_branch(
+                            check = await merge_gates._check_plan_files_touched_in_branch(
                                 list(self._task_files or []),
                                 await self._own_work_base(),
                                 branch_head2.strip(),
@@ -14489,7 +14472,7 @@ class TaskWorkflow:
                     # a stale path and a commit a rebase dropped are not
                     # under-delivery; see
                     # orchestrator/src/orchestrator/merge_lane/gates.py::plan_files_not_touched_reason.
-                    reason = plan_files_not_touched_reason(check)
+                    reason = merge_gates.plan_files_not_touched_reason(check)
                     _emit_merge_attempt(
                         self.event_store, self.task_id,
                         OutcomeKind.plan_files_not_touched,
@@ -14719,7 +14702,6 @@ class TaskWorkflow:
         # steward path entirely and submit an L1 immediately.
         from orchestrator.merge_lane import (
             MAIN_HEALTH_RED_REASON_PREFIX,
-            POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
             TRANSIENT_INFRA_REASON_PREFIX,
         )
         from orchestrator.merge_lane.worker import (
@@ -14767,7 +14749,7 @@ class TaskWorkflow:
         # already moved refs/heads/main to advanced_sha before this path
         # runs, so _capture_worktree_shas reflects post-merge reality at
         # spawn time.
-        if result.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX):
+        if result.reason.startswith(merge_gates.POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX):
             self._write_merge_failure_review(
                 'post_merge_pyright_broken', result.reason,
             )
@@ -14915,9 +14897,6 @@ class TaskWorkflow:
         uses, so worker- and workflow-filed L1s for one break collapse into
         one parent.
         """
-        from escalation.dedupe import DedupeConfig, content_fingerprint_key
-        from escalation.models import Escalation
-
         if self.escalation_queue is None:
             return None
         esc = Escalation(
@@ -15731,7 +15710,6 @@ class TaskWorkflow:
         for r in failers:
             await self.scheduler.set_task_status(r.member_id, TaskStatus.BLOCKED)
             if self.escalation_queue:
-                from escalation.models import Escalation
                 # Copy the base train_state and override failing_member to the
                 # actual offender (each failer gets its own attribution pointer).
                 train_state = None
@@ -15929,7 +15907,6 @@ class TaskWorkflow:
             '_file_halt_owning_l1 requires escalation_queue; callers must '
             'guard with `if self.escalation_queue:`'
         )
-        from escalation.models import Escalation
 
         owner = (
             self.merge_worker.halt_owner_esc_id
@@ -15993,7 +15970,6 @@ class TaskWorkflow:
         is nothing to orphan — the halt already has an owner.
         """
         assert self.escalation_queue is not None
-        from escalation.models import Escalation
 
         try:
             esc = Escalation(
@@ -16050,8 +16026,6 @@ class TaskWorkflow:
         logger.warning(f'Task {self.task_id}: WIP overlap — creating level-1 escalation')
 
         if self.escalation_queue:
-            from escalation.models import Escalation
-
             esc = Escalation(
                 id=self.escalation_queue.make_id(self.task_id),
                 task_id=self.task_id,
@@ -16095,8 +16069,6 @@ class TaskWorkflow:
         )
 
         if self.escalation_queue:
-            from escalation.models import Escalation
-
             esc = Escalation(
                 id=self.escalation_queue.make_id(self.task_id),
                 task_id=self.task_id,
@@ -18977,8 +18949,6 @@ class TaskWorkflow:
         if not self.escalation_queue:
             return
 
-        from escalation.models import Escalation
-
         esc = Escalation(
             id=self.escalation_queue.make_id(self.task_id),
             task_id=self.task_id,
@@ -19066,8 +19036,6 @@ class TaskWorkflow:
 
         if not self.escalation_queue:
             return
-
-        from escalation.models import Escalation
 
         esc = Escalation(
             id=self.escalation_queue.make_id(self.task_id),
@@ -19215,11 +19183,6 @@ class TaskWorkflow:
         (PRD D4). The re-raised exception propagates out of ``_invoke`` to
         ``_drive``'s generic failure handler.
         """
-        from orchestrator.agents.sandbox_dispatch import (
-            SandboxUnavailable,
-            resolve_backend_or_refuse,
-        )
-
         try:
             return resolve_backend_or_refuse()
         except SandboxUnavailable as exc:
@@ -19416,8 +19379,6 @@ class TaskWorkflow:
         if not self.escalation_queue:
             return
 
-        from escalation.models import Escalation
-
         esc = Escalation(
             id=self.escalation_queue.make_id(self.task_id),
             task_id=self.task_id,
@@ -19448,8 +19409,6 @@ class TaskWorkflow:
                 self.task_id, len(corrupted),
             )
             return
-
-        from escalation.models import Escalation
 
         detail = f'{len(corrupted)} corrupted line(s):\n' + '\n'.join(
             line[:200] for line in corrupted[:10]
@@ -19652,7 +19611,6 @@ class TaskWorkflow:
             self._note_exit_status_write('blocked', None)
 
         if self.escalation_queue:
-            from escalation.models import Escalation
             l1 = Escalation(
                 id=self.escalation_queue.make_id(self.task_id),
                 task_id=self.task_id,
@@ -19969,10 +19927,7 @@ class TaskWorkflow:
             # would cause b3_gate.check_proposal to act on incorrect data.
             # If you need to add a second post-advance class, extend this
             # check rather than removing it.
-            from orchestrator.merge_lane import (
-                POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
-            )
-            if not reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX):
+            if not reason.startswith(merge_gates.POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX):
                 raise AssertionError(
                     f'dry_run_spawn=DryRunSpawn.POST_MERGE_RED_MAIN requires '
                     f'advance_main to have already '
@@ -20018,8 +19973,6 @@ class TaskWorkflow:
             # new root cause's L0.
             awaited_escalation_id: str | None = None
             if not self.escalation_queue.has_open_l1(self.task_id, category=category):
-                from escalation.models import Escalation
-
                 esc = Escalation(
                     id=self.escalation_queue.make_id(self.task_id),
                     task_id=self.task_id,
@@ -20040,11 +19993,6 @@ class TaskWorkflow:
                     # through submit_or_dedupe so sibling tasks seeing the same
                     # inherited-from-main break collapse to a single parent.
                     # All callers without a fingerprint keep raw-submit behaviour.
-                    from escalation.dedupe import (
-                        DedupeConfig,
-                        content_fingerprint_key,
-                        submit_or_dedupe,
-                    )
                     esc.dedupe_fingerprint = dedupe_fingerprint
                     result = submit_or_dedupe(
                         self.escalation_queue,
@@ -20530,7 +20478,6 @@ class TaskWorkflow:
         # unconditionally from _mark_blocked's fall-through call.
         if self.escalation_queue.has_open_l1(self.task_id, category=category):
             return
-        from escalation.models import Escalation
 
         # PRD § 9.8 — inject per-train context for park-prefix derail escalations.
         # Non-train tasks get train_state=None (the Escalation field default).
@@ -21063,8 +21010,6 @@ class TaskWorkflow:
         The dedup helpers are shared with the curator path — both sites import
         from ``orchestrator.review_suggestions.dedup``.
         """
-        from escalation.models import Escalation
-
         suggestions = reviews.suggestions
         if not suggestions or not self.escalation_queue:
             return
@@ -21235,8 +21180,6 @@ class TaskWorkflow:
         """
         if not self.escalation_queue:
             return
-
-        from escalation.models import Escalation
 
         detail = reviews.format_for_escalation()
         n_blocking = len(reviews.blocking_issues)
