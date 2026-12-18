@@ -1574,8 +1574,9 @@ class TestRealPromptPassedToCliInvokeOnResume:
     Before the fix, workflow.py:3753 overwrote invoke_prompt = 'continue' and
     passed that as prompt= to invoke_with_cap_retry.  cli_invoke then captured
     original_prompt = 'continue', so on fresh-fallback the agent started with
-    zero context.  After the fix, workflow always passes the real prompt and
-    cli_invoke owns the substitution.
+    zero context.  After the fix, workflow hands down a builder of the real
+    prompt (since task 6657 its only prompt source) and cli_invoke owns the
+    substitution.
     """
 
     async def test_invoke_passes_real_prompt_when_resuming_via_sidecar(

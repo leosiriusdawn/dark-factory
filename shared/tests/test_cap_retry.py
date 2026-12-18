@@ -3481,8 +3481,8 @@ class TestCapRetryRebuildPrompt:
     """build_prompt: optional no-arg builder consulted before every retry.
 
     A FRESH cap retry sends what it builds, so the caller can rebuild its
-    prompt (e.g. with fresh pending escalations) instead of reusing the stale
-    original_prompt. The resumable path (session_id present) still consults
+    prompt (e.g. with fresh pending escalations) instead of reusing the
+    loop's stale fresh prompt. The resumable path (session_id present) still consults
     it but keeps CAP_HIT_RESUME_PROMPT. The full contract is pinned in
     test_cap_retry_prompt_builder.py.
     """
@@ -3711,9 +3711,9 @@ class TestCapRetryResumeFailureRebuildsPrompt:
     """When the CLI rejects a live-continuation resume
     (resume_delivers_prompt=True), the fresh-fallback retry must rebuild
     context via the caller's build_prompt hook rather than reusing the
-    stale continuation original_prompt.
+    caller's stale continuation prompt.
 
-    With resume_delivers_prompt=True, original_prompt IS the continuation
+    With resume_delivers_prompt=True, the caller's prompt IS the continuation
     prompt (valid only inside the resumed session) — handing it back
     unchanged to a brand-new session is context-less. This mirrors the two
     existing fresh-fallback rebuild call sites (TestCapRetryRebuildPrompt)
@@ -3757,7 +3757,7 @@ class TestCapRetryWedgeAndAuthRebuildPrompt:
     via the caller's ``build_prompt`` hook, mirroring the fix step-7 applied
     to the resume-rejection branch (``TestCapRetryResumeFailureRebuildsPrompt``).
 
-    With ``resume_delivers_prompt=True`` (the steward), ``original_prompt`` IS
+    With ``resume_delivers_prompt=True`` (the steward), the caller's prompt IS
     the per-escalation continuation prompt — valid only inside the resumed
     session. A live-continuation resume that wedges or auth-fails must not
     hand that context-less prompt to the fresh retry.
