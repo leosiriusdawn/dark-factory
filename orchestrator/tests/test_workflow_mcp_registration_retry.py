@@ -404,14 +404,12 @@ class TestMcpLossResumeRecovery:
         other = dispatch.transcript(other_sid)
         other.parent.mkdir(parents=True, exist_ok=True)
         other.write_text(to_jsonl([USER]))
-        prompts: list[str] = []
 
         async def build_prompt() -> str | None:
-            if prompts:
-                return prompts.pop(0)
-            # The recovery loop's decision consult runs between the loss check
-            # and the resume: another role's resumed session runs there, as a
-            # concurrent reviewer's would.
+            # _ScriptedDispatch never awaits the builder, so its one call is the
+            # recovery loop's decision consult, which runs between the loss
+            # check and the resume: another role's resumed session runs there,
+            # as a concurrent reviewer's would.
             await workflow._invoke_session(
                 IMPLEMENTER, fixed_prompt('q'), cwd,
                 resume=SessionResume(session_id=other_sid, prompt='go on', prior_resume_count=4),

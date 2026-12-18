@@ -16,6 +16,7 @@ subprocess (``invoke_agent``) and the usage gate are doubles.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -241,7 +242,7 @@ class TestRetryOfFinishedWorkIsCancelled:
 
 @pytest.mark.asyncio
 class TestInvokeTakesABuilder:
-    async def test_builder_supplies_the_prompt_and_is_handed_down_for_retries(self, tmp_path):
+    async def test_builder_is_handed_down_unawaited_as_the_only_prompt_source(self, tmp_path):
         wf = _make_workflow(tmp_path)
         builder = AsyncMock(return_value='BUILT')
         with (
@@ -302,7 +303,10 @@ class TestInvokeTakesABuilder:
         builder = AsyncMock(return_value=None)
         with (
             patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as inv,
-            pytest.raises(ValueError, match=IMPLEMENTER.name),
+            pytest.raises(
+                ValueError,
+                match=rf'\[{re.escape(IMPLEMENTER.name)}\].*declined the first dispatch',
+            ),
         ):
             await wf._invoke(IMPLEMENTER, builder, tmp_path)
 
