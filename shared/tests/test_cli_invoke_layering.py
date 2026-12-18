@@ -301,7 +301,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'tests/scripts/test_claude_binary_isolation.py': XI2,
     # orchestrator tests no wave-2 task holds, and the zcode/mimo backends (ξ3)
     'orchestrator/src/orchestrator/agents/mimo_backend.py': XI3,
-    'orchestrator/src/orchestrator/agents/zcode_backend.py': XI3,
     'orchestrator/tests/_amendment_delivery_scene.py': XI3,
     'orchestrator/tests/_architect_eval_harness.py': XI3,
     'orchestrator/tests/_dispatch_argv.py': XI3,
