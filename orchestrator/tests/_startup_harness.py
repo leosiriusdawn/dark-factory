@@ -13,7 +13,7 @@ import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Protocol
+from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
@@ -221,11 +221,18 @@ def escalation_queue(h: Harness) -> EscalationQueue:
     return h._escalation_queue
 
 
-def take_queued_request(h: Harness) -> SimpleNamespace:
-    """Take the next request off *h*'s merge queue, whose loop is not running; the request.
+class QueuedRequest(Protocol):
+    """What a test settles of a queued ``MergeRequest``: its outcome future.
 
-    Typed loosely: naming ``MergeRequest`` would make this file lane-importing.
+    A Protocol, because naming ``MergeRequest`` would make this file lane-importing.
     """
+
+    @property
+    def result(self) -> asyncio.Future[Any]: ...
+
+
+def take_queued_request(h: Harness) -> QueuedRequest:
+    """Take the next request off *h*'s merge queue, whose loop is not running; the request."""
     return h._merge_queue.get_nowait()
 
 
@@ -266,6 +273,21 @@ async def drain_background_tasks(h: Harness) -> None:
     """Await the background work *h* has scheduled, such as a recovered outcome's settle."""
     await asyncio.sleep(0)
     await asyncio.gather(*h._background_tasks)
+
+
+async def drain_until_settled(h: Harness, *, rounds: int = 10) -> None:
+    """Await *h*'s background work until a round schedules nothing new.
+
+    A settle may schedule more work, such as a snapshot flush, so one drain is
+    not always enough. Fails the test when work is still pending after *rounds*.
+    """
+    for _ in range(rounds):
+        await drain_background_tasks(h)
+        await asyncio.sleep(0)
+        if all(task.done() for task in h._background_tasks):
+            return
+    pending = [task for task in h._background_tasks if not task.done()]
+    raise AssertionError(f'background work still pending after {rounds} drains: {pending}')
 
 
 @dataclasses.dataclass(frozen=True)

@@ -1151,12 +1151,10 @@ def _submitted(request_id: str = 'mr-submitted') -> _Submitted:
 async def _submit_scene(
     schedulers: Schedulers, tmp_path: Path, *, switch: bool | None = None,
 ) -> tuple[_Scene, RecoveredMergeHolds]:
-    """The scene after step 1c0a recovered nothing; the holds registry it built."""
+    """The scene after step 1c0a recovered nothing; a holds registry over its scheduler."""
     scene = _scene(schedulers, tmp_path, switch=switch)
     await recover_requests(scene.harness)
-    holds = scene.harness._recovered_merge_holds
-    assert holds is not None
-    return scene, holds
+    return scene, _holds(scene)
 
 
 async def _dispatch(scene: _Scene, tid: str, files: list[str]) -> None:
@@ -1215,10 +1213,11 @@ class TestASubmittedMergeTakesItsFreeKeys:
         self, schedulers: Schedulers, tmp_path: Path, switch: bool,
     ) -> None:
         scene = _scene(schedulers, tmp_path, switch=switch)
-        await journal_merge_request(scene.harness, '41', task_files=list(_ROW35_FILES))
-        await scene.harness._recover_pending_merges()
-        holds = scene.harness._recovered_merge_holds
-        assert holds is not None
+        holds = _holds(scene)
+        await holds.restore([_Restorable(
+            asyncio.get_running_loop().create_future(), task_id='41',
+            request_id='mr-41', task_files=list(_ROW35_FILES),
+        )])
         [key] = lock_keys(scene.harness, _ROW35_FILES, _TID)
         assert key in scene.scheduler.lock_table.held_modules('41')
 
@@ -1226,6 +1225,33 @@ class TestASubmittedMergeTakesItsFreeKeys:
 
         assert (key in scene.scheduler.lock_table.held_modules(_TID)) is switch
         assert [blocker.owner for blocker in acquisition.contested] == ([] if switch else ['41'])
+
+
+@pytest.mark.asyncio
+class TestASubmittedHoldIsNoWorkflow:
+    """``Scheduler.is_workflow_held`` on a real Scheduler: the carrier closer's question."""
+
+    async def test_a_submitted_hold_is_live_but_held_by_no_workflow(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path)
+
+        holds.take_for_merge(_submitted(), holds.keys_for(_TID, _FILES))
+
+        assert _TID in held_by_task(scene.scheduler)
+        assert scene.scheduler.is_actively_held(_TID)
+        assert not scene.scheduler.is_workflow_held(_TID)
+
+    async def test_a_dispatch_over_the_hold_is_a_workflow(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path, switch=False)
+        holds.take_for_merge(_submitted(), holds.keys_for(_TID, _FILES))
+
+        await _dispatch(scene, _TID, _FILES)
+
+        assert scene.scheduler.is_actively_held(_TID)
+        assert scene.scheduler.is_workflow_held(_TID)
 
 
 @pytest.mark.asyncio
@@ -1247,10 +1273,8 @@ class TestMayTakeForMerge:
         self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         scene = _scene(schedulers, tmp_path)
-        await journal_merge_request(scene.harness, _TID, task_files=list(_FILES))
-        await scene.harness._recover_pending_merges()
-        holds = scene.harness._recovered_merge_holds
-        assert holds is not None and _TID in held_by_task(scene.scheduler)
+        holds, _request = await _restored(scene)
+        assert _TID in held_by_task(scene.scheduler)
 
         assert holds.may_take_for_merge(_TID)
 

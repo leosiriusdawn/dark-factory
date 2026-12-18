@@ -13,6 +13,7 @@ Routes and lock reasons are compared as plain strings for the same reason.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from _startup_harness import (
     RejoinScene,
     dispatch_all,
     drain_background_tasks,
+    drain_until_settled,
     event_data,
     held_by_task,
     held_by_task_on_disk,
@@ -72,28 +74,35 @@ async def _branch(scene: RejoinScene, tid: str, files: list[str]) -> Path:
     return worktree
 
 
-async def _tool(scene: RejoinScene, name: str) -> FunctionTool:
-    """The MCP tool *name* of an escalation server over *scene*'s harness."""
+async def _tool(
+    scene: RejoinScene, name: str, *, merge_hold: Callable[..., Any] | None = None,
+) -> FunctionTool:
+    """The MCP tool *name* of an escalation server over *scene*'s harness.
+
+    *merge_hold* defaults to the harness's ``prepare_merge_hold``.
+    """
     h = scene.harness
     assert h._escalation_queue is not None
     server = create_server(
         h._escalation_queue, merge_queue=h._merge_queue, orch_config=h.config,
         event_store=scene.store, harness=h,
         merge_inflight_registry=h._merge_inflight_registry,
-        merge_hold=h.prepare_merge_hold, startup_sweep=False,
+        merge_hold=merge_hold or h.prepare_merge_hold, startup_sweep=False,
     )
     tool = await server.get_tool(name)
     assert isinstance(tool, FunctionTool)
     return tool
 
 
-async def _submit(scene: RejoinScene, tid: str, worktree: Path) -> dict[str, Any]:
+async def _submit(
+    scene: RejoinScene, tid: str, worktree: Path, *, merge_hold: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
     """Submit *tid*'s branch through the ``merge_request`` MCP tool; its response.
 
     Then await the background work the submission scheduled, such as the
     snapshot flush after a take, so none of it outlives the test.
     """
-    tool = await _tool(scene, 'merge_request')
+    tool = await _tool(scene, 'merge_request', merge_hold=merge_hold)
     response = await tool.fn(
         task_id=tid, branch=tid, worktree=str(worktree), lane='normal', wait_secs=0,
     )
@@ -108,16 +117,6 @@ def _request_future(scene: RejoinScene, tid: str) -> asyncio.Future:
     return entry.primary_future
 
 
-async def _settled(scene: RejoinScene) -> None:
-    """Await the harness's background work until a round schedules nothing new."""
-    for _ in range(10):
-        await drain_background_tasks(scene.harness)
-        if all(task.done() for task in scene.harness._background_tasks):
-            await asyncio.sleep(0)
-            if all(task.done() for task in scene.harness._background_tasks):
-                return
-
-
 async def _merged(scene: RejoinScene, tid: str) -> Any:
     """Run the real merge worker until task *tid*'s request finalizes, then settle; its outcome."""
     future = _request_future(scene, tid)
@@ -128,8 +127,8 @@ async def _merged(scene: RejoinScene, tid: str) -> Any:
             asyncio.shield(future), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
             label=f'task {tid} merge outcome',
         )
-        await _settled(scene)
-    await _settled(scene)
+        await drain_until_settled(scene.harness)
+    await drain_until_settled(scene.harness)
     return outcome
 
 
@@ -215,11 +214,9 @@ class TestAllFilesFree:
 
         dispatched = await _dispatch_all(scene)
 
-        snapshot = scene.scheduler.get_state_snapshot()
-        if '50' in dispatched:
-            assert _TID in [edge.task_id for edge in snapshot.built_on['50']]
-        else:
-            assert '50' not in snapshot.held_by_task
+        assert dispatched == ['50']
+        built_on = scene.scheduler.get_state_snapshot().built_on['50']
+        assert [edge.task_id for edge in built_on] == [_TID]
 
 
 @pytest.mark.asyncio
@@ -294,6 +291,24 @@ class TestNoHold:
         assert response['held_by_others'] == []
         assert _submitted_acquisitions(scene) == []
         assert held_by_task(scene.scheduler)[_TID] == tuple(_keys(scene, ['a.py']))
+
+    async def test_a_hold_that_raises_while_preparing_never_refuses_the_merge(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _scene(tmp_path, [_row(_TID, ['a.py'], status='merge-deferred')])
+
+        async def raising_hold(task_id: str, branch: object) -> None:
+            raise RuntimeError('hold preparation exploded')
+
+        response = await _submit(
+            scene, _TID, await _branch(scene, _TID, _CHANGED), merge_hold=raising_hold,
+        )
+
+        assert response['status'] == 'queued'
+        assert response['held_for_merge'] == []
+        assert response['held_by_others'] == []
+        assert _TID not in held_by_task(scene.scheduler)
+        assert _submitted_acquisitions(scene) == []
 
     async def test_a_task_the_store_does_not_have_takes_nothing(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path, [])
@@ -389,7 +404,7 @@ class TestTheOutcomeEndsTheHold:
 
         cancel = await _tool(scene, 'merge_cancel')
         cancelled = await cancel.fn(request_id=response['request_id'])
-        await _settled(scene)
+        await drain_until_settled(scene.harness)
 
         assert cancelled['cancelled'] is True
         assert _TID not in held_by_task(scene.scheduler)
@@ -402,7 +417,7 @@ class TestTheOutcomeEndsTheHold:
         await _submit(scene, tid, await _branch(scene, tid, _CHANGED))
 
         _request_future(scene, tid).set_result(MERGE_SCREEN_OUTCOME)
-        await _settled(scene)
+        await drain_until_settled(scene.harness)
 
         assert scene.session.row(tid)['status'] == 'blocked'
         assert tid not in held_by_task(scene.scheduler)

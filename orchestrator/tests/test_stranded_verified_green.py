@@ -26,6 +26,7 @@ from _park_test_helpers import make_task
 from _startup_harness import (
     RejoinScene,
     drain_background_tasks,
+    drain_until_settled,
     escalation_queue,
     event_data,
     held_by_task,
@@ -1964,8 +1965,7 @@ class TestTheReapersSubmissionTakesTheHold:
         take_queued_request(scene.harness).result.set_result(
             MergeOutcome(status='done', merge_sha='0' * 40),
         )
-        await drain_background_tasks(scene.harness)
-        await drain_background_tasks(scene.harness)
+        await drain_until_settled(scene.harness)
 
         assert _HELD_TID not in held_by_task(scene.scheduler)
 
@@ -1980,8 +1980,7 @@ class TestTheReapersSubmissionTakesTheHold:
             status='blocked', reason='merge screen refused the branch',
             block_category=MergeBlockCategory.MERGE_SCREEN,
         ))
-        await drain_background_tasks(scene.harness)
-        await drain_background_tasks(scene.harness)
+        await drain_until_settled(scene.harness)
 
         assert _HELD_TID not in held_by_task(scene.scheduler)
         pending = escalation_queue(scene.harness).get_by_task(_HELD_TID, status='pending')
