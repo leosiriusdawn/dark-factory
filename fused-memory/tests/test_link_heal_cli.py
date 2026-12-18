@@ -48,6 +48,7 @@ from _link_heal_harness import (
 )
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import invoke_with_cap_retry
+from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, configured_adjudicator
 from fused_memory.maintenance.link_heal import RunCounts, Verdict
@@ -96,6 +97,7 @@ WRONG_SHA = 'deadbeef' * 8
 PENDING_NOW = 'pending now'
 STALE = 'stale (pending heals changed since; re-plan)'
 NOTHING_PENDING = 'nothing pending'
+POOL_ACCOUNTS = ('max-t',)
 
 
 @dataclasses.dataclass
@@ -135,10 +137,12 @@ class Workspace:
     def write_config(
         self, *, max_actions_per_run: int = 25, link_heal: Mapping[str, Any] | None = None,
     ) -> None:
+        roster = write_reserve_accounts_file(self.root, POOL_ACCOUNTS, block=None)
         self.config_path.write_text(yaml.safe_dump({
             'server': {'port': SERVER_PORT},
             'taskmaster': {'project_root': str(self.root / 'dark-factory')},
             'reconciliation': {'data_dir': str(self.data_dir)},
+            'usage_cap': {'accounts_file': str(roster)},
             'link_heal': {
                 'max_actions_per_run': max_actions_per_run,
                 'backlog_multiplier': 5,
@@ -200,6 +204,13 @@ class Workspace:
             ledger.close()
 
 
+@pytest.fixture(autouse=True)
+def pool_tokens(monkeypatch):
+    """The test roster's fake tokens: an adjudicating command opens the production pool over it."""
+    for name, token in fake_tokens(POOL_ACCOUNTS).items():
+        monkeypatch.setenv(name, token)
+
+
 @pytest.fixture
 def workspace(tmp_path) -> Workspace:
     made = Workspace(tmp_path)
@@ -259,7 +270,7 @@ def env_for(
         census_for=lambda _config: contextlib.nullcontext(census or harness.mem0),
         ledger_dir_for=lambda _config: workspace.ledger_dir,
         home_root_for=lambda _config: str(workspace.home_root),
-        adjudicator_for=lambda _config, _ledger: adjudicate,
+        adjudicator_for=lambda _config, _ledger, _gate: adjudicate,
     )
 
 
@@ -854,12 +865,13 @@ def ledgered_adjudicator(answer: Verdict):
         cost_usd=0.1,
     )
 
-    def adjudicator_for(config, ledger):
+    def adjudicator_for(config, ledger, gate):
         return configured_adjudicator(
             config.link_heal,
             brief_text='Judge each pair.',
             invoke=partial(invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served)),
             ledger=ledger,
+            usage_gate=gate,
         )
 
     return adjudicator_for
@@ -946,7 +958,7 @@ class TestPlanFromAdjudicator:
         fake = always(Verdict.EXTENDS)
         ledgers = []
 
-        def adjudicator_for(_config, ledger):
+        def adjudicator_for(_config, ledger, _gate):
             ledgers.append(ledger)
             return fake
 
@@ -982,6 +994,7 @@ class TestPlanFromAdjudicator:
         assert len(rows) == 2
         assert {row['run_id'] for row in rows} == {invocation_id}
         assert {row['role'] for row in rows} == {LedgerRole.LINK_ADJUDICATOR.value}
+        assert {row['account_name'] for row in rows} == set(POOL_ACCOUNTS)
         assert workspace.runs()[0].invocation_run_id == invocation_id
 
     @pytest.mark.asyncio
@@ -1035,6 +1048,28 @@ class TestPlanFromAdjudicator:
 
         assert code == 2
         assert DEFAULT_SERVER_URL in capsys.readouterr().err
+        assert fake.calls == []
+        assert workspace.runs() == []
+
+    @pytest.mark.asyncio
+    async def test_no_pool_account_is_refused_before_any_run(
+        self, harness, workspace, capsys, monkeypatch,
+    ):
+        """The adjudicator never falls back to the host login (task 10768)."""
+        seed_unrated_sightings(harness, 1)
+        fake = always(Verdict.EXTENDS)
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name)
+
+        code = await run_cli(
+            env_for(harness, workspace, adjudicator=fake), workspace,
+            'plan', '--from-adjudicator', '--project', DF,
+        )
+
+        err = capsys.readouterr().err
+        assert code == 2
+        assert 'link-heal plan refused' in err
+        assert 'max-t' in err
         assert fake.calls == []
         assert workspace.runs() == []
 
