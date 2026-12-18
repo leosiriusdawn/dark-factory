@@ -748,7 +748,9 @@ MIMO_AUTH_TOKEN_ENV = 'MIMO_API_KEY'
 # (see CANDIDATE_ENDPOINT_PRICES below) as the price-table key — the two MUST
 # stay in lockstep or resolve_cost_usd falls back to 'unpriced_proxy'.
 MINIMAX_MODEL = 'MiniMax-M3.1-Flash'
-GLM_MODEL = 'glm-5.3'
+GLM_MODEL = 'glm-5.4'
+# There is no GLM-5.4 Flash, so the Flash line stays on 5.3 (and
+# 'glm-5.3-flash-endpoint' is a running campaign arm).
 GLM_FLASH_MODEL = 'glm-5.3-flash'
 DEEPSEEK_MODEL = 'deepseek-flash'
 KIMI_MODEL = 'kimi-latest'
@@ -813,7 +815,7 @@ def _claude_endpoint_config(
 
 def _glm_endpoint_config() -> EvalConfig:
     return _claude_endpoint_config(
-        'glm-5.3-endpoint', GLM_MODEL,
+        'glm-5.4-endpoint', GLM_MODEL,
         base_url=GLM_BASE_URL, auth_token_env=GLM_AUTH_TOKEN_ENV,
     )
 
@@ -828,7 +830,7 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
     """Incumbents (native cloud Opus/Sonnet) + the non-incumbent endpoint bundles.
 
     Each non-incumbent bundle is a (harness, model) candidate — Claude Code
-    driving MiniMax M3.1 Flash / GLM-5.3 / GLM-5.3-Flash / DeepSeek V4.1 Flash / Kimi /
+    driving MiniMax M3.1 Flash / GLM-5.4 / GLM-5.3-Flash / DeepSeek V4.1 Flash / Kimi /
     MiMo V2.6 Pro / MiMo V2.6 Flash via their official Anthropic-format
     endpoint (PRD C5). ADDITIVE to
     :func:`ofat_candidates`:
@@ -902,14 +904,16 @@ CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
     # MiniMax's native list rate from the 2026-11-01 frontier check (task
     # 8086), no long-context surcharge.
     MINIMAX_MODEL: CandidateEndpointPrice(0.15, 0.60, CostBasis.METERED),
-    # GLM cache rates from https://docs.z.ai/guides/overview/pricing, retrieved
-    # 2026-11-15: cached input $0.26 / $0.03 per 1M, cache storage limited-time
-    # free. No cache-write price is listed, so writes bill at the input rate.
+    # GLM-5.4 rates from https://docs.z.ai/guides/overview/pricing, retrieved
+    # 2026-12-17: cached input $0.26 per 1M, cache storage limited-time free.
+    # No cache-write price is listed, so writes bill at the input rate.
     GLM_MODEL: CandidateEndpointPrice(
         1.40, 4.40, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.26, cache_write_per_1m=1.40,
     ),
     # LIST price. The 50% promo (0.075/0.25) expired 2026-09-09 24:00 UTC+8;
-    # aggregator pages still quote it.
+    # aggregator pages still quote it. Cache rates from
+    # https://docs.z.ai/guides/overview/pricing, retrieved 2026-11-15: cached
+    # input $0.03 per 1M; no cache-write price, so writes bill at input.
     GLM_FLASH_MODEL: CandidateEndpointPrice(
         0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
     ),
@@ -1009,8 +1013,8 @@ def codex_pi_candidates() -> list[EvalConfig]:
 
 
 def zcode_candidates() -> list[EvalConfig]:
-    """GLM-5.3 on ZCode, its official harness; glm-5.3-endpoint is its mandatory paired control."""
-    return [replace(_glm_endpoint_config(), name='glm-5.3-zcode', backend='zcode')]
+    """GLM-5.4 on ZCode, its official harness; glm-5.4-endpoint is its mandatory paired control."""
+    return [replace(_glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')]
 
 
 def mimo_code_candidates() -> list[EvalConfig]:
