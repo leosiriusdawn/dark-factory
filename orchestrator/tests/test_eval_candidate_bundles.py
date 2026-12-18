@@ -677,3 +677,100 @@ class TestEndpointBundlesReachTheVendorDirectly:
         for spawn in runner.calls:
             assert spawn.env['ANTHROPIC_BASE_URL'] == bundle.env_overrides['ANTHROPIC_BASE_URL']
         assert result.bridge_settings is None
+
+
+# The vendor architect arms as LITERALS (task 14534), each its implementer
+# sibling's (backend, model, effort) at role architect. Not read from the
+# ``*_MODEL`` constants, for the INV-10 reason the slate pin above gives.
+_VENDOR_ARCHITECT_ARMS = {
+    'architect-codex-gpt6.3-astra': ('codex-gpt6.3-astra', 'codex', 'gpt-6.3-astra', 'xhigh'),
+    'architect-glm-5.4-endpoint': ('glm-5.4-endpoint', 'claude', 'glm-5.4', 'high'),
+    'architect-glm-5.4-zcode': ('glm-5.4-zcode', 'zcode', 'glm-5.4', 'high'),
+    'architect-gemini-4-neon-high-antigravity': (
+        'gemini-4-neon-high-antigravity', 'gemini', 'gemini-4-neon', 'high',
+    ),
+}
+
+
+class TestVendorArchitectArms:
+    """The non-Claude architect arms ruled at gate 5393 (task 14534)."""
+
+    @pytest.fixture(autouse=True)
+    def _glm_key(self, monkeypatch):
+        from orchestrator.evals import configs
+
+        monkeypatch.setenv(configs.GLM_AUTH_TOKEN_ENV, 'zai-test-key')
+
+    @staticmethod
+    def _arm(name):
+        from orchestrator.evals.configs import get_config_by_name
+
+        cfg = get_config_by_name(name)
+        assert cfg is not None, f'{name!r} does not resolve'
+        return cfg
+
+    @pytest.mark.parametrize(('name', 'expected'), list(_VENDOR_ARCHITECT_ARMS.items()))
+    def test_each_arm_resolves_to_an_architect_with_its_literal_fields(self, name, expected):
+        _, backend, model, effort = expected
+
+        cfg = self._arm(name)
+
+        assert cfg.name == name
+        assert cfg.role == 'architect'
+        assert (cfg.backend, cfg.model, cfg.effort) == (backend, model, effort)
+
+    @pytest.mark.parametrize('name', ['architect-glm-5.4-endpoint', 'architect-glm-5.4-zcode'])
+    def test_the_glm_arms_carry_the_zai_endpoint_and_the_key_read_at_call_time(self, name):
+        cfg = self._arm(name)
+
+        assert cfg.env_overrides['ANTHROPIC_BASE_URL'] == 'https://api.z.ai/api/anthropic'
+        assert cfg.env_overrides['ANTHROPIC_AUTH_TOKEN'] == 'zai-test-key'
+
+    @pytest.mark.parametrize(('name', 'expected'), list(_VENDOR_ARCHITECT_ARMS.items()))
+    def test_each_arm_runs_its_implementer_siblings_model_backend_and_effort(self, name, expected):
+        sibling_name = expected[0]
+
+        arm = self._arm(name)
+        sibling = self._arm(sibling_name)
+
+        assert sibling.role == 'implementer'
+        assert (arm.backend, arm.model, arm.effort) == (sibling.backend, sibling.model, sibling.effort)
+
+    @pytest.mark.parametrize('name', list(_VENDOR_ARCHITECT_ARMS))
+    def test_both_architect_shapes_admit_each_arm(self, name):
+        from orchestrator.shadow_open_policy import shape_admits
+        from orchestrator.shadow_types import ShadowShape
+
+        role = self._arm(name).role
+
+        assert shape_admits(ShadowShape.ARCHITECT, role)
+        assert shape_admits(ShadowShape.ARCHITECT_CONSEQUENCE, role)
+
+    @pytest.mark.parametrize(
+        ('name', 'basis'),
+        [
+            ('architect-codex-gpt6.3-astra', 'metered'),
+            ('architect-glm-5.4-endpoint', 'subscription'),
+            ('architect-glm-5.4-zcode', 'subscription'),
+            ('architect-gemini-4-neon-high-antigravity', 'subscription'),
+        ],
+    )
+    def test_each_arms_cost_basis_is_its_models(self, name, basis):
+        from orchestrator.shadow_open_policy import cost_basis_of
+
+        assert cost_basis_of(self._arm(name)) == basis
+
+    def test_no_arm_joins_the_default_matrix(self):
+        from orchestrator.evals.configs import ARCHITECT_EVAL_CONFIGS, ofat_candidates
+
+        default_names = {c.name for c in ARCHITECT_EVAL_CONFIGS} | {c.name for c in ofat_candidates()}
+
+        assert default_names.isdisjoint(_VENDOR_ARCHITECT_ARMS)
+
+    def test_no_registered_architect_runs_on_mimo(self):
+        """MiMo architects were not ruled at gate 5393."""
+        from orchestrator.evals.configs import registered_configs
+
+        assert not [
+            c.name for c in registered_configs() if c.role == 'architect' and c.backend == 'mimo'
+        ]
