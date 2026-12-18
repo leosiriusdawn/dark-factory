@@ -3,18 +3,22 @@
 Locks the runtime behaviour of the extracted usage-gate test helpers
 (``make_gate`` / ``make_mock_cost_store`` / ``set_scope_cap`` /
 ``scripted_invoke`` / ``cap_result`` / ``cap_banner`` / ``ok_result`` /
-``SCOPE``) so the
+``park_records`` / ``SCOPE``) so the
 dedup refactor across the scope + cap-retry suites cannot silently drift
 their construction semantics. Runtime-behaviour assertions only.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 from _usage_gate_test_helpers import (
+    GATE_LOGGER,
+    PARK_EVENT,
     SCOPE,
     cap_banner,
     cap_result,
@@ -22,6 +26,7 @@ from _usage_gate_test_helpers import (
     make_mock_cost_store,
     observed_reset,
     ok_result,
+    park_records,
     scripted_invoke,
     set_scope_cap,
 )
@@ -146,3 +151,40 @@ def test_observed_reset_fails_for_a_decision_that_observed_no_dated_cap():
     for decision in (served, undated):
         with pytest.raises(AssertionError):
             observed_reset(decision)
+
+
+# ── park_records: the kit's one reader of the gate's park heartbeats ────────
+
+
+def _log_heartbeat(logger_name: str, event: str, **fields: object) -> None:
+    logging.getLogger(logger_name).warning(json.dumps({'event': event, **fields}))
+
+
+def test_park_records_decodes_the_gate_s_structured_park_event(caplog):
+    caplog.set_level(logging.DEBUG, logger=GATE_LOGGER)
+    logging.getLogger(GATE_LOGGER).info('All accounts capped -- a plain-string log')
+    _log_heartbeat(GATE_LOGGER, PARK_EVENT, elapsed_s=0.0)
+
+    [(rec, payload)] = park_records(caplog)
+
+    assert rec.name == GATE_LOGGER and rec.levelno == logging.WARNING
+    assert payload == {'event': PARK_EVENT, 'elapsed_s': 0.0}
+
+
+def test_park_records_matches_the_decoded_event_not_a_message_substring(caplog):
+    caplog.set_level(logging.DEBUG, logger=GATE_LOGGER)
+    # Names the event in its text, but is not a record OF that event.
+    logging.getLogger(GATE_LOGGER).warning(f'{PARK_EVENT} mentioned in prose')
+    _log_heartbeat(GATE_LOGGER, 'scoped_park', note=PARK_EVENT)
+
+    assert park_records(caplog) == []
+    assert [payload['event'] for _, payload in park_records(caplog, 'scoped_park')] == [
+        'scoped_park',
+    ]
+
+
+def test_park_records_ignores_another_logger_s_record_of_the_same_shape(caplog):
+    caplog.set_level(logging.DEBUG)
+    _log_heartbeat('shared.cli_invoke', PARK_EVENT)
+
+    assert park_records(caplog) == []

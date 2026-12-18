@@ -11,14 +11,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 from datetime import timedelta
 
 import pydantic
 import pytest
 from _usage_gate_seam import reset_ahead
-from _usage_gate_test_helpers import cap_banner, cap_result, make_gate, ok_result, scripted_invoke
+from _usage_gate_test_helpers import (
+    cap_banner,
+    cap_result,
+    make_gate,
+    ok_result,
+    park_records,
+    scripted_invoke,
+)
 
 from shared.account_state import AccountPhase
 from shared.cli_invoke import invoke_with_cap_retry
@@ -78,7 +84,7 @@ async def test_a_long_running_probe_holder_does_not_starve_a_second_caller_after
     try:
         drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
         drive_to(gate, 'max-c', AccountPhase.PROBING)
-        await _eventually(lambda: gate.capped_account_names == ('max-a',))
+        assert gate.capped_account_names == ('max-a',), gate.capped_account_names
 
         watcher = asyncio.create_task(
             invoke_with_cap_retry(
@@ -204,18 +210,6 @@ async def test_a_cap_verdict_inside_the_hold_is_never_overridden_by_it():
         await gate.shutdown()
 
 
-def _park_payloads(caplog) -> list[dict]:
-    payloads = []
-    for record in caplog.records:
-        try:
-            payload = json.loads(record.getMessage())
-        except ValueError:
-            continue
-        if isinstance(payload, dict) and payload.get('event') == 'all_capped_park':
-            payloads.append(payload)
-    return payloads
-
-
 async def test_a_park_behind_a_held_claim_names_the_account_awaiting_its_verdict(caplog):
     caplog.set_level(logging.WARNING, logger='shared.usage_gate')
     gate = make_gate(['max-a'], probe_slot_hold_secs=60)
@@ -224,9 +218,9 @@ async def test_a_park_behind_a_held_claim_names_the_account_awaiting_its_verdict
         drive_to(gate, 'max-a', AccountPhase.PROBING)
         async with gate.invoke_slot():
             parked = asyncio.create_task(gate.before_invoke())
-            await _eventually(lambda: _park_payloads(caplog))
+            await _eventually(lambda: park_records(caplog))
 
-        payload = _park_payloads(caplog)[0]
+        _, payload = park_records(caplog)[0]
         assert payload['probe_in_flight_accounts'] == ['max-a'], payload
         assert payload['capped_accounts'] == [], payload
     finally:

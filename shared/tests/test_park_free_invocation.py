@@ -29,7 +29,14 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from _usage_gate_test_helpers import SCOPE, cap_banner, cap_result, make_gate, observed_reset
+from _usage_gate_test_helpers import (
+    SCOPE,
+    cap_banner,
+    cap_result,
+    make_gate,
+    observed_reset,
+    park_records,
+)
 
 from shared.account_state import PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
@@ -237,14 +244,8 @@ async def _until_parked(caplog, park: asyncio.Task) -> None:
     any timed wait, so the poll only has to yield to it, never sleep real time.
     """
 
-    def _parked() -> bool:
-        return any(
-            rec.name == 'shared.usage_gate' and 'all_capped_park' in rec.getMessage()
-            for rec in caplog.records
-        )
-
     async def _poll() -> None:
-        while not park.done() and not _parked():
+        while not park.done() and not park_records(caplog):
             await asyncio.sleep(0)
 
     await asyncio.wait_for(_poll(), _BOUND_SECS)
@@ -254,13 +255,13 @@ async def _until_parked(caplog, park: asyncio.Task) -> None:
 async def test_a_bounded_park_still_serves_an_account_that_reopens_in_time(gates, caplog):
     """b is capped a minute out. Once the bounded caller has parked, the test
     stands in for the clock reaching b's reset with ``reopen_expired_caps``, so
-    the caller is served by a reopen it did not cause, inside its allowance."""
+    the caller is served by a reopen it did not cause. A park that ignored the
+    reopen would raise PoolFrozen at its allowance instead of returning b."""
     gate = await gates(('a', 'b'), _cap())
     b_cap = observe_alone(gate, 'b', cap_result(cap_banner(timedelta(minutes=1))))
     assert gate.is_paused, 'fixture must start frozen, or nothing parks'
     allowance = 2.0
 
-    started = time.monotonic()
     park = asyncio.create_task(gate.before_invoke(max_wait_secs=allowance))
     try:
         await _until_parked(caplog, park)
@@ -270,10 +271,8 @@ async def test_a_bounded_park_still_serves_an_account_that_reopens_in_time(gates
         park.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await park
-    elapsed = time.monotonic() - started
 
     assert lease is not None and lease.name == 'b', lease
-    assert elapsed < allowance, f'served after {elapsed:.3f}s, not within the {allowance}s bound'
 
 
 class _RecordingInvoke:

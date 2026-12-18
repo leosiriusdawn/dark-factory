@@ -16,6 +16,8 @@ historical ``wait_for_reset=True`` default -- see that file.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
@@ -165,3 +167,33 @@ def observed_reset(decision: Decision) -> datetime:
 def ok_result(output: str = 'complete') -> AgentResult:
     """A successful AgentResult (mirrors make_result in test_cap_retry.py)."""
     return AgentResult(success=True, output=output, cost_usd=0.5)
+
+
+# The logger the gate's park heartbeats are emitted on, and the fully-capped
+# park's event name (``shared/usage_gate.py::UsageGate._park_heartbeat``).
+GATE_LOGGER = 'shared.usage_gate'
+PARK_EVENT = 'all_capped_park'
+
+
+def park_records(
+    caplog, event: str = PARK_EVENT,
+) -> list[tuple[logging.LogRecord, dict]]:
+    """Every structured *event* record the gate logged, with its decoded payload.
+
+    A park heartbeat is a JSON object naming its ``event``; this reads it as
+    one, so a record matches on the decoded ``event`` field, never on a
+    substring of the message.  Records from other loggers, and the gate's
+    plain-string logs, are skipped.  Pass ``event='scoped_park'`` for the
+    scoped park's heartbeat.
+    """
+    found = []
+    for rec in caplog.records:
+        if rec.name != GATE_LOGGER:
+            continue
+        try:
+            payload = json.loads(rec.getMessage())
+        except (ValueError, TypeError):
+            continue  # the gate's co-occurring plain-string logs
+        if isinstance(payload, dict) and payload.get('event') == event:
+            found.append((rec, payload))
+    return found
