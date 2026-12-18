@@ -304,9 +304,18 @@ async def test_a_terminal_producer_is_reported_never_written(main_repo: Path) ->
 
 @pytest.mark.asyncio
 async def test_only_the_new_entries_are_polarity_screened(main_repo: Path) -> None:
+    """An existing check that now lints vacuous is kept: only what the write adds is screened.
+
+    FIRST's symbol lands on main after the stamp, as a partly landed producer
+    does, so screening the whole target would refuse FIRST as
+    vacuous_present and drop a check the producer already carries.
+    """
     vacuous = ('vacuous_cap', VACUOUS_PATTERN)
     async with hermetic_task_stack(main_repo) as stack:
         task_id = await stamped_producer(stack, main_repo, 'foo', [FIRST])
+        seed = main_repo / 'seed.txt'
+        seed.write_text(f'{seed.read_text(encoding="utf-8")}{FIRST[1]}\n', encoding='utf-8')
+        commit_all(main_repo, 'the producer lands first_cap')
         _append(main_repo, 'foo', task_id, [FIRST, vacuous, SECOND])
 
         entry = _sole_entry(await _resync(stack, main_repo))
@@ -315,6 +324,7 @@ async def test_only_the_new_entries_are_polarity_screened(main_repo: Path) -> No
         assert [(r['name'], r['code']) for r in entry['refused']] == [('vacuous_cap', 'vacuous_present')]
         metadata = await task_metadata(stack, main_repo, task_id)
         assert check_names(metadata) == ['first_cap', 'second_cap']
+        assert metadata['delivered_checks'][0] == _grep_entry(FIRST)
 
 
 @pytest.mark.asyncio
