@@ -43,7 +43,13 @@ from orchestrator.task_runtime import _derive_phase
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.git_ops import GitOps
-    from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, MergeRoute, QueuedBranch
+    from orchestrator.merge_lane.types import (
+        IntakeHold,
+        MergeOutcome,
+        MergeRequest,
+        MergeRoute,
+        QueuedBranch,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +328,7 @@ async def submit_verified_green_merge_request(
     marker_key: str,
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
     update_task: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    hold: IntakeHold | None = None,
 ) -> MergeRequest:
     """Submit *branch* at *tip_sha* to the merge queue and stamp a dedup marker.
 
@@ -336,6 +343,10 @@ async def submit_verified_green_merge_request(
     sweep, so a scheduler write failure must never abort the remediation.  It
     is written as a single key so merge-mode writes preserve siblings — and so
     the two callers' markers never clobber each other.
+
+    *hold*, when given, is the file hold the lane takes at the enqueue for a
+    task no workflow holds (task 10214, ``merge_hold_intake.py``); the
+    architect-desync exit passes none, since its workflow holds the files.
 
     Returns the submitted ``MergeRequest`` (callers read ``.request_id``).
     """
@@ -358,7 +369,7 @@ async def submit_verified_green_merge_request(
         route=route,
     )
     req.result.add_done_callback(done_callback)
-    await enqueue_merge_request(merge_queue, req, event_store)
+    await enqueue_merge_request(merge_queue, req, event_store, hold=hold)
 
     try:
         await update_task(

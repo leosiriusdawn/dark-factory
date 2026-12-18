@@ -6367,9 +6367,14 @@ class Harness:
         # Durable merge/verify FAILURE → born-at-L2 stranded_merge_failed; the
         # callback is a strict no-op for success / transient outcomes, so the
         # branch + lane are preserved by omission.
+        # A blocked task no workflow holds: the lane takes its free files at
+        # the enqueue, and the one recovered-merge owner ends that hold when
+        # the request resolves (task 10214).
+        branch = QueuedBranch.parse(tid, self.config.git.branch_prefix)
+        hold = await self.prepare_merge_hold(tid, branch)
         req = await submit_verified_green_merge_request(
             task_id=tid,
-            branch=QueuedBranch.parse(tid, self.config.git.branch_prefix),
+            branch=branch,
             worktree=match.worktree,
             tip_sha=match.tip_sha,
             config=self.config,
@@ -6380,6 +6385,7 @@ class Harness:
             marker_key='stranded_merge_request',
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,
+            hold=hold,
         )
 
         # Record the action (PRD §2.1): file a stranded_blocked escalation and
