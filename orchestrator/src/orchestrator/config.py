@@ -52,6 +52,7 @@ from shared.task_claimant import (
     claimant_liveness_violation,
 )
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
+from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, tier_table
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
@@ -87,7 +88,6 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
-from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_budget import derive_registry_lane_timing
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
@@ -129,7 +129,8 @@ WarmLaneWrapperScript = Literal[
 
 # --- Priority-tier constants (value/h scheduler) ---
 #
-# The canonical 5-tier order is orchestrator/task_priority.py::PRIORITY_TIERS.
+# The tier vocabulary, PRIORITY_RANK and DEFAULT_TIER are
+# shared/src/shared/task_priorities.py::PriorityTier's.
 # Lower rank = higher priority.  An unset (None) priority silently coerces
 # to DEFAULT_TIER — that is a normal,
 # expected state (e.g. subtasks in this repo's tasks.json routinely carry no
@@ -137,19 +138,20 @@ WarmLaneWrapperScript = Literal[
 # stale tier string) also coerces to DEFAULT_TIER so it never crashes the
 # scheduler, but that path is logged loudly instead, since it means some
 # upstream caller passed something the config layer doesn't understand.
-PRIORITY_RANK: dict[str, int] = {tier: i for i, tier in enumerate(PRIORITY_TIERS)}
-DEFAULT_TIER: str = 'medium'
 
 # Scoring base per tier, with uniform TIER_WIDTH between adjacent tiers so
 # age / CPM bonuses can never bump a task across a tier boundary (Fix 1).
 TIER_WIDTH: int = 1000
-TIER_BASE: dict[str, int] = {
-    'critical': 16000,
-    'high': 8000,
-    'medium': 4000,
-    'low': 2000,
-    'polish': 1000,
-}
+TIER_BASE: Mapping[str, int] = tier_table(
+    'TIER_BASE',
+    {
+        'critical': 16000,
+        'high': 8000,
+        'medium': 4000,
+        'low': 2000,
+        'polish': 1000,
+    },
+)
 
 # Defaults of ScoringConfig's sub-budgets (plans/scheduler-dispatch-scoring-and-
 # lock-layer-prd.md C2).  Each bonus term is bounded by its own budget, and the

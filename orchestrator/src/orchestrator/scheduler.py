@@ -77,6 +77,7 @@ from shared.task_claimant import has_live_claimant, is_stranded_blocked
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_priorities import PRIORITY_TIERS
 from shared.task_read import (
     TaskAbsent,
     TaskFound,
@@ -114,7 +115,6 @@ from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
     DEFAULT_TIER,
     PRIORITY_RANK,
-    PRIORITY_TIERS,
     TIER_BASE,
     TIER_WIDTH,
     OrchestratorConfig,

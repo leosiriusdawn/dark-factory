@@ -43,7 +43,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from orchestrator.config import PRIORITY_RANK, PRIORITY_TIERS, coerce_tier
+from shared.task_priorities import PRIORITY_TIERS
+
+from orchestrator.config import PRIORITY_RANK, coerce_tier
 
 #: Width of the pin rank band.  Pin ranks occupy ``[-_PIN_RANK_SPAN, -1]``,
 #: strictly below the best tier rank (0).

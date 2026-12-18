@@ -16,12 +16,12 @@ from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
+from shared.task_priorities import PRIORITY_TIERS
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
     DEFAULT_TIER,
     PRIORITY_RANK,
-    PRIORITY_TIERS,
     RELOADABLE_FIELDS,
     TIER_BASE,
     BackendsConfig,
