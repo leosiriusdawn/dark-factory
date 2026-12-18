@@ -13,9 +13,10 @@ import aiosqlite
 import pytest
 from shared import usage_gate as usage_gate_module
 from shared.config_models import UsageCapConfig
-from shared.testing_cost_store import SignallingCostStore
+from shared.cost_store import CostStore
 from shared.testing_reserve import RESERVE_ACCOUNT, fake_tokens, write_reserve_accounts_file
 
+from fused_memory.maintenance import adjudicator_pool
 from fused_memory.maintenance.adjudicator_pool import (
     NoPoolAccount,
     load_checkout_env,
@@ -23,7 +24,7 @@ from fused_memory.maintenance.adjudicator_pool import (
 )
 from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 
-_TOKEN_ENV = 'TEST_TOKEN_MAX_T'
+(_TOKEN_ENV,) = fake_tokens(('max-t',))
 
 
 def _set_tokens(monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]) -> None:
@@ -64,6 +65,39 @@ class TestThePool:
         assert 'never use the host login' in message
 
     @pytest.mark.asyncio
+    async def test_the_refusal_names_the_env_file_it_looked_in_and_that_it_is_missing(
+        self, tmp_path, monkeypatch,
+    ):
+        """A run from a linked worktree's venv looks for a .env the worktree does not carry."""
+        roster = write_reserve_accounts_file(tmp_path, ('max-t',), block=None)
+        monkeypatch.delenv(_TOKEN_ENV, raising=False)
+        missing = tmp_path / 'worktree' / '.env'
+        monkeypatch.setattr(adjudicator_pool, 'CHECKOUT_ENV_FILE', missing)
+
+        with pytest.raises(NoPoolAccount) as refused:
+            async with maintenance_pool(UsageCapConfig(accounts_file=str(roster))):
+                pytest.fail('a pool with no resolved account was entered')
+
+        message = str(refused.value)
+        assert f'{missing}, which does not exist' in message
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_names_the_env_file_it_loaded(self, tmp_path, monkeypatch):
+        roster = write_reserve_accounts_file(tmp_path, ('max-t',), block=None)
+        monkeypatch.delenv(_TOKEN_ENV, raising=False)
+        present = tmp_path / '.env'
+        present.write_text('UNRELATED=1\n')
+        monkeypatch.setattr(adjudicator_pool, 'CHECKOUT_ENV_FILE', present)
+
+        with pytest.raises(NoPoolAccount) as refused:
+            async with maintenance_pool(UsageCapConfig(accounts_file=str(roster))):
+                pytest.fail('a pool with no resolved account was entered')
+
+        message = str(refused.value)
+        assert str(present) in message
+        assert 'does not exist' not in message
+
+    @pytest.mark.asyncio
     async def test_no_usage_cap_is_refused(self):
         with pytest.raises(NoPoolAccount):
             async with maintenance_pool(None):
@@ -89,12 +123,12 @@ class TestRecording:
         _set_tokens(monkeypatch, names)
         db_path = tmp_path / 'curator_events.db'
 
-        async with SignallingCostStore(db_path) as store:
+        async with CostStore(db_path) as store:
             ledger = InvocationLedger(store, LedgerRole.LINK_ADJUDICATOR, 'pool-run', 'proj')
             async with maintenance_pool(UsageCapConfig(accounts_file=str(roster)), ledger) as gate:
+                # The body awaits nothing: the row is still owed when the context exits,
+                # so only the pool's own teardown can deliver it.
                 assert gate.run_id == 'pool-run'
-                # Gate shutdown cancels a pending fire-and-forget write, so wait for it first.
-                await store.written('reserve_config')
 
         async with (
             aiosqlite.connect(db_path) as db,
@@ -102,6 +136,26 @@ class TestRecording:
         ):
             events = list(await cursor.fetchall())
         assert ('reserve_config', 'pool-run') in events
+
+
+class TestTeardown:
+    @pytest.mark.asyncio
+    async def test_a_failing_shutdown_does_not_mask_the_bodys_exception(
+        self, tmp_path, monkeypatch,
+    ):
+        roster = write_reserve_accounts_file(tmp_path, ('max-t',), block=None)
+        _set_tokens(monkeypatch, ('max-t',))
+
+        with pytest.raises(ValueError, match='the body failed'):
+            async with maintenance_pool(UsageCapConfig(accounts_file=str(roster))) as gate:
+                shut_down = gate.shutdown
+
+                async def failing_shutdown() -> None:
+                    await shut_down()
+                    raise RuntimeError('the teardown failed')
+
+                monkeypatch.setattr(gate, 'shutdown', failing_shutdown)
+                raise ValueError('the body failed')
 
 
 class TestLoadCheckoutEnv:

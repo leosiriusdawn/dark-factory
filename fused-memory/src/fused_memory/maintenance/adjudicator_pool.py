@@ -11,6 +11,7 @@ is refused rather than worked around.
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
     from shared.config_models import UsageCapConfig
 
     from fused_memory.models.invocation_ledger import InvocationLedger
+
+logger = logging.getLogger(__name__)
 
 CHECKOUT_ENV_FILE = source_checkout() / '.env'
 
@@ -43,8 +46,10 @@ async def maintenance_pool(
 
     Raises :class:`NoPoolAccount` on entry when there is no enabled roster or no
     account of it resolves a token. With *ledger*, the gate's account events are
-    recorded in the run's own store under its run id. Precedent for the owning
-    context: ``orchestrator/src/orchestrator/evals/eval_gate.py::owned_usage_gate``.
+    recorded in the run's own store under its run id: on exit every event already
+    fired is written before the gate shuts down, so open the pool inside the
+    store's context. Precedent for the owning context:
+    ``orchestrator/src/orchestrator/evals/eval_gate.py::owned_usage_gate``.
     """
     if usage_cap is None or not usage_cap.enabled:
         raise NoPoolAccount(f'no enabled usage_cap names an account pool: {_RULE}')
@@ -56,7 +61,21 @@ async def maintenance_pool(
             attach_recording_store(gate, ledger.cost_store, ledger.run_id)
         yield gate
     finally:
+        await _close_best_effort(gate)
+
+
+async def _close_best_effort(gate: UsageGate) -> None:
+    """Write the gate's owed account events, then shut it down; a failure is logged, never
+    raised, so it cannot mask the body's exception or a :class:`NoPoolAccount`.
+
+    ``UsageGate.shutdown`` cancels a pending event write, and ``flush_events``
+    cancels nothing, hence the order.
+    """
+    try:
+        await gate.flush_events()
         await gate.shutdown()
+    except Exception:
+        logger.warning('maintenance pool: gate teardown failed, continuing', exc_info=True)
 
 
 def _empty_pool_message(usage_cap: UsageCapConfig) -> str:
@@ -64,9 +83,14 @@ def _empty_pool_message(usage_cap: UsageCapConfig) -> str:
     accounts = ', '.join(
         f'{account.name} (${account.oauth_token_env})' for account in usage_cap.accounts
     ) or 'none'
+    env_file = CHECKOUT_ENV_FILE
+    source = (
+        f'{env_file} is loaded for them' if env_file.is_file()
+        else f'they are loaded from {env_file}, which does not exist'
+    )
     return (
         f'no account of the pool in {roster} resolved a token; configured: {accounts}. '
-        f'Set the token variables (the checkout .env holds them): {_RULE}'
+        f'Set the token variables ({source}): {_RULE}'
     )
 
 
