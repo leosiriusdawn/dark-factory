@@ -550,6 +550,67 @@ class TestConcurrentStormEvaluations:
         assert rig.coordinator.storm_state() == StormState(paused=False, cause=None, detail=None)
         assert len(rig.escalator.trips) == 1
 
+    @staticmethod
+    async def _cancel_a_held_resume(rig: CoordinatorRig, monkeypatch, *, cancels: int) -> None:
+        """Hold resume's store write in its thread, cancel the resume *cancels* times, run an evaluation, release.
+
+        An evaluation the storm lock does not hold back finishes while the write
+        is held; it is given a bounded wait to do so before the release.
+        """
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        lift = rig.store.resume_shadow_storm
+
+        def held_lift(project_id: str, at) -> bool:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5.0)
+            return lift(project_id, at)
+
+        monkeypatch.setattr(rig.store, 'resume_shadow_storm', held_lift)
+
+        resuming = asyncio.create_task(_resume(rig))
+        try:
+            await wait_responsive(entered.wait(), label='the resume write is held in its thread')
+            for _ in range(cancels):
+                resuming.cancel()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            evaluation = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
+            await asyncio.wait({evaluation}, timeout=0.5)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await resuming
+        await evaluation
+
+    @staticmethod
+    def _assert_the_lift_landed_and_agrees(rig: CoordinatorRig) -> None:
+        assert rig.coordinator.storm_state() == StormState.of(rig.store.get_shadow_storm(PROJECT_ID))
+        assert rig.store.get_shadow_storm(PROJECT_ID).paused is False
+        assert len(rig.events_of(EventType.shadow_storm_resumed)) == 1
+        assert len(rig.escalator.trips) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_resume_holds_the_storm_lock_until_its_write_lands(
+        self, tmp_path, costs, monkeypatch,
+    ):
+        rig = await _tripped_streak(tmp_path, costs)
+
+        await self._cancel_a_held_resume(rig, monkeypatch, cancels=1)
+
+        self._assert_the_lift_landed_and_agrees(rig)
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancel_does_not_abandon_the_wait_for_the_landing(
+        self, tmp_path, costs, monkeypatch,
+    ):
+        rig = await _tripped_streak(tmp_path, costs)
+
+        await self._cancel_a_held_resume(rig, monkeypatch, cancels=2)
+
+        self._assert_the_lift_landed_and_agrees(rig)
+
     @pytest.mark.asyncio
     async def test_a_hung_storm_escalation_does_not_hold_the_operators_resume(
         self, tmp_path, costs,
