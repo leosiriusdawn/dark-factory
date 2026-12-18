@@ -19,6 +19,7 @@ from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
+from _agent_cli_guard import BACKEND_BINARIES
 from _agy_signin_fixture import provision_agy_signin
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
@@ -55,8 +56,6 @@ PLAIN_STDOUT = 'plain-text-output'
 MIMO_SESSION_LIST = json.dumps([{'id': 'ses-1'}])
 TIMEOUT_SECS = 30.0
 NON_CLAUDE_BACKENDS = ('codex', 'gemini', 'pi', 'zcode', 'mimo')
-# Backend 'gemini' drives Google's Antigravity CLI, `agy`.
-CLI_BINARY = {'gemini': 'agy'}
 SINGLE_SPAWN_BACKENDS = ('codex', 'pi', 'zcode')
 AGY_SHUTDOWN_GRACE = 60
 ENV_OVERRIDE_BACKENDS = ('pi', 'zcode', 'mimo')
@@ -126,7 +125,7 @@ def fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _binary(backend: str) -> str:
-    return CLI_BINARY.get(backend, backend)
+    return BACKEND_BINARIES[backend]
 
 
 @pytest.fixture

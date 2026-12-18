@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from _agy_signin_fixture import provision_agy_signin
 
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import load_config
@@ -37,7 +38,6 @@ from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
 
 ARM = 'gemini-4-neon-high-antigravity'
 NEON = 'gemini-4-neon'
-TOKEN_RELPATH = ('.gemini', 'antigravity-cli', 'antigravity-oauth-token')
 _OPENED_AT = datetime(2026, 12, 18, 12, tzinfo=UTC)
 
 
@@ -109,22 +109,29 @@ class TestItsCredentialGate:
         assert candidate_has_credentials(_arm()) is False
 
     def test_a_provisioned_signin_file_is_credentials(self, tmp_path, monkeypatch):
-        token = tmp_path.joinpath(*TOKEN_RELPATH)
-        token.parent.mkdir(parents=True)
-        token.write_text('{"token": {}}')
-        monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path))
+        provision_agy_signin(monkeypatch, tmp_path)
         assert candidate_has_credentials(_arm()) is True
 
-    def test_every_other_candidate_keeps_its_env_verdict(self, tmp_path, monkeypatch):
-        monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path))
-        for candidate in registered_configs():
-            if candidate.backend == 'gemini':
-                continue
-            blank_key = any(
-                key in candidate.env_overrides and not candidate.env_overrides[key].strip()
-                for key in ('ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY')
-            )
-            assert candidate_has_credentials(candidate) is (not blank_key), candidate.name
+    def test_the_signin_leaves_every_other_candidates_verdict_alone(self, tmp_path, monkeypatch):
+        others = [c for c in registered_configs() if c.backend != 'gemini']
+        assert others
+
+        monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path / 'unprovisioned'))
+        without = {c.name: candidate_has_credentials(c) for c in others}
+        provision_agy_signin(monkeypatch, tmp_path / 'provisioned')
+        with_signin = {c.name: candidate_has_credentials(c) for c in others}
+
+        assert with_signin == without
+
+    @pytest.mark.parametrize('provisioned', [False, True])
+    def test_the_claude_control_has_credentials_either_way(self, tmp_path, monkeypatch, provisioned):
+        if provisioned:
+            provision_agy_signin(monkeypatch, tmp_path)
+        else:
+            monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path))
+        control = get_config_by_name('implementer-opus-xhigh-control')
+        assert control is not None
+        assert candidate_has_credentials(control) is True
 
 
 def _subscription_request(candidate: EvalConfig) -> CellRequest:

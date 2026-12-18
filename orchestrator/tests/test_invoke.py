@@ -1730,22 +1730,23 @@ class TestSandboxExtrasForwarding:
         ('backend', 'subinvoker'),
         [
             ('codex', '_invoke_codex'),
-            ('gemini', '_invoke_agy'),
             ('pi', '_invoke_pi'),
         ],
     )
     async def test_invoke_agent_forwards_sandbox_extras_to_nonclaude_subinvoker(
         self, tmp_path, backend, subinvoker,
     ):
-        """invoke_agent(backend=codex|gemini|pi) forwards sandbox_extras to the
+        """invoke_agent(backend=codex|pi) forwards sandbox_extras to the
         matching _invoke_<backend> sub-invoker.
 
         The claude path is covered by
         test_invoke_agent_forwards_sandbox_extras_to_claude_subinvoker; this
         parametrized guard exercises the identical sandbox_extras →
-        wrap_command(writable_extras=...) forwarding threaded through the other
-        three sub-invokers (task 2905 step-4), so a future edit that drops the
-        kwarg from codex/gemini/pi is caught here too.
+        wrap_command(writable_extras=...) forwarding threaded through the codex
+        and pi sub-invokers (task 2905 step-4), so a future edit that drops the
+        kwarg from either is caught here too. Backend gemini (agy) is pinned
+        through the public invoke_agent seam instead, by
+        test_invoke_agy.py::TestTheRunSpawn::test_under_landlock_the_run_home_is_writable.
         """
         with patch(
             f'orchestrator.agents.invoke.{subinvoker}',
