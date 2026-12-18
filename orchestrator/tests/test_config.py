@@ -4009,7 +4009,7 @@ class TestOrchestratorConfigPrices:
     """
 
     _SEED_KEYS = {
-        'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'o4-mini',
+        'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'o4-mini',
         'gemini-3.1-pro-preview', 'gemini-3-flash',
     }
 
@@ -4023,8 +4023,8 @@ class TestOrchestratorConfigPrices:
         assert config.prices['gpt-6-astra'].output_per_1m == 50.00
         assert config.prices['gpt-6.2-sol'].input_per_1m == 2.00
         assert config.prices['gpt-6.2-sol'].output_per_1m == 10.00
-        assert config.prices['gpt-6.1-terra'].input_per_1m == 1.00
-        assert config.prices['gpt-6.1-terra'].output_per_1m == 5.00
+        assert config.prices['gpt-6.3-astra'].input_per_1m == 8.00
+        assert config.prices['gpt-6.3-astra'].output_per_1m == 40.00
         assert config.prices['o4-mini'].input_per_1m == 1.10
         assert config.prices['o4-mini'].output_per_1m == 4.40
         assert config.prices['gemini-3.1-pro-preview'].input_per_1m == 1.25
@@ -4043,10 +4043,11 @@ class TestOrchestratorConfigPrices:
         assert OrchestratorConfig().prices['gpt-6-astra'].cached_input_per_1m == 1.00
 
     @pytest.mark.usefixtures("code_default_config")
-    def test_sol_and_terra_seed_their_published_cached_input_rates(self):
+    def test_sol_and_astra_seed_their_published_cache_rates(self):
         prices = OrchestratorConfig().prices
         assert prices['gpt-6.2-sol'].cached_input_per_1m == 0.10
-        assert prices['gpt-6.1-terra'].cached_input_per_1m == 0.05
+        assert prices['gpt-6.3-astra'].cached_input_per_1m == 0.40
+        assert prices['gpt-6.3-astra'].cache_write_per_1m == 10.00
 
     def test_default_price_table_matches_defaults_yaml(self):
         """config.py's `_DEFAULT_PRICES` constant and defaults.yaml's

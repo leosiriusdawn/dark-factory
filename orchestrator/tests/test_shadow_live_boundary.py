@@ -81,7 +81,6 @@ from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import SandboxConfig
 from orchestrator.evals.configs import (
     DEEPSEEK_AUTH_TOKEN_ENV,
-    KIMI_AUTH_TOKEN_ENV,
     MIMO_AUTH_TOKEN_ENV,
     MIMO_BASE_URL_ENV,
     MINIMAX_AUTH_TOKEN_ENV,
@@ -112,7 +111,6 @@ WHOLE_PLAN_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.WHOLE_PLAN]
 ENDPOINT_CANDIDATES = {
     'minimax-m3.1-flash-endpoint': MINIMAX_AUTH_TOKEN_ENV,
     'deepseek-v4.1-flash-endpoint': DEEPSEEK_AUTH_TOKEN_ENV,
-    'kimi-endpoint': KIMI_AUTH_TOKEN_ENV,
 }
 PROVIDER_429 = AgentResult(
     success=False,
