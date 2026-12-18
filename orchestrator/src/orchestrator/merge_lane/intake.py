@@ -31,7 +31,9 @@ from orchestrator.merge_lane.tip_relation import (
 )
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
+    IntakeHold,
     MergeDispatchResult,
+    MergeHold,
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
@@ -77,6 +79,7 @@ def _emit_merge_queued(
     queue_depth: int | None = None,
     position: int | None = None,
     priority: TaskPriority = UNKNOWN_PRIORITY,
+    hold: MergeHold | None = None,
 ) -> None:
     """Emit a merge_queued event.  No-op when *event_store* is None.
 
@@ -118,6 +121,8 @@ def _emit_merge_queued(
         data['position'] = position
     if req.route is not None:
         data['source'] = str(req.route)
+    if hold is not None:
+        data.update(hold.as_payload())
     event_store.emit(
         EventType.merge_queued,
         task_id=req.task_id,
@@ -134,8 +139,19 @@ async def enqueue_merge_request(
     retention: TerminalOutcomeRetention | None = None,
     registry: InFlightMergeRegistry | None = None,
     task_priority: TaskPriorityLookup | None = None,
-) -> None:
-    """Enqueue a MergeRequest and emit a merge_queued event.
+    hold: IntakeHold | None = None,
+) -> MergeHold | None:
+    """Enqueue a MergeRequest and emit a merge_queued event; the hold's receipt.
+
+    *hold* (task 10214), when given, takes the request's file hold once,
+    synchronously, just before the put: its keys are on ``req.held_lock_keys``
+    when ``merge_lane/queue_store.py::JournaledMergeQueue`` journals the
+    request at the put, and the lane's unbounded queue never suspends the put,
+    so nothing interleaves between the take and the journal record. A take
+    that raises is logged and taken as nothing: the request is never refused
+    for its hold. A put that raises gives the hold back (``hold.abandon``)
+    before the error propagates. The receipt's keys go on merge_queued as
+    ``held_for_merge`` and ``held_by_others``.
 
     *req*'s ``route``, when set, tags the merge_queued event's
     ``data['source']`` with the door it entered by (e.g.
@@ -228,11 +244,60 @@ async def enqueue_merge_request(
                 )
 
     req.result.add_done_callback(_on_finalized)
-    await queue.put(req)
+    receipt = await _put_holding(queue, req, hold)
     _emit_merge_queued(
         event_store, req, queue_depth=queue.qsize(),
         priority=read_task_priority(task_priority, req.task_id),
+        hold=receipt,
     )
+    return receipt
+
+
+async def _put_holding(
+    queue: asyncio.Queue, req: MergeRequest, hold: IntakeHold | None,
+) -> MergeHold | None:
+    """Take *hold* for *req*, record its keys on *req*, then put *req*; the receipt.
+
+    A put that raises gives the hold back before the error propagates.
+    """
+    receipt = _take_hold(hold, req)
+    if receipt is not None:
+        req.held_lock_keys = receipt.held
+    try:
+        await queue.put(req)
+    except BaseException:
+        _abandon_hold(hold, req)
+        raise
+    return receipt
+
+
+def _take_hold(hold: IntakeHold | None, req: MergeRequest) -> MergeHold | None:
+    """*hold*'s receipt for *req*; None when there is no hold or the take raised."""
+    if hold is None:
+        return None
+    try:
+        return hold.take(req)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: the file hold for request_id=%s task_id=%s '
+            'could not be taken; the merge proceeds without it',
+            req.request_id, req.task_id, exc_info=True,
+        )
+        return None
+
+
+def _abandon_hold(hold: IntakeHold | None, req: MergeRequest) -> None:
+    """Give back what *hold* took for *req*, whose put failed; an error is only logged."""
+    if hold is None:
+        return
+    try:
+        hold.abandon(req)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: the file hold for request_id=%s task_id=%s '
+            'could not be given back after its put failed',
+            req.request_id, req.task_id, exc_info=True,
+        )
 
 
 async def _assign_lane(req: MergeRequest) -> None:
@@ -277,8 +342,9 @@ async def _enqueue_holding_slot(
     registry: InFlightMergeRegistry | None,
     retention: TerminalOutcomeRetention | None,
     task_priority: TaskPriorityLookup | None = None,
-) -> None:
-    """Enqueue *req* through :func:`enqueue_merge_request`, guarding its slot.
+    hold: IntakeHold | None = None,
+) -> MergeHold | None:
+    """Enqueue *req* through :func:`enqueue_merge_request`, guarding its slot; the hold's receipt.
 
     Slot-leak guard: if the enqueue raises (e.g. queue closed, cancellation)
     before the worker can ever resolve req.result, the done_callback will
@@ -288,9 +354,9 @@ async def _enqueue_holding_slot(
     branch = req.branch.bare_id
     holds_slot = registry is not None and registry.primary_entry(branch, req.result) is not None
     try:
-        await enqueue_merge_request(
+        return await enqueue_merge_request(
             queue, req, event_store, retention=retention, registry=registry,
-            task_priority=task_priority,
+            task_priority=task_priority, hold=hold,
         )
     except BaseException:
         if holds_slot and registry is not None:
@@ -586,6 +652,7 @@ async def coalesce_or_enqueue_merge_request(
     retention: TerminalOutcomeRetention | None = None,
     live_snapshot: Callable[[], dict] | None = None,
     classifier_git_ops: GitOps | None = None,
+    hold: IntakeHold | None = None,
 ) -> MergeDispatchResult:
     """De-dup gate for the merge_request MCP chokepoint.
 
@@ -678,8 +745,12 @@ async def coalesce_or_enqueue_merge_request(
     disk-scan branch has no in-process entry to classify a tip against.  That
     branch is reconciled instead by the ownership-gated staleness check
     described under *live_snapshot* above.
+
+    *hold* (keyword-only, default None; task 10214) is taken only when the
+    request is dispatched, by :func:`enqueue_merge_request`; a coalesced or
+    rejected request takes none. Its receipt is the result's ``merge_hold``.
     """
-    submission = _Submission(queue, req, event_store, registry, retention, live_snapshot)
+    submission = _Submission(queue, req, event_store, registry, retention, live_snapshot, hold)
     decided = await _registry_fast_path(submission, git_ops, classifier_git_ops)
     if decided is None and git_ops is not None:
         decided = await _disk_scan_path(submission, git_ops, liveness_secs)
@@ -698,6 +769,8 @@ class _Submission:
     registry: InFlightMergeRegistry
     retention: TerminalOutcomeRetention | None
     live_snapshot: Callable[[], dict] | None
+    hold: IntakeHold | None = None
+    """Taken only when the submission is dispatched (:func:`_dispatch`)."""
 
     @property
     def branch(self) -> str:
@@ -1109,12 +1182,13 @@ async def _acquire_and_enqueue(submission: _Submission) -> MergeDispatchResult:
 
 async def _dispatch(submission: _Submission) -> MergeDispatchResult:
     """Enqueue the submission, which already holds its branch's slot."""
-    await _enqueue_holding_slot(
+    receipt = await _enqueue_holding_slot(
         submission.queue, submission.req, submission.event_store,
-        submission.registry, submission.retention,
+        submission.registry, submission.retention, hold=submission.hold,
     )
     return MergeDispatchResult(
         dispatched=True,
         in_flight=False,
         branch=submission.branch,
+        merge_hold=receipt,
     )
