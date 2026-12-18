@@ -816,12 +816,10 @@ async def await_index_catalog_settled(
         await asyncio.sleep(interval)
 
 
-# --- β: the PURE provisioning planner (task 3707) --------------------------
+# --- Which graphs may be provisioned at all (task 10125, FalkorDB#3348) -----
 #
-# Everything below is zero-I/O by construction: it turns a set of MISSING specs
-# into the statements that would create them.  Issuing those statements is
-# GraphitiBackend.ensure_indices' job, and the split is what lets the "never the
-# upstream composite" guarantee be a unit test.
+# Not part of the planner below: this decides whether a graph may be provisioned
+# at all, before any spec is compared or any statement planned.
 
 
 class StopwordGraphNameError(ValueError):
@@ -843,6 +841,14 @@ def reject_stopword_graph_name(group_id: str) -> None:
     """Raise :class:`StopwordGraphNameError` if *group_id* is a stopword, case-insensitively as RediSearch matches."""
     if group_id.lower() in STOPWORDS:
         raise StopwordGraphNameError(group_id)
+
+
+# --- β: the PURE provisioning planner (task 3707) --------------------------
+#
+# Everything below is zero-I/O by construction: it turns a set of MISSING specs
+# into the statements that would create them.  Issuing those statements is
+# GraphitiBackend.ensure_indices' job, and the split is what lets the "never the
+# upstream composite" guarantee be a unit test.
 
 
 @dataclass(frozen=True)
