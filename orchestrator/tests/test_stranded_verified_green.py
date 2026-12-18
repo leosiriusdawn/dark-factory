@@ -22,6 +22,18 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from _landing_evidence_helpers import stub_landing_commit_check
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
+from _park_test_helpers import make_task
+from _startup_harness import (
+    RejoinScene,
+    drain_background_tasks,
+    escalation_queue,
+    event_data,
+    held_by_task,
+    lock_keys,
+    recover_requests,
+    rejoin_scene,
+    take_queued_request,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
@@ -34,7 +46,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
-from orchestrator.merge_lane.types import MergeRoute
+from orchestrator.merge_lane.types import MergeBlockCategory, MergeOutcome, MergeRoute
 from orchestrator.recovery_emission import RecoverySweepTally
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.stranded_verified_green import (
@@ -1892,3 +1904,98 @@ class TestBlockedArmConsumesTheSharedPinPredicate:
         await _reconcile_stranded(harness, tid, 'blocked')
 
         assert _done_provenance(harness, tid) is not None
+
+
+# ---------------------------------------------------------------------------
+# Task 10214: the reaper's submission takes the task's free files until its
+# merge resolves, through the intake step 1c0a builds.
+# ---------------------------------------------------------------------------
+
+_HELD_TID = '40'
+
+
+async def _reaper_scene(tmp_path: Path, *, intake: bool = True) -> RejoinScene:
+    """A real Scheduler holding blocked task 40, whose branch changes a.py; step 1c0a run when *intake*."""
+    scene = await rejoin_scene(tmp_path, [make_task(_HELD_TID, 'medium', [], status='blocked')])
+    if intake:
+        await recover_requests(scene.harness)
+    scene.scheduler.finish_startup()
+    return scene
+
+
+async def _reap(scene: RejoinScene) -> None:
+    """Drive the reaper's verified-green submit of task 40's branch, which changes a.py."""
+    h = scene.harness
+    worktree = (await h.git_ops.create_worktree(_HELD_TID)).path
+    (worktree / 'a.py').write_text('# 40\n')
+    await h.git_ops.commit(worktree, 'Change a.py')
+    tip = await h.git_ops.resolve_branch_sha(f'task/{_HELD_TID}')
+    assert tip is not None
+    match = VerifiedGreenMatch(lane=_LANE, branch=f'task/{_HELD_TID}', tip_sha=tip, worktree=worktree)
+    with patch('orchestrator.harness.detect_verified_green', AsyncMock(return_value=match)):
+        assert await _submit_stranded(h, _HELD_TID, {}) is True
+    await drain_background_tasks(h)
+
+
+def _a_key(scene: RejoinScene) -> tuple[str, ...]:
+    return lock_keys(scene.harness, ['a.py'], _HELD_TID)
+
+
+@pytest.mark.asyncio
+class TestTheReapersSubmissionTakesTheHold:
+    async def test_one_submission_takes_the_free_files_once(self, tmp_path: Path) -> None:
+        scene = await _reaper_scene(tmp_path)
+
+        await _reap(scene)
+
+        keys = _a_key(scene)
+        [acquired] = event_data(scene.store, 'lock_acquired', _HELD_TID)
+        assert acquired['reason'] == 'submitted_merge'
+        [queued] = event_data(scene.store, 'merge_queued', _HELD_TID)
+        assert queued['source'] == 'stranded-reaper'
+        assert queued['held_for_merge'] == list(keys)
+        assert scene.scheduler.get_state_snapshot().held_by_task[_HELD_TID] == keys
+
+    async def test_a_landing_ends_the_hold(self, tmp_path: Path) -> None:
+        scene = await _reaper_scene(tmp_path)
+        await _reap(scene)
+        assert held_by_task(scene.scheduler)[_HELD_TID] == _a_key(scene)
+
+        take_queued_request(scene.harness).result.set_result(
+            MergeOutcome(status='done', merge_sha='0' * 40),
+        )
+        await drain_background_tasks(scene.harness)
+        await drain_background_tasks(scene.harness)
+
+        assert _HELD_TID not in held_by_task(scene.scheduler)
+
+    async def test_a_durable_failure_ends_the_hold_and_files_only_the_reapers_l2(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _reaper_scene(tmp_path)
+        await _reap(scene)
+        assert held_by_task(scene.scheduler)[_HELD_TID] == _a_key(scene)
+
+        take_queued_request(scene.harness).result.set_result(MergeOutcome(
+            status='blocked', reason='merge screen refused the branch',
+            block_category=MergeBlockCategory.MERGE_SCREEN,
+        ))
+        await drain_background_tasks(scene.harness)
+        await drain_background_tasks(scene.harness)
+
+        assert _HELD_TID not in held_by_task(scene.scheduler)
+        pending = escalation_queue(scene.harness).get_by_task(_HELD_TID, status='pending')
+        assert [(e.level, e.category) for e in pending] == [(2, 'stranded_merge_failed')]
+        assert scene.session.row(_HELD_TID)['status'] == 'blocked'
+
+    async def test_before_step_1c0a_the_reaper_submits_and_takes_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _reaper_scene(tmp_path, intake=False)
+
+        await _reap(scene)
+
+        [queued] = event_data(scene.store, 'merge_queued', _HELD_TID)
+        assert queued['source'] == 'stranded-reaper'
+        assert event_data(scene.store, 'lock_acquired', _HELD_TID) == []
+        assert _HELD_TID not in held_by_task(scene.scheduler)

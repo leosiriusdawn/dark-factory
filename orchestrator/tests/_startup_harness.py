@@ -215,6 +215,20 @@ def held_by_task_on_disk(h: Harness) -> Mapping[str, tuple[str, ...]]:
     return SchedulerStateSnapshot.from_json(json.loads(path.read_text())).held_by_task
 
 
+def escalation_queue(h: Harness) -> EscalationQueue:
+    """*h*'s escalation queue, which its escalation server's start built."""
+    assert h._escalation_queue is not None
+    return h._escalation_queue
+
+
+def take_queued_request(h: Harness) -> SimpleNamespace:
+    """Take the next request off *h*'s merge queue, whose loop is not running; the request.
+
+    Typed loosely: naming ``MergeRequest`` would make this file lane-importing.
+    """
+    return h._merge_queue.get_nowait()
+
+
 async def dispatch_all(scheduler: Scheduler) -> list[str]:
     """Dispatch from *scheduler* until it offers nothing (at most three); the task ids."""
     dispatched: list[str] = []
