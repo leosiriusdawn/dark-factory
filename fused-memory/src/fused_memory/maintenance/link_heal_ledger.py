@@ -12,7 +12,10 @@ is kept per model and prompt version, so the gate on writes asks for exactly the
 adjudicator it would write with. A run row records whether the run was a dry run
 and the project scope it covered. Each sweep run records the creation window it
 examined for each project it covered; a project's next sweep starts where its
-unbroken run of complete windows ends, a dry run's windows left out. Nothing here is ever pruned.
+unbroken run of complete windows ends, a dry run's windows left out. A
+sweep heal that ended withheld, stale or failed is revisited until the project's
+next complete sweep without ``--dry-run`` has re-read its link
+(:meth:`LinkHealLedger.sweep_revisits`). Nothing here is ever pruned.
 
 :class:`RunLock` keeps runs one at a time: an exclusive ``flock`` plus a JSON
 record of its holder. The kernel drops a crashed holder's ``flock``, which is
@@ -856,16 +859,32 @@ class LinkHealLedger:
 
     def sweep_revisits(self, projects: Collection[str]) -> list[ActionRow]:
         """The heals sweep runs staged in *projects* that ended withheld, stale or
-        failed (:data:`REVISIT_STATES`), oldest first: the links a sweep re-reads
-        whatever its window admits."""
+        failed (:data:`REVISIT_STATES`) and that no complete sweep without
+        ``--dry-run`` has re-read since, oldest first: the links a sweep re-reads
+        whatever its window admits.
+
+        Each such outcome is revisited until one complete sweep without
+        ``--dry-run`` of its project has re-read it: a heal is kept while the run
+        that left it in that state is no older than the project's latest such sweep
+        (every one is kept before there is any). A dry run or an incomplete run
+        settles nothing. Runs are ordered by their ledger id, never by clock. The
+        set is read before a sweep's plan run exists, so outcomes that run makes
+        itself carry a later id and are revisited by the next sweep.
+        """
         wanted = tuple(projects)
         if not wanted:
             return []
         return self._action_rows(
             f'SELECT {_ACTION_COLUMNS} FROM actions '
             'JOIN runs AS staged_by ON staged_by.run_id = actions.run_id '
+            'JOIN runs AS executed_by ON executed_by.run_id = actions.executed_run_id '
             f"WHERE staged_by.source = ? AND state IN ({', '.join('?' for _ in REVISIT_STATES)}) "
             f"AND {_HEALS_ONLY} AND project_id IN ({', '.join('?' for _ in wanted)}) "
+            'AND executed_by.id >= COALESCE(('
+            'SELECT MAX(swept.id) FROM sweep_windows AS w '
+            'JOIN runs AS swept ON swept.run_id = w.run_id '
+            'WHERE w.project_id = actions.project_id AND w.complete = 1 '
+            'AND swept.dry_run = 0), 0) '
             'ORDER BY actions.id',
             (RunSource.SWEEP.value, *_REVISIT_VALUES, *wanted),
         )
