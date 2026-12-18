@@ -10890,20 +10890,27 @@ class SpeculativeMergeWorker:
         await self._drain_detached_tasks()
 
     async def _drain_detached_tasks(self) -> None:
-        """Cancel the heartbeat, reprobe and background tasks within DETACHED_TASK_DRAIN_SECS, logging any wedge.
+        """Cancel the heartbeat, reprobe, background and drift-check tasks within DETACHED_TASK_DRAIN_SECS, logging any wedge.
 
         Every task is cancelled before any is awaited: a cancelled deferred
         main-health probe hands its turn on as it unwinds
         (main_probe_turns.py::MainProbeTurns), so a one-at-a-time drain would
-        start the next queued probe before reaching it (task 5139).
+        start the next queued probe before reaching it (task 5139). The drift
+        check's drain runs alongside, on the same budget: a cancelled leg
+        removes its throwaway tree and releases its slot while unwinding, and
+        stays owed.
         """
-        # A running drift leg is cancelled so its lane removes its throwaway
-        # tree and releases its slot while unwinding; the leg stays owed.
-        await self._drift.stop()
+        budget = self.DETACHED_TASK_DRAIN_SECS
         # The unpack snapshots the set, which a done-callback mutates.
         own = [*filter(None, (self._heartbeat_task, self._reprobe_task)), *self._background_tasks]
-        rounds = await cancel_all_within_rounds(own, timeout_secs=self.DETACHED_TASK_DRAIN_SECS)
-        self._log_unended_detached_tasks(rounds)
+        drift_rounds, own_rounds = await asyncio.gather(
+            self._drift.stop(timeout_secs=budget),
+            cancel_all_within_rounds(own, timeout_secs=budget),
+        )
+        self._log_unended_detached_tasks(CancelRounds(
+            recancelled=drift_rounds.recancelled | own_rounds.recancelled,
+            still_running=drift_rounds.still_running | own_rounds.still_running,
+        ))
 
     def _log_unended_detached_tasks(self, rounds: CancelRounds) -> None:
         """Name the detached tasks that outlived the first shutdown cancel, and those that outlived both."""

@@ -1298,7 +1298,7 @@ class TestDriftCheckResumesAfterARestart:
 
         assert before.resume(scene.config) is not None
         await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
-        await before.stop()
+        await before.stop(timeout_secs=_WAIT_SECS)
 
         assert DriftStateStore(state_path).load() == _owed_sample()
         assert scene.slot('local') == 'free'
@@ -1327,7 +1327,7 @@ class TestDriftCheckResumesAfterARestart:
         assert before.resume(scene.config) is not None
         await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='laptop leg entered')
         await _until(lambda: scene.store.load() != _owed_sample(remote=None))
-        await before.stop()
+        await before.stop(timeout_secs=_WAIT_SECS)
         assert local_before.entered_count == 1
         persisted = DriftStateStore(state_path).load().sample
         assert persisted is not None and persisted.pending_legs == (DriftLeg.REMOTE,)
@@ -1552,7 +1552,7 @@ class TestARemoteLegMovesOffAnUnclaimableHost:
 
         assert await scene.land(before, _laptop_verdict()) is not None
         await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='desktop leg entered')
-        await before.stop()
+        await before.stop(timeout_secs=_WAIT_SECS)
 
         persisted = DriftStateStore(state_path).load().sample
         assert persisted is not None and persisted.remote_moved_to == 'desktop'
