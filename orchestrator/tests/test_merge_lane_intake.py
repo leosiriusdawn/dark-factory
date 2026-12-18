@@ -23,7 +23,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -856,21 +856,14 @@ async def test_a_raising_provider_does_not_fail_the_enqueue(
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('value', [object(), True, -1], ids=['non-int', 'bool', 'negative'])
-async def test_a_depth_that_is_not_a_count_is_unknown(
-    config: OrchestratorConfig, stored: EventStore, caplog: pytest.LogCaptureFixture,
-    value: object,
+def test_a_depth_that_is_not_a_count_is_unknown(
+    caplog: pytest.LogCaptureFixture, value: object,
 ) -> None:
-    req = merge_request(config, request_id='mr-odd')
-
     with caplog.at_level(logging.WARNING):
-        await intake.enqueue_merge_request(
-            asyncio.Queue(), req, stored, pipeline_depth=lambda: cast(int, value),
-        )
+        depth = intake.read_pipeline_depth(lambda: value, request_id='mr-odd')
 
-    [queued] = queued_rows(stored)
-    assert 'queue_depth' not in queued
+    assert depth is None
     assert any(
         r.levelno == logging.WARNING and 'mr-odd' in r.getMessage() and repr(value) in r.getMessage()
         for r in caplog.records
