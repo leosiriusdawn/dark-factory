@@ -37,8 +37,6 @@ from orchestrator.zero_progress_requeue import (
 
 pytestmark = pytest.mark.medium
 
-DEFECT = 'explore:20261217T212553:2'
-
 
 @dataclass(frozen=True)
 class _Filer:
@@ -135,7 +133,7 @@ async def _rule(
     return result.structured_content
 
 
-@pytest.mark.defect(DEFECT)
+@pytest.mark.defect('explore:20261217T212553:2')
 def test_the_filed_alarm_targets_its_real_task(queue, filer):
     sentinel = filer.file(queue, '42')
     [rec] = queue.get_by_task(sentinel, status='pending')
@@ -146,7 +144,7 @@ def test_the_filed_alarm_targets_its_real_task(queue, filer):
         assert ruled_task_ids(disposition, rec, [rec]) == ['42']
 
 
-@pytest.mark.defect(DEFECT)
+@pytest.mark.defect('explore:20261217T212553:2')
 @pytest.mark.asyncio
 async def test_a_restart_ruled_on_it_is_applied(queue, filer):
     rec = _filed(queue, filer, '42')
@@ -158,7 +156,7 @@ async def test_a_restart_ruled_on_it_is_applied(queue, filer):
     assert result['resolution_action'] == 'restart', result
 
 
-@pytest.mark.defect(DEFECT)
+@pytest.mark.defect('explore:20261217T212553:2')
 @pytest.mark.asyncio
 async def test_an_abandon_ruled_on_it_reaches_the_real_task(queue, filer):
     rec = _filed(queue, filer, '42')
@@ -176,7 +174,7 @@ async def test_an_abandon_ruled_on_it_reaches_the_real_task(queue, filer):
     assert probed == [('42',)]
 
 
-@pytest.mark.defect(DEFECT)
+@pytest.mark.defect('explore:20261217T212553:2')
 @pytest.mark.asyncio
 async def test_a_restart_on_an_l2_over_two_alarms_is_applied(queue, filer):
     first = _filed(queue, filer, '42')
