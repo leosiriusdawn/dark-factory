@@ -24,21 +24,23 @@ import pytest
 
 from dashboard.data.datum import DatumContractError, DatumInvariant, DatumState, validate_datum
 from dashboard.data.rate_series import (
-    DEFAULT_FIXED_ORIGIN,
     HOLE_PRECEDENCE,
-    MONDAY_1970_EPOCH,
     CumulativeSample,
-    FixedStep,
     HourlyCount,
     RateMark,
     RateSeriesContractError,
     RateSeriesInvariant,
     RatioSpec,
     WeightedInstant,
-    align_floor,
     build_rate_series,
     rate_series_datum,
     validate_rate_series,
+)
+from dashboard.data.rate_window import (
+    DEFAULT_FIXED_ORIGIN,
+    MONDAY_1970_EPOCH,
+    FixedStep,
+    align_floor,
 )
 
 # The PRD §5 C1 item 1 example instant, and an hour-aligned sibling for the

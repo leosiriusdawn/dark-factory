@@ -12,8 +12,10 @@ I/O, and :func:`build_rate_series` always returns a :class:`RateSeries`. Only
 
 Four sections, each depending only on those above it:
 
-1. UTC time grid and window ladder: steps, alignment, ``RATE_WINDOW_SPEC``,
-   which live in :mod:`dashboard.data.rate_window` and are re-exported here.
+1. UTC time grid and window ladder: steps, alignment, ``RATE_WINDOW_SPEC``.
+   Their one home is :mod:`dashboard.data.rate_window`, and new code imports
+   them from there. They are re-exported here only because the PRD names
+   this module as the ladder's home.
 2. Input tracks: every source kind normalised into one per-key track.
 3. Arithmetic over tracks: smooth values, bins, holes, headline, ratios.
 4. Wire, validator and ``Datum`` adapter.
