@@ -127,15 +127,14 @@ from pydantic import ValidationError
 from shared.capability_manifest import (
     CapabilityManifestDoc,
     DeliveredChecksStamp,
-    ManifestDiscoveryUnavailable,
     ManifestTask,
     checks_digest,
     mechanical_check_entries,
     parse_capability_manifest,
-    resolve_ref_commit,
     sidecar_path,
 )
 from shared.delivered_check_polarity import GATE_REF, CheckFinding
+from shared.delivered_check_scope import resolve_commit
 from shared.safe_io import atomic_write_text
 
 from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
@@ -373,15 +372,14 @@ def _resolve_main(project_root: str) -> str | None:
     block falls back to the re-sync's unstamped rules, and the flip and the
     copy go ahead.
     """
-    try:
-        return resolve_ref_commit(project_root, GATE_REF)
-    except ManifestDiscoveryUnavailable as exc:
+    commit = resolve_commit(project_root, GATE_REF)
+    if commit is None:
         logger.info(
             'stamp_capability_manifests: %s does not resolve in %s, so no '
-            'delivered_checks_stamp is written — %s',
-            GATE_REF, project_root, exc,
+            'delivered_checks_stamp is written',
+            GATE_REF, project_root,
         )
-        return None
+    return commit
 
 
 def _batch_report(

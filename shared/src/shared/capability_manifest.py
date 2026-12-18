@@ -119,21 +119,11 @@ def tracked_sidecar_paths(project_root: str | os.PathLike[str], *, timeout: floa
     out, exits non-zero, or lists a path that is not UTF-8.
     """
     root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['ls-files', '-z', '--', f'*{SIDECAR_SUFFIX}'], timeout=timeout, what='the tracked sidecars',
+    )
     try:
-        completed = subprocess.run(
-            ['git', '-C', root, 'ls-files', '-z', '--', f'*{SIDECAR_SUFFIX}'],
-            capture_output=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ManifestDiscoveryUnavailable(f'could not run git ls-files in {root}: {exc}') from exc
-    if completed.returncode != 0:
-        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
-        raise ManifestDiscoveryUnavailable(
-            f'git ls-files failed in {root} (rc={completed.returncode}): {stderr or "no stderr"}'
-        )
-    try:
-        listing = completed.stdout.decode('utf-8')
+        listing = stdout.decode('utf-8')
     except UnicodeDecodeError as exc:
         raise ManifestDiscoveryUnavailable(f'git ls-files in {root} listed a non-UTF-8 path: {exc}') from exc
     return sorted({p for p in listing.split('\0') if p})
@@ -162,7 +152,11 @@ def resolve_ref_commit(project_root: str | os.PathLike[str], ref: str, *, timeou
     """The full commit sha *ref* names in *project_root*'s repository.
 
     Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
-    out, or *ref* names no commit.
+    out, or *ref* names no commit. The raising twin of
+    ``shared/src/shared/delivered_check_scope.py::resolve_commit``, which
+    answers ``None`` for all three: the manifest re-sync's pass must fail
+    naming WHICH, since that message is what the tool's ``errors`` and the
+    sweep's per-root failure line carry to the operator.
     """
     root = os.fspath(project_root)
     stdout = _git_stdout(
