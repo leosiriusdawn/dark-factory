@@ -9,9 +9,18 @@ link_adjudicator.adjudicate_links, whose failure labels are reused.
 from __future__ import annotations
 
 import dataclasses
+import functools
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from _invocation_ledger import invocation_rows
+from _invocation_tokens import agent_result_with_tokens
+from shared.account_reserve import WorkClass, WorkKind
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.cost_store import CostStore
+from shared.testing_reserve import ReserveClock, reserve_gate
 
 from fused_memory.config.schema import OvertakenClaimsConfig
 from fused_memory.maintenance.link_adjudicator import (
@@ -23,6 +32,7 @@ from fused_memory.maintenance.overtaken_claim_adjudicator import (
     BRIEF_PATH,
     VERDICT_OUTPUT_SCHEMA,
     ClaimShard,
+    ClaudeClaimAsker,
     FileMarkerInput,
     TaskLinkInput,
     adjudicate_claims,
@@ -30,6 +40,7 @@ from fused_memory.maintenance.overtaken_claim_adjudicator import (
     prompt_sha256,
 )
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKey, ClaimKind, ClaimVerdict
+from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.utils.referent_resolution import Relation
 
 
@@ -267,3 +278,68 @@ class TestIdentity:
 
         assert [shard.model for shard in ask.shards] == ['sonnet', 'sonnet']
         assert [j.verdict for j in judgments] == [ClaimVerdict.OVERTAKEN] * 2
+
+
+class FakeInvoke:
+    """Stands in for invoke_with_cap_retry: records each call's kwargs, answers *result*."""
+
+    def __init__(self, result: AgentResult) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._result = result
+
+    async def __call__(self, **kwargs: Any) -> AgentResult:
+        self.calls.append(kwargs)
+        return self._result
+
+
+_ONE_HOLDS = {'verdicts': [{'id': 'c1', 'verdict': 'holds', 'sentence': 'It holds.'}]}
+
+
+class TestClaudeClaimAsker:
+    """The judge's calls run on the account-pool gate they are given (task 10768)."""
+
+    @pytest.mark.asyncio
+    async def test_a_given_gate_is_the_one_it_dispatches_on_as_background_work(self, tmp_path):
+        invoke = FakeInvoke(AgentResult(success=True, output='', structured_output=_ONE_HOLDS))
+        gate = reserve_gate(tmp_path, clock=ReserveClock(), account_names=('max-t',), block=None)
+        try:
+            ask = ClaudeClaimAsker(brief_text='Judge each claim.', invoke=invoke, usage_gate=gate)
+            await _judge([_task_input(1)], ask)
+        finally:
+            await gate.shutdown()
+
+        (call,) = invoke.calls
+        assert call['usage_gate'] is gate
+        assert call['work_class'] == WorkClass(
+            kind=WorkKind.BACKGROUND, role='overtaken_claim_adjudicator',
+        )
+
+    @pytest.mark.asyncio
+    async def test_on_a_pool_gate_every_call_and_row_is_the_pool_accounts(self, tmp_path):
+        """Never the host login: each call carries the pool account's token."""
+        invoke_fn = AsyncMock(
+            return_value=agent_result_with_tokens(success=True, structured_output=_ONE_HOLDS),
+        )
+        db_path = tmp_path / 'curator_events.db'
+        gate = reserve_gate(tmp_path, clock=ReserveClock(), account_names=('max-t',), block=None)
+        try:
+            async with CostStore(db_path) as store:
+                adjudicator = configured_claim_adjudicator(
+                    OvertakenClaimsConfig(shard_size=1),
+                    brief_text='Judge each claim.',
+                    ledger=InvocationLedger(
+                        store, LedgerRole.OVERTAKEN_CLAIM_ADJUDICATOR, 'oc-run', 'proj',
+                    ),
+                    usage_gate=gate,
+                    invoke=functools.partial(invoke_with_cap_retry, invoke_fn=invoke_fn),
+                )
+                judgments = await adjudicator([_task_input(1), _task_input(2)])
+        finally:
+            await gate.shutdown()
+
+        assert [j.verdict for j in judgments] == [ClaimVerdict.HOLDS] * 2
+        assert [call.kwargs.get('oauth_token') for call in invoke_fn.await_args_list] == [
+            'fake-token-max-t',
+        ] * 2
+        rows = await invocation_rows(db_path)
+        assert [row['account_name'] for row in rows] == ['max-t'] * 2
