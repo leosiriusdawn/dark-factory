@@ -1732,7 +1732,9 @@ class TestASweepRevisitsHealsThatEndedUnwritten:
         )
         assert not second.view.plan.counts.complete
         assert _report_json(second)['revisited']['count'] == 1
-        assert second.apply_run_id is None or ledger.applied_actions(second.apply_run_id) == []
+        assert second.apply_run_id is not None
+        assert ledger.applied_actions(second.apply_run_id) == []
+        assert PARENT_ID_KEY in harness.mem0.payload(DF, child)
         harness.mem0.read_failures.discard(child)
 
         third = await _sweep(
@@ -1773,6 +1775,29 @@ class TestASweepRevisitsHealsThatEndedUnwritten:
         (healed,) = ledger.applied_actions(third.apply_run_id)
         assert healed.action_id == restaged.action_id
         assert LinkImage.from_metadata(harness.mem0.payload(DF, child)) == healed.planned.post_image
+
+    @pytest.mark.asyncio
+    async def test_a_revisited_child_that_is_no_longer_a_link_is_settled_by_one_sweep(
+        self, harness, ledger, tmp_path,
+    ):
+        """The revisit set is bounded: a child detached since (by hand, or by a write
+        that landed late) reads as no link, records nothing and is not revisited
+        again once a complete sweep has re-read it."""
+        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
+        child = failed.planned.child_id
+        harness.mem0.payload(DF, child).pop(PARENT_ID_KEY)
+
+        second = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + DAY,
+        )
+
+        _window_missed(second)
+        assert _report_json(second)['revisited']['count'] == 1
+        assert second.view.plan.counts.complete
+        assert ledger.run_records(second.plan_run_id) == []
+        assert ledger.run_actions(second.plan_run_id) == []
+        assert ledger.sweep_revisits(PROJECTS) == []
 
 
 async def _a_failed_sweep_heal(harness, ledger, tmp_path):

@@ -94,7 +94,9 @@ class SweepRunView:
     *apply_actions* are the heal rows the apply run itself executed, in any state.
 
     *revisited* are the earlier sweep heals that ended withheld, stale or failed
-    whose link this run re-read whatever its window admitted (task 9602).
+    whose link this run set out to re-read whatever its window admitted (task
+    9602), taken before the run: they include links whose read then failed, that
+    no longer read as a link, or that the adjudication cap left unexamined.
     """
 
     plan: LedgerRun
@@ -236,15 +238,19 @@ _ACTION_KEYS = ('project', 'action', 'state')
 _REVISIT_KEYS = ('project', 'state')
 
 
+def _count_rows(keys: Sequence[str], cells: Counter[tuple[str, ...]]) -> list[dict[str, Any]]:
+    """One row per cell of *cells*, in cell order: *keys* naming its parts, plus its count."""
+    return [
+        {**dict(zip(keys, cell, strict=True)), 'count': cells[cell]} for cell in sorted(cells)
+    ]
+
+
 def _revisited(view: SweepRunView) -> dict[str, Any]:
-    """The heals whose link the run revisited, by project and state."""
+    """The earlier heals whose link the run set out to re-read, by project and state."""
     cells = Counter((row.planned.project_id, row.state.value) for row in view.revisited)
     return {
         'count': len(view.revisited),
-        'rows': [
-            {**dict(zip(_REVISIT_KEYS, cell, strict=True)), 'count': cells[cell]}
-            for cell in sorted(cells)
-        ],
+        'rows': _count_rows(_REVISIT_KEYS, cells),
     }
 
 
@@ -259,10 +265,7 @@ def _actions_taken(view: SweepRunView) -> dict[str, Any] | None:
     counts = view.apply.counts
     return {
         'apply_run_id': view.apply.run_id,
-        'rows': [
-            {**dict(zip(_ACTION_KEYS, cell, strict=True)), 'count': cells[cell]}
-            for cell in sorted(cells)
-        ],
+        'rows': _count_rows(_ACTION_KEYS, cells),
         'left_out_of_scope': dict(counts.left_out_of_scope),
         'left_dry_run_only': dict(counts.left_dry_run_only),
     }
@@ -289,10 +292,7 @@ def _counts(
         'by_verdict': dict(_tally(cells, 2)),
         'by_action': dict(_tally(cells, 3)),
         'by_action_state': dict(_tally(cells, 4)),
-        'cross_tab': [
-            {**dict(zip(_CROSS_TAB_KEYS, cell, strict=True)), 'count': cells[cell]}
-            for cell in sorted(cells)
-        ],
+        'cross_tab': _count_rows(_CROSS_TAB_KEYS, cells),
     }
 
 
@@ -345,7 +345,8 @@ def _revisited_lines(revisited: Mapping[str, Any]) -> list[str]:
         f'{row["project"]} {row["state"]} {row["count"]}' for row in revisited['rows']
     )
     return [
-        f'- revisited: {revisited["count"]} heal(s) whose link this run re-examined: {named}',
+        f'- revisited: {revisited["count"]} earlier heal(s) whose link this run set out '
+        f'to re-read: {named}',
     ]
 
 

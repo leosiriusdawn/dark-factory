@@ -517,7 +517,7 @@ class TestRevisited:
             if line.startswith('- revisited:')
         ]
 
-        assert '4 heal(s)' in line
+        assert '4 earlier heal(s) whose link this run set out to re-read' in line
         assert f'{DF} failed 2' in line
         assert f'{DF} withheld_uncalibrated 1' in line
         assert f'{REIFY} skipped_stale 1' in line

@@ -303,12 +303,13 @@ async def run_sweep(
     )
 
 
-def _revisit_children(revisits: Sequence[ActionRow]) -> dict[str, tuple[str, ...]]:
-    """Project -> the children of *revisits*, each once, oldest heal first."""
-    children: dict[str, dict[str, None]] = {}
+def _revisit_children(revisits: Sequence[ActionRow]) -> dict[str, list[str]]:
+    """Project -> the children of *revisits*, oldest heal first (``read_links``
+    reads each child once)."""
+    children: dict[str, list[str]] = {}
     for row in revisits:
-        children.setdefault(row.planned.project_id, {})[row.planned.child_id] = None
-    return {project_id: tuple(ids) for project_id, ids in children.items()}
+        children.setdefault(row.planned.project_id, []).append(row.planned.child_id)
+    return children
 
 
 def _write_report(view: SweepRunView, json_path: Path, report_path: Path) -> str | None:

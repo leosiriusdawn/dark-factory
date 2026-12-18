@@ -1066,8 +1066,10 @@ async def _write_and_verify(
     lost after the write landed (a client timeout under load, task 9602). A write
     the record shows is applied; when its reply did not say it landed, its detail
     keeps that reply as ``reply_lost``. Any other write failed, with the reply's
-    ``write`` failure when it did not land. The outcome's records are *before*
-    plus the child the verification read.
+    ``write`` failure when it did not land (plus the failed read as
+    ``verify_read`` when the record could not be read either). A write the server
+    lands only after the verification read is ledgered failed: the read cannot see
+    it. The outcome's records are *before* plus the child the verification read.
     """
     reply = await store.write(
         project_id, child_id, change,
@@ -1079,7 +1081,10 @@ async def _write_and_verify(
     try:
         mismatch, verified = await _verify(store, project_id, child_id, after)
     except StoreReadFailed as failure:
-        detail = write_failure or _read_failure('verify', failure)
+        read_failure = _read_failure('verify', failure)
+        detail = read_failure if write_failure is None else {
+            **write_failure, 'verify_read': read_failure,
+        }
         return _Outcome(ActionState.FAILED, detail, wrote=True, records=before)
     records = replace(before, after_child=verified)
     if mismatch is None:
