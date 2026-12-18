@@ -5,7 +5,7 @@ Every expected figure is a literal, never computed from the table under test.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 
 import pytest
 
@@ -14,7 +14,12 @@ from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES
 from orchestrator.evals.credits import (
     CREDIT_TARIFFS,
     CreditCharge,
+    CreditPlan,
+    CreditRate,
+    CreditTariff,
     NoCreditTariff,
+    OffPeak,
+    PeakHours,
     credits_for_usage,
 )
 from orchestrator.shadow_types import CostBasis
@@ -97,3 +102,14 @@ def test_every_subscription_price_row_has_a_credit_tariff_and_no_other() -> None
     }
     assert subscription == set(CREDIT_TARIFFS)
     assert set(CREDIT_TARIFFS) == {'glm-5.3', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash'}
+
+
+def test_the_running_campaigns_tariffs_are_unchanged() -> None:
+    """The tariffs of the subscription arms shadow_eval has run since 2026-12-18 (PRD decision 12: a trial is frozen)."""
+    assert CREDIT_TARIFFS['glm-5.3-flash'] == CreditTariff(
+        CreditPlan.GLM_CODING_PLAN,
+        CreditRate(2.3, 0.56, 8, 10_000),
+        OffPeak(0.5, PeakHours(frozenset(range(5)), time(6, 0), time(10, 0))),
+    )
+    assert CREDIT_TARIFFS['mimo-v2.6-pro'] == CreditTariff(CreditPlan.MIMO_TOKEN_PLAN, CreditRate(300, 2.5, 600, 1), None)
+    assert CREDIT_TARIFFS['mimo-v2.6-flash'] == CreditTariff(CreditPlan.MIMO_TOKEN_PLAN, CreditRate(100, 2, 200, 1), None)

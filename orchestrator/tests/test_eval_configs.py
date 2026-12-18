@@ -11,14 +11,17 @@ import pytest
 from _campaign_gate_helpers import eval_base_config
 from _eval_config_lookup import named_eval_config
 from click.testing import CliRunner
+from shared.vllm_bridge_route import bridge_off_env
 
 from orchestrator.cli import main
 from orchestrator.evals.configs import (
     ARCHITECT_EVAL_CONFIGS,
+    CANDIDATE_ENDPOINT_PRICES,
     EVAL_CONFIGS,
     FINAL_RUN_CONFIGS,
     NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS,
     VLLM_EVAL_CONFIGS,
+    CandidateEndpointPrice,
     EvalConfig,
     claude_endpoint_candidates,
     get_config_by_name,
@@ -26,6 +29,7 @@ from orchestrator.evals.configs import (
 )
 from orchestrator.evals.metrics import EndpointKind, RoleUnderTest
 from orchestrator.evals.runner import build_eval_orch_config
+from orchestrator.shadow_types import CostBasis
 
 VLLM_NAMES: frozenset[str] = frozenset(cfg.name for cfg in VLLM_EVAL_CONFIGS)
 
@@ -562,3 +566,75 @@ class TestNativeImplementerCandidateConfigs:
         assert cfg.models.implementer == model
         assert cfg.effort.implementer == effort
         assert cfg.backends.implementer == 'claude'
+
+
+_ZAI_ANTHROPIC_URL = 'https://api.z.ai/api/anthropic'
+_MIMO_SGP_ANTHROPIC_URL = 'https://token-plan-sgp.xiaomimimo.com/anthropic'
+
+
+def _running_vendor_arm(name: str, model: str, *, base_url: str, token: str) -> EvalConfig:
+    return EvalConfig(
+        name, 'claude', model, 'high',
+        env_overrides={'ANTHROPIC_BASE_URL': base_url, 'ANTHROPIC_AUTH_TOKEN': token, **bridge_off_env()},
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def _running_campaign_arms() -> dict[str, EvalConfig]:
+    return {
+        'implementer-opus-xhigh-control': EvalConfig(
+            'implementer-opus-xhigh-control', 'claude', 'opus', 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+        ),
+        'implementer-fable52-high': EvalConfig(
+            'implementer-fable52-high', 'claude', 'claude-fable-5-2', 'high', role=RoleUnderTest.IMPLEMENTER,
+        ),
+        'glm-5.3-flash-endpoint': _running_vendor_arm(
+            'glm-5.3-flash-endpoint', 'glm-5.3-flash', base_url=_ZAI_ANTHROPIC_URL, token='zai-k',
+        ),
+        'mimo-v2.6-pro-endpoint': _running_vendor_arm(
+            'mimo-v2.6-pro-endpoint', 'mimo-v2.6-pro', base_url=_MIMO_SGP_ANTHROPIC_URL, token='tp-k',
+        ),
+        'mimo-v2.6-flash-endpoint': _running_vendor_arm(
+            'mimo-v2.6-flash-endpoint', 'mimo-v2.6-flash', base_url=_MIMO_SGP_ANTHROPIC_URL, token='tp-k',
+        ),
+    }
+
+
+_RUNNING_CAMPAIGN_ARM_NAMES = [
+    'implementer-opus-xhigh-control',
+    'implementer-fable52-high',
+    'glm-5.3-flash-endpoint',
+    'mimo-v2.6-pro-endpoint',
+    'mimo-v2.6-flash-endpoint',
+]
+
+
+class TestRunningCampaignArmsAreFrozen:
+    """The arms shadow_eval has run in dark-factory and reify since 2026-12-18.
+
+    A trial is frozen on its model (plans/live-shadow-eval-prd.md decision 12),
+    so these resolve exactly as when the campaign started. The expected values
+    are LITERALS, never read from the *_MODEL constants: a pin that reads what
+    it protects guards nothing (INV-10).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _campaign_credentials(self, monkeypatch):
+        monkeypatch.setenv('ZAI_API_KEY', 'zai-k')
+        monkeypatch.setenv('MIMO_API_KEY', 'tp-k')
+        monkeypatch.setenv('MIMO_ANTHROPIC_BASE_URL', _MIMO_SGP_ANTHROPIC_URL)
+
+    @pytest.mark.parametrize('name', _RUNNING_CAMPAIGN_ARM_NAMES)
+    def test_each_running_arm_resolves_exactly_as_when_the_campaign_started(self, name):
+        assert get_config_by_name(name) == _running_campaign_arms()[name]
+
+    def test_the_running_arms_endpoint_price_rows_are_unchanged(self):
+        assert CANDIDATE_ENDPOINT_PRICES['glm-5.3-flash'] == CandidateEndpointPrice(
+            0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
+        )
+        assert CANDIDATE_ENDPOINT_PRICES['mimo-v2.6-pro'] == CandidateEndpointPrice(
+            0.435, 0.87, CostBasis.SUBSCRIPTION,
+        )
+        assert CANDIDATE_ENDPOINT_PRICES['mimo-v2.6-flash'] == CandidateEndpointPrice(
+            0.14, 0.28, CostBasis.SUBSCRIPTION,
+        )
