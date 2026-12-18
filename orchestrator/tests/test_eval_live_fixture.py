@@ -667,6 +667,21 @@ class TestLiveVerifyCommands:
     def test_resolves_the_repo_gate_set(self, project, repo):
         assert live_verify_commands(project) == default_verify_commands(repo)
 
+    @pytest.mark.parametrize('project', ['dark_factory', 'reify', 'know_live'])
+    def test_every_repo_gate_set_builds_a_live_fixture(self, project, tmp_path):
+        # Task 14567: reify's blank typecheck made build_live_fixture raise for
+        # every reify cell. Each repo's set must carry all three gates non-blank.
+        fixture = build_live_fixture(
+            live_task(),
+            base_sha=BASE_SHA,
+            project_root=tmp_path,
+            plan=live_plan(),
+            verify_commands=live_verify_commands(project),
+            shape=ShadowShape.IMPLEMENTER,
+            cell_id='01JCELL',
+        )
+        assert fixture['verify_commands'] == live_verify_commands(project)
+
     def test_returns_a_fresh_copy_the_caller_may_mutate(self):
         first = live_verify_commands('dark_factory')
         first['test'] = 'echo pwned'

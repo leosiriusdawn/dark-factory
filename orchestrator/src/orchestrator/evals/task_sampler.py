@@ -412,7 +412,11 @@ _DEFAULT_VERIFY_COMMANDS: dict[str, dict[str, str]] = {
     'reify': {
         'test': 'cargo test --workspace',
         'lint': 'cargo clippy --workspace',
-        'typecheck': '',
+        # reify's own type_check_command is the no-op "true" (reify task 4063):
+        # clippy in the lint gate already reports every type error `cargo check`
+        # would. Blank is not an option — `live_fixture.build_live_fixture`
+        # refuses a blank gate, so '' failed every reify shadow cell (task 14567).
+        'typecheck': 'true',
     },
     # know-live's own gates, read from its
     # /home/leo/src/know-live/dark-factory-orchestrator.yaml
