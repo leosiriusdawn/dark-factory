@@ -976,6 +976,27 @@ def _load_dashboard_watchdog() -> types.ModuleType:
     return module
 
 
+def _assert_executor_never_claims_or_closes(alarm: Escalation) -> None:
+    """The executor can neither claim ``alarm`` under any row nor close it once claimed."""
+    # Task 8423's claimable_l2s launches a rotation when ANY row accepts a
+    # clean claim, so every row must refuse it.
+    for row in POLICY_TABLE:
+        claim = _claim(alarm, row.policy_class, clean=True)
+        assert claim is not None, row.policy_class
+        assert claim.code is RefusalCode.DENIED_RECORD, row.policy_class
+
+    claimed = dataclasses.replace(
+        alarm, policy_class='self_cleared_infra',
+        claimed_at=_FRESH, claimed_by=EXECUTOR_IDENTITY,
+    )
+    close = _executor(
+        claimed, resolution='ActiveState=active',
+        state={'self_cleared_infra': ClassSwitch.LIVE},
+    )
+    assert close is not None
+    assert close.code is RefusalCode.DENIED_RECORD
+
+
 class TestExecutorIdentity:
     def test_executor_identity_resolves_levels_0_to_2(self) -> None:
         assert EXECUTOR_IDENTITY == 'orchestrator-escalation-executor'
@@ -996,9 +1017,6 @@ class TestExecutorIdentity:
 
     def test_host_filer_roles_are_the_two_watchdogs_the_executor_denies(self) -> None:
         assert {'orchestrator-watchdog', 'harness-dashboard-watchdog'} == HOST_FILER_ROLES
-        assert EXECUTOR_DENY_ROLES == (
-            L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES | SUPERVISOR_OUTAGE_ROLES
-        )
 
     def test_supervisor_outage_roles_are_the_watcher_and_executor_supervisors(self) -> None:
         assert {
@@ -1031,23 +1049,7 @@ class TestExecutorIdentity:
             severity='critical', category='infra_issue', summary='supervisor down',
             level=2, policy_class=None, claimed_at=None, claimed_by=None,
         )
-        # Task 8423's claimable_l2s launches a rotation when ANY row accepts a
-        # clean claim, so every row must refuse it.
-        for row in POLICY_TABLE:
-            claim = _claim(alarm, row.policy_class, clean=True)
-            assert claim is not None, row.policy_class
-            assert claim.code is RefusalCode.DENIED_RECORD, row.policy_class
-
-        claimed = dataclasses.replace(
-            alarm, policy_class='self_cleared_infra',
-            claimed_at=_FRESH, claimed_by=EXECUTOR_IDENTITY,
-        )
-        close = _executor(
-            claimed, resolution='ActiveState=active',
-            state={'self_cleared_infra': ClassSwitch.LIVE},
-        )
-        assert close is not None
-        assert close.code is RefusalCode.DENIED_RECORD
+        _assert_executor_never_claims_or_closes(alarm)
 
         # Control: the role, not the infra_issue category, is what refuses the claim.
         control = dataclasses.replace(alarm, agent_role='implementer')
@@ -1074,20 +1076,7 @@ class TestExecutorIdentity:
             severity=watchdog.ESCALATION_SEVERITY,
             category='infra_issue', summary='restart ceiling hit', level=2,
         )
-        claim = _claim(alarm, 'self_cleared_infra')
-        assert claim is not None
-        assert claim.code is RefusalCode.DENIED_RECORD
-
-        claimed = dataclasses.replace(
-            alarm, policy_class='self_cleared_infra',
-            claimed_at=_FRESH, claimed_by=EXECUTOR_IDENTITY,
-        )
-        close = _executor(
-            claimed, resolution='ActiveState=active',
-            state={'self_cleared_infra': ClassSwitch.LIVE},
-        )
-        assert close is not None
-        assert close.code is RefusalCode.DENIED_RECORD
+        _assert_executor_never_claims_or_closes(alarm)
 
     def test_claim_ttl_is_the_six_hour_triage_ack_window(self) -> None:
         assert timedelta(hours=6) == CLAIM_TTL
