@@ -129,6 +129,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.falkordb import STOPWORDS
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 
 # The PRD normal form: (label, entity_type, field, index_type).
@@ -813,6 +814,33 @@ async def await_index_catalog_settled(
                 'never determined.'
             )
         await asyncio.sleep(interval)
+
+
+# --- Which graphs may be provisioned at all (task 10125, FalkorDB#3348) -----
+#
+# Not part of the planner below: this decides whether a graph may be provisioned
+# at all, before any spec is compared or any statement planned.
+
+
+class StopwordGraphNameError(ValueError):
+    """A graph whose name is a FalkorDB stopword was refused index provisioning."""
+
+    def __init__(self, group_id: str) -> None:
+        self.group_id = group_id
+        super().__init__(
+            f'Graph {group_id!r} is named after a FalkorDB stopword. Graphiti\'s '
+            'node fulltext indices carry FalkorDB\'s stopword list, and a group_id '
+            'IN-list read on such a graph segfaults FalkorDB 4.18.0, taking the '
+            'server down for every project (FalkorDB#3348). The graph is refused '
+            'rather than provisioned; rename the project. See '
+            'plans/falkordb-stopword-in-list-audit.md.'
+        )
+
+
+def reject_stopword_graph_name(group_id: str) -> None:
+    """Raise :class:`StopwordGraphNameError` if *group_id* is a stopword, case-insensitively as RediSearch matches."""
+    if group_id.lower() in STOPWORDS:
+        raise StopwordGraphNameError(group_id)
 
 
 # --- β: the PURE provisioning planner (task 3707) --------------------------
