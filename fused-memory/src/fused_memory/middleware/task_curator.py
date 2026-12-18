@@ -927,6 +927,7 @@ class TaskCurator:
         self._qdrant_client: AsyncQdrantClient | None = qdrant_client
         self._embedder: CorpusEmbedder | None = embedder
         self._initialized_collections: set[str] = set()
+        self._collection_locks: dict[str, asyncio.Lock] = {}
         # Idempotency cache: payload_hash -> (decision, monotonic_time)
         self._decision_cache: dict[str, tuple[CuratorDecision, float]] = {}
         # Pre-LLM exact-match cache: project_id -> {normalized_hash: (task_id, ts)}
@@ -1038,23 +1039,24 @@ class TaskCurator:
         await self._width_guard.require(ContainerFamily.QDRANT_CURATOR, name, access, probe)
 
     async def _ensure_collection(self, project_id: str) -> str:
+        """Return *project_id*'s corpus collection, creating it first; safe for concurrent first writers to one collection."""
         name = self._collection_name(project_id)
-        if name in self._initialized_collections:
-            return name
-        await self._require_width(name, Access.WRITE)
-        client = await self._get_qdrant()
-        if not await client.collection_exists(name):
-            from qdrant_client.models import Distance, VectorParams
+        async with self._collection_locks.setdefault(name, asyncio.Lock()):
+            if name not in self._initialized_collections:
+                await self._require_width(name, Access.WRITE)
+                client = await self._get_qdrant()
+                if not await client.collection_exists(name):
+                    from qdrant_client.models import Distance, VectorParams
 
-            await client.create_collection(
-                collection_name=name,
-                vectors_config=VectorParams(
-                    size=self._config.embedder.dimensions,
-                    distance=Distance.COSINE,
-                ),
-            )
-            logger.info('Created task curator collection: %s', name)
-        self._initialized_collections.add(name)
+                    await client.create_collection(
+                        collection_name=name,
+                        vectors_config=VectorParams(
+                            size=self._config.embedder.dimensions,
+                            distance=Distance.COSINE,
+                        ),
+                    )
+                    logger.info('Created task curator collection: %s', name)
+                self._initialized_collections.add(name)
         return name
 
     # ------------------------------------------------------------------
