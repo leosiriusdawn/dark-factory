@@ -28,6 +28,7 @@ from fused_memory.models.scope import ProjectRoot, ProjectScope
 from fused_memory.recon_state.recon_pool_map import (
     STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
 )
+from fused_memory.reconciliation import task_filter
 from fused_memory.reconciliation.blocked_gate_audit_section import (
     render_blocked_gate_audit_section,
 )
@@ -3887,12 +3888,9 @@ def _select_proactive_sample(tasks: Iterable[dict], n: int) -> list[dict]:
     FilteredTaskTree.active_tasks/done_tasks/cancelled_tasks fields, which
     filter_task_tree already pre-validates to be dict-only.
     """
-    # Import from task_filter — the single source of truth for status priority
-    from fused_memory.reconciliation.task_filter import _STATUS_PRIORITY
-
     def sort_key(t: dict) -> tuple[int, int]:
         status = t.get('status', 'pending')
-        priority = _STATUS_PRIORITY.get(status, len(_STATUS_PRIORITY))
+        priority = task_filter._STATUS_PRIORITY.get(status, len(task_filter._STATUS_PRIORITY))
         return (priority, -id_key(t))
 
     return heapq.nsmallest(n, tasks, key=sort_key)

@@ -85,6 +85,7 @@ from shared.task_statuses import ACTIVE
 from shared.transcript_archive import ArchiveBeforeDelete, archive_before_delete
 
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
+from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_types import MetadataLookupRow
 from fused_memory.embedder.width import ContainerFamily
@@ -978,10 +979,6 @@ class TaskCurator:
                 api_key = cfg.providers.openai.api_key
                 if api_key:
                     from graphiti_core.embedder.openai import OpenAIEmbedderConfig
-
-                    from fused_memory.backends.sdk_request_timeout import (
-                        bounded_openai_embedder,
-                    )
 
                     self._embedder = bounded_openai_embedder(
                         OpenAIEmbedderConfig(

@@ -145,6 +145,7 @@ from fused_memory.middleware.task_facts import (
     read_task_facts,
 )
 from fused_memory.middleware.task_interceptor import (
+    TaskInterceptor,
     TicketStoreNotConfiguredError,
     interceptor_write_succeeded,
 )
@@ -157,6 +158,7 @@ from fused_memory.models.enums import (
     SourceStore,
 )
 from fused_memory.models.scope import resolve_main_checkout, resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.citation_verifier import (
     find_live_citation_occurrences,
     is_concrete_memory_id,
@@ -367,7 +369,6 @@ from fused_memory.utils.validation import (
 if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
-    from fused_memory.middleware.task_interceptor import TaskInterceptor
     from fused_memory.recon_state.backlog_policy import BacklogPolicy
     from fused_memory.recon_state.event_queue import EventQueue
     from fused_memory.recon_state.journal import ReconciliationJournal
@@ -9524,9 +9525,6 @@ def create_mcp_server(
     # If no interceptor was provided, create a bare one so tools are always
     # callable and return structured errors when Taskmaster is unavailable.
     if task_interceptor is None:
-        from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.recon_state.event_buffer import EventBuffer
-
         _fallback_buffer = EventBuffer(db_path=None)
         task_interceptor = TaskInterceptor(None, None, _fallback_buffer)
 
