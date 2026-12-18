@@ -24,6 +24,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -254,6 +255,26 @@ class TestReadyToMergeHappyPath:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'architect-desync'
+
+    async def test_the_merge_queued_row_records_the_worker_s_depth(self, tmp_path: Path):
+        """The architect-desync submit hands the merge worker's pipeline depth
+        to merge_queued (task 5622)."""
+        f = _make(tmp_path=tmp_path)
+        f.wf.merge_worker = SimpleNamespace(pipeline_depth=lambda: 6)
+        await _report(f, _TIP)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        assert (row.get('data') or {}).get('queue_depth') == 6
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path):
+        f = await self._run(tmp_path)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        assert 'queue_depth' not in (row.get('data') or {})
 
     async def test_stamps_the_idempotency_marker(self, tmp_path: Path):
         f = await self._run(tmp_path)
