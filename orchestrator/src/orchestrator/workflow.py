@@ -16904,7 +16904,7 @@ class TaskWorkflow:
         #
         # cli_invoke owns the resume-continuation prompt swap and the pending
         # prompt picks which continuation it sends; a fresh fallback is
-        # briefed by build_prompt, handed down as rebuild_prompt.
+        # briefed by build_prompt, which is handed down to it.
         resume_session_id: str | None = None
         resume_prompt: str | None = None
         pending_session_id = None if resume is not None else self._pending_resume_for(role)
@@ -17197,7 +17197,7 @@ class TaskWorkflow:
                     config_dir=self._config_dir,
                     invoke_fn=invoke_agent,
                     prompt=prompt,
-                    rebuild_prompt=build_prompt,
+                    build_prompt=build_prompt,
                     system_prompt=system_prompt,
                     cwd=cwd,
                     model=model,

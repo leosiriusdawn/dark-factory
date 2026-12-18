@@ -178,7 +178,7 @@ PROGRESS_TIMEOUT_RESUME_PROMPT = (
 
 # A caller's prompt source, awaited with no arguments for the prompt to send
 # NOW.  It returns None to decline: the work the prompt asks for is no longer
-# needed.  See invoke_with_cap_retry's *rebuild_prompt*.
+# needed.  See invoke_with_cap_retry's *build_prompt*.
 PromptBuilder = Callable[[], Awaitable[str | None]]
 
 
@@ -696,7 +696,7 @@ async def invoke_with_cap_retry(
     role: str = '',
     cap_wait_sanity_secs: float | None = DEFAULT_CAP_WAIT_SANITY_SECS,
     max_cap_retries: int | None = None,
-    rebuild_prompt: PromptBuilder | None = None,
+    build_prompt: PromptBuilder | None = None,
     resume_delivers_prompt: bool = False,
     resume_prompt: str | None = None,
     resume_on_cap_hit: bool = True,
@@ -824,7 +824,7 @@ async def invoke_with_cap_retry(
     payload, which is finished work and is returned.  Every attempt's cost
     joins the gate's session tally, whatever its verdict.
 
-    *rebuild_prompt*, when provided, is a ``PromptBuilder`` awaited with no
+    *build_prompt*, when provided, is a ``PromptBuilder`` awaited with no
     arguments immediately before EVERY re-dispatch — whatever triggered it
     (cap hit, auth failure, wedge, failed resume, pre-turn CLI rejection) —
     and never before the first dispatch, which sends ``prompt`` as the caller
@@ -1100,8 +1100,8 @@ async def invoke_with_cap_retry(
             # __aexit__ releases its claim and accumulates nothing.
             if (
                 dispatches
-                and rebuild_prompt is not None
-                and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
+                and build_prompt is not None
+                and not await _consult_prompt_builder(build_prompt, invoke_kwargs, label)
             ):
                 retry_aborted = True
                 break

@@ -2580,7 +2580,7 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         spawn['CLAUDE_SPAWN_PARENT_ID'] = f'{parent.rsplit("-", 1)[0]}-<slug>'
         out['spawn_env'] = spawn
         out['session_id'] = '<sid>'
-        out['rebuild_prompt'] = callable(out['rebuild_prompt'])
+        out['build_prompt'] = callable(out['build_prompt'])
         out['on_session_start'] = callable(out['on_session_start'])
         out['work_class'] = dataclasses.replace(
             resolve_work_class(out['work_class']), project_id='<project>',

@@ -1,6 +1,6 @@
 """The caller's prompt BUILDER contract of ``invoke_with_cap_retry`` (task 5730).
 
-``rebuild_prompt`` is a no-arg async callable returning ``str | None``.  The
+``build_prompt`` is a no-arg async callable returning ``str | None``.  The
 retry loop consults it at ONE point: immediately before every RE-dispatch,
 after the cooldown and after the next slot is acquired, never before the first
 dispatch.  A fresh retry sends the built string; a resumed retry keeps its own
@@ -143,7 +143,7 @@ async def _drive(
     inv = AsyncMock(side_effect=[trigger.first, _ok()])
     result = await invoke_with_cap_retry(
         gate, 'lbl-builder', config_dir=config_dir,
-        prompt=_ORIGINAL, rebuild_prompt=builder, invoke_fn=inv, clock=fake_retry_clock()[1],
+        prompt=_ORIGINAL, build_prompt=builder, invoke_fn=inv, clock=fake_retry_clock()[1],
         **trigger.invoke_kwargs,
     )
     return result, inv
@@ -185,7 +185,7 @@ class TestBuilderConsultedBeforeEveryRedispatch:
         builder = AsyncMock(side_effect=['BUILT-1', 'BUILT-2'])
         inv = AsyncMock(side_effect=[_cap_banner(), _cap_banner(), _ok()])
         await invoke_with_cap_retry(
-            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            gate, 'lbl', prompt=_ORIGINAL, build_prompt=builder,
             invoke_fn=inv, clock=fake_retry_clock()[1],
         )
 
@@ -217,7 +217,7 @@ class TestBuilderConsultedBeforeEveryRedispatch:
             verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         await invoke_with_cap_retry(
-            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            gate, 'lbl', prompt=_ORIGINAL, build_prompt=builder,
             invoke_fn=AsyncMock(side_effect=dispatch), clock=fake_retry_clock()[1],
         )
 
@@ -248,7 +248,7 @@ class TestBuilderReturningNoneCancelsTheRetry:
         builder = AsyncMock(return_value=None)
         inv = AsyncMock(side_effect=[capped_attempt])
         result = await invoke_with_cap_retry(
-            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            gate, 'lbl', prompt=_ORIGINAL, build_prompt=builder,
             invoke_fn=inv, clock=fake_retry_clock()[1],
         )
 
@@ -263,7 +263,7 @@ class TestBuilderReturningNoneCancelsTheRetry:
         gate = self._two_account_gate()
         builder = AsyncMock(return_value=None)
         await invoke_with_cap_retry(
-            gate, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder,
+            gate, 'lbl', prompt=_ORIGINAL, build_prompt=builder,
             invoke_fn=AsyncMock(side_effect=[_cap_banner()]), clock=fake_retry_clock()[1],
         )
 
@@ -278,7 +278,7 @@ class TestBuilderReturningNoneCancelsTheRetry:
         rejected = _cli_rejected()
         inv = AsyncMock(side_effect=[rejected])
         result = await invoke_with_cap_retry(
-            None, 'lbl', prompt=_ORIGINAL, rebuild_prompt=builder, invoke_fn=inv,
+            None, 'lbl', prompt=_ORIGINAL, build_prompt=builder, invoke_fn=inv,
         )
 
         assert inv.await_count == 1

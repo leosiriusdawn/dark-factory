@@ -1,7 +1,7 @@
 """TaskWorkflow hands every agent a prompt BUILDER, re-gathered before each retry (task 5730).
 
 ``TaskWorkflow._invoke`` awaits its builder for the first dispatch and passes
-the same object down as ``invoke_with_cap_retry``'s ``rebuild_prompt``, so a
+the same object down as ``invoke_with_cap_retry``'s ``build_prompt``, so a
 retry after a cap wait is briefed from the plan as it is THEN, not as it was
 when the first attempt started.  The execute-loop implementer builder declines
 (``None``) once no step is pending, which cancels a retry of finished work.
@@ -254,7 +254,7 @@ class TestInvokeTakesABuilder:
         builder.assert_awaited_once_with()
         kwargs = iwcr.call_args.kwargs
         assert kwargs['prompt'] == 'BUILT'
-        assert kwargs['rebuild_prompt'] is builder
+        assert kwargs['build_prompt'] is builder
 
     async def test_builder_declining_the_first_dispatch_is_a_loud_error(self, tmp_path):
         wf = _make_workflow(tmp_path)
