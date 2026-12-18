@@ -375,7 +375,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/tests/test_workflow_quarantine_review_lineage.py': XI3,
     'orchestrator/tests/test_workflow_review_suggestion_deferral.py': XI3,
     'orchestrator/tests/test_workflow_unmade_grant_edit.py': XI3,
-    'orchestrator/tests/test_zcode_backend.py': XI3,
     'orchestrator/tests/test_zero_work_failure.py': XI3,
     # orchestrator tests wave-2 tasks also hold (ξ4)
     'orchestrator/tests/test_architect_all_committed_plan.py': XI4,
