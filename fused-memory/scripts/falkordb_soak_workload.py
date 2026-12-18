@@ -42,10 +42,7 @@ from typing import Any
 from falkordb.asyncio import FalkorDB
 from falkordb.asyncio.graph import AsyncGraph
 from graphiti_core import Graphiti
-from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.edges import EntityEdge, EpisodicEdge
-from graphiti_core.embedder import EmbedderClient
-from graphiti_core.llm_client.client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.search.search import search as graphiti_search
 from graphiti_core.search.search_config_recipes import (
@@ -59,11 +56,10 @@ from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.safe_io import atomic_write_text
 
 from fused_memory.backends.falkor_server_identity import read_falkor_server_identity
-from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
+from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.paged_read import paged_ro_query
 from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE, active_edge_filter
 from fused_memory.config.falkordb_endpoints import FalkorEndpoint
-from fused_memory.config.schema import FusedMemoryConfig
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
@@ -72,6 +68,12 @@ from _falkordb_soak_common import (
     plan_operators,
     read_server_versions,
     require_soak_endpoint,
+)
+from _falkordb_soak_sampled_backend import (
+    Sample,
+    SampledEdge,
+    SampledEntity,
+    sampled_backend,
 )
 
 EXIT_INCOMPLETE_SAMPLE = 3
@@ -200,99 +202,6 @@ def select_sample(entity_rows: Iterable[Mapping[str, Any]], edge_rows: Iterable[
         return tuple(rng.sample(ordered, min(size, len(ordered))))
 
     return SampleChoice(draw(entity_rows), draw(edge_rows))
-
-
-@dataclass(frozen=True)
-class SampledEntity:
-    uuid: str
-    name: str
-    name_embedding: tuple[float, ...]
-
-
-@dataclass(frozen=True)
-class SampledEdge:
-    uuid: str
-    fact: str
-    fact_embedding: tuple[float, ...]
-    source_uuid: str
-    target_uuid: str
-
-
-@dataclass(frozen=True)
-class Sample:
-    graph: str
-    seed: int
-    entities: tuple[SampledEntity, ...]
-    edges: tuple[SampledEdge, ...]
-
-    def to_json(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, Any]) -> Sample:
-        return cls(
-            graph=data['graph'],
-            seed=data['seed'],
-            entities=tuple(SampledEntity(e['uuid'], e['name'], tuple(e['name_embedding']))
-                           for e in data['entities']),
-            edges=tuple(SampledEdge(e['uuid'], e['fact'], tuple(e['fact_embedding']), e['source_uuid'],
-                                    e['target_uuid']) for e in data['edges']),
-        )
-
-
-class UnsampledText(LookupError):
-    pass
-
-
-class SampledVectorEmbedder(EmbedderClient):
-    """Embeds exactly the sample's entity names and edge facts, to the vectors stored with them."""
-
-    def __init__(self, sample: Sample) -> None:
-        self._vectors: dict[str, tuple[float, ...]] = {}
-        for text, vector in [*((e.name, e.name_embedding) for e in sample.entities),
-                             *((e.fact, e.fact_embedding) for e in sample.edges)]:
-            self._vectors.setdefault(self._key(text), vector)
-
-    @staticmethod
-    def _key(text: str) -> str:
-        return text.replace('\n', ' ')
-
-    def _vector(self, text: str) -> list[float]:
-        vector = self._vectors.get(self._key(text))
-        if vector is None:
-            raise UnsampledText(f'no sampled vector for text {text!r}; the soak embeds only sampled texts')
-        return list(vector)
-
-    async def create(self, input_data: Any) -> list[float]:
-        if isinstance(input_data, str):
-            return self._vector(input_data)
-        texts = list(input_data)
-        if len(texts) != 1 or not isinstance(texts[0], str):
-            raise UnsampledText(f'the soak embedder takes one text, got {texts!r}')
-        return self._vector(texts[0])
-
-    async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
-        return [self._vector(text) for text in input_data_list]
-
-
-class LLMCallRefused(RuntimeError):
-    pass
-
-
-class RefusingLLMClient(LLMClient):
-    def __init__(self) -> None:
-        super().__init__(None)
-
-    async def _generate_response(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        raise LLMCallRefused('the soak workload reaches no LLM')
-
-    async def generate_response(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        raise LLMCallRefused('the soak workload reaches no LLM')
-
-
-class RefusingCrossEncoder(CrossEncoderClient):
-    async def rank(self, query: str, passages: list[str]) -> list[tuple[str, float]]:
-        raise LLMCallRefused('the soak workload reaches no cross-encoder')
 
 
 @dataclass(frozen=True)
@@ -562,13 +471,7 @@ async def run_workload(endpoint: FalkorEndpoint, sample: Sample, *, round_no: in
                        clock: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
     recorder = CypherRecorder()
     client = connect(endpoint, recorder)
-    driver = _MultiTenantFalkorDriver(falkor_db=client, database=sample.graph)
-    embedder = SampledVectorEmbedder(sample)
-    llm, cross_encoder = RefusingLLMClient(), RefusingCrossEncoder()
-    backend = GraphitiBackend.with_driver(FusedMemoryConfig(), driver, registered_graph_ids=(sample.graph,),
-                                          llm_client=llm, embedder=embedder, cross_encoder=cross_encoder)
-    graphiti = Graphiti(graph_driver=driver, llm_client=llm, embedder=embedder, cross_encoder=cross_encoder)
-    backend.client = graphiti
+    backend, graphiti = sampled_backend(client, sample)
     record: dict[str, Any] = {'label': label, 'round': round_no, 'graph': sample.graph, 'seed': sample.seed,
                               'shape': asdict(shape), 'dropped_ops': DROPPED_OPS}
     try:
