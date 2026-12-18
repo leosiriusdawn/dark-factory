@@ -35,9 +35,9 @@ from _workflow_helpers import (
     fixed_prompt,
 )
 from escalation.queue import EscalationQueue
+from shared.account_state import SessionBudgetExhausted
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
-from shared.usage_gate import SessionBudgetExhausted
 
 from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult

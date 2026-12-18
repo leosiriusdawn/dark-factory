@@ -50,6 +50,7 @@ from _eval_config_lookup import named_eval_config
 from _git_fixtures import seed_repo
 from _orch_helpers import build_usage_gate, wait_responsive
 from _workflow_helpers import AgentStub, FakeScheduler, agent_side_artifacts
+from shared.account_state import AccountState
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.config_models import AccountConfig
 from shared.cost_store import CostStore
@@ -57,7 +58,7 @@ from shared.eval_lane import is_eval_worktree_path
 from shared.invocation_outcome import CapHit
 from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound
-from shared.usage_gate import AccountState, UsageGate
+from shared.usage_gate import UsageGate
 
 from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
