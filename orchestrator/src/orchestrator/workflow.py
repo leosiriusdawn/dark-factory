@@ -16604,9 +16604,11 @@ class TaskWorkflow:
     ) -> AgentResult:
         """Invoke an agent with role-specific configuration.
 
-        *build_prompt* is awaited for the first dispatch and again before
-        every retry, so a retry is briefed from current state; it may return
-        None only to cancel a retry.
+        *build_prompt* is the session's only prompt source: it is handed down
+        to ``invoke_with_cap_retry``, which awaits it inside the acquired slot
+        for the first dispatch and again before every retry, so each dispatch
+        is briefed from current state.  It may return None only to cancel a
+        retry; a first-dispatch decline raises ``ValueError``.
 
         A session that lost a required per-invocation MCP server, caught by
         the watchdog's startup MCP watch or by its transcript afterwards, is
@@ -16618,15 +16620,8 @@ class TaskWorkflow:
         escalations about the lost servers are dismissed.
         """
         build_prompt = self._with_queued_work_brief(build_prompt)
-        prompt = await build_prompt()
-        if prompt is None:
-            raise ValueError(
-                f'Task {self.task_id} [{role.name}]: the prompt builder declined '
-                f'the first dispatch; a prompt builder may decline only a retry '
-                f'— check for work before invoking'
-            )
         first_started = datetime.now(UTC)
-        ran = await self._invoke_session(role, prompt, build_prompt, cwd, output_schema)
+        ran = await self._invoke_session(role, build_prompt, cwd, output_schema)
         lost: set[str] = set()
         for attempt in range(1, MCP_RECOVERY_MAX_ATTEMPTS + 1):
             loss = await session_mcp_loss(
@@ -16637,16 +16632,18 @@ class TaskWorkflow:
             if loss is None:
                 break
             lost |= loss.servers
-            retry_prompt = (
-                await build_prompt()
-                if attempt < MCP_RECOVERY_MAX_ATTEMPTS and self._resumes_killed_sessions(role)
-                else None
+            # The builder is consulted here only for its decline answer: the
+            # resumed session's in-slot consult briefs any fresh fallback.
+            resumes = (
+                attempt < MCP_RECOVERY_MAX_ATTEMPTS
+                and self._resumes_killed_sessions(role)
+                and await build_prompt() is not None
             )
-            self._report_mcp_loss(role, loss, attempt=attempt, resumed=retry_prompt is not None)
-            if retry_prompt is None:
+            self._report_mcp_loss(role, loss, attempt=attempt, resumed=resumes)
+            if not resumes:
                 return replace(ran.result, success=False, unregistered_mcp_servers=loss.servers)
             ran = await self._invoke_session(
-                role, retry_prompt, build_prompt, cwd, output_schema,
+                role, build_prompt, cwd, output_schema,
                 resume=SessionResume(
                     session_id=loss.session_id,
                     prompt=mcp_reconnect_resume_prompt(loss.servers),
@@ -16745,19 +16742,18 @@ class TaskWorkflow:
     async def _invoke_session(
         self,
         role: AgentRole,
-        prompt: str,
         build_prompt: PromptBuilder,
         cwd: Path,
         output_schema: dict | None = None,
         *,
         resume: SessionResume | None = None,
     ) -> RanSession:
-        """Run one agent session from an already-built *prompt*; *build_prompt*
-        briefs any retry ``invoke_with_cap_retry`` makes within it.
+        """Run one agent session; *build_prompt* briefs every dispatch
+        ``invoke_with_cap_retry`` makes within it, the first included.
 
         *resume*, when given, resumes that session with its prompt, in
-        preference to a pending crash-recovery resume; *prompt* is then the
-        fresh fallback should the CLI reject the resume.
+        preference to a pending crash-recovery resume; *build_prompt* then
+        briefs any fresh fallback should the CLI reject the resume.
         """
         timeouts_cfg = self.config.timeouts
 
@@ -16904,7 +16900,7 @@ class TaskWorkflow:
         #
         # cli_invoke owns the resume-continuation prompt swap and the pending
         # prompt picks which continuation it sends; a fresh fallback is
-        # briefed by build_prompt, handed down as rebuild_prompt.
+        # briefed by build_prompt, which is handed down to it.
         resume_session_id: str | None = None
         resume_prompt: str | None = None
         pending_session_id = None if resume is not None else self._pending_resume_for(role)
@@ -17196,8 +17192,7 @@ class TaskWorkflow:
                     label=f'Task {self.task_id} [{role.name}]',
                     config_dir=self._config_dir,
                     invoke_fn=invoke_agent,
-                    prompt=prompt,
-                    rebuild_prompt=build_prompt,
+                    build_prompt=build_prompt,
                     system_prompt=system_prompt,
                     cwd=cwd,
                     model=model,

@@ -183,7 +183,7 @@ async def test_declined_retry_writes_the_last_attempt_once():
     with patch(_SLEEP_PATCH, new_callable=AsyncMock):
         result = await invoke_with_cap_retry(
             gate, 'rows[declined]', invoke_fn=invoke_fn, cost_store=cost_store,
-            resume_on_cap_hit=False, rebuild_prompt=AsyncMock(return_value=None), prompt='p',
+            resume_on_cap_hit=False, build_prompt=AsyncMock(return_value=None), prompt='p',
         )
 
     assert result.retry_aborted
@@ -207,7 +207,7 @@ async def test_declined_retrys_last_attempt_reads_as_the_returned_row(tmp_path):
                 gate, 'rows[declined-real]',
                 invoke_fn=AsyncMock(side_effect=[_capped(0.5), _capped(0.25)]),
                 cost_store=cost_store, resume_on_cap_hit=False, prompt='p',
-                rebuild_prompt=AsyncMock(side_effect=['p2', None]),
+                build_prompt=AsyncMock(side_effect=['p2', None]),
             )
 
     with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:

@@ -930,14 +930,14 @@ class TaskSteward:
         delivers that real prompt to the agent on resume, instead of its
         crash-recovery placeholder ('continue').
 
-        Before every re-dispatch the shared loop awaits ``rebuild_prompt``
+        Before every re-dispatch the shared loop awaits ``build_prompt``
         below.  It re-reads *escalation* from the queue and declines (None)
         once that record is no longer pending, so a retry never re-runs
         finished work.  Otherwise it rebuilds the full initial prompt from
         the LIVE record and freshly-gathered pending escalations; a fresh
         retry sends it, a resumed one keeps its own continuation.
         """
-        async def rebuild_prompt() -> str | None:
+        async def build_prompt() -> str | None:
             live = self.escalation_queue.get(escalation.id)
             if live is None or live.status != 'pending':
                 return None
@@ -1011,7 +1011,7 @@ class TaskSteward:
             config_dir=self._config_dir,
             backend=self.config.backends.steward,
             max_cap_retries=_MAX_CAP_RETRIES,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             resume_delivers_prompt=True,
             # NOTE: cost_store/run_id/task_id/project_id/role below are
             # consumed by invoke_with_cap_retry's OWN internal guarded

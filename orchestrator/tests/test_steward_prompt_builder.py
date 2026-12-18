@@ -58,7 +58,7 @@ async def _captured_builder(steward, escalation):
             per_invocation_budget=3.0,
             escalation=escalation,
         )
-    return iwcr.call_args.kwargs['rebuild_prompt']
+    return iwcr.call_args.kwargs['build_prompt']
 
 
 def _cli_rejected() -> AgentResult:
