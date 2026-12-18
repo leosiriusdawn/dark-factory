@@ -77,7 +77,7 @@ def test_each_canned_stdout_yields_the_verdict_it_claims(
 
 
 def make_gate(
-    account_names: list[str], *, cost_store: RecordingCostStore | None = None,
+    account_names: list[str], *, cost_store=None,
 ) -> UsageGate:
     """A real gate over *account_names*, each holding :func:`token_for` its name."""
     env_vars = {f'TEST_TOKEN_{name.upper()}': token_for(name) for name in account_names}
