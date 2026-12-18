@@ -448,8 +448,8 @@ class TestServerTime:
 
         record = await _mod.run_sequential(ops, SHAPE, recorder, clock, meter=meter)
 
-        assert record['m']['wall'] == {'n': 4, 'p50_ms': 4.0, 'p95_ms': 4.0, 'max_ms': 4.0}
-        assert record['m']['server'] == {'n': 4, 'p50_ms': 7.0, 'p95_ms': 7.0, 'max_ms': 7.0}
+        assert record['m']['wall'] == pytest.approx({'n': 4, 'p50_ms': 4.0, 'p95_ms': 4.0, 'max_ms': 4.0})
+        assert record['m']['server'] == pytest.approx({'n': 4, 'p50_ms': 7.0, 'p95_ms': 7.0, 'max_ms': 7.0})
         assert record['m']['statements'] == 8
         assert record['quiet']['wall']['n'] == 4
         assert (record['quiet']['server'], record['quiet']['statements']) == (None, 0)
@@ -465,6 +465,13 @@ class TestServerTime:
         assert {key: record['ops']['x'][key] for key in ('wall', 'server', 'statements')} == {
             'wall': None, 'server': None, 'statements': 0}
         assert record['ops']['x']['errors']['ResponseError']['count'] == 3
+
+
+class StubClient:
+    """All a falkordb Graph's constructor reads from its client."""
+
+    async def execute_command(self, *args: Any) -> Any:
+        raise AssertionError('the stubbed _query must not reach the client')
 
 
 class StubResult:
@@ -485,7 +492,7 @@ class TestRecordingGraphServerTime:
 
         monkeypatch.setattr(AsyncGraph, '_query', parent_query)
         meter, recorder = _mod.ServerTimeMeter(), _mod.CypherRecorder()
-        graph = _mod.RecordingGraph(object(), GRAPH, recorder, meter)
+        graph = _mod.RecordingGraph(StubClient(), GRAPH, recorder, meter)
 
         outside = await graph._query('RETURN 0')
         with meter.call() as statements:

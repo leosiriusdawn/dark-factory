@@ -10,8 +10,13 @@ RELATES_TO traversals and add_episode's database half (graphiti_core 0.28.2's
 dedup reads from resolve_extracted_nodes/resolve_extracted_edges, then
 add_nodes_and_edges_bulk). Each op runs one warm-up call with its Cypher
 captured, then timed iterations, then a concurrent phase draws a seeded op
-mix. Every distinct captured Cypher is EXPLAINed. Each error type an op raises
-is counted with its first message.
+mix. Every successful call records its wall time and its server time: the sum
+of the server-reported execution time (falkordb QueryResult.run_time_ms) of
+every statement the call issued, child tasks included, with the statement
+count. Each op's record holds a ``wall`` and a ``server`` latency summary
+(null without samples) and names the fused-memory production code that makes
+the op's call, or none. Every distinct captured Cypher is EXPLAINed. Each
+error type an op raises is counted with its first message.
 
 No LLM is reached: queries embed through the sample's own vectors, and the
 LLM and cross-encoder are doubles that refuse every call. Write ids are uuid5
@@ -26,13 +31,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import json
 import os
 import random
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -183,28 +190,81 @@ def error_tally(failures: Iterable[Failure]) -> dict[str, dict[str, Any]]:
     return tally
 
 
+class ServerTimeMeter:
+    """Collects the server-reported execution time of each statement issued inside an open call.
+
+    The open call's statement list lives in a ContextVar. asyncio tasks copy
+    the context they are created in, so the children a call gathers append to
+    the call's list, while concurrent workers, each opening its own call in
+    its own task, never see one another's.
+    """
+
+    def __init__(self) -> None:
+        self._open: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar(
+            'soak_server_time_call', default=None)
+
+    @contextmanager
+    def call(self) -> Iterator[list[float]]:
+        statements: list[float] = []
+        token = self._open.set(statements)
+        try:
+            yield statements
+        finally:
+            self._open.reset(token)
+
+    def note(self, run_time_ms: float) -> None:
+        statements = self._open.get()
+        if statements is not None:
+            statements.append(run_time_ms)
+
+
+@dataclass(frozen=True)
+class CallTiming:
+    """One successful call: its wall time, and its statements' summed server time (None if it issued none)."""
+
+    wall_ms: float
+    server_ms: float | None
+    statements: int
+
+
 @dataclass(frozen=True)
 class OpRun:
-    samples_ms: tuple[float, ...]
+    calls: tuple[CallTiming, ...]
     failures: tuple[Failure, ...]
+
+    @property
+    def samples_ms(self) -> tuple[float, ...]:
+        return tuple(call.wall_ms for call in self.calls)
+
+    @property
+    def server_ms(self) -> tuple[float, ...]:
+        return tuple(call.server_ms for call in self.calls if call.server_ms is not None)
+
+    @property
+    def statements(self) -> int:
+        return sum(call.statements for call in self.calls)
 
     @property
     def errors(self) -> dict[str, dict[str, Any]]:
         return error_tally(self.failures)
 
 
-async def run_op_iterations(op: Op, n: int, clock: Callable[[], float], *, start: int = 0) -> OpRun:
-    samples: list[float] = []
+async def run_op_iterations(op: Op, n: int, clock: Callable[[], float], *, start: int = 0,
+                            meter: ServerTimeMeter | None = None) -> OpRun:
+    meter = meter or ServerTimeMeter()
+    calls: list[CallTiming] = []
     failures: list[Failure] = []
     for i in range(start, start + n):
-        began = clock()
-        try:
-            await op.call(i)
-        except Exception as exc:
-            failures.append(Failure(type(exc).__name__, str(exc)))
-            continue
-        samples.append((clock() - began) * 1000.0)
-    return OpRun(tuple(samples), tuple(failures))
+        with meter.call() as statements:
+            began = clock()
+            try:
+                await op.call(i)
+            except Exception as exc:
+                failures.append(Failure(type(exc).__name__, str(exc)))
+                continue
+            wall_ms = (clock() - began) * 1000.0
+        calls.append(CallTiming(wall_ms, sum(statements) if statements else None, len(statements)))
+    return OpRun(tuple(calls), tuple(failures))
 
 
 @dataclass(frozen=True)
@@ -282,30 +342,35 @@ class CypherRecorder:
 
 
 class RecordingGraph(AsyncGraph):
-    def __init__(self, client: Any, name: str, recorder: CypherRecorder) -> None:
+    def __init__(self, client: Any, name: str, recorder: CypherRecorder, meter: ServerTimeMeter) -> None:
         super().__init__(client, name)
         self._recorder = recorder
+        self._meter = meter
 
     async def _query(self, q: str, params: dict[str, object] | None = None, timeout: int | None = None,
                      read_only: bool = False) -> Any:
         self._recorder.note(q, params)
-        return await super()._query(q, params=params, timeout=timeout, read_only=read_only)
+        result = await super()._query(q, params=params, timeout=timeout, read_only=read_only)
+        self._meter.note(result.run_time_ms)
+        return result
 
 
 class RecordingFalkorDB(FalkorDB):
-    def __init__(self, *, host: str, port: int, recorder: CypherRecorder) -> None:
+    def __init__(self, *, host: str, port: int, recorder: CypherRecorder, meter: ServerTimeMeter) -> None:
         super().__init__(host=host, port=port)
         self.recorder = recorder
+        self.meter = meter
 
     def select_graph(self, graph_id: str) -> AsyncGraph:
-        return RecordingGraph(self, graph_id, self.recorder)
+        return RecordingGraph(self, graph_id, self.recorder, self.meter)
 
 
-ClientFactory = Callable[[FalkorEndpoint, CypherRecorder], Any]
+ClientFactory = Callable[[FalkorEndpoint, CypherRecorder, ServerTimeMeter], Any]
 
 
-def recording_client(endpoint: FalkorEndpoint, recorder: CypherRecorder) -> RecordingFalkorDB:
-    return RecordingFalkorDB(host=endpoint.host, port=endpoint.port, recorder=recorder)
+def recording_client(endpoint: FalkorEndpoint, recorder: CypherRecorder,
+                     meter: ServerTimeMeter) -> RecordingFalkorDB:
+    return RecordingFalkorDB(host=endpoint.host, port=endpoint.port, recorder=recorder, meter=meter)
 
 
 class CypherNotCaptured(RuntimeError):
@@ -415,24 +480,29 @@ class WorkloadShape:
         return self.write_iterations if op.kind is OpKind.WRITE else self.read_iterations
 
 
+def _optional_summary(samples_ms: Sequence[float], op: str) -> dict[str, Any] | None:
+    return asdict(latency_summary(samples_ms, op=op)) if samples_ms else None
+
+
 def _summary_record(run: OpRun, op: str) -> dict[str, Any]:
-    return {'summary': asdict(latency_summary(run.samples_ms, op=op)) if run.samples_ms else None,
-            'errors': run.errors}
+    return {'wall': _optional_summary(run.samples_ms, op), 'server': _optional_summary(run.server_ms, op),
+            'statements': run.statements, 'errors': run.errors}
 
 
 async def run_sequential(ops: Sequence[Op], shape: WorkloadShape, recorder: CypherRecorder,
-                         clock: Callable[[], float]) -> dict[str, Any]:
+                         clock: Callable[[], float], *, meter: ServerTimeMeter | None = None) -> dict[str, Any]:
+    meter = meter or ServerTimeMeter()
     record: dict[str, Any] = {}
     for op in ops:
         recorder.op = op.name
         try:
-            warm_up = await run_op_iterations(op, 1, clock)
+            warm_up = await run_op_iterations(op, 1, clock, meter=meter)
         finally:
             recorder.op = None
         if not warm_up.failures and not recorder.captured_for(op.name):
             raise CypherNotCaptured(f'op {op.name!r} ran its warm-up call cleanly but no Cypher was recorded: '
                                     'RecordingGraph no longer sees the queries the client issues')
-        timed = await run_op_iterations(op, shape.iterations(op), clock, start=1)
+        timed = await run_op_iterations(op, shape.iterations(op), clock, start=1, meter=meter)
         record[op.name] = {'kind': str(op.kind), 'production': op.production,
                            'production_caller': asdict(op.production_caller) if op.production_caller else None,
                            'warm_up_errors': warm_up.errors, **_summary_record(timed, op.name)}
@@ -440,20 +510,21 @@ async def run_sequential(ops: Sequence[Op], shape: WorkloadShape, recorder: Cyph
 
 
 async def run_concurrent(ops: Sequence[Op], shape: WorkloadShape, seed: str,
-                         clock: Callable[[], float]) -> dict[str, Any]:
+                         clock: Callable[[], float], *, meter: ServerTimeMeter | None = None) -> dict[str, Any]:
+    meter = meter or ServerTimeMeter()
     rng = random.Random(seed)
     first_index = max(shape.read_iterations, shape.write_iterations) + 1
     queue: asyncio.Queue[tuple[Op, int]] = asyncio.Queue()
     for position in range(shape.concurrent_ops):
         queue.put_nowait((rng.choice(ops), first_index + position))
-    samples: dict[str, list[float]] = {op.name: [] for op in ops}
+    calls: dict[str, list[CallTiming]] = {op.name: [] for op in ops}
     failures: dict[str, list[Failure]] = {op.name: [] for op in ops}
 
     async def worker() -> None:
         while not queue.empty():
             op, i = queue.get_nowait()
-            run = await run_op_iterations(op, 1, clock, start=i)
-            samples[op.name].extend(run.samples_ms)
+            run = await run_op_iterations(op, 1, clock, start=i, meter=meter)
+            calls[op.name].extend(run.calls)
             failures[op.name].extend(run.failures)
 
     began = clock()
@@ -462,7 +533,7 @@ async def run_concurrent(ops: Sequence[Op], shape: WorkloadShape, seed: str,
     return {
         'wall_s': wall_s,
         'ops_per_s': shape.concurrent_ops / wall_s if wall_s > 0 else None,
-        'ops': {name: _summary_record(OpRun(tuple(samples[name]), tuple(failures[name])), name) for name in samples},
+        'ops': {name: _summary_record(OpRun(tuple(calls[name]), tuple(failures[name])), name) for name in calls},
     }
 
 
@@ -498,8 +569,8 @@ def _loadavg() -> tuple[float, float, float]:
 async def run_workload(endpoint: FalkorEndpoint, sample: Sample, *, round_no: int, label: str,
                        shape: WorkloadShape, connect: ClientFactory = recording_client,
                        clock: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
-    recorder = CypherRecorder()
-    client = connect(endpoint, recorder)
+    recorder, meter = CypherRecorder(), ServerTimeMeter()
+    client = connect(endpoint, recorder, meter)
     backend, graphiti = sampled_backend(client, sample)
     record: dict[str, Any] = {'label': label, 'round': round_no, 'graph': sample.graph, 'seed': sample.seed,
                               'shape': asdict(shape), 'dropped_ops': DROPPED_OPS}
@@ -508,8 +579,8 @@ async def run_workload(endpoint: FalkorEndpoint, sample: Sample, *, round_no: in
         record['loadavg_start'] = _loadavg()
         record['started_at'] = datetime.now(UTC).isoformat(timespec='seconds')
         ops = build_ops(backend, graphiti, sample, round_no)
-        record['sequential'] = await run_sequential(ops, shape, recorder, clock)
-        record['concurrent'] = await run_concurrent(ops, shape, f'{sample.seed}:{round_no}', clock)
+        record['sequential'] = await run_sequential(ops, shape, recorder, clock, meter=meter)
+        record['concurrent'] = await run_concurrent(ops, shape, f'{sample.seed}:{round_no}', clock, meter=meter)
         record['finished_at'] = datetime.now(UTC).isoformat(timespec='seconds')
         record['loadavg_end'] = _loadavg()
         record['plans'] = await explain_captured(client, sample.graph, recorder.captured)
@@ -558,8 +629,7 @@ def main(argv: list[str] | None = None, *, connect: ClientFactory = recording_cl
         return EXIT_REFUSED
     if args.command == 'sample':
         try:
-            idle_recorder = CypherRecorder()
-            record = asyncio.run(_sample_and_close(connect(endpoint, idle_recorder), args))
+            record = asyncio.run(_sample_and_close(connect(endpoint, CypherRecorder(), ServerTimeMeter()), args))
         except IncompleteSample as exc:
             print(f'INCOMPLETE: {exc}', file=sys.stderr)
             return EXIT_INCOMPLETE_SAMPLE
