@@ -85,6 +85,15 @@ def _causes(rig: CoordinatorRig) -> list[ShadowStormCause]:
 
 _ESCALATION_ID = 'esc-shadow-eval-storm-dark_factory-1'
 
+# A held store write's hang guard: the test always releases the hold in a
+# `finally`, so this bound only stops a broken test from wedging its thread.
+_HELD_WRITE_HANG_GUARD_S = 5.0
+# How long a cancelled-resume test gives an evaluation to run while the lift is
+# held. A correct coordinator parks the evaluation on the storm lock, so the
+# window always elapses and the verdict never depends on it; it only gives a
+# regressed coordinator (one that lets the evaluation through) time to show it.
+_UNLOCKED_EVALUATION_WINDOW_S = 0.5
+
 
 async def _resume(rig: CoordinatorRig) -> ShadowStormRecord | None:
     return await rig.coordinator.resume(lifted_by='interactive', escalation_id=_ESCALATION_ID)
@@ -565,7 +574,7 @@ class TestConcurrentStormEvaluations:
 
         def held_lift(project_id: str, at) -> bool:
             loop.call_soon_threadsafe(entered.set)
-            release.wait(timeout=5.0)
+            release.wait(timeout=_HELD_WRITE_HANG_GUARD_S)
             return lift(project_id, at)
 
         monkeypatch.setattr(rig.store, 'resume_shadow_storm', held_lift)
@@ -579,7 +588,7 @@ class TestConcurrentStormEvaluations:
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
             evaluation = asyncio.create_task(rig.coordinator.expire(rig.clock.now()))
-            await asyncio.wait({evaluation}, timeout=0.5)
+            await asyncio.wait({evaluation}, timeout=_UNLOCKED_EVALUATION_WINDOW_S)
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):
