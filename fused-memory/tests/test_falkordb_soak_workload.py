@@ -9,6 +9,7 @@ the recorder the way RecordingGraph does, and graph doubles answer the
 sample's paged reads and EXPLAIN.
 """
 
+import ast
 import asyncio
 import json
 import random
@@ -230,6 +231,90 @@ class TestRunSequential:
         assert record['search_nodes']['warm_up_errors'] == {
             'UnsampledText': {'count': 1, 'first_message': 'no sampled vector for text'}}
         assert record['search_nodes']['summary'] is None
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MEMORY_READS = 'fused-memory/src/fused_memory/services/memory_reads.py'
+GRAPHITI_CLIENT = 'fused-memory/src/fused_memory/backends/graphiti_client.py'
+EXPECTED_CALLERS = {
+    'search_edges': (MEMORY_READS, 'MemoryReads._search_graphiti'),
+    'search_nodes': (MEMORY_READS, 'MemoryReads.get_entity'),
+    'retrieve_episodes': (MEMORY_READS, 'MemoryReads.get_episodes'),
+    'valid_edges_for_node': (MEMORY_READS, 'MemoryReads.valid_edges_for_node'),
+    'connected_entities': (GRAPHITI_CLIENT, 'GraphitiBackend.delete_entity'),
+    'episode_write': (GRAPHITI_CLIENT, 'GraphitiBackend.add_episode'),
+    # No fused-memory production code calls EntityNode.get_by_uuid or EntityEdge.get_by_node_uuid.
+    'entity_by_uuid': None,
+    'edges_by_node': None,
+    # Non-production by the re-soak PRD's Background.
+    'search_centered': None,
+    'edge_bfs_d1': None,
+    'edge_bfs_d2': None,
+    'edge_bfs_d3': None,
+}
+
+
+class Unreachable:
+    """The client build_ops' closures would query; building them must not touch it."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f'building the ops reached the client ({name})')
+
+
+def _built_ops() -> dict[str, Any]:
+    backend, graphiti = sampled_backend_module.sampled_backend(Unreachable(), _sample())
+    return {op.name: op for op in _mod.build_ops(backend, graphiti, _sample(), 1)}
+
+
+def _defines(path: str, symbol: str) -> bool:
+    """Whether *path* defines the dotted *symbol*: a top-level function, or a class then its method."""
+    body = ast.parse((REPO_ROOT / path).read_text()).body
+    *classes, name = symbol.split('.')
+    for class_name in classes:
+        found = [node for node in body if isinstance(node, ast.ClassDef) and node.name == class_name]
+        if not found:
+            return False
+        body = found[0].body
+    return any(isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name for node in body)
+
+
+class TestProductionCallers:
+    def test_the_op_table_names_each_ops_production_caller(self) -> None:
+        ops = _built_ops()
+
+        declared = {name: None if op.production_caller is None else
+                    (op.production_caller.path, op.production_caller.symbol) for name, op in ops.items()}
+
+        assert declared == EXPECTED_CALLERS
+
+    def test_production_is_true_exactly_for_ops_with_a_caller(self) -> None:
+        for name, op in _built_ops().items():
+            assert op.production is (EXPECTED_CALLERS[name] is not None), name
+
+    @pytest.mark.parametrize('op_name', sorted(name for name, caller in EXPECTED_CALLERS.items() if caller))
+    def test_each_named_caller_is_defined_where_the_table_says(self, op_name: str) -> None:
+        caller = _built_ops()[op_name].production_caller
+
+        assert _defines(caller.path, caller.symbol), f'{caller.path} does not define {caller.symbol}'
+
+    def test_a_caller_is_frozen(self) -> None:
+        caller = _built_ops()['search_edges'].production_caller
+
+        with pytest.raises(AttributeError):
+            caller.path = 'elsewhere.py'
+
+    @pytest.mark.asyncio
+    async def test_the_sequential_record_carries_production_and_its_caller(self) -> None:
+        recorder, clock, calls = _mod.CypherRecorder(), FakeClock(), []
+        caller = _mod.ProductionCaller(MEMORY_READS, 'MemoryReads.get_entity')
+        production = _recording_op('p', recorder, clock, calls)
+        ops = [_mod.Op('p', _mod.OpKind.READ, production.call, caller), _recording_op('n', recorder, clock, calls)]
+
+        record = await _mod.run_sequential(ops, SHAPE, recorder, clock)
+
+        assert (record['p']['production'], record['p']['production_caller']) == (
+            True, {'path': MEMORY_READS, 'symbol': 'MemoryReads.get_entity'})
+        assert (record['n']['production'], record['n']['production_caller']) == (False, None)
 
 
 class TestRunConcurrent:
