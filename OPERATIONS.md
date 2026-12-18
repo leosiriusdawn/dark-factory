@@ -2869,7 +2869,9 @@ therefore reports each such single request that settles on main, and the
 harness writes the done itself as the request settles
 (`orchestrator/src/orchestrator/carrier_landing.py::CarrierLandingCloser`).
 It acts only on a task that is still `merge-deferred` and that no workflow
-holds:
+holds (`Scheduler.is_workflow_held`). The file hold the carrier's own merge
+took at submit (see "File holds for a merge no workflow awaits" below) is not
+a workflow, so it does not stop the close:
 
 - **The lane landed it** → `done`, provenance kind `merged`, at the commit
   the lane advanced main to. This holds for a rebased landing too.
@@ -3218,6 +3220,73 @@ interpreter:
 
 PRD §2 item 5 (Gate 2) compares a fortnight before the switch is turned on
 with one after; `--since`/`--until` pin a window and `--json` dumps the rows.
+
+### File holds for a merge no workflow awaits (tasks 10093, 10214)
+
+A merge submitted for a task no workflow holds would otherwise leave that
+task's files free while the merge waits in the queue. Two doors submit such a
+merge: the `merge_request` MCP tool (a hand carry) and the stranded
+verified-green reaper. At either, the merge takes the task's files that are
+free, and holds them until the merge resolves.
+
+**What it takes.** The keys of the task's declared files (`metadata.files`)
+plus the files its branch changes, derived as every start derives them. They
+are taken through the same count every start uses
+(`orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds.take_for_merge`).
+A key another task holds or parks is named, not taken. The take never refuses
+the merge and never waits. It is taken just before the request is journalled,
+so the journal records the keys taken (`held_lock_keys`). "No workflow holds"
+means the task is not dispatched and holds no locks, or holds only another
+merge request's hold, which the new request inherits.
+
+**The holder.** The task becomes a sealed hand-carry holder: a restored hold
+of kind `submitted_request`. With `early_start` on, a start that takes one of
+its files is built on it (see "Starts on queued work" above). With
+`early_start` off, that start waits. A held task in `blocked`, `deferred` or
+`merge-deferred` is never started by the hold.
+
+**How to read it.**
+
+- The `merge_request` response carries `held_for_merge` (the keys taken) and
+  `held_by_others` (each contested key with its holders: `task_id` and
+  `kind`). Both are `[]` when nothing was taken.
+- The `merge_queued` event carries the same two lists, and `source` names the
+  door: `mcp` or `stranded-reaper`.
+- A `lock_acquired` event with `reason: submitted_merge` is the take.
+  After a restart, the re-take carries `reason: recovered_merge`.
+- `get_scheduler_state` field `held_by_task` lists the task with its keys.
+
+**When the hold ends.** At the request's outcome, through the one owner of
+outcomes no workflow awaits,
+`orchestrator/src/orchestrator/recovered_merge_owner.py::RecoveredMergeOwner`:
+
+- A landing: a `pending` or `in-progress` task is marked done through the
+  landed-outbox reconcile, and a `merge-deferred` carrier by
+  `orchestrator/src/orchestrator/carrier_landing.py::CarrierLandingCloser`.
+  `blocked` and `deferred` tasks keep their status.
+- A fixable failure of a `pending` or `in-progress` task rejoins its
+  workflow, and the hold passes to the rejoin stamp (see "Restart rejoin"
+  above).
+- A durable failure blocks a `pending` or `in-progress` task with one L1 from
+  `harness-recovered-merge-owner`, whose detail names the door. Other
+  statuses are left as they are. The reaper's own born-at-L2
+  `stranded_merge_failed` record is filed as before.
+- A cancel (`merge_cancel`) releases the hold.
+
+**At a restart.** A journalled request that recorded `held_lock_keys` re-takes
+exactly those keys, whatever its task's status. A request that recorded none
+re-takes its journalled task files' keys only for an `in-progress` task
+(task 10093).
+
+**The accepted residual** (Leo's ruling of 2026-11-15). When another task
+holds one of the files, the merge still proceeds and lands, and that holder
+then builds on a changed base. The safety net is the re-verify of a merge
+rebased onto overlapping changes
+(`orchestrator/src/orchestrator/merge_lane/gates.py::_disjoint_skip_blockers`).
+
+**Not covered.** A branch that is not a task, a task that was mid-work at a
+stop, reservations, architect-desync submissions (their workflow holds the
+files) and auto-chain successors (kill-switch off).
 
 ### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
 
