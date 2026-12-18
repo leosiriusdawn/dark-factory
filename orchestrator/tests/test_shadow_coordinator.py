@@ -1167,6 +1167,34 @@ async def test_planning_done_opens_an_implementer_cell_only_for_the_implementer_
 
 
 @pytest.mark.asyncio
+async def test_a_mis_roled_configured_name_is_a_role_not_admitted_skip_once_per_block(
+    tmp_path, costs,
+):
+    implementer = metered_native_config().name
+    rig = build_coordinator(tmp_path, costs, config=shadow_config(
+        shapes=[ShadowShape.ARCHITECT], candidates=[implementer, _ARCHITECT_CANDIDATE],
+    ))
+
+    def skips_naming_the_implementer() -> list[dict]:
+        return [
+            row['data'] for row in rig.events_of(EventType.shadow_cell_skipped)
+            if row['data']['candidate'] == implementer
+        ]
+
+    await _plan_entry(rig, make_task('14534'))
+
+    [skip] = skips_naming_the_implementer()
+    assert (skip['shape'], skip['reason'], skip['role']) == (
+        'architect', 'role_not_admitted', 'implementer',
+    )
+    assert _shape_candidate_pairs(_cells(rig)) == [(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)]
+
+    await _plan_entry(rig, make_task('14535'))
+
+    assert len(skips_naming_the_implementer()) == 2
+
+
+@pytest.mark.asyncio
 async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path, costs):
     rig = _mixed_role_rig(tmp_path, costs, 'no-such-candidate')
 
