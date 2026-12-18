@@ -48,6 +48,12 @@ REWRITTEN_MANIFEST = (
     "file appendonly.aof.2.incr.aof seq 2 type i startoffset 0\n"
 )
 REDIS_ARGS = "--appendonly yes --appendfsync everysec"
+OWNER_TASK = "14521"
+EXPIRES_AT = "2026-12-22T12:00:00+00:00"
+OWNER_LABELS = ("--label", f"dark-factory.soak.owner-task={OWNER_TASK}",
+                "--label", f"dark-factory.soak.expires-at={EXPIRES_AT}")
+NETWORK = "falkordb-soak-14521-net"
+SOAK_CONFIG = "/var/lib/falkordb/soak-replica.conf"
 FALKORDB_ARGS = "MAX_QUEUED_QUERIES 25 TIMEOUT 30000 RESULTSET_SIZE 10000"
 POLL_SECS = 2
 
@@ -85,6 +91,18 @@ class FakeContainer:
     polls: int = 0
     manifest: str = MANIFEST
     logs: list[str] = dataclasses.field(default_factory=list)
+    env: dict[str, str] = dataclasses.field(default_factory=dict)
+    network: str | None = None
+    files: dict[str, str] = dataclasses.field(default_factory=dict)
+    config_file_override: str | None = None
+
+    @property
+    def config_file(self) -> str:
+        """redis-server reads a leading non-option argument as its config file; INFO server reports it."""
+        if self.config_file_override is not None:
+            return self.config_file_override
+        tokens = self.env.get("REDIS_ARGS", "").split()
+        return tokens[0] if tokens and not tokens[0].startswith("--") else ""
 
     @property
     def boot(self) -> Boot:
@@ -110,6 +128,8 @@ class FakeDocker:
         self.containers = {name: FakeContainer(list(boots)) for name, boots in (containers or {}).items()}
         self.planned = dict(planned or {})
         self.commands: list[tuple[str, ...]] = []
+        self.networks: dict[str, tuple[str, ...]] = {}
+        self.config_file_overrides: dict[str, str] = {}
 
     def issued(self, *prefix: str) -> list[tuple[str, ...]]:
         return [command for command in self.commands if command[:len(prefix)] == prefix]
@@ -125,11 +145,11 @@ class FakeDocker:
         if verb == "exec":
             return self._exec(command[2], command[3:])
         if verb == "create":
-            name = command[command.index("--name") + 1]
-            self.containers[name] = FakeContainer(self.planned.pop(name), status="created", boot_index=-1)
-            return CommandResult(0, "c0ffee\n", "")
+            return self._create(command)
         if verb == "cp":
-            return CommandResult(0, "", "")
+            return self._cp(command[2], command[3])
+        if verb == "network":
+            return self._network(command[2:])
         if verb == "start":
             if self.containers[command[2]].status != "running":
                 self.containers[command[2]].start()
@@ -146,6 +166,32 @@ class FakeDocker:
         if verb == "rm":
             return CommandResult(0, command[-1] + "\n", "")
         raise AssertionError(f"unexpected command {command!r}")
+
+    def _create(self, command: tuple[str, ...]) -> CommandResult:
+        name = command[command.index("--name") + 1]
+        env = dict(command[i + 1].partition("=")[::2] for i, word in enumerate(command) if word == "-e")
+        network = command[command.index("--network") + 1] if "--network" in command else None
+        if network is not None and network not in self.networks:
+            return CommandResult(1, "", f"Error response from daemon: network {network} not found")
+        self.containers[name] = FakeContainer(self.planned.pop(name), status="created", boot_index=-1, env=env,
+                                              network=network,
+                                              config_file_override=self.config_file_overrides.get(name))
+        return CommandResult(0, "c0ffee\n", "")
+
+    def _cp(self, source: str, dest: str) -> CommandResult:
+        name, colon, path = dest.partition(":")
+        if colon and not source.endswith("/."):
+            self.containers[name].files[path] = Path(source).read_text()
+        return CommandResult(0, "", "")
+
+    def _network(self, args: tuple[str, ...]) -> CommandResult:
+        if args[0] == "create":
+            self.networks[args[-1]] = args[1:-1]
+            return CommandResult(0, "n0ffee\n", "")
+        if args[0] == "rm":
+            self.networks.pop(args[1], None)
+            return CommandResult(0, args[1] + "\n", "")
+        raise AssertionError(f"unexpected network command {args!r}")
 
     def _inspect_state(self, name: str) -> CommandResult:
         container = self.containers.get(name)
@@ -170,6 +216,8 @@ class FakeDocker:
             return CommandResult(0, container.manifest, "")
         if args == ("redis-cli", "PING"):
             return self._ping(container)
+        if args == ("redis-cli", "INFO", "server"):
+            return CommandResult(0, f"# Server\r\nredis_version:7.4.2\r\nconfig_file:{container.config_file}\r\n", "")
         raise AssertionError(f"unexpected exec {args!r}")
 
     def _ping(self, container: FakeContainer) -> CommandResult:
@@ -292,9 +340,10 @@ class TestWaitUntilServed:
             setattr(outcome, field, OutcomeKind.STALLED)
 
 
-def _start_argv(out: Path, *extra: str, name: str = NAME) -> list[str]:
+def _start_argv(out: Path, *extra: str, name: str = NAME, expires_at: str = EXPIRES_AT) -> list[str]:
     return ["start", "--name", name, "--image", IMAGE, "--redis-args", REDIS_ARGS,
-            "--falkordb-args", FALKORDB_ARGS, "--deadline-secs", "600", "--out", str(out), *extra]
+            "--falkordb-args", FALKORDB_ARGS, "--owner-task", OWNER_TASK, "--expires-at", expires_at,
+            "--deadline-secs", "600", "--out", str(out), *extra]
 
 
 class TestStart:
@@ -317,7 +366,7 @@ class TestStart:
 
         assert rc == 0
         assert docker.commands[:3] == [
-            ("docker", "create", "--name", NAME, "--restart", "no", "--memory", "16g",
+            ("docker", "create", "--name", NAME, "--restart", "no", "--memory", "16g", *OWNER_LABELS,
              "-p", "127.0.0.1::6379", "-e", f"REDIS_ARGS={REDIS_ARGS}", "-e", f"FALKORDB_ARGS={FALKORDB_ARGS}",
              IMAGE),
             ("docker", "cp", f"{data}/.", f"{NAME}:/var/lib/falkordb/data/"),
@@ -350,6 +399,140 @@ class TestStart:
         assert record["outcome"]["exit_code"] == 139
         assert record["host_port"] is None
         assert docker.issued("docker", "port") == []
+
+    def test_labels_the_container_with_its_owner_and_expiry_and_records_both(self, tmp_path: Path) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_start_argv(out))
+
+        assert rc == 0
+        create = docker.issued("docker", "create")[0]
+        assert create[8:12] == OWNER_LABELS
+        record = _record(out)
+        assert (record["owner_task"], record["expires_at"]) == (int(OWNER_TASK), EXPIRES_AT)
+
+    @pytest.mark.parametrize("expires_at", ["2026-12-22T12:00:00", "next tuesday", ""])
+    def test_an_expiry_without_an_offset_or_unparseable_exits_2_before_any_docker_command(
+            self, tmp_path: Path, expires_at: str) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_start_argv(out, expires_at=expires_at))
+
+        assert rc == 2
+        assert docker.commands == []
+        assert not out.exists()
+
+    @pytest.mark.parametrize("option", ["--owner-task", "--expires-at"])
+    def test_owner_task_and_expiry_are_required(self, tmp_path: Path, option: str) -> None:
+        argv = _start_argv(tmp_path / "rec.json")
+        at = argv.index(option)
+        del argv[at:at + 2]
+        docker = FakeDocker(planned={NAME: [Boot()]})
+
+        with pytest.raises(SystemExit) as raised:
+            _main(docker, FakeClock(), *argv)
+
+        assert raised.value.code == 2
+        assert docker.commands == []
+
+    def test_a_pair_member_joins_the_network_and_boots_from_an_empty_soak_config(self, tmp_path: Path) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        docker.networks[NETWORK] = ()
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_start_argv(out, "--network", NETWORK))
+
+        assert rc == 0
+        create = docker.issued("docker", "create")[0]
+        assert create[create.index("--network") + 1] == NETWORK
+        assert f"REDIS_ARGS={SOAK_CONFIG} {REDIS_ARGS}" in create
+        copies = [c for c in docker.issued("docker", "cp") if c[3] == f"{NAME}:{SOAK_CONFIG}"]
+        assert len(copies) == 1
+        assert docker.commands.index(copies[0]) < docker.commands.index(("docker", "start", NAME))
+        assert docker.containers[NAME].files[SOAK_CONFIG] == ""
+        assert not SOAK_CONFIG.startswith("/var/lib/falkordb/data/")
+        record = _record(out)
+        assert (record["network"], record["redis_args"], record["config_file"]) == (NETWORK, REDIS_ARGS, SOAK_CONFIG)
+
+    def test_a_pair_member_whose_server_read_another_config_fails_and_records_it(self, tmp_path: Path) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        docker.networks[NETWORK] = ()
+        docker.config_file_overrides[NAME] = ""
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_start_argv(out, "--network", NETWORK))
+
+        assert rc == 1
+        record = _record(out)
+        assert record["outcome"]["kind"] == "served"
+        assert record["config_file"] == ""
+
+    def test_a_single_server_gets_no_network_and_no_soak_config(self, tmp_path: Path) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_start_argv(out))
+
+        assert rc == 0
+        create = docker.issued("docker", "create")[0]
+        assert "--network" not in create
+        assert f"REDIS_ARGS={REDIS_ARGS}" in create
+        assert docker.issued("docker", "cp") == []
+        assert _record(out)["network"] is None
+
+    @pytest.mark.parametrize("network", ["docker-falkordb-net", "bridge", "host", "my-falkordb-soak-net",
+                                         PRIVATE_NAME_PREFIX])
+    def test_refuses_a_non_private_network_before_any_docker_command(self, tmp_path: Path, network: str) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_start_argv(out, "--network", network))
+
+        assert rc != 0
+        assert docker.commands == []
+        assert not out.exists()
+
+
+class TestNetworks:
+    def test_create_network_labels_it_with_owner_and_expiry(self) -> None:
+        docker = FakeDocker()
+
+        rc = main(["create-network", "--name", NETWORK, "--owner-task", OWNER_TASK, "--expires-at", EXPIRES_AT],
+                  run=docker)
+
+        assert rc == 0
+        assert docker.commands == [("docker", "network", "create", *OWNER_LABELS, NETWORK)]
+
+    def test_remove_network_removes_it(self) -> None:
+        docker = FakeDocker()
+        docker.networks[NETWORK] = ()
+
+        rc = main(["remove-network", "--name", NETWORK], run=docker)
+
+        assert rc == 0
+        assert docker.commands == [("docker", "network", "rm", NETWORK)]
+
+    @pytest.mark.parametrize("network", ["docker-falkordb-net", "bridge", "my-falkordb-soak-net"])
+    def test_both_refuse_a_non_private_name_before_any_docker_command(self, network: str) -> None:
+        docker = FakeDocker()
+
+        created = main(["create-network", "--name", network, "--owner-task", OWNER_TASK,
+                        "--expires-at", EXPIRES_AT], run=docker)
+        removed = main(["remove-network", "--name", network], run=docker)
+
+        assert (created != 0, removed != 0) == (True, True)
+        assert docker.commands == []
+
+    def test_create_network_refuses_an_expiry_without_an_offset(self) -> None:
+        docker = FakeDocker()
+
+        rc = main(["create-network", "--name", NETWORK, "--owner-task", OWNER_TASK,
+                   "--expires-at", "2026-12-22T12:00:00"], run=docker)
+
+        assert rc == 2
+        assert docker.commands == []
 
 
 def _soak_argv(out: Path, *, restarts: int, mode: str, name: str = NAME) -> list[str]:
