@@ -57,7 +57,7 @@ from shared.invocation_outcome import (
     NEAR_CAP_PREFIXES,
 )
 from shared.testing import claim_probe, drive_to
-from shared.usage_gate import InvokeSlot, UsageGate, _read_oauth_token
+from shared.usage_gate import UsageGate, _read_oauth_token
 
 pytestmark = pytest.mark.medium
 
@@ -1878,31 +1878,6 @@ class TestReleaseProbeSlot:
         assert gate.capped_account_names == ('a',)  # capped state untouched
         assert gate.is_paused is True  # still closed — NOT re-opened
         assert gate.try_lease() is None
-
-    async def test_near_cap_via_detect_cap_hit_releases_probe(self):
-        """Near-cap detected while PROBE_IN_FLIGHT must still release the probe
-        claim: a near-cap is annotation-only and never moves the phase, so
-        only the slot's explicit release reopens the gate. Scoped counterpart:
-        ``test_usage_gate_scope_attribution.py::TestScopedCapHitReleasesProbeSlot``.
-        """
-        gate = make_gate(['a'])
-        # make_gate leaves wait_for_reset off, so the drive starts no resume
-        # loop; before_invoke() then performs the genuine PROBING ->
-        # PROBE_IN_FLIGHT claim.
-        drive_to(gate, 'a', AccountPhase.PROBING)
-        lease = await gate.before_invoke(scope=None)
-        assert account(gate, 'a').phase is AccountPhase.PROBE_IN_FLIGHT
-        assert gate.try_lease() is None  # single-account gate closed by the claim
-        slot = InvokeSlot(gate, lease, scope=None)
-
-        assert slot.detect_cap_hit(self._NEAR, '') is True
-
-        snap = account(gate, 'a')
-        assert snap.near_cap is True  # annotation kept
-        assert snap.phase is AccountPhase.AVAILABLE
-        reopened = gate.try_lease()
-        assert reopened is not None
-        assert reopened.name == 'a'
 
 
 # =========================================================================

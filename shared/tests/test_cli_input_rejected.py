@@ -43,6 +43,7 @@ from shared.invocation_outcome import (
 )
 from shared.testing import make_gate_mock
 from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import AccountVerdict
 
 # The two stderr lines observed verbatim in esc-3118-1 (2026-07-28 ~16:31Z).
 FAST_EXIT_STDERR = (
@@ -479,8 +480,8 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
         """Wrap ``gate.invoke_slot`` so every yielded slot is captured.
 
         ``make_gate_mock`` builds a fresh slot per ``__aenter__`` inside its
-        own closure, so the only way to assert on what production passed to
-        ``slot.report(...)`` is to intercept the context manager here.
+        own closure, so the only way to assert on the verdict each slot's
+        ``observe`` gave is to intercept the context manager here.
         """
         slots: list = []
         inner = gate.invoke_slot
@@ -508,7 +509,12 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
         return parse_claude_output(_fast_exit_subprocess(duration_ms=2100))
 
     async def test_no_account_is_ever_reported_capped(self):
-        gate = make_gate_mock(account_count=2)
+        max_attempts = 2
+        # The verdicts double refuses NOT_ACCOUNT for a result classified as
+        # CapHit, so a rejection misread as a cap fails the run loudly.
+        gate = make_gate_mock(
+            account_count=2, verdicts=[AccountVerdict.NOT_ACCOUNT] * max_attempts,
+        )
         slots = self._capture_slots(gate)
         result = self._fast_variant()
         calls: list[dict] = []
@@ -525,7 +531,7 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
             gate,
             'test[cli-input-rejected]',
             invoke_fn=fake_invoke,
-            max_cap_retries=2,
+            max_cap_retries=max_attempts,
             backend='claude',
             prompt='hi',
             clock=clock,
@@ -533,12 +539,10 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
 
         assert returned.success is False, 'the rejection is returned to the caller as-is'
         assert calls, 'the fake CLI was never invoked'
-        # No CapHit may be handed to slot.report() -- the direct observable.
-        reported = [
-            call.args[0] for slot in slots for call in slot.report.call_args_list if call.args
-        ]
-        assert not any(isinstance(outcome, CapHit) for outcome in reported), (
-            f'a pre-turn CLI rejection was reported as a cap hit: {reported!r}'
+        # Every attempt's observe named no account fault -- the direct observable.
+        verdicts = [slot.verdict for slot in slots]
+        assert verdicts and all(v is AccountVerdict.NOT_ACCOUNT for v in verdicts), (
+            f'a pre-turn CLI rejection was observed as an account verdict: {verdicts!r}'
         )
         # ...and the gate's cap-detected transition is not taken by any route.
         gate._handle_cap_detected.assert_not_called()
