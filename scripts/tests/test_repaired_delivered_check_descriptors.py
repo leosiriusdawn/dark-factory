@@ -184,11 +184,12 @@ _RETARGETED_AFTER_4857 = [_STORE_RECORDS_MODULE, _CODEC_READERS_LEFT, _CODEC_LEF
 
 # Task 12041: re-pointed after task 14532 retired Terra; the task-record half is
 # operational ticket tkt_0RY9PR4C4SZG03FC7EJADNNKT8.
+_CODEX_CONFIGS = "orchestrator/src/orchestrator/evals/configs.py"
 _CODEX_ARMS = (
     "plans/live-shadow-eval-prd.capability-manifest.yaml",
     5384, "γ", "codex-arms-astra-sol-terra",
     {"kind": "grep", "pattern": r"^CODEX_(SOL|ASTRA)_MODEL = 'gpt-6\.[0-9]+-(sol|astra)'",
-     "expect": "present", "paths": ["orchestrator/src/orchestrator/evals/configs.py"]},
+     "expect": "present", "paths": [_CODEX_CONFIGS]},
 )
 _REPOINTED_AFTER_SLATE_CHANGE = [_CODEX_ARMS]
 
@@ -452,33 +453,6 @@ def test_quality_boundary_gate_follows_the_test_file_not_the_prose(
     )
 
 
-
-_CODEX_CONFIGS = "orchestrator/src/orchestrator/evals/configs.py"
-
-
-@pytest.mark.parametrize(
-    "source,expected",
-    [
-        pytest.param("CODEX_SOL_MODEL = 'gpt-6.2-sol'\n", CheckOutcome.PASS, id="sol-only"),
-        pytest.param("CODEX_ASTRA_MODEL = 'gpt-6.3-astra'\n", CheckOutcome.PASS, id="astra-only"),
-        pytest.param("CODEX_TERRA_MODEL = 'gpt-6.1-terra'\n", CheckOutcome.FAIL, id="terra-only"),
-        pytest.param("# CODEX_SOL_MODEL = 'gpt-6.2-sol'\n", CheckOutcome.FAIL, id="comment-only"),
-    ],
-)
-def test_codex_arms_gate_follows_a_surviving_arm_constant(
-        tmp_path, sidecar_rows, source, expected):
-    """Either surviving gpt-6.x Codex arm constant delivers; the retired Terra arm
-    and a commented-out assignment do not."""
-    row = _sidecar_row(sidecar_rows, _CODEX_ARMS)
-    repo = committed_repo(tmp_path / "evals", {_CODEX_CONFIGS: source})
-
-    outcome = evaluate_row(row, repo_root=repo, ref="HEAD")
-    assert outcome is expected, (
-        f"task 5384's delivered_check evaluates {outcome.value} on a configs.py "
-        f"holding only {source!r}; it must follow a surviving Codex arm constant, "
-        f"not prose and not the retired Terra arm."
-    )
-
 _METADATA_ROW_TEXT_DEF = "def metadata_row_text(row):\n    return ''\n"
 
 
@@ -589,4 +563,28 @@ def test_codec_left_gate_holds_where_the_readers_line_grep_cannot_see(
         f"task 9243's codec checks evaluate {outcomes} on a tree holding "
         f"{sorted(files)}; codec-left-the-service must hold the gate while "
         f"memory_service.py defines metadata_row_text and open once it does not."
+    )
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        pytest.param("CODEX_SOL_MODEL = 'gpt-6.2-sol'\n", CheckOutcome.PASS, id="sol-only"),
+        pytest.param("CODEX_ASTRA_MODEL = 'gpt-6.3-astra'\n", CheckOutcome.PASS, id="astra-only"),
+        pytest.param("CODEX_TERRA_MODEL = 'gpt-6.1-terra'\n", CheckOutcome.FAIL, id="terra-only"),
+        pytest.param("# CODEX_SOL_MODEL = 'gpt-6.2-sol'\n", CheckOutcome.FAIL, id="comment-only"),
+    ],
+)
+def test_codex_arms_gate_follows_a_surviving_arm_constant(
+        tmp_path, sidecar_rows, source, expected):
+    """Either surviving gpt-6.x Codex arm constant delivers; the retired Terra arm
+    and a commented-out assignment do not."""
+    row = _sidecar_row(sidecar_rows, _CODEX_ARMS)
+    repo = committed_repo(tmp_path / "evals", {_CODEX_CONFIGS: source})
+
+    outcome = evaluate_row(row, repo_root=repo, ref="HEAD")
+    assert outcome is expected, (
+        f"task 5384's delivered_check evaluates {outcome.value} on a configs.py "
+        f"holding only {source!r}; it must follow a surviving Codex arm constant, "
+        f"not prose and not the retired Terra arm."
     )
