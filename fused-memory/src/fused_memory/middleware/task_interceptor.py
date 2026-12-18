@@ -2011,6 +2011,7 @@ class TaskInterceptor:
                 # (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
                 dependency_statuses = await recon_write_policy.read_dependency_statuses(
                     tm, before, project_root=project_root, tag=tag,
+                    root_for_project=self._prefix_registry.root_for_project,
                 )
                 verdict = await recon_write_policy.check(
                     'set_task_status',
