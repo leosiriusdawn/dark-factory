@@ -401,9 +401,12 @@ against code on 2026-10-26 (task 6082).
   (`SlotLease.release` → `Scheduler.release`). The row is left
   `(in-progress, NULL claimant)`, an ordinary strand for the stranded
   sweep rather than the actively-held LEAVE described above. Task 5735
-  owns making that contract explicit; task 6119 owns
-  `TaskWorkflow._apply_revalidation_skip` falling through on a
-  not-applied result instead of exiting.
+  owns making that contract explicit. Task 6119 routes a not-applied
+  result on the revalidation-skip path
+  (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._apply_revalidation_skip`)
+  through `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_lock_conflict`
+  like the other plan-boundary consumers, instead of falling through to
+  the architect.
 - **E7 — the recovery veto is `bool(open)` at any level/severity**,
   five hand-rolled copies (task_ground_truth `_shape`; harness
   `:5560`; scheduler `:5719`; harness `:11759`+`:11373`), silent at
