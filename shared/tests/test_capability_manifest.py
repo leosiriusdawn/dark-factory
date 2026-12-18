@@ -66,6 +66,7 @@ from shared.capability_manifest import (
     canonical_check_entries,
     checks_digest,
     load_capability_manifest,
+    mechanical_check_entries,
     metadata_check_entry,
     parse_capability_manifest,
     read_blob_text,
@@ -1751,7 +1752,49 @@ class TestDescriptorPremise:
         assert with_premise == DeliveredCheckMeta.model_validate(self.PATH_ABSENT)
 
 
-_GREP_ENTRY = {'name': 'cap-a', 'kind': 'grep', 'pattern': 'Foo', 'expect': 'present'}
+def _capability(name: str, check: DeliveredCheck | None) -> ManifestCapability:
+    return ManifestCapability(name=name, binding='b', verdict='PASS', delivered_check=check)
+
+
+class TestMechanicalCheckEntries:
+    """mechanical_check_entries — the one per-label sidecar → metadata copy rule."""
+
+    def test_keeps_mechanical_checks_in_capability_order_through_the_one_copy(self):
+        zeta = DeliveredCheck(kind='grep', pattern='Foo', expect='present', paths=['orchestrator'])
+        alpha = DeliveredCheck(kind='script', script='scripts/x.sh', args=['--a'], timeout_secs=30)
+        mid = DeliveredCheck.model_validate({'kind': 'path', 'expect': 'absent', 'paths': ['a.py']})
+        block = ManifestTask(
+            label='α',
+            capabilities=[
+                _capability('zeta_grep', zeta),
+                _capability('manual_cap', DeliveredCheck(kind='manual', reason='by hand')),
+                _capability('no_check', None),
+                _capability('alpha_script', alpha),
+                _capability('mid_path', mid),
+            ],
+        )
+        # Manual and checkless capabilities are dropped; zeta stays before
+        # alpha (sidecar order, not name or canonical order); each entry is
+        # the metadata_check_entry copy.
+        assert mechanical_check_entries(block) == [
+            metadata_check_entry('zeta_grep', zeta),
+            metadata_check_entry('alpha_script', alpha),
+            metadata_check_entry('mid_path', mid),
+        ]
+
+    @pytest.mark.parametrize(
+        'capabilities',
+        [
+            [_capability('manual_cap', DeliveredCheck(kind='manual', reason='by hand'))],
+            [],
+        ],
+        ids=['manual-only', 'no-capabilities'],
+    )
+    def test_a_block_with_no_mechanical_check_yields_an_empty_list(self, capabilities):
+        assert mechanical_check_entries(ManifestTask(label='α', capabilities=capabilities)) == []
+
+
+_GREP_ENTRY ={'name': 'cap-a', 'kind': 'grep', 'pattern': 'Foo', 'expect': 'present'}
 _PATH_ENTRY = {'name': 'cap-b', 'kind': 'path', 'expect': 'present', 'paths': ['a.py']}
 
 
@@ -1968,6 +2011,7 @@ class TestResyncSurfaceExports:
             'DeliveredChecksStamp',
             'canonical_check_entries',
             'checks_digest',
+            'mechanical_check_entries',
             'read_blob_text',
             'resolve_ref_commit',
             'tracked_sidecar_blobs',
