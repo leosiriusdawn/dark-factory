@@ -13,6 +13,8 @@ in for time.
 import dataclasses
 import json
 import os
+import subprocess
+import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -97,6 +99,23 @@ class FakeContainer:
     files: dict[str, str] = dataclasses.field(default_factory=dict)
     config_file_override: str | None = None
     labels: dict[str, str] | None = None
+    # Replication model: a REPLICAOF link comes up after ``link_polls`` INFO replication reads; once up, the
+    # replica's offset lags the master's for ``lag_reads`` more reads. Linking bumps the MASTER's sync_full
+    # or sync_partial_ok, as this container's ``resync`` says.
+    role: str = "master"
+    master_host: str | None = None
+    link_polls: int = 2
+    link_reads_left: int = 0
+    lag_reads: int = 0
+    lag_reads_left: int = 0
+    resync: str = "full"
+    repl_offset: int = 5000
+    sync_full: int = 0
+    sync_partial_ok: int = 0
+    keys: int = 0
+    flushall_leaves: int = 0
+    exit_after_info_reads: int | None = None
+    info_reads: int = 0
 
     @property
     def config_file(self) -> str:
@@ -231,7 +250,82 @@ class FakeDocker:
             return self._ping(container)
         if args == ("redis-cli", "INFO", "server"):
             return CommandResult(0, f"# Server\r\nredis_version:7.4.2\r\nconfig_file:{container.config_file}\r\n", "")
+        if args == ("redis-cli", "INFO", "replication"):
+            return self._info_replication(name, container)
+        if args == ("redis-cli", "INFO", "stats"):
+            return CommandResult(0, _info("Stats", sync_full=container.sync_full,
+                                          sync_partial_ok=container.sync_partial_ok), "")
+        if args[:2] == ("redis-cli", "REPLICAOF"):
+            return self._replicaof(container, args[2:])
+        if args == ("redis-cli", "FLUSHALL"):
+            if container.role != "master":
+                return CommandResult(0, "READONLY You can't write against a read only replica.\n", "")
+            container.keys = container.flushall_leaves
+            return CommandResult(0, "OK\n", "")
+        if args == ("redis-cli", "DBSIZE"):
+            return CommandResult(0, f"{container.keys}\n", "")
+        if args[0] == "cat" and len(args) == 2:
+            if args[1] not in container.files:
+                return CommandResult(1, "", f"cat: can't open '{args[1]}': No such file or directory\n")
+            return CommandResult(0, container.files[args[1]], "")
+        if args[:2] == ("sh", "-c"):
+            return self._sh(container, args[2], args[3:])
         raise AssertionError(f"unexpected exec {args!r}")
+
+    def _sh(self, container: FakeContainer, script: str, positional: tuple[str, ...]) -> CommandResult:
+        """Run the harness's own script under a real sh, with the container paths mapped to host files."""
+        with tempfile.TemporaryDirectory(prefix="fake-docker-sh-") as sh_dir:
+            mapped = {path: Path(sh_dir) / str(index) for index, path in enumerate(container.files)}
+            for path, host in mapped.items():
+                host.write_text(container.files[path])
+            assert all(arg in mapped or not arg.startswith("/") for arg in positional), positional
+            host_args = [str(mapped.get(arg, arg)) for arg in positional]
+            done = subprocess.run(["sh", "-c", script, *host_args], capture_output=True, text=True, timeout=10)
+            for path, host in mapped.items():
+                container.files[path] = host.read_text()
+        return CommandResult(done.returncode, done.stdout, done.stderr)
+
+    def _replicaof(self, container: FakeContainer, args: tuple[str, ...]) -> CommandResult:
+        if args == ("NO", "ONE"):
+            container.role, container.master_host = "master", None
+            return CommandResult(0, "OK\n", "")
+        host, port = args
+        assert port == "6379", args
+        container.role, container.master_host = "slave", host
+        container.link_reads_left, container.lag_reads_left = container.link_polls, container.lag_reads
+        return CommandResult(0, "OK\n", "")
+
+    def _info_replication(self, name: str, container: FakeContainer) -> CommandResult:
+        container.info_reads += 1
+        if container.exit_after_info_reads is not None and container.info_reads >= container.exit_after_info_reads:
+            container.status, container.exit_code = "exited", 139
+            return CommandResult(1, "", "Error: server closed the connection")
+        if container.role == "master":
+            replicas = sum(other.role == "slave" and other.master_host == name for other in self.containers.values())
+            return CommandResult(0, _info("Replication", role="master", connected_slaves=replicas,
+                                          master_repl_offset=container.repl_offset), "")
+        master = self.containers.get(container.master_host or "")
+        if container.link_reads_left > 0:
+            container.link_reads_left -= 1
+            if container.link_reads_left == 0 and master is not None:
+                self._link(container, master)
+        up = container.link_reads_left == 0 and master is not None
+        offset = master.repl_offset if up and master is not None else 0
+        if up and container.lag_reads_left > 0:
+            container.lag_reads_left -= 1
+            offset -= 100
+        return CommandResult(0, _info(
+            "Replication", role="slave", master_host=container.master_host, master_port=6379,
+            master_link_status="up" if up else "down", master_sync_in_progress=0 if up else 1,
+            slave_repl_offset=offset, master_repl_offset=offset, connected_slaves=0), "")
+
+    @staticmethod
+    def _link(replica: FakeContainer, master: FakeContainer) -> None:
+        if replica.resync == "full":
+            master.sync_full += 1
+            replica.keys = master.keys
+        else:
+            master.sync_partial_ok += 1
 
     def _ping(self, container: FakeContainer) -> CommandResult:
         boot = container.boot
@@ -245,6 +339,10 @@ class FakeDocker:
         if container.polls <= boot.refused_polls + boot.loading_polls:
             return CommandResult(0, LOADING + "\n", "")
         return CommandResult(0, "PONG\n", "")
+
+
+def _info(section: str, **fields: object) -> str:
+    return f"# {section}\r\n" + "".join(f"{key}:{value}\r\n" for key, value in fields.items())
 
 
 def _wait(docker: FakeDocker, clock: FakeClock, deadline_secs: float = 120) -> StartOutcome:
@@ -610,6 +708,137 @@ class TestExpired:
         assert rc == 1
         assert _record(out)["containers"] == [{"name": NAME, "state": "expired", "owner_task": int(OWNER_TASK),
                                                "expires_at": "2026-12-20T11:00:00+00:00"}]
+
+
+MASTER = "falkordb-soak-14521-m"
+REPLICA = "falkordb-soak-14521-r"
+
+
+def _pair_docker(*, master_keys: int = 40) -> FakeDocker:
+    """Two running pair members on NETWORK, neither yet replicating; their soak configs are empty."""
+    docker = FakeDocker({MASTER: [Boot()], REPLICA: [Boot()]})
+    docker.networks[NETWORK] = ()
+    for name in (MASTER, REPLICA):
+        container = docker.containers[name]
+        container.env = {"REDIS_ARGS": f"{SOAK_CONFIG} {REDIS_ARGS}"}
+        container.network = NETWORK
+        container.files[SOAK_CONFIG] = ""
+    docker.containers[MASTER].keys = master_keys
+    return docker
+
+
+def _linked_pair_docker(*, master_keys: int = 40) -> FakeDocker:
+    """REPLICA already a linked replica of MASTER, after one full sync, with its soak config saying so."""
+    docker = _pair_docker(master_keys=master_keys)
+    replica, master = docker.containers[REPLICA], docker.containers[MASTER]
+    replica.role, replica.master_host = "slave", MASTER
+    replica.files[SOAK_CONFIG] = f"replicaof {MASTER} 6379\n"
+    master.sync_full, replica.keys = 1, master_keys
+    return docker
+
+
+def _pair_main(docker: FakeDocker, command: str, out: Path, *, replica: str = REPLICA, master: str = MASTER,
+               deadline_secs: int = 60, clock: FakeClock | None = None) -> int:
+    clock = clock or FakeClock()
+    return main([command, "--replica", replica, "--master", master, "--deadline-secs", str(deadline_secs),
+                 "--out", str(out), "--poll-secs", str(POLL_SECS)],
+                run=docker, clock=clock.monotonic, sleep=clock.sleep)
+
+
+def _writes(docker: FakeDocker) -> list[tuple[str, ...]]:
+    """Every command that changes a server or its config: REPLICAOF, FLUSHALL, and sh config writes."""
+    return [command for command in docker.issued("docker", "exec")
+            if command[3:5] == ("redis-cli", "REPLICAOF") or command[3:5] == ("redis-cli", "FLUSHALL")
+            or command[3:5] == ("sh", "-c")]
+
+
+class TestReplicate:
+    @pytest.mark.parametrize(("replica", "master"), [
+        ("docker-falkordb-1", MASTER), (REPLICA, "docker-falkordb-1"),
+        ("docker-falkordb-scratch-1", MASTER), (REPLICA, "my-falkordb-soak-m"),
+    ])
+    def test_refuses_a_non_private_name_before_any_docker_command(
+            self, tmp_path: Path, replica: str, master: str) -> None:
+        docker = _pair_docker()
+
+        rc = _pair_main(docker, "replicate", tmp_path / "rec.json", replica=replica, master=master)
+
+        assert rc != 0
+        assert docker.commands == []
+
+    def test_refuses_a_replica_that_is_not_a_pair_member_before_any_write(self, tmp_path: Path) -> None:
+        docker = _pair_docker()
+        docker.containers[REPLICA].env = {"REDIS_ARGS": REDIS_ARGS}
+
+        rc = _pair_main(docker, "replicate", tmp_path / "rec.json")
+
+        assert rc != 0
+        assert _writes(docker) == []
+        assert docker.containers[REPLICA].role == "master"
+
+    def test_persists_then_attaches_then_waits_for_the_link(self, tmp_path: Path) -> None:
+        docker = _pair_docker()
+        docker.containers[REPLICA].link_polls = 3
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "replicate", out)
+
+        assert rc == 0
+        writes = _writes(docker)
+        assert [command[3:5] for command in writes] == [("sh", "-c"), ("redis-cli", "REPLICAOF")]
+        assert writes[0][2] == REPLICA
+        assert writes[1] == ("docker", "exec", REPLICA, "redis-cli", "REPLICAOF", MASTER, "6379")
+        assert docker.containers[REPLICA].files[SOAK_CONFIG] == f"replicaof {MASTER} 6379\n"
+        assert docker.containers[MASTER].files[SOAK_CONFIG] == ""
+        polls = [c for c in docker.issued("docker", "exec", REPLICA, "redis-cli", "INFO", "replication")]
+        assert len(polls) >= 3
+        assert docker.commands.index(writes[1]) < docker.commands.index(polls[0])
+        record = _record(out)
+        assert record["outcome"] == "linked"
+        assert record["seconds"] == 2 * POLL_SECS
+        assert record["config_text"] == f"replicaof {MASTER} 6379\n"
+        assert record["replica"]["role"] == "slave"
+        assert record["replica"]["master_host"] == MASTER
+        assert record["replica"]["master_link_status"] == "up"
+        assert record["replica"]["master_sync_in_progress"] == 0
+        assert record["master"]["role"] == "master"
+        assert record["master"]["connected_slaves"] == 1
+
+    def test_a_master_name_is_passed_to_the_config_write_as_an_argument_not_spliced_into_the_script(
+            self, tmp_path: Path) -> None:
+        docker = _pair_docker()
+
+        _pair_main(docker, "replicate", tmp_path / "rec.json")
+
+        [write] = [command for command in _writes(docker) if command[3:5] == ("sh", "-c")]
+        assert MASTER not in write[5]
+        assert MASTER in write[6:]
+
+    def test_a_link_still_down_at_the_deadline_times_out(self, tmp_path: Path) -> None:
+        docker = _pair_docker()
+        docker.containers[REPLICA].link_polls = 1000
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "replicate", out, deadline_secs=10)
+
+        assert rc == 1
+        record = _record(out)
+        assert record["outcome"] == "timed_out"
+        assert record["seconds"] >= 10
+        assert record["replica"]["master_link_status"] == "down"
+
+    def test_a_replica_that_exits_while_waiting_is_recorded_with_its_exit_code(self, tmp_path: Path) -> None:
+        docker = _pair_docker()
+        docker.containers[REPLICA].link_polls = 1000
+        docker.containers[REPLICA].exit_after_info_reads = 2
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "replicate", out)
+
+        assert rc == 1
+        record = _record(out)
+        assert record["outcome"] == "exited"
+        assert record["exit_code"] == 139
 
 
 class TestNetworks:
