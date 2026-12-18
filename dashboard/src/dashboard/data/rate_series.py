@@ -28,19 +28,38 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TypeVar
 
+from dashboard.data.datum import DatumState
+
 __all__ = [
     'DEFAULT_FIXED_ORIGIN',
     'MAX_ALL_DAYS',
     'MIN_PARTIAL_COVERAGE_FRACTION',
     'MONDAY_1970_EPOCH',
     'RATE_WINDOW_SPEC',
+    'BinEdge',
+    'BinLine',
+    'BinSeries',
     'CalendarStep',
     'CalendarUnit',
+    'CoverageState',
+    'Diagnostics',
     'FixedStep',
+    'Headline',
+    'Hole',
+    'HoleReason',
+    'KeyHeadline',
+    'NowBasis',
+    'RateMark',
+    'RateSeries',
+    'RateSpan',
     'RateTick',
     'RateWindowSpec',
+    'SmoothLine',
+    'SmoothSeries',
     'SourceKind',
+    'SpanKind',
     'TickLabel',
+    'WeightedInstant',
     'align_ceil',
     'align_floor',
     'build_rate_series',
@@ -430,6 +449,276 @@ def _ticks(start: datetime, end: datetime, spec: RateWindowSpec) -> tuple[RateTi
     )
 
 
+
+class SpanKind(enum.StrEnum):
+    WINDOW = 'window'
+    OBSERVED = 'observed'
+    TRUNCATED = 'truncated'
+
+
+@dataclass(frozen=True)
+class RateSpan:
+    """The exact span a series measures: never aligned to a step or tick (D6)."""
+
+    start: datetime
+    end: datetime
+    kind: SpanKind
+    requested_hours: float | None
+    truncated: bool
+    truncated_at: datetime | None
+
+    @property
+    def is_zero(self) -> bool:
+        return self.start >= self.end
+
+
+def _resolve_span(
+    spec: RateWindowSpec | None, now: datetime, store_epoch: datetime | None, has_evidence: bool,
+) -> RateSpan:
+    """C1 item 1: ``[now - window, now]``, or ``[min(store_epoch, now), now]`` capped on ``all``."""
+    if spec is not None and spec.window is not None:
+        return RateSpan(now - spec.window, now, SpanKind.WINDOW,
+                        spec.window.total_seconds() / 3600, False, None)
+    if store_epoch is None:
+        if has_evidence:
+            raise ValueError(
+                'store_epoch is required on window_key=\'all\' when any source carries '
+                'evidence: without it the observed span has no start (got store_epoch=None)',
+            )
+        return RateSpan(now, now, SpanKind.OBSERVED, None, False, None)
+    floor = now - timedelta(days=MAX_ALL_DAYS)
+    epoch = min(store_epoch, now)
+    if epoch < floor:
+        return RateSpan(floor, now, SpanKind.TRUNCATED, None, True, floor)
+    return RateSpan(epoch, now, SpanKind.OBSERVED, None, False, None)
+
+
+@dataclass(frozen=True)
+class BinEdge:
+    """One discrete bin and its exposure to the span (shared by every key)."""
+
+    start: datetime
+    end: datetime
+    covered_seconds: float
+    covered_fraction: float
+    partial: bool
+    insufficient_exposure: bool
+
+
+def _micros(delta: timedelta) -> int:
+    return delta // _ONE_MICROSECOND
+
+
+def _edges(span: RateSpan, bin_step: TimeStep, exposure_floor: float) -> list[BinEdge]:
+    """Bins from ``align_floor(span.start)`` while a bin still starts before now."""
+    edges: list[BinEdge] = []
+    start = align_floor(span.start, bin_step)
+    while start < span.end:
+        end = _next_boundary(start, bin_step)
+        covered = _micros(min(end, span.end) - max(start, span.start))
+        width = _micros(end - start)
+        fraction = covered / width
+        edges.append(BinEdge(start, end, covered / _MICROSECONDS_PER_SECOND, fraction,
+                             covered < width, fraction < exposure_floor))
+        start = end
+    return edges
+
+
+def _check_hard_bound(what: str, count: int, bound: int) -> None:
+    if count > bound:
+        raise ValueError(f'generated {count} {what}, over the hard bound of {bound}')
+
+
+@dataclass(frozen=True)
+class _Grid:
+    """Where a series is evaluated: its span, rung and generated axes."""
+
+    span: RateSpan
+    spec: RateWindowSpec
+    smooth_step: FixedStep
+    instants: tuple[datetime, ...]
+    edges: tuple[BinEdge, ...]
+    ticks: tuple[RateTick, ...]
+
+    @property
+    def trailing(self) -> timedelta:
+        return timedelta(minutes=self.spec.trailing_minutes)
+
+
+def _build_grid(
+    span: RateSpan, spec: RateWindowSpec, source_kind: SourceKind, exposure_floor: float,
+) -> _Grid:
+    step = _smooth_step_for(spec, source_kind)
+    if span.is_zero:
+        return _Grid(span, spec, step, (), (), ())
+    grid = _Grid(
+        span, spec, step,
+        instants=tuple(_boundaries(span.start, span.end, step)),
+        edges=tuple(_edges(span, spec.bin_step, exposure_floor)),
+        ticks=_ticks(span.start, span.end, spec),
+    )
+    _check_hard_bound('smooth instants', len(grid.instants), MAX_SMOOTH_POINTS)
+    _check_hard_bound('bins', len(grid.edges), MAX_BINS)
+    _check_hard_bound('ticks', len(grid.ticks), MAX_TICKS)
+    return grid
+
+
+# --- Section 2: inputs normalised into per-key tracks ------------------------
+
+
+@dataclass(frozen=True)
+class WeightedInstant:
+    """One event at *at* carrying *weight* (1.0 for a count, dollars for spend)."""
+
+    at: datetime
+    weight: float = 1.0
+
+
+@dataclass(frozen=True)
+class RateMark:
+    """A labelled instant drawn on the chart (``chart_marks.js`` style *kind*)."""
+
+    key: str
+    kind: str
+    label: str
+    at: datetime
+
+
+# --- Section 3: arithmetic over tracks ---------------------------------------
+
+
+class HoleReason(enum.StrEnum):
+    """Why a point carries no value (§5 C1 HoleReason)."""
+
+    TRAILING_WARMUP = 'trailing_warmup'
+    NO_PRODUCER = 'no_producer'
+    RETENTION_HORIZON = 'retention_horizon'
+    COLLECTOR_GAP = 'collector_gap'
+    ZERO_DENOMINATOR = 'zero_denominator'
+    SOURCE_LAG = 'source_lag'
+    SOURCE_UNAVAILABLE = 'source_unavailable'
+
+
+HOLE_PRECEDENCE: tuple[HoleReason, ...] = (
+    HoleReason.SOURCE_UNAVAILABLE,
+    HoleReason.NO_PRODUCER,
+    HoleReason.RETENTION_HORIZON,
+    HoleReason.SOURCE_LAG,
+    HoleReason.COLLECTOR_GAP,
+    HoleReason.TRAILING_WARMUP,
+    HoleReason.ZERO_DENOMINATOR,
+)
+"""Highest first: when several causes null one point, the earliest here names it (C1 item 3)."""
+
+
+class NowBasis(enum.StrEnum):
+    EXACT_NOW = 'exact_now'
+    LAST_COMPLETE_HOUR = 'last_complete_hour'
+
+
+class CoverageState(enum.StrEnum):
+    FULL = 'full'
+    PARTIAL_PRODUCER = 'partial_producer'
+    NO_PRODUCER = 'no_producer'
+    SOURCE_UNAVAILABLE = 'source_unavailable'
+    ZERO_SPAN = 'zero_span'
+
+
+@dataclass(frozen=True)
+class Hole:
+    """A maximal run of null points sharing one reason, inclusive at both ends."""
+
+    start: datetime
+    end: datetime
+    reason: HoleReason
+
+
+@dataclass(frozen=True)
+class SmoothLine:
+    key: str
+    values: tuple[float | None, ...]
+    holes: tuple[Hole, ...]
+
+
+@dataclass(frozen=True)
+class SmoothSeries:
+    step_minutes: int
+    trailing_minutes: int
+    instants: tuple[datetime, ...]
+    series: tuple[SmoothLine, ...]
+
+
+@dataclass(frozen=True)
+class BinLine:
+    key: str
+    values: tuple[float | None, ...]
+    counts: tuple[float | None, ...]
+    projected_values: tuple[float | None, ...]
+    holes: tuple[Hole, ...]
+
+
+@dataclass(frozen=True)
+class BinSeries:
+    """``width_months`` is set for calendar bins, which have no integer minutes."""
+
+    width_minutes: int | None
+    width_months: int | None
+    edges: tuple[BinEdge, ...]
+    series: tuple[BinLine, ...]
+
+
+@dataclass(frozen=True)
+class KeyHeadline:
+    now: float | None
+    mean: float | None
+    total: float | None
+    coverage_start: datetime | None
+    coverage_through: datetime | None
+    state: DatumState
+
+
+@dataclass(frozen=True)
+class Headline:
+    primary_keys: tuple[str, ...]
+    now: float | None
+    mean: float | None
+    total: float | None
+    trailing_minutes: int
+    now_basis: NowBasis
+    now_as_of: datetime
+    mean_span_seconds: float | None
+    coverage_state: CoverageState
+    by_key: Mapping[str, KeyHeadline]
+
+
+@dataclass(frozen=True)
+class Diagnostics:
+    future_excluded: int = 0
+    non_finite_excluded: int = 0
+    reopens: float = 0.0
+
+
+@dataclass(frozen=True)
+class RateSeries:
+    """One built series, mirroring the §5 C1 item 7 wire."""
+
+    span: RateSpan
+    unit: str
+    signed: bool
+    ticks: tuple[RateTick, ...]
+    smooth: SmoothSeries
+    bins: BinSeries
+    headline: Headline
+    marks: tuple[RateMark, ...]
+    diagnostics: Diagnostics
+
+
+def _bin_widths(step: TimeStep) -> tuple[int | None, int | None]:
+    if isinstance(step, FixedStep):
+        return step.minutes, None
+    return None, step.months
+
+
 def build_rate_series(
     *,
     sources: Mapping[str, Sequence[object]],
@@ -446,13 +735,47 @@ def build_rate_series(
     signed: bool = False,
     cumulative_mode: str | None = None,
     ratios: Sequence[object] = (),
-    marks: Sequence[object] = (),
+    marks: Sequence[RateMark] = (),
     sample_cadence: Sequence[tuple[timedelta | None, float]] = (),
     min_coverage_fraction: float = 0.5,
     min_partial_exposure: float = MIN_PARTIAL_COVERAGE_FRACTION,
     retention_horizon: timedelta | None = None,
-) -> object:
-    """Build one rate series (§5 C1). Span and grid arrive in task 14545 step-6."""
+) -> RateSeries:
+    """Build one rate series (§5 C1). Series arithmetic arrives in task 14545 step-8."""
     kind = _parse_enum(SourceKind, 'source_kind', source_kind)
-    spec = _fixed_spec(window_key)
-    raise NotImplementedError(f'span and grid for {kind.value} on {spec}')
+    fixed = _fixed_spec(window_key)
+    now = _require_aware('now', now)
+    if store_epoch is not None:
+        store_epoch = _require_aware('store_epoch', store_epoch)
+    has_evidence = any(len(sequence) for sequence in sources.values())
+    span = _resolve_span(fixed, now, store_epoch, has_evidence)
+    spec = fixed if fixed is not None else _resolve_all_spec(span.start, span.end)
+    grid = _build_grid(span, spec, kind, min_partial_exposure)
+    keys = tuple(sources)
+    hourly = kind is SourceKind.HOURLY_COUNTS
+    width_minutes, width_months = _bin_widths(spec.bin_step)
+    no_smooth = (None,) * len(grid.instants)
+    no_bins = (None,) * len(grid.edges)
+    return RateSeries(
+        span=span,
+        unit=unit,
+        signed=signed,
+        ticks=grid.ticks,
+        smooth=SmoothSeries(grid.smooth_step.minutes, spec.trailing_minutes, grid.instants,
+                            tuple(SmoothLine(key, no_smooth, ()) for key in keys)),
+        bins=BinSeries(width_minutes, width_months, grid.edges,
+                       tuple(BinLine(key, no_bins, no_bins, no_bins, ()) for key in keys)),
+        headline=Headline(
+            primary_keys=keys, now=None, mean=None, total=None,
+            trailing_minutes=spec.trailing_minutes,
+            now_basis=NowBasis.LAST_COMPLETE_HOUR if hourly else NowBasis.EXACT_NOW,
+            now_as_of=align_floor(now, _HOUR) if hourly else now,
+            mean_span_seconds=None,
+            coverage_state=CoverageState.ZERO_SPAN if span.is_zero else CoverageState.FULL,
+            by_key=MappingProxyType({
+                key: KeyHeadline(None, None, None, None, None, DatumState.UNKNOWN) for key in keys
+            }),
+        ),
+        marks=tuple(marks),
+        diagnostics=Diagnostics(),
+    )
