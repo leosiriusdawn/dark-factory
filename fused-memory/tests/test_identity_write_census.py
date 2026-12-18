@@ -143,6 +143,12 @@ PINNED: dict[SiteKey, tuple[int, Disposition]] = {
     SiteKey(f'{_SCRIPTS}/falkordb_soak_shapes.py', 'probe_string_range', 'delete'): (
         1, NotIdentity(f'scratch probe graph: {_SCRATCH_ONLY}'),
     ),
+    SiteKey(f'{_SCRIPTS}/falkordb_soak_probes.py', '_provision_fresh', 'query'): (
+        2, NotIdentity(f'scratch in-list probe graph: {_SCRATCH_ONLY}'),
+    ),
+    SiteKey(f'{_SCRIPTS}/falkordb_soak_probes.py', 'probe_in_list', 'delete'): (
+        1, NotIdentity(f'scratch in-list probe graph: {_SCRATCH_ONLY}'),
+    ),
     SiteKey(f'{_SCRIPTS}/lane_dependency_probe.py', 'check_falkordb', 'query'): (
         2, NotIdentity('lane probe: one LaneProbe node in a per-pid graph on the scratch server, written then read back'),
     ),
