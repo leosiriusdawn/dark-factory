@@ -5805,8 +5805,7 @@ class TaskWorkflow:
         already taken the row out of this slot's hands: either it re-pended
         the row and released every lock, or (``repend_error``) that write
         failed with the locks still held. The caller's only correct response
-        is to exit through ``_requeue_on_lock_conflict``;
-        ``_apply_revalidation_skip`` still falls through instead (task 6119).
+        is to exit through ``_requeue_on_lock_conflict``.
         """
         new_modules = derive_modules(
             plan_files, self.config.lock_depth, task_id=self.task_id,
@@ -6171,9 +6170,10 @@ class TaskWorkflow:
         lock conflict, stash it on ``self._terminal_report``, and return
         ``WorkflowOutcome.REQUEUED`` (task 2874 amendment).
 
-        Shared by the four sites that convert "the scheduler couldn't
+        Shared by every site that converts "the scheduler couldn't
         acquire an additional module lock for a widened file scope" into a
-        requeue: ``_plan()``'s blast-radius path, ``_run_single_session()``'s
+        requeue: ``_plan()``'s blast-radius path, ``_apply_revalidation_skip()``'s
+        skip-path reconcile (task 6119), ``_run_single_session()``'s
         scope refinement, the escalation-resume scope-grant path, and
         ``_execute_verify_review_loop()``'s post-replan reconcile. *files*
         is the full target file set the caller wanted scope to cover (not
@@ -6555,7 +6555,8 @@ class TaskWorkflow:
                 # the architect's revalidation pass is a near-certain no-op.
                 # Short-circuit by stamping _revalidated_at and advancing the
                 # plan's _base_commit ourselves, then return PLANNED. Falls through to
-                # the existing architect path on any pre-flight failure.
+                # the existing architect path on any pre-flight failure; a
+                # refused scope widen exits REQUEUED instead (task 6119).
                 if (
                     self.config.revalidation_skip_enabled
                     and not overlap
@@ -6567,8 +6568,9 @@ class TaskWorkflow:
                     )
                     if skipped is not None:
                         return skipped
-                    # Pre-flight check failed inside _apply_revalidation_skip
-                    # (e.g. blast-radius lock denied) — fall through.
+                    # A pre-flight check inside _apply_revalidation_skip declined
+                    # the skip (e.g. a plan check, or plan.lock contended) —
+                    # fall through.
 
                 changed_files = revalidation_changed_files
                 confirmed_at = plan_confirmed_at(existing_plan)
@@ -7411,8 +7413,14 @@ class TaskWorkflow:
     async def _apply_revalidation_skip(
         self, plan: Plan, current_main: str,
     ) -> WorkflowOutcome | None:
-        """Lever B side-effect path. Returns PLANNED on success, or None to
-        signal the caller should fall through to the architect path."""
+        """Lever B side-effect path.
+
+        Returns PLANNED when the skip applies; REQUEUED when the scheduler
+        refuses the plan's scope widen (through ``_requeue_on_lock_conflict``,
+        as every other plan-boundary consumer does, task 6119); None when a
+        pre-flight check declines the skip, so the caller falls through to
+        the architect path.
+        """
         assert self.artifacts is not None and self.worktree is not None
 
         # Enforce sends a plan that misses a declared defect to the architect
@@ -7427,17 +7435,19 @@ class TaskWorkflow:
             return None
 
         # Re-derive modules from plan files; if scope grew, ask scheduler
-        # to expand the lock. Denial means a sibling task holds an
-        # overlapping module — fall through to the architect path which
-        # already handles the requeue case.
+        # to expand the lock. A refused widen exits like every plan-boundary
+        # consumer (see _reconcile_scope_locks), before the plan is stamped.
         plan_files: list[str] = list(plan.body.get('files', ()))
         if not (scope := await self._reconcile_plan_scope(plan_files)).applied:
             logger.info(
-                'Task %s: revalidation skip declined — blast-radius '
-                'expansion denied (re-pend error: %r)',
+                'Task %s: revalidation skip widen refused — blast-radius '
+                'expansion denied, requeueing (re-pend error: %r)',
                 self.task_id, scope.repend_error,
             )
-            return None
+            return await self._requeue_on_lock_conflict(
+                scope, plan_files, 'plan_blast_radius_lock_conflict',
+                'Revalidation-skip plan expansion',
+            )
         # self.modules/_module_configs already updated by
         # _reconcile_plan_scope on success (unchanged if the module set is).
 
