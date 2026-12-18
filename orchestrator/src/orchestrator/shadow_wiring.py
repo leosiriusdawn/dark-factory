@@ -57,7 +57,7 @@ from orchestrator.evals.snapshots import read_worktree_head
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.routing import RoutingDecision, resolve_route
 from orchestrator.routing_dispatch import route_inputs_for
-from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
+from orchestrator.sentinel_l1 import SENTINEL_L1_ROLE, SentinelL1, file_sentinel_l1
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
@@ -66,6 +66,7 @@ from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
@@ -80,13 +81,16 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'SHADOW_RESULTS_DIR',
     'SHADOW_SETTLE_INTERVAL_SECS',
+    'STORM_LIFT_ACT',
     'ShadowRunnerByShape',
     'TaskRecordSource',
     'build_shadow_coordinator',
     'incumbent_names',
+    'is_storm_record',
     'production_plan_reader',
     'steward_shape_deps',
     'storm_escalator',
+    'storm_sentinel',
 ]
 
 SHADOW_SETTLE_INTERVAL_SECS = 600.0
@@ -233,11 +237,33 @@ def production_plan_reader(git_ops: GitOps) -> Callable[[str], dict | None]:
     return read
 
 
+STORM_LIFT_ACT = (
+    "To lift this pause, resolve this escalation with action='resume' (resolve_issue): "
+    'that lifts the pause and restarts every storm window. Any other action leaves shadow '
+    'eval paused. Nothing resumes it automatically, and if the condition still holds after '
+    'a resume, shadow eval pauses again and files a new escalation.'
+)
+"""The act that lifts a storm pause, appended to every storm escalation's detail."""
+
+
+def storm_sentinel(project_id: str) -> str:
+    """The task_id every storm escalation for *project_id* is filed under."""
+    return f'shadow-eval-storm-{project_id}'
+
+
+def is_storm_record(record: Escalation) -> bool:
+    """Whether *record* is an L1 :func:`storm_escalator` filed; one queue serves one project."""
+    return (
+        record.category == EscalationCategory.SHADOW_EVAL_STORM
+        and record.agent_role == SENTINEL_L1_ROLE
+    )
+
+
 def storm_escalator(
     queue: EscalationQueue | None, project_id: str,
 ) -> Callable[[StormTrip], Awaitable[None]]:
     """The coordinator's storm sink: one open L1 per project until it is resolved."""
-    sentinel = f'shadow-eval-storm-{project_id}'
+    sentinel = storm_sentinel(project_id)
 
     async def escalate(trip: StormTrip) -> None:
         await asyncio.to_thread(file_sentinel_l1, queue, _storm_l1(sentinel, trip))
@@ -250,7 +276,7 @@ def _storm_l1(sentinel: str, trip: StormTrip) -> SentinelL1:
         sentinel=sentinel,
         category=EscalationCategory.SHADOW_EVAL_STORM,
         summary=f'Shadow eval paused: the {trip.cause.value} guard tripped',
-        detail=trip.detail,
+        detail=f'{trip.detail}\n\n{STORM_LIFT_ACT}',
         suggested_action='investigate_shadow_storm',
     )
 
