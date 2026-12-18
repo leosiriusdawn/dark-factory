@@ -22,6 +22,7 @@ import pytest
 
 from dashboard.data.rate_series import (
     DEFAULT_FIXED_ORIGIN,
+    HOLE_PRECEDENCE,
     MONDAY_1970_EPOCH,
     RATE_WINDOW_SPEC,
     CalendarStep,
@@ -818,3 +819,208 @@ class TestMissingAndMalformedHours:
         line = _bin_line(series, 'ops')
         assert line.values[-1] == 1000.0
         assert line.counts[-1] == 250.0
+
+
+# --- Section 3: producer coverage, holes and the headline rollup (C1 items 2-3)
+
+
+T0 = datetime(2026, 12, 13, 10, tzinfo=UTC)  # the wire example's operator coverage_start
+PIN_EVENTS = {
+    'operator': (
+        WeightedInstant(datetime(2026, 12, 13, 11, tzinfo=UTC)),
+        WeightedInstant(datetime(2026, 12, 15, 12, tzinfo=UTC)),
+        WeightedInstant(datetime(2026, 12, 17, 8, tzinfo=UTC)),
+    ),
+    'main_health_fix': (WeightedInstant(datetime(2026, 12, 16, 9, tzinfo=UTC)),),
+    'starvation_watchdog': (WeightedInstant(datetime(2026, 12, 18, 9, tzinfo=UTC)),),
+}
+
+
+def _pins(**overrides):
+    kwargs = {
+        'sources': PIN_EVENTS, 'window_key': '7d', 'now': NOW_ALIGNED, 'unit': 'tasks/day',
+        'primary_keys': ['operator', 'main_health_fix'],
+    }
+    kwargs.update(overrides)
+    return _build(**kwargs)
+
+
+def _smooth_line(series, key):
+    return next(line for line in series.smooth.series if line.key == key)
+
+
+def _hole_tuples(line) -> list[tuple[datetime, datetime, str]]:
+    return [(hole.start, hole.end, hole.reason) for hole in line.holes]
+
+
+def _smooth_reason(series, key: str, instant: datetime) -> str | None:
+    line = _smooth_line(series, key)
+    assert line.values[series.smooth.instants.index(instant)] is None
+    for hole in line.holes:
+        if hole.start <= instant <= hole.end:
+            return hole.reason
+    return None
+
+
+class TestPerKeyCoverageStart:
+    def test_smooth_before_and_just_after_the_producer_started(self):
+        series = _pins(coverage_start={'operator': T0})
+        assert _hole_tuples(_smooth_line(series, 'operator')) == [
+            (datetime(2026, 12, 11, 14, tzinfo=UTC), datetime(2026, 12, 13, 9, tzinfo=UTC), 'no_producer'),
+            (T0, datetime(2026, 12, 14, 9, tzinfo=UTC), 'trailing_warmup'),
+        ]
+        index = series.smooth.instants.index(T0 + timedelta(days=1))
+        assert _smooth_line(series, 'operator').values[index] is not None
+
+    def test_bins_before_the_producer_are_holes_and_its_first_bin_normalises(self):
+        series = _pins(coverage_start={'operator': T0})
+        line = _bin_line(series, 'operator')
+        assert _hole_tuples(line) == [
+            (datetime(2026, 12, 11, 12, tzinfo=UTC), datetime(2026, 12, 13, 6, tzinfo=UTC), 'no_producer'),
+        ]
+        index = [edge.start for edge in series.bins.edges].index(datetime(2026, 12, 13, 6, tzinfo=UTC))
+        assert line.counts[index] == 1.0
+        assert line.values[index] == 86400 / 7200
+
+    def test_by_key_coverage_and_mean_denominator(self):
+        series = _pins(coverage_start={'operator': T0})
+        operator = series.headline.by_key['operator']
+        assert operator.coverage_start == T0
+        assert operator.coverage_through == NOW_ALIGNED
+        assert operator.total == 3.0
+        assert operator.mean == pytest.approx(3.0 / ((NOW_ALIGNED - T0).total_seconds() / 86400))
+
+    def test_a_key_without_coverage_is_unaffected(self):
+        series = _pins(coverage_start={'operator': T0})
+        assert _smooth_line(series, 'main_health_fix').holes == ()
+        assert _bin_line(series, 'main_health_fix').holes == ()
+        assert series.headline.by_key['main_health_fix'].coverage_start == series.span.start
+
+
+class TestOtherCoverageSources:
+    def test_a_shared_coverage_start_applies_to_every_key(self):
+        series = _pins(coverage_start=T0)
+        assert {key: h.coverage_start for key, h in series.headline.by_key.items()} == dict.fromkeys(PIN_EVENTS, T0)
+
+    def test_coverage_through_before_now_is_source_lag(self):
+        through = datetime(2026, 12, 18, 12, tzinfo=UTC)
+        series = _build(sources=_landings(NOW_1347 - timedelta(hours=3)), coverage_through=through)
+        assert _hole_tuples(series.smooth.series[0]) == [
+            (datetime(2026, 12, 18, 12, 15, tzinfo=UTC), datetime(2026, 12, 18, 13, 45, tzinfo=UTC), 'source_lag'),
+        ]
+        landings = series.headline.by_key['landings']
+        assert landings.now is None
+        assert landings.coverage_through == through
+        assert series.headline.now is None
+
+    def test_an_unavailable_key_is_unknown_everywhere(self):
+        series = _build(sources={'k': (), 'other': ()}, unavailable_keys={'k'})
+        smooth = _smooth_line(series, 'k')
+        assert all(value is None for value in smooth.values)
+        assert _hole_tuples(smooth) == [(series.smooth.instants[0], series.smooth.instants[-1], 'source_unavailable')]
+        assert _hole_tuples(_bin_line(series, 'k')) == [
+            (series.bins.edges[0].start, series.bins.edges[-1].end, 'source_unavailable'),
+        ]
+        assert series.headline.by_key['k'].state == 'unknown'
+        assert series.headline.coverage_state == 'source_unavailable'
+        assert _build(sources={'k': (), 'other': ()}, unavailable_keys={'k'},
+                      primary_keys=['other']).headline.coverage_state == 'full'
+
+    def test_all_window_warms_up_for_one_trailing_window(self):
+        epoch = NOW_1347 - timedelta(days=30)
+        series = _build(window_key='all', store_epoch=epoch)
+        first_hole = series.smooth.series[0].holes[0]
+        warm = [t for t in series.smooth.instants if t - timedelta(days=7) < epoch]
+        assert (first_hole.start, first_hole.end, first_hole.reason) == (warm[0], warm[-1], 'trailing_warmup')
+        assert len(series.smooth.series[0].holes) == 1
+
+    def test_retention_bounds_the_first_trailing_window_on_90d(self):
+        series = _build(window_key='90d', retention_horizon=timedelta(days=90))
+        holes = series.smooth.series[0].holes
+        expected = [t for t in series.smooth.instants if t - timedelta(days=7) < series.span.start]
+        assert _hole_tuples(series.smooth.series[0]) == [(expected[0], expected[-1], 'retention_horizon')]
+        assert len(holes) == 1
+
+    def test_store_epoch_floors_a_fixed_window(self):
+        epoch = NOW_ALIGNED - timedelta(days=3)
+        series = _build(window_key='7d', now=NOW_ALIGNED, store_epoch=epoch)
+        holes = _hole_tuples(series.smooth.series[0])
+        assert holes[0] == (series.smooth.instants[0], epoch - timedelta(hours=1), 'no_producer')
+        assert holes[1][2] == 'trailing_warmup'
+        assert series.headline.by_key['landings'].coverage_start == epoch
+
+
+# Each case makes one smooth point null for two causes at once; the reason
+# reported must be the one higher in HOLE_PRECEDENCE.
+_AT = NOW_1347 - timedelta(hours=13, minutes=2)  # 00:45 today, an on-grid 15m instant
+_PRECEDENCE_CASES = [
+    pytest.param(
+        {'unavailable_keys': {'landings'}, 'coverage_start': NOW_1347 - timedelta(hours=6)},
+        'source_unavailable', 'no_producer', id='unavailable-over-no_producer',
+    ),
+    pytest.param(
+        {'coverage_start': NOW_1347 - timedelta(hours=6), 'retention_horizon': timedelta(hours=10)},
+        'no_producer', 'retention_horizon', id='no_producer-over-retention',
+    ),
+    pytest.param(
+        {'coverage_start': NOW_1347 - timedelta(hours=16), 'retention_horizon': timedelta(hours=15)},
+        'retention_horizon', 'trailing_warmup', id='retention-over-warmup',
+    ),
+    pytest.param(
+        {'coverage_start': NOW_1347 - timedelta(hours=6), 'coverage_through': NOW_1347 - timedelta(hours=20)},
+        'no_producer', 'source_lag', id='no_producer-over-source_lag',
+    ),
+    pytest.param(
+        {'coverage_through': NOW_1347 - timedelta(hours=20), 'coverage_start': NOW_1347 - timedelta(hours=18)},
+        'source_lag', 'trailing_warmup', id='source_lag-over-warmup',
+    ),
+]
+
+
+@pytest.mark.parametrize(('overrides', 'winner', 'loser'), _PRECEDENCE_CASES)
+def test_hole_precedence(overrides, winner, loser):
+    assert HOLE_PRECEDENCE.index(winner) < HOLE_PRECEDENCE.index(loser)
+    series = _build(**overrides)
+    assert _smooth_reason(series, 'landings', _AT) == winner
+
+
+class TestHeadlineRollup:
+    def test_opt_in_overlay_is_in_by_key_but_not_the_headline(self):
+        series = _pins()
+        by_key = series.headline.by_key
+        assert list(by_key) == ['operator', 'main_health_fix', 'starvation_watchdog']
+        assert series.headline.primary_keys == ('operator', 'main_health_fix')
+        assert series.headline.total == 4.0
+        assert by_key['starvation_watchdog'].total == 1.0
+        assert series.headline.now == pytest.approx(by_key['operator'].now + by_key['main_health_fix'].now)
+
+    def test_a_primary_key_without_now_nulls_the_headline_now(self):
+        series = _pins(coverage_through={'main_health_fix': NOW_ALIGNED - timedelta(hours=2)})
+        assert series.headline.by_key['main_health_fix'].now is None
+        assert series.headline.now is None
+        assert series.headline.total == 4.0
+
+    def test_coverage_states(self):
+        assert _pins().headline.coverage_state == 'full'
+        assert _pins(coverage_start={'operator': T0}).headline.coverage_state == 'partial_producer'
+        assert _pins(coverage_start={'operator': T0}, primary_keys=['main_health_fix']).headline.coverage_state == 'full'
+        assert _pins(coverage_start={'operator': NOW_ALIGNED + timedelta(hours=1)}).headline.coverage_state == 'no_producer'
+
+    def test_the_hull_is_the_mean_span(self):
+        series = _pins(coverage_start={'operator': T0})
+        assert series.headline.mean_span_seconds == (NOW_ALIGNED - series.span.start).total_seconds()
+        series = _pins(coverage_start=T0)
+        assert series.headline.mean_span_seconds == (NOW_ALIGNED - T0).total_seconds()
+
+    def test_a_primary_key_naming_no_output_is_refused(self):
+        with pytest.raises(ValueError, match="'operater'"):
+            _pins(primary_keys=['operater'])
+
+    @pytest.mark.parametrize('parameter', ['coverage_start', 'coverage_through'])
+    def test_coverage_maps_naming_unknown_keys_are_refused(self, parameter):
+        with pytest.raises(ValueError, match=rf"{parameter}.*'ghost'"):
+            _pins(**{parameter: {'ghost': T0}})
+
+    def test_unavailable_keys_naming_unknown_keys_are_refused(self):
+        with pytest.raises(ValueError, match="unavailable_keys.*'ghost'"):
+            _pins(unavailable_keys={'ghost'})
