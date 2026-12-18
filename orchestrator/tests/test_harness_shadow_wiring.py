@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,7 +26,13 @@ import pytest
 import pytest_asyncio
 from _named_project_root import named_project_root
 from _run_slot_driver import SlotRun, build_slot_harness, run_slot_with
-from _shadow_coordinator_doubles import FilingEscalator, build_coordinator, shadow_config
+from _shadow_coordinator_doubles import (
+    CoordinatorRig,
+    FilingEscalator,
+    build_coordinator,
+    seed_cell,
+    shadow_config,
+)
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskFound
@@ -506,8 +511,9 @@ class TestStormResolutionReachesTheCoordinator:
     @pytest_asyncio.fixture
     async def wired(
         self, run_harness, run_store, costs, tmp_path, monkeypatch,
-    ) -> tuple[EscalationQueue, ShadowCoordinator]:
+    ) -> tuple[EscalationQueue, CoordinatorRig]:
         captured: list[EscalationQueue] = []
+        rigs: list[CoordinatorRig] = []
 
         def stop_at_create_server(queue: EscalationQueue, *_args: Any, **_kwargs: Any) -> Any:
             captured.append(queue)
@@ -519,39 +525,37 @@ class TestStormResolutionReachesTheCoordinator:
         [queue] = captured
 
         def build(*_args: Any, **kwargs: Any) -> ShadowCoordinator:
-            return build_coordinator(
+            rig = build_coordinator(
                 tmp_path, costs,
                 store=run_store,
                 escalator=FilingEscalator(kwargs['escalation_queue']),
                 config=shadow_config(daily_budget_usd=1.0),
-            ).coordinator
+            )
+            rigs.append(rig)
+            return rig.coordinator
 
         monkeypatch.setattr(harness_mod, 'build_shadow_coordinator', build)
         await _managed(run_harness, 'shadow-eval').start()
-        coordinator = run_harness.shadow_coordinator
-        assert coordinator is not None
-        return queue, coordinator
+        [rig] = rigs
+        assert run_harness.shadow_coordinator is rig.coordinator
+        return queue, rig
 
     @staticmethod
-    async def _trip_the_budget(
-        run_store: RunStore, queue: EscalationQueue, coordinator: ShadowCoordinator,
-    ) -> str:
-        opened_at = datetime.now(UTC) - timedelta(minutes=5)
-        cell = replace(
-            _cell(7, state=ShadowCellState.AWAITING_REFERENCE, run_id=_RUN_ID, opened_at=opened_at),
-            cost_usd=1.2,
-        )
-        run_store.insert_shadow_cell(cell)
-        await coordinator.expire(datetime.now(UTC))
+    async def _trip_the_budget(queue: EscalationQueue, rig: CoordinatorRig) -> str:
+        """Seed an over-budget cell and expire, both on the rig's own clock, so the budget trips."""
+        seed_cell(rig, ShadowCellState.AWAITING_REFERENCE, task_id='over-budget', cost_usd=1.2)
+        await rig.coordinator.expire(rig.clock.now())
         [filed] = queue.get_pending()
-        assert run_store.get_shadow_storm(_PROJECT).paused is True
+        assert rig.store.get_shadow_storm(_PROJECT).paused is True
         return filed.id
 
     async def test_a_resume_lifts_the_live_pause_and_repends_no_task(
         self, run_harness, run_store, wired,
     ):
-        queue, coordinator = wired
-        filed_id = await self._trip_the_budget(run_store, queue, coordinator)
+        queue, rig = wired
+        coordinator = rig.coordinator
+        filed_id = await self._trip_the_budget(queue, rig)
+        rig.clock.advance(timedelta(minutes=5))
 
         queue.resolve(
             filed_id, 'resume the campaign', resolved_by='interactive', resolution_action='resume',
@@ -567,11 +571,12 @@ class TestStormResolutionReachesTheCoordinator:
     async def test_a_close_only_keeps_the_pause_and_the_record_says_so(
         self, run_harness, run_store, wired,
     ):
-        queue, coordinator = wired
-        filed_id = await self._trip_the_budget(run_store, queue, coordinator)
+        queue, rig = wired
+        filed_id = await self._trip_the_budget(queue, rig)
+        ruling = 'end the campaign'
 
         queue.resolve(
-            filed_id, 'end the campaign', dismiss=True,
+            filed_id, ruling, dismiss=True,
             resolved_by='interactive', resolution_action='close_only',
         )
         await asyncio.gather(*run_harness._background_tasks)
@@ -579,5 +584,7 @@ class TestStormResolutionReachesTheCoordinator:
         assert run_store.get_shadow_storm(_PROJECT).paused is True
         run_harness.scheduler.set_task_status.assert_not_awaited()
         record = queue.get(filed_id)
-        assert record is not None
-        assert 'the pause stands' in (record.resolution or '')
+        assert record is not None and record.resolution is not None
+        noted = record.resolution.removeprefix(ruling)
+        assert noted != record.resolution and noted.strip()
+        assert repr('close_only') in noted

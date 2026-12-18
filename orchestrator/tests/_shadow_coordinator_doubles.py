@@ -37,9 +37,15 @@ from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_budget import BudgetPricer, BudgetSpend
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
+from orchestrator.shadow_storm_escalation import storm_escalator
 from orchestrator.shadow_storm_policy import StormTrip
-from orchestrator.shadow_types import ShadowShape
-from orchestrator.shadow_wiring import storm_escalator
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+)
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -266,6 +272,53 @@ class FilingEscalator(RecordingEscalator):
     async def __call__(self, trip: StormTrip) -> None:
         await super().__call__(trip)
         await self._file(trip)
+
+
+METERED_CANDIDATE = 'claude-sonnet-max'
+"""The metered candidate ``shadow_config`` samples by default."""
+
+SEEDED_REASONS: dict[ShadowCellState, str] = {
+    ShadowCellState.FAILED: 'runner_raised:RuntimeError',
+    ShadowCellState.EXPIRED: 'settle_deadline',
+}
+"""The reason a seeded cell in a terminal failure state carries unless a test names one."""
+
+
+def seed_cell(
+    rig: CoordinatorRig,
+    state: ShadowCellState,
+    *,
+    task_id: str,
+    cost_usd: float = 0.0,
+    candidate: str = METERED_CANDIDATE,
+    reason: str | None = None,
+) -> ShadowCell:
+    """Store a metered implementer cell already in *state*, opened at the rig's clock; the clock then moves a minute."""
+    now = rig.clock.now()
+    cell = ShadowCell(
+        cell_id=f'seed-{task_id}',
+        project_id=PROJECT_ID,
+        task_id=task_id,
+        shape=ShadowShape.IMPLEMENTER,
+        candidate=candidate,
+        incumbent=INCUMBENTS[ShadowShape.IMPLEMENTER],
+        stratum=('df', 'feature', 'full'),
+        base_sha='a' * 40,
+        state=state,
+        cost_basis=CostBasis.METERED,
+        configured_model='sonnet',
+        plan_source=PlanSource.PRODUCTION,
+        reason=reason or SEEDED_REASONS.get(state),
+        reference_kind=ReferenceKind.NONE if state is ShadowCellState.SETTLED else None,
+        cost_usd=cost_usd,
+        run_id=RUN_ID,
+        opened_at=now,
+        settle_deadline=now + timedelta(hours=168),
+        settled_at=now if state.stamps_settled_at else None,
+    )
+    rig.store.insert_shadow_cell(cell)
+    rig.clock.advance(timedelta(minutes=1))
+    return cell
 
 
 def make_task(

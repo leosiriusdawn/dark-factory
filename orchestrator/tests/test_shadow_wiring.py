@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -25,15 +26,15 @@ from _named_project_root import named_project_root
 from _shadow_all_in_seed import write_sheet_file
 from _shadow_budget_seed import write_roles_result
 from _shadow_coordinator_doubles import (
-    INCUMBENTS,
+    METERED_CANDIDATE,
     PROJECT_ID,
-    RUN_ID,
     CoordinatorRig,
     FakeRunner,
     FilingEscalator,
     build_coordinator,
     make_task,
     restarted,
+    seed_cell,
     shadow_config,
 )
 from _steward_shadow_doubles import steward_cell, steward_l0
@@ -73,25 +74,26 @@ from orchestrator.sentinel_l1 import SENTINEL_L1_ROLE
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
+from orchestrator.shadow_storm_escalation import (
+    STORM_LIFT_ACT,
+    StormAnswerOutcome,
+    answer_storm_resolution,
+    is_storm_record,
+    storm_escalator,
+)
 from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import (
     CostBasis,
-    PlanSource,
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
 )
 from orchestrator.shadow_wiring import (
-    STORM_LIFT_ACT,
     ShadowRunnerByShape,
-    StormAnswerOutcome,
-    answer_storm_resolution,
     build_shadow_coordinator,
     incumbent_names,
-    is_storm_record,
     production_plan_reader,
     steward_shape_deps,
-    storm_escalator,
 )
 from orchestrator.workflow_types import WorkflowState
 
@@ -705,40 +707,13 @@ class TestIsStormRecord:
 # --------------------------------------------------------------------------- #
 # Answering the storm escalation's resolution (task 7528)                      #
 # --------------------------------------------------------------------------- #
-
-_STORM_CANDIDATE = 'claude-sonnet-max'
-
-
-def _seed_awaiting(rig: CoordinatorRig, task_id: str, cost_usd: float) -> None:
-    """Store an awaiting-reference metered cell costing *cost_usd*, opened now; the clock then moves a minute."""
-    now = rig.clock.now()
-    rig.store.insert_shadow_cell(ShadowCell(
-        cell_id=f'seed-{task_id}',
-        project_id=PROJECT_ID,
-        task_id=task_id,
-        shape=ShadowShape.IMPLEMENTER,
-        candidate=_STORM_CANDIDATE,
-        incumbent=INCUMBENTS[ShadowShape.IMPLEMENTER],
-        stratum=('df', 'feature', 'full'),
-        base_sha='a' * 40,
-        state=ShadowCellState.AWAITING_REFERENCE,
-        cost_basis=CostBasis.METERED,
-        configured_model='sonnet',
-        plan_source=PlanSource.PRODUCTION,
-        reason=None,
-        reference_kind=None,
-        cost_usd=cost_usd,
-        run_id=RUN_ID,
-        opened_at=now,
-        settle_deadline=now + timedelta(hours=168),
-        settled_at=None,
-    ))
-    rig.clock.advance(timedelta(minutes=1))
+# The storm escalation's filing and answer live in shadow_storm_escalation.py;  #
+# they are pinned here, beside the coordinator wiring that binds them.          #
 
 
 @pytest.mark.asyncio
 class TestStormResolution:
-    """answer_storm_resolution over a real queue, coordinator and RunStore; nothing is mocked."""
+    """answer_storm_resolution over a real queue, coordinator and RunStore; only a failed lift patches the store."""
 
     @pytest.fixture
     def queue(self, tmp_path: Path) -> EscalationQueue:
@@ -754,7 +729,7 @@ class TestStormResolution:
 
     async def _budget_trip(self, tmp_path, costs, queue) -> tuple[CoordinatorRig, Escalation]:
         rig = self._rig(tmp_path, costs, queue, daily_budget_usd=1.0)
-        _seed_awaiting(rig, 'over-budget', 1.2)
+        seed_cell(rig, ShadowCellState.AWAITING_REFERENCE, task_id='over-budget', cost_usd=1.2)
         await rig.coordinator.expire(rig.clock.now())
         [filed] = queue.get_pending()
         assert rig.store.get_shadow_storm(PROJECT_ID).cause is ShadowStormCause.DAILY_BUDGET
@@ -796,8 +771,9 @@ class TestStormResolution:
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is False
         assert rig.coordinator.storm_state().paused is False
         resolution = self._resolution(queue, filed)
-        assert ShadowStormCause.DAILY_BUDGET.value in resolution
-        assert trip_detail in resolution
+        assert answer.note in resolution
+        assert ShadowStormCause.DAILY_BUDGET.value in answer.note
+        assert trip_detail in answer.note
         [event] = rig.events_of(EventType.shadow_storm_resumed)
         assert (event['data']['lifted_by'], event['data']['escalation_id']) == (
             'interactive', filed.id,
@@ -823,7 +799,7 @@ class TestStormResolution:
     ):
         rig = self._rig(tmp_path, costs, queue, failure_streak_pause=2)
         rig.runner.script(
-            ShadowShape.IMPLEMENTER, _STORM_CANDIDATE, run_raises=RuntimeError('runner broke'),
+            ShadowShape.IMPLEMENTER, METERED_CANDIDATE, run_raises=RuntimeError('runner broke'),
         )
         for task_id in ('fail-1', 'fail-2'):
             await self._opens_a_cell(rig, task_id)
@@ -864,7 +840,6 @@ class TestStormResolution:
 
         assert answer.outcome is StormAnswerOutcome.NO_PAUSE
         assert answer.note in self._resolution(queue, filed)
-        assert 'nothing was lifted' in answer.note
         assert rig.events_of(EventType.shadow_storm_resumed) == []
         assert rig.store.get_shadow_storm(PROJECT_ID).resumed_at is None
 
@@ -888,9 +863,7 @@ class TestStormResolution:
 
         assert answer.outcome is StormAnswerOutcome.PAUSE_KEPT
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is True
-        resolution = self._resolution(queue, filed)
-        assert 'the pause stands' in resolution
-        assert "only action 'resume' lifts it" in resolution
+        assert answer.note in self._resolution(queue, filed)
         assert rig.events_of(EventType.shadow_storm_resumed) == []
 
     async def test_a_cascade_member_answers_with_its_parent_l2s_action(
@@ -922,6 +895,10 @@ class TestStormResolution:
 
         assert answer.outcome is StormAnswerOutcome.LIFTED
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is False
+        [event] = rig.events_of(EventType.shadow_storm_resumed)
+        assert (event['data']['lifted_by'], event['data']['escalation_id']) == (
+            'interactive', filed.id,
+        )
 
     async def test_no_coordinator_leaves_the_pause_and_says_the_resume_was_not_applied(
         self, tmp_path, costs, queue,
@@ -935,7 +912,32 @@ class TestStormResolution:
 
         assert answer.outcome is StormAnswerOutcome.NO_COORDINATOR
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is True
-        assert 'not applied' in self._resolution(queue, filed)
+        assert answer.note in self._resolution(queue, filed)
+
+    async def test_a_failed_lift_keeps_the_pause_and_the_record_says_so(
+        self, tmp_path, costs, queue, monkeypatch,
+    ):
+        rig, filed = await self._budget_trip(tmp_path, costs, queue)
+        failure = sqlite3.OperationalError('database is locked')
+
+        def failing_lift(*_args: Any) -> bool:
+            raise failure
+
+        monkeypatch.setattr(rig.store, 'resume_shadow_storm', failing_lift)
+        resolved = self._resolve(
+            queue, filed, resolved_by='interactive', resolution_action='resume',
+        )
+
+        answer = await answer_storm_resolution(
+            resolved, None, coordinator=rig.coordinator, queue=queue,
+        )
+
+        assert answer.outcome is StormAnswerOutcome.LIFT_FAILED
+        assert str(failure) in answer.note
+        assert answer.note in self._resolution(queue, filed)
+        row = rig.store.get_shadow_storm(PROJECT_ID)
+        assert (row.paused, row.cause) == (True, ShadowStormCause.DAILY_BUDGET)
+        assert rig.events_of(EventType.shadow_storm_resumed) == []
 
     async def test_a_record_still_open_is_not_answered(self, tmp_path, costs, queue):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)

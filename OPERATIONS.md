@@ -5239,14 +5239,16 @@ skipped with `reason=paused`. **The act that lifts it is resolving the
 project's `shadow_eval_storm` escalation with action `resume`**
 (`resolve_issue`, filed under `task_id` `shadow-eval-storm-<project_id>`). The
 harness answers that resolution on its own loop through
-`orchestrator/src/orchestrator/shadow_wiring.py::answer_storm_resolution`,
+`orchestrator/src/orchestrator/shadow_storm_escalation.py::answer_storm_resolution`,
 which calls `shadow_eval.py::ShadowCoordinator.resume`. That restarts every
 storm window, so old failures cannot re-trip at once. The outcome is appended
 to the record's resolution (read it back with `get_escalation`): the cleared
 cause and detail, or why nothing was lifted. Each lift is a
 `shadow_storm_resumed` event naming who lifted it and the record it answered.
-Any other action, or a close that recorded no action, leaves the pause
-standing and says so on the record. Nothing resumes shadow eval
+`resolve_issue` without an `action` counts as `resume`, so to end the
+campaign with shadow eval left paused, resolve with action `close_only`. Any
+action other than `resume` leaves the pause standing and says so on the
+record, as does an in-process close that recorded no action. Nothing resumes shadow eval
 automatically, and a condition that still holds after a resume pauses it
 again with a NEW escalation. The lift needs the orchestrator running: a resume
 answered while no coordinator runs is noted on the record and not applied. A

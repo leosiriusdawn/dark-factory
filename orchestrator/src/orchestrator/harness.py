@@ -350,12 +350,8 @@ from orchestrator.service_restart import (
     schedule_detached_systemd_restart,
 )
 from orchestrator.shadow_eval import ShadowCoordinator
-from orchestrator.shadow_wiring import (
-    SHADOW_SETTLE_INTERVAL_SECS,
-    answer_storm_resolution,
-    build_shadow_coordinator,
-    is_storm_record,
-)
+from orchestrator.shadow_storm_escalation import answer_storm_resolution, is_storm_record
+from orchestrator.shadow_wiring import SHADOW_SETTLE_INTERVAL_SECS, build_shadow_coordinator
 from orchestrator.slot_exception_backstop import (
     SlotExceptionStreaks,
     block_repeated_slot_failure,
@@ -18686,7 +18682,7 @@ class Harness:
         )
 
     def _answer_shadow_storm(self, escalation) -> None:
-        """Schedule shadow_wiring.py::answer_storm_resolution for a closed storm record."""
+        """Schedule shadow_storm_escalation.py::answer_storm_resolution for a closed storm record."""
         self._schedule_coro_threadsafe(
             answer_storm_resolution(
                 escalation,
