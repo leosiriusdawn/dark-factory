@@ -64,6 +64,18 @@ def clear_exit_reports(artifacts: TaskArtifacts, reports: Iterable[ExitReport]) 
         clear(artifacts)
 
 
+def discard_reports_written_since(
+    artifacts: TaskArtifacts, before: Mapping[ExitReport, Mapping],
+) -> dict[ExitReport, dict]:
+    """Remove the exit reports a run wrote since *before* was read, i.e. those of an untrusted run, and return them."""
+    written = {
+        report: payload for report, payload in read_exit_reports(artifacts).items()
+        if before.get(report) != payload
+    }
+    clear_exit_reports(artifacts, written)
+    return written
+
+
 @dataclass(frozen=True)
 class PlanExitConflict:
     """One architect phase both confirmed a plan and wrote exit reports: two verdicts that need a ruling."""
