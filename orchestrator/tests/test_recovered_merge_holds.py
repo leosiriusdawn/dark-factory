@@ -1229,11 +1229,11 @@ class TestASubmittedMergeTakesItsFreeKeys:
 
 
 @pytest.mark.asyncio
-class TestNoWorkflowHolds:
+class TestMayTakeForMerge:
     async def test_a_task_holding_nothing(self, schedulers: Schedulers, tmp_path: Path) -> None:
         _scene_, holds = await _submit_scene(schedulers, tmp_path)
 
-        assert holds.no_workflow_holds(_TID)
+        assert holds.may_take_for_merge(_TID)
 
     async def test_a_task_whose_locks_are_a_submitted_hold(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -1241,7 +1241,7 @@ class TestNoWorkflowHolds:
         _scene_, holds = await _submit_scene(schedulers, tmp_path)
         holds.take_for_merge(_submitted(), holds.keys_for(_TID, _FILES))
 
-        assert holds.no_workflow_holds(_TID)
+        assert holds.may_take_for_merge(_TID)
 
     async def test_a_task_whose_locks_are_a_recovered_hold(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -1252,13 +1252,13 @@ class TestNoWorkflowHolds:
         holds = scene.harness._recovered_merge_holds
         assert holds is not None and _TID in held_by_task(scene.scheduler)
 
-        assert holds.no_workflow_holds(_TID)
+        assert holds.may_take_for_merge(_TID)
 
     async def test_not_a_dispatched_task(self, schedulers: Schedulers, tmp_path: Path) -> None:
         scene, holds = await _submit_scene(schedulers, tmp_path)
         await _dispatch(scene, _TID, _FILES)
 
-        assert not holds.no_workflow_holds(_TID)
+        assert not holds.may_take_for_merge(_TID)
 
     async def test_not_a_task_whose_hold_a_stamp_owns(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -1269,7 +1269,7 @@ class TestNoWorkflowHolds:
 
         holds.hand_to_stamp(_TID, request.request_id, _stamp(request.request_id))
 
-        assert not holds.no_workflow_holds(_TID)
+        assert not holds.may_take_for_merge(_TID)
 
 
 @pytest.mark.asyncio

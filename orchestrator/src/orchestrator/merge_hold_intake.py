@@ -64,7 +64,7 @@ class IntakeHolds(Protocol):
     """The holds of tasks no workflow runs; ``recovered_merge_holds.py::RecoveredMergeHolds`` is one."""
 
     def keys_for(self, task_id: str, files: list[str], /) -> list[str]: ...
-    def no_workflow_holds(self, task_id: str, /) -> bool: ...
+    def may_take_for_merge(self, task_id: str, /) -> bool: ...
     def take_for_merge(self, request: MergeRequest, keys: list[str], /) -> UncontestedAcquisition: ...
     def release(self, task_id: str, request_id: str, /) -> None: ...
 
@@ -102,15 +102,16 @@ class PreparedMergeHold:
     def take(self, req: MergeRequest) -> MergeHold | None:
         """Take the free keys for *req* and hand its outcome to the owner.
 
-        None when a workflow came to hold the task meanwhile: the workflow then
-        owns the task, and no hold is taken. Otherwise the owner adopts *req*
-        whether or not a key was free, once per enqueue.
+        None when the task was dispatched, or its hold passed to a rejoin stamp,
+        since it was prepared: that owner keeps the task, and no hold is taken.
+        Otherwise the owner adopts *req* whether or not a key was free, once
+        per enqueue.
         """
         tid = self.task_id
-        if not self.holds.no_workflow_holds(tid):
+        if not self.holds.may_take_for_merge(tid):
             logger.info(
-                'Task %s is held by a workflow since its merge request %s was prepared: '
-                'no file hold taken', tid, req.request_id,
+                'Task %s was dispatched, or its hold passed to a rejoin stamp, since its '
+                'merge request %s was prepared: no file hold taken', tid, req.request_id,
             )
             return None
         acquisition = self.holds.take_for_merge(req, list(self.keys))
@@ -166,7 +167,7 @@ class MergeHoldIntake:
                 branch.full_name, tid, read.reason,
             )
             declared = []
-        if not self.holds.no_workflow_holds(tid):
+        if not self.holds.may_take_for_merge(tid):
             return None
         changed, error = await self.branch_files.get_branch_changed_files(branch.full_name)
         if error is not None:

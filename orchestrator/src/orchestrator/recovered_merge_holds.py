@@ -195,9 +195,15 @@ class RecoveredMergeHolds:
         """The lock keys of *task_id*'s *files*: the one home of a hold's key derivation."""
         return list(derive_modules(files, self._lock_depth, task_id=task_id))
 
-    def no_workflow_holds(self, task_id: str) -> bool:
-        """True when no workflow holds *task_id*'s locks: it is not dispatched, and it holds
-        nothing or only a merge request's live hold. A stamp-owned hold is owed a start, so False."""
+    def may_take_for_merge(self, task_id: str) -> bool:
+        """True when a submitted merge may take or inherit *task_id*'s hold: the task is
+        not dispatched, and it holds nothing or only another merge request's live hold.
+
+        Not the negation of ``Scheduler.is_workflow_held``: a hold a rejoin stamp
+        owns is no workflow's, yet is owed a start, so a merge may not take it
+        (False here); and a task whose workflow was cancelled recently but holds
+        no keys may be taken (True here) though ``is_workflow_held`` is True.
+        """
         if self._tasks.is_dispatched(task_id):
             return False
         if not self._tasks.held_lock_keys(task_id):
@@ -213,7 +219,7 @@ class RecoveredMergeHolds:
         The hold is a sealed hand-carry attempt created before the keys are
         counted (``Scheduler.restore_hold``). A hold the task already has from
         an earlier request passes to *request*, so the earlier one's release
-        is a no-op. Synchronous: the caller's :meth:`no_workflow_holds` check
+        is a no-op. Synchronous: the caller's :meth:`may_take_for_merge` check
         and this take cannot interleave. A contested key is logged, not
         reported as a restore shortfall: nothing was promised for it.
         """
