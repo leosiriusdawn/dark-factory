@@ -129,7 +129,16 @@ class TestClosesCycle:
         })
         assert deferrals == (_deferral(4, ('pkg.b',), CLOSES_CYCLE),)
 
-    def test_a_try_guarded_back_edge_still_closes_a_cycle(self) -> None:
+    @pytest.mark.parametrize(
+        'back_edge',
+        [
+            'try:\n    import pkg.a\nexcept ImportError:\n    pass\n',
+            'try:\n    pass\nexcept ImportError:\n    import pkg.a\n',
+            "if __name__ == '__main__':\n    pass\nelse:\n    import pkg.a\n",
+        ],
+        ids=['try-body', 'except-handler', 'main-guard-else'],
+    )
+    def test_a_guarded_back_edge_still_closes_a_cycle(self, back_edge: str) -> None:
         deferrals = _classify({
             'pkg': '',
             'pkg.a': """\
@@ -138,18 +147,29 @@ class TestClosesCycle:
                 def f():
                     from pkg.b import X
             """,
-            'pkg.b': 'try:\n    import pkg.a\nexcept ImportError:\n    pass\nX = 1\n',
+            'pkg.b': back_edge + 'X = 1\n',
         })
         assert deferrals == (_deferral(4, ('pkg.b',), CLOSES_CYCLE),)
 
-    def test_a_back_edge_under_the_main_guard_is_no_cycle(self) -> None:
+    @pytest.mark.parametrize(
+        'back_edge',
+        [
+            "if __name__ == '__main__':\n    import pkg.a\n",
+            "if '__main__' == __name__:\n    import pkg.a\n",
+            "if cond:\n    pass\nelif __name__ == '__main__':\n    import pkg.a\n",
+            "try:\n    pass\nexcept ImportError:\n    if __name__ == '__main__':\n        import pkg.a\n",
+            "match cond:\n    case 1:\n        if __name__ == '__main__':\n            import pkg.a\n",
+        ],
+        ids=['main-guard', 'reversed-operands', 'elif', 'in-except-handler', 'in-match-case'],
+    )
+    def test_a_back_edge_under_the_main_guard_is_no_cycle(self, back_edge: str) -> None:
         deferrals = _classify({
             'pkg': '',
             'pkg.a': """\
                 def f():
                     from pkg.b import X
             """,
-            'pkg.b': "X = 1\nif __name__ == '__main__':\n    import pkg.a\n",
+            'pkg.b': 'X = 1\n' + back_edge,
         })
         assert deferrals == (_deferral(2, ('pkg.b',), LAZY),)
 
@@ -172,6 +192,7 @@ class TestTargets:
         [
             ('from pkg import b', ('pkg.b',), LAZY),
             ('from pkg import NAME', ('pkg',), ALREADY_LOADED),
+            ('from pkg import *', ('pkg',), ALREADY_LOADED),
             ('from .b import X', ('pkg.b',), LAZY),
             ('import pkg.b', ('pkg.b',), LAZY),
         ],
@@ -202,6 +223,44 @@ class TestLazyFacade:
             'pkg.b': 'X = 1\n',
         })
         assert deferrals == (_deferral(2, ('pkg.X',), LAZY),)
+
+    def test_a_star_import_from_a_lazy_package_is_a_facade_read(self) -> None:
+        # The compiler rejects a function-local star import that ast accepts;
+        # this pins the target shape, which module-body star imports share.
+        deferrals = _classify({
+            'pkg': 'def __getattr__(name):\n    raise AttributeError(name)\n',
+            'pkg.a': 'def f():\n    from pkg import *\n',
+        })
+        assert deferrals == (_deferral(2, ('pkg.*',), LAZY),)
+
+    @pytest.mark.parametrize(
+        'facade_import',
+        ['from pkg.lane import enqueue', 'from pkg.lane import *'],
+        ids=['name', 'star'],
+    )
+    def test_a_cycle_closing_through_a_module_level_facade_import_closes_a_cycle(
+        self, facade_import: str
+    ) -> None:
+        # Loading pkg.a loads pkg.m, whose facade read loads pkg.lane.intake,
+        # which imports pkg.a back: the deferral of pkg.m closes that cycle.
+        deferrals = _classify({
+            'pkg': '',
+            'pkg.a': """\
+                import pkg.m
+
+                def f():
+                    from pkg.m import Y
+            """,
+            'pkg.m': facade_import + '\nY = 1\n',
+            'pkg.lane': """\
+                import importlib
+
+                def __getattr__(name):
+                    return getattr(importlib.import_module('pkg.lane.intake'), name)
+            """,
+            'pkg.lane.intake': 'import pkg.a\nenqueue = 1\n',
+        })
+        assert deferrals == (_deferral(4, ('pkg.m',), CLOSES_CYCLE),)
 
     def test_a_submodule_of_a_lazy_package_still_resolves(self) -> None:
         deferrals = _classify({

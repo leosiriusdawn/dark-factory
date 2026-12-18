@@ -10,10 +10,13 @@ loaded whenever the importer is, through the closure of its UNCONDITIONAL
 module-body imports and ancestor packages, so deferring it defers nothing. It
 is LAZY otherwise: it keeps a module off the importer's import-time path.
 A name a package serves through a module ``__getattr__`` (PEP 562), as the
-``orchestrator.merge_lane`` facade does, names a module this scan cannot see,
-so it is never proven loaded. Both rules err toward not reporting
-ALREADY_LOADED. ``test_deferred_import_gate.py`` is the gate that fails on any
-ALREADY_LOADED site.
+``orchestrator.merge_lane`` facade does, names a module this scan cannot see.
+As a deferral's target it is never proven loaded; in a module-body import it
+is taken to load every submodule of its package, so a cycle that closes
+through one still comes out CLOSES_CYCLE. Both rules err toward not reporting
+ALREADY_LOADED. A facade name read as an attribute (``pkg.NAME``) rather than
+imported is invisible to both. ``test_deferred_import_gate.py`` is the gate
+that fails on any ALREADY_LOADED site.
 """
 
 from __future__ import annotations
@@ -106,13 +109,20 @@ def _serves_names_lazily(tree: ast.Module) -> bool:
 def _from_target(base: str, name: str, index: _Index) -> str | None:
     """``base.name`` when that is a module, else *base* when it is one.
 
-    A name a lazy package serves stays ``base.name``: a target no module
-    table holds, so it is never proven loaded.
+    A name a lazy package serves, ``*`` included (a star import reads every
+    ``__all__`` name through ``__getattr__``), stays ``base.name``: a facade
+    target no module table holds, so it is never proven loaded.
     """
     submodule = f'{base}.{name}'
-    if name != '*' and (submodule in index.known or base in index.lazy):
+    if submodule in index.known or base in index.lazy:
         return submodule
     return base if base in index.known else None
+
+
+def _facade_package(target: str, index: _Index) -> str | None:
+    """The lazy package serving *target*, when *target* is a facade name rather than a module."""
+    package = target.rpartition('.')[0]
+    return package if target not in index.known and package in index.lazy else None
 
 
 def _targets(
@@ -223,21 +233,42 @@ def _kind(targets: tuple[str, ...], forward: frozenset[str], back: frozenset[str
     return DeferralKind.LAZY
 
 
+def _facade_loads(
+    target_lists: Iterable[tuple[str, ...]], index: _Index, submodules: Mapping[str, tuple[str, ...]]
+) -> Iterator[str]:
+    """Every submodule of each lazy package a facade name in *target_lists* is read from.
+
+    Which submodule ``__getattr__`` loads for a name is invisible here, so an
+    import-time facade read is taken to load them all: an over-statement that
+    only ever adds back edges.
+    """
+    for targets in target_lists:
+        for target in targets:
+            package = _facade_package(target, index)
+            if package is not None:
+                yield from submodules[package]
+
+
 def classify_deferrals(modules: Sequence[SourceModule]) -> tuple[Deferral, ...]:
     """Every deferral in *modules*, classified, sorted by (path, line).
 
     One forward reach (over unconditional edges) and one backward reach (over
-    reversed import-time edges) per importer that has a deferral.
+    reversed import-time edges, a facade read standing for every submodule of
+    its package) per importer that has a deferral.
     """
     known = frozenset(module.name for module in modules)
     lazy = frozenset(module.name for module in modules if _serves_names_lazily(module.tree))
-    imports = [_module_imports(module, _Index(known, lazy)) for module in modules]
+    index = _Index(known, lazy)
+    submodules = {package: tuple(name for name in known if name.startswith(package + '.')) for package in lazy}
+    imports = [_module_imports(module, index) for module in modules]
     unconditional: dict[str, set[str]] = defaultdict(set)
     loaded_by: dict[str, set[str]] = defaultdict(set)
     for entry in imports:
         importer = entry.module.name
         unconditional[importer].update(_edges(importer, entry.unconditional, known))
         for target in _edges(importer, entry.import_time, known):
+            loaded_by[target].add(importer)
+        for target in _facade_loads(entry.import_time, index, submodules):
             loaded_by[target].add(importer)
     deferrals = []
     for entry in imports:
