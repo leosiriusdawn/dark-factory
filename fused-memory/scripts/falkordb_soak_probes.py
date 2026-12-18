@@ -19,6 +19,14 @@ then fails a PING is recorded as ``server lost``: that is the probe's result,
 and the command exits 0. Never run it in a live test: on 4.x it kills the
 server.
 
+``search-results`` (R1) records, for every item of the workload's sample, the
+uuids production's ``search`` (per sampled fact) and ``search_nodes`` (per
+sampled entity name) return, top SEARCH_RESULTS, through the sampled graphiti
+backend. ``overlap`` compares two such files, control and candidate, without
+connecting: per item the intersection, union and Jaccard of the two lists, and
+per kind the mean and minimum Jaccard, the identical lists and the changed top
+results. An item that errored on either side is counted, not scored.
+
 Every subcommand that connects refuses production and the shared scratch
 server through _falkordb_soak_common.require_soak_endpoint before it connects.
 """
@@ -30,7 +38,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -60,6 +68,7 @@ from _falkordb_soak_common import (
     require_soak_endpoint,
     text,
 )
+from _falkordb_soak_sampled_backend import Sample, sampled_backend
 
 STOPWORD_CATALOG_COLUMNS = {'label': 'label', 'types': 'types', 'stopwords': 'stopwords', 'entity_type': 'entitytype'}
 FULLTEXT_HITS_QUERY = 'CALL db.idx.fulltext.queryNodes($label, $word) YIELD node RETURN count(node)'
@@ -264,6 +273,115 @@ async def _stopwords_and_close(client: Any, graphs: Sequence[str] | None) -> dic
         await client.aclose()
 
 
+#: The workload's own top-N (falkordb_soak_workload.SEARCH_RESULTS); the re-soak PRD's open question 1.
+SEARCH_RESULTS = 10
+SEARCH_KINDS = ('search', 'search_nodes')
+BackendFactory = Callable[[Any, Sample], Any]
+
+
+def sampled_search_backend(client: Any, sample: Sample) -> Any:
+    backend, _graphiti = sampled_backend(client, sample)
+    return backend
+
+
+async def _result_uuids(call: Callable[[], Any]) -> dict[str, Any]:
+    try:
+        found = await call()
+    except Exception as exc:
+        return {'results': None, 'error': {'type': type(exc).__name__, 'message': str(exc)}}
+    return {'results': [item.uuid for item in found], 'error': None}
+
+
+async def read_search_results(backend: Any, sample: Sample) -> dict[str, Any]:
+    """Per sampled edge the ``search`` result uuids for its fact; per sampled entity the ``search_nodes`` ones."""
+    groups = [sample.graph]
+    edges = [{'uuid': edge.uuid, **await _result_uuids(
+        lambda edge=edge: backend.search(edge.fact, group_ids=groups, num_results=SEARCH_RESULTS))}
+        for edge in sample.edges]
+    entities = [{'uuid': entity.uuid, **await _result_uuids(
+        lambda entity=entity: backend.search_nodes(entity.name, group_ids=groups, max_nodes=SEARCH_RESULTS))}
+        for entity in sample.entities]
+    return {'graph': sample.graph, 'seed': sample.seed, 'top_n': SEARCH_RESULTS,
+            'search': edges, 'search_nodes': entities}
+
+
+async def _search_and_close(backend: Any, sample: Sample) -> dict[str, Any]:
+    try:
+        return await read_search_results(backend, sample)
+    finally:
+        await backend.close()
+
+
+class SampleMismatch(ValueError):
+    """Two result files that were not read from the same sample, so their items cannot be paired."""
+
+
+@dataclass(frozen=True)
+class ItemOverlap:
+    uuid: str
+    intersection: int
+    union: int
+    jaccard: float
+    top_changed: bool
+
+
+@dataclass(frozen=True)
+class KindOverlap:
+    kind: str
+    items: tuple[ItemOverlap, ...]
+    errored: tuple[str, ...]
+    identical: int
+
+    @property
+    def mean_jaccard(self) -> float | None:
+        return sum(item.jaccard for item in self.items) / len(self.items) if self.items else None
+
+    @property
+    def min_jaccard(self) -> float | None:
+        return min((item.jaccard for item in self.items), default=None)
+
+    @property
+    def top_changed(self) -> int:
+        return sum(item.top_changed for item in self.items)
+
+    def to_json(self) -> dict[str, Any]:
+        return {'items': [asdict(item) for item in self.items], 'errored': list(self.errored),
+                'scored': len(self.items), 'identical': self.identical, 'top_changed': self.top_changed,
+                'mean_jaccard': self.mean_jaccard, 'min_jaccard': self.min_jaccard}
+
+
+def _same_sample(control: Mapping[str, Any], candidate: Mapping[str, Any], kinds: Sequence[str]) -> None:
+    for field in ('graph', 'seed'):
+        if control[field] != candidate[field]:
+            raise SampleMismatch(f'the files are of different {field}s: {control[field]!r} and {candidate[field]!r}')
+    for kind in kinds:
+        if [item['uuid'] for item in control[kind]] != [item['uuid'] for item in candidate[kind]]:
+            raise SampleMismatch(f'the files hold different {kind} item sets')
+
+
+def _item_overlap(uuid: str, control: Sequence[str], candidate: Sequence[str]) -> ItemOverlap:
+    union = len(set(control) | set(candidate))
+    intersection = len(set(control) & set(candidate))
+    top_changed = (control[0] if control else None) != (candidate[0] if candidate else None)
+    return ItemOverlap(uuid, intersection, union, intersection / union if union else 1.0, top_changed)
+
+
+def overlap(control: Mapping[str, Any], candidate: Mapping[str, Any]) -> tuple[KindOverlap, ...]:
+    """Per search kind, how far the candidate's result lists moved from the control's, item by item."""
+    _same_sample(control, candidate, SEARCH_KINDS)
+    kinds = []
+    for kind in SEARCH_KINDS:
+        items, errored, identical = [], [], 0
+        for left, right in zip(control[kind], candidate[kind], strict=True):
+            if left['error'] is not None or right['error'] is not None:
+                errored.append(left['uuid'])
+                continue
+            items.append(_item_overlap(left['uuid'], left['results'], right['results']))
+            identical += left['results'] == right['results']
+        kinds.append(KindOverlap(kind, tuple(items), tuple(errored), identical))
+    return tuple(kinds)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = LoudArgumentParser(description='Probes of the FalkorDB re-soak against one private soak server.')
     endpoint = LoudArgumentParser(add_help=False)
@@ -279,6 +397,14 @@ def _build_parser() -> argparse.ArgumentParser:
     target = in_list.add_mutually_exclusive_group(required=True)
     target.add_argument('--fresh', action='store_true', help=f'on a scratch graph {INLIST_GRAPH} created here')
     target.add_argument('--graph', default=None, help='on this migrated graph, read-only')
+    search = commands.add_parser('search-results', parents=[endpoint],
+                                 help="each sampled item's search / search_nodes result uuids (R1)")
+    search.add_argument('--graph', required=True)
+    search.add_argument('--sample', type=Path, required=True, help="a falkordb_soak_workload.py 'sample' file")
+    compare = commands.add_parser('overlap', help='compare two search-results files; connects to nothing')
+    compare.add_argument('control', type=Path)
+    compare.add_argument('candidate', type=Path)
+    compare.add_argument('--out', type=Path, required=True)
     return parser
 
 
@@ -286,27 +412,55 @@ def _write_json(path: Path, record: Any) -> None:
     atomic_write_text(path, json.dumps(record, indent=2) + '\n', mkdir=True)
 
 
-def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = open_client) -> int:
+def _refused(message: object) -> int:
+    print(f'REFUSED: {message}', file=sys.stderr)
+    return EXIT_REFUSED
+
+
+def _overlap_command(args: argparse.Namespace) -> int:
+    control, candidate = (json.loads(path.read_text()) for path in (args.control, args.candidate))
+    try:
+        kinds = overlap(control, candidate)
+    except SampleMismatch as exc:
+        return _refused(exc)
+    _write_json(args.out, {'control': str(args.control), 'candidate': str(args.candidate), 'graph': control['graph'],
+                           'seed': control['seed'], 'top_n': control['top_n'],
+                           'kinds': {kind.kind: kind.to_json() for kind in kinds}})
+    print(f'overlap written to {args.out}')
+    return 0
+
+
+def _connected_command(args: argparse.Namespace, endpoint: FalkorEndpoint, connect: Callable[[FalkorEndpoint], Any],
+                       backend_factory: BackendFactory) -> int:
+    record: dict[str, Any] = {'endpoint': endpoint.uri, 'read_at': datetime.now(UTC).isoformat(timespec='seconds')}
+    if args.command == 'search-results':
+        sample = Sample.from_json(json.loads(args.sample.read_text()))
+        if sample.graph != args.graph:
+            return _refused(f'sample is of graph {sample.graph!r}, not {args.graph!r}')
+        os.environ.setdefault('GRAPHITI_TELEMETRY_ENABLED', 'false')
+        record.update(asyncio.run(_search_and_close(backend_factory(connect(endpoint), sample), sample)))
+    elif args.command == 'in-list':
+        try:
+            record.update(asyncio.run(_in_list_and_close(connect(endpoint), args.graph)))
+        except InListGraphExists as exc:
+            return _refused(exc)
+    else:
+        record['graphs'] = asyncio.run(_stopwords_and_close(connect(endpoint), args.graph))
+    _write_json(args.out, record)
+    print(f'{args.command} on {endpoint.uri}: written to {args.out}')
+    return 0
+
+
+def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = open_client,
+         backend_factory: BackendFactory = sampled_search_backend) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == 'overlap':
+        return _overlap_command(args)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
     except REFUSED_TARGETS as exc:
-        print(f'REFUSED: {exc}', file=sys.stderr)
-        return EXIT_REFUSED
-    read_at = datetime.now(UTC).isoformat(timespec='seconds')
-    if args.command == 'in-list':
-        try:
-            record = asyncio.run(_in_list_and_close(connect(endpoint), args.graph))
-        except InListGraphExists as exc:
-            print(f'REFUSED: {exc}', file=sys.stderr)
-            return EXIT_REFUSED
-        _write_json(args.out, {'endpoint': endpoint.uri, 'read_at': read_at, **record})
-        print(f'in-list on {endpoint.uri}: {record["outcome"]}, written to {args.out}')
-        return 0
-    graphs = asyncio.run(_stopwords_and_close(connect(endpoint), args.graph))
-    _write_json(args.out, {'endpoint': endpoint.uri, 'read_at': read_at, 'graphs': graphs})
-    print(f'stopwords on {endpoint.uri}: {len(graphs)} graph(s), written to {args.out}')
-    return 0
+        return _refused(exc)
+    return _connected_command(args, endpoint, connect, backend_factory)
 
 
 if __name__ == '__main__':
