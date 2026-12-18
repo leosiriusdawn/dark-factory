@@ -23,8 +23,14 @@ LLM and cross-encoder are doubles that refuse every call. Write ids are uuid5
 of (round, iteration), so two servers given the same round end up holding
 identical graphs.
 
-Production is refused before any connection is made, by both subcommands,
-and both connect through the one injectable client factory.
+``summarize`` applies the re-soak PRD's criterion K5 to the run records of a
+control and a candidate server: rounds pair by number, must be interleaved,
+and each production op's candidate/control ratio of sequential server p95 is
+judged. Wall-time and concurrent-phase ratios, and every non-production op,
+are reported as context only. It connects to nothing.
+
+Production is refused before any connection is made, by both connecting
+subcommands, and both connect through the one injectable client factory.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ import random
 import sys
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -598,6 +605,170 @@ async def _sample_and_close(client: Any, args: argparse.Namespace) -> dict[str, 
             'read_at': datetime.now(UTC).isoformat(timespec='seconds')}
 
 
+# Criterion K5 of plans/falkordb-replica-route-resoak-prd.md D2, the criterion's only home: a production op
+# fails when the candidate's sequential server p95 exceeds K5_RATIO_BOUND times the control's in every one of
+# at least K5_MIN_ROUNDS interleaved rounds.
+K5_RATIO_BOUND = 1.5
+K5_MIN_ROUNDS = 3
+MATCHING_FIELDS = ('graph', 'seed', 'shape')
+
+
+class Verdict(StrEnum):
+    PASS = 'pass'
+    FAIL = 'fail'
+    NOT_MEASURED = 'not measured'
+
+
+class RecordsRefused(ValueError):
+    """The run records cannot be compared at all: a different graph, seed or shape, or disagreeing op tables."""
+
+
+@dataclass(frozen=True)
+class RoundRatios:
+    """Candidate over control p95 for one op in one round; None where either side has no samples."""
+
+    round: int
+    server_p95_ratio: float | None
+    wall_p95_ratio: float | None
+    concurrent_server_p95_ratio: float | None
+
+
+@dataclass(frozen=True)
+class OpJudgement:
+    verdict: Verdict
+    reason: str | None
+    rounds: tuple[RoundRatios, ...]
+
+
+def _p95_ratio(candidate: Mapping[str, Any] | None, control: Mapping[str, Any] | None) -> float | None:
+    if not candidate or not control or control['p95_ms'] <= 0:
+        return None
+    return candidate['p95_ms'] / control['p95_ms']
+
+
+def _production_flags(records: Sequence[Mapping[str, Any]], side: str) -> dict[str, bool]:
+    flags: dict[str, bool] = {}
+    for record in records:
+        declared = {op: bool(block['production']) for op, block in record['sequential'].items()}
+        if flags and declared != flags:
+            raise RecordsRefused(f'{side} round {record["round"]} declares a different op table or production flags')
+        flags = declared
+    return flags
+
+
+def _check_comparable(control: Sequence[Mapping[str, Any]], candidate: Sequence[Mapping[str, Any]]) -> dict[str, bool]:
+    if not control or not candidate:
+        raise RecordsRefused('both --control and --candidate need at least one run record')
+    for name in MATCHING_FIELDS:
+        values = {json.dumps(record[name], sort_keys=True) for record in (*control, *candidate)}
+        if len(values) > 1:
+            raise RecordsRefused(f'the records are of different {name}s: {sorted(values)}')
+    flags = _production_flags(control, 'control')
+    if _production_flags(candidate, 'candidate') != flags:
+        raise RecordsRefused('control and candidate declare different ops or different production flags')
+    return flags
+
+
+def _round_problems(control: Sequence[Mapping[str, Any]], candidate: Sequence[Mapping[str, Any]]) -> list[str]:
+    problems = []
+    for side, records in (('control', control), ('candidate', candidate)):
+        repeated = sorted(r for r, n in Counter(record['round'] for record in records).items() if n > 1)
+        if repeated:
+            problems.append(f'{side} has duplicate rounds {repeated}')
+    unpaired = sorted({record['round'] for record in control} ^ {record['round'] for record in candidate})
+    if unpaired:
+        problems.append(f'rounds {unpaired} are present on one side only')
+    timeline = sorted([(datetime.fromisoformat(r['started_at']), 'control') for r in control]
+                      + [(datetime.fromisoformat(r['started_at']), 'candidate') for r in candidate])
+    if any(first == second for (_, first), (_, second) in zip(timeline, timeline[1:], strict=False)):
+        problems.append('the rounds are not interleaved: by started_at, the sides do not alternate')
+    paired = len({record['round'] for record in control} & {record['round'] for record in candidate})
+    if paired < K5_MIN_ROUNDS:
+        problems.append(f'{paired} paired rounds, fewer than the {K5_MIN_ROUNDS} K5 needs')
+    return problems
+
+
+def _ratios(op: str, control: Mapping[str, Any], candidate: Mapping[str, Any]) -> RoundRatios:
+    def phase(record: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+        return record[name] if name == 'sequential' else record[name]['ops']
+
+    def block(record: Mapping[str, Any], name: str, metric: str) -> Mapping[str, Any] | None:
+        return phase(record, name).get(op, {}).get(metric)
+
+    return RoundRatios(
+        round=control['round'],
+        server_p95_ratio=_p95_ratio(block(candidate, 'sequential', 'server'), block(control, 'sequential', 'server')),
+        wall_p95_ratio=_p95_ratio(block(candidate, 'sequential', 'wall'), block(control, 'sequential', 'wall')),
+        concurrent_server_p95_ratio=_p95_ratio(block(candidate, 'concurrent', 'server'),
+                                               block(control, 'concurrent', 'server')),
+    )
+
+
+def _judge_op(rounds: tuple[RoundRatios, ...], round_problems: Sequence[str]) -> OpJudgement:
+    if round_problems:
+        return OpJudgement(Verdict.NOT_MEASURED, 'the rounds cannot be judged', rounds)
+    unsampled = [r.round for r in rounds if r.server_p95_ratio is None]
+    if unsampled:
+        return OpJudgement(Verdict.NOT_MEASURED, f'no server samples on a side in rounds {unsampled}', rounds)
+    if all(r.server_p95_ratio is not None and r.server_p95_ratio > K5_RATIO_BOUND for r in rounds):
+        return OpJudgement(Verdict.FAIL, f'server p95 over {K5_RATIO_BOUND}x the control in all {len(rounds)} rounds',
+                           rounds)
+    return OpJudgement(Verdict.PASS, None, rounds)
+
+
+def summarize_k5(control: Sequence[Mapping[str, Any]], candidate: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Apply K5 to run records of the two sides. Raises RecordsRefused when they cannot be compared."""
+    production = _check_comparable(control, candidate)
+    problems = _round_problems(control, candidate)
+    by_round = {record['round']: record for record in candidate}
+    pairs = [(record, by_round[record['round']]) for record in sorted(control, key=lambda r: r['round'])
+             if record['round'] in by_round]
+    judged: dict[str, OpJudgement] = {}
+    not_judged: dict[str, dict[str, Any]] = {}
+    for op in sorted(production):
+        rounds = tuple(_ratios(op, ctrl, cand) for ctrl, cand in pairs)
+        if production[op]:
+            judged[op] = _judge_op(rounds, problems)
+        else:
+            not_judged[op] = {'rounds': [asdict(r) for r in rounds]}
+    failing = [op for op, j in judged.items() if j.verdict is Verdict.FAIL]
+    unmeasured = [op for op, j in judged.items() if j.verdict is Verdict.NOT_MEASURED]
+    if failing:
+        verdict, reason = Verdict.FAIL, f'over the bound in every round: {failing}'
+    elif problems:
+        verdict, reason = Verdict.NOT_MEASURED, '; '.join(problems)
+    elif not judged:
+        verdict, reason = Verdict.NOT_MEASURED, 'the records declare no production op'
+    elif unmeasured:
+        verdict, reason = Verdict.NOT_MEASURED, f'production ops without server samples: {unmeasured}'
+    else:
+        verdict, reason = Verdict.PASS, None
+    return {
+        'criterion': 'K5', 'ratio_bound': K5_RATIO_BOUND, 'min_rounds': K5_MIN_ROUNDS,
+        'verdict': str(verdict), 'reason': reason,
+        'rounds': sorted({ctrl['round'] for ctrl, _ in pairs}),
+        'control_labels': [record.get('label') for record in control],
+        'candidate_labels': [record.get('label') for record in candidate],
+        'ops': {op: {'verdict': str(j.verdict), 'reason': j.reason, 'rounds': [asdict(r) for r in j.rounds]}
+                for op, j in judged.items()},
+        'not_judged': not_judged,
+    }
+
+
+def _summarize_command(args: argparse.Namespace) -> int:
+    def read(paths: Sequence[Path]) -> list[dict[str, Any]]:
+        return [json.loads(path.read_text()) for path in paths]
+
+    try:
+        summary = summarize_k5(read(args.control), read(args.candidate))
+    except (RecordsRefused, KeyError) as exc:
+        print(f'REFUSED: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return EXIT_REFUSED
+    atomic_write_text(args.out, json.dumps(summary, indent=2) + '\n', mkdir=True)
+    print(f'K5 {summary["verdict"]}: written to {args.out}')
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = LoudArgumentParser(description='Time a deterministic graphiti workload on a private soak FalkorDB.')
     common = LoudArgumentParser(add_help=False)
@@ -617,11 +788,17 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument('--write-iterations', type=int, required=True)
     run.add_argument('--concurrency', type=int, required=True)
     run.add_argument('--concurrent-ops', type=int, required=True)
+    summarize = commands.add_parser('summarize', help='apply criterion K5 to run records; connects to nothing')
+    summarize.add_argument('--control', type=Path, nargs='+', required=True)
+    summarize.add_argument('--candidate', type=Path, nargs='+', required=True)
+    summarize.add_argument('--out', type=Path, required=True)
     return parser
 
 
 def main(argv: list[str] | None = None, *, connect: ClientFactory = recording_client) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == 'summarize':
+        return _summarize_command(args)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
     except REFUSED_TARGETS as exc:

@@ -16,6 +16,7 @@ import random
 import re
 import uuid
 from collections import Counter
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -357,7 +358,7 @@ class TestRunConcurrent:
 
 
 def _metered_op(name: str, meter: Any, clock: FakeClock, statement_ms: tuple[float, ...], *,
-                log: list[tuple[str, float]] | None = None, fail_on: set[int] = frozenset()) -> Any:
+                log: list[tuple[str, float]] | None = None, fail_on: Collection[int] = ()) -> Any:
     """An op whose call issues one statement per entry of *statement_ms*, noting each on *meter* the way
     RecordingGraph does, awaiting between statements so concurrent calls really interleave."""
 
@@ -677,7 +678,8 @@ def _op_block(server_p95: float | None, production: bool) -> dict[str, Any]:
             'statements': 0 if server_p95 is None else 20, 'errors': {}}
 
 
-def _run_record(round_no: int, minute: int, server_p95: dict[str, float | None], **overrides: Any) -> dict[str, Any]:
+def _run_record(round_no: int, minute: int, server_p95: Mapping[str, float | None],
+                **overrides: Any) -> dict[str, Any]:
     production = overrides.pop('production', {})
     ops = {op: _op_block(p95, production.get(op, op != UNJUDGED_OP)) for op, p95 in server_p95.items()}
     record = {'label': f'r{round_no}', 'round': round_no, 'graph': GRAPH, 'seed': 7, 'shape': dict(SUMMARY_SHAPE),
@@ -699,7 +701,7 @@ def _scaled(factors: dict[str, float]) -> dict[str, float]:
 
 class TestSummarize:
     @staticmethod
-    def _summarize(tmp_path: Path, control: list[dict], candidate: list[dict]) -> tuple[int, dict | None]:
+    def _summarize(tmp_path: Path, control: list[dict], candidate: list[dict]) -> tuple[int, Any]:
         def written(side: str, records: list[dict]) -> list[str]:
             paths = []
             for n, record in enumerate(records):
