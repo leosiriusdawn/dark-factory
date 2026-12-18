@@ -114,7 +114,7 @@ from orchestrator.already_landed_tick_view import (
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
-from orchestrator.artifacts import Plan, PlanState, TaskArtifacts
+from orchestrator.artifacts import RESUMED_PLAN_STATES, Plan, TaskArtifacts
 from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
     AutoEvalPairGate,
@@ -625,13 +625,8 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 # excluded by that re-check and left alone).
 _AUTO_EVAL_SUPERSEDE_SAFE_STATUSES: frozenset[str] = frozenset({'pending'})
 
-# The plan states TaskWorkflow._plan resumes rather than replans: STAMPED by
-# revalidation, PARTIAL by its completion pass. Crash recovery preserves a
-# zero-done plan in one of them and cleans any other (PRD S9 open question 1).
-_RESUMED_PLAN_STATES: frozenset[PlanState] = frozenset({PlanState.STAMPED, PlanState.PARTIAL})
-
 # Every auto-eval cancel says why (task 8264; docs/task-authoring.md §9).
-_AUTO_EVAL_FLIP_FAILED_NOTE ='auto-eval redo cancelled: its deferred -> pending flip failed'
+_AUTO_EVAL_FLIP_FAILED_NOTE = 'auto-eval redo cancelled: its deferred -> pending flip failed'
 _AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE = 'auto-eval redo superseded by a newer redo'
 
 
@@ -1942,7 +1937,7 @@ class Harness:
         # initial_plan (origin 'recovered', so they keep their own lifecycle).
         self._recovered_plans: dict[str, dict] = {}
         # Worktrees that survived crash recovery with a zero-done plan in a
-        # state _plan() resumes (_RESUMED_PLAN_STATES) and were deliberately
+        # state _plan() resumes (RESUMED_PLAN_STATES) and were deliberately
         # NOT pre-loaded into _recovered_plans, which would skip _plan().
         # Membership protects them from the _reconcile_stranded_in_progress
         # sweep, which otherwise wipes any worktree not in _recovered_plans.
@@ -4852,7 +4847,7 @@ class Harness:
                             # adopted lane: a plan with completed work is
                             # pre-loaded into _recovered_plans; a zero-done
                             # plan in a state _plan() resumes
-                            # (_RESUMED_PLAN_STATES) is preserved for it;
+                            # (RESUMED_PLAN_STATES) is preserved for it;
                             # any other zero-done plan leaves both dicts
                             # untouched, as a missing plan.json does.
                             rec_completed = [
@@ -4863,7 +4858,7 @@ class Harness:
                             if rec_completed:
                                 self._recovered_plans[rec.task_id] = rec_plan
                                 self._adopt_recovered_session(entry, rec.task_id)
-                            elif (rec_state := Plan.from_json(rec_plan).state) in _RESUMED_PLAN_STATES:
+                            elif (rec_state := Plan.from_json(rec_plan).state) in RESUMED_PLAN_STATES:
                                 logger.info(
                                     'Recovery: lane %s record-adopted for '
                                     'task %s has a %s plan with no '
@@ -5082,14 +5077,14 @@ class Harness:
         ]
 
         if not completed:
-            # A zero-done plan that _plan() resumes (_RESUMED_PLAN_STATES)
+            # A zero-done plan that _plan() resumes (RESUMED_PLAN_STATES)
             # is preserved: the worktree is kept, plan.lock unlinked, and the
             # task added to _preserved_worktrees, so the next acquisition
             # hands it to _plan() rather than to a fresh architect. It is
             # NOT pre-loaded into _recovered_plans, which would skip _plan()
             # entirely. Any other zero-done plan is cleaned up.
             state = Plan.from_json(plan).state
-            if state in _RESUMED_PLAN_STATES:
+            if state in RESUMED_PLAN_STATES:
                 logger.info(
                     f'Recovery: worktree {recovery_id} has a {state.value} plan '
                     f'with no completed steps — preserving it for _plan()'

@@ -301,6 +301,14 @@ class PlanState(StrEnum):
     STAMPED = 'stamped'
 
 
+# The states workflow.py::TaskWorkflow._plan resumes rather than plans afresh:
+# PARTIAL through its completion pass, STAMPED through revalidation. Crash
+# recovery (harness.py) preserves a zero-done plan in one of them and cleans
+# any other (PRD S9 open question 1). test_workflow_plan_lifecycle.py ties
+# this set to what _plan does with each state.
+RESUMED_PLAN_STATES: frozenset[PlanState] = frozenset({PlanState.PARTIAL, PlanState.STAMPED})
+
+
 class PlanConfirmation(StrEnum):
     ARCHITECT = 'architect'
     INJECTED = 'injected'

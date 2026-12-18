@@ -31,6 +31,7 @@ from shared.cli_result import AgentResult, CliSubtype
 from orchestrator.artifacts import (
     PLAN_BASE_COMMIT_KEY,
     PLAN_TASK_TEXT_FP_KEY,
+    RESUMED_PLAN_STATES,
     PlanConfirmation,
     PlanState,
     TaskArtifacts,
@@ -238,6 +239,14 @@ def scene(tmp_path: Path) -> Scene:
     return make_scene(tmp_path)
 
 
+_SEED_IN_STATE: dict[PlanState, Action] = {
+    PlanState.SHELL: create,
+    PlanState.PARTIAL: lambda artifacts: seed_plan(artifacts, confirmed=False, session=_PRIOR_SESSION),
+    PlanState.CONFIRMED: lambda artifacts: seed_plan(artifacts, confirmed=True, session=None),
+    PlanState.STAMPED: lambda artifacts: seed_plan(artifacts, confirmed=True, session=_PRIOR_SESSION),
+}
+
+
 @pytest.mark.asyncio
 class TestPlanDispatchesOnState:
     async def test_an_owned_but_unconfirmed_plan_takes_the_completion_pass(self, scene: Scene):
@@ -277,6 +286,22 @@ class TestPlanDispatchesOnState:
         assert scene.briefing.build_architect_prompt.await_args.kwargs['include_prior_proposals'] is True
         scene.briefing.build_revalidation_prompt.assert_not_awaited()
         scene.briefing.build_plan_completion_prompt.assert_not_awaited()
+
+    @pytest.mark.parametrize('state', list(PlanState))
+    async def test_plan_resumes_exactly_the_resumed_plan_states(self, scene: Scene, state: PlanState):
+        """RESUMED_PLAN_STATES, which crash recovery reads, names what _plan resumes, so a drift fails here."""
+        _SEED_IN_STATE[state](scene.artifacts)
+        assert read_model(scene.artifacts).state is state
+        scene.script(
+            [create, add_step('step-1', 'test'), add_step('step-2'), confirm]
+            if state is PlanState.SHELL else [confirm],
+        )
+
+        outcome = await scene.wf._plan()
+
+        assert outcome is WorkflowOutcome.PLANNED
+        resumed = scene.briefing.build_architect_prompt.await_count == 0
+        assert resumed is (state in RESUMED_PLAN_STATES)
 
     async def test_a_shell_plan_behind_a_stale_lock_is_deleted_before_fresh_planning(self, scene: Scene):
         create(scene.artifacts)
