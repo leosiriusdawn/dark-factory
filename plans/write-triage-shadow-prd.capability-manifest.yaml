@@ -27,7 +27,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_triage_candidate.py
-  task_id: null
+  task_id: 14594
 - label: β
   title: Persist rollout epochs and reconcile observations after a crash
   capabilities:
@@ -52,7 +52,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_triage_store.py
-  task_id: null
+  task_id: 14595
 - label: γ
   title: Correlate shadow decisions with durable writes and baseline costs
   capabilities:
@@ -86,7 +86,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_triage_replay.py
-  task_id: null
+  task_id: 14596
 - label: δ
   title: Show authorized related notes without grouping standalone hits
   capabilities:
@@ -120,7 +120,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_related_notes.py
-  task_id: null
+  task_id: 14597
 - label: δ2
   title: Render related notes in dispatched context and task hints
   capabilities:
@@ -145,7 +145,7 @@ tasks:
       expect: present
       paths:
       - orchestrator/tests/test_related_note_briefing.py
-  task_id: null
+  task_id: 14598
 - label: ε
   title: Audit paired sweep records, reader harm and briefing clutter
   capabilities:
@@ -179,7 +179,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_triage_audit.py
-  task_id: null
+  task_id: 14599
 - label: ζ
   title: Compute frozen shadow decisions and cumulative rollout health
   capabilities:
@@ -213,7 +213,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/src/fused_memory/maintenance/triage_statistics.py
-  task_id: null
+  task_id: 14600
 - label: η
   title: Supervise the trial and give operators durable status and stop controls
   capabilities:
@@ -256,7 +256,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/scripts/triage_rollout.py
-  task_id: null
+  task_id: 14601
 - label: θ
   title: Apply one authorized filing decision at the live write boundary
   capabilities:
@@ -290,7 +290,7 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_triage_stop_race.py
-  task_id: null
+  task_id: 14602
 - label: ι
   title: Prove the full shadow to canary sequence and safe stops end to end
   capabilities:
@@ -324,7 +324,7 @@ tasks:
       expect: present
       paths:
       - scripts/check-triage-rollout.py
-  task_id: null
+  task_id: 14603
 - label: κ
   title: Commission baseline measurement after recalibration and integration proof
   capabilities:
@@ -358,4 +358,4 @@ tasks:
       expect: present
       paths:
       - fused-memory/tests/test_triage_commission.py
-  task_id: null
+  task_id: 14604
