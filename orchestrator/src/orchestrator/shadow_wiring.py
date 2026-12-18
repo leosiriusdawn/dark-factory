@@ -33,6 +33,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -74,7 +75,7 @@ if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
     from orchestrator.event_store import EventStore
     from orchestrator.git_ops import GitOps
-    from orchestrator.run_store import RunStore
+    from orchestrator.run_store import RunStore, ShadowStormRecord
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,9 @@ __all__ = [
     'SHADOW_RESULTS_DIR',
     'SHADOW_SETTLE_INTERVAL_SECS',
     'STORM_LIFT_ACT',
+    'StormAnswer',
+    'StormAnswerOutcome',
+    'answer_storm_resolution',
     'ShadowRunnerByShape',
     'TaskRecordSource',
     'build_shadow_coordinator',
@@ -237,6 +241,9 @@ def production_plan_reader(git_ops: GitOps) -> Callable[[str], dict | None]:
     return read
 
 
+STORM_RESUME_ACTION = 'resume'
+"""The one resolution_action that lifts a storm pause."""
+
 STORM_LIFT_ACT = (
     "To lift this pause, resolve this escalation with action='resume' (resolve_issue): "
     'that lifts the pause and restarts every storm window. Any other action leaves shadow '
@@ -279,6 +286,102 @@ def _storm_l1(sentinel: str, trip: StormTrip) -> SentinelL1:
         detail=f'{trip.detail}\n\n{STORM_LIFT_ACT}',
         suggested_action='investigate_shadow_storm',
     )
+
+
+class StormAnswerOutcome(StrEnum):
+    """What answering a storm escalation's resolution did to the pause."""
+
+    LIFTED = 'lifted'
+    NO_PAUSE = 'no_pause'
+    PAUSE_KEPT = 'pause_kept'
+    NO_COORDINATOR = 'no_coordinator'
+    STILL_OPEN = 'still_open'
+
+
+@dataclass(frozen=True)
+class StormAnswer:
+    outcome: StormAnswerOutcome
+    note: str
+
+
+_UNATTRIBUTED = 'unattributed'
+"""Who a lift is attributed to when the resolved record names nobody."""
+
+
+async def answer_storm_resolution(
+    record: Escalation,
+    parent: Escalation | None,
+    *,
+    coordinator: ShadowCoordinator | None,
+    queue: EscalationQueue | None,
+) -> StormAnswer:
+    """Answer a closed storm escalation: only an explicit action 'resume' lifts the pause.
+
+    The explicit action is the record's own, or for a cascade member its parent
+    L2's. A close with no recorded action never lifts, so an in-process sweep
+    cannot resume shadow eval. The outcome is appended to the record's
+    resolution; a record still open is left untouched.
+    """
+    if record.status == 'pending':
+        answer = StormAnswer(StormAnswerOutcome.STILL_OPEN, '')
+        logger.info('shadow storm: %s is still open; nothing to answer', record.id)
+        return answer
+    action = record.resolution_action or (parent.resolution_action if parent else None)
+    if action != STORM_RESUME_ACTION:
+        answer = StormAnswer(StormAnswerOutcome.PAUSE_KEPT, _pause_kept_note(action))
+    elif coordinator is None:
+        answer = StormAnswer(StormAnswerOutcome.NO_COORDINATOR, _NO_COORDINATOR_NOTE)
+    else:
+        lifted_by = record.resolved_by or _UNATTRIBUTED
+        cleared = await coordinator.resume(lifted_by=lifted_by, escalation_id=record.id)
+        answer = (
+            StormAnswer(StormAnswerOutcome.NO_PAUSE, _NO_PAUSE_NOTE)
+            if cleared is None
+            else StormAnswer(StormAnswerOutcome.LIFTED, _lifted_note(lifted_by, cleared))
+        )
+    logger.info('shadow storm: answered %s: %s', record.id, answer.outcome.value)
+    await _append_note(queue, record.id, answer.note)
+    return answer
+
+
+_NO_PAUSE_NOTE = (
+    f"Shadow eval storm: action {STORM_RESUME_ACTION!r} found no pause standing; nothing was lifted."
+)
+_NO_COORDINATOR_NOTE = (
+    f"Shadow eval storm: action {STORM_RESUME_ACTION!r} was not applied, because no shadow "
+    'coordinator is running; the pause stands.'
+)
+
+
+def _pause_kept_note(action: str | None) -> str:
+    how = 'with no recorded action' if action is None else f'with action {action!r}'
+    return (
+        f'Shadow eval storm: resolved {how}, so the pause stands; '
+        f'only action {STORM_RESUME_ACTION!r} lifts it.'
+    )
+
+
+def _lifted_note(lifted_by: str, cleared: ShadowStormRecord) -> str:
+    cause = cleared.cause.value if cleared.cause is not None else 'unknown'
+    paused_at = cleared.paused_at.isoformat() if cleared.paused_at is not None else 'unknown'
+    return (
+        f'Shadow eval storm pause lifted by {lifted_by}: cleared the {cause} pause from '
+        f'{paused_at}; every storm window restarts now. Cleared detail: {cleared.detail}'
+    )
+
+
+async def _append_note(queue: EscalationQueue | None, escalation_id: str, note: str) -> None:
+    """Append *note* to the closed record's resolution; best-effort, never raises."""
+    if queue is None:
+        return
+    try:
+        await asyncio.to_thread(
+            queue.patch_resolution_metadata, escalation_id, append_to_resolution=note,
+        )
+    except Exception:
+        logger.warning(
+            'shadow storm: could not note the answer on %s', escalation_id, exc_info=True,
+        )
 
 
 def _utc_now() -> datetime:

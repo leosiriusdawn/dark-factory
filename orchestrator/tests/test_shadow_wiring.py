@@ -908,7 +908,10 @@ class TestStormResolution:
             members=[filed.id],
         )
         queue.submit(parent)
-        self._resolve(queue, parent, resolved_by='interactive', resolution_action='resume')
+        self._resolve(
+            queue, parent,
+            resolved_by='interactive', resolution_action='resume', resolution_class='actionable',
+        )
         member = queue.get(filed.id)
         assert member is not None and member.status == 'resolved'
         assert member.resolution_action is None
