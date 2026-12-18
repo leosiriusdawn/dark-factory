@@ -247,6 +247,51 @@ class TestParseFulltextStatements:
         assert statement in str(excinfo.value)
 
 
+class TestParseFulltextOptionsTail:
+    """The planner's node form, ``CREATE FULLTEXT INDEX ... OPTIONS {stopwords: [...]}``.
+
+    Properties come only from the ``ON (...)`` clause; the map after ``OPTIONS``
+    holds a quoted, comma-separated word list that must never be read as
+    properties, and anything the parser cannot account for still raises.
+    """
+
+    NODE_WITH_OPTIONS = (
+        "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.group_id) "
+        "OPTIONS {stopwords: ['a', 'the', 'name']}"
+    )
+
+    def test_node_statement_with_options_parses_to_exactly_its_properties(self):
+        assert parse_index_statement(self.NODE_WITH_OPTIONS) == [
+            ('Entity', 'NODE', 'name', 'FULLTEXT'),
+            ('Entity', 'NODE', 'group_id', 'FULLTEXT'),
+        ]
+
+    def test_relationship_statement_with_options_parses(self):
+        statement = (
+            "CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact) "
+            "OPTIONS {stopwords: ['the']}"
+        )
+        assert parse_index_statement(statement) == [
+            ('RELATES_TO', 'RELATIONSHIP', 'fact', 'FULLTEXT'),
+        ]
+
+    @pytest.mark.parametrize(
+        'statement',
+        [
+            "CREATE INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']}",
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']",
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']} x",
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS',
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) {stopwords: ['the']}",
+        ],
+        ids=['range-with-options', 'unbalanced-map', 'text-after-map', 'no-map', 'no-keyword'],
+    )
+    def test_a_tail_the_parser_cannot_account_for_raises(self, statement):
+        with pytest.raises(UnparsedIndexStatementError) as excinfo:
+            parse_index_statement(statement)
+        assert statement in str(excinfo.value)
+
+
 class TestFailsLoudly:
     """An unrecognised statement RAISES; it is never skipped, warned about, or dropped.
 
