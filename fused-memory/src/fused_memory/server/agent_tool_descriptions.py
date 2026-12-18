@@ -16,10 +16,19 @@ literal, so the contract cannot drift from the check. Nothing here imports
 
 from __future__ import annotations
 
+from shared.mcp_unknown_arguments import UNKNOWN_ARGUMENT_CODE
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE
 from shared.task_deferral import GRACE_BOUNDS
 
 from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
+
+PROJECT_ROOT_PARAM_DESCRIPTION = (
+    'Absolute path of the project root. It alone identifies the project: this tool declares '
+    'no project_id (memory tools such as add_memory take that) and refuses one with code '
+    f'{UNKNOWN_ARGUMENT_CODE}.'
+)
+"""The ``project_root`` parameter description every task tool publishes in its inputSchema,
+through ``fused_memory.server.tools::ProjectRoot``."""
 
 GET_STATUSES_DESCRIPTION = f"""\
 Return a compact status map of a project's tasks, wrapped as {{'statuses': {{id: status}}}}. Use it instead of get_tasks when you only need statuses; get_task or get_tasks give full task data. For per-status counts (a census) call get_status_counts instead: one call, no paging.
