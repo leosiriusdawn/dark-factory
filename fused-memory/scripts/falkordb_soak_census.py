@@ -41,13 +41,14 @@ from fused_memory.backends.falkor_indices import (
 )
 from fused_memory.backends.falkor_server_identity import read_falkor_server_identity
 from fused_memory.backends.falkor_server_settings import read_falkor_server_settings
-from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import FusedMemoryConfig
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
     COUNT_READ_TIMEOUT_MS,
     EXIT_REFUSED,
+    REFUSED_TARGETS,
     open_client,
     read_server_versions,
     require_soak_endpoint,
@@ -286,7 +287,7 @@ def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], A
         return 0
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
-    except ProductionFalkorDBTarget as exc:
+    except REFUSED_TARGETS as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         return EXIT_REFUSED
     read_at = datetime.now(UTC).isoformat(timespec='seconds')

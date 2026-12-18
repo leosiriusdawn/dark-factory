@@ -62,12 +62,13 @@ from fused_memory.backends.falkor_server_identity import read_falkor_server_iden
 from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
 from fused_memory.backends.paged_read import paged_ro_query
 from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE, active_edge_filter
-from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import FusedMemoryConfig
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
     EXIT_REFUSED,
+    REFUSED_TARGETS,
     plan_operators,
     read_server_versions,
     require_soak_endpoint,
@@ -620,7 +621,7 @@ def main(argv: list[str] | None = None, *, connect: ClientFactory = recording_cl
     args = _build_parser().parse_args(argv)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
-    except ProductionFalkorDBTarget as exc:
+    except REFUSED_TARGETS as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         return EXIT_REFUSED
     if args.command == 'sample':
