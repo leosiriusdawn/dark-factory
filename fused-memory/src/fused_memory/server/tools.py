@@ -23,7 +23,6 @@ from pydantic import StrictBool
 from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
-from shared.project_id import normalize_project_id
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
 from shared.task_priorities import PRIORITY_TIERS
@@ -334,6 +333,7 @@ from fused_memory.services.consolidation_ops import (
     patch_memory_metadata,
     read_topic_closure,
 )
+from fused_memory.services.external_dep_statuses import resolve_external_statuses
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
 from fused_memory.services.memory_metadata_policy import fold_fixable_topic
 from fused_memory.services.memory_mutations import memory_not_found
@@ -9988,6 +9988,10 @@ def create_mcp_server(
         deliberate and guard-defused (tasks 1799/1807); callers must not
         assume a shared envelope shape between the two tools.
 
+        The resolution rule lives in
+        ``fused_memory/services/external_dep_statuses.py::resolve_external_statuses``,
+        shared with Gate 2 rule 6.
+
         Read-only: no reconciliation, no event emission, no task mutation.
 
         Registry/DB unavailability (transient) is still NOT mapped to a
@@ -10007,70 +10011,20 @@ def create_mcp_server(
         externally-visible fail-safe behaviour is unchanged from before the
         decorator was applied.
         """
-        result: dict[str, str] = {}
-        # Collect well-formed, known-project deps grouped by normalised project_id
-        # so we can issue ONE get_statuses call per distinct foreign project.
-        # Maps norm_project_id → list of (verbatim_dep, task_id) tuples.
-        project_batches: dict[str, list[tuple[str, str]]] = {}
-
-        for dep in deps:
-            # Parse: split on first colon
-            project_id, sep, task_id = dep.partition(':')
-            # Validate: malformed if no colon, empty project_id, empty task_id,
-            # or task_id not a plain non-negative integer (rejects dotted subtask
-            # forms like "15.2", signs, non-numerics — mirrors add_dependency's
-            # subtask rejection).
-            if not sep or not project_id or not task_id or not task_id.isdigit():
-                result[dep] = 'malformed'
-                continue
-            # Normalise project_id with the raise-free one rule
-            # shared.project_id.normalize_project_id (as
-            # fused_memory/models/scope.py::resolve_project_id does) so
-            # 'dark-factory' == 'dark_factory'. Deliberately NOT the raising
-            # canonicalize_project_id: this tool's contract is sentinel-only
-            # (never raise on a semantic problem), and a path-shaped project_id
-            # must fall through to the 'unknown_project' sentinel below rather
-            # than raise PathShapedProjectIdError. Registry lookup uses the
-            # normalised form; result is keyed by the original verbatim dep string.
-            norm_project_id = normalize_project_id(project_id)
-            # Look up project_root in registry
-            if norm_project_id not in _kp:
-                result[dep] = 'unknown_project'
-                continue
-            project_batches.setdefault(norm_project_id, []).append((dep, task_id))
-
-        # Issue ONE get_statuses call per distinct foreign project (minimises reads).
-        # Intentionally NOT wrapped in a local try/except — a transient error here
-        # (DB/registry unavailability) still raises out of this loop rather than
-        # being mapped to a sentinel. @mcp_tool_errors() (applied above) is what
-        # catches that raise at the MCP boundary and turns it into a structured
-        # error dict — see the docstring for the shape contract this preserves.
-        # Sentinels = semantic "unresolvable"; the error dict = transient
-        # "couldn't answer".
-        for norm_project_id, dep_pairs in project_batches.items():
-            project_root = _kp[norm_project_id]
+        async def _read_statuses(project_root: str, ids: list[str]) -> Mapping[str, str]:
             # Redirect worktree roots to the main checkout, mirroring all other
-            # read tools (see _normalize_project_root docstring).  Registry roots
-            # from build_known_projects_map are expected to be canonical
-            # main-checkout paths, but this guard prevents a silent divergence if
-            # a registered root were ever a worktree path.
-            # Resolution failure raises (transient), never a sentinel.
-            # @mcp_tool_errors() converts that raise into a structured error
-            # dict at the MCP boundary — see the docstring for the contract.
+            # read tools (see _normalize_project_root docstring). Resolution
+            # failure raises (transient), never a sentinel; @mcp_tool_errors()
+            # converts that raise into a structured error dict at the MCP
+            # boundary — see the docstring for the contract.
             _norm = _normalize_project_root(project_root)
             if isinstance(_norm, dict):
-                raise RuntimeError(
-                    f'Cannot resolve registered root for {norm_project_id!r}: {_norm}'
-                )
-            project_root = _norm
-            task_ids = [tid for _, tid in dep_pairs]
-            statuses = await task_interceptor.get_statuses(project_root=project_root, ids=task_ids)
-            for dep, task_id in dep_pairs:
-                if task_id not in statuses:
-                    result[dep] = 'unknown_task'
-                else:
-                    result[dep] = statuses[task_id]
+                raise RuntimeError(f'Cannot resolve registered root for {project_root!r}: {_norm}')
+            return await task_interceptor.get_statuses(project_root=_norm, ids=ids)
 
+        result = await resolve_external_statuses(
+            deps, root_for_project=_kp.get, read_statuses=_read_statuses,
+        )
         await _log_read('get_external_statuses', result_summary={'count': len(result)})
         return result
 
