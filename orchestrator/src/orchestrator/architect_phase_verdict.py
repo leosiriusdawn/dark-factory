@@ -76,6 +76,21 @@ def discard_reports_written_since(
     return written
 
 
+_DISCARDED_PAYLOAD_LIMIT = 500
+
+
+def discarded_reports_detail(reports: Mapping[ExitReport, Mapping]) -> str:
+    """A block-detail suffix quoting each discarded report, each payload clipped; empty when *reports* is."""
+    if not reports:
+        return ''
+    lines = [
+        f'{report.value}: '
+        + _truncated(json.dumps(dict(payload), ensure_ascii=False, default=str), _DISCARDED_PAYLOAD_LIMIT)
+        for report, payload in reports.items()
+    ]
+    return '\n'.join(['', 'Exit report(s) written by this timed-out run, discarded as untrusted:', *lines])
+
+
 @dataclass(frozen=True)
 class PlanExitConflict:
     """One architect phase both confirmed a plan and wrote exit reports: two verdicts that need a ruling."""

@@ -115,6 +115,8 @@ from orchestrator.agents.write_set import (
 )
 from orchestrator.architect_phase_verdict import (
     clear_exit_reports,
+    discard_reports_written_since,
+    discarded_reports_detail,
     find_plan_exit_conflict,
     is_confirmed,
     newly_confirmed,
@@ -6792,6 +6794,7 @@ class TaskWorkflow:
         rebase_retry_used = False
         for _outer_attempt in range(2):  # at most one rebase-retry round-trip
             for attempt in range(2):
+                reports_before_invoke = read_exit_reports(self.artifacts)
                 result = await self._invoke(
                     ARCHITECT,
                     partial(
@@ -6849,6 +6852,19 @@ class TaskWorkflow:
                             )
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
+
+                    # A wall-clock kill can cut a verdict short, so the reports
+                    # this run wrote are cleared, not trusted (the task-4631
+                    # reviewer carve-out); older ones are routed below.
+                    discarded = (
+                        discard_reports_written_since(self.artifacts, reports_before_invoke)
+                        if result.timed_out else {}
+                    )
+                    if discarded:
+                        logger.warning(
+                            'Task %s: architect run timed out; discarding the exit report(s) %s it wrote',
+                            self.task_id, [report.value for report in discarded],
+                        )
 
                     # An exit report on disk is the architect's verdict, so it
                     # is routed rather than discarded: ranked below salvage and
@@ -6918,7 +6934,7 @@ class TaskWorkflow:
                         )
                     return await self._mark_blocked(
                         f'Planning failed: {cls.summary}',
-                        detail=cls.diagnostic_detail,
+                        detail=cls.diagnostic_detail + discarded_reports_detail(discarded),
                     )
 
                 # Detect anomalous premature exit: succeeded but suspiciously
