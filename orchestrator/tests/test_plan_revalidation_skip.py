@@ -24,7 +24,7 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import TaskTextDrift, task_text_fingerprint
 

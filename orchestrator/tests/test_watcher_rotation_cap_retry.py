@@ -23,7 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
 from shared.project_layout import orchestrator_data_dir

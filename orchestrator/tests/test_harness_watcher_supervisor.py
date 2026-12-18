@@ -258,7 +258,7 @@ class TestRunWatcherRotation:
     @pytest.mark.asyncio
     async def test_calls_load_skill_system_prompt(self, tmp_path: Path) -> None:
         """system_prompt comes from load_skill_system_prompt('escalation-watcher-auto')."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -277,7 +277,7 @@ class TestRunWatcherRotation:
     @pytest.mark.asyncio
     async def test_role_and_cost_store(self, tmp_path: Path) -> None:
         """Invoked with role='escalation-watcher-auto' and the harness's cost_store."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -301,7 +301,7 @@ class TestRunWatcherRotation:
     @pytest.mark.asyncio
     async def test_invoke_fn_is_invoke_agent(self, tmp_path: Path) -> None:
         """invoke_fn must be the orchestrator's invoke_agent."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from orchestrator.agents.invoke import invoke_agent
 
@@ -323,7 +323,7 @@ class TestRunWatcherRotation:
 
         Pinned to exact equality so a refactor that drops the grace addition causes this test to fail.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -345,7 +345,7 @@ class TestRunWatcherRotation:
     @pytest.mark.asyncio
     async def test_budget_and_model(self, tmp_path: Path) -> None:
         """max_budget_usd and model come from config knobs."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -363,7 +363,7 @@ class TestRunWatcherRotation:
     @pytest.mark.asyncio
     async def test_user_prompt_contains_rotation_limits(self, tmp_path: Path) -> None:
         """User prompt embeds ROTATION_ESCALATIONS and ROTATION_HOURS values."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -387,7 +387,7 @@ class TestRunWatcherRotation:
     async def test_mcp_config_from_escalation_url(self, tmp_path: Path) -> None:
         """mcp_config comes from self.mcp.mcp_config_json with escalation_url and the
         watcher's capability headers (_WATCHER_ESCALATION_HEADERS)."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -412,7 +412,7 @@ class TestRunWatcherRotation:
         independent of the constant's name: the supervised watcher may only
         resolve/park levels 0 and 1 (never L2), and the server stamps
         resolved_by via the identity header rather than trusting a tool arg."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
 
@@ -440,7 +440,7 @@ class TestRunWatcherRotation:
         mcp_config — asserted via the mcp_config_json call carrying
         _WATCHER_ESCALATION_HEADERS — while strict_mcp_config scopes the
         invocation to ONLY that config's servers."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -468,7 +468,7 @@ class TestRunWatcherRotation:
         Edit and Write must appear in disallowed_tools; mcp__escalation__resolve_issue
         must appear in allowed_tools (autonomous dispatch path).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -513,7 +513,7 @@ class TestRunWatcherRotation:
         `'BASH_MAX_TIMEOUT_MS' in env_overrides` check would silently discard the
         second intent and let any future key slip in untested.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         df_root = tmp_path / 'df-checkout'
@@ -553,7 +553,7 @@ class TestRunWatcherRotation:
         and sighted sessions guessed a path instead.  The value must be a str,
         since cli_invoke does `env.update(env_overrides)` into a dict[str, str].
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         df_root = tmp_path / 'df-checkout'
@@ -588,7 +588,7 @@ class TestRunWatcherRotation:
         sighted `cd  && scripts/...` / `/scripts/...` expansion AND defeats the
         receiving watcher-rearm.sh `[ -z ... ]` guard's own exit-2 diagnostic.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -630,7 +630,7 @@ class TestRunWatcherRotation:
         _make_rotation_harness sets project_root=tmp_path, so the default fixture
         state IS the cross-project case (project_root != resolved DF root).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         df_root = tmp_path / 'df-tooling-checkout'
@@ -672,7 +672,7 @@ class TestRunWatcherRotation:
         watcher on a directory that never receives escalations.  Both the banner
         line and the argument must be shared.project_layout.escalation_queue_dir.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         df_root = tmp_path / 'df-tooling-checkout'
@@ -707,7 +707,7 @@ class TestRunWatcherRotation:
         not tell that the rearm script simply is not in the project they were
         working on.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         df_root = tmp_path / 'df-tooling-checkout'
@@ -746,7 +746,7 @@ class TestRunWatcherRotation:
         running `cd  && scripts/watcher-rearm.sh`.  Only the cross-project NOTE is
         conditional, and it must be absent here rather than making a false claim.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
         captured: dict = {}
@@ -789,7 +789,7 @@ class TestRunWatcherRotation:
         inherited-but-known-bad variant is a separate test below, and the two make
         contradictory claims that must not be able to swap under an ambient export.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         monkeypatch.delenv(DARK_FACTORY_ROOT_ENV, raising=False)
         h = _make_rotation_harness(tmp_path)
@@ -835,7 +835,7 @@ class TestRunWatcherRotation:
         watcher-rearm.sh — passing that script's own `[ -d ]` guard and getting a
         bare "No such file or directory" instead of the designed exit-2 diagnostic.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         stale = tmp_path / 'stale-not-a-df-checkout'
         stale.mkdir()
@@ -878,7 +878,7 @@ class TestRunWatcherRotation:
         Task 3606: the re-arm command the banner hands over is useless without
         what to do with its result, in both banner branches.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         if not root_resolves:
             monkeypatch.delenv(DARK_FACTORY_ROOT_ENV, raising=False)
@@ -910,7 +910,7 @@ class TestRunWatcherRotation:
         Proves the operator-visible dispatch log fires; the exact wording is not
         pinned so benign log-message rewording does not break this test.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
 
@@ -1008,7 +1008,7 @@ async def _run_supervisor_with_rotation_durations(
     ``asyncio.sleep``.  The caller is responsible for configuring *h* (config
     overrides, etc.) before calling this helper.
     """
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     sleep_durations: list[float] = []
     rotation_calls = 0
@@ -1141,7 +1141,7 @@ class TestWatcherSupervisorLoopClassification:
         The floor sleep on the clean path prevents back-to-back opus invocations when
         the agent self-exits near-instantly (misconfiguration guard).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         rotation_calls = 0
@@ -1181,7 +1181,7 @@ class TestWatcherSupervisorLoopClassification:
     @pytest.mark.asyncio
     async def test_unclean_exit_triggers_backoff(self, tmp_path: Path) -> None:
         """Unclean exit (success=False) → backoff sleep of base secs, deque grows."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         rotation_calls = 0
@@ -1212,7 +1212,7 @@ class TestWatcherSupervisorLoopClassification:
     @pytest.mark.asyncio
     async def test_timed_out_counts_as_unclean(self, tmp_path: Path) -> None:
         """timed_out=True (even if success=True) counts as an unclean exit."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         rotation_calls = 0
@@ -1240,7 +1240,7 @@ class TestWatcherSupervisorLoopClassification:
     @pytest.mark.asyncio
     async def test_consecutive_unclean_doubles_backoff(self, tmp_path: Path) -> None:
         """Second consecutive unclean exit doubles the backoff (exponential)."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         # Use a short enough window to not evict entries
         h = _make_loop_harness(tmp_path)
@@ -1290,7 +1290,7 @@ class TestWatcherSupervisorLoopClassification:
         sleep[3] drops back to base.  Asserting sleep[3] < sleep[1] proves the
         consecutive counter was zeroed — a broken reset would yield sleep[3]=4*base.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -1352,7 +1352,7 @@ class TestWatcherSupervisorLoopClassification:
         Also asserts logger.exception fires so a silent swallow (bare except: pass)
         would be caught.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -1411,7 +1411,7 @@ class TestWatcherCrashloopTrip:
     async def test_crashloop_trips_pause_scheduler(self, tmp_path: Path) -> None:
         """After max_crashloop_restarts unclean exits within the window, pause_scheduler
         is called exactly once with reason='watcher_crashloop' and the loop exits."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_restarts = 3
         h = _make_loop_harness(tmp_path)
@@ -1456,7 +1456,7 @@ class TestWatcherCrashloopTrip:
     @pytest.mark.asyncio
     async def test_crashloop_does_not_trip_below_threshold(self, tmp_path: Path) -> None:
         """Fewer than max_crashloop_restarts unclean exits do NOT trip pause_scheduler."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_restarts = 3
         h = _make_loop_harness(tmp_path)
@@ -1494,7 +1494,7 @@ class TestWatcherCrashloopTrip:
         """Unclean exits older than watcher_crashloop_window_secs are evicted
         so they do not contribute to the crashloop count."""
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_restarts = 3
         window = 600
@@ -1562,7 +1562,7 @@ class TestWatcherCrashloopTrip:
         the agent indefinitely instead of stopping.
         """
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_restarts = 3
         h = _make_loop_harness(tmp_path)
@@ -1627,7 +1627,7 @@ class TestWatcherMisconfiguredGuard:
     async def test_fast_clean_exit_appends_degenerate_deque(self, tmp_path: Path) -> None:
         """A fast clean exit (duration < min_rotation_secs) appends to _watcher_degenerate_clean_exits."""
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -1671,7 +1671,7 @@ class TestWatcherMisconfiguredGuard:
     async def test_slow_clean_exit_does_not_append(self, tmp_path: Path) -> None:
         """A slow clean exit (duration >= min_rotation_secs) does NOT append to the degenerate deque."""
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -1717,7 +1717,7 @@ class TestWatcherMisconfiguredGuard:
         """After watcher_max_misconfigured_clean_exits fast-clean exits in the window,
         pause_scheduler is called once with 'watcher_misconfigured' and the loop exits."""
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_misconfig = 3
         h = _make_loop_harness(tmp_path)
@@ -1789,7 +1789,7 @@ class TestWatcherMisconfiguredGuard:
         so only 1 old entry was actually added instead of the intended 2).
         """
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_misconfig = 3
         window = 600
@@ -1887,7 +1887,7 @@ class TestWatcherMisconfiguredGuard:
         return regardless of whether pause_scheduler itself raises.
         """
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         max_misconfig = 3
         h = _make_loop_harness(tmp_path)
@@ -2160,7 +2160,7 @@ class TestWatcherMisconfiguredGuard:
         degenerate-clean path, whose overflow computation is outside its try block,
         so that test's crash-based RED claim is accurate.)
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -2230,7 +2230,7 @@ class TestWatcherMisconfiguredGuard:
         RED: without the reset, sleep[3] == 4.0 (consecutive_degenerate=3 → base*2^2),
         because the unclean exit does not zero consecutive_degenerate_clean.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -2603,7 +2603,7 @@ class TestMaybeWriteDigestSurfacesMissingState:
         """
         from collections import deque
 
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         # Build same shape as _make_loop_harness but WITHOUT the digest counters.
         h = Harness.__new__(Harness)
@@ -2652,7 +2652,7 @@ class TestMaybeWriteDigestSurfacesMissingState:
         here: the test asserts the error propagates with the correct message,
         not a misleading green result.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h = Harness.__new__(Harness)
         h.config = OrchestratorConfig(project_root=tmp_path)
@@ -4310,7 +4310,7 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         """An actionable pending L1 -> the rotation IS launched normally
         (precheck must not block real work from being picked up).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h, queue = _make_loop_harness_with_queue(tmp_path)
         _submit_sample_l1(queue)
@@ -4536,7 +4536,7 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
         iteration (regression guard: the hoist must MOVE the call site, not
         drop it).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         h, queue = _make_loop_harness_with_queue(tmp_path)
         _submit_sample_l1(queue)
