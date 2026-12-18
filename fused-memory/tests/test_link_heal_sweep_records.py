@@ -1585,3 +1585,125 @@ class TestTheActionsThisRunTook:
         taken = _report_json(report)['actions_taken']
         assert {row['project'] for row in taken['rows']} == {DF}
         assert taken['left_out_of_scope'] == {REIFY: len(REIFY_MISFILED)}
+
+
+def _window_missed(report: SweepReport) -> None:
+    """The run's created window no longer admits the INSIDE children."""
+    assert report.view.window.since > datetime.fromisoformat(INSIDE)
+
+
+class TestASweepRevisitsHealsThatEndedUnwritten:
+    """A heal that ended withheld, stale or failed leaves its link unhealed, and
+    the watermark has moved past its child: the next sweep re-reads that link
+    anyway (task 9602)."""
+
+    @pytest.mark.asyncio
+    async def test_a_heal_withheld_after_a_recalibration_is_healed_by_the_next_sweep(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        record_calibration(ledger, passed=False)
+        first = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        )
+        assert first.apply_run_id is None
+        record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
+        second_prompt = FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256)
+        second = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            adjudicate=second_prompt, now=NOW + DAY,
+        )
+        assert {row.state for row in ledger.run_actions(first.plan_run_id)} == {
+            ActionState.WITHHELD_UNCALIBRATED,
+        }
+        _window_missed(second)
+
+        third = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            adjudicate=FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256),
+            now=NOW + 2 * DAY,
+        )
+
+        _window_missed(third)
+        records = {r.child_id: r for r in ledger.run_records(third.plan_run_id)}
+        assert set(records) == {MISFILED, EXTENDS, TRIAGE_CONTESTED}
+        assert {r.prompt_sha256 for r in records.values()} == {SECOND_PROMPT_SHA256}
+        assert third.apply_run_id is not None
+        applied = {
+            (row.planned.child_id, row.planned.action)
+            for row in ledger.applied_actions(third.apply_run_id)
+        }
+        assert applied == STAGED_HEALS
+        assert PARENT_ID_KEY not in harness.mem0.payload(DF, MISFILED)
+
+    @pytest.mark.asyncio
+    async def test_a_heal_skipped_stale_is_re_examined_at_the_new_texts_and_healed(
+        self, harness, ledger, tmp_path,
+    ):
+        _seed(harness)
+        record_calibration(ledger, passed=True)
+        first = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        harness.mem0.payload(DF, _id('bbbbbbbb', 0))['data'] = 'the misfiled parent, edited'
+        second = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + DAY,
+        )
+        (stale,) = [
+            row for row in ledger.run_actions(first.plan_run_id) if row.planned.child_id == MISFILED
+        ]
+        assert stale.state is ActionState.SKIPPED_STALE
+        assert stale.detail == {'stale_field': 'parent_sha256'}
+        _window_missed(second)
+
+        third = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + 2 * DAY,
+        )
+
+        _window_missed(third)
+        assert {r.child_id for r in ledger.run_records(third.plan_run_id)} == {MISFILED}
+        (fresh,) = ledger.run_actions(third.plan_run_id)
+        assert (fresh.planned.child_id, fresh.planned.action) == (MISFILED, HealAction.DETACH)
+        assert fresh.planned.parent_sha256 != stale.planned.parent_sha256
+        assert fresh.state is ActionState.APPLIED
+        assert fresh.executed_run_id == third.apply_run_id
+        assert PARENT_ID_KEY not in harness.mem0.payload(DF, MISFILED)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_heal_is_re_examined_and_written_by_the_next_sweep(
+        self, harness, ledger, tmp_path,
+    ):
+        failed, first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
+
+        second = await _sweep(
+            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + DAY,
+        )
+
+        _window_missed(second)
+        assert {r.child_id for r in ledger.run_records(second.plan_run_id)} == {
+            failed.planned.child_id,
+        }
+        assert second.apply_run_id is not None
+        (healed,) = ledger.applied_actions(second.apply_run_id)
+        assert healed.planned.child_id == failed.planned.child_id
+        assert healed.action_id != failed.action_id
+        assert LinkImage.from_metadata(
+            harness.mem0.payload(DF, failed.planned.child_id),
+        ) == healed.planned.post_image
+
+
+async def _a_failed_sweep_heal(harness, ledger, tmp_path):
+    """Night 1, calibrated and writing, with one detach write failing: the heal
+    that failed, and night 1's report."""
+    _seed(harness)
+    record_calibration(ledger, passed=True)
+    harness.mem0.write_failures['delete_payload'] = 1
+    first = await _sweep(
+        harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+    )
+    (failed,) = [
+        row for row in ledger.run_actions(first.plan_run_id) if row.state is ActionState.FAILED
+    ]
+    assert failed.planned.action is HealAction.DETACH
+    return failed, first
