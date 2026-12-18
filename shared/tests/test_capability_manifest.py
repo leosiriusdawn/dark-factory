@@ -16,6 +16,11 @@ convention (see plans/capability-delivered-checks-prd.md §Contract):
     MECHANICAL_CHECK_KINDS vocabulary its consumers import.
   - TestDescriptorPremise: the optional dated premise both descriptor models
     carry, and metadata_check_entry, the one sidecar → metadata copy (task 4700).
+  - TestCanonicalCheckEntries / TestChecksDigest / TestDeliveredChecksStamp:
+    the order- and default-insensitive equality the manifest re-sync compares
+    with, and its registered metadata.delivered_checks_stamp base record.
+  - TestResolveRefCommit / TestTrackedSidecarBlobs / TestReadBlobText: the git
+    reads the re-sync takes at one committed ref, in throwaway repos (task 5489).
 
 Every test that reads the committed tree or the git index — the exemplar
 sidecar, the checked-in corpus sweeps, the real-index modes — lives in the
@@ -43,6 +48,7 @@ from capability_manifest_corpus import (
     iter_script_checks,
     missing_from_worktree_message,
 )
+from polarity_fixture_repo import commit_all, init_git_repo, run_git
 from pydantic import BaseModel, ValidationError
 
 import shared.capability_manifest as capability_manifest_module
@@ -53,12 +59,19 @@ from shared.capability_manifest import (
     CapabilityManifestDoc,
     DeliveredCheck,
     DeliveredCheckMeta,
+    DeliveredChecksStamp,
     ManifestCapability,
+    ManifestDiscoveryUnavailable,
     ManifestTask,
+    canonical_check_entries,
+    checks_digest,
     load_capability_manifest,
     metadata_check_entry,
     parse_capability_manifest,
+    read_blob_text,
+    resolve_ref_commit,
     sidecar_path,
+    tracked_sidecar_blobs,
 )
 from shared.delivered_check_premise import CheckPremise
 from shared.task_metadata import parse_metadata
@@ -1736,3 +1749,228 @@ class TestDescriptorPremise:
     def test_predicate_of_a_well_formed_premise_equals_the_premise_less_check(self):
         with_premise = DeliveredCheckMeta.predicate_of({**self.PATH_ABSENT, 'premise': self.PREMISE})
         assert with_premise == DeliveredCheckMeta.model_validate(self.PATH_ABSENT)
+
+
+_GREP_ENTRY = {'name': 'cap-a', 'kind': 'grep', 'pattern': 'Foo', 'expect': 'present'}
+_PATH_ENTRY = {'name': 'cap-b', 'kind': 'path', 'expect': 'present', 'paths': ['a.py']}
+
+
+class TestCanonicalCheckEntries:
+    def test_returns_a_tuple_of_plain_dicts(self):
+        canonical = canonical_check_entries([_GREP_ENTRY, _PATH_ENTRY])
+        assert isinstance(canonical, tuple)
+        assert all(type(entry) is dict for entry in canonical)
+
+    def test_an_entry_omitting_optional_keys_equals_its_full_dump(self):
+        full = DeliveredCheckMeta.model_validate(_GREP_ENTRY).model_dump()
+        assert set(full) > set(_GREP_ENTRY)
+        assert canonical_check_entries([_GREP_ENTRY]) == canonical_check_entries([full])
+
+    def test_order_does_not_matter(self):
+        assert canonical_check_entries([_GREP_ENTRY, _PATH_ENTRY]) == canonical_check_entries(
+            [_PATH_ENTRY, _GREP_ENTRY]
+        )
+
+    def test_entries_are_sorted_by_name(self):
+        canonical = canonical_check_entries([_PATH_ENTRY, _GREP_ENTRY])
+        assert [entry['name'] for entry in canonical] == ['cap-a', 'cap-b']
+
+    def test_a_malformed_entry_raises_never_drops(self):
+        with pytest.raises(ValidationError):
+            canonical_check_entries([_GREP_ENTRY, {'name': 'cap-c', 'kind': 'grep'}])
+
+
+class TestChecksDigest:
+    def test_is_a_sha256_hex_string(self):
+        digest = checks_digest([_GREP_ENTRY])
+        assert len(digest) == 64
+        assert int(digest, 16) >= 0
+
+    def test_equal_for_the_sparse_and_the_full_form(self):
+        full = DeliveredCheckMeta.model_validate(_GREP_ENTRY).model_dump()
+        assert checks_digest([_GREP_ENTRY]) == checks_digest([full])
+
+    def test_equal_for_a_reordered_list(self):
+        assert checks_digest([_GREP_ENTRY, _PATH_ENTRY]) == checks_digest([_PATH_ENTRY, _GREP_ENTRY])
+
+    def test_none_and_the_empty_list_agree(self):
+        assert checks_digest(None) == checks_digest([])
+
+    @pytest.mark.parametrize(
+        'edited',
+        [
+            {**_GREP_ENTRY, 'pattern': 'Bar'},
+            {**_GREP_ENTRY, 'paths': ['orchestrator']},
+            {**_GREP_ENTRY, 'expect': 'absent'},
+        ],
+        ids=['pattern', 'paths', 'expect'],
+    )
+    def test_differs_when_a_descriptor_changes(self, edited):
+        assert checks_digest([edited]) != checks_digest([_GREP_ENTRY])
+
+
+def _stamp_fields(**overrides):
+    fields = {
+        'sidecar': 'plans/x-prd.capability-manifest.yaml',
+        'label': 'α',
+        'sidecar_digest': checks_digest([_GREP_ENTRY]),
+        'copied_digest': checks_digest([_GREP_ENTRY]),
+        'main_at_stamp': 'a' * 40,
+    }
+    fields.update(overrides)
+    return fields
+
+
+class TestDeliveredChecksStamp:
+    def test_constructs_with_its_five_fields(self):
+        stamp = DeliveredChecksStamp(**_stamp_fields())
+        assert stamp.model_dump() == _stamp_fields()
+
+    def test_is_frozen(self):
+        stamp = DeliveredChecksStamp(**_stamp_fields())
+        with pytest.raises(ValidationError):
+            stamp.label = 'β'
+
+    @pytest.mark.parametrize('missing', ['copied_digest', 'main_at_stamp'])
+    def test_a_missing_field_is_rejected(self, missing):
+        fields = _stamp_fields()
+        del fields[missing]
+        with pytest.raises(ValidationError):
+            DeliveredChecksStamp(**fields)
+
+    def test_registered_under_delivered_checks_stamp_with_dict_cardinality(self):
+        assert task_metadata_module._SUBMODEL_REGISTRY['delivered_checks_stamp'] is DeliveredChecksStamp
+        assert task_metadata_module._SUBMODEL_CARDINALITY['delivered_checks_stamp'] == 'dict'
+
+    def test_parse_metadata_accepts_a_well_formed_stamp_without_warnings(self):
+        model, warnings = parse_metadata(
+            {'delivered_checks_stamp': _stamp_fields()}, direction='write', enforce=True
+        )
+        assert warnings == []
+        assert isinstance(model.delivered_checks_stamp, DeliveredChecksStamp)  # type: ignore[attr-defined]
+        assert model.model_dump()['delivered_checks_stamp'] == _stamp_fields()
+
+    @pytest.mark.parametrize('missing', ['copied_digest', 'main_at_stamp'])
+    def test_parse_metadata_read_warns_on_an_incomplete_stamp(self, missing):
+        fields = _stamp_fields()
+        del fields[missing]
+        model, warnings = parse_metadata({'delivered_checks_stamp': fields}, direction='read')
+        assert [(w.field, w.code) for w in warnings] == [('delivered_checks_stamp', 'invalid_submodel')]
+        assert model.model_dump()['delivered_checks_stamp'] == fields
+
+    @pytest.mark.parametrize('missing', ['copied_digest', 'main_at_stamp'])
+    def test_parse_metadata_write_enforce_rejects_an_incomplete_stamp(self, missing):
+        fields = _stamp_fields()
+        del fields[missing]
+        with pytest.raises(ValidationError):
+            parse_metadata({'delivered_checks_stamp': fields}, direction='write', enforce=True)
+
+
+_SIDECAR = 'plans/x-prd.capability-manifest.yaml'
+_LATER_SIDECAR = 'docs/prds/y-prd.capability-manifest.yaml'
+
+
+def _rev_parse(root, rev):
+    return run_git(root, 'rev-parse', rev).stdout.strip()
+
+
+class TestResolveRefCommit:
+    def test_resolves_main_to_its_full_commit_sha(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        sha = resolve_ref_commit(root, 'main')
+        assert sha == _rev_parse(root, 'main')
+        assert len(sha) == 40
+
+    def test_a_commit_sha_resolves_to_itself(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        sha = _rev_parse(root, 'main')
+        assert resolve_ref_commit(str(root), sha) == sha
+
+    def test_a_missing_ref_raises_naming_the_root_and_ref(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            resolve_ref_commit(root, 'no-such-branch')
+        assert str(root) in str(excinfo.value)
+        assert 'no-such-branch' in str(excinfo.value)
+
+    def test_a_non_checkout_raises(self, tmp_path):
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            resolve_ref_commit(tmp_path, 'main')
+        assert str(tmp_path) in str(excinfo.value)
+
+
+class TestTrackedSidecarBlobs:
+    def test_lists_each_committed_sidecar_with_its_blob_sha(self, tmp_path):
+        root = init_git_repo(
+            tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n', 'plans/x-prd.md': '# x\n'}
+        )
+        assert tracked_sidecar_blobs(root, 'main') == {_SIDECAR: _rev_parse(root, f'main:{_SIDECAR}')}
+
+    def test_a_staged_or_working_tree_only_sidecar_is_not_listed(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        staged = root / 'plans' / 'staged-prd.capability-manifest.yaml'
+        staged.write_text('schema_version: 1\n', encoding='utf-8')
+        run_git(root, 'add', str(staged))
+        (root / 'plans' / 'loose-prd.capability-manifest.yaml').write_text(
+            'schema_version: 1\n', encoding='utf-8'
+        )
+        (root / _SIDECAR).write_text('schema_version: 1\n# uncommitted\n', encoding='utf-8')
+        assert tracked_sidecar_blobs(root, 'main') == {_SIDECAR: _rev_parse(root, f'main:{_SIDECAR}')}
+
+    def test_an_older_commit_lists_that_commits_blobs(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        older = _rev_parse(root, 'main')
+        older_blob = _rev_parse(root, f'main:{_SIDECAR}')
+        (root / _SIDECAR).write_text('schema_version: 1\ntasks: []\n', encoding='utf-8')
+        later = root / _LATER_SIDECAR
+        later.parent.mkdir(parents=True)
+        later.write_text('schema_version: 1\n', encoding='utf-8')
+        commit_all(root, 'edit one sidecar, add another')
+        assert tracked_sidecar_blobs(root, older) == {_SIDECAR: older_blob}
+        newer = tracked_sidecar_blobs(root, 'main')
+        assert set(newer) == {_SIDECAR, _LATER_SIDECAR}
+        assert newer[_SIDECAR] != older_blob
+
+    def test_a_missing_ref_raises_never_returns_empty(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            tracked_sidecar_blobs(root, 'no-such-branch')
+        assert str(root) in str(excinfo.value)
+
+    def test_a_non_checkout_raises(self, tmp_path):
+        with pytest.raises(ManifestDiscoveryUnavailable):
+            tracked_sidecar_blobs(tmp_path, 'main')
+
+
+class TestReadBlobText:
+    def test_returns_the_blobs_utf8_text(self, tmp_path):
+        body = 'schema_version: 1\n# λ comment\n'
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: body})
+        blob = tracked_sidecar_blobs(root, 'main')[_SIDECAR]
+        assert read_blob_text(root, blob) == body
+
+    def test_an_unknown_blob_raises(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            read_blob_text(root, 'f' * 40)
+        assert str(root) in str(excinfo.value)
+
+    def test_a_non_checkout_raises(self, tmp_path):
+        with pytest.raises(ManifestDiscoveryUnavailable):
+            read_blob_text(tmp_path, 'f' * 40)
+
+
+class TestResyncSurfaceExports:
+    @pytest.mark.parametrize(
+        'name',
+        [
+            'DeliveredChecksStamp',
+            'canonical_check_entries',
+            'checks_digest',
+            'read_blob_text',
+            'resolve_ref_commit',
+            'tracked_sidecar_blobs',
+        ],
+    )
+    def test_is_exported_in_module_all(self, name):
+        assert name in capability_manifest_module.__all__
