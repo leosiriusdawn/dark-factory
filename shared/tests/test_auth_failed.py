@@ -28,6 +28,7 @@ from _usage_gate_seam import (
     break_probe_cli,
     cap_result,
     capture_sighup,
+    failed_attempt,
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
@@ -43,7 +44,7 @@ from shared.account_state import AccountLease, AccountPhase, AccountState, PoolF
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import AuthFailed, classify_invocation
-from shared.testing import claim_probe, drive_to
+from shared.testing import claim_probe, drive_to, observe_alone
 from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, AccountVerdict, InvokeSlot, UsageGate
 
 pytestmark = pytest.mark.medium
@@ -892,23 +893,32 @@ class TestSighupClearsAllBlockedState:
         finally:
             await gate.shutdown()
 
-    async def test_sighup_clears_probe_lifecycle_state(self, monkeypatch):
+    async def test_sighup_releases_a_claimed_probe(self, monkeypatch):
         sighup = capture_sighup(monkeypatch)
         gate = _make_gate(['a'])
         try:
-            lease = claim_probe(gate, 'a')
-            gate.detect_cap_hit(
-                '', "You're close to reaching your usage limit. Your plan resets in 1h.",
-                oauth_token=lease.token,
-            )
+            claim_probe(gate, 'a')
+            assert gate.probe_in_flight_account_names == ('a',)
+
+            await sighup(gate)
+
+            assert account(gate, 'a').phase is AccountPhase.AVAILABLE
+            assert gate.probe_in_flight_account_names == ()
+        finally:
+            await gate.shutdown()
+
+    async def test_sighup_clears_a_near_cap(self, monkeypatch):
+        sighup = capture_sighup(monkeypatch)
+        gate = _make_gate(['a'])
+        try:
+            observe_alone(gate, 'a', failed_attempt(
+                "You're close to reaching your usage limit. Your plan resets in 1h.",
+            ))
             assert account(gate, 'a').near_cap is True
 
             await sighup(gate)
 
-            snap = account(gate, 'a')
-            assert snap.phase is AccountPhase.AVAILABLE
-            assert gate.probe_in_flight_account_names == ()
-            assert snap.near_cap is False
+            assert account(gate, 'a').near_cap is False
         finally:
             await gate.shutdown()
 

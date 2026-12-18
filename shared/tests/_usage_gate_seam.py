@@ -10,6 +10,12 @@ collecting it. Nothing here names a private attribute of the gate.
 - :func:`token_for` is the OAuth token each suite's ``make_gate`` gives an
   account, and :func:`reset_ahead` a future reset a cap banner can carry.
 - :func:`account` reads one account's :class:`AccountSnapshot` by name.
+- :func:`failed_attempt` is a failed CLI attempt carrying banner text;
+  :func:`held_lease` a lease an in-flight sibling call took before later
+  edges, whose late verdict goes through the Q4 stale-lease path; and
+  :func:`foreign_lease` a lease on an account a SIGHUP reload removed: its token
+  resolves to no account, and it is also stale, so an observe on it takes the
+  Q4 stale-lease path too.
 - :class:`SleepRecorder` stands in for ``asyncio.sleep`` while the gate's
   probe loops run (they take no clock): it records each wait, returns at once
   a given number of times, then parks until ``gate.shutdown()`` cancels the
@@ -53,7 +59,8 @@ from typing import Any
 import pytest
 
 from shared import usage_gate
-from shared.account_state import AccountSnapshot
+from shared.account_state import AccountLease, AccountSnapshot
+from shared.cli_result import AgentResult
 from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
 from shared.usage_gate import UsageGate
 
@@ -73,6 +80,9 @@ __all__ = [
     'break_probe_cli',
     'cap_result',
     'capture_sighup',
+    'failed_attempt',
+    'foreign_lease',
+    'held_lease',
     'install_env_recording_probe_cli',
     'install_probe_cli',
     'isolate_dotenv',
@@ -106,6 +116,50 @@ def account(gate: UsageGate, name: str) -> AccountSnapshot:
         if snap.name == name:
             return snap
     raise LookupError(f'the gate has no account {name!r}; it has {list(gate.account_names)}')
+
+
+# ── attempts and leases ──────────────────────────────────────────────────────
+
+
+def failed_attempt(text: str) -> AgentResult:
+    """A failed CLI attempt carrying *text* on stderr, at no cost.
+
+    Zero-cost so that observing it moves neither ``cumulative_cost`` nor a
+    session budget: a suite asserting on either counts only its own costs.
+    """
+    return AgentResult(success=False, output='', stderr=text, cost_usd=0.0)
+
+
+def held_lease(gate: UsageGate, name: str) -> AccountLease:
+    """Lease account *name* alone, as an in-flight sibling call holds it; return the lease.
+
+    Take it BEFORE the edges a test then drives: a verdict observed later on
+    ``InvokeSlot(gate, held)`` reaches the account through the Q4 stale-lease
+    path (a ``lease_stale`` row, a WARNING, then the transition), which is
+    the only public way a second verdict reaches a CAPPED or AUTH_FAILED
+    account. Leasing a PROBING account claims its probe slot. Raises
+    ValueError, naming *name* and the lease the gate gave instead, when the
+    gate will not lease *name* alone.
+    """
+    others = [other for other in gate.account_names if other != name]
+    lease = gate.try_lease(exclude=others)
+    if lease is None or lease.name != name:
+        raise ValueError(f'held_lease: account {name!r} could not be leased alone (got {lease!r})')
+    return lease
+
+
+def foreign_lease(token: str = 'unknown-token') -> AccountLease:
+    """A lease on account ``'gone'``, as a SIGHUP reload that removed the account leaves it.
+
+    No account of the gate holds *token*, so a cap observed on it resolves to
+    no account: ``UNATTRIBUTED_CAP``, with no account state changed. The gate
+    has no account ``'gone'`` either, so the lease is also stale
+    (``gate.lease_is_current`` is False): every observe on it first takes the
+    Q4 stale-lease path, logging a 'stale lease' WARNING and firing a
+    ``lease_stale`` cost event for ``'gone'``. A test counting WARNINGs or
+    cost rows sees those too.
+    """
+    return AccountLease(name='gone', token=token, generation=0)
 
 
 # ── the probe loops' sleep ───────────────────────────────────────────────────

@@ -23,7 +23,7 @@
     "shared/tests/test_cap_retry_cost_rows.py": 1,
     "shared/tests/test_cli_input_rejected.py": 3,
     "shared/tests/test_cli_invoke.py": 6,
-    "shared/tests/test_failover_integration.py": 47,
+    "shared/tests/test_failover_integration.py": 35,
     "shared/tests/test_invocation_outcome_boundary.py": 54,
     "shared/tests/test_liveness_boundary_gate.py": 1,
     "shared/tests/test_make_gate_mock_scope.py": 4,
