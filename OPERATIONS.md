@@ -5886,6 +5886,62 @@ writing streak state: `is_unit_enabled` (operator intent) and the 120s
 `STARTUP_GRACE_SECS` window after the unit starts (a not-yet-bound port is
 neither failure evidence nor recovery).
 
+### fused-memory manifest re-sync sweep
+
+**What it writes.** At startup and then every
+`manifest_resync.interval_seconds`, fused-memory re-syncs every known project
+root's capability-manifest sidecars into their producers. It reads each
+sidecar at the one commit `main` resolved to for that pass, never the working
+tree. Where a sidecar edit has landed since the stamp, it writes the
+producer's `metadata.delivered_checks` and a refreshed
+`metadata.delivered_checks_stamp`, in one `update_task` call attributed to
+`fused-memory-manifest-resync`. It never writes a sidecar, nor a `done` or
+`cancelled` producer. The rule for which way a difference resolves is the
+`fused-memory/src/fused_memory/server/manifest_resync.py` module docstring.
+The sweep is
+`fused-memory/src/fused_memory/server/manifest_resync.py::ManifestResyncSweeper`,
+started by
+`fused-memory/src/fused_memory/server/background_loops.py::start_manifest_resync_sweep`.
+
+A pass skips every sidecar whose blob at `main` is unchanged since its last
+clean pass, meaning no error and no rejected write. A sidecar that errored is
+retried on the next pass. That memory is in-process, so a restart re-reads
+every sidecar once. An in-sync block costs no write, so the re-read is cheap.
+
+**Knobs**, in `fused-memory/config/config.yaml`, both **restart-only** (not in
+`config/reload.py` `RELOADABLE_FIELDS`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `manifest_resync.enabled` | `true` | `false` starts no sweep. The `resync_capability_manifests` tool still works |
+| `manifest_resync.interval_seconds` | `3600` | Seconds between passes; must be > 0 |
+
+To act on one project without waiting for the next pass, call the
+`resync_capability_manifests` MCP tool with `project_root`. Pass
+`dry_run=true` first to read the decisions without writing.
+
+**What to grep** in `journalctl --user -u fused-memory`:
+
+- `manifest_resync_sweep_failed: project_root=<root>`, ERROR with a
+  traceback: git could not resolve `main` or list that root's sidecars. The
+  other roots were still swept, and this one is retried on the next pass.
+- `resync_sidecars: <sidecar> label <label> (task <id>) is diverged`,
+  WARNING: the sidecar and the task's metadata both moved since the stamp, and
+  they disagree. Nothing was written. Repair it with the three writes in
+  `skills/prd/references/decompose-mode.md` Step 5.5: the sidecar, its `.md`
+  twin, and the task's complete `metadata.delivered_checks` list via
+  `update_task`. The same line at INFO reports the other kinds.
+  `fast_forward` was written, unless the producer is terminal.
+  `metadata_ahead` is a task-record repair the
+  sidecar has not caught up with, so it needs the same three writes.
+  `awaiting_landing` needs nothing: the branch holding the stamped sidecar
+  has not landed on `main` yet.
+- `resync_sidecars: refusing delivered_check`, WARNING: a new or changed
+  sidecar check failed the polarity lint and was left out of the write.
+  Fix the sidecar descriptor.
+- `resync_sidecars: update_task rejected the write`, WARNING: the write was
+  refused, and the sidecar is retried on the next pass.
+
 ### A project's pre-done hook (fused-memory drop-in)
 
 A project's `FUSED_MEMORY_PREDONE_HOOK_<PROJECT_ID>` is a host-local setting

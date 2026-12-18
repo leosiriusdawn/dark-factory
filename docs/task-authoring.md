@@ -607,6 +607,15 @@ carrying this metadata against `main` and caches the result per
 very next tick with no operator action, since a new SHA prunes the stale
 cache entry.
 
+`metadata.delivered_checks` is the executable copy: the gate reads nothing
+else, and a capability-manifest sidecar is the authored record it is synced
+from. A producer whose checks the stamper copied also carries
+`metadata.delivered_checks_stamp`
+(`shared/src/shared/capability_manifest.py::DeliveredChecksStamp`), the base
+of that copy, with which the manifest re-sync tells a sidecar edit from a
+task-record repair
+(`fused-memory/src/fused_memory/server/manifest_resync.py`).
+
 **Descriptor shape** (`shared.capability_manifest.DeliveredCheckMeta`; the
 per-kind fields are mutually exclusive and cross-validated):
 
@@ -758,6 +767,16 @@ with two deliberately different contracts:
   `manifest_stamping.sidecars[].errors`. Dropping
   degrades toward the safe direction (a dependent dispatched ungated, the
   pre-gate status quo) rather than the wedge (a dependent blocked forever).
+- **The capability-manifest re-sync** (the `resync_capability_manifests`
+  tool and its hourly sweep,
+  `fused-memory/src/fused_memory/server/manifest_resync.py`), which carries a
+  sidecar edit that has landed on `main` into its producer. It is
+  never-raising, like the stamper, and screens only the entries its write
+  introduces or changes. It **refuses** rather than rejects: a check that
+  fails the lint is dropped and named under the entry's `refused`, a
+  prescribed `kind: "path"` substitute is reported under `substitutions`, and
+  the rest of the write still lands. It never writes a `done` or `cancelled`
+  producer (reported `skipped: terminal`), and never writes a sidecar.
 
 **Fail closed on a verdict, fail open on infrastructure.** The validation is
 applied unconditionally, but "git could not answer" is never a verdict: an
