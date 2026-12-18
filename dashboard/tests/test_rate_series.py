@@ -12,6 +12,7 @@ exactly as the code under test does not. Property tests are seeded
 from __future__ import annotations
 
 import dataclasses
+import math
 import random
 import re
 from datetime import UTC, datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from dashboard.data.rate_series import (
     CalendarStep,
     CalendarUnit,
     FixedStep,
+    RateMark,
     TickLabel,
     WeightedInstant,
     align_ceil,
@@ -504,3 +506,163 @@ def test_grid_properties(seed):
         assert len(edges) <= 125
         assert len(series.ticks) <= 13
         assert all(span.start <= tick.at <= now for tick in series.ticks)
+
+
+# --- Section 3: weighted_instants arithmetic (C1 items 1-2, D6) -------------
+
+
+def _landings(*ats: datetime, weight: float = 1.0) -> dict:
+    return {'landings': tuple(WeightedInstant(at, weight) for at in ats)}
+
+
+def _smooth_at(series, instant: datetime, key: str = 'landings') -> float | None:
+    index = series.smooth.instants.index(instant)
+    line = next(line for line in series.smooth.series if line.key == key)
+    return line.values[index]
+
+
+def _bin_line(series, key: str = 'landings'):
+    return next(line for line in series.bins.series if line.key == key)
+
+
+class TestWeightedSmoothValues:
+    """24h at NOW_1347: T = 6h, values in landings/day."""
+
+    SIX_AM = datetime(2026, 12, 18, 6, tzinfo=UTC)
+
+    def test_trailing_sum_over_half_open_window(self):
+        series = _build(sources=_landings(self.SIX_AM))
+        per_landing = 86400 / (6 * 3600)
+        assert _smooth_at(series, self.SIX_AM) == per_landing
+        assert _smooth_at(series, self.SIX_AM - timedelta(minutes=15)) == 0.0
+        assert _smooth_at(series, self.SIX_AM + timedelta(hours=5, minutes=45)) == per_landing
+        # (t - T, t] excludes its left end: the landing leaves at exactly t = 06:00 + 6h.
+        assert _smooth_at(series, self.SIX_AM + timedelta(hours=6)) == 0.0
+
+    def test_headline_now_uses_the_exact_trailing_window(self):
+        series = _build(sources=_landings(datetime(2026, 12, 18, 13, 46, tzinfo=UTC)))
+        assert series.headline.now == 4.0
+        assert series.headline.now_basis == 'exact_now'
+        assert series.headline.now_as_of == NOW_1347
+        assert series.smooth.series[0].values[-1] == 0.0
+
+    def test_headline_mean_has_an_exact_denominator(self):
+        ats = [NOW_1347 - timedelta(hours=h, minutes=7) for h in range(0, 24, 2)]
+        series = _build(sources=_landings(*ats))
+        assert series.headline.total == 12.0
+        assert series.headline.mean == pytest.approx(12.0 / ((NOW_1347 - series.span.start).total_seconds() / 86400))
+        assert series.headline.mean_span_seconds == 86400.0
+
+    def test_non_uniform_landings_make_now_differ_from_mean(self):
+        recent = [NOW_1347 - timedelta(minutes=10 * i) for i in range(1, 11)]
+        earlier = [NOW_1347 - timedelta(hours=h) for h in (5, 9, 14, 20)]
+        series = _build(sources=_landings(*recent, *earlier))
+        assert series.headline.now is not None and series.headline.mean is not None
+        assert series.headline.now != pytest.approx(series.headline.mean)
+        assert series.headline.now == pytest.approx(11 * 86400 / 21600)
+        assert series.headline.mean == pytest.approx(14.0)
+
+
+class TestWeightedBoundaries:
+    def test_an_instant_at_span_start_is_in_the_total_and_the_first_bin(self):
+        start = NOW_1347 - timedelta(hours=24)
+        series = _build(sources=_landings(start))
+        assert series.headline.total == 1.0
+        assert _bin_line(series).counts[0] == 1.0
+        assert sum(count for count in _bin_line(series).counts if count is not None) == 1.0
+
+    def test_an_instant_at_an_aligned_store_epoch_is_kept_on_all(self):
+        epoch = datetime(2026, 12, 1, tzinfo=UTC)
+        series = _build(window_key='all', store_epoch=epoch, sources=_landings(epoch))
+        assert series.bins.edges[0].start == epoch
+        assert series.headline.total == 1.0
+        assert _bin_line(series).counts[0] == 1.0
+
+    def test_future_instants_are_excluded_and_counted(self):
+        series = _build(sources=_landings(
+            NOW_1347 - timedelta(hours=1), NOW_1347, NOW_1347 + timedelta(seconds=1),
+            NOW_1347 + timedelta(hours=2),
+        ))
+        assert series.headline.total == 2.0
+        assert series.diagnostics.future_excluded == 2
+
+    @pytest.mark.parametrize('bad', [math.nan, math.inf, -math.inf])
+    def test_non_finite_weights_are_excluded_and_counted(self, bad):
+        sources = {'landings': (
+            WeightedInstant(NOW_1347 - timedelta(hours=1)),
+            WeightedInstant(NOW_1347 - timedelta(hours=2), bad),
+        )}
+        series = _build(sources=sources)
+        assert series.headline.total == 1.0
+        assert series.diagnostics.non_finite_excluded == 1
+
+
+class TestWeightsAndSigns:
+    def test_weights_are_summed(self):
+        sources = {'cost': (
+            WeightedInstant(NOW_1347 - timedelta(hours=3), 2.0),
+            WeightedInstant(NOW_1347 - timedelta(hours=3), 3.0),
+        )}
+        series = _build(sources=sources, unit='usd/day')
+        assert series.headline.total == 5.0
+        assert series.headline.by_key['cost'].total == 5.0
+
+    def test_a_negative_weight_on_an_unsigned_series_is_refused(self):
+        at = NOW_1347 - timedelta(hours=3)
+        with pytest.raises(ValueError) as caught:
+            _build(sources={'cost': (WeightedInstant(at, -1.5),)}, unit='usd/day')
+        message = str(caught.value)
+        assert "'cost'" in message
+        assert at.isoformat() in message
+        assert '-1.5' in message
+
+    def test_a_signed_series_carries_negative_values(self):
+        at = NOW_1347 - timedelta(hours=3)
+        series = _build(sources={'cost': (WeightedInstant(at, -1.5),)}, unit='usd/day', signed=True)
+        assert series.headline.total == -1.5
+        assert min(v for v in _bin_line(series, 'cost').values if v is not None) < 0
+
+
+@pytest.mark.parametrize('seed', range(30))
+def test_weighted_properties(seed):
+    rng = random.Random(seed)
+    for _ in range(4):
+        now = _random_now(rng)
+        window = _random_window(rng, now)
+        reach = timedelta(days=rng.choice([1, 10, 120, 4000]))
+        ats = [now - timedelta(seconds=rng.uniform(-3600, reach.total_seconds())) for _ in range(rng.randrange(0, 60))]
+        grid_ats = [align_floor(now - timedelta(hours=rng.randrange(0, 48)), FixedStep(60)) for _ in range(5)]
+        weights = [rng.choice([1.0, rng.uniform(0, 5)]) for _ in range(len(ats) + len(grid_ats))]
+        sources = {
+            'a': [WeightedInstant(at, w) for at, w in zip(ats + grid_ats, weights, strict=True)],
+            'b': [],
+        }
+        snapshot = {key: list(value) for key, value in sources.items()}
+        series = _build(sources=sources, now=now, **window)
+        again = _build(sources=sources, now=now, **window)
+        assert series == again
+        assert sources == snapshot
+        for line in series.bins.series:
+            total = series.headline.by_key[line.key].total
+            if total is None:
+                assert all(count is None for count in line.counts)
+                continue
+            counted = math.fsum(count for count in line.counts if count is not None)
+            assert counted == pytest.approx(total, rel=1e-9, abs=1e-9)
+            assert all(v is None or v >= 0 for v in (*line.values, *line.counts, *line.projected_values))
+        for line in series.smooth.series:
+            assert all(v is None or v >= 0 for v in line.values)
+
+
+class TestInputTypes:
+    def test_weighted_instant_refuses_a_naive_at(self):
+        with pytest.raises(ValueError, match=r'\bat\b'):
+            WeightedInstant(datetime(2026, 12, 18, 12))
+
+    def test_rate_mark_refuses_a_naive_at(self):
+        with pytest.raises(ValueError, match=r'\bat\b'):
+            RateMark('m', 'regime', 'cutover', datetime(2026, 12, 18, 12))
+
+    def test_rate_mark_refuses_an_empty_kind(self):
+        with pytest.raises(ValueError, match=r'\bkind\b'):
+            RateMark('m', '', 'cutover', NOW_1347)
