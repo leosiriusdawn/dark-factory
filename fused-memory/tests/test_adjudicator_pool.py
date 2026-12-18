@@ -13,7 +13,7 @@ import aiosqlite
 import pytest
 from shared import usage_gate as usage_gate_module
 from shared.config_models import UsageCapConfig
-from shared.cost_store import CostStore
+from shared.testing_cost_store import SignallingCostStore
 from shared.testing_reserve import RESERVE_ACCOUNT, fake_tokens, write_reserve_accounts_file
 
 from fused_memory.maintenance.adjudicator_pool import (
@@ -89,10 +89,12 @@ class TestRecording:
         _set_tokens(monkeypatch, names)
         db_path = tmp_path / 'curator_events.db'
 
-        async with CostStore(db_path) as store:
+        async with SignallingCostStore(db_path) as store:
             ledger = InvocationLedger(store, LedgerRole.LINK_ADJUDICATOR, 'pool-run', 'proj')
             async with maintenance_pool(UsageCapConfig(accounts_file=str(roster)), ledger) as gate:
                 assert gate.run_id == 'pool-run'
+                # Gate shutdown cancels a pending fire-and-forget write, so wait for it first.
+                await store.written('reserve_config')
 
         async with (
             aiosqlite.connect(db_path) as db,
