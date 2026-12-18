@@ -21,17 +21,22 @@ Four sections, each depending only on those above it:
 from __future__ import annotations
 
 import enum
-from collections.abc import Mapping, Sequence
+import math
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import accumulate, groupby
 from types import MappingProxyType
 from typing import TypeVar
 
 from dashboard.data.datum import DatumState
 
 __all__ = [
+    'DEFAULT_BURNDOWN_CADENCE',
     'DEFAULT_FIXED_ORIGIN',
+    'HOLE_PRECEDENCE',
     'MAX_ALL_DAYS',
     'MIN_PARTIAL_COVERAGE_FRACTION',
     'MONDAY_1970_EPOCH',
@@ -42,14 +47,18 @@ __all__ = [
     'CalendarStep',
     'CalendarUnit',
     'CoverageState',
+    'CumulativeMode',
+    'CumulativeSample',
     'Diagnostics',
     'FixedStep',
     'Headline',
     'Hole',
     'HoleReason',
+    'HourlyCount',
     'KeyHeadline',
     'NowBasis',
     'RateMark',
+    'RatioSpec',
     'RateSeries',
     'RateSpan',
     'RateTick',
@@ -85,6 +94,7 @@ _MICROSECONDS_PER_SECOND = 1_000_000
 
 
 _E = TypeVar('_E', bound=enum.StrEnum)
+_I = TypeVar('_I')
 
 
 def _parse_enum(enum_type: type[_E], field: str, value: object) -> _E:
@@ -566,27 +576,6 @@ def _build_grid(
 # --- Section 2: inputs normalised into per-key tracks ------------------------
 
 
-@dataclass(frozen=True)
-class WeightedInstant:
-    """One event at *at* carrying *weight* (1.0 for a count, dollars for spend)."""
-
-    at: datetime
-    weight: float = 1.0
-
-
-@dataclass(frozen=True)
-class RateMark:
-    """A labelled instant drawn on the chart (``chart_marks.js`` style *kind*)."""
-
-    key: str
-    kind: str
-    label: str
-    at: datetime
-
-
-# --- Section 3: arithmetic over tracks ---------------------------------------
-
-
 class HoleReason(enum.StrEnum):
     """Why a point carries no value (§5 C1 HoleReason)."""
 
@@ -609,6 +598,260 @@ HOLE_PRECEDENCE: tuple[HoleReason, ...] = (
     HoleReason.ZERO_DENOMINATOR,
 )
 """Highest first: when several causes null one point, the earliest here names it (C1 item 3)."""
+
+
+def _top_reason(reasons: Iterable[HoleReason]) -> HoleReason:
+    """The one place a 'which reason wins' choice is made: the highest in HOLE_PRECEDENCE."""
+    return min(reasons, key=HOLE_PRECEDENCE.index)
+
+
+def _require_number(owner: str, field: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{owner} {field} must be a number, got {field}={value!r}')
+    return float(value)
+
+
+def _require_text(owner: str, field: str, value: object) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{owner} {field} must be a non-empty string, got {field}={value!r}')
+
+
+@dataclass(frozen=True)
+class WeightedInstant:
+    """One event at *at* carrying *weight* (1.0 for a count, dollars for spend).
+
+    A non-finite weight is accepted here and excluded at build time into
+    ``diagnostics.non_finite_excluded``, so one bad row never fails a series.
+    """
+
+    at: datetime
+    weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        _require_aware('at', self.at)
+        _require_number('WeightedInstant', 'weight', self.weight)
+
+
+@dataclass(frozen=True)
+class HourlyCount:
+    """One hour of a counter: *count* events over its first *covered_seconds*.
+
+    ``count=None`` means the hour could not be read; ``0.0`` is a confirmed zero.
+    """
+
+    hour_start: datetime
+    count: float | None
+    covered_seconds: float
+
+    def __post_init__(self) -> None:
+        start = _require_aware('hour_start', self.hour_start)
+        if align_floor(start, _HOUR) != start:
+            raise ValueError(
+                f'HourlyCount hour_start must fall on a UTC hour boundary, '
+                f'got hour_start={self.hour_start.isoformat()}',
+            )
+        if self.count is not None:
+            _require_number('HourlyCount', 'count', self.count)
+        covered = _require_number('HourlyCount', 'covered_seconds', self.covered_seconds)
+        if not 0.0 <= covered <= 3600.0:
+            raise ValueError(
+                f'HourlyCount covered_seconds must lie in [0, 3600], '
+                f'got covered_seconds={self.covered_seconds!r}',
+            )
+
+
+@dataclass(frozen=True)
+class CumulativeSample:
+    """One reading of a cumulative counter (a non-finite value is excluded and counted)."""
+
+    at: datetime
+    value: float
+
+    def __post_init__(self) -> None:
+        _require_aware('at', self.at)
+        _require_number('CumulativeSample', 'value', self.value)
+
+
+@dataclass(frozen=True)
+class RatioSpec:
+    """A derived series ``key = numerator_key / denominator_key`` (C1 item 5)."""
+
+    key: str
+    numerator_key: str
+    denominator_key: str
+
+    def __post_init__(self) -> None:
+        for field in ('key', 'numerator_key', 'denominator_key'):
+            _require_text('RatioSpec', field, getattr(self, field))
+
+
+@dataclass(frozen=True)
+class RateMark:
+    """A labelled instant drawn on the chart (``chart_marks.js`` style *kind*)."""
+
+    key: str
+    kind: str
+    label: str
+    at: datetime
+
+    def __post_init__(self) -> None:
+        _require_text('RateMark', 'key', self.key)
+        _require_text('RateMark', 'kind', self.kind)
+        if not isinstance(self.label, str):
+            raise ValueError(f'RateMark label must be a string, got label={self.label!r}')
+        _require_aware('at', self.at)
+
+
+DEFAULT_BURNDOWN_CADENCE: tuple[tuple[timedelta | None, float], ...] = (
+    (timedelta(days=7), 600.0),  # burndown RAW_RETENTION: raw 600 s samples
+    (None, 3600.0),  # downsampled hourly beyond it, up to MAX_RETENTION
+)
+"""Expected sample spacing by sample age, youngest tier first (C1 item 4)."""
+
+
+class CumulativeMode(enum.StrEnum):
+    NET_CLAMPED = 'net_clamped'
+    NET_SIGNED = 'net_signed'
+
+
+def _to_us(t: datetime) -> int:
+    """*t* as integer microseconds since 1970-01-01Z, so interval edges compare exactly."""
+    return _micros(t - DEFAULT_FIXED_ORIGIN)
+
+
+def _from_us(us: int) -> datetime:
+    return DEFAULT_FIXED_ORIGIN + timedelta(microseconds=us)
+
+
+@dataclass(frozen=True)
+class _Track:
+    """One key's evidence, whatever its source kind.
+
+    ``points`` are point masses at an instant; ``uniform`` masses spread evenly
+    over ``[start, end)``; ``gaps`` are stretches the source itself reports as
+    unmeasured, each tagged with its reason. All instants are microseconds.
+    """
+
+    point_at: tuple[int, ...] = ()
+    point_prefix: tuple[float, ...] = (0.0,)
+    uniform: tuple[tuple[int, int, float], ...] = ()
+    gaps: tuple[tuple[int, int, HoleReason], ...] = ()
+
+    @property
+    def uniform_ends(self) -> tuple[int, ...]:
+        return tuple(end for _, end, _ in self.uniform)
+
+    @property
+    def gap_ends(self) -> tuple[int, ...]:
+        return tuple(end for _, end, _ in self.gaps)
+
+
+def _make_track(
+    points: Iterable[tuple[int, float]],
+    uniform: Iterable[tuple[int, int, float]] = (),
+    gaps: Iterable[tuple[int, int, HoleReason]] = (),
+) -> _Track:
+    ordered = sorted(points, key=lambda point: point[0])
+    return _Track(
+        point_at=tuple(at for at, _ in ordered),
+        point_prefix=tuple(accumulate((weight for _, weight in ordered), initial=0.0)),
+        uniform=tuple(sorted(uniform)),
+        gaps=tuple(sorted(gaps)),
+    )
+
+
+@dataclass(frozen=True)
+class _Frame:
+    """Where one key's evidence can be trusted (C1 item 3), in microseconds.
+
+    ``producer_floor`` is the latest of the key's coverage_start and the store
+    epoch; ``retention_floor`` is ``now - retention_horizon``. Before the later
+    of them (the support start) nothing was produced or kept; after ``end``
+    (``min(now, coverage_through)``) the source has not reported yet.
+    """
+
+    unavailable: bool
+    producer_floor: int | None
+    retention_floor: int | None
+    end: int
+
+    @property
+    def support(self) -> int | None:
+        floors = [floor for floor in (self.producer_floor, self.retention_floor) if floor is not None]
+        return max(floors) if floors else None
+
+
+@dataclass
+class _Tally:
+    """Diagnostics accumulated while inputs are normalised."""
+
+    future_excluded: int = 0
+    non_finite_excluded: int = 0
+    reopens: float = 0.0
+
+
+@dataclass(frozen=True)
+class _TrackContext:
+    """What every normaliser may read besides its own key's items and frame."""
+
+    now: int
+    domain_start: int  # span.start - trailing: the earliest instant any value reads
+    signed: bool
+    cumulative_mode: CumulativeMode
+    cadence: tuple[tuple[timedelta | None, float], ...]
+    tally: _Tally
+
+
+def _items_of(key: str, items: Sequence[object], item_type: type[_I], kind: SourceKind) -> list[_I]:
+    typed: list[_I] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, item_type):
+            raise ValueError(
+                f'sources[{key!r}][{index}] must be a {item_type.__name__} for '
+                f'source_kind={kind.value!r}, got {item!r}',
+            )
+        typed.append(item)
+    return typed
+
+
+def _weighted_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+    """One point mass per instant; future and non-finite weights are excluded and counted."""
+    points: list[tuple[int, float]] = []
+    for item in _items_of(key, items, WeightedInstant, SourceKind.WEIGHTED_INSTANTS):
+        at = _to_us(item.at)
+        if at > ctx.now:
+            ctx.tally.future_excluded += 1
+            continue
+        weight = float(item.weight)
+        if not math.isfinite(weight):
+            ctx.tally.non_finite_excluded += 1
+            continue
+        if weight < 0 and not ctx.signed:
+            raise ValueError(
+                f'source {key!r} carries a negative weight on an unsigned series '
+                f'(signed=False): at={item.at.astimezone(UTC).isoformat()}, weight={item.weight!r}; '
+                f'declare signed=True for a source that carries credits',
+            )
+        points.append((at, weight))
+    return _make_track(points)
+
+
+def _pending_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+    if items:
+        raise NotImplementedError(f'source {key!r}: this source kind arrives in a later step')
+    return _Track()
+
+
+_Normaliser = Callable[[str, Sequence[object], _Frame, _TrackContext], _Track]
+
+_NORMALISERS: Mapping[SourceKind, _Normaliser] = MappingProxyType({
+    SourceKind.WEIGHTED_INSTANTS: _weighted_track,
+    SourceKind.HOURLY_COUNTS: _pending_track,
+    SourceKind.CUMULATIVE_SAMPLES: _pending_track,
+})
+
+
+# --- Section 3: arithmetic over tracks — the output types --------------------
 
 
 class NowBasis(enum.StrEnum):
@@ -719,9 +962,300 @@ def _bin_widths(step: TimeStep) -> tuple[int | None, int | None]:
     return None, step.months
 
 
+
+# --- Section 3 (cont.): arithmetic over tracks — the computation ------------
+
+
+@dataclass(frozen=True)
+class _KeyModel:
+    """One key's frame and track, plus how much of a trailing window it must cover."""
+
+    key: str
+    frame: _Frame
+    track: _Track
+    required_fraction: float
+
+
+def _gap_overlap(track: _Track, start: int, end: int) -> tuple[int, set[HoleReason]]:
+    """Microseconds of ``[start, end]`` inside the track's own gaps, and their reasons."""
+    total = 0
+    reasons: set[HoleReason] = set()
+    for gap_start, gap_end, reason in track.gaps[bisect_right(track.gap_ends, start):]:
+        if gap_start >= end:
+            break
+        overlap = min(gap_end, end) - max(gap_start, start)
+        if overlap > 0:
+            total += overlap
+            reasons.add(reason)
+    return total, reasons
+
+
+def _covered(model: _KeyModel, start: int, end: int) -> int:
+    """Microseconds of ``[start, end]`` where *model*'s evidence is trustworthy."""
+    frame = model.frame
+    if frame.unavailable:
+        return 0
+    low = start if frame.support is None else max(start, frame.support)
+    high = min(end, frame.end)
+    if high <= low:
+        return 0
+    return high - low - _gap_overlap(model.track, low, high)[0]
+
+
+def _mass(track: _Track, start: int, end: int, *, closed_left: bool) -> float:
+    """Evidence in ``(start, end]``, or ``[start, end]`` when *closed_left* (C1 item 1).
+
+    Uniform masses contribute pro rata to their overlap, so the edge rule is moot for them.
+    """
+    low = (bisect_left if closed_left else bisect_right)(track.point_at, start)
+    high = bisect_right(track.point_at, end)
+    mass = track.point_prefix[high] - track.point_prefix[low] if high > low else 0.0
+    for mass_start, mass_end, amount in track.uniform[bisect_right(track.uniform_ends, start):]:
+        if mass_start >= end:
+            break
+        overlap = min(mass_end, end) - max(mass_start, start)
+        if overlap > 0:
+            mass += amount * overlap / (mass_end - mass_start)
+    return mass
+
+
+def _rate(mass: float, covered_us: int, rate_scale_seconds: float) -> float:
+    return mass * rate_scale_seconds * _MICROSECONDS_PER_SECOND / covered_us
+
+
+def _trailing(
+    model: _KeyModel, t: int, trailing: int, rate_scale_seconds: float,
+) -> tuple[float | None, HoleReason | None]:
+    """The trailing rate over ``(t - trailing, t]``, or None and the reason that wins.
+
+    A cause is anything that alone nulls the value; the highest in
+    HOLE_PRECEDENCE names the hole (C1 item 3).
+    """
+    frame = model.frame
+    window_start = t - trailing
+    causes: list[HoleReason] = []
+    if frame.unavailable:
+        causes.append(HoleReason.SOURCE_UNAVAILABLE)
+    if frame.producer_floor is not None:
+        if t < frame.producer_floor:
+            causes.append(HoleReason.NO_PRODUCER)
+        elif window_start < frame.producer_floor:
+            causes.append(HoleReason.TRAILING_WARMUP)
+    if frame.retention_floor is not None and window_start < frame.retention_floor:
+        causes.append(HoleReason.RETENTION_HORIZON)
+    if t > frame.end:
+        causes.append(HoleReason.SOURCE_LAG)
+    gap, gap_reasons = _gap_overlap(model.track, window_start, t)
+    if trailing - gap < model.required_fraction * trailing:
+        causes.extend(gap_reasons)
+    if causes:
+        return None, _top_reason(causes)
+    mass = _mass(model.track, window_start, t, closed_left=False)
+    return _rate(mass, trailing - gap, rate_scale_seconds), None
+
+
+def _uncovered_reasons(model: _KeyModel, start: int, end: int) -> set[HoleReason]:
+    """Every reason some part of ``[start, end]`` is uncovered for *model*."""
+    frame = model.frame
+    reasons = set(_gap_overlap(model.track, start, end)[1])
+    if frame.unavailable:
+        reasons.add(HoleReason.SOURCE_UNAVAILABLE)
+    if frame.producer_floor is not None and start < frame.producer_floor:
+        reasons.add(HoleReason.NO_PRODUCER)
+    if frame.retention_floor is not None and start < frame.retention_floor:
+        reasons.add(HoleReason.RETENTION_HORIZON)
+    if end > frame.end:
+        reasons.add(HoleReason.SOURCE_LAG)
+    return reasons
+
+
+def _effective_start(model: _KeyModel, span_start: int) -> int:
+    support = model.frame.support
+    return span_start if support is None else max(span_start, support)
+
+
+@dataclass(frozen=True)
+class _BinPoint:
+    value: float | None
+    count: float | None
+    projected: float | None
+    reason: HoleReason | None
+
+
+def _bin_point(
+    model: _KeyModel, edge: BinEdge, span_start: int, now: int,
+    rate_scale_seconds: float, exposure_floor: float,
+) -> _BinPoint:
+    """One key's figures for one bin (C1 item 3, D6).
+
+    ``count`` is the raw partition sum whenever the key covers any of the bin,
+    so ``Σ counts == total`` holds even where ``value`` is withheld.
+    """
+    edge_start, edge_end = _to_us(edge.start), _to_us(edge.end)
+    effective_start = _effective_start(model, span_start)
+    low, high = max(edge_start, effective_start), min(edge_end, model.frame.end)
+    covered = _covered(model, low, high) if high > low else 0
+    count = _mass(model.track, low, high, closed_left=low == effective_start) if covered else None
+    projected = None if count is None else _rate(count, covered, rate_scale_seconds)
+    if edge.insufficient_exposure:
+        return _BinPoint(None, count, projected, None)
+    if covered and covered / (edge_end - edge_start) >= exposure_floor:
+        return _BinPoint(projected, count, projected, None)
+    reasons = _uncovered_reasons(model, max(edge_start, span_start), min(edge_end, now))
+    return _BinPoint(None, count, projected, _top_reason(reasons))
+
+
+def _holes(
+    extents: Sequence[tuple[datetime, datetime]], reasons: Sequence[HoleReason | None],
+) -> tuple[Hole, ...]:
+    """Maximal runs of consecutive points sharing one reason."""
+    holes: list[Hole] = []
+    for reason, run in groupby(zip(extents, reasons, strict=True), key=lambda pair: pair[1]):
+        if reason is None:
+            continue
+        members = [extent for extent, _ in run]
+        holes.append(Hole(members[0][0], members[-1][1], reason))
+    return tuple(holes)
+
+
+@dataclass(frozen=True)
+class _KeyFigures:
+    """One output key's points and headline, before they are assembled into lines."""
+
+    smooth: tuple[tuple[float | None, HoleReason | None], ...]
+    bins: tuple[_BinPoint, ...]
+    headline: KeyHeadline
+    covered_us: int
+    effective: tuple[int, int] | None
+
+
+def _key_figures(
+    model: _KeyModel, grid: _Grid, now_point: int, rate_scale_seconds: float,
+    exposure_floor: float,
+) -> _KeyFigures:
+    span_start, now = _to_us(grid.span.start), _to_us(grid.span.end)
+    trailing = _micros(grid.trailing)
+    smooth = tuple(
+        _trailing(model, _to_us(instant), trailing, rate_scale_seconds) for instant in grid.instants
+    )
+    bins = tuple(
+        _bin_point(model, edge, span_start, now, rate_scale_seconds, exposure_floor)
+        for edge in grid.edges
+    )
+    effective_start, effective_end = _effective_start(model, span_start), model.frame.end
+    covered = 0 if grid.span.is_zero else _covered(model, effective_start, effective_end)
+    if not covered:
+        unknown = KeyHeadline(None, None, None, None, None, DatumState.UNKNOWN)
+        return _KeyFigures(smooth, bins, unknown, 0, None)
+    total = _mass(model.track, effective_start, effective_end, closed_left=True)
+    headline = KeyHeadline(
+        now=_trailing(model, now_point, trailing, rate_scale_seconds)[0],
+        mean=_rate(total, covered, rate_scale_seconds),
+        total=total,
+        coverage_start=_from_us(effective_start),
+        coverage_through=_from_us(effective_end),
+        state=DatumState.FRESH,
+    )
+    return _KeyFigures(smooth, bins, headline, covered, (effective_start, effective_end))
+
+
+def _smooth_line(key: str, figures: _KeyFigures, grid: _Grid) -> SmoothLine:
+    extents = [(instant, instant) for instant in grid.instants]
+    return SmoothLine(
+        key,
+        tuple(value for value, _ in figures.smooth),
+        _holes(extents, [reason for _, reason in figures.smooth]),
+    )
+
+
+def _bin_line(key: str, figures: _KeyFigures, grid: _Grid) -> BinLine:
+    extents = [(edge.start, edge.end) for edge in grid.edges]
+    return BinLine(
+        key,
+        tuple(point.value for point in figures.bins),
+        tuple(point.count for point in figures.bins),
+        tuple(point.projected for point in figures.bins),
+        _holes(extents, [point.reason for point in figures.bins]),
+    )
+
+
+def _rollup(figures: Iterable[float | None]) -> float | None:
+    """The sum over primary keys, or None when any of them is unknown (INV-11)."""
+    values = list(figures)
+    if any(value is None for value in values):
+        return None
+    return math.fsum(value for value in values if value is not None)
+
+
+def _coverage_state(
+    span: RateSpan, models: Sequence[_KeyModel], figures: Mapping[str, _KeyFigures],
+) -> CoverageState:
+    if span.is_zero:
+        return CoverageState.ZERO_SPAN
+    if any(model.frame.unavailable for model in models):
+        return CoverageState.SOURCE_UNAVAILABLE
+    if any(not figures[model.key].covered_us for model in models):
+        return CoverageState.NO_PRODUCER
+    span_us = _micros(span.end - span.start)
+    if any(figures[model.key].covered_us < span_us for model in models):
+        return CoverageState.PARTIAL_PRODUCER
+    return CoverageState.FULL
+
+
+def _mean_span_seconds(figures: Iterable[_KeyFigures]) -> float | None:
+    extents = [figure.effective for figure in figures if figure.effective is not None]
+    if not extents:
+        return None
+    hull = max(end for _, end in extents) - min(start for start, _ in extents)
+    return hull / _MICROSECONDS_PER_SECOND
+
+
+def _check_parameters(
+    unit: str, rate_scale_seconds: float, min_coverage_fraction: float, min_partial_exposure: float,
+) -> None:
+    _require_text('build_rate_series', 'unit', unit)
+    scale = _require_number('build_rate_series', 'rate_scale_seconds', rate_scale_seconds)
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError(
+            f'rate_scale_seconds must be finite and > 0, got rate_scale_seconds={rate_scale_seconds!r}',
+        )
+    fraction = _require_number('build_rate_series', 'min_coverage_fraction', min_coverage_fraction)
+    if not 0 < fraction <= 1:
+        raise ValueError(
+            f'min_coverage_fraction must lie in (0, 1], got min_coverage_fraction={fraction!r}',
+        )
+    exposure = _require_number('build_rate_series', 'min_partial_exposure', min_partial_exposure)
+    if not 0 <= exposure <= 1:
+        raise ValueError(
+            f'min_partial_exposure must lie in [0, 1], got min_partial_exposure={exposure!r}',
+        )
+
+
+def _source_keys(sources: Mapping[str, Sequence[object]]) -> tuple[str, ...]:
+    if not isinstance(sources, Mapping) or not sources:
+        raise ValueError(f'sources must map at least one key to its items, got sources={sources!r}')
+    for key in sources:
+        _require_text('build_rate_series', 'sources key', key)
+    return tuple(sources)
+
+
+def _frames(
+    keys: Sequence[str], now: datetime, store_epoch: datetime | None,
+) -> dict[str, _Frame]:
+    producer_floor = None if store_epoch is None else _to_us(store_epoch)
+    return {key: _Frame(False, producer_floor, None, _to_us(now)) for key in keys}
+
+
+def _sorted_marks(marks: Sequence[RateMark]) -> tuple[RateMark, ...]:
+    for index, mark in enumerate(marks):
+        if not isinstance(mark, RateMark):
+            raise ValueError(f'marks[{index}] must be a RateMark, got {mark!r}')
+    return tuple(sorted(marks, key=lambda mark: (mark.at, mark.key)))
+
+
 def build_rate_series(
     *,
-    sources: Mapping[str, Sequence[object]],
+    sources: Mapping[str, Sequence[WeightedInstant] | Sequence[HourlyCount] | Sequence[CumulativeSample]],
     source_kind: SourceKind | str,
     window_key: str,
     now: datetime,
@@ -733,49 +1267,81 @@ def build_rate_series(
     coverage_through: datetime | Mapping[str, datetime | None] | None = None,
     unavailable_keys: AbstractSet[str] = frozenset(),
     signed: bool = False,
-    cumulative_mode: str | None = None,
-    ratios: Sequence[object] = (),
+    cumulative_mode: CumulativeMode | str | None = None,
+    ratios: Sequence[RatioSpec] = (),
     marks: Sequence[RateMark] = (),
-    sample_cadence: Sequence[tuple[timedelta | None, float]] = (),
+    sample_cadence: Sequence[tuple[timedelta | None, float]] = DEFAULT_BURNDOWN_CADENCE,
     min_coverage_fraction: float = 0.5,
     min_partial_exposure: float = MIN_PARTIAL_COVERAGE_FRACTION,
     retention_horizon: timedelta | None = None,
 ) -> RateSeries:
-    """Build one rate series (§5 C1). Series arithmetic arrives in task 14545 step-8."""
+    """Build one rate series over *window_key* ending at the injected *now* (§5 C1).
+
+    Pure: no clock, no I/O, inputs untouched, and always a :class:`RateSeries`.
+    Parameters keep the PRD's names and meaning, plus *retention_horizon* (the
+    age past which the source expires evidence; points older than ``now -
+    retention_horizon`` read ``retention_horizon``). *cumulative_mode*
+    defaults to None, meaning derived from *signed*.
+
+    Raises:
+        ValueError: naming the parameter and value, for any input that breaks
+            the builder's contract.
+    """
     kind = _parse_enum(SourceKind, 'source_kind', source_kind)
     fixed = _fixed_spec(window_key)
     now = _require_aware('now', now)
-    if store_epoch is not None:
-        store_epoch = _require_aware('store_epoch', store_epoch)
-    has_evidence = any(len(sequence) for sequence in sources.values())
-    span = _resolve_span(fixed, now, store_epoch, has_evidence)
+    store_epoch = None if store_epoch is None else _require_aware('store_epoch', store_epoch)
+    _check_parameters(unit, rate_scale_seconds, min_coverage_fraction, min_partial_exposure)
+    keys = _source_keys(sources)
+    span = _resolve_span(fixed, now, store_epoch, any(len(sources[key]) for key in keys))
     spec = fixed if fixed is not None else _resolve_all_spec(span.start, span.end)
     grid = _build_grid(span, spec, kind, min_partial_exposure)
-    keys = tuple(sources)
+    frames = _frames(keys, now, store_epoch)
+    tally = _Tally()
+    context = _TrackContext(
+        now=_to_us(now),
+        domain_start=_to_us(span.start - grid.trailing),
+        signed=signed,
+        cumulative_mode=CumulativeMode.NET_SIGNED if signed else CumulativeMode.NET_CLAMPED,
+        cadence=tuple(sample_cadence),
+        tally=tally,
+    )
+    required = min_coverage_fraction if kind is SourceKind.CUMULATIVE_SAMPLES else 1.0
+    normalise = _NORMALISERS[kind]
+    models = {
+        key: _KeyModel(key, frames[key], normalise(key, sources[key], frames[key], context), required)
+        for key in keys
+    }
     hourly = kind is SourceKind.HOURLY_COUNTS
+    now_as_of = align_floor(now, _HOUR) if hourly else now
+    figures = {
+        key: _key_figures(model, grid, _to_us(now_as_of), rate_scale_seconds, min_partial_exposure)
+        for key, model in models.items()
+    }
+    primary = tuple(primary_keys) if primary_keys is not None else keys
+    by_key = MappingProxyType({key: figures[key].headline for key in keys})
     width_minutes, width_months = _bin_widths(spec.bin_step)
-    no_smooth = (None,) * len(grid.instants)
-    no_bins = (None,) * len(grid.edges)
     return RateSeries(
         span=span,
         unit=unit,
         signed=signed,
         ticks=grid.ticks,
         smooth=SmoothSeries(grid.smooth_step.minutes, spec.trailing_minutes, grid.instants,
-                            tuple(SmoothLine(key, no_smooth, ()) for key in keys)),
+                            tuple(_smooth_line(key, figures[key], grid) for key in keys)),
         bins=BinSeries(width_minutes, width_months, grid.edges,
-                       tuple(BinLine(key, no_bins, no_bins, no_bins, ()) for key in keys)),
+                       tuple(_bin_line(key, figures[key], grid) for key in keys)),
         headline=Headline(
-            primary_keys=keys, now=None, mean=None, total=None,
+            primary_keys=primary,
+            now=_rollup(by_key[key].now for key in primary),
+            mean=_rollup(by_key[key].mean for key in primary),
+            total=_rollup(by_key[key].total for key in primary),
             trailing_minutes=spec.trailing_minutes,
             now_basis=NowBasis.LAST_COMPLETE_HOUR if hourly else NowBasis.EXACT_NOW,
-            now_as_of=align_floor(now, _HOUR) if hourly else now,
-            mean_span_seconds=None,
-            coverage_state=CoverageState.ZERO_SPAN if span.is_zero else CoverageState.FULL,
-            by_key=MappingProxyType({
-                key: KeyHeadline(None, None, None, None, None, DatumState.UNKNOWN) for key in keys
-            }),
+            now_as_of=now_as_of,
+            mean_span_seconds=_mean_span_seconds(figures[key] for key in primary),
+            coverage_state=_coverage_state(span, [models[key] for key in primary], figures),
+            by_key=by_key,
         ),
-        marks=tuple(marks),
-        diagnostics=Diagnostics(),
+        marks=_sorted_marks(marks),
+        diagnostics=Diagnostics(tally.future_excluded, tally.non_finite_excluded, tally.reopens),
     )
