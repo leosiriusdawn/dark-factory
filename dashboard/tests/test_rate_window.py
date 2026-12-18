@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import random
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any, cast
 
 import pytest
 
@@ -66,7 +67,7 @@ class TestStepConstructors:
 
     def test_calendar_step_rejects_unknown_unit(self):
         with pytest.raises(ValueError, match="unit.*'fortnight'"):
-            CalendarStep(unit='fortnight')  # pyright: ignore[reportArgumentType]
+            CalendarStep(unit=cast(Any, 'fortnight'))
 
     def test_calendar_step_rejects_zero_count(self):
         with pytest.raises(ValueError, match='count.*0'):
@@ -78,7 +79,7 @@ class TestStepConstructors:
         assert CalendarStep(unit=CalendarUnit.MONTH, count=2).months == 2
 
     def test_calendar_step_accepts_the_prd_plain_string(self):
-        assert CalendarStep(unit='quarter').unit is CalendarUnit.QUARTER  # pyright: ignore[reportArgumentType]
+        assert CalendarStep(unit=cast(Any, 'quarter')).unit is CalendarUnit.QUARTER
 
 
 class TestAlignFixed:
@@ -215,13 +216,19 @@ class TestRateWindowSpecTable:
         assert spec.tick_label is tick_label
 
     def test_tick_origins(self):
-        assert RATE_WINDOW_SPEC['90d'].tick_step.origin == MONDAY_1970_EPOCH  # pyright: ignore[reportAttributeAccessIssue]
-        assert RATE_WINDOW_SPEC['28d'].tick_step.origin == DEFAULT_FIXED_ORIGIN  # pyright: ignore[reportAttributeAccessIssue]
-        assert RATE_WINDOW_SPEC['30d'].tick_step.origin == DEFAULT_FIXED_ORIGIN  # pyright: ignore[reportAttributeAccessIssue]
+        expected_origins = {
+            '90d': MONDAY_1970_EPOCH,
+            '28d': DEFAULT_FIXED_ORIGIN,
+            '30d': DEFAULT_FIXED_ORIGIN,
+        }
+        for window_key, origin in expected_origins.items():
+            tick_step = RATE_WINDOW_SPEC[window_key].tick_step
+            assert isinstance(tick_step, FixedStep)
+            assert tick_step.origin == origin
 
     def test_mapping_is_read_only(self):
         with pytest.raises(TypeError):
-            RATE_WINDOW_SPEC['24h'] = RATE_WINDOW_SPEC['7d']  # pyright: ignore[reportIndexIssue]
+            cast(Any, RATE_WINDOW_SPEC)['24h'] = RATE_WINDOW_SPEC['7d']
 
 
 # Each case changes the valid 24h spec so that exactly ONE structural invariant
