@@ -936,6 +936,92 @@ class TestPromote:
         assert _record(out)["outcome"] == "timed_out"
 
 
+class TestForceFullResync:
+    @pytest.mark.parametrize(("replica", "master"), [("docker-falkordb-1", MASTER), (REPLICA, "docker-falkordb-1")])
+    def test_refuses_a_non_private_name_before_any_docker_command(
+            self, tmp_path: Path, replica: str, master: str) -> None:
+        docker = _linked_pair_docker()
+
+        rc = _pair_main(docker, "force-full-resync", tmp_path / "rec.json", replica=replica, master=master)
+
+        assert rc != 0
+        assert docker.commands == []
+
+    def test_passing_the_master_as_replica_never_flushes_it(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+
+        rc = _pair_main(docker, "force-full-resync", tmp_path / "rec.json", replica=MASTER, master=REPLICA)
+
+        assert rc != 0
+        assert _writes(docker) == []
+        assert docker.containers[MASTER].keys == 40
+
+    def test_refuses_a_replica_whose_link_is_down_before_any_write(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[REPLICA].link_reads_left = 1000
+
+        rc = _pair_main(docker, "force-full-resync", tmp_path / "rec.json")
+
+        assert rc != 0
+        assert _writes(docker) == []
+
+    def test_detaches_flushes_reattaches_and_proves_a_full_resync_from_the_masters_counter(
+            self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "force-full-resync", out)
+
+        assert rc == 0
+        stats = docker.issued("docker", "exec", MASTER, "redis-cli", "INFO", "stats")
+        redis_writes = [command for command in _writes(docker) if command[3] == "redis-cli"]
+        assert redis_writes == [
+            ("docker", "exec", REPLICA, "redis-cli", "REPLICAOF", "NO", "ONE"),
+            ("docker", "exec", REPLICA, "redis-cli", "FLUSHALL"),
+            ("docker", "exec", REPLICA, "redis-cli", "REPLICAOF", MASTER, "6379"),
+        ]
+        dbsize = ("docker", "exec", REPLICA, "redis-cli", "DBSIZE")
+        index = docker.commands.index
+        assert len(stats) == 2
+        assert index(stats[0]) < index(redis_writes[0])
+        assert index(redis_writes[1]) < index(dbsize) < index(redis_writes[2])
+        assert docker.commands[::-1].index(stats[1]) < docker.commands[::-1].index(redis_writes[2])
+        assert docker.containers[REPLICA].files[SOAK_CONFIG] == f"replicaof {MASTER} 6379\n"
+        record = _record(out)
+        assert record["outcome"] == "full"
+        assert record["resync_kind"] == "full"
+        assert record["sync_before"] == {"sync_full": 1, "sync_partial_ok": 0}
+        assert record["sync_after"] == {"sync_full": 2, "sync_partial_ok": 0}
+        assert record["seconds"] >= 0
+        assert record["link"]["outcome"] == "linked"
+
+    def test_a_partial_reattach_is_not_full_and_fails_with_the_record_written(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[REPLICA].resync = "partial"
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "force-full-resync", out)
+
+        assert rc == 1
+        record = _record(out)
+        assert record["outcome"] == "not_full"
+        assert record["resync_kind"] == "partial"
+        assert record["sync_after"] == {"sync_full": 1, "sync_partial_ok": 1}
+
+    def test_keys_left_after_flushall_refuse_the_reattach(self, tmp_path: Path) -> None:
+        docker = _linked_pair_docker()
+        docker.containers[REPLICA].flushall_leaves = 3
+        out = tmp_path / "rec.json"
+
+        rc = _pair_main(docker, "force-full-resync", out)
+
+        assert rc == 1
+        assert ("docker", "exec", REPLICA, "redis-cli", "REPLICAOF", MASTER, "6379") not in docker.commands
+        record = _record(out)
+        assert record["outcome"] == "not_flushed"
+        assert record["dbsize_after_flush"] == 3
+
+
 class TestNetworks:
     def test_create_network_labels_it_with_owner_and_expiry(self) -> None:
         docker = FakeDocker()
