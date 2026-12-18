@@ -2006,10 +2006,12 @@ class TaskInterceptor:
                 # boolean, matching the recon_write_policy.check(agent_id: str)
                 # signature below.
                 assert isinstance(agent_id, str)
-                # Read under the same _write_lock as `before`, so no interceptor write
-                # can move a dependency before the status write; see check()'s Gate 2.
+                # Read under the same _write_lock as `before`: a local dependency's write
+                # and the orchestrator's dispatch write both queue behind this one
+                # (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
                 dependency_statuses = await recon_write_policy.read_dependency_statuses(
-                    tm, before, project_root=project_root, tag=tag,
+                    tm, before, project_root=project_root, tag=tag, target_status=status,
+                    root_for_project=self._prefix_registry.root_for_project,
                 )
                 verdict = await recon_write_policy.check(
                     'set_task_status',
@@ -3016,7 +3018,11 @@ class TaskInterceptor:
 
         Thin delegate to the backend's dedicated ``set_task_claimant`` (task 2182)
         — mirrors ``get_statuses``: no write-lock, no event emission, no
-        reconciliation. Tri-state preserved across the boundary: a string
+        reconciliation. The orchestrator's claimant lease
+        (orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease) stamps
+        claims through here, unserialised against a recon status write, which is
+        why Gate 2 rule 6 is limited to terminal recon writes
+        (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate). Tri-state preserved across the boundary: a string
         stamps the column, explicit ``None`` clears it to NULL (release), and
         the default ``_UNSET`` is omitted from the backend call entirely so
         its own default takes over and the column is left untouched.

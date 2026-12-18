@@ -107,12 +107,13 @@ by direct ``get_task`` read) stalled 3+ consecutive reconciliation cycles (runs
 ``orchestrator`` signal, which permanently blocked its recon disposition; tasks
 3741/3749 were earlier observed instances of the same shape.
 
-**Pending normal tasks awaiting a dependency (task 8330).** The scheduler never
-dispatches a task with an unmet local dependency (``Scheduler._eligible_for_dispatch``
-via ``dependency_verdict.py::deps_verdict``), so for an unclaimed pending task
-awaiting one the bare project lock cannot be evidence of a dispatch a recon
-write could race; rule 6 of :func:`_orchestrator_signal_ineligible` drops it,
-keyed on the caller's :func:`is_unclaimed_awaiting_dependency` verdict.
+**Pending normal tasks awaiting a dependency (task 8330).** For an unclaimed
+pending task awaiting an unmet dependency, rule 6 of
+:func:`_orchestrator_signal_ineligible` drops the bare project lock, keyed on the
+caller's :func:`is_unclaimed_awaiting_dependency` verdict. The scheduler can
+still start such a task on a sealed dependency (task 12586), so the caller,
+``recon_write_policy.check``, forwards the verdict only for a terminal write,
+which a racing dispatch write cannot overwrite.
 Confirmed incident: reify tasks 8155-8165, held live by the bare lock
 alone through recon runs 1171aa98 and 276cb3b7.
 
@@ -214,7 +215,7 @@ from shared.task_claimant import (
     has_live_claimant,
 )
 from shared.task_fields import dependency_ids as task_dependency_ids
-from shared.task_metadata import RoutingState
+from shared.task_metadata import RoutingState, parse_metadata
 from shared.task_statuses import ACTIVE, TaskStatus
 
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
@@ -273,10 +274,13 @@ DETERMINISTIC_TASK_KIND: str = 'deterministic'
 # bare-orchestrator suppression.
 NORMAL_TASK_KIND: str = 'normal'
 
-# Dependency statuses that are positive evidence the scheduler will not dispatch
-# the dependent: a strict subset of what
-# orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict counts
-# unsatisfied. Terminal satisfies there; a same-train merge-deferred dep may too.
+# Dependency statuses that leave the dependency unmet: a strict subset of what
+# both orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict and
+# ::_external_verdict count unsatisfied. Terminal satisfies a local dep, and a
+# same-train merge-deferred one may too; an external dep is satisfied only on 'done'.
+# An unmet dep does not stop a dispatch: the scheduler may start the dependent
+# on a sealed one (task 12586), which is why recon_write_policy.check applies
+# rule 6 only to a terminal recon target.
 UNMET_DEPENDENCY_STATUSES: frozenset[str] = ACTIVE - {TaskStatus.MERGE_DEFERRED}
 
 
@@ -426,9 +430,10 @@ async def detect_live_workflow(
             still ``is_live``.
         unclaimed_awaiting_dependency: The caller's
             :func:`is_unclaimed_awaiting_dependency` verdict, which keys rule 6
-            of :func:`_orchestrator_signal_ineligible` (task 8330): the
-            scheduler will not dispatch such a task. ``None`` (the default) and
-            ``False`` leave the rule inert.
+            of :func:`_orchestrator_signal_ineligible` (task 8330). The
+            scheduler may still start such a task on a sealed dependency (task
+            12586), so the caller passes it only for a terminal recon write.
+            ``None`` (the default) and ``False`` leave the rule inert.
         corroborated: Per-task corroboration verdict for the in-progress
             liveness gate (task 2963). Only an explicit ``False`` downgrades:
             when ``status == 'in-progress'`` AND there is no ``recent_commit``
@@ -961,12 +966,22 @@ def is_pure_gate_metadata(metadata: object) -> bool:
     return bool(metadata.get('always_escalates')) and not metadata.get('before_done')
 
 
+def external_dependency_ids(task: Mapping) -> list[str]:
+    """Return *task*'s ``metadata.external_deps`` ("project:id" strings), read with
+    the scheduler's parser (``dependency_verdict.py::task_external_deps``).
+
+    Best-effort: absent or malformed metadata reads as ``[]``.
+    """
+    return parse_metadata(task.get('metadata'), direction='read')[0].external_deps
+
+
 def is_unclaimed_awaiting_dependency(task: object, dependency_statuses: object) -> bool:
-    """Return True when *task* is unclaimed and awaits at least one unmet local dependency.
+    """Return True when *task* is unclaimed and awaits at least one unmet local or external dependency.
 
     Unclaimed means no claimant (null or blank ``claimant_run_id``) and no
-    ``heartbeat_at``. Unmet means a dependency id whose status in
-    *dependency_statuses* is in :data:`UNMET_DEPENDENCY_STATUSES`. Feeds rule 6
+    ``heartbeat_at``. Unmet means a dependency key whose status in
+    *dependency_statuses* is in :data:`UNMET_DEPENDENCY_STATUSES`: a bare local
+    id, or a verbatim ``metadata.external_deps`` string (task 8599). Feeds rule 6
     of :func:`_orchestrator_signal_ineligible` (task 8330).
 
     Fail-safe toward live: only positive evidence returns True. A non-Mapping
@@ -978,8 +993,8 @@ def is_unclaimed_awaiting_dependency(task: object, dependency_statuses: object) 
     if carries_claimant(task) or task.get('heartbeat_at') is not None:
         return False
     return any(
-        dependency_statuses.get(dep_id) in UNMET_DEPENDENCY_STATUSES
-        for dep_id in task_dependency_ids(dict(task))
+        dependency_statuses.get(dep_key) in UNMET_DEPENDENCY_STATUSES
+        for dep_key in (*task_dependency_ids(dict(task)), *external_dependency_ids(task))
     )
 
 
@@ -1096,10 +1111,11 @@ def _orchestrator_signal_ineligible(
     6. ``status == 'pending' and task_kind in (None, NORMAL_TASK_KIND) and not
        worktree_registered and not recent_commit and
        unclaimed_awaiting_dependency`` — an unclaimed pending normal task with a
-       positively unmet local dependency (classified by
-       :func:`is_unclaimed_awaiting_dependency`), which the scheduler refuses to
-       dispatch, so the bare project lock is not evidence of a dispatch a recon
-       write could race (task 8330). Guarded on the git signals like rule 3.
+       positively unmet local or cross-project dependency (classified by
+       :func:`is_unclaimed_awaiting_dependency`), for which the bare project
+       lock alone does not hold the task live (task 8330). The caller forwards
+       the verdict only for a terminal recon write, which a racing dispatch
+       write cannot overwrite. Guarded on the git signals like rule 3.
        ``unclaimed_awaiting_dependency`` defaults False, so the rule is inert for
        every caller that does not classify the task.
 
