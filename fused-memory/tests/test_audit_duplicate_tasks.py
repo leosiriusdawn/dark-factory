@@ -15,6 +15,7 @@ from _fm_helpers import (
     make_populated_task_store,
     make_zero_byte_task_store,
 )
+from shared.task_priorities import PRIORITY_TIERS
 
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
@@ -526,6 +527,27 @@ class TestPickSurvivorMissingPriority:
         ]
         survivor, losers = pick_survivor(group)
         assert survivor['id'] == '250'
+
+    def test_polish_priority_ranks_above_absent(self):
+        """'polish' is a priority tier, so it beats a task with no priority field."""
+        group = [
+            {'id': '260', 'title': 'Task W'},                   # no priority key
+            _task('261', 'Task W', priority='polish'),
+        ]
+        survivor, losers = pick_survivor(group)
+        assert survivor['id'] == '261'
+
+    @pytest.mark.parametrize(
+        'better,worse', list(zip(PRIORITY_TIERS, PRIORITY_TIERS[1:], strict=False)),
+    )
+    def test_each_tier_outranks_the_next(self, better, worse):
+        """Each shared tier beats the next one down, even from the higher id."""
+        group = [
+            _task('270', 'Task V', priority=worse),
+            _task('271', 'Task V', priority=better),
+        ]
+        survivor, losers = pick_survivor(group)
+        assert survivor['id'] == '271'
 
 
 class TestPickSurvivorEdgeCases:
