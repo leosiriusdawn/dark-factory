@@ -452,8 +452,7 @@ class TestReadAgyRun:
 
     def test_the_run_value_is_frozen(self):
         run = read_agy_run(_run(_stream(_init_event(), _result_event())))
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            run.model = 'other'  # type: ignore[misc]
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, run, 'model', 'other')
 
 
 class TestParseAgyStreamSuccess:
