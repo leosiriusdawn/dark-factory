@@ -12059,6 +12059,44 @@ async def test_index_committed_tasks_per_task_failure_does_not_abort_batch(
     assert attempted == ['1', '2']
 
 
+@pytest.mark.asyncio
+async def test_index_committed_tasks_has_every_record_task_in_flight_together(
+    make_curator_interceptor,
+):
+    """commit_planning blocks on this call, so a batch's corpus round-trips
+    must overlap rather than queue (task 4141).
+
+    Each record_task waits, for a bounded number of event-loop turns, until
+    every sibling has arrived; the bound lets a serial loop finish with a
+    peak of one instead of hanging.
+    """
+    curator_mock = curator_double()
+    curator_interceptor = make_curator_interceptor(curator_mock)
+    tasks = [{'id': i, 'title': f'Task {i}', 'metadata': {}} for i in range(1, 4)]
+
+    arrived = 0
+    in_flight = 0
+    peak = 0
+
+    async def rendezvous_record_task(task_id, candidate, project_id):
+        nonlocal arrived, in_flight, peak
+        arrived += 1
+        in_flight += 1
+        peak = max(peak, in_flight)
+        for _ in range(50):
+            if arrived == len(tasks):
+                break
+            await asyncio.sleep(0)
+        in_flight -= 1
+
+    curator_mock.record_task = AsyncMock(side_effect=rendezvous_record_task)
+
+    await curator_interceptor.index_committed_tasks(tasks, '/project')
+
+    assert peak == len(tasks)
+    assert curator_mock.record_task.await_count == len(tasks)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # commit_planning -> search_tasks acceptance (task 2562 item 1, step-3)
 #
