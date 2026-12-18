@@ -11,8 +11,7 @@ module: it reads harness privates, which the merge-lane ratchet
 from __future__ import annotations
 
 import asyncio
-import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,8 +28,13 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _startup_harness import (
     MERGE_WORKER_SHUTDOWN_OUTCOME,
+    dispatch_all,
     drain_background_tasks,
+    event_data,
+    held_by_task,
+    held_by_task_on_disk,
     journal_merge_request,
+    lock_keys,
     merge_lane_harness_factory,
     recover_requests,
     recovered_request,
@@ -39,14 +43,11 @@ from _startup_harness import (
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.queue import EscalationQueue
 from shared.merge_rejoin_record import RejoinKind, RejoinStamp
-from shared.project_layout import scheduler_state_json
-from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.attempt_register import AttemptState
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
-from orchestrator.module_charter import derive_modules
 from orchestrator.pin_reservation import Blocker, BlockerKind, PinOrder
 from orchestrator.recovered_merge_holds import (
     HoldShortfall,
@@ -101,37 +102,9 @@ async def _scene_with_real_merge_worker(schedulers: Schedulers, tmp_path: Path) 
     return scene
 
 
-def _keys(h: Harness, files: list[str], task_id: str = _TID) -> tuple[str, ...]:
-    return tuple(sorted(derive_modules(files, h.config.lock_depth, task_id=task_id)))
-
-
-def _event_data(store: EventStore, name: str, task_id: str) -> list[dict]:
-    return [e['data'] for e in store.fetch_events_by_type(name) if e['task_id'] == task_id]
-
-
-def _held(scheduler: Scheduler) -> Mapping[str, tuple[str, ...]]:
-    return scheduler.get_state_snapshot().held_by_task
-
-
 def _restored_kind(scheduler: Scheduler) -> RestoredHoldKind | None:
     restored = scheduler.restored_hold(_TID)
     return restored.kind if restored is not None else None
-
-
-def _held_on_disk(h: Harness) -> Mapping[str, tuple[str, ...]]:
-    """``held_by_task`` of the snapshot file ``get_scheduler_state`` reads."""
-    path = scheduler_state_json(h.config.project_root)
-    return SchedulerStateSnapshot.from_json(json.loads(path.read_text())).held_by_task
-
-
-async def _dispatch_all(scheduler: Scheduler) -> list[str]:
-    dispatched: list[str] = []
-    for _ in range(3):
-        assignment = await scheduler.acquire_next()
-        if assignment is None:
-            break
-        dispatched.append(assignment.task_id)
-    return dispatched
 
 
 @pytest.mark.asyncio
@@ -144,10 +117,10 @@ class TestRestoreAtStartup:
 
         await h._recover_pending_merges()
 
-        keys = _keys(h, _FILES)
-        assert _held(scheduler)[_TID] == keys
-        assert tuple(sorted(_held_on_disk(h)[_TID])) == keys
-        [acquired] = _event_data(store, 'lock_acquired', _TID)
+        keys = lock_keys(h, _FILES, _TID)
+        assert held_by_task(scheduler)[_TID] == keys
+        assert tuple(sorted(held_by_task_on_disk(h)[_TID])) == keys
+        [acquired] = event_data(store, 'lock_acquired', _TID)
         assert tuple(sorted(acquired['modules'])) == keys
         assert acquired['reason'] == LockRestoreReason.RECOVERED_MERGE
 
@@ -157,8 +130,8 @@ class TestRestoreAtStartup:
         ])
         scheduler.finish_startup()
 
-        assert await _dispatch_all(scheduler) == ['51']
-        assert '50' not in _held(scheduler)
+        assert await dispatch_all(scheduler) == ['51']
+        assert '50' not in held_by_task(scheduler)
 
     @pytest.mark.parametrize('status', ['deferred', 'blocked', 'cancelled', 'done'])
     async def test_a_task_not_in_progress_at_startup_gains_no_hold(
@@ -169,8 +142,8 @@ class TestRestoreAtStartup:
 
         await h._recover_pending_merges()
 
-        assert _TID not in _held(scheduler)
-        assert _event_data(store, 'lock_acquired', _TID) == []
+        assert _TID not in held_by_task(scheduler)
+        assert event_data(store, 'lock_acquired', _TID) == []
 
 
 def _request() -> SimpleNamespace:
@@ -213,11 +186,11 @@ class TestRestoreToleratesWhatItCannotTake:
 
         request_ids = {r.task_id: r.request_id for r in report['requests']}
         assert sorted(request_ids) == ['40', '41']
-        [shared] = _keys(h, ['shared.py'])
-        held = _held(scheduler)
+        [shared] = lock_keys(h, ['shared.py'], _TID)
+        held = held_by_task(scheduler)
         [first] = [tid for tid in files if shared in held.get(tid, ())]
         [other] = [tid for tid in files if tid != first]
-        own = {tid: _keys(h, task_files[1:], tid) for tid, task_files in files.items()}
+        own = {tid: lock_keys(h, task_files[1:], tid) for tid, task_files in files.items()}
         assert held[first] == tuple(sorted((shared, *own[first])))
         assert held[other] == own[other]
         [incomplete] = store.fetch_events_by_type('recovered_merge_hold_incomplete')
@@ -246,8 +219,8 @@ class TestRestoreToleratesWhatItCannotTake:
 
         await recover_requests(h, request)
 
-        assert _TID not in _held(scheduler)
-        assert _event_data(store, 'lock_acquired', _TID) == []
+        assert _TID not in held_by_task(scheduler)
+        assert event_data(store, 'lock_acquired', _TID) == []
         await drain_background_tasks(h)
 
     @pytest.mark.parametrize('failure', ['error_result', 'raises'])
@@ -265,12 +238,12 @@ class TestRestoreToleratesWhatItCannotTake:
         report = await h._recover_pending_merges()
 
         assert [r.task_id for r in report['requests']] == [_TID]
-        assert _held(scheduler) == {}
-        assert _event_data(store, 'recovered_merge_hold_incomplete', _TID) == [{
+        assert held_by_task(scheduler) == {}
+        assert event_data(store, 'recovered_merge_hold_incomplete', _TID) == [{
             'request_id': request_id,
             'cause': 'status_unread',
             'restored': [],
-            'unheld': list(_keys(h, _FILES)),
+            'unheld': list(lock_keys(h, _FILES, _TID)),
             'blockers': [],
             'error': "RuntimeError('store down')",
         }]
@@ -284,12 +257,12 @@ class TestRestoreToleratesWhatItCannotTake:
 
         await h._recover_pending_merges()
 
-        assert _held(scheduler) == {}
-        assert _event_data(store, 'recovered_merge_hold_incomplete', _TID) == [{
+        assert held_by_task(scheduler) == {}
+        assert event_data(store, 'recovered_merge_hold_incomplete', _TID) == [{
             'request_id': request_id,
             'cause': 'raised',
             'restored': [],
-            'unheld': list(_keys(h, _FILES)),
+            'unheld': list(lock_keys(h, _FILES, _TID)),
             'blockers': [],
             'error': "RuntimeError('lock table down')",
         }]
@@ -297,7 +270,7 @@ class TestRestoreToleratesWhatItCannotTake:
 
 def _recording_hold(scheduler: Scheduler, seen: list) -> AsyncMock:
     """An AsyncMock that records the task's hold at the moment it is awaited."""
-    return AsyncMock(side_effect=lambda *_a, **_k: seen.append(_held(scheduler).get(_TID)))
+    return AsyncMock(side_effect=lambda *_a, **_k: seen.append(held_by_task(scheduler).get(_TID)))
 
 
 @pytest.mark.asyncio
@@ -317,15 +290,15 @@ class TestRestoredHoldEndsWithItsRequest:
         scheduler.mark_done = _recording_hold(scheduler, held_at_done)
         request = _request()
         await recover_requests(h, request)
-        keys = _keys(h, _FILES)
+        keys = lock_keys(h, _FILES, _TID)
 
         request.result.set_result(SimpleNamespace(status='done', merge_sha=main_sha, reason=''))
         await drain_background_tasks(h)
 
         scheduler.mark_done.assert_awaited_once_with(_TID, kind='merged', sha=main_sha)
         assert held_at_done == [keys]
-        assert _TID not in _held(scheduler)
-        [released] = _event_data(store, 'lock_released', _TID)
+        assert _TID not in held_by_task(scheduler)
+        [released] = event_data(store, 'lock_released', _TID)
         assert tuple(sorted(released['modules'])) == keys
 
     async def test_a_failed_request_releases_its_files_after_blocking_the_task(
@@ -343,8 +316,8 @@ class TestRestoredHoldEndsWithItsRequest:
         await drain_background_tasks(h)
 
         scheduler.clear_claim_then_set_status.assert_awaited_once_with(_TID, 'blocked')
-        assert held_at_block == [_keys(h, _FILES)]
-        assert _TID not in _held(scheduler)
+        assert held_at_block == [lock_keys(h, _FILES, _TID)]
+        assert _TID not in held_by_task(scheduler)
         [esc] = h._escalation_queue.get_by_task(_TID, status='pending', level=1)
         assert esc.category == 'merge_error'
 
@@ -367,8 +340,8 @@ class TestRestoredHoldEndsWithItsRequest:
         assert h._escalation_queue is not None
         [esc] = h._escalation_queue.get_by_task(_TID, status='pending', level=1)
         assert worker.is_halt_owner(esc.id)
-        assert held_at_block == [_keys(h, _FILES)]
-        assert _TID not in _held(scheduler)
+        assert held_at_block == [lock_keys(h, _FILES, _TID)]
+        assert _TID not in held_by_task(scheduler)
 
     @pytest.mark.parametrize(('outcome', 'store_fails'), [
         pytest.param(_SUPERSEDED, False, id='transient'),
@@ -388,9 +361,9 @@ class TestRestoredHoldEndsWithItsRequest:
         request.result.set_result(outcome)
         await drain_background_tasks(h)
 
-        assert _TID not in _held(scheduler)
-        [released] = _event_data(store, 'lock_released', _TID)
-        assert tuple(sorted(released['modules'])) == _keys(h, _FILES)
+        assert _TID not in held_by_task(scheduler)
+        [released] = event_data(store, 'lock_released', _TID)
+        assert tuple(sorted(released['modules'])) == lock_keys(h, _FILES, _TID)
         block_write.assert_not_awaited()
 
     async def test_an_operator_cancel_releases_the_files(self, schedulers: Schedulers, tmp_path: Path) -> None:
@@ -402,7 +375,7 @@ class TestRestoredHoldEndsWithItsRequest:
         request.result.cancel()
         await drain_background_tasks(h)
 
-        assert _TID not in _held(scheduler)
+        assert _TID not in held_by_task(scheduler)
         block_write.assert_not_awaited()
 
     async def test_a_worker_shutdown_outcome_while_the_harness_drains_keeps_the_hold(
@@ -417,8 +390,8 @@ class TestRestoredHoldEndsWithItsRequest:
         request.result.set_result(MERGE_WORKER_SHUTDOWN_OUTCOME)
         await drain_background_tasks(h)
 
-        assert _held(scheduler)[_TID] == _keys(h, _FILES)
-        assert _event_data(store, 'lock_released', _TID) == []
+        assert held_by_task(scheduler)[_TID] == lock_keys(h, _FILES, _TID)
+        assert event_data(store, 'lock_released', _TID) == []
 
     async def test_a_worker_shutdown_outcome_mid_run_releases_the_hold(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -431,7 +404,7 @@ class TestRestoredHoldEndsWithItsRequest:
         request.result.set_result(MERGE_WORKER_SHUTDOWN_OUTCOME)
         await drain_background_tasks(h)
 
-        assert _TID not in _held(scheduler)
+        assert _TID not in held_by_task(scheduler)
         assert not scheduler.is_actively_held(_TID)
         block_write.assert_not_awaited()
 
@@ -452,7 +425,7 @@ class TestRestoredHoldEndsWithItsRequest:
         request.result.set_exception(RuntimeError('verify host lost'))
         await drain_background_tasks(h)
         block_write.assert_not_awaited()
-        assert _TID in _held(scheduler)
+        assert _TID in held_by_task(scheduler)
 
     async def test_a_dispatch_supersedes_the_restored_hold_for_good(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -522,7 +495,7 @@ class TestARejoinStampOwnsTheHold:
 
         holds.hand_to_stamp(_TID, request.request_id, stamp)
 
-        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
+        assert held_by_task(scene.scheduler)[_TID] == lock_keys(scene.harness, _FILES, _TID)
         assert not holds.holds(_TID, request.request_id)
         assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
         assert holds.stamp_owned(_TID) == stamp
@@ -530,8 +503,8 @@ class TestARejoinStampOwnsTheHold:
         assert restored is not None
         assert restored.waiting_since == datetime.fromisoformat(stamp.stamped_at)
         holds.release(_TID, request.request_id)
-        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
-        assert _event_data(scene.store, 'lock_released', _TID) == []
+        assert held_by_task(scene.scheduler)[_TID] == lock_keys(scene.harness, _FILES, _TID)
+        assert event_data(scene.store, 'lock_released', _TID) == []
 
     @pytest.mark.parametrize('status', ['pending', 'in-progress'])
     async def test_a_stamp_restores_its_files_at_startup(self, schedulers: Schedulers, tmp_path: Path, status: str) -> None:
@@ -541,8 +514,8 @@ class TestARejoinStampOwnsTheHold:
 
         await holds.restore_from_stamps([(_TID, stamp)])
 
-        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
-        [acquired] = _event_data(scene.store, 'lock_acquired', _TID)
+        assert held_by_task(scene.scheduler)[_TID] == lock_keys(scene.harness, _FILES, _TID)
+        [acquired] = event_data(scene.store, 'lock_acquired', _TID)
         assert acquired['reason'] == LockRestoreReason.REJOIN_STAMP == 'rejoin_stamp'
         assert holds.stamp_owned(_TID) == stamp
         assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
@@ -555,7 +528,7 @@ class TestARejoinStampOwnsTheHold:
 
         await holds.restore_from_stamps([(_TID, _stamp())])
 
-        assert len(_event_data(scene.store, 'lock_acquired', _TID)) == 1
+        assert len(event_data(scene.store, 'lock_acquired', _TID)) == 1
         assert holds.holds(_TID, request.request_id)
         assert holds.stamp_owned(_TID) is None
 
@@ -568,19 +541,19 @@ class TestARejoinStampOwnsTheHold:
 
         await holds.restore_from_stamps([(_TID, _stamp())])
 
-        assert _TID not in _held(scene.scheduler)
+        assert _TID not in held_by_task(scene.scheduler)
         assert holds.stamp_owned(_TID) is None
 
     async def test_a_contested_key_is_named(self, schedulers: Schedulers, tmp_path: Path) -> None:
         scene = _scene(schedulers, tmp_path)
-        [taken] = _keys(scene.harness, ['a.py'], '41')
+        [taken] = lock_keys(scene.harness, ['a.py'], '41')
         assert scene.scheduler.lock_table.try_acquire('41', [taken])
         holds = _holds(scene)
         stamp = _stamp()
 
         await holds.restore_from_stamps([(_TID, stamp)])
 
-        [incomplete] = _event_data(scene.store, 'recovered_merge_hold_incomplete', _TID)
+        [incomplete] = event_data(scene.store, 'recovered_merge_hold_incomplete', _TID)
         assert incomplete['cause'] == 'contested'
         assert incomplete['request_id'] == stamp.request_id
         assert incomplete['unheld'] == [taken]
@@ -593,7 +566,7 @@ class TestARejoinStampOwnsTheHold:
 
         await holds.restore_from_stamps(RuntimeError('metadata lookup down'))
 
-        assert _held(scene.scheduler) == {}
+        assert held_by_task(scene.scheduler) == {}
         [incomplete] = scene.store.fetch_events_by_type('recovered_merge_hold_incomplete')
         assert incomplete['data']['cause'] == HoldShortfall.STAMPS_UNREAD == 'stamps_unread'
         assert incomplete['data']['error'] == "RuntimeError('metadata lookup down')"
@@ -630,7 +603,7 @@ class TestAStampOwnedHoldIsBounded:
 
         assert holds.overdue_rejoins(_STAMPED_AT + timedelta(hours=7), 6 * 3600) == []
         assert holds.stamp_owned(_TID) is None
-        assert _TID in _held(scene.scheduler)
+        assert _TID in held_by_task(scene.scheduler)
 
     @pytest.mark.parametrize('status', ['done', 'cancelled'])
     async def test_a_landed_or_cancelled_task_releases_the_hold(
@@ -640,8 +613,8 @@ class TestAStampOwnedHoldIsBounded:
 
         holds.release_void({_TID: status})
 
-        assert _TID not in _held(scene.scheduler)
-        assert len(_event_data(scene.store, 'lock_released', _TID)) == 1
+        assert _TID not in held_by_task(scene.scheduler)
+        assert len(event_data(scene.store, 'lock_released', _TID)) == 1
         assert holds.stamp_owned(_TID) is None
 
     @pytest.mark.parametrize('status', ['pending', 'blocked', 'deferred'])
@@ -652,7 +625,7 @@ class TestAStampOwnedHoldIsBounded:
 
         holds.release_void({_TID: status})
 
-        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
+        assert held_by_task(scene.scheduler)[_TID] == lock_keys(scene.harness, _FILES, _TID)
         assert holds.stamp_owned(_TID) == stamp
 
 
@@ -741,7 +714,7 @@ class TestAStampOwnerOutlivesARefusedClaim:
         claim.session.failing = set()
         claim.session.set_status(_TID, 'cancelled')
         await claim.wait.run_pass()
-        assert _TID not in _held(claim.scene.scheduler)
+        assert _TID not in held_by_task(claim.scene.scheduler)
 
     async def test_hand_to_stamp_during_a_refused_claim_moves_the_owner(self, schedulers: Schedulers, tmp_path: Path) -> None:
         claim = _claim_scene(schedulers, tmp_path, status='in-progress', switch=False)
@@ -764,7 +737,7 @@ class TestAStampOwnerOutlivesARefusedClaim:
         claim.session.failing = set()
         claim.session.set_status(_TID, 'cancelled')
         await claim.wait.run_pass()
-        assert _TID not in _held(claim.scene.scheduler)
+        assert _TID not in held_by_task(claim.scene.scheduler)
 
     async def test_a_confirmed_start_ends_the_owner_and_releases_nothing(self, schedulers: Schedulers, tmp_path: Path) -> None:
         claim, _stamp_ = await _stamp_owned_claim_scene(schedulers, tmp_path)
@@ -775,8 +748,8 @@ class TestAStampOwnerOutlivesARefusedClaim:
         await claim.wait.run_pass()
 
         assert _TID not in claim.holds.stamp_owned_ids()
-        assert _held(claim.scene.scheduler)[_TID] == _keys(claim.scene.harness, _FILES)
-        assert _event_data(claim.scene.store, 'lock_released', _TID) == []
+        assert held_by_task(claim.scene.scheduler)[_TID] == lock_keys(claim.scene.harness, _FILES, _TID)
+        assert event_data(claim.scene.store, 'lock_released', _TID) == []
 
     async def test_a_void_read_during_an_unconfirmed_claim_is_retried_after_the_refusal(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -787,16 +760,16 @@ class TestAStampOwnerOutlivesARefusedClaim:
         async def cancel_then_pass() -> None:
             claim.session.set_status(_TID, 'cancelled')
             await claim.wait.run_pass()
-            seen.append((claim.holds.stamp_owned_ids(), _held(claim.scene.scheduler)[_TID]))
+            seen.append((claim.holds.stamp_owned_ids(), held_by_task(claim.scene.scheduler)[_TID]))
 
         _during_the_claims_confirmation(claim, cancel_then_pass)
 
         await _refused_claim(claim)
 
-        assert seen == [([_TID], _keys(claim.scene.harness, _FILES))]
+        assert seen == [([_TID], lock_keys(claim.scene.harness, _FILES, _TID))]
         assert claim.holds.stamp_owned(_TID) == stamp
         await claim.wait.run_pass()
-        assert _TID not in _held(claim.scene.scheduler)
+        assert _TID not in held_by_task(claim.scene.scheduler)
         assert claim.holds.stamp_owned_ids() == []
 
 
@@ -836,12 +809,12 @@ class TestARequestSettledUnderAClaimEndsItsHold:
         await h._run_rejoin_wait_pass()
 
         assert claim.session.row(_TID)['status'] == 'blocked'
-        assert _TID not in _held(scheduler)
+        assert _TID not in held_by_task(scheduler)
         assert _TID not in scheduler.held_task_ids()
         assert not scheduler.is_actively_held(_TID)
         assert scheduler.restored_hold(_TID) is None
-        [released] = _event_data(store, 'lock_released', _TID)
-        assert tuple(sorted(released['modules'])) == _keys(h, _FILES)
+        [released] = event_data(store, 'lock_released', _TID)
+        assert tuple(sorted(released['modules'])) == lock_keys(h, _FILES, _TID)
 
     @pytest.mark.defect(_SETTLED_UNDER_CLAIM_DEFECT)
     async def test_a_request_ended_during_a_refused_claim_is_released_by_the_next_pass(
@@ -859,10 +832,10 @@ class TestARequestSettledUnderAClaimEndsItsHold:
         claim.session.failing = set()
         await claim.wait.run_pass()
 
-        assert _TID not in _held(claim.scene.scheduler)
+        assert _TID not in held_by_task(claim.scene.scheduler)
         assert not claim.holds.holds(_TID, request.request_id)
         assert claim.holds.stamp_owned(_TID) is None
-        assert len(_event_data(claim.scene.store, 'lock_released', _TID)) == 1
+        assert len(event_data(claim.scene.store, 'lock_released', _TID)) == 1
 
     @pytest.mark.defect(_SETTLED_UNDER_CLAIM_DEFECT)
     async def test_a_pass_whose_status_read_fails_still_releases_the_settled_hold(
@@ -890,8 +863,8 @@ class TestARequestSettledUnderAClaimEndsItsHold:
 
         assert claim.session.count('get_statuses') == reads + 1
         assert claim.holds.stamp_owned(other_tid) == other
-        assert _TID not in _held(claim.scene.scheduler)
-        assert len(_event_data(claim.scene.store, 'lock_released', _TID)) == 1
+        assert _TID not in held_by_task(claim.scene.scheduler)
+        assert len(event_data(claim.scene.store, 'lock_released', _TID)) == 1
 
     async def test_a_request_ended_during_a_confirmed_claim_leaves_the_workflow_its_locks(
         self, schedulers: Schedulers, tmp_path: Path,
@@ -908,8 +881,8 @@ class TestARequestSettledUnderAClaimEndsItsHold:
 
         await claim.wait.run_pass()
 
-        assert _held(claim.scene.scheduler)[_TID] == _keys(claim.scene.harness, _FILES)
-        assert _event_data(claim.scene.store, 'lock_released', _TID) == []
+        assert held_by_task(claim.scene.scheduler)[_TID] == lock_keys(claim.scene.harness, _FILES, _TID)
+        assert event_data(claim.scene.store, 'lock_released', _TID) == []
         assert not claim.holds.holds(_TID, request.request_id)
 
 
@@ -929,7 +902,7 @@ class TestOneStatusRuleForAStampOwnedHold:
 
         holds.release_void({_TID: status})
 
-        assert (_TID in _held(scene.scheduler)) is kept
+        assert (_TID in held_by_task(scene.scheduler)) is kept
         assert (holds.stamp_owned(_TID) is not None) is kept
 
     async def test_across_a_restart(self, schedulers: Schedulers, tmp_path: Path, status: str, kept: bool) -> None:
@@ -938,7 +911,7 @@ class TestOneStatusRuleForAStampOwnedHold:
 
         await holds.restore_from_stamps([(_TID, _stamp())])
 
-        assert (_TID in _held(scene.scheduler)) is kept
+        assert (_TID in held_by_task(scene.scheduler)) is kept
         assert (holds.stamp_owned(_TID) is not None) is kept
 
 
@@ -968,7 +941,7 @@ class TestRow35TwoRecoveredHoldersOfOneKey:
     ) -> None:
         scene = await self._recover_two(schedulers, tmp_path, switch=True)
         scheduler = scene.scheduler
-        [key] = _keys(scene.harness, _ROW35_FILES)
+        [key] = lock_keys(scene.harness, _ROW35_FILES, _TID)
 
         for tid in ('40', '41'):
             assert key in scheduler.lock_table.held_modules(tid)
@@ -977,7 +950,7 @@ class TestRow35TwoRecoveredHoldersOfOneKey:
             assert scheduler.attempts.state(attempt) is AttemptState.SEALED
         assert scene.store.fetch_events_by_type('recovered_merge_hold_incomplete') == []
 
-        keys = list(_keys(scene.harness, _ROW35_FILES, 'P'))
+        keys = list(lock_keys(scene.harness, _ROW35_FILES, 'P'))
         assert not scheduler.lock_table.admits('P', keys)
         assert scheduler.lock_table.blockers('P', keys) == [
             Blocker(key, '40', BlockerKind.SEALED),
@@ -989,7 +962,7 @@ class TestRow35TwoRecoveredHoldersOfOneKey:
     ) -> None:
         scene = await self._recover_two(schedulers, tmp_path, switch=False)
         scheduler = scene.scheduler
-        [key] = _keys(scene.harness, _ROW35_FILES)
+        [key] = lock_keys(scene.harness, _ROW35_FILES, _TID)
 
         holders = [tid for tid in ('40', '41') if key in scheduler.lock_table.held_modules(tid)]
         [first] = holders
@@ -1079,7 +1052,7 @@ class TestAStampOwnedHoldIsAWorkingAttempt:
     ) -> None:
         scene = _scene(schedulers, tmp_path, status='pending', switch=switch)
         await _holds(scene).restore_from_stamps([(_TID, _stamp(files=list(_ROW35_FILES)))])
-        [key] = _keys(scene.harness, _ROW35_FILES)
+        [key] = lock_keys(scene.harness, _ROW35_FILES, _TID)
 
-        keys = list(_keys(scene.harness, _ROW35_FILES, 'P'))
+        keys = list(lock_keys(scene.harness, _ROW35_FILES, 'P'))
         assert scene.scheduler.lock_table.blockers('P', keys) == [Blocker(key, _TID, BlockerKind.HELD)]
