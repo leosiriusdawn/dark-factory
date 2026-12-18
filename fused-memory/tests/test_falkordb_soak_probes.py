@@ -8,6 +8,7 @@ shape, built from production's expected index set by the shared
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,6 +23,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 
 from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
+from fused_memory.maintenance import cross_graph_move
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_probes.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_probes')
@@ -184,6 +186,7 @@ CONNECTING_COMMANDS: dict[str, list[str]] = {
     'in-list fresh': ['in-list', '--fresh'],
     'in-list migrated': ['in-list', '--graph', GRAPH],
     'search-results': ['search-results', '--graph', GRAPH, '--sample', '{sample}'],
+    'relationship-reads': ['relationship-reads', '--graph', GRAPH, '--sample', '{sample}'],
 }
 
 
@@ -597,5 +600,173 @@ class TestOverlap:
         candidate = _search_file(tmp_path, 'k', [['a']])
 
         rc, out = self._overlap(tmp_path, control, candidate)
+
+        assert rc != 0 and out is None
+
+
+VECTORF32, VALUE_NULL = 12, 1
+
+
+class CypherCapture:
+    """A GraphHandle that records the Cypher production's two reads issue, answering each with an empty shape."""
+
+    name = GRAPH
+
+    def __init__(self) -> None:
+        self.compact: list[str] = []
+        self.ro: list[tuple[str, dict]] = []
+
+    async def ro_query_compact(self, cypher: str, *, op: str) -> list:
+        self.compact.append(cypher)
+        return [[], [[[VALUE_NULL, None]]], []]
+
+    async def ro_query(self, cypher: str, params: dict | None = None, *, op: str) -> FakeResult:
+        self.ro.append((cypher, dict(params or {})))
+        return FakeResult([])
+
+
+async def _production_cypher(edge_uuid: str) -> tuple[str, tuple[str, dict]]:
+    capture = CypherCapture()
+    await cross_graph_move._read_edge_fact_embedding(capture, edge_uuid, op='test')
+    await cross_graph_move._relates_to_edge_already_in_target(capture, edge_uuid, op='test')
+    return capture.compact[0], capture.ro[0]
+
+
+class RawGraph:
+    """A raw falkordb graph: compact reads through execute_command, the presence probe through ro_query.
+
+    ``embeddings`` maps an edge uuid to its vector tokens, None for a stored null, or an exception;
+    a uuid absent from it answers zero rows. ``present`` lists the uuids the presence probe finds.
+    """
+
+    def __init__(self, embeddings: Mapping[str, list[bytes] | None | Exception], present: set[str]) -> None:
+        self.embeddings = dict(embeddings)
+        self.present = present
+        self.commands: list[tuple] = []
+        self.ro: list[tuple[str, dict]] = []
+        self.writes: list[str] = []
+
+    async def execute_command(self, *args: Any) -> list:
+        self.commands.append(args)
+        uuid = next((u for u in self.embeddings if f"'{u}'" in args[2]), None)
+        if uuid is None:
+            return [[], [], []]
+        answer = self.embeddings[uuid]
+        if isinstance(answer, Exception):
+            raise answer
+        return [[], [[[VALUE_NULL, None] if answer is None else [VECTORF32, answer]]], []]
+
+    async def ro_query(self, cypher: str, params: dict | None = None, timeout: int | None = None) -> FakeResult:
+        self.ro.append((cypher, dict(params or {})))
+        uuid = (params or {}).get('uuid')
+        return FakeResult([[uuid]] if uuid in self.present else [])
+
+    async def query(self, cypher: str, params: dict | None = None, timeout: int | None = None) -> FakeResult:
+        self.writes.append(cypher)
+        raise AssertionError('relationship-reads issued a write')
+
+
+class RawClient:
+    def __init__(self, graph: RawGraph) -> None:
+        self.graph = graph
+        self.selected: list[str] = []
+        self.closed = False
+
+    def select_graph(self, name: str) -> RawGraph:
+        self.selected.append(name)
+        return self.graph
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+TOKENS = [b'0.1', b'0.25', b'-3.5']
+
+
+class TestRelationshipReads:
+    def _run(self, tmp_path: Path, raw: RawGraph) -> tuple[int, Any, RawClient]:
+        sample_file = tmp_path / 'sample.json'
+        sample_file.write_text(json.dumps(_sample().to_json()))
+        client, out = RawClient(raw), tmp_path / 'reads.json'
+        rc = _mod.main(['relationship-reads', '--host', '127.0.0.1', '--port', PRIVATE_PORT, '--graph', GRAPH,
+                        '--sample', str(sample_file), '--out', str(out)], connect=lambda endpoint: client)
+        return rc, json.loads(out.read_text()) if out.exists() else None, client
+
+    @pytest.mark.asyncio
+    async def test_the_issued_cypher_is_production_own(self, tmp_path: Path) -> None:
+        raw = RawGraph({'edge-0': TOKENS}, {'edge-0'})
+
+        self._run(tmp_path, raw)
+
+        compact, presence = await _production_cypher('edge-0')
+        assert ('GRAPH.RO_QUERY', GRAPH, compact, '--compact') == raw.commands[0]
+        assert presence == raw.ro[0]
+        assert len(raw.commands) == len(raw.ro) == 4
+
+    def test_each_uuid_records_presence_and_the_embedding_digest_not_its_text(self, tmp_path: Path) -> None:
+        raw = RawGraph({'edge-0': TOKENS, 'edge-1': None}, {'edge-0', 'edge-1'})
+
+        rc, record, client = self._run(tmp_path, raw)
+
+        assert rc == 0 and client.closed and client.selected == [GRAPH]
+        assert (record['graph'], record['seed']) == (GRAPH, 7)
+        reply = '[0.1, 0.25, -3.5]'
+        first, second = record['edges'][0], record['edges'][1]
+        assert first == {'uuid': 'edge-0', 'edge_present': True, 'embedding_present': True,
+                         'embedding_length': len(reply), 'embedding_width': 3,
+                         'embedding_sha256': hashlib.sha256(reply.encode()).hexdigest(), 'errors': []}
+        assert (second['edge_present'], second['embedding_present'], second['embedding_sha256']) == (True, False, None)
+        assert '0.25' not in json.dumps(record)
+        assert raw.writes == []
+
+    def test_a_read_error_is_recorded_on_its_uuid(self, tmp_path: Path) -> None:
+        raw = RawGraph({'edge-0': ResponseError('Query timed out')}, {'edge-0'})
+
+        _, record, _ = self._run(tmp_path, raw)
+
+        first, absent = record['edges'][0], record['edges'][2]
+        assert first['errors'] == [{'read': 'fact_embedding', 'type': 'ResponseError', 'message': 'Query timed out'}]
+        assert (first['edge_present'], first['embedding_present']) == (True, None)
+        assert [e['read'] for e in absent['errors']] == ['fact_embedding'] and absent['edge_present'] is False
+
+
+def _reads_file(tmp_path: Path, name: str, edges: list[dict], **overrides: Any) -> str:
+    base = {'edge_present': True, 'embedding_present': True, 'embedding_length': 10, 'embedding_width': 3,
+            'embedding_sha256': 'aa', 'errors': []}
+    record = {'graph': GRAPH, 'seed': 7,
+              'edges': [{'uuid': f'edge-{n}', **base, **edge} for n, edge in enumerate(edges)]}
+    record.update(overrides)
+    path = tmp_path / f'{name}.json'
+    path.write_text(json.dumps(record))
+    return str(path)
+
+
+class TestCompareReads:
+    def _compare(self, tmp_path: Path, control: str, candidate: str) -> tuple[int, Any]:
+        out = tmp_path / 'compare.json'
+        rc = _mod.main(['compare-reads', control, candidate, '--out', str(out)], connect=_reach)
+        return rc, json.loads(out.read_text()) if out.exists() else None
+
+    def test_differing_presence_digest_or_error_is_listed_and_equal_ones_counted(self, tmp_path: Path) -> None:
+        error = [{'read': 'presence', 'type': 'ResponseError', 'message': 'x'}]
+        control = _reads_file(tmp_path, 'c', [{}, {}, {}, {}, {}])
+        candidate = _reads_file(tmp_path, 'k', [{}, {'edge_present': False}, {'embedding_sha256': 'bb'},
+                                                {'errors': error}, {'embedding_length': 10}])
+
+        rc, out = self._compare(tmp_path, control, candidate)
+
+        assert rc == 0
+        assert [d['uuid'] for d in out['differing']] == ['edge-1', 'edge-2', 'edge-3']
+        assert out['differing'][0]['fields'] == ['edge_present']
+        assert out['equal'] == 2
+
+    @pytest.mark.parametrize('overrides', [{'graph': 'other_graph'}, {'seed': 8}])
+    def test_files_of_a_different_sample_are_refused(self, tmp_path: Path, overrides: dict) -> None:
+        rc, out = self._compare(tmp_path, _reads_file(tmp_path, 'c', [{}]), _reads_file(tmp_path, 'k', [{}], **overrides))
+
+        assert rc != 0 and out is None
+
+    def test_files_of_a_different_uuid_set_are_refused(self, tmp_path: Path) -> None:
+        rc, out = self._compare(tmp_path, _reads_file(tmp_path, 'c', [{}, {}]), _reads_file(tmp_path, 'k', [{}]))
 
         assert rc != 0 and out is None
