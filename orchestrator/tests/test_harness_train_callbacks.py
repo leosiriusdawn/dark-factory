@@ -507,18 +507,18 @@ class TestHarnessWiring:
             async def stop(self) -> None:
                 pass
 
-        # _start_merge_worker imports everything locally from orchestrator.merge_lane.worker,
-        # so we must patch on the merge_queue module (not harness).
+        # harness.py binds the worker class and the liveness guards at module level,
+        # so the patches target harness's own bindings.
         with (
             patch(
-                'orchestrator.merge_lane.worker.SpeculativeMergeWorker',
+                'orchestrator.harness.SpeculativeMergeWorker',
                 CapturingWorker,
             ),
             patch(
-                'orchestrator.merge_lane.liveness.enforce_merge_liveness_margin',
+                'orchestrator.harness.enforce_merge_liveness_margin',
             ),
             patch(
-                'orchestrator.merge_lane.liveness.enforce_persistent_worktree_serial_lane',
+                'orchestrator.harness.enforce_persistent_worktree_serial_lane',
             ),
             patch.object(
                 harness,

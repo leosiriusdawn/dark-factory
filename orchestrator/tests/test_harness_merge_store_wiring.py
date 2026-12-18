@@ -127,10 +127,10 @@ class TestStartMergeWorkerInjectsMergeStore:
         mock_worker = MagicMock()
         mock_worker.run = AsyncMock(return_value=None)
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker',
+        with patch('orchestrator.harness.SpeculativeMergeWorker',
                    return_value=mock_worker) as mock_cls, \
-             patch('orchestrator.merge_lane.liveness.enforce_merge_liveness_margin'), \
-             patch('orchestrator.merge_lane.liveness.enforce_persistent_worktree_serial_lane'), \
+             patch('orchestrator.harness.enforce_merge_liveness_margin'), \
+             patch('orchestrator.harness.enforce_persistent_worktree_serial_lane'), \
              patch('orchestrator.harness.StaleServiceRestartCoordinator'), \
              patch('orchestrator.harness.build_train_callback_factory',
                    return_value=MagicMock()):
