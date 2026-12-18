@@ -263,10 +263,11 @@ async def enqueue_merge_request(
 
 
 def read_pipeline_depth(
-    pipeline_depth: Callable[[], int] | None, *, request_id: str,
+    pipeline_depth: Callable[[], object] | None, *, request_id: str,
 ) -> int | None:
     """*pipeline_depth*'s count for a merge event about *request_id*; None when unknown.
 
+    The provider may return anything, because its value is checked here.
     None when there is no provider, when it raises, or when its value is not
     a non-negative int (a bool is not a count). A failed read is logged as a
     WARNING and never raised, for two reasons. Read after the put, a fault
