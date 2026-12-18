@@ -19,6 +19,7 @@ ALLOWED_SHARED_MODULES = (
     'shared.run_events',
     'shared.runs_read',
     'shared.task_metadata',
+    'shared.task_priorities',
     'shared.tasks_db_readonly',
 )
 FILER_TOOLS_ONLY_MODULES = ('shared.mcp_session', 'httpx')
