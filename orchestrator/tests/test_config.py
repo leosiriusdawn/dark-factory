@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import warnings
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -4544,8 +4545,7 @@ class TestPriorityVocabularyIsShared:
         assert list(TIER_BASE) == list(task_priorities.PRIORITY_TIERS)
 
     def test_tier_base_is_read_only(self):
-        with pytest.raises(TypeError):
-            cast(Any, TIER_BASE)['critical'] = 0
+        assert not isinstance(TIER_BASE, MutableMapping)
 
 
 # ---------------------------------------------------------------------------

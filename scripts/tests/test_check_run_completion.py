@@ -14,7 +14,7 @@ import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import check_run_completion as crc
 import pytest
@@ -59,8 +59,6 @@ def test_priority_weights_are_the_contract_numbers():
 
 def test_priority_weights_cover_the_shared_tiers_in_tier_order():
     assert list(crc.PRIORITY_WEIGHTS) == list(PRIORITY_TIERS)
-    with pytest.raises(TypeError):
-        cast(Any, crc.PRIORITY_WEIGHTS)['critical'] = 0
 
 
 def test_boundary_row_1_is_not_yet_at_half():

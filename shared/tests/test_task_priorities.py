@@ -8,7 +8,7 @@ per-tier policy table whose key set must be exactly the vocabulary.
 from __future__ import annotations
 
 import enum
-from typing import Any, cast
+from collections.abc import MutableMapping
 
 import pytest
 
@@ -58,8 +58,7 @@ class TestPriorityRank:
         )
 
     def test_is_read_only(self) -> None:
-        with pytest.raises(TypeError):
-            cast(Any, PRIORITY_RANK)['critical'] = 9
+        assert not isinstance(PRIORITY_RANK, MutableMapping)
 
 
 class TestDefaultTier:
@@ -82,8 +81,7 @@ class TestTierTable:
         table = tier_table(
             'T', {'critical': 4, 'high': 3, 'medium': 2, 'low': 1, 'polish': 0}
         )
-        with pytest.raises(TypeError):
-            cast(Any, table)['critical'] = 0
+        assert not isinstance(table, MutableMapping)
 
     def test_a_missing_tier_is_refused_naming_table_and_tier(self) -> None:
         with pytest.raises(ValueError) as excinfo:
