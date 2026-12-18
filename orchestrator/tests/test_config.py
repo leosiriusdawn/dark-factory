@@ -6,21 +6,25 @@ import os
 import subprocess
 import sys
 import warnings
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import shared.task_priorities as task_priorities
 import yaml
 from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
+from shared.task_priorities import PRIORITY_TIERS
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
     DEFAULT_TIER,
-    PRIORITY_TIERS,
+    PRIORITY_RANK,
     RELOADABLE_FIELDS,
+    TIER_BASE,
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
@@ -4522,6 +4526,25 @@ class TestMainTipSweepColdIntervalSecs:
     def test_not_in_reloadable_fields(self):
         """Restart-only, the same tier as the rest of the main_tip_sweep family."""
         assert 'main_tip_sweep_cold_interval_secs' not in RELOADABLE_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# task 6642: the priority tier vocabulary has one home, shared.task_priorities
+# ---------------------------------------------------------------------------
+
+
+class TestPriorityVocabularyIsShared:
+    """config's tier rank is shared.task_priorities' own object, and its
+    per-tier scoring table is keyed by exactly that vocabulary, in tier order."""
+
+    def test_config_priority_rank_is_the_shared_mapping(self):
+        assert PRIORITY_RANK is task_priorities.PRIORITY_RANK
+
+    def test_tier_base_covers_the_shared_tiers_in_tier_order(self):
+        assert list(TIER_BASE) == list(task_priorities.PRIORITY_TIERS)
+
+    def test_tier_base_is_read_only(self):
+        assert not isinstance(TIER_BASE, MutableMapping)
 
 
 # ---------------------------------------------------------------------------

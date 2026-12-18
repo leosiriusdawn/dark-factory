@@ -24,6 +24,7 @@ import pytest
 from _scheduler_shapes import scheduler_module, scheduler_pin, scheduler_row
 from _task_units import measured_unit, units_by_label
 from shared.scheduler_state import SchedulerStateSnapshot
+from shared.task_priorities import PRIORITY_TIERS
 
 from dashboard.data.scheduler import clear_scheduler_state
 
@@ -1391,6 +1392,21 @@ def test_override_endpoint_proxies_verbatim_on_success(client):
     mock_mcp.assert_called_once()
     _client, _url, tool_arg, _args = mock_mcp.call_args.args
     assert tool_arg == 'set_task_priority_override'
+
+
+@pytest.mark.parametrize('tier', PRIORITY_TIERS)
+def test_override_endpoint_accepts_every_shared_priority_tier(client, tier):
+    """Every tier of the shared vocabulary is a valid boost_tier and is proxied."""
+    from unittest.mock import AsyncMock, patch
+
+    with patch(_PATCH_TARGET, new=AsyncMock(return_value={'status': 'ok'})) as mock_mcp:
+        resp = client.post(
+            '/api/v2/dashboard/scheduler/override',
+            json={'task_id': 'T1', 'project_root': '/proj', 'boost_tier': tier},
+        )
+
+    assert resp.status_code == 200
+    mock_mcp.assert_called_once()
 
 
 def test_override_endpoint_returns_502_when_all_unreachable(client):

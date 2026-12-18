@@ -25,6 +25,7 @@ from shared.followup_items import (
     read_items,
 )
 from shared.task_complexity import SIMPLE_COMPLEXITY
+from shared.task_priorities import DEFAULT_TIER
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.curation_deferral import (
@@ -126,8 +127,6 @@ Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', '
 _MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
 
-DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
-
 # Every status but cancelled: what a dedupe lookup treats as existing work.
 NON_CANCELLED_STATUSES: Final[tuple[str, ...]] = tuple(
     sorted(status.value for status in TaskStatus if status is not TaskStatus.CANCELLED),
@@ -155,7 +154,7 @@ class CandidateTask:
     description: str = ''
     details: str = ''
     files_to_modify: list[str] = field(default_factory=list)
-    priority: str = DEFAULT_PRIORITY
+    priority: str = DEFAULT_TIER
     spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
     # metadata.execution_class ('code_tdd' | 'operational' | 'decision' | None) —
