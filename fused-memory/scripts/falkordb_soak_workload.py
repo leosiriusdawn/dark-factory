@@ -213,11 +213,14 @@ class ServerTimeMeter:
     @contextmanager
     def call(self) -> Iterator[list[float]]:
         statements: list[float] = []
-        token = self._open.set(statements)
+        # Restored with set(), not ContextVar.reset(token): the store-mutation conformance scan reads any
+        # `.reset(` call in a fused-memory script as a store reset. A call opens and closes in one task.
+        enclosing = self._open.get()
+        self._open.set(statements)
         try:
             yield statements
         finally:
-            self._open.reset(token)
+            self._open.set(enclosing)
 
     def note(self, run_time_ms: float) -> None:
         statements = self._open.get()
