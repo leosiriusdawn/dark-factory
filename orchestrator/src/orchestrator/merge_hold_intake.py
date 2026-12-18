@@ -12,7 +12,11 @@ journalled request records the keys it took and a restart restores them.
 The take goes through
 ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds.take_for_merge``:
 the free keys are held by a sealed hand-carry attempt, and a key another task
-holds or parks is named in the receipt, never waited for.
+holds or parks is named in the receipt, never waited for. The take then hands
+the request to the one
+``orchestrator/src/orchestrator/recovered_merge_owner.py::RecoveredMergeOwner``,
+which owns its outcome as it owns a request recovered at startup, and ends the
+hold once that outcome is routed.
 """
 
 from __future__ import annotations
@@ -92,10 +96,16 @@ class PreparedMergeHold:
     keys: tuple[str, ...]
     tasks: IntakeTasks
     holds: IntakeHolds
+    owner: RequestOwner
     schedule: ScheduleCoro
 
     def take(self, req: MergeRequest) -> MergeHold | None:
-        """Take the free keys for *req*; None when a workflow came to hold the task meanwhile."""
+        """Take the free keys for *req* and hand its outcome to the owner.
+
+        None when a workflow came to hold the task meanwhile: the workflow then
+        owns the task, and no hold is taken. Otherwise the owner adopts *req*
+        whether or not a key was free, once per enqueue.
+        """
         tid = self.task_id
         if not self.holds.no_workflow_holds(tid):
             logger.info(
@@ -104,6 +114,7 @@ class PreparedMergeHold:
             )
             return None
         acquisition = self.holds.take_for_merge(req, list(self.keys))
+        self.owner.adopt([req], schedule=self.schedule)
         self.schedule(self._flush(), label=f'merge-hold-snapshot-{tid}')
         return MergeHold(
             held=tuple(sorted(self.tasks.held_lock_keys(tid))),
@@ -167,4 +178,6 @@ class MergeHoldIntake:
         keys = self.holds.keys_for(tid, list(dict.fromkeys([*declared, *changed])))
         if not keys:
             return None
-        return PreparedMergeHold(tid, tuple(keys), self.tasks, self.holds, self.schedule)
+        return PreparedMergeHold(
+            tid, tuple(keys), self.tasks, self.holds, self.owner, self.schedule,
+        )

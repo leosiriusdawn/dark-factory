@@ -10061,6 +10061,22 @@ class Scheduler:
             or self.workflow_cancel_recent(tid)
         )
 
+    def is_workflow_held(self, tid: str) -> bool:
+        """True if a workflow holds *tid*: it is dispatched, was recently
+        cancelled, or holds module locks that are not a restored hold.
+
+        Narrower than :meth:`is_actively_held`: a restored hold no claim is on,
+        such as the hold of a merge no workflow awaits (task 10214), keeps its
+        task's files but is not a workflow. It answers who owns a task's
+        outcome, not whether the task is live; a reconcile sweep keeps asking
+        :meth:`is_actively_held`.
+        """
+        return (
+            tid in self._dispatched
+            or self.workflow_cancel_recent(tid)
+            or (self.lock_table.is_held(tid) and tid not in self._restored_holds)
+        )
+
     # --- Startup gate (task 2235, W10-α) ---
 
     @property

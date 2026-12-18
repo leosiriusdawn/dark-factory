@@ -1,8 +1,13 @@
-"""Owns the terminal outcome of a merge request recovered from the journal at startup.
+"""Owns the terminal outcome of a merge request no workflow awaits.
 
-No workflow awaits such a request: the process that submitted it is gone, so
-this owner turns its outcome into the task-row and escalation writes a waiting
-workflow would have made.
+Two kinds of request are adopted: one recovered from the journal at startup,
+whose submitting process is gone, and one submitted with a file hold for a
+task no workflow held, through the ``merge_request`` MCP tool or by the
+stranded verified-green reaper (task 10214,
+``orchestrator/src/orchestrator/merge_hold_intake.py``). No workflow awaits
+either, so this owner turns its outcome into the task-row and escalation
+writes a waiting workflow would have made, and ends the file hold. The
+request's ``route`` says which door it came in by, and the L1 text names it.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from orchestrator.merge_halt_escalation import (
 from orchestrator.merge_lane import (
     MergeBlockCategory,
     MergeOutcome,
+    MergeRoute,
     QueuedBranch,
     is_merge_worker_shutdown,
 )
@@ -108,6 +114,10 @@ class RecoveredRequest(Protocol):
     def task_files(self) -> list[str] | None: ...
     @property
     def snapshot_tip(self) -> str | None: ...
+    @property
+    def route(self) -> str | None:
+        """The door the request entered by (``merge_lane/types.py::MergeRoute``)."""
+        ...
 
 
 class RestoredHolds(Protocol):
@@ -194,7 +204,8 @@ class RecoveredMergeOwner:
       bound, or when the stamp does not reach the store, it is a durable failure.
     - Durable or unclassified failure: blocks the task and files one L1 under its block category.
     - Restored hold: the file hold *holds* restored for the task at start-up
-      (task 10093) ends after the outcome is routed, and on a cancelled future.
+      (task 10093), or taken for it when the request was submitted (task
+      10214), ends after the outcome is routed, and on a cancelled future.
       A rejoin hands it to the stamp instead, which owns it until the task is
       dispatched. The worker's shutdown outcome while *stopping* says the process is
       stopping leaves it held, for the next start to restore; mid-run, that
@@ -218,8 +229,8 @@ class RecoveredMergeOwner:
     def adopt(self, requests: Iterable[RecoveredRequest], *, schedule: ScheduleCoro) -> None:
         for request in requests:
             logger.info(
-                'Recovered merge request %s owns task %s until it finalizes',
-                request.request_id, request.task_id,
+                '%s %s owns task %s until it finalizes (route %s)',
+                _request_noun(request), request.request_id, request.task_id, request.route,
             )
             entry = self.in_flight.primary_entry(request.branch.bare_id, request.result)
             request.result.add_done_callback(functools.partial(
@@ -517,7 +528,7 @@ class RecoveredMergeOwner:
             severity='blocking',
             category=category,
             summary=(
-                f'Recovered merge request {request.request_id} for task {tid} '
+                f'{_request_noun(request)} {request.request_id} for task {tid} '
                 f'finished {outcome.status}: {outcome.reason}'
             )[:200],
             detail='\n'.join(detail_lines),
@@ -546,8 +557,31 @@ class RecoveredMergeOwner:
         )
 
 
+_ROUTE_LINES: Mapping[str, str] = MappingProxyType({
+    MergeRoute.RESTART_RECOVERY: 'was recovered from the merge journal at startup',
+    MergeRoute.MCP: 'entered the merge queue through merge_request (mcp)',
+    MergeRoute.STRANDED_REAPER: (
+        'was submitted by the stranded verified-green reaper (stranded-reaper)'
+    ),
+    MergeRoute.ARCHITECT_DESYNC: (
+        "was submitted at the architect's ready-to-merge desync exit (architect-desync)"
+    ),
+})
+
+
+def _is_restart_recovery(request: RecoveredRequest) -> bool:
+    return request.route in (None, MergeRoute.RESTART_RECOVERY)
+
+
+def _request_noun(request: RecoveredRequest) -> str:
+    return 'Recovered merge request' if _is_restart_recovery(request) else 'Merge request'
+
+
 def _recovered_line(request: RecoveredRequest) -> str:
+    """One sentence naming the door *request* entered by, and so why no workflow awaited it."""
+    route = MergeRoute.RESTART_RECOVERY if request.route is None else request.route
+    how = _ROUTE_LINES.get(route, f'entered the merge queue by route {route}')
     return (
-        f'Merge request {request.request_id} for task {request.task_id} was recovered '
-        'from the merge journal at startup, so no workflow awaited it.'
+        f'Merge request {request.request_id} for task {request.task_id} {how}, '
+        'so no workflow awaited it.'
     )

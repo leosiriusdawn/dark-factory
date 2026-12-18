@@ -88,11 +88,17 @@ async def _tool(scene: RejoinScene, name: str) -> FunctionTool:
 
 
 async def _submit(scene: RejoinScene, tid: str, worktree: Path) -> dict[str, Any]:
-    """Submit *tid*'s branch through the ``merge_request`` MCP tool; its response."""
+    """Submit *tid*'s branch through the ``merge_request`` MCP tool; its response.
+
+    Then await the background work the submission scheduled, such as the
+    snapshot flush after a take, so none of it outlives the test.
+    """
     tool = await _tool(scene, 'merge_request')
-    return await tool.fn(
+    response = await tool.fn(
         task_id=tid, branch=tid, worktree=str(worktree), lane='normal', wait_secs=0,
     )
+    await drain_background_tasks(scene.harness)
+    return response
 
 
 def _request_future(scene: RejoinScene, tid: str) -> asyncio.Future:
