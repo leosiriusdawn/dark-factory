@@ -28,7 +28,11 @@ from typing import TYPE_CHECKING
 from shared.config_models import UsageCapConfig
 from shared.usage_gate import scope_for
 
-from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, codex_pi_candidates
+from orchestrator.evals.configs import (
+    CANDIDATE_ENDPOINT_PRICES,
+    antigravity_plan_models,
+    codex_pi_candidates,
+)
 from orchestrator.evals.credits import CREDIT_TARIFFS, CreditPlan
 from orchestrator.evals.metrics import (
     CANDIDATE_WORKFLOW_ROLES,
@@ -78,6 +82,7 @@ class PurchaseKind(StrEnum):
     CREDIT_PLAN = 'credit_plan'
     PAY_AS_YOU_GO = 'pay_as_you_go'
     CHATGPT_LOGIN = 'chatgpt_login'
+    ANTIGRAVITY_PLAN = 'antigravity_plan'
 
 
 @dataclass(frozen=True)
@@ -99,16 +104,18 @@ class PurchaseRules:
     allowed_models: frozenset[str]
     usage_cap: UsageCapConfig
     chatgpt_login_models: frozenset[str]
+    antigravity_models: frozenset[str] = frozenset()
 
     @classmethod
     def from_config(cls, config: OrchestratorConfig) -> PurchaseRules:
-        """Claude-backend models from routing.allowed_models, scoped ones from usage_cap, codex ones from the codex bundles."""
+        """Claude-backend models from routing.allowed_models, scoped ones from usage_cap, codex and agy ones from their bundles."""
         return cls(
             allowed_models=frozenset(config.routing.allowed_models),
             usage_cap=config.usage_cap,
             chatgpt_login_models=frozenset(
                 candidate.model for candidate in codex_pi_candidates() if candidate.backend == 'codex'
             ),
+            antigravity_models=antigravity_plan_models(),
         )
 
 
@@ -122,6 +129,8 @@ def purchase_of(model: str, rules: PurchaseRules) -> Purchase | None:
         return Purchase(PurchaseKind.PAY_AS_YOU_GO, None)
     if model in rules.chatgpt_login_models:
         return Purchase(PurchaseKind.CHATGPT_LOGIN, None)
+    if model in rules.antigravity_models:
+        return Purchase(PurchaseKind.ANTIGRAVITY_PLAN, None)
     if scope_for(model, rules.usage_cap) is not None:
         return Purchase(PurchaseKind.CLAUDE_SCOPED, None)
     if model in rules.allowed_models:
@@ -310,10 +319,20 @@ def _rate_per_list_usd(kind: PurchaseKind, sheet: PriceSheet) -> float | Unprice
         return sheet.seat.scoped_usd_per_list_usd
     if kind is PurchaseKind.PAY_AS_YOU_GO:
         return 1.0
-    rate = sheet.chatgpt_login.usd_per_list_usd
-    if rate is None:
-        return Unpriced('the ChatGPT login has no measured weekly capacity in the price sheet')
-    return rate
+    if kind is PurchaseKind.CHATGPT_LOGIN:
+        rate = sheet.chatgpt_login.usd_per_list_usd
+        if rate is None:
+            return Unpriced('the ChatGPT login has no measured weekly capacity in the price sheet')
+        return rate
+    if kind is PurchaseKind.ANTIGRAVITY_PLAN:
+        plan = sheet.antigravity_plan
+        if plan is None:
+            return Unpriced('the price sheet has no antigravity_plan section')
+        rate = plan.usd_per_list_usd
+        if rate is None:
+            return Unpriced('the Antigravity plan has no measured weekly capacity in the price sheet')
+        return rate
+    raise ValueError(f'{kind} is not priced per list dollar')
 
 
 def _credit_dollars(

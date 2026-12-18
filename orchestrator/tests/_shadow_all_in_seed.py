@@ -41,12 +41,12 @@ from shared.config_models import UsageCapConfig
 from orchestrator.evals import configs
 from orchestrator.evals.credits import CreditPlan
 from orchestrator.evals.price_sheet import (
-    ChatGptLogin,
     ClaudeSeat,
     CreditPlanPrice,
     LevelTwoShare,
     Period,
     PriceSheet,
+    WeeklyCapacityPlan,
 )
 from orchestrator.evals.shadow_all_in import ALL_IN_TABLE_HEADER
 from orchestrator.evals.shadow_cell_pricing import PurchaseRules
@@ -86,7 +86,7 @@ SHEET = PriceSheet(
             price_usd=10.0, price_period=Period.WEEK, credits=1000.0, credits_period=Period.WEEK,
         ),
     },
-    chatgpt_login=ChatGptLogin(price_usd=10.0, period=Period.WEEK, weekly_capacity_list_usd=None),
+    chatgpt_login=WeeklyCapacityPlan(price_usd=10.0, period=Period.WEEK, weekly_capacity_list_usd=None),
     verify_usd_per_hour=VERIFY_USD_PER_HOUR,
     escalation_charge_usd=ESCALATION_CHARGE,
     level_two_share=LevelTwoShare(
