@@ -25,7 +25,8 @@ from _operator_home_fixture import (
 )
 from _plan_tools_mcp_fixture import plan_tools_mcp
 from _zcode_fixture import BASE_URL, measured_output
-from shared.cli_invoke import SubprocessResult, run_cli_subprocess
+from shared.claude_runner import run_cli_subprocess
+from shared.cli_result import SubprocessResult
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents import sandbox_dispatch

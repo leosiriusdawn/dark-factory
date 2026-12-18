@@ -33,7 +33,8 @@ from _markup_helpers import closer
 from _markup_records import residue_record
 from _markup_sink_rig import LossRecorder
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.agents.write_set import compute_write_set, sandbox_tool_env
@@ -165,7 +166,7 @@ def _codex_cap_agent_result():
     the payload is a live probe of whether ``backend=`` actually reached
     ``classify_invocation``.
     """
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=False,
@@ -179,7 +180,7 @@ def _codex_cap_agent_result():
 
 def _wedged_agent_result():
     """A zero-output CLI wedge: full timeout, zero transcript turns, zero cost."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=False,

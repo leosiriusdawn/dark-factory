@@ -25,7 +25,7 @@ from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
 from df_pytest_child_env import workspace_child_env
 from shared.backends import AGENT_CLI_BACKENDS
-from shared.cli_invoke import build_claude_argv
+from shared.claude_argv import build_claude_argv
 from shared.sandbox.landlock import build_landlock_command
 
 import orchestrator.workflow

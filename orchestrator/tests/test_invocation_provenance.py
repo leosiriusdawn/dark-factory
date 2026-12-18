@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.event_store import EventType
 from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data

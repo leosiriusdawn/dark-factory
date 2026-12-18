@@ -20,7 +20,8 @@ import pytest
 from _orch_helpers import build_usage_gate
 from _zcode_fixture import refused_stderr
 from shared.account_reserve import WorkKind, resolve_work_class
-from shared.cli_invoke import AgentResult, AllAccountsCappedException, SubprocessResult
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_models import AccountConfig
 from shared.invocation_outcome import (
     NON_CAP_CLI_ERROR_MARKERS,

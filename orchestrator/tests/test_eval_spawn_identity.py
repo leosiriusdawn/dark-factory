@@ -23,7 +23,8 @@ import pytest
 from _eval_probe_fixture import a_wins_assessment, eval_result, fixture_task
 from _eval_refusal import answered, refused_agent_result
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import AgentResult, apply_spawn_env
+from shared.claude_argv import apply_spawn_env
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 
 from orchestrator.config import OrchestratorConfig

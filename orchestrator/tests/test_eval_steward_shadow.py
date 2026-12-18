@@ -28,7 +28,8 @@ from _steward_shadow_doubles import (
     steward_l0,
 )
 from _verify_result_doubles import real_verify_result
-from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import CliSubtype
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
@@ -356,7 +357,7 @@ class TestResult:
 
     async def test_a_spent_budget_is_budget_killed(self, tmp_path: Path):
         agent = FakeStewardAgent(default=agent_result(
-            success=False, subtype=BUDGET_EXHAUSTED_SUBTYPE, cost_usd=5.0,
+            success=False, subtype=CliSubtype.ERROR_MAX_BUDGET_USD, cost_usd=5.0,
         ))
         rig = _Rig(tmp_path, agent=agent)
         outcome = await rig.run(rig.request(arm='fresh_per_l0'))

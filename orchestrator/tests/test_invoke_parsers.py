@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 from shared.invocation_outcome import CapHit, Failure, classify_invocation
 from shared.process_cost import ProcessCostBasis
 
