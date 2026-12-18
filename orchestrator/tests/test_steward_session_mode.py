@@ -17,7 +17,7 @@ from _steward_helpers import _make_escalation, _make_result
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
 
 from orchestrator.agents.briefing import BriefingAssembler

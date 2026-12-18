@@ -64,7 +64,8 @@ from _shadow_live_rig import (
     two_account_gate,
 )
 from _workflow_helpers import _derive_meta_root_like_production
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult, AllAccountsCappedException
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 
 from orchestrator import (

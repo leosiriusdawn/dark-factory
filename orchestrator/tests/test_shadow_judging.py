@@ -34,7 +34,7 @@ from _shadow_judge_seed import (
     write_judgement,
 )
 from _shadow_report_seed import BLOCKED_REVIEW_METRICS, PROJECT_ID, SETTLED_AT, make_project
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, SubprocessResult
 
 from orchestrator.agents.code_quality import guidance
 from orchestrator.evals import configs

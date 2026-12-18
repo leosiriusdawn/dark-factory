@@ -24,7 +24,7 @@ from _info_l0_router_fixtures import TASK_ID as RUN_TASK_ID
 from _orch_helpers import pydantic_spec
 from _replanning_review_stub import ReplanningReviewStub
 from _workflow_helpers import FakeBriefing, FakeScheduler, agent_side_artifacts
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
