@@ -58,15 +58,18 @@ from orchestrator.git_ops import GitOps
 from orchestrator.routing import RoutingDecision
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.sentinel_l1 import SENTINEL_L1_ROLE
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.shadow_wiring import (
+    STORM_LIFT_ACT,
     ShadowRunnerByShape,
     build_shadow_coordinator,
     incumbent_names,
+    is_storm_record,
     production_plan_reader,
     steward_shape_deps,
     storm_escalator,
@@ -631,4 +634,50 @@ class TestStormEscalator:
         assert filed.level == 1
         assert filed.category == 'shadow_eval_storm'
         assert filed.task_id == f'shadow-eval-storm-{_PROJECT}'
-        assert filed.detail == first.detail
+        assert filed.detail.startswith(first.detail)
+        assert STORM_LIFT_ACT in filed.detail
+
+
+def _submit(queue: EscalationQueue, *, agent_role: str, category: str, level: int) -> Escalation:
+    record = Escalation(
+        id=queue.make_id('not-the-storm'),
+        task_id='not-the-storm',
+        agent_role=agent_role,
+        severity='blocking',
+        category=category,
+        summary='a record that is not the storm sentinel',
+        level=level,
+    )
+    queue.submit(record)
+    found = queue.get(record.id)
+    assert found is not None
+    return found
+
+
+@pytest.mark.asyncio
+class TestIsStormRecord:
+    async def test_the_l1_storm_escalator_files_is_a_storm_record(self, tmp_path):
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        await storm_escalator(queue, _PROJECT)(
+            StormTrip(ShadowStormCause.FAILURE_STREAK, '5 consecutive failed cells'),
+        )
+
+        [filed] = queue.get_pending()
+        assert is_storm_record(filed) is True
+
+    async def test_a_watcher_l2_with_the_storm_category_is_not(self, tmp_path):
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        record = _submit(
+            queue, agent_role='escalation-watcher-auto', category='shadow_eval_storm', level=2,
+        )
+
+        assert is_storm_record(record) is False
+
+    async def test_a_sentinel_l1_of_another_category_is_not(self, tmp_path):
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        record = _submit(queue, agent_role=SENTINEL_L1_ROLE, category='scheduler_paused', level=1)
+
+        assert is_storm_record(record) is False
