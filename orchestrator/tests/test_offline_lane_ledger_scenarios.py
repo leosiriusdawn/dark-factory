@@ -233,6 +233,20 @@ async def test_scenario_25_the_legacy_numeric_leg_is_recorded(tmp_path: Path):
         (UNKNOWN_TEST_ID, 'unconfirmable', NUMERIC_UNNAMED_CLEAR),
         (UNKNOWN_TEST_ID, 'unconfirmable', 'numeric_exit'),
     ]
+    assert [_detail(r)['command'] for r in _rows(lane)] == [LEGACY_NUMERIC_COMMAND] * 3
+
+
+@pytest.mark.asyncio
+async def test_scenario_25_every_generic_row_names_its_command(tmp_path: Path):
+    lane = Lane(tmp_path)
+    await lane.red(reproduced=(A,), cleared=(B,))
+    lane.clock.advance(minutes=30)
+
+    await lane.unconfirmable()
+
+    rows = _rows(lane)
+    assert sorted(r.test_id for r in rows) == sorted([A, B, UNKNOWN_TEST_ID])
+    assert [_detail(r)['command'] for r in rows] == [COMMAND] * 3
 
 
 @pytest.mark.asyncio

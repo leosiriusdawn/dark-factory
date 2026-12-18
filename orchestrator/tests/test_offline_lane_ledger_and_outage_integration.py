@@ -142,7 +142,9 @@ async def test_scenario_25_scenario_8s_unconfirmable_passes_write_unknown_test_r
     assert [(row.test_id, row.verdict, row.merge_sha) for row in rows] == [
         (UNKNOWN_TEST_ID, 'unconfirmable', first.head), (UNKNOWN_TEST_ID, 'unconfirmable', second.head),
     ]
-    assert [detail_of(row) for row in rows] == [{'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test'}] * 2
+    assert [detail_of(row) for row in rows] == [
+        {'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test', 'command': 'lane-fixture'},
+    ] * 2
     assert lane.rows(unconfirmable_node('lane-fixture')) == []
 
 
