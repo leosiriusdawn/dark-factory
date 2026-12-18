@@ -490,8 +490,12 @@ async def check(
     task's dependencies, normally from :func:`read_dependency_statuses`. With
     ``task_snapshot`` it feeds :func:`is_unclaimed_awaiting_dependency`, whose
     verdict is forwarded as ``unclaimed_awaiting_dependency`` and keys
-    detector rule 6, which drops the bare lock for a task the scheduler will
-    not dispatch. An absent or unreadable map leaves the rule inert.
+    detector rule 6, which drops the bare lock for such a task. It is forwarded
+    only for a terminal ``target_status``: since start on queued work (task
+    12586) the scheduler may start the task on a sealed dependency, and a
+    dispatch write that raced this one is refused at the interceptor's
+    terminal-exit gate (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
+    An absent or unreadable map leaves the rule inert.
 
     Gate 3 (stale snapshot, op-agnostic, checked last): ``snapshot_token is
     not None`` AND it disagrees with ``live_status`` ->
@@ -556,8 +560,9 @@ async def check(
             status=live_status,
             task_kind=parsed_metadata.get('task_kind'),
             pure_gate=is_pure_gate_metadata(parsed_metadata),
-            unclaimed_awaiting_dependency=is_unclaimed_awaiting_dependency(
-                task_snapshot, dependency_statuses,
+            unclaimed_awaiting_dependency=(
+                target_status in TERMINAL_STATUSES
+                and is_unclaimed_awaiting_dependency(task_snapshot, dependency_statuses)
             ),
             corroborated=corroborated,
             max_worktree_age_hours=max_worktree_age_hours,

@@ -107,12 +107,13 @@ by direct ``get_task`` read) stalled 3+ consecutive reconciliation cycles (runs
 ``orchestrator`` signal, which permanently blocked its recon disposition; tasks
 3741/3749 were earlier observed instances of the same shape.
 
-**Pending normal tasks awaiting a dependency (task 8330).** The scheduler never
-dispatches a task with an unmet local dependency (``Scheduler._eligible_for_dispatch``
-via ``dependency_verdict.py::deps_verdict``), so for an unclaimed pending task
-awaiting one the bare project lock cannot be evidence of a dispatch a recon
-write could race; rule 6 of :func:`_orchestrator_signal_ineligible` drops it,
-keyed on the caller's :func:`is_unclaimed_awaiting_dependency` verdict.
+**Pending normal tasks awaiting a dependency (task 8330).** For an unclaimed
+pending task awaiting an unmet dependency, rule 6 of
+:func:`_orchestrator_signal_ineligible` drops the bare project lock, keyed on the
+caller's :func:`is_unclaimed_awaiting_dependency` verdict. The scheduler can
+still start such a task on a sealed dependency (task 12586), so the caller,
+``recon_write_policy.check``, forwards the verdict only for a terminal write,
+which a racing dispatch write cannot overwrite.
 Confirmed incident: reify tasks 8155-8165, held live by the bare lock
 alone through recon runs 1171aa98 and 276cb3b7.
 
@@ -1097,9 +1098,10 @@ def _orchestrator_signal_ineligible(
        worktree_registered and not recent_commit and
        unclaimed_awaiting_dependency`` — an unclaimed pending normal task with a
        positively unmet local dependency (classified by
-       :func:`is_unclaimed_awaiting_dependency`), which the scheduler refuses to
-       dispatch, so the bare project lock is not evidence of a dispatch a recon
-       write could race (task 8330). Guarded on the git signals like rule 3.
+       :func:`is_unclaimed_awaiting_dependency`), for which the bare project
+       lock alone does not hold the task live (task 8330). The caller forwards
+       the verdict only for a terminal recon write, which a racing dispatch
+       write cannot overwrite. Guarded on the git signals like rule 3.
        ``unclaimed_awaiting_dependency`` defaults False, so the rule is inert for
        every caller that does not classify the task.
 
