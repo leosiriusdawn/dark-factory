@@ -536,6 +536,60 @@ def promote(args: argparse.Namespace, harness: Harness) -> int:
     return 0 if wait.outcome is LinkOutcome.LINKED else 1
 
 
+class ForcedResyncOutcome(enum.Enum):
+    FULL = "full"
+    NOT_FULL = "not_full"
+    NOT_FLUSHED = "not_flushed"
+    TIMED_OUT = LinkOutcome.TIMED_OUT.value
+    EXITED = LinkOutcome.EXITED.value
+
+
+def force_full_resync(args: argparse.Namespace, harness: Harness) -> int:
+    """Detach --replica, FLUSHALL it, re-attach it, and prove from --master's sync_full that it resynced in full.
+
+    The recipe the 2026-12-17 smoke test measured. Refused unless --replica is now a linked replica of
+    --master, so a swapped argument never flushes the pair's master.
+    """
+    replica, master = _pair_names(args)
+    _require_pair_member(harness, replica)
+    _require_linked_replica(harness, replica, master)
+    began = harness.clock()
+    before = SyncCounters.read(harness, master)
+    head = {"replica_name": replica, "master_name": master, "sync_before": dataclasses.asdict(before)}
+    _replicaof(harness, replica, None)
+    flushed = harness.check(redis_cli(replica, "FLUSHALL")).strip()
+    if flushed != "OK":
+        raise HarnessFailed(f"FLUSHALL on {replica} answered {flushed!r}")
+    keys = int(harness.check(redis_cli(replica, "DBSIZE")).strip())
+    if keys != 0:
+        write_record(args.out, {**head, "outcome": ForcedResyncOutcome.NOT_FLUSHED.value, "dbsize_after_flush": keys,
+                                "seconds": round(harness.clock() - began, 3)})
+        log(f"{replica} still holds {keys} keys after FLUSHALL; left detached, not re-attached to {master}")
+        return 1
+    _replicaof(harness, replica, master)
+    wait = harness.wait_until_linked(replica, args.deadline_secs)
+    after = SyncCounters.read(harness, master)
+    kind = resync_kind(before, after)
+    if wait.outcome is not LinkOutcome.LINKED:
+        outcome = ForcedResyncOutcome(wait.outcome.value)
+    else:
+        outcome = ForcedResyncOutcome.FULL if kind is ResyncKind.FULL else ForcedResyncOutcome.NOT_FULL
+    record = {
+        **head,
+        "outcome": outcome.value,
+        "dbsize_after_flush": keys,
+        "sync_after": dataclasses.asdict(after),
+        "sync_delta": sync_delta(before, after),
+        "resync_kind": kind.value,
+        "link": _link_record(wait),
+        "config_text": _read_replica_config(harness, replica) if wait.outcome is not LinkOutcome.EXITED else None,
+        "seconds": round(harness.clock() - began, 3),
+    }
+    write_record(args.out, record)
+    log(f"{replica} -> {master}: {outcome.value} ({kind.value} resync by the master's counters)")
+    return 0 if outcome is ForcedResyncOutcome.FULL else 1
+
+
 def create_network(args: argparse.Namespace, harness: Harness) -> int:
     name = require_private_name(args.name)
     harness.check(["docker", "network", "create", *args.ownership.docker_label_args(), name])
@@ -831,6 +885,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     promote_cmd = commands.add_parser("promote", parents=[polling, pair],
                                       help="switch-over: --replica becomes master, --master its replica")
     promote_cmd.set_defaults(handler=promote)
+
+    resync_cmd = commands.add_parser("force-full-resync", parents=[polling, pair],
+                                     help="detach, FLUSHALL and re-attach --replica; pass only on a full resync")
+    resync_cmd.set_defaults(handler=force_full_resync)
 
     expired_cmd = commands.add_parser("expired", help="list private containers past their expiry label")
     expired_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
