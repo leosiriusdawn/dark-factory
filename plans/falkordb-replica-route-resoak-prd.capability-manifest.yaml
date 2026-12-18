@@ -4,7 +4,7 @@ schema_version: 1
 signal_leaves: ["ζ"]
 tasks:
   - label: "α"
-    task_id: null
+    task_id: 14520
     title: "Node fulltext indexes provisioned by CREATE FULLTEXT INDEX"
     capabilities:
       - name: "provisioning-consumer-plans-only-missing-specs"
@@ -40,7 +40,7 @@ tasks:
           kind: manual
           reason: "the guard's own test must show a CREATE FULLTEXT INDEX literal is in scope; a text match on the regex would not prove that"
   - label: "β"
-    task_id: null
+    task_id: 14521
     title: "Soak tools: replica pairs, probes, server-side timing, endurance load"
     capabilities:
       - name: "private-container-harness-exists"
@@ -85,7 +85,7 @@ tasks:
           kind: manual
           reason: "proved by the probes' own test against production's endpoint values"
   - label: "γ"
-    task_id: null
+    task_id: 14522
     title: "Stage 1: 4.18 to newest 4.24.x in place"
     capabilities:
       - name: "read-only-copy-out"
@@ -114,7 +114,7 @@ tasks:
           expect: present
           paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
   - label: "δ"
-    task_id: null
+    task_id: 14523
     title: "Stage 2: the replica route"
     capabilities:
       - name: "replica-pair-commands"
@@ -138,7 +138,7 @@ tasks:
           paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
           expect: present
   - label: "ε"
-    task_id: null
+    task_id: 14524
     title: "Stage 3: 6.4 as a server, then start the endurance pair"
     capabilities:
       - name: "live-suite-runs-on-6.x"
@@ -162,7 +162,7 @@ tasks:
           paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
           expect: present
   - label: "ζ"
-    task_id: null
+    task_id: 14525
     title: "Stage 4: read the endurance pair, write the verdict, clean up"
     capabilities:
       - name: "endurance-pair-running"
