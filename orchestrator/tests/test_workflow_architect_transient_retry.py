@@ -4,6 +4,8 @@ in-dispatch retry, terminal block.
 Each rung is pinned by the dispatch count and the exit it produces:
 
 - a finalized plan on disk is salvaged, whatever the run's failure;
+- an exit report on disk is routed to its handler, below salvage and above
+  everything else (task 5763);
 - a provider 5xx re-pends the row onto the scheduler's transient lane with no
   L0 and no steward (plans/server-side-api-error-handling-prd.md task θ,
   contract C2);
@@ -40,12 +42,14 @@ import pytest
 from _orch_helpers import pydantic_spec
 from shared.cli_invoke import AgentResult
 
+from orchestrator.architect_phase_verdict import read_exit_reports
 from orchestrator.artifacts import TaskArtifacts, ZeroOutputEvidencePhase
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, Scheduler, TerminalExitRejection
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow_types import DryRunSpawn
 
 
 @dataclass
@@ -814,3 +818,113 @@ class TestPlanningWedgeLeavesEvidence:
         await f.wf._plan()
 
         assert not glob(f.artifacts.zero_output_evidence_glob())
+
+
+def _max_turns_after_real_work() -> AgentResult:
+    """The task-5756 shape: a run that did 61 turns of real work, then hit its turn cap."""
+    return AgentResult(
+        success=False, output='', subtype='error_max_turns', turns=61, cost_usd=4.63,
+    )
+
+
+_TASK_TEXT_REPORTS = [
+    pytest.param(
+        lambda a: a.write_unactionable_task('spec unworkable', 'ev'),
+        'Architect reported task unactionable',
+        id='unactionable_task',
+    ),
+    pytest.param(
+        lambda a: a.write_false_premise('false', 'the premise', 'ev', 'respec'),
+        'Architect reported false RED-test premise',
+        id='false_premise',
+    ),
+    pytest.param(
+        lambda a: a.write_already_done('', 'ev'),
+        'Architect wrote malformed already_done.json',
+        id='already_done',
+    ),
+    pytest.param(
+        lambda a: a.write_ready_to_merge('', 'ev'),
+        'Architect ready_to_merge rejected (cited_commit)',
+        id='ready_to_merge',
+    ),
+]
+
+
+@pytest.mark.asyncio
+class TestExitReportOutranksTheFailureLadder:
+    """Task 5763: a failed run that wrote an exit report has reached a verdict.
+
+    The report is routed to its handler, through the same post-loop ladder the
+    success path uses, instead of the run being blocked 'Planning failed' with
+    the verdict discarded, requeued, or retried.
+    """
+
+    @staticmethod
+    def _make_writing(tmp_path: Path, write_reports, result: AgentResult) -> _Fixture:
+        async def _writes_then_fails(*_args, **_kwargs) -> AgentResult:
+            write_reports(f.artifacts)
+            return result
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_writes_then_fails,
+        )
+        return f
+
+    @pytest.mark.parametrize(('write_report', 'reason_prefix'), _TASK_TEXT_REPORTS)
+    async def test_a_failed_runs_report_is_routed_to_its_handler(
+        self, tmp_path: Path, write_report, reason_prefix: str,
+    ):
+        f = self._make_writing(tmp_path, write_report, _max_turns_after_real_work())
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        reason = f.mark_blocked.await_args.args[0]
+        assert not reason.startswith('Planning failed'), reason
+        assert reason.startswith(reason_prefix), reason
+        assert read_exit_reports(f.artifacts) == {}
+
+    async def test_unactionable_task_spawns_no_dry_run(self, tmp_path: Path):
+        f = self._make_writing(
+            tmp_path,
+            lambda a: a.write_unactionable_task('spec unworkable', 'ev'),
+            _max_turns_after_real_work(),
+        )
+
+        await f.wf._plan()
+
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.kwargs['dry_run_spawn'] is DryRunSpawn.NEVER
+
+    async def test_the_ladders_precedence_order_holds(self, tmp_path: Path):
+        def _both(a: TaskArtifacts) -> None:
+            a.write_already_done('', 'ev')
+            a.write_unactionable_task('spec unworkable', 'ev')
+
+        f = self._make_writing(tmp_path, _both, _max_turns_after_real_work())
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Architect reported task unactionable')
+
+    async def test_a_report_on_disk_outranks_the_requeue(self, tmp_path: Path):
+        f = self._make_writing(
+            tmp_path,
+            lambda a: a.write_false_premise('false', 'the premise', 'ev', 'respec'),
+            _fast_server_error(),
+        )
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Architect reported false RED-test premise')
+        assert (f.wf.task_id, 'pending') not in [
+            call.args for call in f.scheduler.set_task_status.await_args_list
+        ]
