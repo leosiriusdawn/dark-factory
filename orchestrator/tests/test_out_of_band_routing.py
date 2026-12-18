@@ -52,7 +52,7 @@ def _single_row(store: EventStore, event_type: EventType) -> dict:
 
 
 def _stub_result():
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
     return AgentResult(
         success=True,
         output='done',

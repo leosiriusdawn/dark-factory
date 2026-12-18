@@ -27,6 +27,7 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -41,6 +42,8 @@ pytestmark = pytest.mark.medium
 
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
+_CAPPED_ONLY = (AccountVerdict.CAPPED,)
+_CAPPED_THEN_SERVED = (AccountVerdict.CAPPED, AccountVerdict.SERVED)
 
 
 def _make_workflow(tmp_path: Path, *, event_store: _RecordingEventStore | None = None) -> TaskWorkflow:
@@ -122,8 +125,11 @@ def _write_two_step_plan(wf: TaskWorkflow, *, base_commit: str | None = None) ->
     wf.plan = wf.artifacts.read_plan()
 
 
-def _stub_loop_collaborators(wf: TaskWorkflow) -> None:
-    """Stub what lies outside the prompt seam; plan reads and _invoke stay real."""
+def _stub_loop_collaborators(wf: TaskWorkflow, *, verdicts: tuple[AccountVerdict, ...] = ()) -> None:
+    """Stub what lies outside the prompt seam; plan reads and _invoke stay real.
+
+    The gate answers one observe per verdict.
+    """
     assert wf.artifacts is not None
     wf.artifacts.validate_plan_owner = MagicMock(return_value=True)  # type: ignore[method-assign]
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
@@ -133,7 +139,7 @@ def _stub_loop_collaborators(wf: TaskWorkflow) -> None:
     wf._reconcile_done_step_commits = AsyncMock()  # type: ignore[method-assign]
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(side_effect=[True, False]),
+        verdicts=verdicts,
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
 
@@ -169,7 +175,7 @@ class TestRetryIsBriefedFromTheLivePlan:
     async def test_fresh_retry_renders_the_plan_as_it_is_at_retry_time(self, tmp_path):
         wf = _make_workflow(tmp_path)
         _write_two_step_plan(wf)
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=_CAPPED_THEN_SERVED)
         artifacts = wf.artifacts
         assert artifacts is not None
         prompts: list[str] = []
@@ -195,7 +201,7 @@ class TestRetryIsBriefedFromTheLivePlan:
     async def test_wip_notice_is_deduped_against_the_on_disk_plan(self, tmp_path):
         wf = _make_workflow(tmp_path)
         _write_two_step_plan(wf, base_commit='base0000')
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=_CAPPED_THEN_SERVED)
         wf.git_ops.get_commit_subjects = AsyncMock(  # type: ignore[method-assign]
             return_value=[(_WIP_SHA, 'chore: save WIP before rebase')],
         )
@@ -222,7 +228,7 @@ class TestRetryOfFinishedWorkIsCancelled:
         rec = _RecordingEventStore()
         wf = _make_workflow(tmp_path, event_store=rec)
         _write_two_step_plan(wf)
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=_CAPPED_ONLY)
 
         async def agent(**_kwargs):
             _mark_done(wf, 'step-1', 'step-2')
@@ -501,7 +507,7 @@ class TestHintQueriesAreRelayedToPlanScopedBuilders:
     ):
         wf = _make_workflow(tmp_path)
         _write_two_step_plan(wf)
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=(AccountVerdict.SERVED,))
         _attach_hints(wf, queries)
 
         async def agent(**_kwargs):

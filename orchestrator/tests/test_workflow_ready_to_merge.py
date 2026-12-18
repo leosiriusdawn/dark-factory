@@ -1168,7 +1168,7 @@ class TestReadyToMergeDispatch:
         of the live exit chain fired — not either handler's behaviour (covered
         exhaustively above).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         f = _make(tmp_path=tmp_path)
         worktree = f.wf.worktree

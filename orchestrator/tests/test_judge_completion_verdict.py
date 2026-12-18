@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _merged_in_branch import branch_with_main_merged_in, diffed_paths
 from _workflow_helpers import _make, _make_git_ops, invoke_stub_awaiting_builder
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.roles import JUDGE
 from orchestrator.mcp.verdict_tools import _envelope
