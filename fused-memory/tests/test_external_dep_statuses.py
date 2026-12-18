@@ -105,6 +105,27 @@ async def test_project_id_is_normalised_and_result_keyed_verbatim():
 
 
 @pytest.mark.asyncio
+async def test_two_spellings_of_one_project_share_one_lookup_and_one_read():
+    lookups: list[str] = []
+
+    def root_for_project(project_id: str) -> str | None:
+        lookups.append(project_id)
+        return {'dark_factory': '/df'}.get(project_id)
+
+    reader = _RecordingReader({'/df': {'13': 'in-progress', '14': 'done'}})
+
+    result = await resolve_external_statuses(
+        ['Dark-Factory:13', 'dark_factory:14'],
+        root_for_project=root_for_project,
+        read_statuses=reader,
+    )
+
+    assert result == {'Dark-Factory:13': 'in-progress', 'dark_factory:14': 'done'}
+    assert reader.calls == [('/df', ['13', '14'])]
+    assert lookups == ['dark_factory']
+
+
+@pytest.mark.asyncio
 async def test_raising_reader_propagates():
     reader = _RecordingReader(RuntimeError('db locked'))
 

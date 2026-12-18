@@ -2442,9 +2442,9 @@ def _task_8162(**overrides) -> dict:
 
 class TestGate2PendingAwaitingDependency:
     """The bare project lock no longer rejects a recon-stage status write for an
-    unclaimed pending normal task whose local dependency is positively unmet, but
-    only for a terminal recon write: a dispatch that raced it is refused at the
-    interceptor's terminal-exit gate.
+    unclaimed pending normal task whose local or external dependency is
+    positively unmet, but only for a terminal recon write: a dispatch that raced
+    it is refused at the interceptor's terminal-exit gate.
 
     Real detector, lock forced live, git against the non-existent '/project'
     (fails safe to no worktree and no commit) unless patched.
@@ -2821,7 +2821,9 @@ class TestReadDependencyStatuses:
         reader = _FakeStatusReader({'9739': 'pending'})
 
         result = await recon_write_policy.read_dependency_statuses(
-            reader, snapshot, project_root='/p', tag=None, root_for_project={}.get,
+            reader, snapshot, project_root='/p', tag=None,
+            target_status='cancelled',
+            root_for_project={}.get,
         )
 
         assert result is None
@@ -2832,11 +2834,49 @@ class TestReadDependencyStatuses:
         reader = _FakeStatusReader({'9739': 'pending'})
 
         result = await recon_write_policy.read_dependency_statuses(
-            reader, _task_8162(), project_root='/p', tag='master', root_for_project={}.get,
+            reader, _task_8162(), project_root='/p', tag='master',
+            target_status='cancelled',
+            root_for_project={}.get,
         )
 
         assert result == {'9739': 'pending'}
         assert reader.calls == [('/p', 'master', ['9739'])]
+
+    @pytest.mark.parametrize(
+        ('target_status', 'snapshot_status'),
+        [('blocked', 'pending'), ('deferred', 'pending'), (None, 'pending'),
+         ('cancelled', 'in-progress'), ('done', 'blocked')],
+        ids=['blocked_target', 'deferred_target', 'no_target',
+             'in_progress_task', 'blocked_task'],
+    )
+    @pytest.mark.asyncio
+    async def test_no_read_where_rule_6_cannot_fire(self, target_status, snapshot_status):
+        """Rule 6 needs a terminal target and a pending task; any other write
+        reads nothing under the project write lock."""
+        reader = _PerRootStatusReader({'/p': {'9739': 'pending'}, '/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(status=snapshot_status), project_root='/p',
+            tag=None, target_status=target_status,
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result is None
+        assert reader.calls == []
+
+    @pytest.mark.asyncio
+    async def test_malformed_external_dep_does_not_shadow_a_local_status(self):
+        """A colon-less external dep resolves to 'malformed' under its verbatim
+        string, which can equal a local id; the local status wins."""
+        reader = _PerRootStatusReader({'/p': {'9739': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(metadata={'external_deps': ['9739']}),
+            project_root='/p', tag=None, target_status='cancelled',
+            root_for_project={}.get,
+        )
+
+        assert result == {'9739': 'pending'}
 
     @pytest.mark.asyncio
     async def test_raising_read_returns_none_and_warns(self, caplog):
@@ -2844,7 +2884,9 @@ class TestReadDependencyStatuses:
 
         with caplog.at_level(logging.WARNING, logger=recon_write_policy.__name__):
             result = await recon_write_policy.read_dependency_statuses(
-                reader, _task_8162(), project_root='/p', tag=None, root_for_project={}.get,
+                reader, _task_8162(), project_root='/p', tag=None,
+                target_status='cancelled',
+                root_for_project={}.get,
             )
 
         assert result is None
@@ -2868,6 +2910,7 @@ class TestReadDependencyStatuses:
 
         result = await recon_write_policy.read_dependency_statuses(
             reader, self._externally_gated(), project_root='/p', tag='master',
+            target_status='cancelled',
             root_for_project={'reify': '/reify'}.get,
         )
 
@@ -2880,6 +2923,7 @@ class TestReadDependencyStatuses:
 
         result = await recon_write_policy.read_dependency_statuses(
             reader, self._externally_gated(dependencies=[]), project_root='/p', tag=None,
+            target_status='cancelled',
             root_for_project={'reify': '/reify'}.get,
         )
 
@@ -2892,6 +2936,7 @@ class TestReadDependencyStatuses:
 
         result = await recon_write_policy.read_dependency_statuses(
             reader, self._externally_gated(dependencies=[]), project_root='/p', tag=None,
+            target_status='cancelled',
             root_for_project={}.get,
         )
 
@@ -2905,6 +2950,7 @@ class TestReadDependencyStatuses:
         with caplog.at_level(logging.WARNING, logger=recon_write_policy.__name__):
             result = await recon_write_policy.read_dependency_statuses(
                 reader, self._externally_gated(), project_root='/p', tag=None,
+                target_status='cancelled',
                 root_for_project={'reify': '/reify'}.get,
             )
 
@@ -2918,6 +2964,7 @@ class TestReadDependencyStatuses:
 
         result = await recon_write_policy.read_dependency_statuses(
             reader, _task_8162(dependencies=[]), project_root='/p', tag=None,
+            target_status='cancelled',
             root_for_project={'reify': '/reify'}.get,
         )
 

@@ -71,6 +71,7 @@ from typing import Literal, Protocol
 
 from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
+from shared.task_statuses import TaskStatus
 
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
@@ -292,6 +293,18 @@ def _reject(
 # ---------------------------------------------------------------------------
 
 
+def _rule_6_applies_to_target(target_status: str | None) -> bool:
+    """Whether detector rule 6 may drop the bare lock for a recon write to *target_status*.
+
+    Terminal targets only: since start on queued work (task 12586) the
+    scheduler may start the task on a sealed dependency, and only a terminal
+    write refuses a dispatch write that raced it, at the interceptor's
+    terminal-exit gate
+    (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
+    """
+    return target_status in TERMINAL_STATUSES
+
+
 class DependencyStatusReader(Protocol):
     """The slice of ``TaskBackendProtocol`` that :func:`read_dependency_statuses` needs."""
 
@@ -306,6 +319,7 @@ async def read_dependency_statuses(
     *,
     project_root: str,
     tag: str | None,
+    target_status: str | None,
     root_for_project: Callable[[str], str | None],
 ) -> Mapping[str, str] | None:
     """Read the statuses of *task_snapshot*'s local and external dependencies for
@@ -313,12 +327,20 @@ async def read_dependency_statuses(
 
     One batch read of the local ids at *project_root*, plus one per foreign
     project of ``metadata.external_deps``, resolved through *root_for_project*
-    by :func:`resolve_external_statuses` and keyed by the verbatim dep string.
-    No read at all for a non-dict snapshot or a task with neither. Returns
+    by :func:`resolve_external_statuses` and keyed by the verbatim dep string;
+    a local status wins a key collision, so a malformed external dep (which
+    resolves under its own verbatim string) cannot shadow a local one.
+
+    No read at all where rule 6 cannot fire: a non-terminal *target_status*
+    (:func:`_rule_6_applies_to_target`), a snapshot that is not a pending task,
+    or a task with no dependencies. The caller holds the project write lock, so
+    a skipped read keeps a foreign-project read off every other write. Returns
     ``None`` in those cases and, logged at WARNING, when any read raises;
     ``None`` leaves detector rule 6 inert, so a failure fails safe toward live.
     """
-    if not isinstance(task_snapshot, dict):
+    if not _rule_6_applies_to_target(target_status):
+        return None
+    if not isinstance(task_snapshot, dict) or task_snapshot.get('status') != TaskStatus.PENDING:
         return None
     local = task_dependency_ids(task_snapshot)
     external = external_dependency_ids(task_snapshot)
@@ -329,14 +351,16 @@ async def read_dependency_statuses(
         return await reader.get_statuses_raw(root, ids=ids)
 
     try:
-        statuses: dict[str, str] = {}
-        if local:
-            statuses.update(await reader.get_statuses_raw(project_root, tag=tag, ids=local))
-        if external:
-            statuses.update(await resolve_external_statuses(
+        local_statuses = (
+            await reader.get_statuses_raw(project_root, tag=tag, ids=local) if local else {}
+        )
+        external_statuses = (
+            await resolve_external_statuses(
                 external, root_for_project=root_for_project, read_statuses=_read_foreign,
-            ))
-        return statuses
+            )
+            if external else {}
+        )
+        return {**external_statuses, **local_statuses}
     except Exception:
         logger.warning(
             'recon_write_policy.read_dependency_statuses: dependency status read failed '
@@ -510,11 +534,8 @@ async def check(
     ``task_snapshot`` it feeds :func:`is_unclaimed_awaiting_dependency`, whose
     verdict is forwarded as ``unclaimed_awaiting_dependency`` and keys
     detector rule 6, which drops the bare lock for such a task. It is forwarded
-    only for a terminal ``target_status``: since start on queued work (task
-    12586) the scheduler may start the task on a sealed dependency, and a
-    dispatch write that raced this one is refused at the interceptor's
-    terminal-exit gate (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
-    An absent or unreadable map leaves the rule inert.
+    only for a terminal ``target_status`` (:func:`_rule_6_applies_to_target`
+    says why). An absent or unreadable map leaves the rule inert.
 
     Gate 3 (stale snapshot, op-agnostic, checked last): ``snapshot_token is
     not None`` AND it disagrees with ``live_status`` ->
@@ -580,7 +601,7 @@ async def check(
             task_kind=parsed_metadata.get('task_kind'),
             pure_gate=is_pure_gate_metadata(parsed_metadata),
             unclaimed_awaiting_dependency=(
-                target_status in TERMINAL_STATUSES
+                _rule_6_applies_to_target(target_status)
                 and is_unclaimed_awaiting_dependency(task_snapshot, dependency_statuses)
             ),
             corroborated=corroborated,
