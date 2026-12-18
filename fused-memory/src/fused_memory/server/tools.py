@@ -11838,7 +11838,7 @@ def create_mcp_server(
         ``skipped`` says why a block was not written. The rule is the
         ``fused_memory.server.manifest_resync`` module docstring.
         """
-        _normalized = _normalize_project_root(project_root)
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):
             return _normalized
         agent_id, _ = _resolve_identity(agent_id, None, ctx)

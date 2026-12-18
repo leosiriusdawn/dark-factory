@@ -1847,7 +1847,8 @@ class TestDeliveredChecksStamp:
             {'delivered_checks_stamp': _stamp_fields()}, direction='write', enforce=True
         )
         assert warnings == []
-        assert isinstance(model.delivered_checks_stamp, DeliveredChecksStamp)  # type: ignore[attr-defined]
+        assert model.model_extra is not None
+        assert isinstance(model.model_extra['delivered_checks_stamp'], DeliveredChecksStamp)
         assert model.model_dump()['delivered_checks_stamp'] == _stamp_fields()
 
     @pytest.mark.parametrize('missing', ['copied_digest', 'main_at_stamp'])

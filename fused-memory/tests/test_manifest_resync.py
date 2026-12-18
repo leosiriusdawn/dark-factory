@@ -33,7 +33,7 @@ from shared.capability_manifest import DeliveredCheckMeta, DeliveredChecksStamp,
 from fused_memory.reconciliation import cli_stage_runner
 from fused_memory.server.manifest_resync import ResyncDecision, ResyncKind, decide_resync
 
-pytestmark = [pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SIDECAR = 'plans/x-prd.capability-manifest.yaml'
 LABEL = 'alpha'
@@ -184,8 +184,9 @@ def test_the_decision_is_frozen():
         stamp=None, base_entries=None,
     )
     assert isinstance(decision, ResyncDecision)
+    field = 'kind'
     with pytest.raises(dataclasses.FrozenInstanceError):
-        decision.kind = ResyncKind.DIVERGED  # type: ignore[misc]
+        setattr(decision, field, ResyncKind.DIVERGED)
 
 
 def test_kinds_are_their_report_strings():

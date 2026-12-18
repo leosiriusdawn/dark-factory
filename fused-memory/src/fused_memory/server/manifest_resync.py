@@ -283,7 +283,7 @@ async def resync_sidecars(
             agent_id=agent_id,
             listing=listing,
         )
-    except Exception as exc:  # pragma: no cover - structural backstop, as the stamper's
+    except Exception as exc:  # structural backstop, as the stamper's
         logger.error('resync_sidecars: unexpected error in %s', project_root, exc_info=True)
         return ResyncReport(commit=None, errors=(f'unexpected error in resync_sidecars: {exc}',))
 
