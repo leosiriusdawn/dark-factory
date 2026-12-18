@@ -4,7 +4,7 @@ schema_version: 1
 signal_leaves: ["ω"]
 tasks:
   - label: "α"
-    task_id: null
+    task_id: 14545
     title: "Pure backend rate_series.py builder, typed UTC ladder, validation and adapter"
     capabilities:
       - name: "rate-series-module-exists"
@@ -37,7 +37,7 @@ tasks:
           kind: manual
           reason: "ladder invariants are proved by alpha's own unit and property tests"
   - label: "β"
-    task_id: null
+    task_id: 14546
     title: "Shared frontend rate_axis.js, rate_bars.js, instantMarks, useSharedPersistedState and RateCard"
     capabilities:
       - name: "rate-frontend-modules-exist"
@@ -75,7 +75,7 @@ tasks:
           paths: ["dashboard/src/dashboard/static/redux/rate_card.jsx"]
           expect: present
   - label: "γ"
-    task_id: null
+    task_id: 14547
     title: "Adopt RateCard on Merge Queue Throughput"
     capabilities:
       - name: "merge-queue-uses-rate-series"
@@ -103,7 +103,7 @@ tasks:
           paths: ["dashboard/src/dashboard/static/redux/tabs.jsx"]
           expect: present
   - label: "δ"
-    task_id: null
+    task_id: 14548
     title: "Adopt RateCard on Costs Spend trend (usd/day weighted instants)"
     capabilities:
       - name: "costs-uses-rate-series"
@@ -123,7 +123,7 @@ tasks:
           paths: ["dashboard/src/dashboard/"]
           expect: present
   - label: "ε"
-    task_id: null
+    task_id: 14549
     title: "Adopt RateCard on Burndown Velocity and Orchestrators Closed / day"
     capabilities:
       - name: "backlog-delta-rate-wire-key"
@@ -149,7 +149,7 @@ tasks:
           kind: manual
           reason: "default-bins mode and the served bin-width caption are render behaviour, proved by epsilon's jsdom test"
   - label: "ζ"
-    task_id: null
+    task_id: 14550
     title: "Adopt RateCard on Memory Reads vs writes and Overview Activity timeline"
     capabilities:
       - name: "memory-ops-uses-rate-series"
@@ -167,7 +167,7 @@ tasks:
           kind: manual
           reason: "the 31-hour query and last-complete-hour headline are arithmetic, proved by zeta's tests"
   - label: "η"
-    task_id: null
+    task_id: 14551
     title: "Adopt RateCard on Escalation Analytics (Churn, Esc/done, Origin stack)"
     capabilities:
       - name: "analytics-by-window-projection"
@@ -187,7 +187,7 @@ tasks:
           paths: ["dashboard/src/dashboard/"]
           expect: present
   - label: "ω"
-    task_id: null
+    task_id: 14552
     title: "B+H integration gate: unified RateCard end-to-end boundary suite"
     capabilities:
       - name: "boundary-suite-exists"
