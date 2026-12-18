@@ -593,10 +593,13 @@ class LaneEngine:
     ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...], tuple[str, ...]]:
         """D6: what this pass tells the flake ledger, written before the episodes' new state and any filing.
 
-        A red pass's call comes first, so its rows land before any recovery's item.  Returns
-        the debts offered, the tests left undecided by an unreadable covering status, and
-        the tests whose failures starvation of the lane explains.
+        A red pass's call comes first, so its rows land before any recovery's item.  A pass
+        of a command that names no tests tells the ledger nothing, neither rows nor debts.
+        Returns the debts offered, the tests left undecided by an unreadable covering
+        status, and the tests whose failures starvation of the lane explains.
         """
+        if not observation.names_tests:
+            return (), (), ()
         offered: tuple[OfferedDebt, ...] = ()
         undecided: tuple[str, ...] = ()
         starved: tuple[str, ...] = ()

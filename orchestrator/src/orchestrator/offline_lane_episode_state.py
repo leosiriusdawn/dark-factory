@@ -439,6 +439,11 @@ class PassObservation:
         if isinstance(self.outcome, Outage) and self.outcome.probe != self.probe:
             raise ValueError(f'{self.command}: an outage pass carries the probe that answered it')
 
+    @property
+    def names_tests(self) -> bool:
+        """A legacy leg names its tests; a generic command says so in its config (``LaneCommand.names_tests``)."""
+        return self.lane_command is None or self.lane_command.names_tests
+
 
 @dataclass(frozen=True)
 class PassReads:
