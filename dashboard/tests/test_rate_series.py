@@ -22,7 +22,7 @@ from itertools import pairwise
 
 import pytest
 
-from dashboard.data.datum import DatumContractError, DatumInvariant
+from dashboard.data.datum import DatumContractError, DatumInvariant, DatumState, validate_datum
 from dashboard.data.rate_series import (
     DEFAULT_FIXED_ORIGIN,
     HOLE_PRECEDENCE,
@@ -42,6 +42,7 @@ from dashboard.data.rate_series import (
     align_ceil,
     align_floor,
     build_rate_series,
+    rate_series_datum,
     validate_rate_series,
 )
 
@@ -1592,3 +1593,82 @@ def test_validator_rejects_each_broken_rule(mutate, rule):
     assert caught.value.invariant is DatumInvariant.VALUE_CONTRACT
     assert caught.value.rule is rule
     assert str(caught.value).startswith(f'{rule.value}: ')
+
+
+# --- Section 4: the Datum adapter --------------------------------------------
+
+
+class TestRateSeriesDatum:
+    def test_a_measured_series_is_fresh_at_its_span_end(self):
+        series = _build(sources=_landings(NOW_1347 - timedelta(hours=2)))
+        datum = rate_series_datum(series=series, as_of=None, freshness_bound_seconds=30)
+        assert datum.state is DatumState.FRESH
+        assert datum.value == series.to_wire()
+        assert datum.as_of == series.span.end
+        assert datum.reason is None
+        assert datum.freshness_bound_seconds == 30
+        assert datum.to_wire()['value'] == series.to_wire()
+        validate_datum(datum, served_at=NOW_1347)
+
+    def test_an_explicit_as_of_wins(self):
+        series = _build()
+        measured = NOW_1347 + timedelta(seconds=5)
+        datum = rate_series_datum(series=series, as_of=measured, freshness_bound_seconds=30)
+        assert datum.as_of == measured
+
+    def test_no_series_is_unknown_with_its_reason(self):
+        datum = rate_series_datum(series=None, as_of=None, freshness_bound_seconds=30,
+                                  reason='runs.db unreadable')
+        assert datum.state is DatumState.UNKNOWN
+        assert (datum.value, datum.as_of, datum.reason) == (None, None, 'runs.db unreadable')
+        validate_datum(datum, served_at=NOW_1347)
+
+    @pytest.mark.parametrize('reason', [None, '', '   '])
+    def test_an_unknown_datum_needs_a_reason(self, reason):
+        with pytest.raises(ValueError, match='reason'):
+            rate_series_datum(series=None, as_of=None, freshness_bound_seconds=30, reason=reason)
+
+    def test_an_unknown_override_drops_the_value(self):
+        datum = rate_series_datum(series=_build(), as_of=None, freshness_bound_seconds=30,
+                                  state_override=DatumState.UNKNOWN, reason='peer runs.db unreadable')
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.as_of is None
+
+    def test_a_zero_span_is_unknown_with_a_reason_naming_the_span(self):
+        datum = rate_series_datum(series=_build(window_key='all'), as_of=None, freshness_bound_seconds=30)
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.reason and 'span' in datum.reason
+        validate_datum(datum, served_at=NOW_1347)
+
+    def test_a_lower_bound_keeps_its_value_and_joins_its_notes(self):
+        series = _build()
+        datum = rate_series_datum(series=series, as_of=None, freshness_bound_seconds=30,
+                                  state_override=DatumState.LOWER_BOUND, reason='proj_b missing',
+                                  bound_notes=('since 12-16',))
+        assert datum.state is DatumState.LOWER_BOUND
+        assert datum.value == series.to_wire()
+        assert datum.reason == 'proj_b missing; since 12-16'
+        validate_datum(datum, served_at=NOW_1347)
+
+    def test_a_lower_bound_needs_a_reason(self):
+        with pytest.raises(ValueError, match='reason'):
+            rate_series_datum(series=_build(), as_of=None, freshness_bound_seconds=30,
+                              state_override=DatumState.LOWER_BOUND)
+
+    def test_a_stale_series_with_a_reason_is_a_valid_datum(self):
+        datum = rate_series_datum(series=_build(), as_of=None, freshness_bound_seconds=30,
+                                  state_override=DatumState.STALE, reason='collector paused')
+        validate_datum(datum, served_at=NOW_1347 + timedelta(minutes=10))
+
+    def test_the_adapter_validates_before_wrapping(self):
+        series = _build(sources=_landings(NOW_1347 - timedelta(hours=2)))
+        line = series.bins.series[0]
+        broken_counts = tuple(None if c is None else c + 1.0 for c in line.counts)
+        broken = dataclasses.replace(
+            series, bins=dataclasses.replace(series.bins, series=(dataclasses.replace(line, counts=broken_counts),)),
+        )
+        with pytest.raises(RateSeriesContractError) as caught:
+            rate_series_datum(series=broken, as_of=None, freshness_bound_seconds=30)
+        assert caught.value.rule is RateSeriesInvariant.CONSERVATION
