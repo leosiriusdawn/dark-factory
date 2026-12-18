@@ -306,10 +306,19 @@ start it explicitly the first time. Once running:
 Dark Factory's operator workflows are wired by `setup-host.sh` §8 as
 whole-directory symlinks under **`~/.claude/skills/<name>`** (a `SKILL.md`
 plus its `references/` and `scripts/` living together in one folder). Using
-directory symlinks everywhere lets tools that share `~/.claude/skills`
-(such as Codex via `~/.agents/skills` and Antigravity via
-`~/.gemini/config/skills`) discover every operator skill from a single
-source.
+directory symlinks everywhere lets other tools discover every operator skill
+from a single source: Codex through a `~/.agents/skills` symlink, and
+Antigravity through `~/.gemini/config/skills.json`, a manifest §8 writes
+(when absent) declaring `~/.claude/skills`.
+
+Antigravity must not reach the skills through a `~/.gemini/config/skills`
+symlink: it refuses `read_file` on anything inside its config dir, following
+symlinks, so every skill would be listed yet unreadable ("Matches hardcoded
+system protection boundary rule", naming the resolved path). §8 removes such a
+link when it points at `~/.claude/skills`. T3 Code runs Antigravity with a
+private config dir per profile
+(`~/.t3/userdata/providers/antigravity/<id>/config/`); link that dir's
+`skills.json` to `~/.gemini/config/skills.json`, as `mcp_config.json` is.
 
 `setup-host.sh` §8 wires: `cancel-with-children`, `census`,
 `curate-fused-memories`, `do`, `escalation-watcher`, `factory-init`,
