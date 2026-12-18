@@ -14,6 +14,7 @@ import dataclasses
 import json
 import os
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -95,6 +96,7 @@ class FakeContainer:
     network: str | None = None
     files: dict[str, str] = dataclasses.field(default_factory=dict)
     config_file_override: str | None = None
+    labels: dict[str, str] | None = None
 
     @property
     def config_file(self) -> str:
@@ -142,6 +144,10 @@ class FakeDocker:
             return self._inspect_state(command[4])
         if command[:4] == ("docker", "inspect", "--format", "{{.Image}}"):
             return CommandResult(0, IMAGE_ID + "\n", "")
+        if command[:4] == ("docker", "inspect", "--format", "{{json .Config.Labels}}"):
+            return CommandResult(0, json.dumps(self.containers[command[4]].labels) + "\n", "")
+        if command[:4] == ("docker", "ps", "-a", "--filter"):
+            return self._ps(command[4:])
         if verb == "exec":
             return self._exec(command[2], command[3:])
         if verb == "create":
@@ -170,13 +176,20 @@ class FakeDocker:
     def _create(self, command: tuple[str, ...]) -> CommandResult:
         name = command[command.index("--name") + 1]
         env = dict(command[i + 1].partition("=")[::2] for i, word in enumerate(command) if word == "-e")
+        labels = dict(command[i + 1].partition("=")[::2] for i, word in enumerate(command) if word == "--label")
         network = command[command.index("--network") + 1] if "--network" in command else None
         if network is not None and network not in self.networks:
             return CommandResult(1, "", f"Error response from daemon: network {network} not found")
         self.containers[name] = FakeContainer(self.planned.pop(name), status="created", boot_index=-1, env=env,
-                                              network=network,
+                                              network=network, labels=labels or None,
                                               config_file_override=self.config_file_overrides.get(name))
         return CommandResult(0, "c0ffee\n", "")
+
+    def _ps(self, args: tuple[str, ...]) -> CommandResult:
+        """Like docker, a name filter matches any name that CONTAINS the value."""
+        key, _, value = args[0].partition("=")
+        assert key == "name" and args[1:] == ("--format", "{{.Names}}"), args
+        return CommandResult(0, "".join(f"{name}\n" for name in self.containers if value in name), "")
 
     def _cp(self, source: str, dest: str) -> CommandResult:
         name, colon, path = dest.partition(":")
@@ -493,6 +506,110 @@ class TestStart:
         assert rc != 0
         assert docker.commands == []
         assert not out.exists()
+
+
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+
+def _expired(docker: FakeDocker, out: Path) -> int:
+    return main(["expired", "--out", str(out)], run=docker, now=lambda: NOW)
+
+
+def _owned(expires_at: str, owner_task: str = OWNER_TASK) -> dict[str, str]:
+    return {"dark-factory.soak.owner-task": owner_task, "dark-factory.soak.expires-at": expires_at}
+
+
+class TestExpired:
+    def test_lists_a_private_container_past_its_expiry(self, tmp_path: Path) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        docker.containers[NAME].labels = _owned("2026-12-20T11:59:59+00:00")
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 1
+        record = _record(out)
+        assert record["now"] == NOW.isoformat()
+        assert record["containers"] == [{"name": NAME, "state": "expired", "owner_task": int(OWNER_TASK),
+                                         "expires_at": "2026-12-20T11:59:59+00:00"}]
+
+    def test_a_container_not_yet_expired_is_not_listed(self, tmp_path: Path) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        docker.containers[NAME].labels = _owned("2026-12-20T13:00:00+01:00")
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 0
+        assert _record(out)["containers"] == []
+
+    def test_an_expiry_in_another_offset_is_compared_as_an_instant(self, tmp_path: Path) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        docker.containers[NAME].labels = _owned("2026-12-20T12:30:00+01:00")
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 1
+        assert [entry["state"] for entry in _record(out)["containers"]] == ["expired"]
+
+    @pytest.mark.parametrize("labels", [None, {}, {"dark-factory.soak.owner-task": OWNER_TASK}])
+    def test_a_private_container_with_no_expiry_label_is_listed_unlabelled(
+            self, tmp_path: Path, labels: dict[str, str] | None) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        docker.containers[NAME].labels = labels
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 1
+        [entry] = _record(out)["containers"]
+        assert (entry["name"], entry["state"], entry["expires_at"]) == (NAME, "unlabelled", None)
+
+    @pytest.mark.parametrize("expires_at", ["soon", "2026-12-20T11:00:00", ""])
+    def test_an_unparseable_or_offsetless_expiry_is_listed_unreadable(self, tmp_path: Path, expires_at: str) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        docker.containers[NAME].labels = _owned(expires_at)
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 1
+        [entry] = _record(out)["containers"]
+        assert (entry["state"], entry["expires_at"]) == ("unreadable", expires_at)
+
+    def test_names_that_merely_contain_the_prefix_are_never_listed_or_inspected(self, tmp_path: Path) -> None:
+        docker = FakeDocker({"my-falkordb-soak-x": [Boot()], "docker-falkordb-1": [Boot()]})
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 0
+        assert _record(out)["containers"] == []
+        assert docker.issued("docker", "inspect") == []
+
+    def test_issues_only_ps_and_label_inspects(self, tmp_path: Path) -> None:
+        docker = FakeDocker({NAME: [Boot()], "falkordb-soak-other": [Boot()], "my-falkordb-soak-x": [Boot()]})
+        docker.containers[NAME].labels = _owned("2026-12-19T00:00:00+00:00")
+
+        _expired(docker, tmp_path / "rec.json")
+
+        assert docker.commands == [
+            ("docker", "ps", "-a", "--filter", "name=falkordb-soak-", "--format", "{{.Names}}"),
+            ("docker", "inspect", "--format", "{{json .Config.Labels}}", NAME),
+            ("docker", "inspect", "--format", "{{json .Config.Labels}}", "falkordb-soak-other"),
+        ]
+
+    def test_a_container_this_harness_created_is_judged_by_its_own_labels(self, tmp_path: Path) -> None:
+        docker = FakeDocker(planned={NAME: [Boot()]})
+        _main(docker, FakeClock(), *_start_argv(tmp_path / "start.json", expires_at="2026-12-20T11:00:00+00:00"))
+        out = tmp_path / "rec.json"
+
+        rc = _expired(docker, out)
+
+        assert rc == 1
+        assert _record(out)["containers"] == [{"name": NAME, "state": "expired", "owner_task": int(OWNER_TASK),
+                                               "expires_at": "2026-12-20T11:00:00+00:00"}]
 
 
 class TestNetworks:
