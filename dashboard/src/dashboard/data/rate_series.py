@@ -836,6 +836,61 @@ def _weighted_track(key: str, items: Sequence[object], frame: _Frame, ctx: _Trac
     return _make_track(points)
 
 
+_HOUR_US = _micros(timedelta(hours=1))
+
+
+def _hours_by_start(key: str, items: Sequence[object], ctx: _TrackContext) -> dict[int, HourlyCount]:
+    by_start: dict[int, HourlyCount] = {}
+    for item in _items_of(key, items, HourlyCount, SourceKind.HOURLY_COUNTS):
+        start = _to_us(item.hour_start)
+        if start in by_start:
+            raise ValueError(
+                f'source {key!r} holds hour_start={item.hour_start.astimezone(UTC).isoformat()} '
+                f'more than once',
+            )
+        by_start[start] = item
+    ctx.tally.future_excluded += sum(1 for start in by_start if start >= ctx.now)
+    return by_start
+
+
+def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+    """Each hour's count spread evenly over its covered seconds (D5).
+
+    An hour's mass covers ``[hour_start, hour_start + min(covered_seconds, now -
+    hour_start))``; clamping to now absorbs clock skew. Every expected hour
+    inside the key's support and before its end that is absent, unreadable
+    (``count=None``) or uncovered past its covered seconds is a
+    ``source_unavailable`` gap. A zero-length bucket carries no mass.
+    """
+    by_start = _hours_by_start(key, items, ctx)
+    support = frame.support
+    domain_start = ctx.domain_start if support is None else max(ctx.domain_start, support)
+    first_hour = domain_start - (domain_start % _HOUR_US)
+    uniform: list[tuple[int, int, float]] = []
+    gaps: list[tuple[int, int, HoleReason]] = []
+    for start in range(first_hour, frame.end, _HOUR_US):
+        end = min(start + _HOUR_US, frame.end)
+        item = by_start.get(start)
+        count = None if item is None or item.count is None else float(item.count)
+        if item is not None and count is not None and not math.isfinite(count):
+            ctx.tally.non_finite_excluded += 1
+            count = None
+        if item is None or count is None:
+            gaps.append((start, end, HoleReason.SOURCE_UNAVAILABLE))
+            continue
+        if count < 0 and not ctx.signed:
+            raise ValueError(
+                f'source {key!r} carries a negative count on an unsigned series (signed=False): '
+                f'hour_start={item.hour_start.astimezone(UTC).isoformat()}, count={item.count!r}',
+            )
+        covered_end = start + min(_micros(timedelta(seconds=item.covered_seconds)), ctx.now - start)
+        if covered_end > start:
+            uniform.append((start, covered_end, count))
+        if covered_end < end:
+            gaps.append((max(covered_end, start), end, HoleReason.SOURCE_UNAVAILABLE))
+    return _make_track((), uniform, gaps)
+
+
 def _pending_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
     if items:
         raise NotImplementedError(f'source {key!r}: this source kind arrives in a later step')
@@ -846,7 +901,7 @@ _Normaliser = Callable[[str, Sequence[object], _Frame, _TrackContext], _Track]
 
 _NORMALISERS: Mapping[SourceKind, _Normaliser] = MappingProxyType({
     SourceKind.WEIGHTED_INSTANTS: _weighted_track,
-    SourceKind.HOURLY_COUNTS: _pending_track,
+    SourceKind.HOURLY_COUNTS: _hourly_track,
     SourceKind.CUMULATIVE_SAMPLES: _pending_track,
 })
 
