@@ -91,7 +91,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _workflow_helpers import ENC, PLAN, AgentStub, _init_repo
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.project_layout import (
     agent_transcripts_dir,
     escalation_queue_dir,

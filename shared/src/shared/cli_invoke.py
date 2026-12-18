@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.account_state import ACCOUNT_POOL_BACKENDS, PoolFrozen
 from shared.claude_runner import invoke_claude_agent
@@ -178,7 +178,7 @@ PROGRESS_TIMEOUT_RESUME_PROMPT = (
 
 # A caller's prompt source, awaited with no arguments for the prompt to send
 # NOW.  It returns None to decline: the work the prompt asks for is no longer
-# needed.  See invoke_with_cap_retry's *rebuild_prompt*.
+# needed.  See invoke_with_cap_retry's *build_prompt*.
 PromptBuilder = Callable[[], Awaitable[str | None]]
 
 
@@ -249,11 +249,12 @@ def _backend_window_wait_secs(resets_at: datetime | None, hits: int, now: dateti
     return max(backoff, (resets_at - now).total_seconds())
 
 
-def _reset_for_fresh_retry(invoke_kwargs: dict[str, Any], original_prompt: str) -> None:
+def _reset_for_fresh_retry(invoke_kwargs: dict[str, Any]) -> None:
     """Switch the retry loop to a fresh (non-resume) invocation.
 
-    Drops the resume session and its prior total, restores the real task
-    prompt, and regenerates a pre-allocated session_id *when one was set* — the
+    Drops the resume session and its prior total (a fresh dispatch then sends
+    the loop's one fresh prompt), and regenerates a pre-allocated session_id
+    *when one was set* — the
     prior failed attempt may have already committed that UUID to disk, and
     reusing it on a fresh `--session-id` makes the CLI exit instantly with
     'Session ID … is already in use' (the 2026-05-26 reify-3604 wedge).
@@ -261,7 +262,6 @@ def _reset_for_fresh_retry(invoke_kwargs: dict[str, Any], original_prompt: str) 
     """
     invoke_kwargs.pop('resume_session_id', None)
     invoke_kwargs.pop('resume_prior_total_cost_usd', None)
-    invoke_kwargs['prompt'] = original_prompt
     if invoke_kwargs.get('session_id'):
         invoke_kwargs['session_id'] = str(uuid.uuid4())
 
@@ -283,16 +283,20 @@ def _announce_session_start(
         on_session_start(session_id)
 
 
-async def _consult_prompt_builder(
-    build_prompt: PromptBuilder, invoke_kwargs: dict[str, Any], label: str,
-) -> bool:
+class _BuilderAnswer(NamedTuple):
+    """What the caller's builder said before a re-dispatch."""
+
+    declined: bool
+    # The new fresh prompt, or None to keep the last good one.
+    prompt: str | None = None
+
+
+async def _consult_prompt_builder(build_prompt: PromptBuilder, label: str) -> _BuilderAnswer:
     """Ask the caller's builder for the prompt of the re-dispatch about to run.
 
-    Returns False when the builder declines (None).  Otherwise a FRESH
-    re-dispatch sends the built string, while a resumed one discards it and
-    keeps its continuation prompt.  A builder that raises or builds a blank
-    prompt is logged, and the re-dispatch keeps the prompt already in place:
-    for a fresh one, the original that ``_reset_for_fresh_retry`` restored.
+    A decline (None) is answered as ``declined``.  A builder that raises or
+    builds a blank prompt is logged and answered with no prompt, so the
+    re-dispatch keeps the last good fresh prompt.
     """
     try:
         built = await build_prompt()
@@ -301,16 +305,31 @@ async def _consult_prompt_builder(
                 f'{label}: prompt builder declined the retry — work no longer '
                 f'needed; returning the last attempt unretried',
             )
-            return False
-        if not invoke_kwargs.get('resume_session_id'):
-            require_non_blank_prompt(built, context=f'{label} prompt builder')
-            invoke_kwargs['prompt'] = built
+            return _BuilderAnswer(declined=True)
+        require_non_blank_prompt(built, context=f'{label} prompt builder')
     except Exception:
         logger.warning(
-            f'{label}: prompt builder failed — re-dispatching without a rebuilt prompt',
+            f'{label}: prompt builder failed — re-dispatching on the last good prompt',
             exc_info=True,
         )
-    return True
+        return _BuilderAnswer(declined=False)
+    return _BuilderAnswer(declined=False, prompt=built)
+
+
+async def _build_first_prompt(build_prompt: PromptBuilder, label: str) -> str:
+    """The first dispatch's prompt, built by a builder-only caller in the slot.
+
+    There is no earlier prompt to fall back on, so a decline or a blank build
+    raises ``ValueError`` and a builder exception propagates.
+    """
+    built = await build_prompt()
+    if built is None:
+        raise ValueError(
+            f'{label}: the prompt builder declined the first dispatch; a prompt '
+            f'builder may decline only a retry — check for work before invoking'
+        )
+    require_non_blank_prompt(built, context=f'{label} prompt builder')
+    return built
 
 
 # ── The retry decision table (S20 C7) ───────────────────────────────────────
@@ -696,7 +715,7 @@ async def invoke_with_cap_retry(
     role: str = '',
     cap_wait_sanity_secs: float | None = DEFAULT_CAP_WAIT_SANITY_SECS,
     max_cap_retries: int | None = None,
-    rebuild_prompt: PromptBuilder | None = None,
+    build_prompt: PromptBuilder | None = None,
     resume_delivers_prompt: bool = False,
     resume_prompt: str | None = None,
     resume_on_cap_hit: bool = True,
@@ -732,7 +751,7 @@ async def invoke_with_cap_retry(
     This preserves all agent progress (tool calls, reasoning) across
     account switches.  Only a resume the CLI rejected before any model turn
     (``is_resume_rejected``) falls back to a fresh invocation with the
-    original (or rebuilt) prompt; any other resumed non-success is returned
+    fresh prompt (rebuilt when there is a builder); any other resumed non-success is returned
     like a fresh invocation's result (task 5579).
 
     Resume eligibility is a TWO-PART rule, and both parts require a
@@ -824,39 +843,49 @@ async def invoke_with_cap_retry(
     payload, which is finished work and is returned.  Every attempt's cost
     joins the gate's session tally, whatever its verdict.
 
-    *rebuild_prompt*, when provided, is a ``PromptBuilder`` awaited with no
-    arguments immediately before EVERY re-dispatch — whatever triggered it
-    (cap hit, auth failure, wedge, failed resume, pre-turn CLI rejection) —
-    and never before the first dispatch, which sends ``prompt`` as the caller
-    built it, before any slot wait.  It runs after the cooldown and inside
-    the next acquired slot, so what it builds reflects the caller's state at
-    dispatch time, not at the start of a long cap wait, and its cost is paid
-    while holding that slot.  A FRESH re-dispatch sends the built string; a
-    resumed one keeps ``CAP_HIT_RESUME_PROMPT``, so there the builder runs
-    only for its decline answer and its string is discarded — a builder
-    should decide whether to decline before it builds.  Returning ``None``
-    cancels the retry: no further dispatch is made and the last attempt's
-    result is returned with ``retry_aborted=True`` and ``success=False``.  A
-    builder that raises or builds a blank prompt is logged and the retry
-    proceeds on the original prompt rather than aborting the loop.  Defaults
-    to ``None``: fresh retries replay the original prompt unchanged.
+    The loop has ONE fresh prompt: what a dispatch that resumes nothing
+    sends.  A caller ``prompt``, when given, is the first dispatch's fresh
+    prompt, checked for blankness before any slot wait (esc-3118-1).  Without
+    one, *build_prompt* builds it.  Every re-dispatch re-consults the
+    builder, and only the builder ever replaces the fresh prompt.
 
-    *resume_delivers_prompt*, when ``True``, delivers the caller's real
-    ``prompt`` on a caller-initiated resume (``resume_session_id`` pre-set
-    before the first invocation) instead of overwriting it with
-    ``CRASH_RECOVERY_RESUME_PROMPT``.  This is for a *live continuation*,
+    *build_prompt*, when provided, is a ``PromptBuilder`` awaited with no
+    arguments inside the acquired slot (ungated: at the same point, just
+    before the dispatch), after any cooldown or park, so what it builds
+    reflects the caller's state at dispatch time, not at the start of a long
+    wait, and its cost is paid while holding that slot.  It is awaited before
+    EVERY re-dispatch — whatever triggered it (cap hit, auth failure, wedge,
+    failed resume, pre-turn CLI rejection) — and before the first dispatch
+    too when the caller passes no ``prompt``.  On that first dispatch a
+    ``None`` or blank build raises ``ValueError`` and a builder exception
+    propagates: no dispatch is made, no attempt row is written and the slot
+    is released un-observed.  On a re-dispatch, a good build becomes the
+    fresh prompt; a FRESH re-dispatch sends it, a resumed one sends its
+    continuation, so there the builder runs mainly for its decline answer — a
+    builder should decide whether to decline before it builds.  Returning
+    ``None`` cancels the retry: no further dispatch is made and the last
+    attempt's result is returned with ``retry_aborted=True`` and
+    ``success=False``.  A re-dispatch builder that raises or builds a blank
+    prompt is logged and the retry proceeds on the last good fresh prompt
+    rather than aborting the loop.  Defaults to ``None``: fresh retries
+    replay the caller's ``prompt`` unchanged.
+
+    *resume_delivers_prompt*, when ``True``, delivers the fresh prompt (the
+    caller's ``prompt``, else the builder's first build) on a
+    caller-initiated resume (``resume_session_id`` pre-set before the first
+    invocation) instead of ``CRASH_RECOVERY_RESUME_PROMPT``.  This is for a *live continuation*,
     where the resumed session must receive NEW content it has not seen yet
     (e.g. the steward's per-escalation continuation prompt).  Defaults to
     ``False``, which preserves the crash-recovery contract used by
     ``workflow._invoke``: a crash-recovered session already holds the full
     task context, so the short crash-recovery continuation prompt is sufficient
-    and the real prompt is kept only as ``original_prompt`` for fresh-fallback.
+    and the fresh prompt is sent only by a fresh fallback.
 
     *resume_prompt* is the continuation a caller-initiated resume's first
-    dispatch sends in place of ``prompt``; ``None`` (the default) means
+    dispatch sends in place of the fresh prompt; ``None`` (the default) means
     ``CRASH_RECOVERY_RESUME_PROMPT``.  It is consulted only when
-    ``resume_session_id`` is preset, ``prompt`` is still kept as
-    ``original_prompt`` for fresh-fallback, and it is mutually exclusive with
+    ``resume_session_id`` is preset, the fresh prompt still briefs any fresh
+    fallback, and it is mutually exclusive with
     *resume_delivers_prompt* (passing both raises ``ValueError``).
 
     *resume_on_cap_hit*, when ``True`` (the default), applies the two-part
@@ -911,18 +940,16 @@ async def invoke_with_cap_retry(
     ``None`` is the system clock, looked up per call.
     """
     model = invoke_kwargs.get('model', 'opus')
-    original_prompt = invoke_kwargs.get('prompt', '')
-    # Caller-initiated resume contract: when the caller pre-sets resume_session_id
-    # (e.g. orchestrator crash recovery), they pass the real task prompt as `prompt`
-    # so that `original_prompt` captures it for fresh-fallback restoration.  We
-    # immediately overwrite `invoke_kwargs['prompt']` with the continuation named by
-    # `resume_prompt` (CRASH_RECOVERY_RESUME_PROMPT when None) so the first
-    # subprocess invocation uses the short continuation string.  The
-    # resume-rejection branch (below) then correctly restores `original_prompt`
-    # (the real task prompt) for any subsequent fresh invocation.
-    # `resume_delivers_prompt` opts a live-continuation caller (the steward) out of
-    # this swap: its resumed session must receive the real prompt, not a short
-    # continuation prompt.
+    # The loop's ONE fresh prompt (task 6657): what a dispatch that resumes
+    # nothing sends.  Seeded from the caller's `prompt` when one is given;
+    # a builder-only caller (no `prompt`) has it built inside the first slot.
+    # Only the builder replaces it afterwards.  A resumed dispatch sends its
+    # armed `continuation` instead: the continuation named by `resume_prompt`
+    # (CRASH_RECOVERY_RESUME_PROMPT when None) for a caller-initiated resume,
+    # CAP_HIT_RESUME_PROMPT once the cap branch re-arms one.
+    # `resume_delivers_prompt` opts a live-continuation caller (the steward)
+    # out of the crash-recovery continuation: its resumed session must receive
+    # the fresh prompt.
     if resume_delivers_prompt and resume_prompt is not None:
         raise ValueError(
             f'{label}: resume_delivers_prompt and resume_prompt are mutually '
@@ -931,19 +958,24 @@ async def invoke_with_cap_retry(
         )
     if resume_prompt is not None:
         require_non_blank_prompt(resume_prompt, context=f'{label} resume_prompt')
-    if invoke_kwargs.get('resume_session_id'):
+    fresh_prompt: str | None = None
+    builds_first_prompt = 'prompt' not in invoke_kwargs and build_prompt is not None
+    if builds_first_prompt:
+        # Checked inside the first slot instead: there is no string to check
+        # here without building twice (_build_first_prompt).
+        pass
+    elif invoke_kwargs.get('resume_session_id'):
         # ONE exception type for "blank prompt" (task 3143 amendment): this
         # branch used to raise its own hand-rolled TypeError, so the SAME
         # caller bug surfaced as TypeError or ValueError depending on an
         # unrelated flag — a caller defending against it had to catch both.
-        # Delegating also fixes the None shape: `original_prompt` is
-        # `invoke_kwargs.get('prompt', '')`, so an explicitly-passed
+        # Delegating also fixes the None shape: an explicitly-passed
         # `prompt=None` used to die on `None.strip()` with an incidental
         # AttributeError instead of this deliberate, well-messaged raise —
         # precisely the shape the guard exists to catch loudly.  The
         # resume-specific rationale rides along as `detail` so nothing is lost.
         require_non_blank_prompt(
-            original_prompt,
+            invoke_kwargs.get('prompt'),
             context=f'{label} (resume_session_id set)',
             detail=(
                 'On a resume invocation the prompt is the real task context '
@@ -951,19 +983,19 @@ async def invoke_with_cap_retry(
                 'an empty or missing prompt silently corrupts that fallback.'
             ),
         )
-        if not resume_delivers_prompt:
-            invoke_kwargs['prompt'] = (
-                CRASH_RECOVERY_RESUME_PROMPT if resume_prompt is None else resume_prompt
-            )
+        fresh_prompt = invoke_kwargs['prompt']
     else:
         # Non-resume invocation: the prompt IS the whole request, so a blank one
         # is always a caller bug.  Raised here — before any invoke_slot is
         # acquired — so a blank prompt never consumes an account slot, never
         # burns a dispatch, and never reaches the CLI as an opaque argument
         # error (esc-3118-1).  Same guard, same exception type as the resume
-        # branch above; only the context/detail differ, since that branch
-        # legitimately overwrites `prompt` with a short continuation string.
+        # branch above; only the context/detail differ.
         require_non_blank_prompt(invoke_kwargs.get('prompt'), context=f'{label}')
+        fresh_prompt = invoke_kwargs['prompt']
+    continuation: str | None = None
+    if invoke_kwargs.get('resume_session_id') and not resume_delivers_prompt:
+        continuation = CRASH_RECOVERY_RESUME_PROMPT if resume_prompt is None else resume_prompt
     clock = clock or RetryClock.system()
     consecutive_cap_hits = 0
     cli_input_rejected_retries = 0
@@ -1033,7 +1065,8 @@ async def invoke_with_cap_retry(
     # re-arm, so a re-arm the prompt builder aborts is never recorded.
     cap_rearmed_session_id: str | None = None
     cap_hit_resume_session_ids: list[str] = []
-    # Re-dispatches consult the caller's builder; the first dispatch does not.
+    # Attempts dispatched so far.  Every re-dispatch consults the caller's
+    # builder; the first does only when the builder supplies its prompt.
     dispatches = 0
     retry_aborted = False
     # The last dispatched attempt's own facts, stamped onto the returned result.
@@ -1096,15 +1129,24 @@ async def invoke_with_cap_retry(
                     why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
                 ) from frozen
             # Consulted inside the acquired slot, after any cooldown or
-            # park: a declined retry leaves the slot un-observed, so
-            # __aexit__ releases its claim and accumulates nothing.
-            if (
-                dispatches
-                and rebuild_prompt is not None
-                and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
-            ):
-                retry_aborted = True
-                break
+            # park: a declined retry, or a first build that raises, leaves
+            # the slot un-observed, so __aexit__ releases its claim and
+            # accumulates nothing.
+            if build_prompt is not None:
+                if dispatches:
+                    answer = await _consult_prompt_builder(build_prompt, label)
+                    if answer.declined:
+                        retry_aborted = True
+                        break
+                    if answer.prompt is not None:
+                        fresh_prompt = answer.prompt
+                elif builds_first_prompt:
+                    fresh_prompt = await _build_first_prompt(build_prompt, label)
+            invoke_kwargs['prompt'] = (
+                continuation
+                if invoke_kwargs.get('resume_session_id') and continuation is not None
+                else fresh_prompt
+            )
             # slot.account_name derives from slot.lease, the SAME
             # account slot.token came from (task W4-δ, PRD §7.4). An
             # ungated dispatch presents no token at all.
@@ -1235,13 +1277,13 @@ async def invoke_with_cap_retry(
                     f'(session_id={armed_session_id}) — retrying fresh. '
                     f'Cause: {resume_rejection_cause(result.stderr)}',
                 )
-            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+            _reset_for_fresh_retry(invoke_kwargs)
             continue
 
         # Wait: a cap. Carry the hit count, arm the re-dispatch, sleep.
         consecutive_cap_hits = step.cap_hits
         if step.then is Then.FRESH:
-            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+            _reset_for_fresh_retry(invoke_kwargs)
             outcome = decision.outcome
             resets_at = outcome.resets_at if isinstance(outcome, CapHit) else None
             logger.warning(
@@ -1267,9 +1309,9 @@ async def invoke_with_cap_retry(
                     invoke_kwargs['resume_prior_total_cost_usd'] = prior
                 invoke_kwargs['resume_session_id'] = result.session_id
                 cap_rearmed_session_id = result.session_id
-                invoke_kwargs['prompt'] = CAP_HIT_RESUME_PROMPT
+                continuation = CAP_HIT_RESUME_PROMPT
             else:
-                _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                _reset_for_fresh_retry(invoke_kwargs)
             acct_name = usage_gate.active_account_name if usage_gate else None
             if acct_name:
                 logger.warning(

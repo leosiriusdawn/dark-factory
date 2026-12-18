@@ -24,7 +24,6 @@ from _layering_scan import (
     OMICRON2,
     OMICRON3,
     XI2,
-    XI4,
     MovedNameUse,
     Owner,
     allowlist_failures,
@@ -117,9 +116,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'fused-memory/tests/test_pack_judge.py': XI2,
     'scripts/legibility/session_runner.py': XI2,
     'scripts/sitting/nightly_prepare.py': XI2,
-    # orchestrator tests wave-2 tasks also hold (ξ4)
-    'orchestrator/tests/test_block_disposition.py': XI4,
-    'orchestrator/tests/test_reviewer_verdict_routing.py': XI4,
     # fused-memory files wave-2 tasks hold (ο1)
     'fused-memory/tests/test_ticket_parking.py': OMICRON1,
     # orchestrator production importers (ο2)

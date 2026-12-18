@@ -177,8 +177,7 @@ class TestBuild:
     async def test_builds_a_coordinator_while_shadow_eval_is_disabled(
         self, project_root, run_store, event_store, costs,
     ):
-        config = _config(project_root)
-        assert config.shadow_eval.enabled is False
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(enabled=False))
 
         built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
 

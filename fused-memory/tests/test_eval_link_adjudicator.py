@@ -26,7 +26,8 @@ from _link_heal_harness import (
     LinkHealHarness,
     build_harness,
 )
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import UsageCapConfig
 from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 

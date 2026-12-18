@@ -28,9 +28,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from shared import transcript_archive as transcript_archive_module
-from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.storm_counter import StormCounter
+from shared.transcript import transcript_exists
 
 from orchestrator.config import TranscriptArchiveConfig
 from orchestrator.harness import Harness

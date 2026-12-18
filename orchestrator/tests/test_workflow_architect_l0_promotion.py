@@ -35,7 +35,7 @@ from _orch_helpers import pydantic_spec
 from escalation.models import Escalation
 from escalation.pins import is_queue_handoff
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig

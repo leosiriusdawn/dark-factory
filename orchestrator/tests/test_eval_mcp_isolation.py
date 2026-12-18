@@ -28,7 +28,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _git_fixtures import seed_repo
 from _workflow_helpers import FakeBriefing, FakeScheduler, fixed_prompt
-from shared.cli_invoke import AgentResult, build_claude_argv
+from shared.claude_argv import build_claude_argv
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.roles import ARCHITECT, AgentRole
 from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig

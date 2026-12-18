@@ -103,9 +103,7 @@ async def live_fulltext_graph():
         'CREATE (:Entity {name: $n, group_id: $g})',
         {'n': 'alpha note beta', 'g': TEST_GROUP_ID},
     )
-    await graph.query(
-        "CALL db.idx.fulltext.createNodeIndex('Entity', 'name', 'group_id')"
-    )
+    await graph.query('CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.group_id)')
     # MANDATORY — see module docstring. Without this the tests below are a
     # false-green generator.
     await await_index_operational(graph)

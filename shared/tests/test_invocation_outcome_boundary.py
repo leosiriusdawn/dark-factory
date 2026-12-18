@@ -800,7 +800,7 @@ class TestB6ObserveAtomicity:
 # ---------------------------------------------------------------------------
 # B7 -- the shared invoke_with_cap_retry loop's zero-output-wedge fresh-
 # fallback guard -- the exact mechanism the steward inherits via its
-# rebuild_prompt + max_cap_retries wiring (task W4-eta), tested at THIS
+# build_prompt + max_cap_retries wiring (task W4-eta), tested at THIS
 # shared seam rather than by importing orchestrator.steward (shared/ must
 # not import orchestrator/ -- see this task's plan design_decisions). A
 # cap-hit resume that then wedges (zero-output timeout on the resumed
@@ -843,7 +843,7 @@ class TestB7StewardWedgeGuardInherited:
         cli = scripted_cli(cap_result, wedge_result, ok_result)
         builds = 0
 
-        async def rebuild_prompt() -> str:
+        async def build_prompt() -> str:
             nonlocal builds
             builds += 1
             return 'rebuilt fresh prompt'
@@ -852,7 +852,7 @@ class TestB7StewardWedgeGuardInherited:
         result = await invoke_with_cap_retry(
             gate, 'B7[wedge-guard]',
             invoke_fn=cli,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             max_cap_retries=16,
             backend='claude',
             prompt='original task prompt',

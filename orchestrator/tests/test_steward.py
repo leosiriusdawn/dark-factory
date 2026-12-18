@@ -324,7 +324,7 @@ class TestStewardResumeDeliversContinuationPrompt:
 @pytest.mark.asyncio
 class TestStewardInvokeWithCapRetryWiring:
     """_invoke_with_session must delegate the main session to the shared
-    ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``rebuild_prompt``
+    ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``build_prompt``
     and ``max_cap_retries`` hooks and doing ONLY session-id bookkeeping itself.
 
     These tests patch ``invoke_with_cap_retry`` directly so the wiring contract
@@ -375,8 +375,8 @@ class TestStewardInvokeWithCapRetryWiring:
         assert kwargs['max_cap_retries'] == _MAX_CAP_RETRIES
         assert kwargs['backend'] == mock_config.backends.steward
         assert kwargs['config_dir'] == steward._config_dir
-        assert callable(kwargs['rebuild_prompt'])
-        assert asyncio.iscoroutinefunction(kwargs['rebuild_prompt'])
+        assert callable(kwargs['build_prompt'])
+        assert asyncio.iscoroutinefunction(kwargs['build_prompt'])
         assert kwargs['prompt'] == 'handle this escalation'
         assert kwargs['system_prompt'] == STEWARD.system_prompt
         assert kwargs['cwd'] == worktree
@@ -430,10 +430,10 @@ class TestStewardInvokeWithCapRetryWiring:
 
         assert steward._session_id == 'sess-x'
 
-    async def test_rebuild_prompt_hook_regathers_pending_and_rebuilds_initial(
+    async def test_build_prompt_hook_regathers_pending_and_rebuilds_initial(
         self, steward, worktree, mock_mcp, mock_briefing,
     ):
-        """The rebuild_prompt closure re-reads the live record, re-queries pending
+        """The build_prompt closure re-reads the live record, re-queries pending
         escalations and calls build_steward_initial_prompt with both."""
         live = _make_escalation(detail='as filed')
         esc = dataclasses.replace(live, detail='handled copy', summary='handled summary')
@@ -454,8 +454,8 @@ class TestStewardInvokeWithCapRetryWiring:
                 escalation=esc,
             )
 
-        rebuild_prompt = mock_iwcr.call_args.kwargs['rebuild_prompt']
-        result = await rebuild_prompt()
+        build_prompt = mock_iwcr.call_args.kwargs['build_prompt']
+        result = await build_prompt()
 
         steward.escalation_queue.get.assert_called_with(esc.id)
         steward.escalation_queue.get_by_task.assert_called_with(
@@ -588,7 +588,7 @@ class TestStewardWedgeGuardInheritance:
         second_call = mock_invoke.call_args_list[1]
         assert 'resume_session_id' not in second_call.kwargs
         # The fresh retry must rebuild full context via the steward's
-        # rebuild_prompt closure — NOT reuse the stale continuation prompt
+        # build_prompt closure — NOT reuse the stale continuation prompt
         # ('handle this escalation') that is only valid inside the wedged
         # session (reviewer_comprehensive: robustness_context_loss).
         assert second_call.kwargs.get('prompt') == 'REBUILT-INITIAL'
@@ -855,7 +855,7 @@ class TestStewardCapHitBackoff:
             await steward._handle_escalation(esc)
 
             # Called twice: once in _handle_escalation (initial prompt, _session_id=None)
-            # and once in the rebuild_prompt hook (cap hit rebuild, no session to resume)
+            # and once in the build_prompt hook (cap hit rebuild, no session to resume)
             assert mock_briefing.build_steward_initial_prompt.call_count == 2
             # Second invoke call should NOT have resume_session_id
             second_call = mock_invoke.call_args_list[1]

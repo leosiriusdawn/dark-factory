@@ -17,7 +17,8 @@ import pytest
 from _invocation_ledger import invocation_rows
 from _invocation_tokens import agent_result_with_tokens
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.testing_reserve import ReserveClock, reserve_gate
 

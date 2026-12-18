@@ -462,21 +462,28 @@ const NO_BASELINE = { p0: null, state: null, since_ordinal: null };
 // One axis point per entry of `axis`, ordinals 0, 1, ... landing an hour apart
 // and ending at WIRE_AS_OF; each entry overrides its point's fields, so `{}` is
 // a first-parent, first-claim landing. A unit is its merge sha, or for a late
-// claim its own unit of one, unless the entry names it.
+// claim its own unit of one, unless the entry names it. Like the route, a point
+// carries unit_id only when the unit is not its merge sha, git_first_parent
+// only when false and late_claim only when true: an absent key reads as the
+// plain landing's value.
 function qualityAxis(axis) {
   const landedAt = sampleLabels(axis.length);
   return axis.map((overrides, ordinal) => {
+    const { unit_id: unitId, git_first_parent: firstParent = true, late_claim: lateClaim = false, ...fields } = overrides;
     const point = {
       ordinal,
       merge_sha: `sha-${ordinal}`,
       task_id: String(1000 + ordinal),
       landed_at: landedAt[ordinal],
-      git_first_parent: true,
-      late_claim: false,
-      ...overrides,
+      ...fields,
     };
-    const ownUnit = point.late_claim ? `${point.merge_sha}:${point.task_id}` : point.merge_sha;
-    return { ...point, unit_id: overrides.unit_id ?? ownUnit };
+    const unit = unitId ?? (lateClaim ? `${point.merge_sha}:${point.task_id}` : point.merge_sha);
+    return {
+      ...point,
+      ...(unit === point.merge_sha ? {} : { unit_id: unit }),
+      ...(firstParent ? {} : { git_first_parent: false }),
+      ...(lateClaim ? { late_claim: true } : {}),
+    };
   });
 }
 

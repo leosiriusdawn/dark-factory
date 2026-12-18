@@ -283,7 +283,7 @@ async def test_missing_premise_still_escalates_design_concern(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_plan_routes_false_premise_to_handler(tmp_path: Path):
     """_plan() detects false_premise.json and routes to _handle_false_premise_report."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     wt = tmp_path / 'wt'
     f = _make(worktree=wt, project_root=tmp_path / 'proj')
@@ -320,7 +320,7 @@ async def test_plan_routes_false_premise_to_handler(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_simple_task_routes_false_premise_to_handler(tmp_path: Path):
     """_run_single_session() detects false_premise.json and routes to handler."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     wt = tmp_path / 'wt'
     f = _make(worktree=wt, project_root=tmp_path / 'proj')

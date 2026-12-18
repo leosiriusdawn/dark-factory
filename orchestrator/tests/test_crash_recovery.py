@@ -5459,9 +5459,9 @@ class TestCrashRecoveryPromptNote:
         """
         from shared.cli_invoke import (
             CRASH_RECOVERY_RESUME_PROMPT,
-            AgentResult,
             invoke_with_cap_retry,
         )
+        from shared.cli_result import AgentResult
 
         seen: dict = {}
 
@@ -5489,9 +5489,9 @@ class TestCrashRecoveryPromptNote:
         """
         from shared.cli_invoke import (
             CRASH_RECOVERY_RESUME_PROMPT,
-            AgentResult,
             invoke_with_cap_retry,
         )
+        from shared.cli_result import AgentResult
 
         seen: dict = {}
 

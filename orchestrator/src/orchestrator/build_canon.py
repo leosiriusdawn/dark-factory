@@ -7,7 +7,6 @@ import logging
 import os
 import secrets
 import shlex
-import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
@@ -45,7 +44,8 @@ class LegLauncher:
 
     @classmethod
     def through(cls, primitive: Path) -> LegLauncher:
-        return cls((sys.executable, '-I', str(primitive), 'exec', '--'))
+        """Through *primitive*, run by its own shebang: the project chooses its interpreter, not this process."""
+        return cls((str(primitive), 'exec', '--'))
 
     def shell_command(self, cmd: str, nice: Sequence[str]) -> str:
         """The verify leg's shell string: nice outermost, then the primitive, then bash."""

@@ -33,14 +33,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import fixed_prompt
-from shared.cli_invoke import (
-    TranscriptWatch,
-    count_transcript_turns,
-    is_timed_out_with_progress,
-    is_zero_output_timeout,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import is_timed_out_with_progress, is_zero_output_timeout
 from shared.config_dir import TaskConfigDir
+from shared.transcript import count_transcript_turns
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER

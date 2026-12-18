@@ -47,7 +47,7 @@ from _queued_work_launch_rig import LaunchRig, build_launch_rig
 from _queued_work_rig import Rig, build_rig, offer, rig_config, running
 from _scheduler_owner import Schedulers
 from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
-from _workflow_helpers import agent_side_artifacts
+from _workflow_helpers import agent_side_artifacts, built_prompt
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
@@ -483,7 +483,7 @@ class ScriptedAgents:
         cwd = Path(kwargs['cwd'])
         git_dir = Path((await git(cwd, 'rev-parse', '--absolute-git-dir')).strip())
         self.calls.append(AgentCall(
-            task_id=task_id, role=role, cwd=cwd, prompt=str(kwargs.get('prompt', '')),
+            task_id=task_id, role=role, cwd=cwd, prompt=await built_prompt(kwargs),
             head=await rev_parse(cwd, 'HEAD'),
             rebasing=(git_dir / 'rebase-merge').exists() or (git_dir / 'rebase-apply').exists(),
         ))

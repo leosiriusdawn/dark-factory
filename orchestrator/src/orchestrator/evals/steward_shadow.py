@@ -344,7 +344,7 @@ async def run_steward_l0(
         resume_prior_total_cost_usd=armed_prior,
     )
 
-    async def rebuild_prompt() -> str:
+    async def build_prompt() -> str:
         fresh = StewardBriefingChoice(
             initial=True, resume_session_id=None, handled=choice.handled,
             earlier_attempts=choice.earlier_attempts,
@@ -361,7 +361,7 @@ async def run_steward_l0(
             f'Shadow steward cell {cell.cell_id} ({arm})',
             invoke_fn=invoke_with_unserved_recorder,
             backend=request.candidate.backend,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             resume_delivers_prompt=True,
             timeout_seconds=base_config.timeouts.steward,
             **kwargs,

@@ -194,13 +194,18 @@ class FleetCensus:
     count was not recorded, so the fleet is sized to the census above, not to
     that peak.
 
-    The quality store was re-measured live on 2026-12-01 10:05Z (task 12324):
-    3,902,351 bytes at ``?project=dark-factory&window=all``, 4,512 landings,
-    each a point on 14 metric series, and 420 module rows. Live fills 12 of
-    the 14 series (charter_blocked and reverts are all-null), and the fleet
-    fills the same 12. The module table covers only the last 28 days of
-    landings; at one module per landing, two hours apart, the fleet serves
-    337 rows of its 420-module pool. Only that root is budgeted.
+    The quality store was re-measured on 2026-12-18 14:00Z (task 12325),
+    superseding task 12324's 2026-12-01 census of 4,512 landings and 420
+    module rows: 5,317 landings, each a point on 14 metric series, and 569
+    module rows. Live served 5,011,081 bytes at
+    ``?project=dark-factory&window=all`` (5,316 landings) before task 12325
+    rounded the rolling bands and EWMA lines to 4 significant digits and
+    dropped default-valued axis fields; the same store served by that
+    change's code is 3,260,946 bytes. Live fills 12 of the 14 series
+    (charter_blocked and reverts are all-null), and the fleet fills the same
+    12. The module table covers only the last 28 days of landings; at one
+    module per landing, two hours apart, the fleet serves 337 rows of its
+    569-module pool. Only that root is budgeted.
 
     The snapshot diff was measured on 2026-11-14 from the pair df's snapshot
     series will hold between its committed baseline
@@ -401,7 +406,7 @@ CENSUS = FleetCensus(
         ('add_system_record', 'write'), ('find_tasks_by_metadata', 'read'), ('task_combined', 'write'),
         ('update_edge', 'write'), ('remove_dependency', 'write'),
     )),
-    quality=QualityShape(landings=4512, modules=420, snapshot_diff_chars=470_807),
+    quality=QualityShape(landings=5317, modules=569, snapshot_diff_chars=470_807),
     memory_evals=(
         MemoryEvalShape(
             'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=33,

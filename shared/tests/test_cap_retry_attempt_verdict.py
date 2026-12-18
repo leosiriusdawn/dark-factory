@@ -50,7 +50,7 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
         AgentResult(success=False, output=_CAP_TEXT, session_id='sess-2', cost_usd=0.25, turns=1),
         AgentResult(success=True, output='done', cost_usd=1.23),
     )
-    rebuild_prompt = AsyncMock(return_value='rebuilt')
+    build_prompt = AsyncMock(return_value='rebuilt')
     try:
         with (
             patch.object(gate, 'before_invoke', AsyncMock(return_value=_forged_lease())),
@@ -63,12 +63,12 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
                 cost_store=cost_store,
                 prompt='real task',
                 resume_session_id='sess-crashed',
-                rebuild_prompt=rebuild_prompt,
+                build_prompt=build_prompt,
             )
         assert len(cli.calls) == 1
         assert cli.calls[0]['resume_session_id'] == 'sess-crashed'
         assert (result.success, result.resume_fallbacks, result.retry_aborted) == (False, 0, False)
-        rebuild_prompt.assert_not_awaited()
+        build_prompt.assert_not_awaited()
         sleep.assert_not_awaited()
 
         assert gate.cumulative_cost == pytest.approx(0.25)
