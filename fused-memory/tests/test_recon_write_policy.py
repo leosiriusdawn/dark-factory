@@ -18,6 +18,7 @@ fixtures from ``test_task_write_agent_id.py`` and live further down this file.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -2645,6 +2646,56 @@ class TestGate2PendingAwaitingDependency:
 
         assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
         taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        """The dispatch write rides set_task_status under _write_lock, so a dispatch
+        that raced a rule-6 recon cancel is refused at the terminal-exit gate rather
+        than overwriting it."""
+        row = _task_8162(dependencies=[9739])
+        written: list[str] = []
+        entered = asyncio.Event()
+        released = asyncio.Event()
+
+        async def get_task(*args, **kwargs):
+            return dict(row)
+
+        async def write_status(task_id, status, *args, **kwargs):
+            row['status'] = status
+            written.append(status)
+            return {'success': True}
+
+        async def statuses(project_root, tag=None, ids=None):
+            if ids is None:
+                return {}  # the cancel-children gate's project-wide read
+            entered.set()
+            await released.wait()
+            return {'9739': 'in-progress'}
+
+        taskmaster.get_task = AsyncMock(side_effect=get_task)
+        taskmaster.set_task_status = AsyncMock(side_effect=write_status)
+        taskmaster.set_status_and_stamp_audit = AsyncMock(side_effect=write_status)
+        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
+        self._force_orchestrator_live(monkeypatch)
+
+        recon = asyncio.create_task(self._cancel(interceptor))
+        await entered.wait()
+        claim = asyncio.create_task(interceptor.set_task_status(
+            '8162', 'in-progress', '/project',
+            claimant_run_id='run-8162',
+            heartbeat_at=_heartbeat(_FRESH_HEARTBEAT),
+            agent_id='orchestrator',  # ORCHESTRATOR_MCP_IDENTITY
+        ))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        released.set()
+        recon_result, claim_result = await asyncio.gather(recon, claim)
+
+        assert recon_result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+        assert claim_result.get('error') == 'terminal_exit_rejected'
+        assert written == ['cancelled']
 
 
 class _FakeStatusReader:
