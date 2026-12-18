@@ -338,10 +338,10 @@ class TestCapHitNowUsingExtraSemantics:
 
 
 class TestCapAttribution:
-    """A detected cap: which account it marks, the gate's pause, the loop, cost rows.
+    """An observed cap: which account it marks, the gate's pause, the loop, cost rows.
 
-    Token-routing basics (by token, unknown token, no token) are pinned by
-    TestCapDetectionPatterns; this class covers the rest of the cap's effects.
+    Token-routing basics (by token, unknown token) are pinned by
+    TestCapObservation; this class covers the rest of the cap's effects.
     """
 
     _CAP = "You've hit your usage limit"
@@ -352,16 +352,17 @@ class TestCapAttribution:
         before = gate.account_snapshot()
 
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            result = gate.detect_cap_hit('', self._CAP, oauth_token='unknown-token')
+            decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._CAP))
 
-        assert result is False
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
         assert gate.account_snapshot() == before
         assert any('no matching account' in r.message.lower() for r in caplog.records)
 
     def test_cap_on_a_claimed_probe_ends_the_claim(self):
         gate = make_gate(['a'])
-        drive_to(gate, 'a', AccountPhase.PROBE_IN_FLIGHT)
-        gate.detect_cap_hit('', self._CAP, oauth_token=token_for('a'))
+        lease = claim_probe(gate, 'a')
+        decision = InvokeSlot(gate, lease).observe(failed_attempt(self._CAP))
+        assert decision.verdict is AccountVerdict.CAPPED
         assert account(gate, 'a').phase is AccountPhase.CAPPED
         assert gate.probe_in_flight_account_names == ()
 
@@ -374,7 +375,7 @@ class TestCapAttribution:
     def test_cap_that_pauses_the_gate_starts_the_pause_clock(self):
         gate = make_gate(['a'])
         assert gate.total_pause_secs == 0
-        gate.detect_cap_hit('', f'{self._CAP} · resets in 0m', oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt(cap_banner(timedelta(0))))
         assert gate.is_paused is True
         assert 'usage limit' in gate.paused_reason
         pass_a_clock_tick()
@@ -383,15 +384,18 @@ class TestCapAttribution:
         assert gate.total_pause_secs > 0
 
     def test_repeat_cap_does_not_restart_the_pause(self):
-        """A repeat detection on a CAPPED account takes no edge, so the pause does not start over.
+        """A repeat cap on a CAPPED account takes no edge, so the pause does not start over.
 
-        Only the recorded reason pins it. The pause clock is ``datetime.now``
-        with no injected clock, so a restarted pause and a continued one read
-        alike here: a few microseconds of pause either way.
+        The repeat arrives on a lease an in-flight call took before the first
+        cap. Only the recorded reason pins it. The pause clock is
+        ``datetime.now`` with no injected clock, so a restarted pause and a
+        continued one read alike here: a few microseconds of pause either way.
         """
         gate = make_gate(['a'])
-        gate.detect_cap_hit('', f'{self._CAP} · resets in 2h', oauth_token=token_for('a'))
-        gate.detect_cap_hit('', f'{self._CAP} · resets in 3h', oauth_token=token_for('a'))
+        held = held_lease(gate, 'a')
+        observe_alone(gate, 'a', failed_attempt(f'{self._CAP} · resets in 2h'))
+        decision = InvokeSlot(gate, held).observe(failed_attempt(f'{self._CAP} · resets in 3h'))
+        assert decision.verdict is AccountVerdict.CAPPED
         assert gate.is_paused is True
         assert 'resets in 2h' in gate.paused_reason
 
@@ -400,7 +404,7 @@ class TestCapAttribution:
         recorder = SleepRecorder().install(monkeypatch)
         gate = make_gate(['a'], wait_for_reset=True)
         try:
-            gate.detect_cap_hit('', f'{self._CAP} · resets in 1h', oauth_token=token_for('a'))
+            observe_alone(gate, 'a', failed_attempt(f'{self._CAP} · resets in 1h'))
             await recorder.wait_parked()
             assert recorder.slept == [300]
         finally:
@@ -412,7 +416,7 @@ class TestCapAttribution:
         watch = TaskWatch()
         gate = make_gate(['a'], wait_for_reset=False)
         try:
-            gate.detect_cap_hit('', f'{self._CAP} · resets in 1h', oauth_token=token_for('a'))
+            observe_alone(gate, 'a', failed_attempt(f'{self._CAP} · resets in 1h'))
             await asyncio.sleep(0)  # one real yield: a started loop would record its first wait
             assert watch.live() == set()  # no cost store, so a started task could only be a loop
             assert recorder.slept == []
@@ -422,12 +426,12 @@ class TestCapAttribution:
     def test_closes_gate_when_all_capped(self):
         gate = make_gate(['a', 'b'])
         drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate.detect_cap_hit('', self._CAP, oauth_token=token_for('b'))
+        observe_alone(gate, 'b', failed_attempt(self._CAP))
         assert gate.is_paused is True
 
     def test_does_not_close_gate_when_others_uncapped(self):
         gate = make_gate(['a', 'b'])
-        gate.detect_cap_hit('', self._CAP, oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt(self._CAP))
         assert gate.is_paused is False
 
     @pytest.mark.asyncio
@@ -453,18 +457,23 @@ class TestCapAttribution:
         """
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
-        gate.detect_cap_hit('', self._CAP, oauth_token=token_for('a'))
+        observe_alone(gate, 'a', failed_attempt(self._CAP))
         await gate.flush_events()
         assert [(row.event_type, set(row.details or ())) for row in store.rows] == [('cap_hit', {'reason'})]
 
     @pytest.mark.asyncio
     async def test_repeat_cap_writes_no_second_row(self):
+        """A repeat cap on a lease held from before the first writes no second cap_hit.
+
+        The stale lease adds its own lease_stale row, so only cap_hit rows are counted.
+        """
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
-        gate.detect_cap_hit('', self._CAP, oauth_token=token_for('a'))
-        gate.detect_cap_hit('', self._CAP, oauth_token=token_for('a'))
+        held = held_lease(gate, 'a')
+        observe_alone(gate, 'a', failed_attempt(self._CAP))
+        InvokeSlot(gate, held).observe(failed_attempt(self._CAP))
         await gate.flush_events()
-        assert [row.event_type for row in store.rows] == ['cap_hit']
+        assert len(store.of_type('cap_hit')) == 1
 
 
 # =========================================================================
@@ -473,7 +482,7 @@ class TestCapAttribution:
 
 
 class TestNearCapAttribution:
-    """A detected near-cap: which account it marks, logging, and cost rows.
+    """An observed near-cap: which account it marks, logging, and cost rows.
 
     Token-routing basics are pinned by TestNearCapStateDistinction.
     """
@@ -483,7 +492,7 @@ class TestNearCapAttribution:
     def test_marks_correct_account_by_token_and_logs(self, caplog):
         gate = make_gate(['a', 'b'])
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('b'))
+            observe_alone(gate, 'b', failed_attempt(self._NEAR))
         assert account(gate, 'b').near_cap is True
         assert account(gate, 'a').near_cap is False
         # Neither account should be capped — near-cap only
@@ -494,8 +503,8 @@ class TestNearCapAttribution:
         gate = make_gate(['a'])
         drive_to(gate, 'a', AccountPhase.CAPPED)
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            result = gate.detect_cap_hit('', self._NEAR, oauth_token='unknown-token')
-        assert result is False
+            decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._NEAR))
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
         assert any('no matching account' in r.message.lower() for r in caplog.records)
         assert account(gate, 'a').near_cap is False
 
@@ -503,7 +512,7 @@ class TestNearCapAttribution:
         """Explicit unknown token does not mark near_cap on any account, even if first is capped."""
         gate = make_gate(['a', 'b'])
         drive_to(gate, 'a', AccountPhase.CAPPED)
-        gate.detect_cap_hit('', self._NEAR, oauth_token='unknown-token')
+        InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._NEAR))
         assert [snap.near_cap for snap in gate.account_snapshot()] == [False, False]
 
     @pytest.mark.asyncio
@@ -515,8 +524,8 @@ class TestNearCapAttribution:
         store = RecordingCostStore()
         gate = make_gate(['a'], cost_store=store)
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
-            gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
-            gate.detect_cap_hit('', self._NEAR, oauth_token=token_for('a'))
+            observe_alone(gate, 'a', failed_attempt(self._NEAR))
+            observe_alone(gate, 'a', failed_attempt(self._NEAR))
         await gate.flush_events()
         assert account(gate, 'a').near_cap is True
         assert [row.event_type for row in store.rows] == ['near_cap', 'near_cap']
@@ -533,20 +542,13 @@ class TestNearCapAttribution:
 
 
 class TestTokenResolution:
-    """Which account a detection lands on: token match, else the first open account.
+    """Which account an observed cap lands on: the one holding the lease's token, or none.
 
-    The by-token, unknown-token and no-token basics are pinned by
-    TestCapDetectionPatterns and TestNearCapStateDistinction.
+    The by-token and unknown-token basics are pinned by TestCapObservation and
+    TestNearCapStateDistinction.
     """
 
     _CAP = "You've hit your usage limit"
-
-    def test_no_token_cap_skips_a_capped_account(self):
-        """No token (no identity) skips capped accounts in the first-open fallback."""
-        gate = make_gate(['a', 'b'])
-        drive_to(gate, 'a', AccountPhase.CAPPED)
-        assert gate.detect_cap_hit('', self._CAP, oauth_token=None) is True
-        assert gate.capped_account_names == ('a', 'b')
 
     def test_unknown_token_logs_config_drift_debug(self, caplog):
         """Explicit unknown token logs a config-drift breadcrumb at DEBUG level (not WARNING).
@@ -557,8 +559,8 @@ class TestTokenResolution:
         """
         gate = make_gate(['a', 'b'])
         with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            result = gate.detect_cap_hit('', self._CAP, oauth_token='unknown-token')
-        assert result is False
+            decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._CAP))
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
         assert any('config drift' in r.message.lower() for r in caplog.records)
         # Must be DEBUG, not WARNING — the 'no matching account' line owns the WARNING
         assert not any(
@@ -571,23 +573,25 @@ class TestTokenResolution:
         drive_to(gate, 'a', AccountPhase.CAPPED)
         drive_to(gate, 'b', AccountPhase.CAPPED)
         before = gate.account_snapshot()
-        assert gate.detect_cap_hit('', self._CAP, oauth_token='unknown-token') is False
+        decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._CAP))
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
         assert gate.account_snapshot() == before
 
     def test_empty_pool_resolves_nothing(self):
         gate = make_gate([])
-        assert gate.detect_cap_hit('', self._CAP, oauth_token='any-token') is False
+        decision = InvokeSlot(gate, foreign_lease()).observe(failed_attempt(self._CAP))
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
         assert gate.account_snapshot() == ()
 
     def test_token_match_preferred_even_when_capped(self):
-        """Token match wins over the open-account fallback, even if the matched account is capped."""
+        """A late cap lands on the lease's account even when it is capped and another is open."""
         gate = make_gate(['a', 'b'])
+        held = held_lease(gate, 'a')
         drive_to(gate, 'a', AccountPhase.CAPPED)
         assert account(gate, 'a').resets_at is None
 
-        assert gate.detect_cap_hit(
-            '', f'{self._CAP} · resets in 2h', oauth_token=token_for('a'),
-        ) is True
+        decision = InvokeSlot(gate, held).observe(failed_attempt(f'{self._CAP} · resets in 2h'))
+        assert decision.verdict is AccountVerdict.CAPPED
 
         # The repeat landed on 'a' (its reset is refreshed), not on open 'b'.
         assert gate.capped_account_names == ('a',)
