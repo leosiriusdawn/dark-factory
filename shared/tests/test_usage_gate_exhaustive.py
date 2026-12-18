@@ -328,14 +328,15 @@ class TestCapHitNowUsingExtraSemantics:
         assert gate.is_paused is True
 
     def test_now_using_extra_parses_resets_at_from_message(self):
-        """The cap parses 'resets in 4h' and carries a reset ~4h ahead."""
+        """The cap parses 'resets in 4h': 4h after the classifier's clock read, which the
+        observe brackets."""
         gate = make_gate(['a'])
         before = datetime.now(UTC)
         observe_alone(gate, 'a', failed_attempt(self._MSG))
+        after = datetime.now(UTC)
         resets_at = account(gate, 'a').resets_at
         assert resets_at is not None
-        expected = before + timedelta(hours=4)
-        assert abs((resets_at - expected).total_seconds()) < 5
+        assert before + timedelta(hours=4) <= resets_at <= after + timedelta(hours=4)
 
 
 # =========================================================================

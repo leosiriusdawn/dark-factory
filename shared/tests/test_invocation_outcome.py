@@ -1226,9 +1226,10 @@ class TestClassifyInvocationBackends:
         [('gemini', 'insufficient_quota'), ('codex', 'RESOURCE_EXHAUSTED')],
     )
     def test_one_backends_pattern_is_not_a_cap_for_the_other(self, backend, text):
+        """Neither a cap nor a near-cap: a plain failure, which touches no account."""
         result = AgentResult(success=False, output='', stderr=text)
         outcome = classify_invocation(result, strict_confirm=True, backend=backend)
-        assert not isinstance(outcome, CapHit)
+        assert isinstance(outcome, Failure)
 
     @pytest.mark.parametrize('backend', ['codex', 'gemini'])
     def test_a_claude_cap_banner_is_a_cap_for_every_backend(self, backend):

@@ -13,8 +13,9 @@ collecting it. Nothing here names a private attribute of the gate.
 - :func:`failed_attempt` is a failed CLI attempt carrying banner text;
   :func:`held_lease` a lease an in-flight sibling call took before later
   edges, whose late verdict goes through the Q4 stale-lease path; and
-  :func:`foreign_lease` a lease whose token the gate no longer knows, as after
-  a SIGHUP token refresh.
+  :func:`foreign_lease` a lease on an account a SIGHUP reload removed: its token
+  resolves to no account, and it is also stale, so an observe on it takes the
+  Q4 stale-lease path too.
 - :class:`SleepRecorder` stands in for ``asyncio.sleep`` while the gate's
   probe loops run (they take no clock): it records each wait, returns at once
   a given number of times, then parks until ``gate.shutdown()`` cancels the
@@ -148,10 +149,15 @@ def held_lease(gate: UsageGate, name: str) -> AccountLease:
 
 
 def foreign_lease(token: str = 'unknown-token') -> AccountLease:
-    """A lease whose *token* no account of the gate holds, as after a SIGHUP refreshed it.
+    """A lease on account ``'gone'``, as a SIGHUP reload that removed the account leaves it.
 
-    A cap observed on it resolves to no account: ``UNATTRIBUTED_CAP``, with no
-    account state changed.
+    No account of the gate holds *token*, so a cap observed on it resolves to
+    no account: ``UNATTRIBUTED_CAP``, with no account state changed. The gate
+    has no account ``'gone'`` either, so the lease is also stale
+    (``gate.lease_is_current`` is False): every observe on it first takes the
+    Q4 stale-lease path, logging a 'stale lease' WARNING and firing a
+    ``lease_stale`` cost event for ``'gone'``. A test counting WARNINGs or
+    cost rows sees those too.
     """
     return AccountLease(name='gone', token=token, generation=0)
 

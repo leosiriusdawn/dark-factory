@@ -91,8 +91,8 @@ class FakeClock:
 
     The calendar (WEDNESDAY and its offsets) lies in the real future, so a dated cap banner
     names a calendar reset exactly: ``drive_to`` carries only a future reset. A test reopens a
-    cap with ``reopen`` (``drive_to`` to PROBING), which stands in for the wall clock reaching
-    the reset; the gate's cap sweep never reads this clock.
+    cap with ``to_probing`` (``drive_to`` to PROBING), which stands in for the wall clock
+    reaching the reset; the gate's cap sweep never reads this clock.
     """
 
     def __init__(self, now: datetime = WEDNESDAY) -> None:
@@ -165,8 +165,14 @@ def cap(gate: UsageGate, name: str, *, resets_at: datetime | None = None) -> Non
     drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
 
 
-def reopen(gate: UsageGate, name: str) -> None:
-    """Reopen capped account *name* for its probe, as the clock reaching its reset does."""
+def to_probing(gate: UsageGate, name: str) -> None:
+    """Drive *name* to PROBING, as the clock reaching its reset does.
+
+    A capped account is reopened at its own reset. An AVAILABLE one is first capped until
+    now through ``drive_to``'s AVAILABLE -> PROBING route, which leases it and observes a
+    real cap before the reopen: that cap writes a ``cap_hit`` row, and the lease moves the
+    gate's last-leased (failover) account, though the test never capped it.
+    """
     drive_to(gate, name, AccountPhase.PROBING)
 
 
@@ -329,7 +335,7 @@ class TestProbingReserve:
     async def test_only_an_admitted_caller_claims_the_probe_slot(self, tmp_path: Path) -> None:
         gate = make_reserve_gate(tmp_path, clock=FakeClock())
         cap_all_but(gate, RESERVE)
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
 
         assert gate.try_lease(work_class=LOW) is None
         assert gate.probe_in_flight_account_names == ()
@@ -588,11 +594,11 @@ class TestScheduleDrift:
         ]
         assert await events(store, 'reserve_schedule_drift') == expected
 
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
         cap(gate, RESERVE, resets_at=NEXT_RESET + timedelta(minutes=50))
         assert await events(store, 'reserve_schedule_drift') == expected
 
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
         refused = gate.reserve_refusal(LOW)
         assert refused is not None
         assert refused.release_at == RELEASE_AT
@@ -627,7 +633,7 @@ class TestWithoutAStore:
 
         cap(gate, RESERVE, resets_at=NEXT_RESET + timedelta(hours=1))
         cap_all_but(gate, RESERVE)
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
         auth_fail(gate, RESERVE)
 
         assert gate.capped_account_names == ACCOUNTS[:-1]
@@ -874,7 +880,7 @@ class TestReserveWaitRouting:
         self, tmp_path: Path
     ) -> None:
         gate, _ = refused_state(tmp_path)
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
 
         with pytest.raises(PoolFrozen) as raised:
             await asyncio.wait_for(gate.before_invoke(work_class=LOW, park=False), timeout=1)
@@ -996,7 +1002,7 @@ class TestReserveWaitWakes:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path, probe_slot_hold_secs=3600)
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
         waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
         await let_run()
 
@@ -1096,7 +1102,7 @@ class TestTransitionsWakeTheWait:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path)
-        reopen(gate, RESERVE)
+        to_probing(gate, RESERVE)
 
         waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
         await let_run()

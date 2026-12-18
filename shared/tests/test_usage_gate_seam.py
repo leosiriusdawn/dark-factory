@@ -13,6 +13,7 @@ gate path its docstring names, or a suite built on it tests something else.
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import timedelta
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from _usage_gate_seam import (
     BUDGET_ABORT,
     NOT_SERVED,
     SERVED,
+    RecordingCostStore,
     account,
     auth_rejected,
     cap_result,
@@ -74,7 +76,9 @@ def test_each_canned_stdout_yields_the_verdict_it_claims(
 # ── attempts and leases ──────────────────────────────────────────────────────
 
 
-def make_gate(account_names: list[str]) -> UsageGate:
+def make_gate(
+    account_names: list[str], *, cost_store: RecordingCostStore | None = None,
+) -> UsageGate:
     """A real gate over *account_names*, each holding :func:`token_for` its name."""
     env_vars = {f'TEST_TOKEN_{name.upper()}': token_for(name) for name in account_names}
     config = UsageCapConfig(accounts=[
@@ -82,7 +86,7 @@ def make_gate(account_names: list[str]) -> UsageGate:
         for name in account_names
     ])
     with patch.dict(os.environ, env_vars):
-        return UsageGate(config)
+        return UsageGate(config, cost_store=cost_store)
 
 
 class TestFailedAttempt:
@@ -142,3 +146,21 @@ class TestForeignLease:
 
         assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
         assert gate.account_snapshot() == before
+
+    async def test_it_is_also_stale_so_an_observe_takes_the_q4_path(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = RecordingCostStore()
+        gate = make_gate(['a', 'b'], cost_store=store)
+        lease = foreign_lease()
+        assert gate.lease_is_current(lease) is False
+
+        with caplog.at_level(logging.WARNING, logger='shared.usage_gate'):
+            InvokeSlot(gate, lease).observe(failed_attempt(cap_banner(timedelta(hours=2))))
+        await gate.flush_events()
+
+        assert [row.account_name for row in store.of_type('lease_stale')] == ['gone']
+        assert [
+            record.levelno for record in caplog.records if 'stale lease' in record.getMessage()
+        ] == [logging.WARNING]
+        await gate.shutdown()
