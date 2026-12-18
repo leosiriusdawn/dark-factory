@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import accumulate, groupby
+from itertools import accumulate, groupby, pairwise
 from types import MappingProxyType
 from typing import TypeVar
 
@@ -735,15 +735,9 @@ class _Track:
     point_at: tuple[int, ...] = ()
     point_prefix: tuple[float, ...] = (0.0,)
     uniform: tuple[tuple[int, int, float], ...] = ()
+    uniform_ends: tuple[int, ...] = ()
     gaps: tuple[tuple[int, int, HoleReason], ...] = ()
-
-    @property
-    def uniform_ends(self) -> tuple[int, ...]:
-        return tuple(end for _, end, _ in self.uniform)
-
-    @property
-    def gap_ends(self) -> tuple[int, ...]:
-        return tuple(end for _, end, _ in self.gaps)
+    gap_ends: tuple[int, ...] = ()
 
 
 def _make_track(
@@ -752,11 +746,15 @@ def _make_track(
     gaps: Iterable[tuple[int, int, HoleReason]] = (),
 ) -> _Track:
     ordered = sorted(points, key=lambda point: point[0])
+    spread = tuple(sorted(uniform))
+    holes = tuple(sorted(gaps, key=lambda gap: gap[0]))
     return _Track(
         point_at=tuple(at for at, _ in ordered),
         point_prefix=tuple(accumulate((weight for _, weight in ordered), initial=0.0)),
-        uniform=tuple(sorted(uniform)),
-        gaps=tuple(sorted(gaps)),
+        uniform=spread,
+        uniform_ends=tuple(end for _, end, _ in spread),
+        gaps=holes,
+        gap_ends=tuple(end for _, end, _ in holes),
     )
 
 
@@ -795,6 +793,7 @@ class _TrackContext:
     """What every normaliser may read besides its own key's items and frame."""
 
     now: int
+    span_start: int
     domain_start: int  # span.start - trailing: the earliest instant any value reads
     signed: bool
     cumulative_mode: CumulativeMode
@@ -891,10 +890,64 @@ def _hourly_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackC
     return _make_track((), uniform, gaps)
 
 
-def _pending_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
-    if items:
-        raise NotImplementedError(f'source {key!r}: this source kind arrives in a later step')
-    return _Track()
+def _cadence_seconds(cadence: Sequence[tuple[timedelta | None, float]], age: int) -> float:
+    """The expected spacing of a sample *age* microseconds old (the last tier past every bound)."""
+    for bound, seconds in cadence:
+        if bound is None or age <= _micros(bound):
+            return seconds
+    return cadence[-1][1]
+
+
+def _gap_limit(ctx: _TrackContext, older: int) -> float:
+    """Microseconds after the sample at *older* beyond which the collector missed a beat.
+
+    Judged at the OLDER sample's age, so a pair straddling the raw/hourly
+    retention boundary is held to the hourly cadence (§6 row 5).
+    """
+    return 2.0 * _cadence_seconds(ctx.cadence, ctx.now - older) * _MICROSECONDS_PER_SECOND
+
+
+def _cumulative_track(key: str, items: Sequence[object], frame: _Frame, ctx: _TrackContext) -> _Track:
+    """Each sample's increment from its predecessor as a point mass at the sample (C1 item 4).
+
+    Under net_clamped a negative increment counts as zero and its magnitude is
+    added to ``reopens``. A pair further apart than twice the cadence is a
+    ``collector_gap`` whose increment is dropped, never dumped on the
+    returning sample; so is the stretch before the first sample and after a
+    late last one.
+    """
+    readings: list[tuple[int, float]] = []
+    for item in _items_of(key, items, CumulativeSample, SourceKind.CUMULATIVE_SAMPLES):
+        at, value = _to_us(item.at), float(item.value)
+        if at > ctx.now:
+            ctx.tally.future_excluded += 1
+        elif not math.isfinite(value):
+            ctx.tally.non_finite_excluded += 1
+        else:
+            readings.append((at, value))
+    readings.sort(key=lambda reading: reading[0])
+    support = frame.support
+    domain_start = ctx.domain_start if support is None else max(ctx.domain_start, support)
+    if not readings:
+        return _make_track((), (), [(domain_start, max(domain_start, frame.end), HoleReason.COLLECTOR_GAP)])
+    gaps: list[tuple[int, int, HoleReason]] = []
+    if readings[0][0] > domain_start:
+        gaps.append((domain_start, readings[0][0], HoleReason.COLLECTOR_GAP))
+    points: list[tuple[int, float]] = []
+    for (older, before), (at, after) in pairwise(readings):
+        if at - older > _gap_limit(ctx, older):
+            gaps.append((older, at, HoleReason.COLLECTOR_GAP))
+            continue
+        increment = after - before
+        if increment < 0 and ctx.cumulative_mode is CumulativeMode.NET_CLAMPED:
+            if at >= ctx.span_start:
+                ctx.tally.reopens += -increment
+            increment = 0.0
+        points.append((at, increment))
+    last = readings[-1][0]
+    if frame.end - last > _gap_limit(ctx, last):
+        gaps.append((last, frame.end, HoleReason.COLLECTOR_GAP))
+    return _make_track(points, (), gaps)
 
 
 _Normaliser = Callable[[str, Sequence[object], _Frame, _TrackContext], _Track]
@@ -902,7 +955,7 @@ _Normaliser = Callable[[str, Sequence[object], _Frame, _TrackContext], _Track]
 _NORMALISERS: Mapping[SourceKind, _Normaliser] = MappingProxyType({
     SourceKind.WEIGHTED_INSTANTS: _weighted_track,
     SourceKind.HOURLY_COUNTS: _hourly_track,
-    SourceKind.CUMULATIVE_SAMPLES: _pending_track,
+    SourceKind.CUMULATIVE_SAMPLES: _cumulative_track,
 })
 
 
@@ -1380,6 +1433,56 @@ def _primary_keys(
     return primary
 
 
+def _resolve_cumulative_mode(signed: bool, cumulative_mode: CumulativeMode | str | None) -> CumulativeMode:
+    """C1 item 4 ties the mode to the sign, so an explicit mode may only restate it."""
+    if not isinstance(signed, bool):
+        raise ValueError(f'signed must be a bool, got signed={signed!r}')
+    derived = CumulativeMode.NET_SIGNED if signed else CumulativeMode.NET_CLAMPED
+    if cumulative_mode is None:
+        return derived
+    mode = _parse_enum(CumulativeMode, 'cumulative_mode', cumulative_mode)
+    if mode is not derived:
+        raise ValueError(
+            f'cumulative_mode={mode.value!r} contradicts signed={signed!r}: a signed series '
+            f'uses net_signed and an unsigned one net_clamped (leave cumulative_mode None to derive it)',
+        )
+    return mode
+
+
+def _validate_cadence(
+    sample_cadence: Sequence[tuple[timedelta | None, float]],
+) -> tuple[tuple[timedelta | None, float], ...]:
+    """Tiers of (max sample age, expected seconds between samples), youngest first."""
+    tiers = tuple(sample_cadence)
+    if not tiers:
+        raise ValueError('sample_cadence must hold at least one (age, cadence_seconds) tier, got ()')
+    previous: timedelta | None = None
+    for index, tier in enumerate(tiers):
+        if not (isinstance(tier, tuple) and len(tier) == 2):
+            raise ValueError(f'sample_cadence[{index}] must be an (age, cadence_seconds) pair, got {tier!r}')
+        age, cadence = tier
+        if age is None and index != len(tiers) - 1:
+            raise ValueError(
+                f'sample_cadence[{index}] has no age bound, which only the last tier may omit: '
+                f'sample_cadence={tiers!r}',
+            )
+        if age is not None and (
+            not isinstance(age, timedelta) or age <= timedelta(0)
+            or (previous is not None and age <= previous)
+        ):
+            raise ValueError(
+                f'sample_cadence ages must be positive and strictly ascend, got '
+                f'sample_cadence[{index}] age={age!r} after {previous!r}',
+            )
+        seconds = _require_number('build_rate_series', f'sample_cadence[{index}] cadence', cadence)
+        if not (math.isfinite(seconds) and seconds > 0):
+            raise ValueError(
+                f'sample_cadence[{index}] cadence must be finite and > 0, got cadence={cadence!r}',
+            )
+        previous = age
+    return tiers
+
+
 def _sorted_marks(marks: Sequence[RateMark]) -> tuple[RateMark, ...]:
     for index, mark in enumerate(marks):
         if not isinstance(mark, RateMark):
@@ -1426,6 +1529,8 @@ def build_rate_series(
     now = _require_aware('now', now)
     store_epoch = None if store_epoch is None else _require_aware('store_epoch', store_epoch)
     _check_parameters(unit, rate_scale_seconds, min_coverage_fraction, min_partial_exposure)
+    mode = _resolve_cumulative_mode(signed, cumulative_mode)
+    cadence = _validate_cadence(sample_cadence)
     keys = _source_keys(sources)
     span = _resolve_span(fixed, now, store_epoch, any(len(sources[key]) for key in keys))
     spec = fixed if fixed is not None else _resolve_all_spec(span.start, span.end)
@@ -1435,10 +1540,11 @@ def build_rate_series(
     tally = _Tally()
     context = _TrackContext(
         now=_to_us(now),
+        span_start=_to_us(span.start),
         domain_start=_to_us(span.start - grid.trailing),
         signed=signed,
-        cumulative_mode=CumulativeMode.NET_SIGNED if signed else CumulativeMode.NET_CLAMPED,
-        cadence=tuple(sample_cadence),
+        cumulative_mode=mode,
+        cadence=cadence,
         tally=tally,
     )
     required = min_coverage_fraction if kind is SourceKind.CUMULATIVE_SAMPLES else 1.0

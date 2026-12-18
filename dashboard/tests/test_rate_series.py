@@ -1127,7 +1127,9 @@ class TestCollectorGaps:
         assert series.headline.by_key['done'].total == pytest.approx(
             math.fsum(count for count in counts if count is not None),
         )
-        assert (series.headline.by_key['done'].total or 0) < 100
+        # 20 covered hours of 6 increments, plus the left-closed one at span.start: the
+        # 100-task jump reported at 08:00 is in neither the bins nor the total.
+        assert series.headline.by_key['done'].total == 121.0
 
     def test_a_lower_coverage_floor_admits_thin_windows(self):
         series = _cumulative(sources={'done': _gapped_counter()}, min_coverage_fraction=0.2)
