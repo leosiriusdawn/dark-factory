@@ -2304,7 +2304,6 @@ class Harness:
         # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
         # merge_request and the stranded reaper take merge holds through the intake.
         self._recovered_merge_holds: RecoveredMergeHolds | None = None
-        self._recovered_merge_owner: RecoveredMergeOwner | None = None
         self._merge_hold_intake: MergeHoldIntake | None = None
         self._rejoin_wait: RejoinWaitPass | None = None
         # Remote verify host health for the PROCESS lifetime (task 6670, PRD
@@ -14428,7 +14427,9 @@ class Harness:
         left (plans/one-merge-request-per-task-prd.md D19): the stamp, not a
         request, owns that hold until the task is dispatched.
         """
-        holds, owner = self._build_unawaited_merge_owners()
+        holds, owner, intake = self._build_merge_hold_parts()
+        self._recovered_merge_holds = holds
+        self._merge_hold_intake = intake
         report = await recover_pending_merges(
             self._merge_store,
             self._merge_queue,
@@ -14461,12 +14462,14 @@ class Harness:
         )
         return report
 
-    def _build_unawaited_merge_owners(self) -> tuple[RecoveredMergeHolds, RecoveredMergeOwner]:
-        """Build, once per start, the holds, owner and intake of merges no workflow awaits.
+    def _build_merge_hold_parts(
+        self,
+    ) -> tuple[RecoveredMergeHolds, RecoveredMergeOwner, MergeHoldIntake]:
+        """The holds, owner and intake of merges no workflow awaits, built once per start.
 
-        Step 1c0a builds them before it recovers the journal, so a recovery
-        failure still leaves ``merge_request`` an intake (task 10214). The
-        recovered requests and every submission that takes a hold share them.
+        Step 1c0a builds and stores them before it recovers the journal, so a
+        recovery failure still leaves ``merge_request`` an intake (task 10214).
+        The recovered requests and every submission that takes a hold share them.
         """
         holds = RecoveredMergeHolds(
             self.scheduler, lock_depth=self.config.lock_depth, event_store=self.event_store,
@@ -14484,22 +14487,20 @@ class Harness:
                 f'{self.config.git.branch_prefix}{request.task_id}',
             ),
         )
-        self._recovered_merge_holds = holds
-        self._recovered_merge_owner = owner
-        self._merge_hold_intake = MergeHoldIntake(
+        intake = MergeHoldIntake(
             tasks=self.scheduler,
             branch_files=self.git_ops,
             holds=holds,
             owner=owner,
             schedule=self._schedule_coro_threadsafe,
         )
-        return holds, owner
+        return holds, owner, intake
 
     async def prepare_merge_hold(self, task_id: str, branch: QueuedBranch) -> IntakeHold | None:
         """The file hold a merge of *branch* for task *task_id* takes at intake, if any (task 10214).
 
-        ``merge_hold_intake.py::MergeHoldIntake.prepare``; None until step
-        1c0a has built the intake.
+        ``merge_hold_intake.py::MergeHoldIntake.prepare``, which never raises;
+        None until step 1c0a has built the intake.
         """
         if self._merge_hold_intake is None:
             logger.debug('No merge hold intake before step 1c0a: task %s takes no hold', task_id)

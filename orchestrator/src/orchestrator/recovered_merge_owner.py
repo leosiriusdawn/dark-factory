@@ -253,12 +253,12 @@ class RecoveredMergeOwner:
             workflow_attached = entry is not None and entry.has_workflow_waiter()
             schedule(
                 self.settle(request, outcome, workflow_attached=workflow_attached),
-                label=f'recovered-merge-outcome task {request.task_id}',
+                label=f'{_route(request)}-merge-outcome task {request.task_id}',
             )
         except Exception:
             logger.warning(
-                'Recovered merge request %s for task %s: could not schedule its '
-                'outcome — nothing settled', request.request_id, request.task_id,
+                '%s %s for task %s: could not schedule its outcome — nothing settled',
+                _request_noun(request), request.request_id, request.task_id,
                 exc_info=True,
             )
 
@@ -270,13 +270,13 @@ class RecoveredMergeOwner:
             settled = await self._settle(request, outcome, workflow_attached=workflow_attached)
         except Exception:
             logger.warning(
-                'Recovered merge request %s for task %s: settling outcome %s raised',
+                '%s %s for task %s: settling outcome %s raised', _request_noun(request),
                 request.request_id, request.task_id, outcome.status, exc_info=True,
             )
             settled = Settled.RAISED
         else:
             logger.info(
-                'Recovered merge request %s for task %s finished %s: %s',
+                '%s %s for task %s finished %s: %s', _request_noun(request),
                 request.request_id, request.task_id, outcome.status, settled.value,
             )
         if not self._keeps_hold(settled):
@@ -295,8 +295,8 @@ class RecoveredMergeOwner:
             self.holds.release(request.task_id, request.request_id)
         except Exception:
             logger.warning(
-                'Task %s: ending the hold restored for recovered merge request %s '
-                'raised', request.task_id, request.request_id, exc_info=True,
+                'Task %s: ending the hold of %s %s raised', request.task_id,
+                _request_noun(request).lower(), request.request_id, exc_info=True,
             )
 
     def _workflow_holds(self, request: RecoveredRequest) -> bool:
@@ -323,8 +323,8 @@ class RecoveredMergeOwner:
             return await self._rejoin(request, outcome, kind)
         if outcome.status not in DURABLE_MERGE_FAILURE_STATUSES:
             logger.error(
-                'Recovered merge request %s: UNCLASSIFIED merge status %r for task '
-                '%s — treating it as a durable failure', request.request_id,
+                '%s %s: UNCLASSIFIED merge status %r for task %s — treating it as a '
+                'durable failure', _request_noun(request), request.request_id,
                 outcome.status, tid,
             )
         return await self._block_and_escalate(request, outcome)
@@ -348,8 +348,9 @@ class RecoveredMergeOwner:
             written = await self.tasks.stamp_rejoin_then_pend(tid, stamp)
         except RejoinStampUnwritten:
             logger.warning(
-                'Task %s: the rejoin stamp for recovered merge request %s did not '
-                'reach the store; blocking instead', tid, request.request_id, exc_info=True,
+                'Task %s: the rejoin stamp for %s %s did not reach the store; '
+                'blocking instead', tid, _request_noun(request).lower(),
+                request.request_id, exc_info=True,
             )
             return await self._block_and_escalate(request, outcome, extra_lines=(
                 'The rejoin stamp did not reach the store, so the task did not '
@@ -357,9 +358,9 @@ class RecoveredMergeOwner:
             ))
         except Exception:
             logger.warning(
-                'Task %s: the rejoin stamp for recovered merge request %s landed, but '
-                'pending the task raised; the stranded sweep pends the stamped row',
-                tid, request.request_id, exc_info=True,
+                'Task %s: the rejoin stamp for %s %s landed, but pending the task '
+                'raised; the stranded sweep pends the stamped row',
+                tid, _request_noun(request).lower(), request.request_id, exc_info=True,
             )
         else:
             if written is RejoinWrite.BOUND_REACHED:
@@ -380,9 +381,9 @@ class RecoveredMergeOwner:
             return await self.branch_tip(request)
         except Exception:
             logger.warning(
-                'Task %s: reading the branch tip for the rejoin stamp of recovered '
-                'merge request %s raised; stamping no tip', request.task_id,
-                request.request_id, exc_info=True,
+                'Task %s: reading the branch tip for the rejoin stamp of %s %s '
+                'raised; stamping no tip', request.task_id,
+                _request_noun(request).lower(), request.request_id, exc_info=True,
             )
             return None
 
@@ -393,8 +394,8 @@ class RecoveredMergeOwner:
             self.holds.hand_to_stamp(request.task_id, request.request_id, stamp)
         except Exception:
             logger.warning(
-                'Task %s: handing the hold restored for recovered merge request %s '
-                'to its rejoin stamp raised', request.task_id, request.request_id,
+                'Task %s: handing the hold of %s %s to its rejoin stamp raised',
+                request.task_id, _request_noun(request).lower(), request.request_id,
                 exc_info=True,
             )
 
@@ -418,8 +419,8 @@ class RecoveredMergeOwner:
             await self.tasks.clear_claim_then_set_status(tid, TaskStatus.BLOCKED)
         except Exception:
             logger.warning(
-                'Task %s: blocking after recovered merge request %s finished did '
-                'not reach the store', tid, request.request_id, exc_info=True,
+                'Task %s: blocking after %s %s finished did not reach the store',
+                tid, _request_noun(request).lower(), request.request_id, exc_info=True,
             )
             return _BlockAttempt(left=live, written=False)
         return _BlockAttempt(left=live, written=True)
@@ -468,9 +469,9 @@ class RecoveredMergeOwner:
         tid = request.task_id
         if self.escalations is None:
             logger.warning(
-                'Task %s: recovered merge request %s halted the merge queue (%s) '
-                'with no escalation queue to file on — orphan halt; release it '
-                'with unhalt_merge_queue', tid, request.request_id, outcome.status,
+                'Task %s: %s %s halted the merge queue (%s) with no escalation queue '
+                'to file on — orphan halt; release it with unhalt_merge_queue',
+                tid, _request_noun(request).lower(), request.request_id, outcome.status,
             )
             return
         if self._halt_is_ownerless():
@@ -486,7 +487,7 @@ class RecoveredMergeOwner:
                 level=1,
             )
             submit_halt_owning_escalation(self.escalations, self.merge_halt, esc)
-            self._emit_created(esc, outcome)
+            self._emit_created(esc, outcome, request)
             return
         halt = self.merge_halt
         owner = halt.halt_owner_esc_id if halt is not None else None
@@ -536,9 +537,11 @@ class RecoveredMergeOwner:
             level=1,
         )
         self.escalations.submit(esc)
-        self._emit_created(esc, outcome)
+        self._emit_created(esc, outcome, request)
 
-    def _emit_created(self, esc: Escalation, outcome: MergeOutcome) -> None:
+    def _emit_created(
+        self, esc: Escalation, outcome: MergeOutcome, request: RecoveredRequest,
+    ) -> None:
         if self.event_store is not None:
             self.event_store.emit(
                 EventType.escalation_created,
@@ -552,8 +555,8 @@ class RecoveredMergeOwner:
                 },
             )
         logger.warning(
-            'Filed L1 %s (%s) for task %s: recovered merge request finished %s',
-            esc.id, esc.category, esc.task_id, outcome.status,
+            'Filed L1 %s (%s) for task %s: %s %s finished %s', esc.id, esc.category,
+            esc.task_id, _request_noun(request).lower(), request.request_id, outcome.status,
         )
 
 
@@ -563,14 +566,18 @@ _ROUTE_LINES: Mapping[str, str] = MappingProxyType({
     MergeRoute.STRANDED_REAPER: (
         'was submitted by the stranded verified-green reaper (stranded-reaper)'
     ),
-    MergeRoute.ARCHITECT_DESYNC: (
-        "was submitted at the architect's ready-to-merge desync exit (architect-desync)"
-    ),
 })
+"""The routes whose requests this owner adopts. An architect-desync request is
+awaited by its workflow until a restart, after which it reads restart-recovery,
+so it has no line; :func:`_recovered_line` falls back to naming the route."""
 
 
 def _is_restart_recovery(request: RecoveredRequest) -> bool:
     return request.route in (None, MergeRoute.RESTART_RECOVERY)
+
+
+def _route(request: RecoveredRequest) -> str:
+    return MergeRoute.RESTART_RECOVERY if request.route is None else request.route
 
 
 def _request_noun(request: RecoveredRequest) -> str:
@@ -579,7 +586,7 @@ def _request_noun(request: RecoveredRequest) -> str:
 
 def _recovered_line(request: RecoveredRequest) -> str:
     """One sentence naming the door *request* entered by, and so why no workflow awaited it."""
-    route = MergeRoute.RESTART_RECOVERY if request.route is None else request.route
+    route = _route(request)
     how = _ROUTE_LINES.get(route, f'entered the merge queue by route {route}')
     return (
         f'Merge request {request.request_id} for task {request.task_id} {how}, '

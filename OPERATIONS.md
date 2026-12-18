@@ -3243,7 +3243,11 @@ merge request's hold, which the new request inherits.
 of kind `submitted_request`. With `early_start` on, a start that takes one of
 its files is built on it (see "Starts on queued work" above). With
 `early_start` off, that start waits. A held task in `blocked`, `deferred` or
-`merge-deferred` is never started by the hold.
+`merge-deferred` is never started by the hold. A `pending` holder is refused
+a start of its own while its merge is queued only with `early_start` on (its
+own attempt is sealed). With it off, the task can be dispatched while its
+merge is queued: its workflow's claim takes over the hold, and the owner then
+leaves the merge's outcome to that workflow.
 
 **How to read it.**
 

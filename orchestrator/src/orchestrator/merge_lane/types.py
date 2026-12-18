@@ -1147,10 +1147,12 @@ SubmitterLane: TypeAlias = Literal['high', 'normal']
 
 
 class MergeRoute(StrEnum):
-    """The door a merge request entered the lane by, when no workflow submitted it.
+    """The door a merge request entered the lane by, when not by a workflow's ordinary merge phase.
 
     Read by :func:`orchestrator.merge_lane.intake._emit_merge_queued`, which
-    writes it as the ``merge_queued`` event's ``data['source']``.
+    writes it as the ``merge_queued`` event's ``data['source']``, and by
+    ``orchestrator/src/orchestrator/recovered_merge_owner.py::RecoveredMergeOwner``,
+    whose log lines and L1 text name the door of a request it owns.
     """
 
     MCP = 'mcp'
@@ -1256,7 +1258,7 @@ class MergeRequest:
     recovered request does. Owner: task 11062, the merge lane's register of
     restart state."""
     route: MergeRoute | None = field(default=None, kw_only=True)
-    """The door this request entered by; None for a workflow submission.
+    """The door this request entered by; None for an ordinary workflow merge phase.
 
     Restart disposition (INV-15): replaced. The journal does not carry it; a
     request rebuilt at start-up says :attr:`MergeRoute.RESTART_RECOVERY`."""
