@@ -7923,6 +7923,24 @@ check.
   the others. The rest are recorded `unexamined`, the run is partial
   (`adjudication_capped`, exit 0) and does not move the window, so later runs
   drain a backlog a batch at a time (task 6188).
+- **Which account it runs on.** Every adjudicator call of `sweep`,
+  `plan --from-adjudicator` and `calibrate` runs on the fleet account pool,
+  the roster that fused-memory's top-level `usage_cap` names
+  (`config/usage-accounts.yaml`), never on the host's `~/.claude` login (Leo's
+  ruling 2026-12-18, task 10768). The script opens the pool itself
+  (`fused-memory/src/fused_memory/maintenance/adjudicator_pool.py::maintenance_pool`)
+  with the default-credential fallback forced off. The `CLAUDE_OAUTH_TOKEN_*`
+  tokens come from the repo `.env`: the wrapper sources it and the script loads
+  it as well, so a hand run of the script needs no exported token (one that is
+  exported wins over the file's). A run where no pool account resolves is
+  refused with exit 2 before any run starts, naming the roster, each account
+  and its token variable. The calls are background work under the role `link_adjudicator`,
+  so during the reserve account's protected window they are kept off it unless
+  the roster's `reserve.admit_background_roles` lists that role
+  (§"The allowance reserve"). Each call's invocations row names the account it
+  ran on, and the gate's account events are recorded under the same run id.
+  `fused-memory/scripts/eval_link_adjudicator.py` scores a real arm on the same
+  pool and refuses the same way; a run of only the `fake` arm needs no account.
 - **When it writes.** It writes only when `link_heal.writes: true` is set, no
   `--dry-run` is given, and the latest calibration of the adjudicator's exact
   model and prompt version passed. The prompt version is the sha256 of the
@@ -8068,7 +8086,8 @@ check.
 - **Exit codes.** 0 when the run is complete, or partial only by the write or
   adjudication cap or stale skips. 1 on a read, adjudication or write failure,
   a stopped run, or a report or metrics it could not write.
-  2 when the run was refused before it started.
+  2 when the run was refused before it started, including when no pool
+  account resolved.
 
 ### Transcript secret sweep (02:30)
 
@@ -8255,6 +8274,22 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   **identity** is the model as configured together with the sha256 of the
   prompt. Each judge call is recorded in the invocations ledger under the
   `overtaken_claim_adjudicator` role.
+- **Which account it runs on.** Every judge call runs on the fleet account
+  pool, the roster that fused-memory's top-level `usage_cap` names
+  (`config/usage-accounts.yaml`), never on the host's `~/.claude` login (Leo's
+  ruling 2026-12-18, task 10768). The sweep opens the pool itself
+  (`fused-memory/src/fused_memory/maintenance/adjudicator_pool.py::maintenance_pool`)
+  with the default-credential fallback forced off. The `CLAUDE_OAUTH_TOKEN_*`
+  tokens come from the repo `.env`: the wrapper sources it and the script loads
+  it as well, so a hand run of the script needs no exported token (one that is
+  exported wins over the file's). A run where no pool account resolves is
+  refused with exit 2 before any run starts, naming the roster, each account
+  and its token variable. The calls are background work under the role
+  `overtaken_claim_adjudicator`, so during the reserve account's protected
+  window they are kept off it unless the roster's
+  `reserve.admit_background_roles` lists that role (§"The allowance reserve").
+  Each call's invocations row names the account it ran on, and the gate's
+  account events are recorded under the same run id.
 - **Each claim is judged once.** A task link is judged again only after its
   task was seen unfinished since the verdict. An `overtaken` file marker is
   never judged again; a `holds` or `unclear` one waits for a further commit
@@ -8364,8 +8399,8 @@ timer is installed: `systemctl --user list-timers --all` is the check.
 - **Exit codes.** 0 when the run is complete. 1 when a judgment, read or write
   failed, or the report could not be written; for the wrapper, also when
   `roots` or a rebuild failed. 2 when the run was refused before it began: the
-  lock is held, the server or the census did not answer, or the calibration
-  file is invalid.
+  lock is held, the server or the census did not answer, the calibration
+  file is invalid, or no pool account resolved.
 
 ### Legibility trickle accounts (03:00)
 
