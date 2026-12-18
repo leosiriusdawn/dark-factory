@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _falkordb_soak_fixtures import GRAPH, sampled_backend_module
+from _falkordb_soak_fixtures import sample as _sample
+from _falkordb_soak_fixtures import vector as _vector
 from _fm_helpers import load_script_module
 from falkordb.execution_plan import ExecutionPlan
 from graphiti_core.edges import EntityEdge, EpisodicEdge
@@ -28,27 +31,6 @@ from redis.exceptions import ResponseError
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_workload.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_workload')
 
-GRAPH = 'soak_graph'
-
-
-def _vector(seed: int) -> tuple[float, ...]:
-    return tuple(float(seed * 10 + k) for k in range(4))
-
-
-def _sample(entities: int = 4, edges: int = 4) -> Any:
-    return _mod.Sample(
-        graph=GRAPH,
-        seed=7,
-        entities=tuple(
-            _mod.SampledEntity(uuid=f'ent-{n}', name=f'entity name {n}', name_embedding=_vector(n))
-            for n in range(entities)
-        ),
-        edges=tuple(
-            _mod.SampledEdge(uuid=f'edge-{n}', fact=f'fact number {n}', fact_embedding=_vector(100 + n),
-                             source_uuid=f'ent-{n}', target_uuid=f'ent-{(n + 1) % entities}')
-            for n in range(edges)
-        ),
-    )
 
 
 class FakeClock:
@@ -146,38 +128,6 @@ class TestSelectSample:
         assert sorted(row['uuid'] for row in choice.edges) == ['r000', 'r001']
 
 
-class TestRefusingDoubles:
-    @pytest.mark.asyncio
-    async def test_the_embedder_returns_the_sampled_vector_for_a_sampled_text(self) -> None:
-        embedder = _mod.SampledVectorEmbedder(_sample())
-
-        assert await embedder.create('fact number 2') == list(_vector(102))
-        assert await embedder.create(['entity name 1']) == list(_vector(1))
-        assert await embedder.create_batch(['entity name 0', 'fact number 3']) == [
-            list(_vector(0)), list(_vector(103))]
-
-    @pytest.mark.asyncio
-    async def test_the_embedder_refuses_an_unsampled_text_naming_it(self) -> None:
-        embedder = _mod.SampledVectorEmbedder(_sample())
-
-        with pytest.raises(_mod.UnsampledText, match='an invented query'):
-            await embedder.create('an invented query')
-
-    @pytest.mark.asyncio
-    async def test_the_llm_double_refuses_every_generate_call(self) -> None:
-        from graphiti_core.prompts.models import Message
-
-        llm = _mod.RefusingLLMClient()
-
-        with pytest.raises(_mod.LLMCallRefused):
-            await llm.generate_response([Message(role='user', content='extract entities')])
-
-    @pytest.mark.asyncio
-    async def test_the_cross_encoder_double_refuses_ranking(self) -> None:
-        with pytest.raises(_mod.LLMCallRefused):
-            await _mod.RefusingCrossEncoder().rank('query', ['passage'])
-
-
 class TestEpisodeWriteBatch:
     def test_the_batch_has_one_episode_three_entities_two_edges_and_their_mentions(self) -> None:
         batch = _mod.episode_write_batch(_sample(), 1, 0)
@@ -272,7 +222,7 @@ class TestRunSequential:
         recorder, clock = _mod.CypherRecorder(), FakeClock()
 
         async def refused(i: int) -> None:
-            raise _mod.UnsampledText('no sampled vector for text')
+            raise sampled_backend_module.UnsampledText('no sampled vector for text')
 
         record = await _mod.run_sequential([_mod.Op('search_nodes', _mod.OpKind.READ, refused)], SHAPE,
                                            recorder, clock)
