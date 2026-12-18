@@ -1056,3 +1056,190 @@ class TestAStampOwnedHoldIsAWorkingAttempt:
 
         keys = list(lock_keys(scene.harness, _ROW35_FILES, 'P'))
         assert scene.scheduler.lock_table.blockers('P', keys) == [Blocker(key, _TID, BlockerKind.HELD)]
+
+
+# ---------------------------------------------------------------------------
+# task 10214 — a merge submitted for a task no workflow holds takes the free
+# keys at submit, as a sealed hand-carry attempt counted by the one count
+# ---------------------------------------------------------------------------
+
+
+def _submitted(request_id: str = 'mr-submitted', task_id: str = _TID) -> SimpleNamespace:
+    """A merge request submitted through the MCP tool, its outcome unset."""
+    return SimpleNamespace(
+        task_id=task_id, request_id=request_id, route='mcp',
+        result=asyncio.get_running_loop().create_future(),
+    )
+
+
+async def _submit_scene(
+    schedulers: Schedulers, tmp_path: Path, *, switch: bool | None = None,
+) -> tuple[_Scene, RecoveredMergeHolds]:
+    """The scene after step 1c0a recovered nothing; the holds registry it built."""
+    scene = _scene(schedulers, tmp_path, switch=switch)
+    await recover_requests(scene.harness)
+    holds = scene.harness._recovered_merge_holds
+    assert holds is not None
+    return scene, holds
+
+
+async def _dispatch(scene: _Scene, tid: str, files: list[str]) -> None:
+    """Dispatch task *tid* declaring *files*, as a running workflow holds them."""
+    scene.scheduler.get_tasks = AsyncMock(return_value=[make_task(tid, 'high', files)])
+    scene.scheduler.finish_startup()
+    assert await dispatch_all(scene.scheduler) == [tid]
+
+
+@pytest.mark.asyncio
+class TestASubmittedMergeTakesItsFreeKeys:
+    async def test_free_keys_are_taken_as_the_submitted_request_s_hold(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path)
+        request = _submitted()
+
+        acquisition = holds.take_for_merge(request, holds.keys_for(_TID, _FILES))
+
+        keys = lock_keys(scene.harness, _FILES, _TID)
+        assert tuple(sorted(acquisition.acquired)) == keys
+        assert acquisition.contested == ()
+        assert held_by_task(scene.scheduler)[_TID] == keys
+        [acquired] = event_data(scene.store, 'lock_acquired', _TID)
+        assert acquired['reason'] == LockRestoreReason.SUBMITTED_MERGE == 'submitted_merge'
+        assert _restored_kind(scene.scheduler) is RestoredHoldKind.SUBMITTED_REQUEST
+        assert holds.holds(_TID, request.request_id)
+
+    async def test_the_hold_is_a_sealed_hand_carry_attempt_with_the_switch_on(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path, switch=True)
+
+        holds.take_for_merge(_submitted(), holds.keys_for(_TID, _FILES))
+
+        attempt = scene.scheduler.attempts.current(_TID)
+        assert attempt is not None
+        assert scene.scheduler.attempts.state(attempt) is AttemptState.SEALED
+
+    async def test_a_key_a_running_writer_holds_is_named_and_the_rest_taken(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path)
+        await _dispatch(scene, '60', ['a.py'])
+        [a_key] = lock_keys(scene.harness, ['a.py'], _TID)
+        [b_key] = lock_keys(scene.harness, ['b.py'], _TID)
+
+        acquisition = holds.take_for_merge(_submitted(), holds.keys_for(_TID, _FILES))
+
+        assert list(acquisition.contested) == [Blocker(a_key, '60', BlockerKind.HELD)]
+        assert held_by_task(scene.scheduler)[_TID] == (b_key,)
+        assert scene.store.fetch_events_by_type('recovered_merge_hold_incomplete') == []
+
+    @pytest.mark.parametrize('switch', [True, False], ids=['switch-on', 'switch-off'])
+    async def test_a_key_only_another_recovered_request_holds_is_shared_with_the_switch_on(
+        self, schedulers: Schedulers, tmp_path: Path, switch: bool,
+    ) -> None:
+        scene = _scene(schedulers, tmp_path, switch=switch)
+        await journal_merge_request(scene.harness, '41', task_files=list(_ROW35_FILES))
+        await scene.harness._recover_pending_merges()
+        holds = scene.harness._recovered_merge_holds
+        assert holds is not None
+        [key] = lock_keys(scene.harness, _ROW35_FILES, _TID)
+        assert key in scene.scheduler.lock_table.held_modules('41')
+
+        acquisition = holds.take_for_merge(_submitted(), holds.keys_for(_TID, _ROW35_FILES))
+
+        assert (key in scene.scheduler.lock_table.held_modules(_TID)) is switch
+        assert [blocker.owner for blocker in acquisition.contested] == ([] if switch else ['41'])
+
+
+@pytest.mark.asyncio
+class TestNoWorkflowHolds:
+    async def test_a_task_holding_nothing(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        _scene_, holds = await _submit_scene(schedulers, tmp_path)
+
+        assert holds.no_workflow_holds(_TID)
+
+    async def test_a_task_whose_locks_are_a_submitted_hold(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        _scene_, holds = await _submit_scene(schedulers, tmp_path)
+        holds.take_for_merge(_submitted(), holds.keys_for(_TID, _FILES))
+
+        assert holds.no_workflow_holds(_TID)
+
+    async def test_a_task_whose_locks_are_a_recovered_hold(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene = _scene(schedulers, tmp_path)
+        await journal_merge_request(scene.harness, _TID, task_files=list(_FILES))
+        await scene.harness._recover_pending_merges()
+        holds = scene.harness._recovered_merge_holds
+        assert holds is not None and _TID in held_by_task(scene.scheduler)
+
+        assert holds.no_workflow_holds(_TID)
+
+    async def test_not_a_dispatched_task(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path)
+        await _dispatch(scene, _TID, _FILES)
+
+        assert not holds.no_workflow_holds(_TID)
+
+    async def test_not_a_task_whose_hold_a_stamp_owns(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        _scene_, holds = await _submit_scene(schedulers, tmp_path)
+        request = _submitted()
+        holds.take_for_merge(request, holds.keys_for(_TID, _FILES))
+
+        holds.hand_to_stamp(_TID, request.request_id, _stamp(request.request_id))
+
+        assert not holds.no_workflow_holds(_TID)
+
+
+@pytest.mark.asyncio
+class TestASubmittedHoldEndsWithItsRequest:
+    async def test_a_later_request_inherits_the_hold(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path)
+        first, second = _submitted('mr-first'), _submitted('mr-second')
+        holds.take_for_merge(first, holds.keys_for(_TID, _FILES))
+
+        holds.take_for_merge(second, holds.keys_for(_TID, _FILES))
+
+        assert holds.holds(_TID, second.request_id)
+        assert not holds.holds(_TID, first.request_id)
+        holds.release(_TID, first.request_id)
+        assert held_by_task(scene.scheduler)[_TID] == lock_keys(scene.harness, _FILES, _TID)
+        assert event_data(scene.store, 'lock_released', _TID) == []
+        holds.release(_TID, second.request_id)
+        assert _TID not in held_by_task(scene.scheduler)
+
+    async def test_hand_to_stamp_makes_the_hold_wait_for_a_start(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path)
+        request = _submitted()
+        holds.take_for_merge(request, holds.keys_for(_TID, _FILES))
+        stamp = _stamp(request.request_id)
+
+        holds.hand_to_stamp(_TID, request.request_id, stamp)
+
+        assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
+        assert holds.stamp_owned(_TID) == stamp
+        assert held_by_task(scene.scheduler)[_TID] == lock_keys(scene.harness, _FILES, _TID)
+
+    async def test_release_ends_the_hold_and_its_attempt(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene, holds = await _submit_scene(schedulers, tmp_path, switch=True)
+        request = _submitted()
+        holds.take_for_merge(request, holds.keys_for(_TID, _FILES))
+        attempt = scene.scheduler.attempts.current(_TID)
+        assert attempt is not None
+
+        holds.release(_TID, request.request_id)
+
+        assert _TID not in held_by_task(scene.scheduler)
+        assert scene.scheduler.restored_hold(_TID) is None
+        assert scene.scheduler.attempts.state(attempt) is AttemptState.ENDED
