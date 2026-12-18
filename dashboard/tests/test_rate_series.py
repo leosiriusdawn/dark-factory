@@ -27,6 +27,7 @@ from dashboard.data.rate_series import (
     CalendarUnit,
     FixedStep,
     TickLabel,
+    WeightedInstant,
     align_ceil,
     align_floor,
     build_rate_series,
@@ -335,3 +336,171 @@ def test_all_window_on_a_two_hour_span_uses_quarter_hour_minute_ticks():
 def test_hourly_counts_derive_an_hourly_smooth_step_on_24h():
     assert _build().smooth.step_minutes == 15
     assert _build(source_kind='hourly_counts', unit='ops/hour').smooth.step_minutes == 60
+
+
+# --- Section 1: span, smooth instants, bin edges and ticks -------------------
+
+
+def _smooth_step_of(series) -> FixedStep:
+    """The smooth step a series was built on; only the weekly step uses the Monday origin."""
+    minutes = series.smooth.step_minutes
+    return FixedStep(minutes, origin=MONDAY_1970_EPOCH if minutes == 7 * 1440 else DEFAULT_FIXED_ORIGIN)
+
+
+class TestTwentyFourHourGridAt1347:
+    """§6 row 1 / C1 item 1: an unaligned now, an exact span and a UTC-aligned grid."""
+
+    def test_span_is_exact(self):
+        span = _build().span
+        assert span.start == datetime(2026, 12, 17, 13, 47, tzinfo=UTC)
+        assert span.end == NOW_1347
+        assert span.kind == 'window'
+        assert span.requested_hours == 24.0
+        assert span.truncated is False
+        assert span.truncated_at is None
+
+    def test_exactly_96_in_span_quarter_hour_instants(self):
+        instants = _build().smooth.instants
+        assert len(instants) == 96
+        assert instants[0] == datetime(2026, 12, 17, 14, tzinfo=UTC)
+        assert instants[-1] == datetime(2026, 12, 18, 13, 45, tzinfo=UTC)
+
+    def test_25_hourly_bins_with_partial_ends(self):
+        bins = _build().bins
+        assert bins.width_minutes == 60
+        assert bins.width_months is None
+        assert len(bins.edges) == 25
+        first, last = bins.edges[0], bins.edges[-1]
+        assert (first.start, first.end) == (
+            datetime(2026, 12, 17, 13, tzinfo=UTC), datetime(2026, 12, 17, 14, tzinfo=UTC),
+        )
+        assert first.covered_seconds == 780.0
+        assert first.partial is True
+        assert (last.start, last.end) == (
+            datetime(2026, 12, 18, 13, tzinfo=UTC), datetime(2026, 12, 18, 14, tzinfo=UTC),
+        )
+        assert last.covered_seconds == 2820.0
+        assert last.partial is True
+        assert all(not edge.partial for edge in bins.edges[1:-1])
+
+    def test_ticks_on_three_hour_boundaries(self):
+        ticks = _build().ticks
+        assert [tick.at.hour for tick in ticks] == [15, 18, 21, 0, 3, 6, 9, 12]
+        assert [tick.label for tick in ticks] == [
+            '15:00', '18:00', '21:00', '12-18', '03:00', '06:00', '09:00', '12:00',
+        ]
+
+
+class TestSevenDayGridOnTheWireExample:
+    """C1 item 7: 7d at an hour-aligned now."""
+
+    def test_first_edge_and_instant(self):
+        series = _build(window_key='7d', now=NOW_ALIGNED)
+        first = series.bins.edges[0]
+        assert (first.start, first.end) == (
+            datetime(2026, 12, 11, 12, tzinfo=UTC), datetime(2026, 12, 11, 18, tzinfo=UTC),
+        )
+        assert first.covered_seconds == 14400.0
+        assert first.covered_fraction == pytest.approx(2 / 3)
+        assert series.smooth.instants[0] == datetime(2026, 12, 11, 14, tzinfo=UTC)
+
+    def test_weekday_tick_labels(self):
+        labels = [tick.label for tick in _build(window_key='7d', now=NOW_ALIGNED).ticks]
+        assert labels[0] == 'Sat 12'
+        assert labels[-1] == 'Fri 18'
+        assert len(labels) == 7
+
+    def test_a_bin_aligned_now_ends_the_last_bin_with_no_zero_width_bin(self):
+        now = datetime(2026, 12, 18, 12, tzinfo=UTC)
+        edges = _build(window_key='7d', now=now).bins.edges
+        assert edges[-1].end == now
+        assert edges[-1].partial is False
+        assert all(edge.end > edge.start for edge in edges)
+
+
+class TestAllWindowSpan:
+    def test_observed_span_starts_at_the_store_epoch(self):
+        epoch = NOW_1347 - timedelta(days=30)
+        span = _build(window_key='all', store_epoch=epoch).span
+        assert span.kind == 'observed'
+        assert span.start == epoch
+        assert span.requested_hours is None
+        assert span.truncated is False
+        assert span.truncated_at is None
+
+    def test_an_older_store_is_truncated_to_3650_days(self):
+        span = _build(window_key='all', store_epoch=NOW_1347 - timedelta(days=4000)).span
+        assert span.kind == 'truncated'
+        assert span.truncated is True
+        assert span.truncated_at == NOW_1347 - timedelta(days=3650) == span.start
+
+    def test_no_store_epoch_and_no_evidence_is_a_zero_span(self):
+        series = _build(window_key='all')
+        assert series.span.start == series.span.end == NOW_1347
+        assert series.span.kind == 'observed'
+        assert series.smooth.instants == ()
+        assert series.bins.edges == ()
+        assert series.ticks == ()
+        assert [line.values for line in series.smooth.series] == [()]
+        assert series.headline.mean is None
+        assert series.headline.coverage_state == 'zero_span'
+
+    def test_no_store_epoch_with_evidence_is_refused(self):
+        with pytest.raises(ValueError, match='store_epoch'):
+            _build(
+                window_key='all',
+                sources={'landings': (WeightedInstant(NOW_1347 - timedelta(hours=1)),)},
+            )
+
+
+def test_naive_now_is_refused():
+    with pytest.raises(ValueError, match=r'\bnow\b'):
+        _build(now=datetime(2026, 12, 18, 13, 47))
+
+
+def test_a_non_utc_now_is_normalised():
+    series = _build(now=NOW_1347.astimezone(timezone(timedelta(hours=2))))
+    assert series.span.end == NOW_1347
+    assert series.span.end.utcoffset() == timedelta(0)
+    assert series.span.start.utcoffset() == timedelta(0)
+
+
+_ALL_WINDOW_KEYS = ('24h', '7d', '28d', '30d', '90d', 'all')
+
+
+def _random_now(rng: random.Random) -> datetime:
+    return datetime(2001, 1, 1, tzinfo=UTC) + timedelta(
+        seconds=rng.randrange(0, 25 * 365 * 86400), microseconds=rng.choice([0, rng.randrange(10**6)]),
+    )
+
+
+def _random_window(rng: random.Random, now: datetime) -> dict:
+    window_key = rng.choice(_ALL_WINDOW_KEYS)
+    if window_key != 'all':
+        return {'window_key': window_key}
+    age = timedelta(seconds=rng.choice([
+        rng.uniform(60, 3 * 3600), rng.uniform(3600, 40 * 86400), rng.uniform(86400, 3700 * 86400),
+    ]))
+    return {'window_key': 'all', 'store_epoch': now - age}
+
+
+@pytest.mark.parametrize('seed', range(40))
+def test_grid_properties(seed):
+    rng = random.Random(seed)
+    for _ in range(6):
+        now = _random_now(rng)
+        series = _build(now=now, **_random_window(rng, now))
+        span = series.span
+        step = _smooth_step_of(series)
+        assert all(span.start <= t <= now and align_floor(t, step) == t for t in series.smooth.instants)
+        edges = series.bins.edges
+        assert edges[0].start <= span.start < edges[0].end
+        assert edges[-1].start < now <= edges[-1].end
+        assert all(a.end == b.start for a, b in pairwise(edges))
+        assert sum(edge.covered_seconds for edge in edges) == pytest.approx(
+            (now - span.start).total_seconds(),
+        )
+        assert len(series.smooth.instants) <= 525
+        assert len(edges) <= 125
+        assert len(series.ticks) <= 13
+        assert all(span.start <= tick.at <= now for tick in series.ticks)
