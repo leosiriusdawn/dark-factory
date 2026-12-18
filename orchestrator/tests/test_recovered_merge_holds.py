@@ -146,6 +146,75 @@ class TestRestoreAtStartup:
         assert event_data(store, 'lock_acquired', _TID) == []
 
 
+@pytest.mark.asyncio
+class TestRecordedKeysAreRestoredWhateverTheStatus:
+    """A request that journalled the keys it held at intake (task 10214) restores exactly them."""
+
+    @pytest.mark.parametrize('status', ['merge-deferred', 'blocked', 'deferred', 'in-progress'])
+    async def test_the_recorded_keys_are_held_again_after_recovery(
+        self, schedulers: Schedulers, tmp_path: Path, status: str,
+    ) -> None:
+        h, scheduler, store = _scene(schedulers, tmp_path, status=status, switch=False)
+        keys = lock_keys(h, _FILES, _TID)
+        await journal_merge_request(h, _TID, held_lock_keys=keys)
+
+        await h._recover_pending_merges()
+
+        assert held_by_task(scheduler)[_TID] == keys
+        assert tuple(sorted(held_by_task_on_disk(h)[_TID])) == keys
+        [acquired] = event_data(store, 'lock_acquired', _TID)
+        assert acquired['reason'] == LockRestoreReason.RECOVERED_MERGE
+        assert _restored_kind(scheduler) is RestoredHoldKind.RECOVERED_REQUEST
+
+    async def test_recorded_keys_win_over_the_journalled_task_files(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        h, scheduler, _store = _scene(schedulers, tmp_path, switch=False)
+        await journal_merge_request(
+            h, _TID, task_files=['a.py', 'c.py'], held_lock_keys=lock_keys(h, ['a.py'], _TID),
+        )
+
+        await h._recover_pending_merges()
+
+        assert held_by_task(scheduler)[_TID] == lock_keys(h, ['a.py'], _TID)
+
+    async def test_a_deferred_task_restored_this_way_is_not_started(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        h, scheduler, _store = _scene(schedulers, tmp_path, status='deferred', switch=False)
+        await journal_merge_request(h, _TID, held_lock_keys=lock_keys(h, _FILES, _TID))
+        await h._recover_pending_merges()
+        scheduler.get_tasks = AsyncMock(return_value=[
+            make_task(_TID, 'high', _FILES, status='deferred'),
+            make_task('51', 'high', ['c.py']),
+        ])
+        scheduler.finish_startup()
+
+        assert await dispatch_all(scheduler) == ['51']
+        assert held_by_task(scheduler)[_TID] == lock_keys(h, _FILES, _TID)
+
+    async def test_a_failed_status_read_costs_only_the_unrecorded_requests(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        h, scheduler, store = _scene(schedulers, tmp_path, switch=False)
+        await journal_merge_request(h, _TID, held_lock_keys=lock_keys(h, _FILES, _TID))
+        unrecorded = await journal_merge_request(h, '41', task_files=['c.py'])
+        scheduler.get_statuses = AsyncMock(return_value=({}, RuntimeError('store down')))
+
+        await h._recover_pending_merges()
+
+        assert held_by_task(scheduler) == {_TID: lock_keys(h, _FILES, _TID)}
+        assert event_data(store, 'recovered_merge_hold_incomplete', _TID) == []
+        assert event_data(store, 'recovered_merge_hold_incomplete', '41') == [{
+            'request_id': unrecorded,
+            'cause': 'status_unread',
+            'restored': [],
+            'unheld': list(lock_keys(h, ['c.py'], '41')),
+            'blockers': [],
+            'error': "RuntimeError('store down')",
+        }]
+
+
 def _request() -> SimpleNamespace:
     return recovered_request(_TID, task_files=list(_FILES))
 
