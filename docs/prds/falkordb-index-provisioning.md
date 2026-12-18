@@ -149,6 +149,9 @@ fulltext actually returns rows — because an index can be present in `db.indexe
   deliberately duplicated uuids in other concurrent tests' private graphs, which caused the flake
   behind task 11326. The consequence is the same as above, and deliberate: an unregistered graph gets
   no startup dup-uuid repair, and the remedy is to register it.
+  A registered project whose canonical id is a FalkorDB stopword is excluded from this scope and
+  logged at ERROR (task 10125, FalkorDB#3348); see `plans/falkordb-stopword-in-list-audit.md`
+  §"The latent condition".
 - **D6 — Provision at startup *and* at first write, under a per-group lock.** `_ensure_indices` is
   today reachable only from the startup enumeration, so a graph created later gets nothing until the
   next restart; `autotrade` and `mission_control` are registered projects with no graph yet, so this
