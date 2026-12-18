@@ -2269,9 +2269,14 @@ def create_server(
         unregistered one is rejected with an ``{'error': ...}`` response naming
         the closest registered values.
 
-        *severity* defaults to ``'info'``.  Pass ``'critical'`` or ``'urgent'`` to
-        create a born-at-L2 escalation (``models.BORN_AT_L2_SEVERITIES``) that
-        bypasses the auto-watcher and routes directly to a human.
+        *severity* defaults to ``'info'``.  ``'critical'`` and ``'urgent'`` are
+        reserved for harness sentinel roles (``agent_role`` starting ``harness-``
+        or ``orchestrator-``): only their filings are born at L2
+        (``models.BORN_AT_L2_SEVERITIES``), bypass the auto-watcher and route
+        directly to a human.  From any other ``agent_role`` the server files a
+        ``'critical'`` or ``'urgent'`` request as ``'blocking'`` and appends
+        ``[downgraded:<severity>]`` to the summary; the record then follows the
+        normal path for its level.
         Eval-lane filings (an eval fixture task id or an eval-worktree path, see
         ``shared/src/shared/eval_lane.py``) are filed already-resolved whatever
         the severity, and never reach L1/L2.
@@ -2387,9 +2392,14 @@ def create_server(
         unregistered one is rejected with an ``{'error': ...}`` response naming
         the closest registered values.
 
-        *severity* defaults to ``'blocking'``.  Pass ``'critical'`` or ``'urgent'`` to
-        create a born-at-L2 escalation (``models.BORN_AT_L2_SEVERITIES``) that
-        bypasses the auto-watcher and routes directly to a human.
+        *severity* defaults to ``'blocking'``, the level for every agent filing.
+        ``'critical'`` and ``'urgent'`` are reserved for harness sentinel roles
+        (``agent_role`` starting ``harness-`` or ``orchestrator-``): only their
+        filings are born at L2 (``models.BORN_AT_L2_SEVERITIES``), bypass the
+        auto-watcher and route directly to a human.  From any other
+        ``agent_role`` the server files a ``'critical'`` or ``'urgent'`` request
+        as ``'blocking'`` and appends ``[downgraded:<severity>]`` to the summary;
+        the record then follows the normal path for its level.
         Eval-lane filings (an eval fixture task id or an eval-worktree path, see
         ``shared/src/shared/eval_lane.py``) are filed already-resolved whatever
         the severity or *level*, and never reach L1/L2.
@@ -3600,7 +3610,19 @@ def create_server(
         escalation_id: str,
         project_root: str | None = None,
     ) -> dict[str, Any]:
-        """Get a single escalation by ID."""
+        """Return one escalation record by id, as a full dict (every field,
+        including ``detail``, ``evidence``, ``amendments`` and the resolution
+        fields).
+
+        Looks in the pending queue and then in the resolved/dismissed archive,
+        so a closed record is returned too.  An unknown id returns
+        ``{'error': 'Escalation <id> not found'}``.
+
+        *project_root* — optional.  When given, it must name the project root
+        this store serves; otherwise the call returns ``{'error': ...}`` naming
+        both roots (or naming the reconciliation store, which is never a
+        project queue) and reads nothing.  Omitted, the call is unchanged.
+        """
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
         esc = queue.get(escalation_id)
@@ -3723,25 +3745,10 @@ def create_server(
         APPENDED in declaration order.  *reason* is the free-text why,
         overwritten only when non-empty.
 
-        WHO CAN CALL THIS, stated because it is a real limitation and not an
-        oversight: declaring is **operator/steward/interactive-session only**
-        in this task's scope.  The escalation-watcher-auto rotation — the agent
-        most likely to *notice* that a record is load-bearing — CANNOT declare
-        one: ``orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS``
-        grants it ``stamp_triage`` (the ungated-annotation precedent this tool
-        mirrors) but not ``declare_pin``, and dispatched task agents hold only
-        ``escalate_info`` / ``escalate_blocker``
-        (``orchestrator/src/orchestrator/agents/roles.py``).  Wiring the
-        rotation as a writer is deliberately OUT OF SCOPE here — this task holds
-        no lock on the orchestrator package — so until that follow-up lands, a
-        watcher that spots a candidate pin REPORTS it (its skill says so) and a
-        human or steward runs this tool.  Consequence worth naming: apart from
-        human-curator-gate records, which the deterministic runner files
-        already pinned
-        (``orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin``,
-        task 3346), the refusal gate can only fire for records a human has
-        actually marked, so the surviving sibling pin esc-3105-3 stays protected
-        by prose until someone declares it.
+        Who can call this: operators, interactive sessions and the steward (its
+        role prompt limits it to a pin on something it can name).  No other
+        orchestrator agent role and no escalation-watcher rotation is granted
+        it.
 
         Two deliberate departures from ``stamp_triage``, its structural twin:
 
@@ -3749,15 +3756,10 @@ def create_server(
           declaration is restrictive-only — it can never widen what a
           connection may do, only narrow it — so gating it would let a
           level-capped connection OBSERVE a pin it is forbidden to declare.
-        - **The ``X-Escalation-Identity`` header is NOT read** to override
-          *declared_by*.  ``resolved_by`` / ``triaged_by`` are WHO-acted
-          attributions and the non-spoofable server override is right for
-          those; ``pin_declared_by`` answers a different question — WHAT
-          outside the store relies on this record — and overwriting it with a
-          connection identity would destroy the single fact the field exists to
-          carry, silently converting every declaration into "the watcher
-          connection declared this", which names nothing a closer could go
-          consult.  The asymmetry is deliberate; please do not "fix" it.
+        - **The ``X-Escalation-Identity`` header does not override
+          *declared_by***: *declared_by* names WHAT relies on the record, not
+          who called, and a closer needs it to know what to consult before
+          closing.
 
         Returns the updated record as a full dict on success.  The THREE
         non-success outcomes are distinguished so a caller is not left guessing
@@ -5574,14 +5576,23 @@ def create_server(
 
     @mcp.tool()
     def get_merge_halt_status() -> dict[str, Any]:
-        """Inspect the orchestrator merge queue's halt state.
+        """Report whether this orchestrator's merge queue is halted.
 
-        Wired, the answer carries: ``halted`` — true while any halt holds new
-        merges, the lane halt or the restart drain's admission halt;
-        ``lane_halted`` — the lane halt alone, the one unhalt_merge_queue
-        lifts; ``owner_esc_id`` — the escalation owning the lane halt, or
-        null; ``admission_halt`` — the restart drain's admission halt as
-        {holder, since_ts, reason} (since_ts in epoch seconds), or null.
+        Wired, the answer is ``{wired: True, halted, lane_halted, owner_esc_id,
+        admission_halt}``: ``halted`` — true while any halt holds new merges,
+        the lane halt or the restart drain's admission halt; ``lane_halted`` —
+        the lane halt alone; ``owner_esc_id`` — the escalation owning the lane
+        halt, or null for an operator halt (``halt_merge_queue``) or an
+        orphaned one; ``admission_halt`` — the restart drain's admission halt
+        as {holder, since_ts, reason} (since_ts in epoch seconds), or null.
+
+        A lane halt owned by an open escalation is lifted by resolving that
+        escalation (``resolve_issue``); one with no owner, or whose owner is
+        resolved, dismissed or gone, is lifted with ``unhalt_merge_queue``.
+        The admission halt lifts only when its holder withdraws it.  Returns
+        ``{wired: False}`` when no merge worker is attached, and
+        ``{wired: False, error: ...}`` when the server runs without an
+        orchestrator.
         """
         if harness is None:
             return {'wired': False, 'error': 'escalation server running standalone'}
@@ -5617,18 +5628,36 @@ def create_server(
 
     @mcp.tool()
     def get_merge_queue() -> dict[str, Any]:
-        """Return a live read-only snapshot of the merge worker's queue/pipeline state.
+        """Return a live, read-only snapshot of the merge worker's queue and verify pipeline.
 
-        Shows all in-flight and queued merge requests: entries that are queued
-        (waiting for the merger), merging (merger is building a merge commit),
-        awaiting_verify (waiting in the verifier queue), verifying (active
-        verification), gate_reverify (re-verifying after a rebase), or
-        finalizing (CAS-advancing main).
+        ``entries`` lists every merge request that is queued or in flight,
+        head of line first.  Each entry carries ``task_id``, ``branch``,
+        ``request_id``, ``lane``, ``state``, ``position`` and ``age_secs``
+        (seconds since it was enqueued), plus ``host`` and verify timing once a
+        verify has started.  ``state`` is one of: ``queued`` (waiting for the
+        merger), ``dispatching`` (being dispatched to a verify host),
+        ``merging`` (the merger is building the merge commit, including a
+        re-merge after the merge chain changed), ``awaiting_verify`` (waiting
+        in the verifier queue), ``awaiting_host`` (parked until a verify host
+        is free), ``verifying``, ``gate_reverify`` (re-verifying after a
+        rebase) and ``finalizing`` (advancing main).
 
-        This snapshot captures the blind spot missed by runs.db-events: a
-        genuinely-queued entry with no _merge-* worktree and no merge events.
+        The top level also carries ``depth`` (the number of entries),
+        ``head_of_line`` (the first entry's task id, or None),
+        ``verify_in_progress`` (``{task_id, phase, age_secs, verify_age_secs}``
+        for the verify running now, the head's or one the merger runs inline,
+        else None), ``is_wip_halted`` and ``halt_owner_esc_id`` (the lane halt
+        and the escalation that owns it), ``occupancy`` and ``hosts``
+        (verify-host usage and health) and ``restart_drain``
+        (``admission_halted`` is true while a restart drain refuses new work),
+        plus further diagnostic sections.
+
         A request still waiting for the merger whose outcome is already decided
-        (resolved or cancelled) is never listed.
+        (resolved or cancelled) is not listed; ``merge_status`` answers for any
+        one request, including one that has left the queue.
+
+        Returns ``{'error': ...}`` when no orchestrator or merge worker is
+        attached.
         """
         if merge_queue is None:
             return {'error': 'Merge queue not available — orchestrator not running'}

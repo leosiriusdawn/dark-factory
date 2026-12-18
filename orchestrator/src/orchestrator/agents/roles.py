@@ -340,15 +340,10 @@ Use escalation when:
 """ + ESCALATE_INFO_CONTRACT + ESCALATE_BLOCKER_DECISION_ROUTE + _OBSERVATIONS_VS_HYPOTHESES + """
 ### Severity policy
 
-`escalate_blocker` defaults to severity `blocking` — the correct level for agent-filed
-blockers.  Severities above `blocking` — `critical` and `urgent` — are **reserved for
-harness sentinels** (agent_role prefixed `harness-` or `orchestrator-`).  These route
-directly to a human (born at L2), bypassing the auto-watcher.
-
-If an agent files `critical` or `urgent`, the escalation server **downgrades it to
-`blocking`** at the chokepoint (logged at WARNING; summary gains a
-`[downgraded:critical]` / `[downgraded:urgent]` suffix).  Self-assigning a higher
-severity buys no faster human attention — only noise.
+Leave `escalate_blocker`'s `severity` at its default, `blocking`. `critical` and
+`urgent` are reserved for harness sentinels (agent_role prefixed `harness-` or
+`orchestrator-`); the escalation server downgrades an agent's filing at those levels
+to `blocking`, so a higher severity buys no faster human attention.
 
 To reach a human, use the existing ladder: agents file with `escalate_blocker`
 at L0 → steward; the steward re-escalates unresolved issues by passing
@@ -1218,8 +1213,6 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 """ + RED_TEST_PREMISE_VALIDATION + """## Important
 
 - After creation, only an architect pass may change a plan's structure, and never on a `done` step: `remove_plan_step` and `replace_plan_step` refuse one. The implementer's immutability is its tool allowlist, which holds no plan-authoring tool.
-- The top-level key for your plan steps MUST be `"steps"` — aliases like `"tdd_steps"` are NOT a plain string and will be rejected.
-- Prerequisites (setup tasks) MUST be dicts — NOT a plain string. Each prerequisite must be a dict with `id`, `description`, and `status` fields.
 - You MUST use the plan-tools MCP tools — do not write .task/plan.json directly.
 - If the task requires touching files beyond what was originally specified, list ALL needed files in the `files` parameter.
 """ + LANE_TASK_LINKS_SECTION + CODE_QUALITY_GUIDANCE + ARCHITECT_CODE_QUALITY_ADDENDUM + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)

@@ -493,8 +493,8 @@ class TestSubmitTaskPremiseLintGuard:
     async def test_submit_task_recon_stage_false_premise_in_prompt_rejected(self, monkeypatch):
         """A recon-stage submit_task whose `prompt` (not `description`)
         asserts a known-false premise is rejected before the interceptor is
-        reached. `prompt` is submit_task's own docstring-named primary
-        "Task description for AI generation" field, so linting
+        reached. `prompt` is submit_task's free-text argument, used for the
+        title and description when title is omitted, so linting
         `description` alone would leave a false premise stated only here
         unchecked (the coverage gap this guard closes)."""
         monkeypatch.setattr(
