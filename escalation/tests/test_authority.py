@@ -48,6 +48,7 @@ from escalation.authority import (
     REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
     RULED_BY_HUMAN_FORBIDDEN,
+    SUPERVISOR_OUTAGE_ROLES,
     ClassSwitch,
     IllegalClassTransition,
     PolicyAction,
@@ -990,11 +991,69 @@ class TestExecutorIdentity:
 
     def test_executor_deny_roles_extend_the_auto_close_deny_roles(self) -> None:
         watchdogs = {'orchestrator-watchdog', 'harness-dashboard-watchdog'}
-        assert L2_AUTO_CLOSE_DENY_ROLES | watchdogs == EXECUTOR_DENY_ROLES
+        supervisors = {'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor'}
+        assert L2_AUTO_CLOSE_DENY_ROLES | watchdogs | supervisors == EXECUTOR_DENY_ROLES
 
     def test_host_filer_roles_are_the_two_watchdogs_the_executor_denies(self) -> None:
         assert {'orchestrator-watchdog', 'harness-dashboard-watchdog'} == HOST_FILER_ROLES
-        assert EXECUTOR_DENY_ROLES == L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
+        assert EXECUTOR_DENY_ROLES == (
+            L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES | SUPERVISOR_OUTAGE_ROLES
+        )
+
+    def test_supervisor_outage_roles_are_the_watcher_and_executor_supervisors(self) -> None:
+        assert {
+            'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor',
+        } == SUPERVISOR_OUTAGE_ROLES
+        # Disjoint, so the return brief's Host block (scripts/sitting/fleet_state.py,
+        # built from HOST_FILER_ROLES) is unaffected.
+        assert SUPERVISOR_OUTAGE_ROLES.isdisjoint(HOST_FILER_ROLES)
+
+    def test_watcher_supervisor_outage_role_is_denied_in_lockstep(self) -> None:
+        """The role string is duplicated in authority.py to keep the escalation -> orchestrator
+        layer direction; the executor role's pin follows once task 8423's executor_rotation lands.
+        """
+        from orchestrator.harness import Harness
+
+        assert Harness._WATCHER_OUTAGE_ALARM.role in SUPERVISOR_OUTAGE_ROLES
+
+    @pytest.mark.parametrize(
+        ('agent_role', 'task_id'),
+        (
+            ('orchestrator-watcher-supervisor', '__watcher_supervisor__'),
+            ('orchestrator-executor-supervisor', '__executor_supervisor__'),
+        ),
+    )
+    def test_supervisor_outage_alarm_is_neither_claimable_nor_closable(
+        self, agent_role: str, task_id: str,
+    ) -> None:
+        alarm = Escalation(
+            id='esc-supervisor-outage-1', task_id=task_id, agent_role=agent_role,
+            severity='critical', category='infra_issue', summary='supervisor down',
+            level=2, policy_class=None, claimed_at=None, claimed_by=None,
+        )
+        # Task 8423's claimable_l2s launches a rotation when ANY row accepts a
+        # clean claim, so every row must refuse it.
+        for row in POLICY_TABLE:
+            claim = _claim(alarm, row.policy_class, clean=True)
+            assert claim is not None, row.policy_class
+            assert claim.code is RefusalCode.DENIED_RECORD, row.policy_class
+
+        claimed = dataclasses.replace(
+            alarm, policy_class='self_cleared_infra',
+            claimed_at=_FRESH, claimed_by=EXECUTOR_IDENTITY,
+        )
+        close = _executor(
+            claimed, resolution='ActiveState=active',
+            state={'self_cleared_infra': ClassSwitch.LIVE},
+        )
+        assert close is not None
+        assert close.code is RefusalCode.DENIED_RECORD
+
+        # Control: the role, not the infra_issue category, is what refuses the claim.
+        control = dataclasses.replace(alarm, agent_role='implementer')
+        assert any(
+            _claim(control, row.policy_class, clean=True) is None for row in POLICY_TABLE
+        )
 
     def test_dashboard_watchdog_role_is_denied_in_lockstep(self) -> None:
         """The deny entry names the role the dashboard watchdog REALLY files under.
