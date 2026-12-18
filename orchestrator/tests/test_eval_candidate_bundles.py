@@ -1,6 +1,6 @@
 """Tests for ν's Claude-format-endpoint candidate bundles (task 2479).
 
-Non-incumbent (MiniMax M3.1 Flash, GLM-5.4, GLM-5.3-Flash, DeepSeek V4.1 Flash, Kimi) +
+Non-incumbent (MiniMax M3.1 Flash, GLM-5.4, GLM-5.3-Flash, DeepSeek V4.1 Flash) +
 native-cloud incumbent (Opus/Sonnet) bundles, each a (harness, model) ``EvalConfig``
 dispatched via Claude Code against a provider's official Anthropic-format
 endpoint (PRD C5: per-role ``ANTHROPIC_BASE_URL``/``ANTHROPIC_AUTH_TOKEN``).
@@ -30,7 +30,6 @@ _SLATE_MODELS_BY_NAME = {
     'glm-5.4-endpoint': 'glm-5.4',
     'glm-5.3-flash-endpoint': 'glm-5.3-flash',
     'deepseek-v4.1-flash-endpoint': 'deepseek-flash',
-    'kimi-endpoint': 'kimi-latest',
     'mimo-v2.6-pro-endpoint': 'mimo-v2.6-pro',
     'mimo-v2.6-flash-endpoint': 'mimo-v2.6-flash',
 }
@@ -41,7 +40,6 @@ _SLATE_LIST_PRICES = [
     ('glm-5.4', 1.40, 4.40, 0.26, 1.40),
     ('glm-5.3-flash', 0.15, 0.50, 0.03, 0.15),
     ('deepseek-flash', 0.30, 1.20, 0.006, 0.30),
-    ('kimi-latest', 0.60, 2.50, None, None),
     ('mimo-v2.6-pro', 0.435, 0.87, None, None),
     ('mimo-v2.6-flash', 0.14, 0.28, None, None),
 ]
@@ -84,13 +82,12 @@ class TestClaudeEndpointCandidatesRoster:
             DEEPSEEK_MODEL,
             GLM_FLASH_MODEL,
             GLM_MODEL,
-            KIMI_MODEL,
             MINIMAX_MODEL,
             claude_endpoint_candidates,
         )
 
         non_incumbent_models = {
-            MINIMAX_MODEL, GLM_MODEL, GLM_FLASH_MODEL, DEEPSEEK_MODEL, KIMI_MODEL,
+            MINIMAX_MODEL, GLM_MODEL, GLM_FLASH_MODEL, DEEPSEEK_MODEL,
         }
         non_incumbents = [
             c for c in claude_endpoint_candidates() if c.model in non_incumbent_models
@@ -98,12 +95,11 @@ class TestClaudeEndpointCandidatesRoster:
         assert non_incumbents
         assert all(c.role == 'implementer' for c in non_incumbents)
 
-    def test_includes_the_five_non_incumbent_models(self):
+    def test_includes_the_four_non_incumbent_models(self):
         from orchestrator.evals.configs import (
             DEEPSEEK_MODEL,
             GLM_FLASH_MODEL,
             GLM_MODEL,
-            KIMI_MODEL,
             MINIMAX_MODEL,
             claude_endpoint_candidates,
         )
@@ -113,7 +109,6 @@ class TestClaudeEndpointCandidatesRoster:
         assert GLM_MODEL in models
         assert GLM_FLASH_MODEL in models
         assert DEEPSEEK_MODEL in models
-        assert KIMI_MODEL in models
 
     def test_includes_at_least_two_native_incumbents_opus_and_sonnet(self):
         from orchestrator.evals.configs import claude_endpoint_candidates
@@ -137,13 +132,12 @@ class TestEndpointAuthEnvContract:
             DEEPSEEK_MODEL,
             GLM_FLASH_MODEL,
             GLM_MODEL,
-            KIMI_MODEL,
             MINIMAX_MODEL,
             claude_endpoint_candidates,
         )
 
         non_incumbent_models = {
-            MINIMAX_MODEL, GLM_MODEL, GLM_FLASH_MODEL, DEEPSEEK_MODEL, KIMI_MODEL,
+            MINIMAX_MODEL, GLM_MODEL, GLM_FLASH_MODEL, DEEPSEEK_MODEL,
         }
         return [c for c in claude_endpoint_candidates() if c.model in non_incumbent_models]
 
@@ -160,7 +154,6 @@ class TestEndpointAuthEnvContract:
             DEEPSEEK_MODEL,
             GLM_FLASH_MODEL,
             GLM_MODEL,
-            KIMI_MODEL,
             MINIMAX_MODEL,
         )
 
@@ -169,7 +162,6 @@ class TestEndpointAuthEnvContract:
             GLM_MODEL: 'z.ai',
             GLM_FLASH_MODEL: 'z.ai',
             DEEPSEEK_MODEL: 'deepseek',
-            KIMI_MODEL: 'moonshot',
         }
         for c in self._non_incumbents():
             assert expected_domain[c.model] in c.env_overrides['ANTHROPIC_BASE_URL']
@@ -317,14 +309,13 @@ class TestClaudeEndpointPriceTable:
             DEEPSEEK_MODEL,
             GLM_FLASH_MODEL,
             GLM_MODEL,
-            KIMI_MODEL,
             MINIMAX_MODEL,
             claude_endpoint_candidates,
             claude_endpoint_price_table,
         )
 
         non_incumbent_models = {
-            MINIMAX_MODEL, GLM_MODEL, GLM_FLASH_MODEL, DEEPSEEK_MODEL, KIMI_MODEL,
+            MINIMAX_MODEL, GLM_MODEL, GLM_FLASH_MODEL, DEEPSEEK_MODEL,
         }
         candidate_models = {
             c.model for c in claude_endpoint_candidates() if c.model in non_incumbent_models
@@ -495,7 +486,6 @@ class TestCandidatePriceCostBasis:
         ('glm-5.3-flash', 'subscription', True),
         ('MiniMax-M3.1-Flash', 'metered', False),
         ('deepseek-flash', 'metered', False),
-        ('kimi-latest', 'metered', False),
         ('mimo-v2.6-pro', 'subscription', True),
         ('mimo-v2.6-flash', 'subscription', True),
     ])
@@ -606,6 +596,13 @@ class TestEndpointSlatePin:
         assert get_config_by_name('glm-5.3-endpoint') is None
         assert get_config_by_name('glm-5.3-zcode') is None
 
+    def test_retired_kimi_name_resolves_to_none(self):
+        """Kimi left the slate entirely: Moonshot deprecated the 'kimi-latest' id."""
+        from orchestrator.evals.configs import claude_endpoint_price_table, get_config_by_name
+
+        assert get_config_by_name('kimi-endpoint') is None
+        assert 'kimi-latest' not in claude_endpoint_price_table()
+
     def test_retired_minimax_name_resolves_to_none(self):
         """A retired candidate name never resolves to its line's newer model."""
         from orchestrator.evals.configs import get_config_by_name
@@ -632,7 +629,6 @@ class TestEndpointBundlesReachTheVendorDirectly:
             configs.GLM_AUTH_TOKEN_ENV,
             configs.DEEPSEEK_AUTH_TOKEN_ENV,
             configs.MINIMAX_AUTH_TOKEN_ENV,
-            configs.KIMI_AUTH_TOKEN_ENV,
         ):
             monkeypatch.setenv(token_env, 'k')
 
