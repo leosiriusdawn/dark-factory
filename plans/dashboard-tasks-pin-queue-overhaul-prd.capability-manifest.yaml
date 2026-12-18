@@ -4,7 +4,7 @@ schema_version: 1
 signal_leaves: ["ω"]
 tasks:
   - label: "α1"
-    task_id: null
+    task_id: 14553
     title: "Shared pin vocabulary, journal sync, runs_read/pin_history and single-emitter cutover"
     capabilities:
       - name: "pin-vocab-and-pin-history-modules-exist"
@@ -47,7 +47,7 @@ tasks:
           kind: manual
           reason: "zero duplicate emission is proved by alpha1's replay test, not by a text match"
   - label: "α2"
-    task_id: null
+    task_id: 14554
     title: "Extract pure prd_attribution_core and unfinished_dep_predicate"
     capabilities:
       - name: "prd-attribution-core-exists"
@@ -66,7 +66,7 @@ tasks:
           paths: ["dashboard/src/dashboard/data/prd_attribution.py"]
           expect: present
   - label: "γ"
-    task_id: null
+    task_id: 14555
     title: "Nullable Pinned Burndown sampler, api/pin_queue.py and GET /pin-queue"
     capabilities:
       - name: "pin-queue-read-modules-exist"
@@ -95,7 +95,7 @@ tasks:
           paths: ["dashboard/src/dashboard/data/"]
           expect: present
   - label: "β"
-    task_id: null
+    task_id: 14556
     title: "Atomic mutate_pin_queue MCP tool and POST /pin-queue/change proxy"
     capabilities:
       - name: "mutation-module-exists"
@@ -128,7 +128,7 @@ tasks:
           kind: manual
           reason: "preview/apply, CAS 409s and task-10399 tombstones are proved by beta's API tests"
   - label: "δ"
-    task_id: null
+    task_id: 14557
     title: "Pure JS Mode A layout, edges, anti-thrash collapse, halo, selection and writes"
     capabilities:
       - name: "mode-a-pure-modules-exist"
@@ -146,7 +146,7 @@ tasks:
             - "dashboard/src/dashboard/static/redux/pin_queue_writes.js"
           expect: present
   - label: "ε0"
-    task_id: null
+    task_id: 14558
     title: "Pure downward extraction of TaskNode, TaskGraph and TaskDetail"
     capabilities:
       - name: "extracted-task-modules-exist"
@@ -160,7 +160,7 @@ tasks:
             - "dashboard/src/dashboard/static/redux/task_detail.jsx"
           expect: present
   - label: "ε1"
-    task_id: null
+    task_id: 14559
     title: "TasksTab Pinned lens, Mode A canvas, Flow Cards and lens-aware polling"
     capabilities:
       - name: "pinned-lens-jsx-modules-exist"
@@ -190,7 +190,7 @@ tasks:
           paths: ["dashboard/src/dashboard/static/redux/tab_tasks.jsx"]
           expect: present
   - label: "ε2"
-    task_id: null
+    task_id: 14560
     title: "Retire Scheduler pill wall, extract override_actions.jsx and typed handoff"
     capabilities:
       - name: "active-pins-strip-retired"
@@ -217,7 +217,7 @@ tasks:
           paths: ["dashboard/src/dashboard/static/redux/override_actions.jsx"]
           expect: present
   - label: "ζ"
-    task_id: null
+    task_id: 14561
     title: "Right-hand entity inspector (Task/PRD/Untagged), drawer controls and Esc"
     capabilities:
       - name: "inspector-module-exists"
@@ -236,7 +236,7 @@ tasks:
           paths: ["dashboard/src/dashboard/static/redux/"]
           expect: present
   - label: "ω"
-    task_id: null
+    task_id: 14562
     title: "B+H integration gate: Tasks and Pin Queue boundary suite and SQL guard"
     capabilities:
       - name: "boundary-suite-exists"
