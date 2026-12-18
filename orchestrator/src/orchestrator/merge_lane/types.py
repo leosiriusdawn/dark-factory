@@ -1090,6 +1090,24 @@ SubmitterLane: TypeAlias = Literal['high', 'normal']
 """The lanes a submitter may name: every :data:`MergeLaneName` but the queue-assigned ``'docs'``."""
 
 
+class MergeRoute(StrEnum):
+    """The door a merge request entered the lane by, when no workflow submitted it.
+
+    Read by :func:`orchestrator.merge_lane.intake._emit_merge_queued`, which
+    writes it as the ``merge_queued`` event's ``data['source']``.
+    """
+
+    MCP = 'mcp'
+    """The ``merge_request`` MCP tool (a hand carry)."""
+    RESTART_RECOVERY = 'restart-recovery'
+    """Rebuilt from the journal at start-up
+    (``merge_lane/queue_store.py::reconstruct_merge_request``)."""
+    STRANDED_REAPER = 'stranded-reaper'
+    """The stranded verified-green reaper (``stranded_verified_green.py``)."""
+    ARCHITECT_DESYNC = 'architect-desync'
+    """The architect's ready-to-merge desync exit (``workflow.py``)."""
+
+
 @dataclass
 class MergeRequest:
     """A request to merge a task branch into main."""
@@ -1181,6 +1199,18 @@ class MergeRequest:
     says False and joins its lane at the back in recovery order, as every
     recovered request does. Owner: task 11062, the merge lane's register of
     restart state."""
+    route: MergeRoute | None = field(default=None, kw_only=True)
+    """The door this request entered by; None for a workflow submission.
+
+    Restart disposition (INV-15): replaced. The journal does not carry it; a
+    request rebuilt at start-up says :attr:`MergeRoute.RESTART_RECOVERY`."""
+    held_lock_keys: tuple[str, ...] = field(default=(), kw_only=True)
+    """Lock keys taken for this request's task at intake because no workflow
+    held them (task 10214); empty when nothing was taken.
+
+    Restart disposition (INV-15): kept. The journal
+    (``merge_lane/queue_store.py::PersistedMergeRequest.held_lock_keys``)
+    carries them, so a restart restores the hold its request had."""
 
     @property
     def first_enqueued_at(self) -> float:

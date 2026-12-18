@@ -249,6 +249,7 @@ from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     LaneTimingBudgets,
     MergeOutcome,
+    MergeRoute,
     QueuedBranch,
     TrainCallbacks,
 )
@@ -6370,7 +6371,7 @@ class Harness:
             module_configs=list(self.config.module_configs_or_empty.values()),
             merge_queue=self._merge_queue,
             event_store=self.event_store,
-            source='stranded-reaper',
+            route=MergeRoute.STRANDED_REAPER,
             marker_key='stranded_merge_request',
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,

@@ -291,6 +291,7 @@ from orchestrator.merge_lane.landing_evidence import (
 from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.types import (
     MergeOutcome,
+    MergeRoute,
     OperatorMergeCancel,
     OutcomeKind,
     QueuedBranch,
@@ -9798,7 +9799,7 @@ class TaskWorkflow:
             module_configs=list(self.config.module_configs_or_empty.values()),
             merge_queue=self.merge_queue,
             event_store=self.event_store,
-            source='architect-desync',
+            route=MergeRoute.ARCHITECT_DESYNC,
             marker_key='architect_merge_request',
             done_callback=lambda fut: self._schedule_architect_merge_done(
                 fut, tip=tip, evidence=evidence,

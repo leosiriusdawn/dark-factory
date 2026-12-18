@@ -4730,6 +4730,7 @@ def create_server(
         from orchestrator.merge_lane import (
             MergeOutcome,
             MergeRequest,
+            MergeRoute,
             QueuedBranch,
             WaiterRecord,
             coalesce_or_enqueue_merge_request,
@@ -5008,6 +5009,7 @@ def create_server(
             snapshot_tip=resolved_tip,
             retry_failed_only=retry_failed_only,
             lane=lane_choice.lane,
+            route=MergeRoute.MCP,
         )
 
         # Build a live_snapshot provider from the live worker handle so the

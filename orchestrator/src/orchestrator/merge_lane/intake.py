@@ -76,7 +76,6 @@ def _emit_merge_queued(
     *,
     queue_depth: int | None = None,
     position: int | None = None,
-    source: str | None = None,
     priority: TaskPriority = UNKNOWN_PRIORITY,
 ) -> None:
     """Emit a merge_queued event.  No-op when *event_store* is None.
@@ -90,10 +89,11 @@ def _emit_merge_queued(
     *queue_depth* (when provided) records how deep the main queue was at the
     moment of enqueue — O(1) qsize() from the call site.  *position* (when
     provided) records the front-of-line position for urgent re-inserts (0 ==
-    head).  *source* (when provided) tags the submission origin — e.g.
+    head).  ``data['source']`` is *req*'s ``route``, the door it entered by
+    (:class:`orchestrator.merge_lane.types.MergeRoute`) — e.g.
     ``'stranded-reaper'`` for the verified-green stranded remediation
     (stranding-remediation-scheduler-ergonomics-prd.md leaf α §6α) —
-    distinguishing reaper submissions from workflow/MCP ones.  Each key is
+    distinguishing those submissions from workflow ones.  Each key is
     omitted when None so the shape remains backward-compatible with existing
     consumers.  The keys of
     ``orchestrator/src/orchestrator/merge_pool_facts.py::queued_request_fields``
@@ -116,8 +116,8 @@ def _emit_merge_queued(
         data['queue_depth'] = queue_depth
     if position is not None:
         data['position'] = position
-    if source is not None:
-        data['source'] = source
+    if req.route is not None:
+        data['source'] = str(req.route)
     event_store.emit(
         EventType.merge_queued,
         task_id=req.task_id,
@@ -132,16 +132,15 @@ async def enqueue_merge_request(
     event_store: EventStore | None,
     *,
     retention: TerminalOutcomeRetention | None = None,
-    source: str | None = None,
     registry: InFlightMergeRegistry | None = None,
     task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Enqueue a MergeRequest and emit a merge_queued event.
 
-    *source* (when provided) tags the merge_queued event's ``data['source']``
-    with the submission origin (e.g. ``'stranded-reaper'``); default None
-    keeps every existing caller's event shape byte-identical — the key is
-    omitted when unset.
+    *req*'s ``route``, when set, tags the merge_queued event's
+    ``data['source']`` with the door it entered by (e.g.
+    ``'stranded-reaper'``); a workflow submission has none and the key is
+    omitted.
 
     Puts the request on *queue* first so that a cancellation between put and
     emit (or any emit error) does not leave a dangling ``merge_queued`` row
@@ -231,7 +230,7 @@ async def enqueue_merge_request(
     req.result.add_done_callback(_on_finalized)
     await queue.put(req)
     _emit_merge_queued(
-        event_store, req, queue_depth=queue.qsize(), source=source,
+        event_store, req, queue_depth=queue.qsize(),
         priority=read_task_priority(task_priority, req.task_id),
     )
 
