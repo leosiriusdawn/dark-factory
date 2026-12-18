@@ -1534,7 +1534,8 @@ usage_cap:
 # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
 # set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
 # Leo 2026-12-15: MCP_TIMEOUT is the Claude CLI's MCP connect limit (ms) for the
-# roles that start a per-session plan-tools or verdict-tools server. The built-in
+# roles that start a per-session plan-tools or verdict-tools server (reviewer_comprehensive,
+# architect, debugger, simple_task, implementer, leaf_owner). The built-in
 # 30 s was missed under CPU load. Keep it well below timeouts.startup_grace_secs.
 # Restart tier. `judge` and `merger` are left on the built-in 30 s for now: six
 # tests in orchestrator/tests/test_workflow_e2e.py (TestBuildAgentEnv*) read this
@@ -1554,6 +1555,10 @@ role_env_overrides:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
     MCP_TIMEOUT: "90000"
   implementer:
+    MCP_TIMEOUT: "90000"
+  # No CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL here: gate 10453's ruling names its
+  # roles, and leaf_owner is not one of them.
+  leaf_owner:
     MCP_TIMEOUT: "90000"
 
 # Project root (absolute path)
