@@ -25,10 +25,12 @@ comment at the bottom of this module).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Final, Literal, get_args
 
@@ -52,14 +54,20 @@ __all__ = [
     'CapabilityManifestDoc',
     'DeliveredCheck',
     'DeliveredCheckMeta',
+    'DeliveredChecksStamp',
     'ManifestCapability',
     'ManifestDiscoveryUnavailable',
     'ManifestTask',
+    'canonical_check_entries',
+    'checks_digest',
     'load_capability_manifest',
     'metadata_check_entry',
     'parse_capability_manifest',
+    'read_blob_text',
+    'resolve_ref_commit',
     'sidecar_for',
     'sidecar_path',
+    'tracked_sidecar_blobs',
     'tracked_sidecar_paths',
 ]
 
@@ -128,6 +136,88 @@ def tracked_sidecar_paths(project_root: str | os.PathLike[str], *, timeout: floa
     except UnicodeDecodeError as exc:
         raise ManifestDiscoveryUnavailable(f'git ls-files in {root} listed a non-UTF-8 path: {exc}') from exc
     return sorted({p for p in listing.split('\0') if p})
+
+
+def _git_stdout(root: str, args: list[str], *, timeout: float, what: str) -> bytes:
+    """stdout of ``git -C root <args>``; :class:`ManifestDiscoveryUnavailable` on any failure.
+
+    *what* names the read in the message, beside the root and the rc.
+    """
+    try:
+        completed = subprocess.run(
+            ['git', '-C', root, *args], capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ManifestDiscoveryUnavailable(f'could not run git for {what} in {root}: {exc}') from exc
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
+        raise ManifestDiscoveryUnavailable(
+            f'git failed reading {what} in {root} (rc={completed.returncode}): {stderr or "no stderr"}'
+        )
+    return completed.stdout
+
+
+def resolve_ref_commit(project_root: str | os.PathLike[str], ref: str, *, timeout: float = 30) -> str:
+    """The full commit sha *ref* names in *project_root*'s repository.
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, or *ref* names no commit.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root,
+        ['rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'],
+        timeout=timeout,
+        what=f'ref {ref!r}',
+    )
+    return stdout.decode('ascii').strip()
+
+
+def tracked_sidecar_blobs(
+    project_root: str | os.PathLike[str], ref: str, *, timeout: float = 30,
+) -> dict[str, str]:
+    """``{root-relative path: blob sha}`` of every sidecar committed AT *ref*.
+
+    *ref* is a ref name or a commit sha. Only the committed tree is read:
+    a sidecar that is staged or only in the working tree is not listed.
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, *ref* names no tree, or a listed path is not UTF-8 — never ``{}``.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['ls-tree', '-r', '-z', '--end-of-options', ref], timeout=timeout, what=f'the tree at {ref!r}',
+    )
+    try:
+        listing = stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(
+            f'git ls-tree {ref!r} in {root} listed a non-UTF-8 path: {exc}'
+        ) from exc
+    blobs: dict[str, str] = {}
+    for record in listing.split('\0'):
+        if not record:
+            continue
+        header, _, path = record.partition('\t')
+        _mode, object_type, sha = header.split(' ')
+        if object_type == 'blob' and path.endswith(SIDECAR_SUFFIX):
+            blobs[path] = sha
+    return dict(sorted(blobs.items()))
+
+
+def read_blob_text(project_root: str | os.PathLike[str], blob_sha: str, *, timeout: float = 30) -> str:
+    """The UTF-8 text of blob *blob_sha*, every byte kept (no newline translation).
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, has no such blob, or the blob is not UTF-8.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['cat-file', '--end-of-options', 'blob', blob_sha], timeout=timeout, what=f'blob {blob_sha}',
+    )
+    try:
+        return stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(f'blob {blob_sha} in {root} is not UTF-8: {exc}') from exc
 
 
 def _check_kind_conditional_fields(
@@ -624,6 +714,28 @@ def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[st
     ).model_dump()
 
 
+def canonical_check_entries(
+    entries: Iterable[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], ...]:
+    """*entries* as validated ``metadata.delivered_checks`` dumps, sorted by (name, canonical JSON).
+
+    The one equality the manifest re-sync compares with: an entry omitting
+    optional keys equals its full dump, and order does not matter. A
+    malformed entry raises ``ValidationError``; it is never dropped.
+    """
+    dumped = [DeliveredCheckMeta.model_validate(entry).model_dump() for entry in entries or ()]
+    return tuple(sorted(dumped, key=lambda entry: (entry['name'], _canonical_json(entry))))
+
+
+def checks_digest(entries: Iterable[Mapping[str, Any]] | None) -> str:
+    """sha256 hex digest of :func:`canonical_check_entries` of *entries*; ``None`` digests as ``[]``."""
+    return hashlib.sha256(_canonical_json(canonical_check_entries(entries)).encode('utf-8')).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
 MECHANICAL_CHECK_KINDS: tuple[MechanicalCheckKind, ...] = get_args(
     DeliveredCheckMeta.model_fields['kind'].annotation
 )
@@ -694,3 +806,28 @@ agree so a kind can never be added here and missed there (or vice versa).
 # fail-closed default, so this declaration is what keeps the enforced shape
 # gate from rejecting a well-formed list here.
 register_metadata_submodel('delivered_checks', DeliveredCheckMeta, cardinality='list')
+
+
+class DeliveredChecksStamp(BaseModel):
+    """``metadata.delivered_checks_stamp``: the base the manifest re-sync merges from.
+
+    Written in the same ``update_task`` call as ``delivered_checks``.
+    ``sidecar_digest`` is :func:`checks_digest` of the label's mechanical
+    sidecar entries before polarity screening, ``copied_digest`` of the list
+    actually written, and ``main_at_stamp`` the commit ``main`` resolved to
+    then, which lets the re-sync tell a lagging main from an edited one. The
+    rule is ``fused-memory/src/fused_memory/server/manifest_resync.py``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    sidecar: str
+    label: str
+    sidecar_digest: str
+    copied_digest: str
+    main_at_stamp: str
+
+
+# Registered beside delivered_checks, for the same circular-import reason.
+# A single mapping, so the fail-closed 'dict' cardinality, stated explicitly.
+register_metadata_submodel('delivered_checks_stamp', DeliveredChecksStamp, cardinality='dict')
