@@ -19,11 +19,15 @@ from _mem0_intent_fixtures import (
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.schema import WriteJournalConfig
+from fused_memory.server.grouped_read import PARENT_ID_KEY
 from fused_memory.services.write_journal import (
     OPERATOR_TELEMETRY_QUERY,
+    JournaledAdd,
+    JournaledIntent,
     Mem0IntentStatus,
     Mem0RetryBacklog,
     Mem0WriteMethod,
+    Mem0WriteReceipt,
     WriteJournal,
     decode_mem0_intent_metadata,
     decode_mem0_intent_write_method,
@@ -2817,3 +2821,190 @@ async def test_count_only_read_on_a_closed_journal_never_raises_and_counts_a_dro
     )
 
     assert journal.journal_drop_stats()['by_operation'] == {'get_task': 1}
+
+
+# ---------------------------------------------------------------------------
+# Durable receipts per write_op_id (task 14596, write-triage shadow leaf gamma)
+# ---------------------------------------------------------------------------
+
+
+async def _log_add(
+    journal: WriteJournal,
+    write_op_id: str,
+    *,
+    source: str = 'mcp_tool',
+    operation: str = 'add_memory',
+    category_source: str = 'explicit',
+    success: bool = True,
+    project_id: str = 'proj',
+    category: str = 'procedural_knowledge',
+) -> None:
+    await journal.log_write_op(
+        write_op_id=write_op_id,
+        source=source,
+        operation=operation,
+        project_id=project_id,
+        params={'content': 'c', 'category': category, 'category_source': category_source},
+        success=success,
+    )
+
+
+@pytest.mark.asyncio
+class TestMem0WriteReceipt:
+    """The journal is a typed source of durable receipts keyed by write_op_id."""
+
+    async def test_a_completed_stamp_persists_its_landed_ids(self, journal):
+        intent_id = await seed_mem0_intent(
+            journal, write_op_id='op-1', metadata={PARENT_ID_KEY: 'parent-1'},
+        )
+        assert await journal.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-1'],
+        )
+        await _log_add(journal, 'op-1')
+
+        receipt = await journal.mem0_receipt('op-1')
+
+        assert receipt == Mem0WriteReceipt(
+            write_op_id='op-1',
+            intents=(JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-1',), 'parent-1'),),
+            write_op_logged=True,
+            write_op_success=True,
+        )
+
+    async def test_a_completed_stamp_naming_no_ids_reads_none(self, journal):
+        intent_id = await seed_mem0_intent(journal, write_op_id='op-2')
+        assert await journal.resolve_mem0_intent(intent_id, Mem0IntentStatus.COMPLETED)
+
+        receipt = await journal.mem0_receipt('op-2')
+
+        assert receipt.intents == (JournaledIntent(Mem0IntentStatus.COMPLETED, None, None),)
+        assert receipt.write_op_logged is False
+        assert receipt.write_op_success is None
+
+    async def test_every_intent_under_one_write_op_is_returned(self, journal):
+        first = await seed_mem0_intent(journal, write_op_id='op-3')
+        await seed_mem0_intent(journal, write_op_id='op-3', status=Mem0IntentStatus.FAILED)
+        await seed_mem0_intent(journal, write_op_id='other-op')
+        assert await journal.resolve_mem0_intent(
+            first, Mem0IntentStatus.COMPLETED, memory_ids=['m-a'],
+        )
+
+        receipt = await journal.mem0_receipt('op-3')
+
+        assert sorted(i.status for i in receipt.intents) == sorted(
+            [Mem0IntentStatus.COMPLETED, Mem0IntentStatus.FAILED],
+        )
+
+    async def test_an_unknown_write_op_reads_empty(self, journal):
+        receipt = await journal.mem0_receipt('never-written')
+        assert receipt.intents == ()
+        assert receipt.write_op_logged is False
+
+    async def test_a_failed_write_op_row_reads_unsuccessful(self, journal):
+        await _log_add(journal, 'op-f', success=False)
+        receipt = await journal.mem0_receipt('op-f')
+        assert (receipt.write_op_logged, receipt.write_op_success) == (True, False)
+
+    async def test_a_journal_from_before_the_column_gains_it_and_reads_none(self, tmp_path):
+        old = WriteJournal(tmp_path / 'old_wj')
+        await old.initialize()
+        intent_id = await seed_mem0_intent(old, write_op_id='op-old')
+        assert await old.resolve_mem0_intent(intent_id, Mem0IntentStatus.COMPLETED)
+        await old.close()
+        with closing(sqlite3.connect(old.db_path)) as conn, conn:
+            conn.execute('ALTER TABLE mem0_intents DROP COLUMN memory_ids')
+
+        reopened = WriteJournal(tmp_path / 'old_wj')
+        await reopened.initialize()
+        try:
+            with closing(sqlite3.connect(reopened.db_path)) as conn:
+                columns = {row[1] for row in conn.execute('PRAGMA table_info(mem0_intents)')}
+            assert 'memory_ids' in columns
+            receipt = await reopened.mem0_receipt('op-old')
+            assert receipt.intents == (JournaledIntent(Mem0IntentStatus.COMPLETED, None, None),)
+        finally:
+            await reopened.close()
+
+    async def test_the_receipt_survives_a_restart(self, tmp_path):
+        first = WriteJournal(tmp_path / 'restart_wj')
+        await first.initialize()
+        intent_id = await seed_mem0_intent(first, write_op_id='op-r')
+        assert await first.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-r'],
+        )
+        await _log_add(first, 'op-r')
+        before = await first.mem0_receipt('op-r')
+        await first.close()
+
+        second = WriteJournal(tmp_path / 'restart_wj')
+        await second.initialize()
+        try:
+            assert await second.mem0_receipt('op-r') == before
+        finally:
+            await second.close()
+
+    async def test_a_receipt_read_on_a_closed_journal_raises(self, tmp_path):
+        """Unlike the fire-and-forget writers, an unreadable receipt is not "absent"."""
+        closed = WriteJournal(tmp_path / 'closed_wj')
+        await closed.initialize()
+        await closed.close()
+        with pytest.raises(RuntimeError):
+            await closed.mem0_receipt('op-x')
+
+
+@pytest.mark.asyncio
+class TestScanMcpAdds:
+    """A bounded scan of MCP explicit-category add intents, for the missing-producer audit."""
+
+    async def test_only_mcp_explicit_add_memory_intents_are_returned_in_rowid_order(
+        self, journal,
+    ):
+        await seed_mem0_intent(journal, write_op_id='keep-1', project_id='proj',
+                               category='procedural_knowledge')
+        await _log_add(journal, 'keep-1')
+        await seed_mem0_intent(journal, write_op_id='auto', project_id='proj')
+        await _log_add(journal, 'auto', category_source='auto')
+        await seed_mem0_intent(journal, write_op_id='queue', project_id='proj')
+        await _log_add(journal, 'queue', source='durable_queue')
+        await seed_mem0_intent(journal, write_op_id='sysrec', project_id='proj',
+                               write_method=Mem0WriteMethod.ADD_SYSTEM_RECORD)
+        await _log_add(journal, 'sysrec')
+        await seed_mem0_intent(journal, write_op_id='other-op', project_id='proj')
+        await _log_add(journal, 'other-op', operation='add_system_record')
+        await seed_mem0_intent(journal, write_op_id='unlogged', project_id='proj')
+        await seed_mem0_intent(journal, write_op_id='keep-2', project_id='proj',
+                               category='preferences_and_norms')
+        await _log_add(journal, 'keep-2', category='preferences_and_norms')
+
+        rows = await journal.scan_mcp_adds(
+            after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
+        )
+
+        assert [r.write_op_id for r in rows] == ['keep-1', 'keep-2']
+        assert all(isinstance(r, JournaledAdd) for r in rows)
+        assert rows[0].rowid < rows[1].rowid
+        assert (rows[0].project_id, rows[0].category) == ('proj', 'procedural_knowledge')
+        assert rows[1].category == 'preferences_and_norms'
+        assert isinstance(rows[0].created_at, datetime)
+
+    async def test_the_scan_is_bounded_and_resumes_after_a_rowid(self, journal):
+        for n in range(3):
+            await seed_mem0_intent(journal, write_op_id=f'op-{n}')
+            await _log_add(journal, f'op-{n}')
+        horizon = datetime.now(UTC) + timedelta(seconds=5)
+
+        first = await journal.scan_mcp_adds(after_rowid=0, created_before=horizon, limit=2)
+        rest = await journal.scan_mcp_adds(
+            after_rowid=first[-1].rowid, created_before=horizon, limit=2,
+        )
+
+        assert [r.write_op_id for r in first] == ['op-0', 'op-1']
+        assert [r.write_op_id for r in rest] == ['op-2']
+
+    async def test_an_intent_younger_than_the_horizon_is_not_returned(self, journal):
+        await seed_mem0_intent(journal, write_op_id='young')
+        await _log_add(journal, 'young')
+        rows = await journal.scan_mcp_adds(
+            after_rowid=0, created_before=datetime.now(UTC) - timedelta(hours=1), limit=10,
+        )
+        assert rows == []
