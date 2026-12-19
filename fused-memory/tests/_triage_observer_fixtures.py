@@ -276,10 +276,11 @@ class CandidateTransport:
     maps a marker in that text to the answer every check of that trial gets.
 
     With *await_peak*, every call is held until that many trials have been in
-    flight at once, or *peak_wait_s* has passed. A scorer reads the store on
-    aiosqlite's worker thread before each trial reaches the transport, so
-    loop yields alone cannot guarantee two trials overlap here; the hold
-    does, and a scorer that never overlaps them still fails, after the wait.
+    flight at once. A scorer reads the store on aiosqlite's worker thread
+    before each trial reaches the transport, so loop yields alone cannot
+    guarantee two trials overlap here; the hold does. The hold has no
+    deadline of its own: a scorer that never overlaps trials leaves it
+    waiting, and the per-test timeout reports that red.
     """
 
     def __init__(
@@ -288,7 +289,6 @@ class CandidateTransport:
         yields: int = 5,
         *,
         await_peak: int | None = None,
-        peak_wait_s: float = 5.0,
     ) -> None:
         self.scripts = dict(scripts or {})
         self.yields = yields
@@ -296,7 +296,6 @@ class CandidateTransport:
         self._active: collections.Counter[str] = collections.Counter()
         self.peak_trials = 0
         self._await_peak = await_peak
-        self._peak_wait_s = peak_wait_s
         self._peak_reached = asyncio.Event()
 
     async def __call__(
@@ -318,10 +317,7 @@ class CandidateTransport:
             if self._await_peak is not None:
                 if self.peak_trials >= self._await_peak:
                     self._peak_reached.set()
-                try:
-                    await asyncio.wait_for(self._peak_reached.wait(), self._peak_wait_s)
-                except TimeoutError:
-                    self._peak_reached.set()  # the overlap never came; let the rest run
+                await self._peak_reached.wait()
             # Yields to the loop rather than sleeping, so concurrent trials
             # overlap here without any wall-clock dependence.
             for _ in range(self.yields):
