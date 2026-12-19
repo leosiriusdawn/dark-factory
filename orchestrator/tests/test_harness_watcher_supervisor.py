@@ -4994,3 +4994,95 @@ class TestWatcherDrainedExit:
         resolved = scene.queue.get(outage.id)
         assert resolved is not None
         assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_ROTATION
+
+    # -- INV-3: the supervisor corroborates a drained claim; the watcher cannot disarm its guard
+
+    @staticmethod
+    def _claims_drained_but_leaves_l1s() -> _Rotation:
+        return _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=False)
+
+    @pytest.mark.asyncio
+    async def test_disputed_drained_claim_is_not_honoured_and_escalates(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        [survivor] = [e for e in scene.queue.get_pending() if e.level == 1]
+
+        await scene.run([self._claims_drained_but_leaves_l1s()])
+
+        assert len(scene.h._watcher_degenerate_clean_exits) == 1, (
+            'a disputed drained claim is treated as an unmarked degenerate exit'
+        )
+        [dispute] = scene.pending_l2s('watcher_drained_claim_disputed')
+        assert dispute.level == 2
+        assert dispute.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+        assert survivor.id in dispute.summary + dispute.detail
+
+    @pytest.mark.asyncio
+    async def test_second_disputed_claim_files_no_second_alarm(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run([self._claims_drained_but_leaves_l1s() for _ in range(2)])
+
+        assert len(scene.h._watcher_degenerate_clean_exits) == 2
+        assert len(scene.pending_l2s('watcher_drained_claim_disputed')) == 1
+
+    @pytest.mark.asyncio
+    async def test_always_drained_marker_cannot_disarm_the_guard(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run(
+            [self._claims_drained_but_leaves_l1s() for _ in range(5)], expect_return=True,
+        )
+
+        assert scene.rotations_run == 5
+        assert scene.h.scheduler.is_paused is False
+        assert scene.h.scheduler.active_holds.classes() == ()
+        outage_id = scene.queue.find_pending_l2_by_root_cause('watcher_supervisor_down')
+        assert outage_id is not None
+        outage = scene.queue.get(outage_id)
+        assert outage is not None
+        assert 'watcher_misconfigured: 5 exits in 600s' in outage.summary
+        assert 'still dispatching' in outage.summary
+        assert len(scene.pending_l2s('watcher_drained_claim_disputed')) == 1
+
+    @pytest.mark.asyncio
+    async def test_late_arrival_refuses_bypass_without_escalating(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        def submit_post_launch_l1() -> None:
+            scene.queue.submit(Escalation(
+                id=scene.queue.make_id('task-late'),
+                task_id='task-late',
+                agent_role='test-agent',
+                severity='blocking',
+                category='infra_issue',
+                summary='an L1 filed after the rotation launched',
+                level=1,
+                timestamp=(scene.wall_now + timedelta(minutes=1)).isoformat(),
+            ))
+
+        await scene.run([
+            _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=True, before_exit=submit_post_launch_l1),
+        ])
+
+        assert len(scene.h._watcher_degenerate_clean_exits) == 1
+        assert scene.pending_l2s('watcher_drained_claim_disputed') == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_queue_refuses_bypass_without_escalating(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        unreadable = MagicMock(spec=EscalationQueue)
+        unreadable.get_pending.side_effect = RuntimeError('queue read failed')
+
+        def break_the_queue() -> None:
+            scene.h._escalation_queue = unreadable
+
+        await scene.run([
+            _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=True, before_exit=break_the_queue),
+        ])
+
+        assert len(scene.h._watcher_degenerate_clean_exits) == 1
+        assert scene.pending_l2s('watcher_drained_claim_disputed') == []
