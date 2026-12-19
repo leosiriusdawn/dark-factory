@@ -115,7 +115,7 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
-from orchestrator.isolated_rerun_reach import is_scopable_pytest_run
+from orchestrator.isolated_rerun_reach import is_root_pytest_run, isolation_scope
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
@@ -318,8 +318,10 @@ def _isolation_scope_str(cmd: str | None, node_ids: list[str]) -> str | None:
     form from the governing config only. ``test_flake_discriminator.py``'s
     ``TestRootFallbackRerunWithoutModuleConfigs`` and
     ``TestRegisteredModuleWithUvSyncFlagsIsRerunScoped`` pin that shape.
+    ``isolated_rerun_reach.py::isolation_scope`` is that shared rule, which the
+    flake report's reach check asks too.
     """
-    return None if cmd is None else render(verify_plan.scope_truncated_to_keyword(cmd, 'pytest', node_ids))
+    return None if cmd is None else render(isolation_scope(cmd, node_ids))
 
 
 def _reproject_str(cmd: str | None, project: str) -> str | None:
@@ -13369,7 +13371,7 @@ def _root_fallback_rerun_module(test_command: str | None) -> ModuleConfig | None
     """
     if not test_command:
         return None
-    if is_scopable_pytest_run(test_command, from_root=True):
+    if is_root_pytest_run(test_command):
         return ModuleConfig(prefix=verify_plan.FALLBACK_PREFIX, test_command=test_command)
     logger.info(
         'isolated rerun: root test_command %r is not one pytest run from the '

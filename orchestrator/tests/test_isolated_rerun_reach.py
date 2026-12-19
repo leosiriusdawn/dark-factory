@@ -16,7 +16,8 @@ from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.flake_ledger import FlakeCallSite
 from orchestrator.isolated_rerun_reach import (
     PYTEST_RERUN_CALL_SITES,
-    is_scopable_pytest_run,
+    is_root_pytest_run,
+    isolation_rerun_can_scope,
     rerun_not_applicable,
     rerun_unreachable_reason,
 )
@@ -103,15 +104,25 @@ class TestRerunUnreachableReason:
         assert rerun_unreachable_reason(SI_ROOT_TEST_COMMAND, (cmd,))
 
 
-class TestIsScopablePytestRun:
-    def test_a_cwd_shifted_pytest_run_scopes_as_a_module_but_not_from_the_root(self) -> None:
-        assert is_scopable_pytest_run(DF_MODULE_TEST_COMMAND, from_root=False)
-        assert not is_scopable_pytest_run(DF_MODULE_TEST_COMMAND, from_root=True)
+class TestIsRootPytestRun:
+    def test_a_cwd_shifted_pytest_run_is_not_from_the_root(self) -> None:
+        assert not is_root_pytest_run(DF_MODULE_TEST_COMMAND)
+
+    def test_a_plain_root_pytest_run_is(self) -> None:
+        assert is_root_pytest_run(SI_ROOT_TEST_COMMAND)
+
+    @pytest.mark.parametrize('cmd', [None, '', REIFY_ROOT_TEST_COMMAND])
+    def test_a_missing_or_opaque_command_is_not(self, cmd: str | None) -> None:
+        assert not is_root_pytest_run(cmd)
+
+
+class TestIsolationRerunCanScope:
+    def test_a_cwd_shifted_pytest_module_scopes(self) -> None:
+        assert isolation_rerun_can_scope(DF_MODULE_TEST_COMMAND)
 
     @pytest.mark.parametrize('cmd', [None, '', REIFY_ROOT_TEST_COMMAND])
     def test_a_missing_or_opaque_command_never_scopes(self, cmd: str | None) -> None:
-        assert not is_scopable_pytest_run(cmd, from_root=False)
-        assert not is_scopable_pytest_run(cmd, from_root=True)
+        assert not isolation_rerun_can_scope(cmd)
 
 
 class TestRerunNotApplicable:
