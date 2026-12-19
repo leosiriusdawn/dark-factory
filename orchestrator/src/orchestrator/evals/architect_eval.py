@@ -16,10 +16,11 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from shared.account_reserve import WorkClass, WorkKind
+from shared.backends import parse_backend
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
 from orchestrator.agents.invocation_scope import invocation_scope
-from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS, invoke_agent
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
 from orchestrator.agents.token_pricing import TokenUsage
@@ -338,16 +339,22 @@ class _ArchitectCall:
         )
         prompt = await self.deps.build_prompt(orch_config, task_def, self.worktree, pre)
 
+        ceiling_secs = self.timeout_minutes * 60
+
         async def timed_attempt(**kwargs: Any) -> AgentResult:
-            """One attempt bounded by the operator's timeout, its spend banked as it returns."""
-            result = await asyncio.wait_for(
-                self.deps.invoke(**kwargs), timeout=self.timeout_minutes * 60,
-            )
+            """One attempt bounded by the operator's timeout, its spend banked as it returns.
+
+            A wall-clock-only CLI's own timeout is that same ceiling, so it ends
+            the cell as the architect's timeout.
+            """
+            result = await asyncio.wait_for(self.deps.invoke(**kwargs), timeout=ceiling_secs)
             progress.spent_usd += coerce_cost_usd(result.cost_usd)
+            if result.timed_out and _wall_clock_only(self.config):
+                raise TimeoutError
             return result
 
         dispatch = architect_invocation(
-            self.task, self.config, prompt, self.worktree, orch_config,
+            self.task, self.config, prompt, self.worktree, orch_config, ceiling_secs=ceiling_secs,
         )
         if dispatch.write_set is not None:
             _ensure_carve_outs(dispatch.write_set, self.label)
@@ -410,9 +417,13 @@ class ArchitectDispatch(NamedTuple):
     write_set: WriteSet | None
 
 
+def _wall_clock_only(config: EvalConfig) -> bool:
+    return parse_backend(config.backend) in WALL_CLOCK_ONLY_BACKENDS
+
+
 def architect_invocation(
     task: dict, config: EvalConfig, prompt: str, worktree: Path,
-    orch_config: OrchestratorConfig,
+    orch_config: OrchestratorConfig, *, ceiling_secs: float,
 ) -> ArchitectDispatch:
     """This candidate's architect invocation, scoped to plan-tools alone, under the cell's sandbox.
 
@@ -423,7 +434,9 @@ def architect_invocation(
     ``workflow.py::TaskWorkflow._build_agent_env`` merges them, each winning
     over the one before: the sandbox_tool_env redirect (sandboxed cells only),
     the candidate's env_overrides, then the fixture project's
-    ``role_env_overrides['architect']``.
+    ``role_env_overrides['architect']``. A candidate on a wall-clock-only
+    backend (``agents/invoke.py::WALL_CLOCK_ONLY_BACKENDS``) is handed
+    *ceiling_secs*, the cell's ceiling, as ``timeout_seconds``; a claude one is not.
     """
     isolation = architect_eval_isolation(orch_config, worktree)
     confined = isolation['sandbox_modules'] is not None
@@ -448,6 +461,8 @@ def architect_invocation(
     }
     if write_set is not None:
         invocation['sandbox_extras'] = [str(p) for p in write_set.writable_paths()]
+    if _wall_clock_only(config):
+        invocation['timeout_seconds'] = ceiling_secs
     return ArchitectDispatch(invocation, write_set)
 
 

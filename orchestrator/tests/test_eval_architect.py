@@ -1523,6 +1523,9 @@ def _plan_tools_args(kwargs: dict) -> list[str]:
     return kwargs['mcp_config']['mcpServers']['plan-tools']['args']
 
 
+_CEILING_SECS = 3600.0
+
+
 @pytest.mark.usefixtures('code_default_config')
 class TestArchitectInvocationSandbox:
     @pytest.mark.medium
@@ -1532,7 +1535,7 @@ class TestArchitectInvocationSandbox:
         candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
         dispatch = architect_invocation(
-            task, candidate, 'P', worktree, _sandboxed_orch(checkout),
+            task, candidate, 'P', worktree, _sandboxed_orch(checkout), ceiling_secs=_CEILING_SECS,
         )
 
         write_set = compute_write_set(
@@ -1555,6 +1558,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), candidate, 'P', worktree, _sandboxed_orch(checkout),
+            ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert kwargs['env_overrides']['npm_config_cache'] == '/candidate/npm'
@@ -1565,6 +1569,7 @@ class TestArchitectInvocationSandbox:
 
         dispatch = architect_invocation(
             _sandbox_task(tmp_path), candidate, 'P', Path('/fake/wt'), _unsandboxed_orch(tmp_path),
+            ceiling_secs=_CEILING_SECS,
         )
 
         kwargs = dispatch.kwargs
@@ -1586,7 +1591,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', worktree, orch,
+            'P', worktree, orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         env = kwargs['env_overrides']
@@ -1603,7 +1608,9 @@ class TestArchitectInvocationSandbox:
         )
         orch = _sandboxed_orch(checkout, role_env_overrides={'architect': {'SHARED': 'project'}})
 
-        kwargs = architect_invocation(_sandbox_task(checkout), candidate, 'P', worktree, orch).kwargs
+        kwargs = architect_invocation(
+            _sandbox_task(checkout), candidate, 'P', worktree, orch, ceiling_secs=_CEILING_SECS,
+        ).kwargs
 
         assert kwargs['env_overrides']['EXTRA'] == '1'
         assert kwargs['env_overrides']['SHARED'] == 'project'
@@ -1615,7 +1622,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', Path('/fake/wt'), orch,
+            'P', Path('/fake/wt'), orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert kwargs['env_overrides'] == {'CARGO_HOME': '/tmp/fixture-cargo'}
@@ -1631,7 +1638,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', worktree, orch,
+            'P', worktree, orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert architect_eval_isolation(orch, worktree).items() <= kwargs.items()
@@ -1641,7 +1648,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', Path('/fake/wt'), orch,
+            'P', Path('/fake/wt'), orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert architect_eval_isolation(orch, Path('/fake/wt')).items() <= kwargs.items()

@@ -647,6 +647,7 @@ class TestArchitectTurnCeiling:
             'PROMPT',
             checkout,
             OrchestratorConfig(project_root=checkout, sandbox=SandboxConfig(enabled=False)),
+            ceiling_secs=3600.0,
         )
 
         assert dispatch.kwargs['max_turns'] == PRODUCTION_ARCHITECT_TURNS

@@ -19,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from shared.backends import Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
     AgentResult,
@@ -76,6 +77,12 @@ from orchestrator.agents.zcode_backend import (
 from orchestrator.mcp_connect_limit import apply_mcp_startup_env
 
 logger = logging.getLogger(__name__)
+
+
+WALL_CLOCK_ONLY_BACKENDS: frozenset[Backend] = frozenset(
+    {Backend.CODEX, Backend.GEMINI, Backend.PI, Backend.ZCODE, Backend.MIMO},
+)
+"""The agent CLIs that enforce neither max_turns nor max_budget_usd, so timeout_seconds is their only ceiling."""
 
 
 def _estimate_cost(
