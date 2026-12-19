@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 import pytest
@@ -682,7 +683,7 @@ NOTE_PARENT = 'parent-note-7f3a: deploy through the blue cluster, never green'
 NOTE_CHILD = 'child-note-91c4: the green cluster is retired as of the 12th'
 
 
-def _pair(parent_id: str = 'mem-parent-1', tag: str = '') -> TrialPair:
+def _pair(parent_id: str = 'mem-parent-1', tag: str = '') -> TrialPair:  # PAIR_PARENT
     parent, child = NOTE_PARENT + tag, NOTE_CHILD + tag
     return TrialPair(
         parent_id=parent_id,
@@ -719,10 +720,16 @@ def _offer(
     )
 
 
+#: The parent :func:`_pair` names by default.
+PAIR_PARENT = 'mem-parent-1'
+
+
 def _receipt(
     op: str, at: datetime, *, state: ReceiptState = ReceiptState.DURABLE, ids: tuple[str, ...] = ('m-1',),
+    parent: str | None = PAIR_PARENT,
 ) -> Receipt:
-    return Receipt(write_op_id=op, state=state, stored_ids=ids, at=at)
+    """A journal receipt; by default the stored record links to :func:`_pair`'s parent, which keeps the pair (task 14596)."""
+    return Receipt(write_op_id=op, state=state, stored_ids=ids, at=at, linked_parent_id=parent)
 
 
 async def _enrolled(store: TriageStore, offer: TrialOffer) -> TrialRecord:
@@ -924,7 +931,9 @@ class TestTrialJoins:
         await _enrolled(store, _offer(epoch, 'wk-c', _minutes(3), pair=pairs['c']))
         await _enrolled(store, _offer(epoch, 'wk-d', _minutes(4)))
         for n, name in enumerate('abcd'):
-            settled = await store.settle(_receipt(f'op-wk-{name}', _minutes(5 + n), ids=(f'm-{name}',)))
+            settled = await store.settle(
+                _receipt(f'op-wk-{name}', _minutes(5 + n), ids=(f'm-{name}',), parent=f'mem-{name}'),
+            )
             assert settled.outcome is SettleOutcome.SETTLED
         await _enrolled(store, _offer(epoch, 'wk-e', _minutes(10), pair=pairs['e']))
 
@@ -964,7 +973,7 @@ class TestTrialJoins:
             await _enrolled(store, _offer(epoch, f'wk-{n}', _minutes(n), pair=pair))
         assert (await store.offer(_offer(epoch, 'wk-full', _minutes(5)))).outcome is OfferOutcome.QUEUE_FULL
         await _enrolled(store, _offer(epoch, 'wk-live', _minutes(6), priority=WorkPriority.LIVE))
-        settled = await store.settle(_receipt('op-wk-1', _minutes(7), ids=('m-1',)))
+        settled = await store.settle(_receipt('op-wk-1', _minutes(7), ids=('m-1',), parent='mem-1'))
         assert settled.outcome is SettleOutcome.SETTLED
 
         second = _store(tmp_path)
@@ -1030,7 +1039,8 @@ def _leaks(store: TriageStore, needles: tuple[str, ...] = SECRETS) -> list[str]:
 
 async def _settled(store: TriageStore, offer: TrialOffer, stored_id: str, at: datetime) -> TrialRecord:
     await _enrolled(store, offer)
-    result = await store.settle(_receipt(offer.write_op_id, at, ids=(stored_id,)))
+    parent = None if offer.pair is None else offer.pair.parent_id
+    result = await store.settle(_receipt(offer.write_op_id, at, ids=(stored_id,), parent=parent))
     assert result.outcome is SettleOutcome.SETTLED
     assert result.trial is not None
     return result.trial
@@ -1222,7 +1232,7 @@ class TestRetentionAndErasure:
         try:
             epoch = await _shadow(store)
             seen.append(await store.offer(_offer(epoch, 'wk-1', _minutes(0), pair=_secret_pair('mem-p1'))))
-            seen.append(await store.settle(_receipt('op-wk-1', _minutes(1), ids=('m-c1',))))
+            seen.append(await store.settle(_receipt('op-wk-1', _minutes(1), ids=('m-c1',), parent='mem-p1')))
             work = await store.pending_work(10)
             assert len(work) == 1
             seen.extend(work)
@@ -1348,7 +1358,9 @@ class TestRetentionAndErasure:
         await _enrolled(store, _offer(epoch, 'wk-shed', _minutes(0),
                                       pair=_secret_pair('mem-shed-parent', overflow=True)))
         if settled_before_shed:
-            early = await store.settle(_receipt('op-wk-shed', _minutes(1), ids=('m-shed',)))
+            early = await store.settle(
+                _receipt('op-wk-shed', _minutes(1), ids=('m-shed',), parent='mem-shed-parent'),
+            )
             assert early.trial is not None
             assert early.trial.work is WorkState.PENDING
         fillers = [await _filler(store, epoch, n, _minutes(2 + n)) for n in range(3)]
@@ -1445,7 +1457,7 @@ class TestRetentionAndErasure:
 
 
 def _measures(**overrides: object) -> TrialMeasures:
-    fields: dict[str, object] = {
+    fields: dict[str, Any] = {
         'category': 'procedural_knowledge',
         'caller_controls': frozenset(),
         'outcome': ObservedOutcome.AMENDED,
@@ -1471,11 +1483,11 @@ def _measures(**overrides: object) -> TrialMeasures:
         'agent_id': 'agent-1',
     }
     fields.update(overrides)
-    return TrialMeasures(**fields)  # type: ignore[arg-type]
+    return TrialMeasures(**fields)
 
 
 def _verdict(**overrides: object) -> ShadowVerdict:
-    fields: dict[str, object] = {
+    fields: dict[str, Any] = {
         'action': ObservedAction.KEEP,
         'keep_reason': ObservedKeepReason.CHECK_KEPT,
         'keep_check': ObservedCheck.SHARED_CLAIM,
@@ -1491,7 +1503,7 @@ def _verdict(**overrides: object) -> ShadowVerdict:
         ),
     }
     fields.update(overrides)
-    return ShadowVerdict(**fields)  # type: ignore[arg-type]
+    return ShadowVerdict(**fields)
 
 
 def _measured_offer(

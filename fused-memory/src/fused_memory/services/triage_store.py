@@ -54,10 +54,12 @@ from fused_memory.services.triage_evidence import (
     ReceiptState,
     SettleOutcome,
     SettleResult,
+    Tally,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
     TriageLimits,
+    TrialEvidence,
     TrialKey,
     TrialOffer,
     TrialPair,
@@ -69,14 +71,15 @@ from fused_memory.services.triage_evidence import (
     may_transition,
     require_cause,
 )
+from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
 
 STORE_FILENAME = 'write_triage.db'
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: The most rows any one list read materialises.
 MAX_PAGE = 256
 
-#: The v1 schema, one statement each, so creating it runs inside one transaction.
+#: The v2 schema (v1 plus the shadow's evidence, task 14596), one statement each, so creating it runs inside one transaction.
 _DDL: tuple[str, ...] = (
     # A consumed release never re-arms: kept apart from everything purge or erase touches.
     """CREATE TABLE consumed_releases (
@@ -145,10 +148,32 @@ _DDL: tuple[str, ...] = (
         parent_id TEXT,
         parent_sha256 TEXT,
         child_sha256 TEXT,
+        linked_parent_id TEXT,
         PRIMARY KEY (write_key, lifetime)
     )""",
     'CREATE INDEX trials_by_work ON trials (work, priority, offered_at)',
     'CREATE INDEX trials_by_state ON trials (state, offered_at)',
+    'CREATE INDEX trials_by_stored_id ON trials (stored_id)',
+    # What the shadow measured at offer, and the candidate's verdict at finish:
+    # ids, digests, enum values and numbers as validated JSON, never note text.
+    """CREATE TABLE trial_measures (
+        write_key TEXT NOT NULL,
+        lifetime INTEGER NOT NULL,
+        measures_json TEXT NOT NULL,
+        PRIMARY KEY (write_key, lifetime)
+    )""",
+    """CREATE TABLE trial_verdicts (
+        write_key TEXT NOT NULL,
+        lifetime INTEGER NOT NULL,
+        verdict_json TEXT NOT NULL,
+        PRIMARY KEY (write_key, lifetime)
+    )""",
+    """CREATE TABLE tallies (
+        epoch_id TEXT NOT NULL,
+        tally TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        PRIMARY KEY (epoch_id, tally)
+    )""",
     # The only table holding note text; secure_delete zeroes it when a row goes.
     """CREATE TABLE trial_pairs (
         write_key TEXT NOT NULL,
@@ -184,7 +209,7 @@ _LATEST_EPOCH = f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1'
 _TRIAL_COLUMN_NAMES = (
     'write_key', 'lifetime', 'epoch_id', 'phase_version', 'write_op_id', 'project_id', 'bucket',
     'priority', 'state', 'work', 'offered_at', 'settled_at', 'stored_id', 'parent_id',
-    'parent_sha256', 'child_sha256',
+    'parent_sha256', 'child_sha256', 'linked_parent_id',
 )
 _TRIAL_COLUMNS = ', '.join(_TRIAL_COLUMN_NAMES)
 _INSERT_TRIAL = (
@@ -298,6 +323,7 @@ def _trial_record(row: aiosqlite.Row) -> TrialRecord:
         parent_id=row['parent_id'],
         parent_sha256=row['parent_sha256'],
         child_sha256=row['child_sha256'],
+        linked_parent_id=row['linked_parent_id'],
     )
 
 
@@ -309,6 +335,7 @@ def _trial_values(trial: TrialRecord) -> tuple:
         trial.work.value, _stamp(trial.offered_at),
         None if trial.settled_at is None else _stamp(trial.settled_at),
         trial.stored_id, trial.parent_id, trial.parent_sha256, trial.child_sha256,
+        trial.linked_parent_id,
     )
 
 
@@ -337,11 +364,13 @@ def _page(limit: int) -> int:
 _GAP_UPSERT = ' ON CONFLICT (epoch_id, reason) DO UPDATE SET count = count + excluded.count'
 
 
-async def _count_gap(unit: aiosqlite.Connection, epoch_id: str, reason: GapReason) -> None:
-    """Count one *reason* gap for *epoch_id*: an event, such as a refused offer, that left no trial row."""
+async def _count_gap(
+    unit: aiosqlite.Connection, epoch_id: str, reason: GapReason, count: int = 1,
+) -> None:
+    """Count *count* *reason* gaps for *epoch_id*: events, such as refused offers, that left no trial row."""
     await unit.execute(
-        f'INSERT INTO gaps (epoch_id, reason, count) VALUES (?, ?, 1){_GAP_UPSERT}',
-        (epoch_id, reason.value),
+        f'INSERT INTO gaps (epoch_id, reason, count) VALUES (?, ?, ?){_GAP_UPSERT}',
+        (epoch_id, reason.value, count),
     )
 
 
@@ -483,21 +512,28 @@ def _receipt_ending(receipt: Receipt) -> _Ending:
 
 
 async def _settle_pair(
-    unit: aiosqlite.Connection, trial: TrialRecord, ending: _Ending, stored_ids: Sequence[str],
+    unit: aiosqlite.Connection, trial: TrialRecord, ending: _Ending, receipt: Receipt,
 ) -> tuple[WorkState, bool]:
     """Keep *trial*'s pair only while it can still be evaluated; returns its work and whether an erasure dropped text.
 
     The pair is kept, its child id bound, only when *ending* is SETTLED, the
-    evaluation is still pending and no stored id was erased. Any other ending
-    deletes it and ends pending work, counting a SOURCE_ERASED gap when an
-    erasure is what stopped a settled trial's evaluation.
+    durable write links to the pair's own parent (a fallback stored standalone
+    has nothing to compare), the evaluation is still pending and no stored id
+    was erased. Any other ending deletes it and ends pending work, counting a
+    SOURCE_ERASED gap when an erasure is what stopped a settled trial's
+    evaluation.
     """
+    stored_ids = receipt.stored_ids
     key = _key_values(trial.key)
     has_pair = await _first(
         unit, 'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key,
     ) is not None
     erased = has_pair and await _erased(unit, stored_ids)
-    if has_pair and ending.state is TrialState.SETTLED and trial.work is WorkState.PENDING and not erased:
+    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
+    if (
+        has_pair and ending.state is TrialState.SETTLED and links_pair
+        and trial.work is WorkState.PENDING and not erased
+    ):
         await unit.execute(
             'UPDATE trial_pairs SET child_id = ? WHERE write_key = ? AND lifetime = ?',
             (ending.stored_id, *key),
@@ -993,6 +1029,11 @@ class TriageStore:
                 child_sha256=None if pair is None else pair.child_sha256,
             )
             await unit.execute(_INSERT_TRIAL, _trial_values(trial))
+            if offer.measures is not None:
+                await unit.execute(
+                    'INSERT INTO trial_measures (write_key, lifetime, measures_json) VALUES (?, ?, ?)',
+                    (*_key_values(trial.key), offer.measures.to_json()),
+                )
             if pair is not None and await _erased(unit, (pair.parent_id,)):
                 await _count_gap(unit, epoch.epoch_id, GapReason.SOURCE_ERASED)
             elif pair is not None:
@@ -1034,7 +1075,7 @@ class TriageStore:
             if receipt.state is ReceiptState.PENDING:
                 return SettleResult(SettleOutcome.STILL_PENDING, trial)
             ending = _receipt_ending(receipt)
-            work, erased = await _settle_pair(unit, trial, ending, receipt.stored_ids)
+            work, erased = await _settle_pair(unit, trial, ending, receipt)
             settled_stamp = _stamp(receipt.at)
             settled = dataclasses.replace(
                 trial,
@@ -1042,13 +1083,16 @@ class TriageStore:
                 work=work,
                 settled_at=_instant(settled_stamp),
                 stored_id=ending.stored_id,
+                linked_parent_id=(
+                    receipt.linked_parent_id if ending.state is TrialState.SETTLED else None
+                ),
             )
             await unit.execute(
-                'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?'
-                ' WHERE write_key = ? AND lifetime = ?',
+                'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?,'
+                ' linked_parent_id = ? WHERE write_key = ? AND lifetime = ?',
                 (
                     settled.state.value, settled.work.value, settled_stamp, settled.stored_id,
-                    *_key_values(trial.key),
+                    settled.linked_parent_id, *_key_values(trial.key),
                 ),
             )
         if erased:
@@ -1081,13 +1125,81 @@ class TriageStore:
             )
         return tuple(_pending_trial(row) for row in rows)
 
-    async def finish_work(self, key: TrialKey) -> None:
-        """Mark *key*'s evaluation done, freeing its capacity; finishing twice changes nothing."""
+    async def finish_work(self, key: TrialKey, verdict: ShadowVerdict | None = None) -> None:
+        """Mark *key*'s evaluation done with its *verdict*, freeing its capacity; finishing twice changes nothing."""
         async with self._write('finish_work') as unit:
-            await unit.execute(
+            async with unit.execute(
                 'UPDATE trials SET work = ? WHERE write_key = ? AND lifetime = ? AND work = ?',
                 (WorkState.DONE.value, *_key_values(key), WorkState.PENDING.value),
+            ) as cursor:
+                finished = cursor.rowcount == 1
+            if finished and verdict is not None:
+                await unit.execute(
+                    'INSERT INTO trial_verdicts (write_key, lifetime, verdict_json) VALUES (?, ?, ?)',
+                    (*_key_values(key), verdict.to_json()),
+                )
+
+    async def trial_evidence(self, write_op_id: str) -> TrialEvidence | None:
+        """The trial bound to *write_op_id* with its measures and verdict, or None when there is none."""
+        async with self._read('trial_evidence') as access:
+            row = await access.read_one(
+                f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json FROM trials t'
+                ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
+                ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
+                ' WHERE t.write_op_id = ?',
+                (write_op_id,),
             )
+        if row is None:
+            return None
+        measures, verdict = row['measures_json'], row['verdict_json']
+        return TrialEvidence(
+            record=_trial_record(row),
+            measures=None if measures is None else TrialMeasures.from_json(measures),
+            verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
+        )
+
+    async def record_gaps(self, epoch_id: str, reason: GapReason, count: int) -> None:
+        """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw."""
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f'a gap count is a non-negative int; got {count!r}')
+        if count == 0:
+            return
+        async with self._write('record_gaps') as unit:
+            await _count_gap(unit, epoch_id, reason, count)
+
+    async def count_redirects(self, epoch_id: str, ids: Sequence[str]) -> int:
+        """Add one REDIRECT per id that is a settled, linked trial's stored id in *epoch_id*; returns how many."""
+        unique = tuple(dict.fromkeys(ids))
+        if not unique:
+            return 0
+        _page(len(unique))
+        marks = ', '.join('?' for _ in unique)
+        async with self._write('count_redirects') as unit:
+            row = await _first(
+                unit,
+                'SELECT COUNT(*) AS n FROM trials WHERE epoch_id = ? AND state = ?'
+                f' AND linked_parent_id IS NOT NULL AND stored_id IN ({marks})',
+                (epoch_id, TrialState.SETTLED.value, *unique),
+            )
+            found = 0 if row is None else row['n']
+            if found:
+                await unit.execute(
+                    'INSERT INTO tallies (epoch_id, tally, count) VALUES (?, ?, ?)'
+                    ' ON CONFLICT (epoch_id, tally) DO UPDATE SET count = count + excluded.count',
+                    (epoch_id, Tally.REDIRECT.value, found),
+                )
+        return found
+
+    async def tallies(self, epoch_id: str) -> Mapping[Tally, int]:
+        """Every tally's count for *epoch_id*, zero where none was recorded."""
+        async with self._read('tallies') as access:
+            rows = await access.read_all(
+                'SELECT tally, count FROM tallies WHERE epoch_id = ? LIMIT ?',
+                (epoch_id, len(Tally)),
+            )
+        counts = dict.fromkeys(Tally, 0)
+        counts.update({Tally(row['tally']): row['count'] for row in rows})
+        return MappingProxyType(counts)
 
     async def pending_count(self) -> int:
         async with self._read('pending_count') as access:
