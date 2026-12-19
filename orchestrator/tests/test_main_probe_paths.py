@@ -13,13 +13,19 @@ import logging
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
+from unittest.mock import patch
 
 import pytest
-from _main_probe_doubles import PROBE_MODULES, EphemeralWorktreeError, MainProbeHarness
+from _main_probe_doubles import (
+    PROBE_MODULES,
+    EphemeralWorktreeError,
+    MainProbeHarness,
+    script_bare_main,
+)
 from _verify_artifact_fixtures import registry_config
 
 from orchestrator import verify, verify_fallback_floor
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.main_probe_record import (
     MainProbeRecord,
     ProbePath,
@@ -27,8 +33,9 @@ from orchestrator.main_probe_record import (
     ProbeVerdict,
 )
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_command_resources import Capture, CommandResources
-from orchestrator.verify_evidence import module_leg_unit, plan_hash
+from orchestrator.verify_evidence import UnitFailure, module_leg_unit, plan_hash
 
 pytestmark = pytest.mark.medium
 
@@ -290,3 +297,260 @@ def test_the_failure_counts_the_ids_extracted_from_test_output(config, harness):
     assert record.failure.tests.ids == tuple(sorted(ids))
     assert record.failure.category == 'test_failure'
     assert [leg.module for leg in record.failure.legs] == ['A']
+
+
+# --- merge-role id diff (task μ) --------------------------------------------
+
+JUNIT_X = 'tests.test_a::test_x'
+JUNIT_Y = 'tests.test_a::test_y'
+
+
+def _merge_failing(by_module: dict[str, list[str]], *, test_output: str = '') -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output=test_output, lint_output='', type_output='', summary='Failures: merge',
+        cause_hint='merge red', category='test_failure',
+        failing_test_ids=[test_id for ids in by_module.values() for test_id in ids],
+        failing_test_ids_by_module=by_module, failing_leg_categories=['test_failure'],
+    )
+
+
+def _with_and_without_sink(config, harness, failing, setup, *, role='merge') -> MainProbeRecord:
+    """The record of one call, after checking the same call with no sink returns the same verdict."""
+    setup()
+    without = _guard(config, harness, failing, None, role=role)
+    verify.clear_main_probe_caches()
+    setup()
+    sink = _Sink()
+    verdict = _guard(config, harness, failing, sink, role=role)
+    assert verdict == without
+    return _one(sink, verdict)
+
+
+class TestIdDiffPaths:
+    def test_a_seeded_baseline_holding_every_id_is_a_baseline_hit(self, config, harness):
+        record = _with_and_without_sink(
+            config, harness, _merge_failing({'A': [JUNIT_X]}),
+            lambda: verify.seed_main_baseline(MAIN_SHA, {JUNIT_X, JUNIT_Y}),
+        )
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING,
+        )
+        assert decision.cold_fill is None
+        assert decision.flake_gate_secs is None
+        assert decision.cache_entry_age_secs is not None and decision.cache_entry_age_secs >= 0
+        assert harness.module_runs == []
+
+    def test_a_cold_baseline_is_filled_and_an_id_green_on_main_is_attributable(self, config, harness):
+        def setup() -> None:
+            harness.main_ids = {'A': [JUNIT_Y]}
+
+        record = _with_and_without_sink(config, harness, _merge_failing({'A': [JUNIT_X]}), setup)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.BASELINE_COLD_FILL, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_ATTRIBUTABLE,
+        )
+        assert decision.cold_fill is not None
+        assert decision.cold_fill.modules == ('A',)
+        assert decision.cold_fill.secs >= 0
+        assert decision.probe_host == 'local'
+
+    def test_no_failing_ids_is_task_own_with_nothing_to_probe(self, config, harness):
+        record = _with_and_without_sink(config, harness, _merge_failing({}), lambda: None)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_NO_FAILING_IDS,
+        )
+        assert decision.cold_fill is None
+        assert harness.module_runs == []
+
+    def test_ids_main_only_skipped_fall_through_to_the_signature_probe(self, config, harness):
+        failing = _merge_failing({'A': [JUNIT_X]})
+
+        def setup() -> None:
+            verify.seed_main_baseline(MAIN_SHA, set(), skipped={JUNIT_X})
+            harness.scoped_result = VerifyResult(
+                passed=False, test_output='', lint_output='', type_output='', summary='Failures: main',
+                cause_hint=failing.cause_hint, category=failing.category,
+            )
+
+        record = _with_and_without_sink(config, harness, failing, setup)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.BASELINE_UNATTRIBUTABLE_FALLTHROUGH, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH,
+        )
+        assert decision.probe is not None and decision.probe.times is not None
+        assert decision.cold_fill is None
+
+    def test_a_cached_signature_after_a_fallthrough_stays_a_cache_hit(self, config, harness):
+        failing = _merge_failing({'A': [JUNIT_X]})
+
+        def setup() -> None:
+            verify.seed_main_baseline(MAIN_SHA, set(), skipped={JUNIT_X})
+            script_bare_main(failing, fails=True, main_sha=MAIN_SHA)
+
+        record = _with_and_without_sink(config, harness, failing, setup)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.PROBE_CACHE_HIT, ProbeVerdict.INHERITED, None,
+        )
+
+    def test_a_baseline_main_cannot_answer_keeps_the_signature_path_and_the_cold_fill(self, config, harness):
+        failing = _merge_failing({'A': [JUNIT_X]})
+
+        def setup() -> None:
+            harness.main_ids = {'A': None}
+            script_bare_main(failing, fails=False, main_sha=MAIN_SHA)
+
+        record = _with_and_without_sink(config, harness, failing, setup)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.PROBE_CACHE_HIT, ProbeVerdict.TASK_OWN, None,
+        )
+        assert decision.cold_fill is not None
+        assert decision.cold_fill.modules == ('A',)
+
+    def test_an_isolated_pass_on_main_downgrades_the_wholly_preexisting_verdict(self, config, harness, monkeypatch):
+        node_file = harness.config.project_root / 'probe' / 'A' / 'tests' / 'test_a.py'
+        node_file.parent.mkdir(parents=True, exist_ok=True)
+        node_file.write_text('def test_x(): pass\ndef test_y(): pass\n')
+        failing = _merge_failing(
+            {'A': [JUNIT_X, JUNIT_Y]},
+            test_output=f'FAILED {NODE} - AssertionError\nFAILED A/tests/test_a.py::test_y - boom\n2 failed\n',
+        )
+
+        async def _isolated_pass(worktree, config, module_config=None, **kwargs) -> VerifyResult:
+            return VerifyResult(
+                passed=True, test_output='', lint_output='', type_output='', summary='isolated re-run',
+                category='',
+            )
+
+        def setup() -> None:
+            verify.seed_main_baseline(MAIN_SHA, {JUNIT_X, JUNIT_Y})
+
+        setup()
+        with patch.object(verify, 'run_verification', side_effect=_isolated_pass):
+            without = asyncio.run(verify.verify_failure_is_preexisting_on_main(
+                config.project_root, config, list(PROBE_MODULES.values()), TASK_FILES, failing,
+                harness.git_ops, role='merge',
+            ))
+            verify.clear_main_probe_caches()
+            setup()
+            sink = _Sink()
+            verdict = asyncio.run(verify.verify_failure_is_preexisting_on_main(
+                config.project_root, config, list(PROBE_MODULES.values()), TASK_FILES, failing,
+                harness.git_ops, role='merge', record_sink=sink,
+            ))
+
+        assert verdict == without == (False, '')
+        decision = _one(sink, verdict).decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.MU_FORK_DOWNGRADE_3788,
+        )
+        assert decision.flake_gate_secs is not None and decision.flake_gate_secs >= 0
+        assert decision.probe_host == 'local'
+
+
+# --- lint and type units (task 12046) ---------------------------------------
+
+LINT_MODULES = [
+    ModuleConfig(prefix='A', test_command='pytest a/tests', lint_command='ruff check A', type_check_command=None),
+]
+LINT_RED = UnitFailure(FailureCategory.LINT_ERROR, 'Found 1 error.')
+
+
+def _lint_failing(failure: UnitFailure) -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='Failures: branch',
+        category=str(failure.category), cause_hint=failure.cause_hint,
+        units=(module_leg_unit('A', 'test', 0), module_leg_unit('A', 'lint', 1, failure=failure)),
+    )
+
+
+def _lint_side(main_red: UnitFailure | None):
+    async def run_verification(worktree, config, module_config=None, **kwargs) -> VerifyResult:
+        assert module_config is not None
+        rc = 1 if main_red is not None and module_config.lint_command else 0
+        units = (module_leg_unit('A', 'lint', rc, failure=main_red if rc else None),)
+        if not rc:
+            return VerifyResult(
+                passed=True, test_output='', lint_output='', type_output='', summary='All checks passed',
+                category='passed', units=units,
+            )
+        assert main_red is not None
+        return VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='', summary='Failures: main',
+            category=str(main_red.category), cause_hint=main_red.cause_hint, units=units,
+        )
+    return run_verification
+
+
+@pytest.fixture
+def lint_config(tmp_path: Path) -> OrchestratorConfig:
+    return registry_config(LINT_MODULES, project_root=tmp_path, verify_admission_enabled=False)
+
+
+@pytest.fixture
+def lint_harness(lint_config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
+    harness = MainProbeHarness(lint_config, MAIN_SHA, tmp_path / 'probe')
+    for task_file in TASK_FILES:
+        path = tmp_path / 'probe' / task_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('x = 1\n')
+    return harness
+
+
+def _unit_record(config, harness, failing, main_red: UnitFailure | None) -> MainProbeRecord:
+    async def _call(sink: _Sink | None) -> tuple[bool, str]:
+        return await verify.verify_failure_is_preexisting_on_main(
+            config.project_root, config, LINT_MODULES, TASK_FILES, failing, harness.git_ops,
+            role='task', record_sink=sink,
+        )
+
+    with patch.object(verify, 'run_verification', side_effect=_lint_side(main_red)):
+        without = asyncio.run(_call(None))
+        verify.clear_main_probe_caches()
+        sink = _Sink()
+        verdict = asyncio.run(_call(sink))
+    assert verdict == without
+    return _one(sink, verdict)
+
+
+class TestUnitPaths:
+    def test_a_lint_red_main_reproduces_is_inherited(self, lint_config, lint_harness):
+        record = _unit_record(lint_config, lint_harness, _lint_failing(LINT_RED), LINT_RED)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.UNIT_PROBE, ProbeVerdict.INHERITED, ProbeReason.UNITS_REPRODUCED,
+        )
+        assert decision.probe is not None and decision.probe.times is not None
+        assert decision.probe_host == 'local'
+
+    def test_a_lint_red_main_does_not_reproduce_is_task_own(self, lint_config, lint_harness):
+        record = _unit_record(lint_config, lint_harness, _lint_failing(LINT_RED), None)
+
+        assert (record.decision.path, record.decision.verdict, record.decision.reason) == (
+            ProbePath.UNIT_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.UNITS_NOT_REPRODUCED,
+        )
+
+    def test_a_red_unit_in_a_probe_skip_category_is_skipped_category(self, lint_config, lint_harness):
+        transient = UnitFailure(FailureCategory.ENV_TRANSIENT, 'partially provisioned venv')
+
+        record = _unit_record(lint_config, lint_harness, _lint_failing(transient), transient)
+
+        assert (record.decision.path, record.decision.verdict) == (ProbePath.SKIPPED_CATEGORY, ProbeVerdict.FAILSAFE)
+        assert lint_harness.worktrees == []
+
+    def test_a_unit_probe_that_cannot_answer_is_failsafe(self, lint_config, lint_harness):
+        lint_harness.worktree_error = EphemeralWorktreeError('git worktree add failed')
+
+        record = _unit_record(lint_config, lint_harness, _lint_failing(LINT_RED), LINT_RED)
+
+        assert (record.decision.path, record.decision.verdict) == (ProbePath.UNIT_PROBE, ProbeVerdict.FAILSAFE)
