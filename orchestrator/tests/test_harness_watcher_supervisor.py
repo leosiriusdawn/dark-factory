@@ -4892,8 +4892,10 @@ class _DrainedScene:
             if not actionable_l1s(self.queue.get_pending(), now=self.wall_now):
                 _submit_sample_l1(self.queue, task_id=f'task-sample-{len(self.sleeps)}')
 
-        self.h._run_watcher_rotation = fake_rotation  # type: ignore[method-assign]
-        with patch('orchestrator.harness.asyncio.sleep', recording_sleep):
+        with (
+            patch.object(self.h, '_run_watcher_rotation', fake_rotation),
+            patch('orchestrator.harness.asyncio.sleep', recording_sleep),
+        ):
             if expect_return:
                 await self.h._watcher_supervisor_loop(
                     clock=clock, wall_clock=lambda: self.wall_now,
