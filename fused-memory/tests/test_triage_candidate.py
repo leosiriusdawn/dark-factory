@@ -22,10 +22,13 @@ from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
 from fused_memory.server import triage_prompts
 from fused_memory.server.triage_candidate import (
     CallerControl,
+    CallFault,
     CandidateAction,
     CandidateRequest,
     Check,
+    CheckAnswer,
     KeepReason,
+    Relation,
     TargetRecord,
     decide_candidate,
 )
@@ -301,3 +304,188 @@ class TestRetargeting:
         assert {request['user_content'] for request in transport.requests} == {expected}
         assert decision.parent_sha256 == sha256(PARENT_TEXT)
         assert decision.child_sha256 == sha256(CHILD_TEXT)
+
+
+def _decide(transport: ReplayTransport) -> Any:
+    return decide_candidate(candidate(), model_call=transport)
+
+
+_BOUNDARIES = [
+    pytest.param(a_says('separate', 19), b_says(), p_says(), Check.SHARED_CLAIM, id='A-19-keeps'),
+    pytest.param(a_says('separate', 20), b_says(), p_says(), None, id='A-20-passes'),
+    pytest.param(a_says('extension', 20), b_says(), p_says(), None, id='A-extension-20-passes'),
+    pytest.param(a_says('separate', 100), b_says(), p_says(), None, id='A-100-passes'),
+    pytest.param(a_says('doubtful', 100), b_says(), p_says(), Check.SHARED_CLAIM, id='A-doubtful-keeps'),
+    pytest.param(a_says('same', 100), b_says(), p_says(), Check.SHARED_CLAIM, id='A-same-keeps'),
+    pytest.param(a_says('correction', 100), b_says(), p_says(), Check.SHARED_CLAIM, id='A-correction-keeps'),
+    pytest.param(a_says(), b_says('separate', 69), p_says(), Check.INDEPENDENT_SUMMARIES, id='B-69-keeps'),
+    pytest.param(a_says(), b_says('separate', 70), p_says(), None, id='B-70-passes'),
+    pytest.param(a_says(), b_says('separate', 100), p_says(), None, id='B-100-passes'),
+    pytest.param(a_says(), b_says('extension', 90), p_says(), Check.INDEPENDENT_SUMMARIES, id='B-extension-keeps'),
+    pytest.param(a_says(), b_says('doubtful', 70), p_says(), Check.INDEPENDENT_SUMMARIES, id='B-doubtful-keeps'),
+    pytest.param(a_says(), b_says(), p_says('separate', 0), None, id='P-0-passes'),
+    pytest.param(a_says(), b_says(), p_says('separate', 1), None, id='P-1-passes'),
+    pytest.param(a_says(), b_says(), p_says('separate', 2), None, id='P-2-passes'),
+    pytest.param(a_says(), b_says(), p_says('extension', 0), None, id='P-extension-0-passes'),
+    pytest.param(a_says(), b_says(), p_says('doubtful', 2), Check.PROTECT_READER, id='P-doubtful-keeps'),
+    pytest.param(a_says(), b_says(), p_says('correction', 2), Check.PROTECT_READER, id='P-correction-keeps'),
+    pytest.param(a_says(), b_says(), p_says('same', 2), Check.PROTECT_READER, id='P-same-keeps'),
+]
+
+
+@pytest.mark.parametrize(('a', 'b', 'p', 'kept_by'), _BOUNDARIES)
+@virtual_clock_test
+async def test_candidate_boundaries(
+    a: dict[str, Any], b: dict[str, Any], p: dict[str, Any], kept_by: Check | None,
+) -> None:
+    decision = await _decide(ReplayTransport(a=scripted(a), b=scripted(b), p=scripted(p)))
+    if kept_by is None:
+        assert decision.action is CandidateAction.STANDALONE
+        assert decision.keep_reason is None
+        assert [call.check for call in decision.calls] == list(Check)
+    else:
+        assert decision.action is CandidateAction.KEEP
+        assert decision.keep_reason is KeepReason.CHECK_KEPT
+        assert decision.keep_check is kept_by
+
+
+class TestPreviewPredicate:
+    @pytest.mark.parametrize(
+        ('a_relation', 'p_relation', 'action'),
+        [
+            ('extension', 'extension', CandidateAction.STANDALONE_WITH_PREVIEW),
+            ('extension', 'separate', CandidateAction.STANDALONE),
+            ('separate', 'extension', CandidateAction.STANDALONE),
+            ('separate', 'separate', CandidateAction.STANDALONE),
+        ],
+    )
+    @virtual_clock_test
+    async def test_a_preview_is_required_only_when_a_and_p_both_say_extension(
+        self, a_relation: str, p_relation: str, action: CandidateAction,
+    ) -> None:
+        transport = ReplayTransport(a=scripted(a_says(a_relation, 60)), p=scripted(p_says(p_relation, 0)))
+        decision = await _decide(transport)
+        assert decision.action is action
+
+
+class TestSequence:
+    @virtual_clock_test
+    async def test_a_keep_never_asks_b_or_p(self) -> None:
+        transport = ReplayTransport(a=scripted(a_says('doubtful', 50)))
+        decision = await _decide(transport)
+        assert transport.checks_called == [Check.SHARED_CLAIM]
+        assert [call.check for call in decision.calls] == [Check.SHARED_CLAIM]
+
+    @virtual_clock_test
+    async def test_b_and_p_start_together_once_a_has_answered(self) -> None:
+        transport = ReplayTransport(
+            a=scripted(a_says(), latency=3.0), b=scripted(b_says(), latency=2.0),
+            p=scripted(p_says(), latency=4.0),
+        )
+        decision = await _decide(transport)
+        a_start = transport.started[Check.SHARED_CLAIM]
+        assert transport.started[Check.INDEPENDENT_SUMMARIES] - a_start == pytest.approx(3.0)
+        assert transport.started[Check.PROTECT_READER] - a_start == pytest.approx(3.0)
+        assert transport.peak_in_flight == 2
+        assert [call.latency_seconds for call in decision.calls] == pytest.approx([3.0, 2.0, 4.0])
+        assert decision.critical_path_seconds == pytest.approx(7.0)
+
+    @virtual_clock_test
+    async def test_every_call_is_the_policy_request_with_its_own_prompt(self) -> None:
+        transport = ReplayTransport()
+        await _decide(transport)
+        assert sorted(transport.checks_called) == sorted(Check)
+        for request in transport.requests:
+            assert request['model'] == 'gpt-6.1-sol'
+            assert request['reasoning_effort'] == 'low'
+            assert request['text_format'] == {'type': 'json_object'}
+            assert request['max_output_tokens'] == 1024
+            assert 0 < request['timeout'] <= 12
+
+    @virtual_clock_test
+    async def test_only_the_relation_and_score_are_kept_from_a_reply(self) -> None:
+        explained = {'shared': 'drained restarts', 'relation': 'extension', 'separation': 41}
+        decision = await _decide(ReplayTransport(a=scripted(explained)))
+        assert decision.calls[0].answer == CheckAnswer(Relation.EXTENSION, 41)
+
+
+_DUPLICATE_KEY = '{"shared": null, "relation": "separate", "separation": 10, "separation": 80}'
+_NAN_SCORE = '{"shared": null, "relation": "separate", "separation": NaN}'
+
+_MALFORMED = [
+    pytest.param(Check.SHARED_CLAIM, a_says(separation=True), id='A-bool-score'),
+    pytest.param(Check.SHARED_CLAIM, a_says(separation=50.0), id='A-float-score'),
+    pytest.param(Check.SHARED_CLAIM, a_says(separation='80'), id='A-string-score'),
+    pytest.param(Check.SHARED_CLAIM, a_says(separation=101), id='A-101'),
+    pytest.param(Check.SHARED_CLAIM, a_says(separation=-1), id='A-negative'),
+    pytest.param(Check.SHARED_CLAIM, a_says(relation='Separate'), id='A-relation-case'),
+    pytest.param(Check.SHARED_CLAIM, a_says(relation='unrelated'), id='A-relation-unknown'),
+    pytest.param(Check.SHARED_CLAIM, {**a_says(), 'reason': 'x'}, id='A-extra-key'),
+    pytest.param(Check.SHARED_CLAIM, {'relation': 'separate', 'separation': 80}, id='A-missing-key'),
+    pytest.param(Check.SHARED_CLAIM, {**a_says(), 'shared': 5}, id='A-explanation-not-text'),
+    pytest.param(Check.SHARED_CLAIM, {**a_says(), 'relation': ['separate']}, id='A-relation-not-text'),
+    pytest.param(Check.SHARED_CLAIM, _DUPLICATE_KEY, id='A-duplicate-key'),
+    pytest.param(Check.SHARED_CLAIM, _NAN_SCORE, id='A-nan'),
+    pytest.param(Check.SHARED_CLAIM, '[1, 2]', id='A-not-an-object'),
+    pytest.param(Check.SHARED_CLAIM, 'separate, 80', id='A-not-json'),
+    pytest.param(Check.SHARED_CLAIM, '```json\n' + json.dumps(a_says()) + '\n```', id='A-fenced'),
+    pytest.param(Check.SHARED_CLAIM, None, id='A-no-text'),
+    pytest.param(Check.INDEPENDENT_SUMMARIES, {**b_says(), 'earlier': None}, id='B-null-summary'),
+    pytest.param(Check.INDEPENDENT_SUMMARIES, b_says(separation=True), id='B-bool-score'),
+    pytest.param(Check.PROTECT_READER, p_says(separation=3), id='P-3'),
+    pytest.param(Check.PROTECT_READER, p_says(separation=False), id='P-bool-zero'),
+    pytest.param(Check.PROTECT_READER, {**p_says(), 'risk': ['x']}, id='P-risk-not-text'),
+]
+
+
+def _transport_answering(check: Check, answer: Scripted) -> ReplayTransport:
+    keyword = {
+        Check.SHARED_CLAIM: 'a', Check.INDEPENDENT_SUMMARIES: 'b', Check.PROTECT_READER: 'p',
+    }[check]
+    return ReplayTransport(**{keyword: answer})
+
+
+class TestStrictReplies:
+    @pytest.mark.parametrize(('check', 'body'), _MALFORMED)
+    @virtual_clock_test
+    async def test_a_reply_that_is_not_exactly_the_check_json_keeps_the_link(
+        self, check: Check, body: Any,
+    ) -> None:
+        decision = await _decide(_transport_answering(check, scripted(body)))
+        assert decision.action is CandidateAction.KEEP
+        assert decision.keep_reason is KeepReason.MALFORMED
+        assert decision.keep_check is check
+        call = next(call for call in decision.calls if call.check is check)
+        assert call.fault is CallFault.MALFORMED
+        assert call.answer is None
+
+    @pytest.mark.parametrize(
+        ('check', 'answer', 'reason'),
+        [
+            pytest.param(Check.SHARED_CLAIM, scripted(a_says(), incomplete=True), KeepReason.INCOMPLETE, id='A-incomplete'),
+            pytest.param(Check.PROTECT_READER, scripted(p_says(), usage=None), KeepReason.MISSING_USAGE, id='P-no-usage'),
+            pytest.param(Check.INDEPENDENT_SUMMARIES, scripted(b_says(), resolved_model='gpt-4o-mini'), KeepReason.MODEL_DRIFT, id='B-other-model'),
+            pytest.param(Check.SHARED_CLAIM, scripted(a_says(), resolved_model='gpt-6.1-sol-mini'), KeepReason.MODEL_DRIFT, id='A-sibling-model'),
+            pytest.param(Check.SHARED_CLAIM, scripted(a_says(), resolved_model='gpt-6.1-sol-2026-10'), KeepReason.MODEL_DRIFT, id='A-not-a-dated-snapshot'),
+            pytest.param(Check.PROTECT_READER, scripted(p_says(), resolved_model=None), KeepReason.MODEL_DRIFT, id='P-unnamed-model'),
+        ],
+    )
+    @virtual_clock_test
+    async def test_an_unverifiable_answer_keeps_the_link_even_when_it_would_pass(
+        self, check: Check, answer: Scripted, reason: KeepReason,
+    ) -> None:
+        decision = await _decide(_transport_answering(check, answer))
+        assert decision.action is CandidateAction.KEEP
+        assert decision.keep_reason is reason
+        assert decision.keep_check is check
+
+    @pytest.mark.parametrize('resolved_model', ['gpt-6.1-sol', 'gpt-6.1-sol-2026-10-01'])
+    @virtual_clock_test
+    async def test_the_pinned_model_and_its_dated_snapshot_are_accepted(self, resolved_model: str) -> None:
+        answers = {
+            'a': scripted(a_says(), resolved_model=resolved_model),
+            'b': scripted(b_says(), resolved_model=resolved_model),
+            'p': scripted(p_says(), resolved_model=resolved_model),
+        }
+        decision = await _decide(ReplayTransport(**answers))
+        assert decision.action is CandidateAction.STANDALONE
