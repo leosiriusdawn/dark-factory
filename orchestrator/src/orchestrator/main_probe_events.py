@@ -87,7 +87,7 @@ async def main_tip_age_secs(project_root: Path, main_sha: str) -> float | None:
             return None
         return datetime.now(UTC).timestamp() - int(result.stdout.strip())
     except Exception:
-        logger.debug('main_probe_events: main tip age unreadable', exc_info=True)
+        logger.warning('main_probe_events: main tip age unreadable', exc_info=True)
         return None
 
 
@@ -128,7 +128,7 @@ async def failing_files_all_task_added(
             return None
         return all(line.endswith(' missing') for line in lines)
     except Exception:
-        logger.debug('main_probe_events: failing files unreadable', exc_info=True)
+        logger.warning('main_probe_events: failing files unreadable', exc_info=True)
         return None
 
 

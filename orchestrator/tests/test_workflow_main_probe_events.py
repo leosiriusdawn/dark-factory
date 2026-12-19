@@ -72,7 +72,8 @@ class _Scene:
         workflow.plan = {'task_id': TASK_ID, 'steps': []}
         workflow._check_escalations = MagicMock(return_value=[])
         workflow.briefing.build_debugger_prompt = AsyncMock(return_value='debug')
-        workflow._invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
+        self.invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
+        workflow._invoke = self.invoke
         workflow._get_head_commit = AsyncMock(return_value='head-sha')
         workflow._inter_iteration_rebase = AsyncMock(return_value=None)
         self.store = EventStore(tmp_path / 'runs.db', 'run-a')
@@ -161,7 +162,7 @@ class TestTheRealGuard:
         outcome = scene.run(COMPILE_ERROR)
 
         assert outcome is WorkflowOutcome.DONE
-        scene.workflow._invoke.assert_called()  # type: ignore[attr-defined]
+        scene.invoke.assert_called()
         [row] = scene.rows()
         data = row['data']
         assert (data['path'], data['verdict'], data['reason'], data['main_sha'], data['probe_host']) == (
@@ -179,7 +180,7 @@ class TestTheRealGuard:
         assert outcome is WorkflowOutcome.BLOCKED
         info = scene.workflow._inherited_break_info
         assert info is not None and info['category'] == 'preexisting_main_break'
-        scene.workflow._invoke.assert_not_called()  # type: ignore[attr-defined]
+        scene.invoke.assert_not_called()
         [row] = scene.rows()
         assert (row['data']['path'], row['data']['verdict'], row['data']['reason']) == (
             'legacy_probe', 'inherited', 'signature_match',

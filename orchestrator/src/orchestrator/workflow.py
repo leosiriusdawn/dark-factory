@@ -486,8 +486,10 @@ from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import (
     INFRA_TRANSIENT_CATEGORIES,
-    PREEXISTING_BREAK_SKIP_CATEGORIES,  # noqa: F401 — re-exported; test_verify_categories.py pins it
     FailureCategory,
+)
+from orchestrator.verify_categories import (
+    PREEXISTING_BREAK_SKIP_CATEGORIES as PREEXISTING_BREAK_SKIP_CATEGORIES,  # re-exported; test_verify_categories.py pins it
 )
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_evidence import TipUnresolved, VerifySite, workflow_verify_event_data
