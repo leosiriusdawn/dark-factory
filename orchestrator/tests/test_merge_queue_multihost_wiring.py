@@ -10,6 +10,7 @@ Covers:
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import shlex
 from pathlib import Path
@@ -19,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import FakeClock, FakeVerifier, raises
+from _merge_lane_fakes import FakeClock, FakeVerifier, VerifyScript, raises
 from _orch_helpers import wait_responsive
 from _verify_host_drive import (
     RUNNER_UNAVAILABLE_HOST,
@@ -743,6 +744,103 @@ class TestCrossCheckHoldsLaneLockLease:
         assert order == ['verify-ran'], (
             f'cross-check verify must run unleased when the gate is off; got {order!r}'
         )
+
+
+async def _cross_check_with(
+    tmp_path: Path, *, remote_result: VerifyResult, local_result: VerifyResult | None = None,
+) -> tuple[_RecordingEventStore, '_FakeEscalationQueue']:
+    """Run one land's cross-check of *remote_result* against a local trust anchor of *local_result*."""
+    from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+
+    config = _cross_check_config()
+    req = merge_request_for_verify(config, task_files=['src/foo.py'], worktree=tmp_path)
+    git_ops = git_ops_mock_for_verify()
+
+    @contextlib.asynccontextmanager
+    async def no_lease(lane_dir=None):
+        yield
+
+    git_ops.merge_verify_lease = no_lease
+    remote = _green_remote()
+    remote.run_merge_verify = AsyncMock(return_value=remote_result)
+    verifier = (
+        _RecordingVerifier() if local_result is None
+        else _RecordingVerifier(default=VerifyScript(result=local_result))
+    )
+    events, escalations = _RecordingEventStore(), _FakeEscalationQueue()
+    await run_post_merge_verify(
+        git_ops, req, tmp_path / '_merge-cat',
+        timeouts={}, enospc_retries={},
+        max_timeouts=2, max_enospc=1,
+        event_store=events,
+        merge_sha='catsha01',
+        runner=remote,
+        escalation_queue=escalations,
+        verifier=verifier,
+    )
+    return events, escalations
+
+
+def _event_data(events: _RecordingEventStore, name: str) -> dict:
+    [data] = [e['data'] for e in events.emitted if getattr(e['type'], 'value', e['type']) == name]
+    return data
+
+
+@pytest.mark.asyncio
+class TestCrossCheckEchoesBothArmsCategories:
+    """The land-time cross-check names each arm's category, '' for a clean arm (task 5291).
+
+    The convention is task 4188's (verify_runner.py::_outcome_event_data), and a
+    merge_flake_suppressed arm carries the drift check's footnote.
+    """
+
+    async def test_agree_on_two_clean_arms_carries_both_empty_categories(self, tmp_path):
+        events, _ = await _cross_check_with(tmp_path, remote_result=real_verify_result(True))
+
+        data = _event_data(events, 'verdict_parity_ok')
+        assert set(data) == {
+            'merge_sha', 'local_runner', 'remote_runner', 'passed',
+            'local_category', 'remote_category',
+        }
+        assert (data['local_category'], data['remote_category']) == ('', '')
+
+    async def test_agree_on_a_suppressed_remote_names_it(self, tmp_path):
+        suppressed = dataclasses.replace(real_verify_result(True), category='merge_flake_suppressed')
+
+        events, _ = await _cross_check_with(tmp_path, remote_result=suppressed)
+
+        data = _event_data(events, 'verdict_parity_ok')
+        assert (data['local_category'], data['remote_category']) == ('', 'merge_flake_suppressed')
+
+    async def test_a_genuine_divergence_names_both_categories_and_the_footnote(self, tmp_path):
+        suppressed = dataclasses.replace(real_verify_result(True), category='merge_flake_suppressed')
+
+        events, escalations = await _cross_check_with(
+            tmp_path, remote_result=suppressed, local_result=real_verify_result(False),
+        )
+
+        [esc] = escalations.submitted
+        assert esc.category == 'verify_cross_check_mismatch'
+        assert "local_category='test_failure'" in esc.detail
+        assert "remote_category='merge_flake_suppressed'" in esc.detail
+        assert 'apply_merge_flake_suppression' in esc.detail
+        data = _event_data(events, 'verify_cross_check_mismatch')
+        assert (data['local_category'], data['remote_category']) == (
+            'test_failure', 'merge_flake_suppressed',
+        )
+
+    async def test_a_local_infra_hiccup_names_both_categories_and_no_footnote(self, tmp_path):
+        hiccup = dataclasses.replace(real_verify_result(False), category='semaphore_timeout')
+
+        _, escalations = await _cross_check_with(
+            tmp_path, remote_result=real_verify_result(True), local_result=hiccup,
+        )
+
+        [esc] = escalations.submitted
+        assert esc.level == 1
+        assert "local_category='semaphore_timeout'" in esc.detail
+        assert "remote_category=''" in esc.detail
+        assert 'apply_merge_flake_suppression' not in esc.detail
 
 
 @pytest.mark.asyncio
