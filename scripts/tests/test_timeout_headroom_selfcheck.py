@@ -301,12 +301,29 @@ def test_a_runners_censored_or_timed_out_rows_are_listed_never_its_worst() -> No
 
 
 # ---------------------------------------------------------------------------
-# worst_green_legs
+# green_leg_runs
 # ---------------------------------------------------------------------------
 
 
-def _command(label: str, duration: object, *, rc: object = 0, timed_out: object = False, cmd: str = 'pytest') -> dict:
-    return {'label': label, 'cmd': cmd, 'rc': rc, 'timed_out': timed_out, 'duration_secs': duration}
+def _command(
+    label: str,
+    duration: object,
+    *,
+    rc: object = 0,
+    timed_out: object = False,
+    cmd: str = 'pytest',
+    started_at: str | None = None,
+) -> dict:
+    command = {'label': label, 'cmd': cmd, 'rc': rc, 'timed_out': timed_out, 'duration_secs': duration}
+    if started_at is not None:
+        command['started_at'] = started_at
+    return command
+
+
+def _worst(runs: Mapping[str, selfcheck.LegRuns], infix: str) -> selfcheck.GreenRun:
+    worst = runs[infix].worst
+    assert worst is not None
+    return worst
 
 
 def _record(
@@ -343,15 +360,16 @@ def test_the_worst_green_leg_is_the_longest_passing_untimed_out_test_command() -
         skipped=(),
     )
 
-    worst = selfcheck.worst_green_legs(corpus, ['shared', 'tests_scripts'])
+    runs = selfcheck.green_leg_runs(corpus, ['shared', 'tests_scripts'], ())
 
-    assert set(worst) == {'shared'}
-    assert (worst['shared'].seconds, worst['shared'].task_id, worst['shared'].cmd) == (
+    assert set(runs) == {'shared'}
+    worst = _worst(runs, 'shared')
+    assert (worst.seconds, worst.task_id, worst.cmd) == (
         655.5,
         '2',
         'pytest tests/test_a.py',
     )
-    assert worst['shared'].role == 'task'
+    assert worst.role == 'task'
 
 
 @pytest.mark.parametrize(
@@ -370,9 +388,67 @@ def test_the_worst_green_leg_names_the_runner_that_ran_it(
         skipped=(),
     )
 
-    worst = selfcheck.worst_green_legs(corpus, ['orchestrator'])
+    worst = _worst(selfcheck.green_leg_runs(corpus, ['orchestrator'], ()), 'orchestrator')
 
-    assert (worst['orchestrator'].seconds, worst['orchestrator'].runner) == expected
+    assert (worst.seconds, worst.runner) == expected
+
+
+_BEFORE_THE_CUTOFF = '2026-12-05T22:29:00+00:00'
+_AFTER_THE_CUTOFF = '2026-12-18T20:04:00+00:00'
+_ORCHESTRATOR_RETIRED = selfcheck.RetiredLegRuns('orchestrator', _CUTOFF, 'task 1')
+
+
+def _orchestrator_runs(*commands: dict) -> selfcheck.LegRuns:
+    corpus = Corpus(
+        records=tuple(
+            _record('orchestrator', command, task_id=str(index), role='task') for index, command in enumerate(commands)
+        ),
+        skipped=(),
+    )
+    return selfcheck.green_leg_runs(corpus, ['orchestrator'], (_ORCHESTRATOR_RETIRED,))['orchestrator']
+
+
+def test_a_green_run_a_leg_retirement_covers_is_counted_retired_and_never_the_worst() -> None:
+    runs = _orchestrator_runs(
+        _command('test', 6535.26, started_at=_BEFORE_THE_CUTOFF),
+        _command('test', 4203.15, started_at=_AFTER_THE_CUTOFF),
+        _command('test', 300.0, started_at=_AFTER_THE_CUTOFF),
+    )
+
+    assert runs.worst is not None
+    assert runs.worst.seconds == 4203.15
+    assert (runs.judged, runs.retired) == (2, 1)
+
+
+def test_a_green_run_with_no_readable_start_is_judged_not_retired() -> None:
+    runs = _orchestrator_runs(
+        _command('test', 6535.26),
+        _command('test', 6000.0, started_at='not-a-time'),
+    )
+
+    assert runs.worst is not None
+    assert runs.worst.seconds == 6535.26
+    assert (runs.judged, runs.retired) == (2, 0)
+
+
+def test_a_leg_whose_every_green_run_is_retired_has_no_worst_and_counts_them() -> None:
+    runs = _orchestrator_runs(
+        _command('test', 6535.26, started_at=_BEFORE_THE_CUTOFF),
+        _command('test', 4282.38, started_at=_BEFORE_THE_CUTOFF),
+    )
+
+    assert runs.worst is None
+    assert (runs.judged, runs.retired) == (0, 2)
+
+
+def test_a_red_or_timed_out_run_is_neither_judged_nor_retired() -> None:
+    runs = _orchestrator_runs(
+        _command('test', 6535.26, rc=1, started_at=_BEFORE_THE_CUTOFF),
+        _command('test', 7200.0, timed_out=True, started_at=_BEFORE_THE_CUTOFF),
+        _command('test', 300.0, started_at=_AFTER_THE_CUTOFF),
+    )
+
+    assert (runs.judged, runs.retired) == (1, 0)
 
 
 # ---------------------------------------------------------------------------
