@@ -4520,7 +4520,9 @@ class TestWatcherCostCeilingSuspendsRotations:
             if len(sleep_durations) > 1:
                 raise asyncio.CancelledError()
             [l2] = _pending_outage_l2s(h, queue)
-            queue.resolve(l2.id, 'dismissed by a human', resolved_by='human')
+            queue.resolve(
+                l2.id, 'dismissed by a human', resolved_by='human', resolution_class='benign',
+            )
 
         rotation_spy = AsyncMock()
         with (

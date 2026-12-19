@@ -2229,7 +2229,9 @@ class Harness:
         # Escalation-watcher-auto subprocess supervisor (task 1326).
         # Keeps a fresh escalation-watcher-auto agent alive via invoke_with_cap_retry
         # across multi-day AFK windows with rotation, exponential backoff, and a
-        # crashloop guard that stops only the supervisor (task 6473).
+        # crashloop guard that stops only the supervisor (task 6473).  The watcher
+        # cost ceiling suspends its rotations, never dispatch, until trailing-24h
+        # watcher spend falls under the ceiling (task 14413).
         self._watcher_supervisor_task: asyncio.Task | None = None
         # Monotonic timestamps of unclean watcher exits; used by the crashloop guard
         # to count failures within watcher_crashloop_window_secs.
@@ -16558,6 +16560,71 @@ class Harness:
         )
         return True
 
+    async def _watcher_spend_over_ceiling(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> float | None:
+        """The trailing-24h escalation-watcher spend when it is at or above the ceiling, else None.
+
+        The window ends at *wall_clock*; the spend is the watcher half of
+        ``CostStore.cost_totals_in_window``.  ``config.watcher_daily_cost_ceiling_usd``
+        is read live, so a ceiling raised through ``reload_config`` applies at
+        the next poll.
+
+        FAIL-OPEN: no cost store, or a failing query, reads as under the
+        ceiling (None, with a WARNING for the query), so a cost-store fault
+        never stops L1 triage.  Accessed via ``getattr`` so bare-Harness tests
+        that never set ``cost_store`` also fail open.
+        """
+        cost_store = getattr(self, 'cost_store', None)
+        if cost_store is None:
+            return None
+        now = wall_clock()
+        try:
+            _, watcher = await cost_store.cost_totals_in_window(
+                (now - timedelta(hours=24)).isoformat(), now.isoformat(),
+            )
+        except Exception as exc:
+            logger.warning(
+                'Escalation-watcher-auto: trailing-24h watcher cost query failed '
+                '(%s) — fail-open',
+                exc,
+            )
+            return None
+        if watcher >= self.config.watcher_daily_cost_ceiling_usd:
+            return watcher
+        return None
+
+    async def _hold_rotations_for_cost_ceiling(self, was_suspended: bool) -> bool:
+        """Whether the watcher cost ceiling holds rotations back this poll.
+
+        *was_suspended* is the previous poll's answer.  Entering a suspension
+        files the watcher-outage L2 once; leaving it logs that rotations
+        resume.  It never pauses dispatch and never resolves the L2: once
+        rotations resume, the loop's DRAINED_QUEUE / HEALTHY_ROTATION evidence
+        closes it.  Task 14413 (Leo ruling on gate 14412).
+        """
+        spend = await self._watcher_spend_over_ceiling()
+        ceiling = self.config.watcher_daily_cost_ceiling_usd
+        if spend is None:
+            if was_suspended:
+                logger.info(
+                    'Escalation-watcher-auto: trailing-24h watcher spend is under '
+                    'the ceiling $%.2f — resuming rotations',
+                    ceiling,
+                )
+            return False
+        if not was_suspended:
+            logger.warning(
+                'Escalation-watcher-auto: watcher 24h cost $%.2f >= ceiling $%.2f '
+                '— suspending rotations; dispatch continues',
+                spend, ceiling,
+            )
+            self._file_watcher_outage_l2(
+                f'cost_ceiling_watcher_exceeded: ${spend:.2f} trailing-24h watcher '
+                f'spend >= ${ceiling:.2f} ceiling'
+            )
+        return True
+
     async def _watcher_supervisor_loop(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
 
@@ -16573,9 +16640,14 @@ class Harness:
           generic Exception → treated as unclean (logged via logger.exception).
 
         Crashloop detection is added in step-12.
+
+        While trailing-24h watcher spend is at or above
+        ``watcher_daily_cost_ceiling_usd`` no rotation launches and dispatch is
+        never paused; rotations resume once the spend falls under it (task 14413).
         """
         consecutive_unclean: int = 0
         consecutive_degenerate_clean: int = 0  # task 1430: exponential floor on fast-clean exits
+        cost_suspended = False  # task 14413: the watcher cost ceiling holds rotations back
         while True:
             # Best-effort digest check (task 1327) — runs on EVERY supervisor
             # iteration, ahead of the empty-queue precheck below (task 4559).
@@ -16612,6 +16684,16 @@ class Harness:
                     '(best-effort swallowed)',
                     exc_info=True,
                 )
+
+            # task 14413 (Leo ruling on gate 14412): over the watcher cost
+            # ceiling no rotation launches; the digest above still runs and
+            # dispatch is never paused.  Placed before the precheck so a
+            # suspended loop never reaches a resolve call: the outage L2 stays
+            # open until rotations resume.
+            cost_suspended = await self._hold_rotations_for_cost_ceiling(cost_suspended)
+            if cost_suspended:
+                await asyncio.sleep(self.config.watcher_empty_queue_poll_secs)
+                continue
 
             # task 2629: pre-boot empty-queue precheck.  Skip the (expensive)
             # rotation launch entirely when the L1 queue has no actionable
