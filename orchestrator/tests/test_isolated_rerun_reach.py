@@ -26,6 +26,12 @@ SCP_ROOT_TEST_COMMAND = "uv run --extra dev pytest -m 'not slow' -n auto --dist 
 SC_ROOT_TEST_COMMAND = "uv run --locked --extra dev --extra web pytest -m 'not slow' --ignore=tests/e2e"
 SI_ROOT_TEST_COMMAND = 'uv run pytest'
 DF_MODULE_TEST_COMMAND = 'uv run --directory orchestrator pytest tests/ --tb=short -q'
+# Module commands that chain a clause after their pytest run. The isolated rerun's scoper
+# keeps the first pytest clause and drops the rest (verify.py::_node_id_test_config).
+CHAINED_DIRECTORY_MODULE_TEST_COMMAND = (
+    'uv run --directory sub pytest tests/ && uv run --directory sub ruff check'
+)
+CHAINED_CD_MODULE_TEST_COMMAND = 'cd sub && uv run pytest tests/ && cd .. && uv run ruff check'
 
 
 class TestRerunUnreachableReason:
@@ -64,6 +70,37 @@ class TestRerunUnreachableReason:
 
     def test_registered_modules_with_no_pytest_run_are_unreachable_whatever_the_root(self) -> None:
         assert rerun_unreachable_reason(SI_ROOT_TEST_COMMAND, ('cargo nextest run --workspace', None))
+
+    @pytest.mark.defect('review:13157:5aa87175b486')
+    @pytest.mark.parametrize(
+        'cmd',
+        [
+            pytest.param(CHAINED_DIRECTORY_MODULE_TEST_COMMAND, id='directory-then-ruff'),
+            pytest.param(CHAINED_CD_MODULE_TEST_COMMAND, id='cd-then-ruff'),
+        ],
+    )
+    def test_a_module_whose_pytest_clause_the_rerun_scopes_is_reachable_even_when_chained(
+        self, cmd: str,
+    ) -> None:
+        # The rerun scopes the first pytest clause into a serial run and sheds the rest,
+        # so the module is reachable however many clauses follow it.
+        assert rerun_unreachable_reason(REIFY_ROOT_TEST_COMMAND, (cmd,)) is None
+
+    @pytest.mark.parametrize(
+        'cmd',
+        [
+            'cargo nextest run',
+            'cargo nextest run --workspace',
+            'python -m pytest tests/',
+            'uv run python -m pytest tests/',
+            'make test',
+            'npx vitest run',
+            './run_all.sh',
+        ],
+    )
+    def test_a_module_the_rerun_scoper_bails_out_on_stays_unreachable(self, cmd: str) -> None:
+        # The scoper returns these OPAQUE or raw-retained, so the rerun would run them unscoped.
+        assert rerun_unreachable_reason(SI_ROOT_TEST_COMMAND, (cmd,))
 
 
 class TestIsScopablePytestRun:
@@ -112,5 +149,26 @@ class TestRerunNotApplicable:
         config = load_config(cfg)
 
         assert config.test_command == REIFY_ROOT_TEST_COMMAND
+        assert set(config.module_configs_or_empty) == {'sub'}
+        assert rerun_not_applicable(config) == {}
+
+    @pytest.mark.defect('review:13157:5aa87175b486')
+    def test_a_chained_pytest_module_is_read_as_reachable_through_real_discovery(
+        self, tmp_path: Path,
+    ) -> None:
+        # A pytest project whose module chains a lint clause still alarms exactly as today.
+        # project_root IS tmp_path, as in the test above.
+        cfg = tmp_path / 'dark-factory-orchestrator.yaml'
+        cfg.write_text(yaml.dump({
+            'project_root': str(tmp_path), 'test_command': REIFY_ROOT_TEST_COMMAND,
+        }))
+        sub = tmp_path / 'sub'
+        sub.mkdir()
+        (sub / 'orchestrator.yaml').write_text(
+            yaml.dump({'test_command': CHAINED_DIRECTORY_MODULE_TEST_COMMAND}),
+        )
+
+        config = load_config(cfg)
+
         assert set(config.module_configs_or_empty) == {'sub'}
         assert rerun_not_applicable(config) == {}
