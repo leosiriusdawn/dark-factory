@@ -49,7 +49,7 @@ When this PRD lands, an operator observes:
 Inspection of all dashboard tabs confirmed these structural defects on `main`:
 
 - **Unaligned X-axes & index spacing:** `charts.jsx::LineChart` thins labels by column index (`i % ceil(n/8)`) and `StackedAreaChart` by `i % ceil(n/6)`. `spark_path.js::axisPaths` places every point at `i / (n - 1)` instead of exact UTC instant. `merge_queue.py::trailing_landing_rates` anchors grid points on wall-clock `now` (`12:28, 15:43, 18:58`), while sibling `queue_depth_timeseries` aligns via `_align_bucket`.
-- **Headline `now == mean` bug (`T-14518`):** `merge_queue.py::TRAILING_WINDOW_LADDER` mapped every `hours <= 14*24` to `1440m` (24h), making `values[-1]` equal `window_mean_per_day` at `24h`. `T-14518` (`in-progress`) adds `(24, 360)` (6h); PRD 1 replaces the ad-hoc ladder cleanly inside `rate_series.py`.
+- **Headline `now == mean` bug (`T-14518`):** `merge_queue.py::TRAILING_WINDOW_LADDER` mapped every `hours <= 14*24` to `1440m` (24h), making `values[-1]` equal `window_mean_per_day` at `24h`. `T-14518` (`in-progress`) adds `(24, 360)` (6h); PRD 1 replaces the ad-hoc ladder cleanly with the shared ladder in `rate_window.py`.
 - **Dishonest `window=all`, retention & sparse series:** `api/window.py::_WINDOW_DAYS['all'] = 3650` causes `merge_queue.py` to divide by `87,600h` and `redux_api.py::_shape_landing_rate` to trim leading zeros from the plot edge; `costs.py::get_cost_trend` pre-fills 3,650 zero days and breaks `24h` (`days=1`) into a single point; `escalation_analytics.py` serves unwindowed sparse date dicts (causing `chart_marks.js::dateLabelMarks` to silently drop regime markers on zero-churn dates, and precluding a true 7d `1d`-trailing curve from a cached `all` payload); `burndown.py::apply_retention` (`retention.py`) downsamples to hourly past `RAW_RETENTION` (`7d`) and expires past `MAX_RETENTION` (`90d`), which a uniform `600s` cadence check would misread as 1/6 coverage gaps.
 - **Fabricated zeros & partial-bucket spikes/dips:** `charts.jsx::deriveVelocitySeries` forces sample `0` and NaN labels to `0`; `burndown.py::compute_window_completion` divides by distinct UTC calendar days (halving a 24h velocity across midnight); `write_journal.py::get_memory_ops` labels hours as bare `HH:MM` and renders partial newest hours as full bars (while lacking sub-hour timestamps, so exact mid-hour trailing windows are impossible without stating an hourly resolution contract).
 - **Stacked chart & negative-baseline mismatch:** `spark_path.js::stackedAreaPaths` hardcodes `min = 0` and closes fills to bottom; `BarChart` is single-series with no hole/partial/stack geometry.
@@ -78,17 +78,18 @@ Architecture cites `docs/code-quality.md` heuristics by name:
 
 - **Heuristic 3 (*carefully factored orthogonal dimensions of variability*):**
   1. **Store reading (`data/*` + `shared/runs_read/*` + `shared/cost_store.py`):** Bounded queries offloaded via `asyncio.to_thread`; `rate_series.py` performs zero I/O or wall-clock reads (`now` is injected).
-  2. **Window → step/grid/trailing/bin/tick resolution (`RATE_WINDOW_SPEC`):** Typed `FixedStep` / `CalendarStep` descriptors in `rate_series.py`.
+  2. **Window → step/grid/trailing/bin/tick resolution (`RATE_WINDOW_SPEC`):** Typed `FixedStep` / `CalendarStep` descriptors in `rate_window.py`, which `rate_series.py` imports.
   3. **Envelope & provenance (`rate_series_datum` adapter):** Wraps valid `RateSeries` or constructs `DatumState.UNKNOWN` / `LOWER_BOUND` independently of series arithmetic (`build_rate_series` always returns `RateSeries`, never half-empty `Datum`).
   4. **Frontend geometry & rendering (`rate_axis.js`, `rate_bars.js`, `rate_card.jsx`):** Client controls layout, colors (`--fg-0`..`--fg-3`, `PALETTE`), stacking, opt-in chips, and alerts; backend never carries styling.
 - **Heuristic 6 (*well-defined purpose*) & Heuristic 14 (*no file too large*) & Heuristic 13 (*files make internal sense in isolation*):** `charts.jsx` (786 L), `spark_path.js` (668 L), and `tabs.jsx` (1,354 L) avoid new monolith bloat:
-  - `dashboard/src/dashboard/data/rate_series.py` (pure builder, ladder, validator, `RateMark`, `rate_series_datum` adapter).
+  - `dashboard/src/dashboard/data/rate_window.py` (UTC time grid, steps and alignment, `RATE_WINDOW_SPEC` ladder; the one home of these names, which `rate_series.py` imports and does not re-export).
+  - `dashboard/src/dashboard/data/rate_series.py` (pure builder, validator, `RateMark`, `rate_series_datum` adapter).
   - `dashboard/src/dashboard/static/redux/rate_axis.js` (`window.DF_RATE_AXIS`, `RATE_AXIS_API` — `parseUtcMs`, `tickFractions`, `niceRateYGeom`, `formatRateValue`, `formatSpanCaption`, `headlineReading`, `projectRateMode`, `smoothSeriesPaths`, `evalRateAlerts`, `rateSeriesReader`).
   - `dashboard/src/dashboard/static/redux/rate_bars.js` (`window.DF_RATE_BARS`, `RATE_BARS_API` — `stackedBarRects`).
   - `dashboard/src/dashboard/static/redux/chart_marks.js` (additive `instantMarks(span, marks)` returning `{visible, omittedOutOfWindow}`).
   - `dashboard/src/dashboard/static/redux/persisted_state.js` (additive `useSharedPersistedState` subscription sync).
   - `dashboard/src/dashboard/static/redux/rate_card.jsx` (`window.DF_RATE_CARD = { RateCard }`).
-- **Heuristic 11 (*SPOT*) & INV-5 (*no-lockstep-duplication*):** Retire `BUCKET_LADDER`, `TRAILING_WINDOW_LADDER`, and `_align_bucket` from `merge_queue.py` (importing shared alignment from `rate_series.py`); keep `queue_depth_timeseries` bin spacing preserved explicitly. One tick generator on backend; one formatter & geometry helper on client.
+- **Heuristic 11 (*SPOT*) & INV-5 (*no-lockstep-duplication*):** Retire `BUCKET_LADDER`, `TRAILING_WINDOW_LADDER`, and `_align_bucket` from `merge_queue.py` (importing shared alignment from `rate_window.py`); keep `queue_depth_timeseries` bin spacing preserved explicitly. One tick generator on backend; one formatter & geometry helper on client.
 - **Heuristic 10 (*clear invariants, informatively, redundantly, uniformly enforced*) & Heuristic 12 (*structured data instead of meaningful strings*):** Typed enums for hole reasons, `span.kind`, `now_basis`, alert specs, and strict schema validation at both producer (`validate_rate_series`) and client (`rateSeriesReader` / `validateDatum`).
 
 ---
@@ -96,6 +97,8 @@ Architecture cites `docs/code-quality.md` heuristics by name:
 ## 5. Contract (B+H)
 
 ### C1 — Backend Rate-Series Builder & Validation Adapter (`dashboard/src/dashboard/data/rate_series.py`)
+
+The grid and ladder names in this section (the origin and limit constants, `FixedStep`, `CalendarStep`, `TimeStep`, `RateSpan`, the `RATE_WINDOW_SPEC` ladder below, and `align_floor` / `align_ceil`) live in `dashboard/src/dashboard/data/rate_window.py`, whose `__all__` is the authoritative list; everything else in C1 lives in `rate_series.py`.
 
 #### Public types (frozen dataclasses, pure)
 
@@ -207,7 +210,7 @@ def rate_series_datum(
 def validate_rate_series(payload: Mapping[str, Any]) -> None: ...
 ```
 
-#### Unified UTC-aligned ladder (`RATE_WINDOW_SPEC`)
+#### Unified UTC-aligned ladder (`rate_window.py::RATE_WINDOW_SPEC`)
 
 All fixed windows enforce static structural invariants in `__post_init__` (`trailing % step == 0`, `trailing >= 4 * step`, `bin % step == 0`, `tick >= bin`, `tick % bin == 0`, `window >= 4 * trailing`, and `tick_count(now) <= 13` via runtime tick-step search).
 
@@ -357,7 +360,7 @@ Owned by integration gate leaf **ω** (`dashboard/tests/test_rate_card_boundary.
 
 | Capability | G3 pointer | Role |
 |---|---|---|
-| Bucket/trailing ladders & alignment | `grep:dashboard/src/dashboard/data/merge_queue.py::BUCKET_LADDER` `grep:dashboard/src/dashboard/data/merge_queue.py::TRAILING_WINDOW_LADDER` `grep:dashboard/src/dashboard/data/merge_queue.py::_align_bucket` | Migrated into `rate_series.py` |
+| Bucket/trailing ladders & alignment | `grep:dashboard/src/dashboard/data/merge_queue.py::BUCKET_LADDER` `grep:dashboard/src/dashboard/data/merge_queue.py::TRAILING_WINDOW_LADDER` `grep:dashboard/src/dashboard/data/merge_queue.py::_align_bucket` | Migrated into `rate_window.py` |
 | Landing instants reader | `grep:shared/src/shared/quality_series/landings.py::recorded_landing_instants` | Feeds Merge Queue `WeightedInstant`s |
 | Earliest timestamp & runs queries | `grep:shared/src/shared/runs_read/query.py::decode_first_timestamp` `grep:shared/src/shared/runs_read/task_results.py::task_results_in_window` | Epoch precedent & completed task instants |
 | Datum envelope & validation | `grep:dashboard/src/dashboard/data/datum.py::Datum` `grep:dashboard/src/dashboard/data/datum.py::validate_datum` | Wraps every served `RateSeries` |
@@ -380,7 +383,7 @@ Owned by integration gate leaf **ω** (`dashboard/tests/test_rate_card_boundary.
 | Other PRD / Task | Direction | Seam mechanism | Owner | Status |
 |---|---|---|---|---|
 | `plans/dashboard-tasks-pin-queue-overhaul-prd.md` (PRD 2) | produces | `rate_series.py::build_rate_series` (incl. `coverage_start`, `coverage_through`, `primary_keys`, `rate_series_datum`), `RateSeries` wire schema, `rate_card.jsx::RateCard` (`optIn` overlays + structured `alerts`) | **this PRD** owns builder, validator & `RateCard`; **PRD 2** owns `PIN_THROUGHPUT` producer, caller & `pin_flow_cards.jsx` | paired authoring |
-| `T-14518` (Merge Queue 24h `now == mean` fix) | consumes | `merge_queue.py::TRAILING_WINDOW_LADDER` `(24, 360)` tier | `T-14518` lands quick fix; **this PRD α/γ** generalizes into `rate_series.py` | `in-progress` |
+| `T-14518` (Merge Queue 24h `now == mean` fix) | consumes | `merge_queue.py::TRAILING_WINDOW_LADDER` `(24, 360)` tier | `T-14518` lands quick fix; **this PRD α/γ** generalizes into `rate_window.py`'s ladder | `in-progress` |
 | `plans/review-all-s22-dashboard-readers-and-aggregation-prd.md` (`θ` `T-9852`, `ι` `T-9853`, `γ1` `T-9791`, `ε` `T-9818`, `λ` `T-9864`, `ν` `T-9868`) | consumes | `shared.runs_read`, `cost_store.py`, `api/costs.py`, `memory_readings.js`, S15 C4 hourly counters, `burndown.py` discovery | **S22** owns SQL migrations & router extraction; **this PRD** sequences `γ/δ/ε/ζ/η` behind their respective S22 tasks | `pending` |
 | `plans/review-all-s22-dashboard-readers-and-aggregation-prd.md` (`ξ2` `T-9874`, `π2`–`π6` `T-9881/9884/9885/9886/9887`, `π8` `T-9889`, `ο` `T-9892`) | consumes | `?v=` revalidation & conversion of Python source-text chart/index tests | **S22** owns test conversions; **this PRD** writes jsdom/node tests only for frontend behavior and orders adoption behind owning `π` tasks | `pending` |
 | `plans/quality-dashboard-prd.md` | shares substrate | `chart_marks.js` (`Markers`, `PLOT_PAD`) | **this PRD** adds `instantMarks` additively without altering `dateLabelMarks` or landing-ordinal helpers | `shipped` |
@@ -393,7 +396,7 @@ Owned by integration gate leaf **ω** (`dashboard/tests/test_rate_card_boundary.
 - **INV-2 (`structured-facts-at-failure`):** Every hole carries typed `{start, end, reason}`; naive datetimes, negative windows, mixed-sign stacks, and invalid window keys raise naming field and value; unread DBs propagate per-project failure reasons into `Datum`.
 - **INV-3 (`corroborate-before-acting`):** Read-only analytics/UI; N/A for state mutations.
 - **INV-4 (`storm-escape-required`):** Surfaces repeated source/store read failures cleanly via per-source streaks & `DatumState.UNKNOWN` without silent retries.
-- **INV-5 (`no-lockstep-duplication`):** One ladder in `rate_series.py` (retired from `merge_queue.py`); one tick/value formatter & exact-instant path geometry in `rate_axis.js`.
+- **INV-5 (`no-lockstep-duplication`):** One ladder in `rate_window.py` (retired from `merge_queue.py`); one tick/value formatter & exact-instant path geometry in `rate_axis.js`.
 - **INV-6 (`status-matches-liveness`):** N/A.
 - **INV-7 (`holds-owned-and-bounded`):** N/A.
 - **INV-8 (`loop-thread-occupancy-bounded`):** Hard output bounds (≤ 525 smooth pts, ≤ 125 bins, ≤ 13 ticks); bounded window queries on indexed DB columns (`invocations.completed_at`, `task_results.completed_at`, `snapshots(project_id, ts)`); DB read + sort + `build_rate_series` + `validate_rate_series` execute inside bounded `asyncio.to_thread` worker pools (zero event-loop computation).
